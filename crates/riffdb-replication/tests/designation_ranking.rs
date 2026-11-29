@@ -96,7 +96,7 @@ fn latest() -> Vec<ControlDesignationLinkV1> {
 }
 
 fn top(entries: &[(u64, ControlFrontierPosition)]) -> Vec<u64> {
-    rank_reports(TERM, &voters(&[1, 2, 3]), &reports(entries), &latest())
+    rank_reports(TERM, &voters(&[1, 2, 3]), &reports(entries))
         .unwrap()
         .top
         .into_iter()
@@ -117,51 +117,97 @@ fn reports_rank_by_epoch_then_sequence() {
     );
 }
 
+/// ADR-0408 decision 1: no lineage test reorders reports. A report of an
+/// epoch the latest designation did not build on, or of an epoch whose
+/// designation is not retained, ranks by its (epoch, sequence).
 #[test]
-fn a_report_off_the_latest_lineage_is_never_ahead() {
-    // Epoch 9 lies between the anchor's epoch and the designation's: the
-    // latest designation did not build on it.
+fn no_lineage_test_reorders_reports() {
     assert_eq!(
         report_lineage(&at(9, 500, 1), &latest()),
         ControlReportLineage::Off
     );
     assert_eq!(
         top(&[(1, at(9, 500, 1)), (2, at(8, 40, 2)), (3, at(8, 30, 3))]),
-        [2]
+        [1]
     );
-    // A suffix of the anchor's own epoch beyond the anchor is off too.
-    assert_eq!(
-        report_lineage(&at(8, 101, 1), &latest()),
-        ControlReportLineage::Off
-    );
-    assert_eq!(
-        report_lineage(&at(8, 100, 0xbb), &latest()),
-        ControlReportLineage::Off
-    );
-    assert_eq!(
-        top(&[(1, at(8, 120, 1)), (2, at(8, 100, 0xa0)), (3, at(8, 30, 3))]),
-        [2]
-    );
-}
-
-#[test]
-fn a_report_below_the_anchor_epoch_is_never_chosen() {
     assert_eq!(
         report_lineage(&at(7, 900, 1), &latest()),
         ControlReportLineage::Unproven
     );
+    assert_eq!(
+        top(&[(1, at(7, 900, 1)), (2, at(6, 1, 2)), (3, at(6, 5, 3))]),
+        [1]
+    );
+    // Equal pairs with different hashes still fail closed.
     let refused = rank_reports(
         TERM,
         &voters(&[1, 2, 3]),
-        &reports(&[(1, at(7, 900, 1)), (2, at(9, 1, 2)), (3, at(6, 5, 3))]),
-        &latest(),
+        &reports(&[
+            (1, at(8, 100, 0xbb)),
+            (2, at(8, 100, 0xa0)),
+            (3, at(8, 30, 3)),
+        ]),
     );
-    assert_eq!(refused, Err(ControlRankingRefusal::NoLineage));
-    // An on-lineage report still wins over it.
+    assert_eq!(refused, Err(ControlRankingRefusal::Corrupt));
+}
+
+/// ADR-0408 Checks: a report beyond the latest anchor at the anchor's epoch
+/// ranks above a lagging prefix of it, and above the anchor itself.
+#[test]
+fn a_report_beyond_the_anchor_at_its_epoch_outranks_a_lagging_prefix() {
     assert_eq!(
-        top(&[(1, at(7, 900, 1)), (2, at(8, 1, 2)), (3, at(6, 5, 3))]),
-        [2]
+        report_lineage(&at(8, 120, 1), &latest()),
+        ControlReportLineage::Off
     );
+    assert_eq!(
+        top(&[(1, at(8, 120, 1)), (2, at(8, 100, 0xa0)), (3, at(8, 30, 3))]),
+        [1]
+    );
+}
+
+/// A designation of `node` at `epoch` of `kind`, anchored at `anchor`.
+fn link_by(
+    node: u64,
+    epoch: u64,
+    kind: ControlDesignationKindV1,
+    anchor: (u64, u64, u8),
+) -> ControlDesignationLinkV1 {
+    ControlDesignationLinkV1 {
+        node_id: id(node),
+        kind,
+        ..link(epoch, anchor, QUORUM)
+    }
+}
+
+/// ADR-0408's lineage-precedence schedule. Node 1, the epoch 5 primary,
+/// writes to 56 and releases 34, held by node 3 to 36; node 2 is at 33.
+/// Node 3 is designated `Fork` at 7 on (5, 36), writes (7, 37) and continues
+/// at 9 anchored there; then it is cut off. Majority {1, 2} designates node
+/// 1, the holder of 34, by `Fork`, which discards only epochs 7 and 9, both
+/// designated under quorum (annex 4.8).
+#[test]
+fn the_lineage_precedence_schedule_designates_the_holder_of_the_released_commit() {
+    use ControlDesignationKindV1::{Continue, Fork};
+    let chain = vec![
+        link_by(1, 5, Continue, (4, 10, 0x41)),
+        link_by(3, 7, Fork, (5, 36, 0x36)),
+        link_by(3, 9, Continue, (7, 37, 0x37)),
+    ];
+    let ranking = rank_reports(
+        TERM,
+        &voters(&[1, 2, 3]),
+        &reports(&[(1, at(5, 56, 0x56)), (2, at(5, 33, 0x33))]),
+    )
+    .unwrap();
+    for me in [1, 2] {
+        assert_eq!(ranking.designee(id(me), Some(id(3))), Some(id(1)));
+    }
+    assert!(automatic_fork_permitted(&chain, &at(5, 56, 0x56)));
+    // The same Fork is left to an operator when a discarded epoch was not
+    // designated under quorum.
+    let mut local = chain.clone();
+    local[1].policy = LOCAL;
+    assert!(!automatic_fork_permitted(&local, &at(5, 56, 0x56)));
 }
 
 #[test]
@@ -170,7 +216,6 @@ fn equal_pairs_with_different_hashes_fail_closed() {
         TERM,
         &voters(&[1, 2, 3]),
         &reports(&[(1, at(10, 5, 1)), (2, at(10, 5, 2)), (3, at(8, 9, 3))]),
-        &latest(),
     );
     assert_eq!(refused, Err(ControlRankingRefusal::Corrupt));
 }
@@ -215,7 +260,6 @@ fn the_prepared_rank_orders_only_equal_reports() {
             (2, prepared(base, 1, 9)),
             (3, base),
         ]),
-        &latest(),
     );
     assert_eq!(refused, Err(ControlRankingRefusal::Corrupt));
 }
@@ -223,12 +267,12 @@ fn the_prepared_rank_orders_only_equal_reports() {
 #[test]
 fn a_designation_needs_sealed_reports_from_a_majority_of_every_configuration() {
     let entries = reports(&[(1, at(10, 5, 1)), (2, at(10, 4, 2))]);
-    assert!(rank_reports(TERM, &voters(&[1, 2, 3]), &entries, &latest()).is_ok());
+    assert!(rank_reports(TERM, &voters(&[1, 2, 3]), &entries).is_ok());
     // A report read under an older vote is not sealed for this term.
     let mut stale = entries.clone();
     stale.get_mut(&id(2)).unwrap().vote_term = TERM - 1;
     assert_eq!(
-        rank_reports(TERM, &voters(&[1, 2, 3]), &stale, &latest()),
+        rank_reports(TERM, &voters(&[1, 2, 3]), &stale),
         Err(ControlRankingRefusal::NoQuorum)
     );
     // A joint membership needs a majority of each configuration.
@@ -237,7 +281,7 @@ fn a_designation_needs_sealed_reports_from_a_majority_of_every_configuration() {
         [3, 4, 5].into_iter().map(id).collect::<BTreeSet<_>>(),
     ];
     assert_eq!(
-        rank_reports(TERM, &joint, &entries, &latest()),
+        rank_reports(TERM, &joint, &entries),
         Err(ControlRankingRefusal::NoQuorum)
     );
 }
@@ -248,7 +292,6 @@ fn a_leader_tied_for_the_top_designates_itself() {
         TERM,
         &voters(&[1, 2, 3]),
         &reports(&[(1, at(10, 5, 1)), (2, at(10, 5, 1)), (3, at(8, 9, 3))]),
-        &latest(),
     )
     .unwrap();
     assert_eq!(ranking.designee(id(2), None), Some(id(2)));
@@ -266,7 +309,6 @@ fn a_tied_latest_designee_is_chosen_over_the_leader() {
         TERM,
         &voters(&[1, 2, 3]),
         &reports(&[(1, at(10, 5, 1)), (2, at(10, 5, 1)), (3, at(10, 5, 1))]),
-        &latest(),
     )
     .unwrap();
     for me in [1, 2, 3] {
@@ -277,7 +319,7 @@ fn a_tied_latest_designee_is_chosen_over_the_leader() {
 /// Review D3: a primary designated at epoch 8 on (6, 50) writes (8, 1) alone
 /// and continues at epoch 10 anchored there, then dies. The survivors hold
 /// (6, 50), the epoch-8 designation's own anchor: a prefix of the lineage,
-/// judged through the chain.
+/// judged through the chain, which places it but ranks nothing.
 #[test]
 fn survivors_at_an_older_designation_anchor_are_on_the_lineage() {
     let chain = vec![
@@ -310,28 +352,25 @@ fn survivors_at_an_older_designation_anchor_are_on_the_lineage() {
         TERM,
         &voters(&[1, 2, 3]),
         &reports(&[(2, at(6, 50, 0x65)), (3, at(7, 9, 0x79))]),
-        &chain,
     )
     .unwrap();
-    // The off-lineage (7, 9) ranks higher and loses.
+    // Lineage reorders nothing: the higher (7, 9) ranks first (ADR-0408).
     assert_eq!(
         ranked
             .top
             .into_iter()
             .map(ControlNodeIdV1::get)
             .collect::<Vec<_>>(),
-        [2]
+        [3]
     );
-    // Without the epoch-8 link the survivors cannot be placed: fail closed.
-    assert_eq!(
-        rank_reports(
-            TERM,
-            &voters(&[1, 2, 3]),
-            &reports(&[(2, at(6, 50, 0x65)), (3, at(6, 50, 0x65))]),
-            &chain[1..],
-        ),
-        Err(ControlRankingRefusal::NoLineage)
-    );
+    // Without the epoch-8 link the survivors still rank by their pairs.
+    let unplaced = rank_reports(
+        TERM,
+        &voters(&[1, 2, 3]),
+        &reports(&[(2, at(6, 50, 0x65)), (3, at(6, 50, 0x65))]),
+    )
+    .unwrap();
+    assert_eq!(unplaced.top.len(), 2);
 }
 
 /// Review D1 (annex 4.8): an automatic Fork never discards an epoch that
@@ -383,7 +422,7 @@ fn an_automatic_fork_discards_only_epochs_designated_under_quorum() {
 fn a_ranking_names_exactly_the_sealed_reports_it_used() {
     let mut entries = reports(&[(1, at(10, 5, 1)), (2, at(10, 4, 2)), (3, at(10, 9, 3))]);
     entries.get_mut(&id(3)).unwrap().vote_term = TERM - 1;
-    let ranking = rank_reports(TERM, &voters(&[1, 2, 3]), &entries, &latest()).unwrap();
+    let ranking = rank_reports(TERM, &voters(&[1, 2, 3]), &entries).unwrap();
     assert_eq!(
         ranking.used.keys().map(|id| id.get()).collect::<Vec<_>>(),
         [1, 2]

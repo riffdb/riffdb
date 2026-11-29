@@ -1,25 +1,26 @@
-//! Frontier ranking for designation (ADR-0387 decision 6, annex 4.2).
+//! Frontier ranking for designation (ADR-0387 decision 6, annex 4.2, as
+//! amended by ADR-0408).
 //!
 //! Designation, the transfer choice and `cluster promote --target`'s designee
 //! check use this one comparison (CPC-004). Reports rank by the (epoch,
-//! sequence) of their last durable received frame; the prepared-cutover rank
-//! orders only reports whose epoch, sequence and history hash are all equal;
-//! a report off the latest designated lineage is never ahead of one on it;
-//! and equal (epoch, sequence) pairs with different hashes, or equal attempts
-//! with different cutover hashes, fail closed.
+//! sequence) of their last durable received frame, then by the
+//! prepared-cutover rank only among reports whose epoch, sequence and history
+//! hash are all equal. No lineage test reorders reports: one writer per epoch
+//! and hash-chained frames make (epoch, sequence) name one history, as Raft's
+//! election restriction does (ADR-0408 decision 1). Equal (epoch, sequence)
+//! pairs with different hashes, or equal attempts with different cutover
+//! hashes, fail closed.
 //!
-//! Lineage is judged against the applied designation chain (annex 4.2), from
-//! the single writer of each epoch: frames of epoch E come only from E's
+//! Lineage, judged against the applied designation chain, keeps its other
+//! uses (ADR-0408 decision 3): the fork point and suffix truncation (annex
+//! 4.6), re-attachment, and whether an automatic `Fork` discards only epochs
+//! designated under quorum (annex 4.8). Frames of epoch E come only from E's
 //! designee and extend its anchor A. A report of epoch E or later is on the
 //! latest lineage; one of A's epoch is a prefix of A's history at or below A's
 //! sequence and a suffix the designee never held above it; one of an epoch
 //! strictly between A's and E was written under a designation the latest one
 //! did not build on. A report of an epoch below A's is judged the same way
-//! against the designation of A's epoch, which wrote A's frames on its own
-//! anchor, and so on down the chain. A report that needs a designation older
-//! than the oldest retained one cannot be placed, so it is never chosen: when
-//! no report is on the lineage the choice fails closed and the leader collects
-//! again in a new term.
+//! against the designation of A's epoch, and so on down the chain.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -51,8 +52,6 @@ pub enum ControlRankingRefusal {
     /// Two reports at one (epoch, sequence) carry different history hashes,
     /// or two prepared ranks of one attempt carry different cutover hashes.
     Corrupt,
-    /// No report is on the latest designated lineage.
-    NoLineage,
 }
 
 /// The outcome of ranking a sealed set of reports.
@@ -92,8 +91,8 @@ fn link_of(chain: &[ControlDesignationLinkV1], epoch: u64) -> Option<&ControlDes
 }
 
 /// Where `position` stands against the epoch-ordered designation `chain`,
-/// the latest last (annex 4.2). With no designation yet, every report is on
-/// the lineage.
+/// the latest last (annex 4.6). With no designation yet, every report is on
+/// the lineage. It never affects ranking (ADR-0408 decision 3).
 #[must_use]
 pub fn report_lineage(
     position: &ControlFrontierPosition,
@@ -152,7 +151,10 @@ pub fn automatic_failover(policy: &ControlReplicationPolicyV1) -> bool {
 /// included, must carry such a policy. Every epoch with frames past the head
 /// on the latest lineage must have its designation retained, and a head older
 /// than the oldest link of a full chain fails closed: an epoch whose
-/// designation cannot be read is never discarded automatically.
+/// designation cannot be read is never discarded automatically. A head beyond
+/// a designation's anchor at the anchor's epoch, a deposed primary's, forks
+/// at that anchor (ADR-0408). A head of an epoch the lineage did not build on
+/// would need its own fork point found, so it is left to an operator.
 #[must_use]
 pub fn automatic_fork_permitted(
     chain: &[ControlDesignationLinkV1],
@@ -194,11 +196,16 @@ pub fn automatic_fork_permitted(
         match epoch.cmp(&anchor.leadership_epoch) {
             Ordering::Greater => return false,
             Ordering::Equal => {
+                // At or beyond the anchor, the head holds every frame of the
+                // anchor's epoch the lineage holds, one writer per epoch: it
+                // discards only `current`'s epoch and those above it, each
+                // already checked. Below it, the anchor epoch's frames past
+                // the head are discarded too.
                 return match head.transaction_sequence.cmp(&anchor.transaction_sequence) {
                     Ordering::Less => link_of(chain, anchor.leadership_epoch)
                         .is_some_and(|link| automatic_failover(&link.policy)),
                     Ordering::Equal => head.history_hash == anchor.history_hash,
-                    Ordering::Greater => false,
+                    Ordering::Greater => true,
                 };
             }
             Ordering::Less => match link_of(chain, anchor.leadership_epoch) {
@@ -216,13 +223,14 @@ fn majority(voters: &BTreeSet<ControlNodeIdV1>, reporters: &BTreeSet<ControlNode
 }
 
 /// Ranks the frontier reports a leader at `term` collected (decision 6b,
-/// 6c). Only reports read with a vote of `term` or later count, and every
-/// configuration in `configurations` needs a majority of them.
+/// 6c, ADR-0408 decision 1). Only reports read with a vote of `term` or
+/// later count, and every configuration in `configurations` needs a
+/// majority of them. It takes no designation chain, so no lineage test
+/// can reorder them.
 pub fn rank_reports(
     term: u64,
     configurations: &[BTreeSet<ControlNodeIdV1>],
     reports: &BTreeMap<ControlNodeIdV1, ControlFrontierReport>,
-    chain: &[ControlDesignationLinkV1],
 ) -> Result<ControlRanking, ControlRankingRefusal> {
     let sealed = reports
         .iter()
@@ -245,18 +253,19 @@ pub fn rank_reports(
             return Err(ControlRankingRefusal::Corrupt);
         }
     }
-    let on = sealed
-        .iter()
-        .filter(|(_, report)| report_lineage(&report.position, chain) == ControlReportLineage::On)
-        .map(|(id, report)| (**id, report.position))
-        .collect::<Vec<_>>();
-    let best = on
-        .iter()
-        .map(|(_, position)| (position.leadership_epoch, position.transaction_sequence))
+    let best = sealed
+        .values()
+        .map(|report| {
+            (
+                report.position.leadership_epoch,
+                report.position.transaction_sequence,
+            )
+        })
         .max()
-        .ok_or(ControlRankingRefusal::NoLineage)?;
-    let tied = on
-        .into_iter()
+        .ok_or(ControlRankingRefusal::NoQuorum)?;
+    let tied = sealed
+        .iter()
+        .map(|(id, report)| (**id, report.position))
         .filter(|(_, position)| (position.leadership_epoch, position.transaction_sequence) == best)
         .collect::<Vec<_>>();
     // The prepared-cutover rank orders only these equal reports.

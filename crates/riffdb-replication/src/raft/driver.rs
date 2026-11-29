@@ -136,7 +136,7 @@ impl Binding {
             .iter()
             .map(|config| config.iter().copied().collect::<BTreeSet<_>>())
             .collect::<Vec<_>>();
-        let Ok(ranking) = rank_reports(term, &configurations, &reports, &chain) else {
+        let Ok(ranking) = rank_reports(term, &configurations, &reports) else {
             return Attempt::Failed;
         };
         // A tied latest designee is chosen and, when it is not this node,

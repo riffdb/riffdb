@@ -355,14 +355,15 @@ async fn continue_in_a_new_term(nodes: &[Node], epoch: u64) -> u64 {
     continued.epoch.get()
 }
 
-/// Review D3 and T1: lineage below the latest anchor's epoch is judged
-/// through the designation chain. The primary designated at e_a wrote
-/// (e_a, 1) alone and continued at e_b anchored there; its survivors hold
-/// (BASE, 10), e_a's own anchor, and (BASE, 40), a higher (epoch, sequence)
-/// off the lineage. The holder of the lineage prefix is designated; the
-/// off-lineage report loses although it ranks higher.
+/// Review D3 and T1, as ADR-0408 restates them: reports below the latest
+/// anchor's epoch rank by (epoch, sequence), and the automatic `Fork` check
+/// walks the designation chain. The primary designated at e_a wrote (e_a, 1)
+/// alone and continued at e_b anchored there; its survivors hold (BASE, 10),
+/// e_a's own anchor, and (BASE, 40), beyond that anchor at its epoch, as a
+/// deposed BASE primary's head is. The higher pair is designated by `Fork`
+/// at its own head, which discards only epochs designated under quorum.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn survivors_on_an_older_anchor_designate_through_the_chain_and_off_lineage_loses() {
+async fn survivors_on_an_older_anchor_designate_the_higher_pair_through_the_chain() {
     let net = Net::default();
     let (mut nodes, data, e_a) = three_designated(&net, quorum_auto()).await;
     data[0].set(e_a, 1, 0xa1);
@@ -380,31 +381,31 @@ async fn survivors_on_an_older_anchor_designate_through_the_chain_and_off_lineag
     assert_ne!(
         attempt,
         riffdb_replication::ControlDesignationAttempt::Failed,
-        "the survivors are on the lineage"
+        "the survivors rank and fork automatically"
     );
-    eventually("node 1 is designated and admits", || {
-        nodes[1]
+    eventually("node 2 is designated and admits", || {
+        nodes[2]
             .plane()
             .applied()
             .designation
             .is_some_and(|designation| {
-                designation.node_id == nodes[1].id() && designation.epoch.get() > e_b
+                designation.node_id == nodes[2].id() && designation.epoch.get() > e_b
             })
-            && nodes[1].check().is_ok()
+            && nodes[2].check().is_ok()
     })
     .await;
-    let designation = nodes[1].plane().applied().designation.unwrap();
+    let designation = nodes[2].plane().applied().designation.unwrap();
     assert_eq!(designation.kind, ControlDesignationKindV1::Fork);
     assert_eq!(
         (
             designation.anchor.leadership_epoch,
             designation.anchor.transaction_sequence
         ),
-        (BASE, 10)
+        (BASE, 40)
     );
     assert!(
-        nodes[2].check().is_err(),
-        "the off-lineage voter never admits"
+        nodes[1].check().is_err(),
+        "the lower report's voter never admits"
     );
     for node in &mut nodes {
         node.stop(&net).await;
