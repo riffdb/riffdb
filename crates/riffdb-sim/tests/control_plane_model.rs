@@ -33,8 +33,10 @@
 //! Negative controls show each check bites, each caught by its own
 //! assertion within the budget: a deposed primary stamping its frames with
 //! its vote's epoch, a follower raising its epoch from a frame header
-//! without the step, a frozen designee serving a report, and a promotion at
-//! its vote's epoch rather than its designation's. Non-vacuity is counted
+//! without the step, a frozen designee serving a report, a promotion at
+//! its vote's epoch rather than its designation's, and a joining node that
+//! truncates to its own latest boundary rather than to its common prefix
+//! with the promoted history. Non-vacuity is counted
 //! per run and jointly: a run counts only when the state a check guards was
 //! reached in that run.
 // req: CPC-004, CPC-027, CPC-028
@@ -58,6 +60,9 @@ static CRASHED_AND_PROMOTED: AtomicUsize = AtomicUsize::new(0);
 /// Runs in which the primary stepped and a lagging voter acknowledged an
 /// older-epoch receipt on the stepped chain.
 static STEPPED_WITH_LOWER_EPOCH_ACK: AtomicUsize = AtomicUsize::new(0);
+/// Runs in which a node joining a promoted history held a released commit
+/// and kept it through its truncation.
+static JOINED_HOLDING_RELEASED: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
 enum Kind {
@@ -96,6 +101,9 @@ enum Variant {
     /// A designee promotes at the epoch its vote maps to, not its
     /// designation's.
     PromotesAtVote,
+    /// A node joining a promoted history truncates to its own latest
+    /// boundary rather than to its common prefix with the designee.
+    TruncatesToBoundary,
 }
 
 /// Where the designee of a `Fork` designation crashes and restarts.
@@ -445,6 +453,7 @@ impl World {
             if id == designee || !self.nodes[id].alive {
                 continue;
             }
+            let variant = self.variant;
             let node = &mut self.nodes[id];
             let common = node
                 .log
@@ -452,7 +461,23 @@ impl World {
                 .zip(&history)
                 .take_while(|(held, kept)| held == kept)
                 .count();
-            for removed in node.log.drain(common..) {
+            let kept = if variant == Variant::TruncatesToBoundary {
+                node.log
+                    .iter()
+                    .rposition(|entry| entry.kind != Kind::Write)
+                    .map_or(0, |at| at + 1)
+                    .min(common)
+            } else {
+                common
+            };
+            if variant == Variant::Correct
+                && node.log[..kept]
+                    .iter()
+                    .any(|entry| self.released.contains(entry))
+            {
+                JOINED_HOLDING_RELEASED.fetch_add(1, Ordering::Relaxed);
+            }
+            for removed in node.log.drain(kept..) {
                 assert!(
                     !self.released.contains(&removed),
                     "a truncation removed released {removed:?}"
@@ -682,6 +707,10 @@ fn one_writer_per_epoch_and_no_lost_commit_across_a_failover() {
         CRASHED_AND_PROMOTED.load(Ordering::Relaxed) > 0,
         "no run crashed its designee and still promoted once"
     );
+    assert!(
+        JOINED_HOLDING_RELEASED.load(Ordering::Relaxed) > 0,
+        "no run truncated a joining node that held a released commit"
+    );
 }
 
 #[test]
@@ -722,5 +751,13 @@ fn a_promotion_at_its_votes_epoch_is_caught() {
     assert_caught_by(
         || failover(Variant::PromotesAtVote, Crash::AfterCheck),
         "exactly its designation's epoch",
+    );
+}
+
+#[test]
+fn a_truncation_past_the_common_prefix_is_caught() {
+    assert_caught_by(
+        || failover(Variant::TruncatesToBoundary, Crash::AfterCutover),
+        "a truncation removed released",
     );
 }
