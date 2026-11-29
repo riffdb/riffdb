@@ -1685,6 +1685,10 @@ fn reviewed_tokio_owner_and_lock_graph_are_frozen() {
             // targets, which the server's runtime already unifies.
             "riffdb-replication",
             "riffdb-server",
+            // WP-971 multi-node endurance harness (unpublished test support):
+            // the exit-gate binary drives local fleets on `rt-multi-thread`,
+            // `macros` and `time`, a subset the server already unifies.
+            "riffdb-testkit-server",
         ],
         "a new production Tokio owner requires dependency and feature-unification review"
     );
