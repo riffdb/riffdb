@@ -39986,6 +39986,120 @@ work_packages:
   - Commit ordering, acknowledgement or outcome sequencing changes beyond the admission and release checks.
   - A designation can be committed without sealed reports from a majority of every voter configuration.
   - The lease is credited from anything but a quorum-acknowledged heartbeat send time.
+  closure:
+    status: partial
+    requirements_satisfied: [CPC-004, CPC-005, CPC-008, CPC-020, CPC-027, CPC-028]
+    requirements_partial:
+    - id: CPC-006
+      proven: >-
+        At the server boundary in process
+        (replication_follower_receiver_tests.rs
+        a_member_refuses_frames_and_acknowledgements_of_an_epoch_below_its_vote,
+        a_control_plane_follower_refused_mid_stream_as_stale_epoch_reconnects), in
+        riffdb-replication (a_reopened_store_fences_frames_below_its_persisted_vote_before_the_plane_starts),
+        in the report-lock Shuttle model and the schedule model, and on real daemons only
+        indirectly (the failover and blip tests drain and refuse across real votes).
+      open: >-
+        The real-daemon test that a member refuses a frame received after its vote and
+        acknowledges none (deliverable 6); it needs a replication-stream hold and a control
+        partition the fixture does not have yet.
+      owner: WP-983
+    - id: REP-003
+      proven: Every clause but the real-daemon frame refusal below the vote (as CPC-006).
+      open: As CPC-006.
+      owner: WP-983
+    - id: REP-006
+      proven: >-
+        Quorum release counts voter members acknowledging under the primary's epoch in each
+        applied configuration with K + 1 holders among its voters (2dcf73ee9), the policy is
+        the replicated one, and a timeout is OutcomeUnknown.
+      open: The voter-removal barrier counting both configurations (WP-984).
+      owner: WP-984
+    - id: REP-005
+      proven: >-
+        The designation as fence proof, the Fork promotion and its receipt with every report
+        and RPO 0 (a_fork_designee_promotes_after_its_primary_dies and the four designee kill
+        tests), the lease end and OutcomeUnknown release
+        (a_release_after_lease_expiry_is_outcome_unknown), the vote-cell release fence
+        (a_primary_stepped_down_to_a_higher_vote_releases_nothing_durable and its slow-clock
+        variant), ReadIndex confirmation (the release gate tests and
+        causal_bounded_and_available_reads_never_wait_on_the_read_index_gate).
+      open: >-
+        Re-attachment, truncation with accepted loss and the held-cutover clauses (WP-984,
+        WP-959); a real-daemon demotion at a designated epoch more than one above (remaining
+        below).
+      owner: WP-983, WP-984, WP-959
+    remaining:
+    - "Real daemons: a member refuses frames and acknowledgements of an epoch below its vote (deliverable 6). Needs a test-fixtures hold on the replication stream between the primary and one voter plus a cut of the primary's outbound control traffic, so a frame written at e is released only after that voter voted above e."
+    - "Real daemons: a demotion at a designated epoch more than one above. In-process coverage: promotion_selection_publishes_the_designated_epoch_and_refuses_one_not_above (riffdb-storage-api) and the U2 sites (designated_epoch, daemon_promotion.rs:756). The deposed primary's return under a control plane is re-attachment or truncation (decision 10), so the real-daemon form may belong with WP-984; not decided here."
+    - "Real daemons: a role change rebinding the plane. In-process: control_plane_graph.rs a_role_change_rebinds_reports_and_stepping_to_the_new_graph; on real daemons a Fork designee's promoted primary graph admits a write at the designated epoch and is later continued by a step (a_fork_designee_promotes_after_its_primary_dies, a_designee_killed_after_its_cutover_commits_promotes_once), which needs the rebound frontier source and stepper, but no test asserts the rebinding itself."
+    - "Real daemons: a publication trailing durability (release reads the vote after durability while the published snapshot trails it). No fixture hook holds publication; in-process coverage is the lifecycle_service vote-cell release tests."
+    - "Joint-configuration release: membership changes are not available on daemons (riffdbd has no member add or remove until WP-984; the fixture forms its three voters through the formation phases only), so it is proven at the server boundary: lifecycle_service.rs a_configuration_without_the_primary_needs_k_plus_one_acknowledging_voters (RED with K in every configuration, GREEN with K + 1 where the primary is not a voter), and in the model (growth 0xb087ac66c9ccaf5f, failover 0xda88bb5a1ce6d937)."
+    evidence: >-
+      Range ab0982d33..HEAD on main 54e3b6d78 (the rebased scope base of 4e348cf70; the
+      branch was rebased over WP-953, whose recipe digests, the minimum-resume test
+      constructor and the riffdb.v1 message count were reconciled in their own commits).
+      Admission, release and the lease: the authority cell, vote cell and lease clock in
+      riffdb-commit and riffdb-server control_plane_host.rs; the batched ReadIndex release
+      gate (ControlReleaseGate, ControlPlane::confirm_read_index); quorum release, changelog
+      tail and quorum linearizable reads count K + 1 holders among each applied
+      configuration's voters, the primary only where it is a voter (ADR-0408 decision 4).
+      Designation: riffdb-replication raft/driver.rs ranks sealed reports by (epoch,
+      sequence) then the prepared-cutover rank (ADR-0408 decision 1), prefers the tied
+      latest designee (ADR-0402), transfers only after the target's log matches, drains
+      before appending, writes one epoch step for Continue (ADR-0403) and hands a Fork to
+      ControlDesignee::promote (ADR-0405). Decision 7 of ADR-0408 is enforced at the physical
+      receipt owner (vote_fence.rs, primary_admission_roots validate_write_receipt_fields)
+      for every receipt a node writes itself. Tests: the real-daemon suite
+      replication_control_plane (17 tests, one fleet at a time, all passing at e36614f2a:
+      formation over TLS, seed designation and first write, cluster init at base + 1, no
+      control plane no cost, operational health, the read-index gate, the Fork designee and
+      its four kill edges, two of three voters designate after the primary dies, three live
+      voters keep a writing primary leased, lease expiry is OutcomeUnknown, the restored
+      designation-promoted store, the leadership blip under Continue, the kill between
+      designation and step); the model crates/riffdb-sim/tests/control_plane_schedule.rs
+      (2,000 seeds per profile, failover, reconfiguration, beyond, lease race and growth,
+      0 failures under Correct, every negative control caught by exactly its assertion),
+      control_plane_model.rs (Shuttle) and control_plane_report_lock.rs; storage
+      vote_fence.rs, epoch_step.rs, replication_epoch_step.rs. Acceptance (./scripts/acceptance --wp WP-983
+      --base ab0982d33 at d49aaa4b6): 15 of 18 steps pass; nextest 7410 of 7411 pass, the one
+      failure zero_downtime_evolution needing tsc, and check-generated and handbook check fail
+      only at their TypeScript compiler steps (no node_modules), all known and not this
+      package's.
+    red_green:
+    - "a_node_writes_no_receipt_of_its_own_below_its_votes_epoch: RED, an operator hold written while the vote mapped above the lineage epoch; GREEN at e36614f2a (Unavailable, nothing written, no lifecycle or checkpoint receipt on reopen)."
+    - "a_primary_killed_between_designation_and_step_steps_once_on_restart: RED with a DirtyActivation at the old epoch before the restart's step (8dd77d9a0), then form-failed on the restarted seed (bf150ea14); GREEN after both."
+    - "a_configuration_without_the_primary_needs_k_plus_one_acknowledging_voters: RED with K in every configuration; GREEN (2dcf73ee9)."
+    - "no_lineage_test_reorders_reports, a_report_beyond_the_anchor_at_its_epoch_outranks_a_lagging_prefix, the_lineage_precedence_schedule_designates_the_holder_of_the_released_commit: RED on the lineage-precedence ranking; GREEN (118904de6)."
+    - "The earlier RED/GREEN pairs are recorded in each commit message of the range (the blip, stall, quorum read, U10, exact-lineage and designee kill fixes)."
+    decisions_taken:
+    - "Pacing state and the source validation walk are source-wide, not per follower (store_changelog_source_control.rs acknowledgement_is_foreground, online_validation): while initial validation is incomplete every follower's acknowledgement is paced; a resting paced turn frees the acknowledgement slot and keeps the walk, so another follower waits at most one page or writer turn (ADR-0296 Amendment 1)."
+    - "a_backup_after_an_epoch_step_restores_and_validates is regression coverage only: it passes on the unpatched tree once its archive fixture takes the backup's epoch."
+    - "Minimum resume (2de798683, formerly a42e9b747): ChangelogHistoryStateV3 records minimum_resume_epoch (wire field 8, payload bound 281 to 292); restore, promotion, demotion and Fresh anchors start a history at its lineage epoch; source_progress shape checks use precedes_or_equals; PrimaryFenceSourceEvidenceV1::from_fence_record keeps its signature and names the fence lineage epoch; the receipt VERSION is unchanged before 1.0; exact-schema hashes renewed in place."
+    - "D2 (e0eaa8edb): a point-in-time restore reconciles at the epoch of its stop. ArchiveRestoreSelectionV3::admits_restored_epoch admits exactly the backup's epoch at the backup fence, exactly the terminal record's at the terminal frontier, and a range between them at an interior stop; the restored store's validated history decides which."
+    - "D3 (a3c34811d): the fence promotion receipt decoder restores the recorded minimum-resume epoch (from_fence_record_at); fence evidence holds recorded points and a recorded epoch, never a step chain, so fence histories are never walked. Enforcing epoch equality in the constructor was rejected: it would refuse every operator fence promotion of a source with a retained step."
+    - "U10 (749ebb8ed, 5e901c512, annex 4.9): gated are get_entity, scan_index, a ReadOnlyExecuted outcome, an outcome lookup that finds nothing, and AdmissionHead symbolic and named queries. Excluded, carrying no freshness claim: projection queries under Causal, Bounded or Available; symbolic queries without AdmissionHead and live named-query watches; commit-log, event and provenance reads by sequence or cursor; administrative metadata reads."
+    - "The lazy peer connection (92ea03c48): under a configured control plane a follower's source peer connects on first use (tonic connect_lazy), so a designee whose primary is dead reopens and runs its plane; without a control plane the eager dial is unchanged."
+    - "A follower hold below the store's epoch is admitted at or after the current anchor (fe35eac27, open_exact via receiver_epoch_admitted): only epoch steps separate it from the store's lineage; a hold of an earlier anchor, a higher epoch, another incarnation or database stays refused."
+    - "Quorum linearizable reads wait for exactly their snapshot head (6603576aa): the snapshot's application commit frontier, recorded from the same redb read as the rows; several snapshots keep the highest; a read with no recorded head waits for the tail."
+    - "The control-graph binding release (57f931e41): attach returns a ControlGraphBinding the primary and follower graphs own and release first as they stop; while unbound the plane reports no frontier, steps nothing and promotes nothing, so a restore can lock the store."
+    - "The restore premise finding (3493c9ce8, 1a3c65d3e and the restore-anchor audit): a restore anchor's inheritance fact names the lineage the restore created, which a later step continues; exact comparisons with the current lineage refused every stepped restored store, so each now requires continuation. Restart of a designation promotion records no Primary role state on the recovery paths (left unchanged, hazard below)."
+    - "A follower stalled behind a step is reported after 8 consecutive refusals (454bf916d): a refusal count over the existing bounded backoff, the source head reads unknown (the replication component degrades) and one RDB-LOG-0308 event is written; the retry continues."
+    - "The two leadership-blip root causes (9ac8bc4ab): a mid-stream StaleEpoch refusal stopped a control-plane follower terminally and took its database offline, so the continued primary lost its heartbeats and its lease (cfd2b2d97: reconnect at the bounded backoff); bootstrap scratch retirement required the fence's exact lineage, which a follower that applied a step no longer had (385d1005f: retirement admits a continuing lineage)."
+    - "Exact-lineage audit (ADR-0403 decision 1). Relaxed to continuation (same database, incarnation and catalog, epoch not below): bootstrap scratch retirement (385d1005f); open_exact for holds and acknowledgements at or after the anchor (fe35eac27); the current promotion in PromotionValidation::observe and promotion_cutover.rs current_record_and_lineage, current_promotion, validate_record and observe_retirement (3493c9ce8, 1a3c65d3e); bootstrap manifests on reopen (be4615c1c); designation attempts in role recovery (92ea03c48); restore anchors in promotion_restore_reconciliation.rs, native_source_fresh/cold.rs (both facts) and backup_v3.rs at_frontier. Kept exact: an operator promotion attempt's configured lineage; the restore-anchor equal-incarnation retry (backup_v3.rs check_equal_retry); a registration and configured expiry, which name the hold's epoch exactly. The only administration relaxation is retirement (68b350a84, 58dc7bf24): an operator retirement may name an epoch the hold's continues into, never below."
+    - "ADR-0408 implementation: rank_reports takes no designation chain and filters nothing by lineage, so no lineage test reorders reports and equal pairs with different hashes still fail closed (118904de6); automatic_fork_permitted admits a Fork of a deposed primary's head beyond a designation's anchor at that anchor's epoch, a head of an epoch the latest lineage did not build on still leaves the Fork to an operator (118904de6); release counting is per configuration with K + 1 holders among its voters and the primary counted only where it is a voter, no configuration known failing closed (2dcf73ee9); the vote is the lifecycle vote source and then the fence for every self-written receipt (8dd77d9a0, e36614f2a); the formation fixture reads the applied membership, so a restarted seed resumes formation instead of proposing a single-voter configuration (bf150ea14)."
+    - "Production membership changes and their barrier (annex 4.4) are WP-984's (objective: explicit membership phases with the voter-drop barrier counting both configurations; deliverable: removing a voter waits for the new configuration to cover the barrier target). WP-984 must apply ADR-0408 decision 4 in the barrier's wait for T: K + 1 holders among each configuration's voters, the primary only where it is a voter. WP-983 has no barrier code; the model implements the rule."
+    - "riffdb-follower-ack-work-v1 is retired (d49aaa4b6): no qualification script (END-007, END-008, END-010 or any other) parses it, so it leaves the evidence enum, the diagnostic registry, the restart test's family list and the configuration handbook. Implementation, not an ADR change."
+    - "Model coverage. Modelled (control_plane_schedule.rs, control_plane_model.rs, control_plane_report_lock.rs): admission (decision 5), the data lease and ReadIndex (decision 7), the annex 4.1 frame and acknowledgement fences and the report lock, ranking, ADR-0402 ties and transfers, the drain, ADR-0403 steps, ADR-0405 Fork promotion and crash completion, annex 4.4 phases and barrier, 4.8 policy, and 4.6 truncation past the fork point under quorum-only designations. Not modelled, with owners: re-attachment across a Fork and the inheritance fact (U6), registrations surviving promotion (U5), the audited truncation receipt with rewind or sibling swap (U9), identity and the join marker (4.5), switchover by transfer and the operator surface: WP-984; frozen clocks in a pause (U4), relay and non-transitive partitions on real daemons: WP-985; out-of-band rollback (A1): WP-987. OpenRaft itself is pinned by WP-980's probes, not modelled."
+    - "Coordinator-approved fixtures under delegated authority, all for human fixture review: 87780b103 (formerly ba257ec38, designation fence oneof, revision-2 vector, version-3 receipt), 5a496eb69 (formerly f380160a8, the operator remedy detail), f525600e4 (formerly b4562d69a, the minimum-resume epoch in history-bearing vectors), 0af1a4176 (formerly 9671379a2, the native_source_fresh.rs recipe digest) and faa0c314b (formerly 341d0eaf3, descriptor sets, schema hashes and the durable-format manifest after the rebase, pending review)."
+    - "Coordinator-approved plan scope edits under delegated authority: the 2026-11-27 objective edit (CPC-007, re-attachment and the first released write to WP-984; profile A and PERF-008 with CPC-014 to WP-975), ab0982d33 (the four test-support files) and 45972d39f (a_stale_lineage_voter_is_never_designated_over_quorum_acknowledged_commits to WP-984, because a voter stale behind a Fork needs re-attachment first)."
+    hazards:
+    - "WP-984: an operator lossless switchover is refused after an epoch step; WP-984's switchover by transfer must accept a stepped source."
+    - "Offline maintenance run by another process (the riffdb CLI against a stopped member) has no vote source installed, so the decision 7 fence does not cover it; the join-marker rules of annex 4.5 (WP-984) should refuse it on a member."
+    - "A registry-completion checkpoint at startup (validated_prefix write_completed_registry_checkpoint) is fatal if refused by the fence; it runs only when a record-registry migration completes, which before 1.0 is never on a member."
+    - "The designation recovery paths in daemon_replication_roles persist no Primary role state, unlike the live path; harmless today (a follower-configured node rediscovers its retired designation promotion on every start)."
+    - "The schedule model's module comment still describes ranking by lineage first; the code ranks by (epoch, sequence) since ce7cacb18."
+    - "Known flakes kept: designation_driver timeouts under load (pass in isolation); native_source_point_receipts_keep_full_frame_checks_without_round_trip_serialization under parallel load."
 
 - id: WP-984
   name: Membership, re-attachment, registrations and the cluster operator surface
