@@ -95,10 +95,6 @@ fn every_sample_renders_its_unchanged_versioned_line() {
             "riffdb-bootstrap-custody-work-v1\tresult=1\telapsed_us=2\tinitial_rows=3\tcontinued_rows=4",
         ),
         (
-            StorageEvidence::FollowerAckWork([1, 2, 3, 4, 5, 6, 7]),
-            "riffdb-follower-ack-work-v1\tphase=1\tresult=2\toff_gate_us=3\twriter_wait_us=4\tgate_held_us=5\tinitial_rows=6\tcontinued_rows=7",
-        ),
-        (
             StorageEvidence::SourceBytesV1([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]),
             "riffdb-retention-source-bytes-v1\troot=1\tincarnation=2\tresume=3\tceiling=4\trows=5\tcanonical_receipt_bytes=6\tkey_bytes=7\tcapture_age_us=8\tcollection_us=9\tpages=10",
         ),

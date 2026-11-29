@@ -23,9 +23,6 @@ pub enum StorageEvidence {
     /// `riffdb-bootstrap-custody-work-v1`: result, elapsed µs, initial rows,
     /// continued rows.
     BootstrapCustodyWork([u64; 4]),
-    /// `riffdb-follower-ack-work-v1`: phase, result, off-gate µs, writer wait
-    /// µs, gate-held µs, initial rows, continued rows.
-    FollowerAckWork([u64; 7]),
     /// `riffdb-retention-source-bytes-v1`, in line order.
     SourceBytesV1([u64; 10]),
     /// `riffdb-retention-source-bytes-v2`, in line order.
@@ -56,19 +53,6 @@ impl StorageEvidence {
                     "riffdb-bootstrap-custody-work-v1\tresult={result}\telapsed_us={elapsed_us}\tinitial_rows={initial_rows}\tcontinued_rows={continued_rows}"
                 )
             }
-            Self::FollowerAckWork(
-                [
-                    phase,
-                    result,
-                    off_gate_us,
-                    writer_wait_us,
-                    gate_held_us,
-                    initial_rows,
-                    continued_rows,
-                ],
-            ) => format!(
-                "riffdb-follower-ack-work-v1\tphase={phase}\tresult={result}\toff_gate_us={off_gate_us}\twriter_wait_us={writer_wait_us}\tgate_held_us={gate_held_us}\tinitial_rows={initial_rows}\tcontinued_rows={continued_rows}"
-            ),
             Self::SourceBytesV1(
                 [
                     root,

@@ -188,7 +188,6 @@ impl Ticker {
 pub(crate) fn diagnostic(sample: StorageEvidence) -> Diagnostic<'static> {
     match sample {
         StorageEvidence::BootstrapCustodyWork(values) => Diagnostic::BootstrapCustodyWork(values),
-        StorageEvidence::FollowerAckWork(values) => Diagnostic::FollowerAckWork(values),
         StorageEvidence::SourceBytesV1(values) => Diagnostic::RetentionSourceBytesV1(values),
         StorageEvidence::SourceBytesV2(values) => Diagnostic::RetentionSourceBytesV2(values),
         StorageEvidence::BackendReadProbe(values) => Diagnostic::BackendReadProbe(values),

@@ -236,7 +236,7 @@ Storage evidence lines take the same path. The storage engine never writes to
 stdout or stderr: each `riffdb-retention-logical-bytes-v1`,
 `riffdb-retention-physical-bytes-v1`, `riffdb-retention-source-bytes-v1/v2`,
 `riffdb-retention-extent-retired-v1`, their `-refusal-v1` forms,
-`riffdb-follower-ack-work-v1`, `riffdb-bootstrap-custody-work-v1` and
+`riffdb-bootstrap-custody-work-v1` and
 `riffdb-backend-read-probe-v1` sample is a fixed set of numbers queued in a
 per-database outlet of 64 samples. One process-wide drain tick, which every
 daemon runs whatever its retention, outbox or replication configuration,

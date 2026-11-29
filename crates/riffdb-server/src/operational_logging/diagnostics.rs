@@ -28,7 +28,6 @@ pub(crate) enum Diagnostic<'a> {
     // Storage evidence drained from each store's bounded outlet
     // (`ADR-0407` decision 2), one variant per versioned line.
     BootstrapCustodyWork([u64; 4]),
-    FollowerAckWork([u64; 7]),
     RetentionSourceBytesV1([u64; 10]),
     RetentionSourceBytesV2([u64; 18]),
     BackendReadProbe([u64; 2]),
@@ -69,7 +68,6 @@ impl Diagnostic<'_> {
             Self::RetentionDrain(Some([unpublished,unaccounted,oversized,transitions,bytes,unpublished_transitions,unpublished_bytes,sequence_matches,administration_matches,hash_matches,frames])) => format!("riffdb-retention-source-drain-v1\tavailable=1\tunpublished={unpublished}\tunaccounted={unaccounted}\toversized={oversized}\tsuffix_transitions={transitions}\tsuffix_bytes={bytes}\tunpublished_transitions={unpublished_transitions}\tunpublished_bytes={unpublished_bytes}\tsequence_matches={sequence_matches}\tadministration_matches={administration_matches}\thash_matches={hash_matches}\tsuffix_frames={frames}"),
             Self::PromotionRetryReady => "riffdb-promotion-retry-ready-v1".to_owned(),
             Self::BootstrapCustodyWork(values) => StorageEvidence::BootstrapCustodyWork(*values).render_line(),
-            Self::FollowerAckWork(values) => StorageEvidence::FollowerAckWork(*values).render_line(),
             Self::RetentionSourceBytesV1(values) => StorageEvidence::SourceBytesV1(*values).render_line(),
             Self::RetentionSourceBytesV2(values) => StorageEvidence::SourceBytesV2(*values).render_line(),
             Self::BackendReadProbe(values) => StorageEvidence::BackendReadProbe(*values).render_line(),

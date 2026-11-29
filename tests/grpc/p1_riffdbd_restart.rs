@@ -71,9 +71,8 @@ const MAX_RETAINED_STDERR_LINES: usize = 256;
 const MAX_STORAGE_EVIDENCE_LINES: usize = 1_024;
 /// Every storage evidence family (`ADR-0407` decision 2). Each also matches
 /// the JSON record that carries the line as its evidence.
-const STORAGE_EVIDENCE_FAMILIES: [&str; 8] = [
+const STORAGE_EVIDENCE_FAMILIES: [&str; 7] = [
     "riffdb-bootstrap-custody-work-",
-    "riffdb-follower-ack-work-",
     "riffdb-retention-source-bytes-",
     "riffdb-backend-read-probe-",
     "riffdb-retention-extent-retired-",
