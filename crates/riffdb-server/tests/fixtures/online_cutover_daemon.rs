@@ -75,8 +75,37 @@ fn main() -> std::process::ExitCode {
             })
             .unwrap_or_default();
         let occurrences = Mutex::new(std::collections::BTreeMap::<String, u32>::new());
+        // With `RIFFDB_CUTOVER_EDGE_LOG=<file>`, every point is appended as
+        // `<point> <unix micros>` for the write-park measurement (`CQA-009`),
+        // with the readiness lag's sequences and bytes after it.
+        let edge_log = std::env::var_os("RIFFDB_CUTOVER_EDGE_LOG").map(|path| {
+            Mutex::new(
+                fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .expect("open the edge log"),
+            )
+        });
 
         assert!(install_online_cutover_probe(move |point, gate| {
+            if let Some(log) = &edge_log {
+                use std::io::Write as _;
+                let micros = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock after the epoch")
+                    .as_micros();
+                let line = match point {
+                    Point::ReadinessLag { sequences, bytes } => {
+                        format!("ReadinessLag {micros} {sequences} {bytes}\n")
+                    }
+                    other => format!("{other:?} {micros}\n"),
+                };
+                let mut file = log.lock().expect("edge log lock");
+                file.write_all(line.as_bytes())
+                    .expect("append the edge log");
+                file.flush().expect("flush the edge log");
+            }
             match point {
                 Point::BeforeHoldBegin => {
                     if hold_slow_permit_once
@@ -166,6 +195,11 @@ fn main() -> std::process::ExitCode {
                             Duration::from_secs(120),
                         );
                     }
+                }
+                // Logged above, never held.
+                Point::ReadinessLag { .. } => {}
+                Point::SuccessorReleased => {
+                    write_marker(&dir, "reached.SuccessorReleased");
                 }
                 Point::BeforeStartupReconcile => {
                     if park_startup_reconcile {

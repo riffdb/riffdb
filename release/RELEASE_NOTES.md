@@ -483,6 +483,14 @@ are not part of the `v0.2.5` artifacts.
   online migration on a quorum-acknowledgement primary with registered
   followers stays in `CatchingUp`, and the predecessor keeps serving. See
   `docs/contracts/MIGRATIONS.md`.
+- **Quorum cutover readiness and proposal deadline are measured (ADR-0380).**
+  A follower counts as stage-ready only while it trails the head by at most
+  256 changelog transactions and 8 MiB of frames. The swap budget is 1,550 ms,
+  so the proposal deadline is 1,450 ms, capped by `quorum_ack_timeout_ms`.
+  The values come from `release/evidence/wp-958/cutover-write-park.json`, and
+  `scripts/check-cutover-write-park-evidence` keeps the compiled values equal
+  to them. They have been measured on one workstation so far. The two bench
+  profiles are pending.
 
 ## Product Binaries
 

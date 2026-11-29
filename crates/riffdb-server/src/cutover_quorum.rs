@@ -25,18 +25,67 @@ use riffdb_types::ContractMigrationOperationId;
 
 /// The readiness lag bound, in changelog sequences between the primary's head
 /// and the follower's acknowledged position (`ADR-0380` decision 2). Lag is
-/// measured in sequences, never wall-clock time (`REP-004`). 64 is the
-/// decision's starting point; the bench work records the measured value
+/// measured in sequences, never wall-clock time (`REP-004`). The value is
+/// derived from the committed measurement in
+/// `release/evidence/wp-958/cutover-write-park.json` by the rule recorded
+/// there; `scripts/check-cutover-write-park-evidence` fails when they differ
 /// (`CQA-009`).
-pub(crate) const READINESS_LAG_BOUND_SEQUENCES: u64 = 64;
+pub(crate) const READINESS_LAG_BOUND_SEQUENCES: u64 = 256;
+
+/// The readiness lag bound in changelog frame bytes: the frames, one receipt
+/// each as the source emits them, a ready follower still has to receive from
+/// its acknowledged position (`ADR-0380` decision 2). From the committed
+/// write-park evidence, checked by `scripts/check-cutover-write-park-evidence`
+/// (`CQA-009`).
+pub(crate) const READINESS_LAG_BOUND_BYTES: u64 = 8_388_608;
+
+/// The bytes of the changelog frames, one receipt each as the source emits
+/// them, after `after` up to `head` or the end of `snapshot`, whichever comes
+/// first. `None` when they are more than `max_frames` frames or `max_bytes`
+/// bytes, or cannot be framed from `snapshot`; at most `max_frames + 1`
+/// frames are read.
+pub(crate) fn lag_frame_bytes(
+    snapshot: &dyn riffdb_storage_api::PublishedDurableSnapshot,
+    lineage: riffdb_storage_api::ChangelogLineageV3,
+    after: ChangelogHistoryPointV3,
+    head: ChangelogHistoryPointV3,
+    max_frames: u64,
+    max_bytes: u64,
+) -> Option<u64> {
+    let handshake = riffdb_storage_api::ReplicationHandshakeV3::new(
+        lineage,
+        after,
+        riffdb_storage_api::ChangelogFrameV3::IDENTITY,
+        lineage.catalog_digest(),
+        riffdb_storage_api::MAX_CHANGELOG_FRAME_BYTES as u64,
+        riffdb_storage_api::MAX_STAGED_COMMANDS as u64,
+    )
+    .ok()?;
+    let mut cursor = riffdb_storage_api::ChangelogFrameCursorV3::open(snapshot, handshake).ok()?;
+    let mut frames = 0_u64;
+    let mut bytes = 0_u64;
+    while cursor.position().sequence() < head.sequence() {
+        let Some(frame) = cursor.next_frame().ok()? else {
+            break;
+        };
+        frames = frames.saturating_add(1);
+        bytes = bytes.saturating_add(u64::try_from(frame.as_bytes().len()).unwrap_or(u64::MAX));
+        if frames > max_frames || bytes > max_bytes {
+            return None;
+        }
+    }
+    Some(bytes)
+}
 
 /// How often a converged stage rechecks readiness while it keeps catching up.
 pub(crate) const READINESS_RECHECK: Duration = Duration::from_millis(200);
 
 /// The measured swap budget subtracted from the park ceiling for the
-/// proposal deadline (`ADR-0380` decision 11). Provisional until the bench
-/// work records the measured value (`CQA-009`).
-pub(crate) const PROPOSAL_SWAP_BUDGET: Duration = Duration::from_millis(1_000);
+/// proposal deadline (`ADR-0380` decision 11): hold to release of an
+/// activated swap, with margin, plus [`HELD_NOTICE_DELIVERY_BUDGET`]. From
+/// the committed write-park evidence, checked by
+/// `scripts/check-cutover-write-park-evidence` (`CQA-009`).
+pub(crate) const PROPOSAL_SWAP_BUDGET: Duration = Duration::from_millis(1_550);
 
 /// At most this many members are tracked; a full table evicts its stalest
 /// report first. Registrations are bounded far below it in practice.
@@ -352,14 +401,17 @@ impl CutoverQuorum {
     }
 
     /// Whether every counting set has its threshold of members ready for
-    /// `operation` inside the lag bound of `head` (`ADR-0380` decision 2).
-    /// Readiness is never evidence for `Held`.
+    /// `operation` inside the lag bound of `head` (`ADR-0380` decision 2):
+    /// inside the sequence bound, and, by `within_bytes`, inside the byte
+    /// bound of the frames from the member's acknowledged position. Readiness
+    /// is never evidence for `Held`.
     pub(crate) fn ready(
         &self,
         operation: ContractMigrationOperationId,
         head: ChangelogHistoryPointV3,
         epoch: u64,
         now: Instant,
+        within_bytes: &dyn Fn(ChangelogHistoryPointV3) -> bool,
     ) -> bool {
         let Some(sets) = self.counting.counting_sets() else {
             return false;
@@ -369,7 +421,9 @@ impl CutoverQuorum {
             reports
                 .iter()
                 .filter(|(hold, report)| {
-                    set.admits(hold) && Self::is_ready(report, operation, head, epoch)
+                    set.admits(hold)
+                        && Self::is_ready(report, operation, head, epoch)
+                        && within_bytes(report.acknowledged)
                 })
                 .count()
                 >= activation_threshold(self.policy.k, set.size)

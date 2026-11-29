@@ -60,6 +60,20 @@ pub enum OnlineCutoverTestPoint {
     /// acknowledgements admitted before the freeze, before `P` is read. No
     /// gate.
     FreezeDrainingAcknowledgements,
+    /// The stage converged and is ready to propose: how far the slowest
+    /// registered follower's acknowledged position trails the head, in
+    /// changelog sequences and in the bytes of the frames between them
+    /// (`u64::MAX` beyond 4,096 frames or 256 MiB). Reported only with a
+    /// registered follower. No gate.
+    ReadinessLag {
+        /// Changelog sequences from the acknowledged position to the head.
+        sequences: u64,
+        /// Bytes of the frames between them.
+        bytes: u64,
+    },
+    /// The successor's routes are installed and the parked callers released:
+    /// the end of the swap. No gate.
+    SuccessorReleased,
 }
 
 type Probe = dyn Fn(OnlineCutoverTestPoint, Option<&Arc<CutoverHoldGate>>) + Send + Sync;

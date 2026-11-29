@@ -379,6 +379,10 @@ mod proposal_driver;
 #[path = "online_cutover_quorum_proposal.rs"]
 mod quorum_proposal;
 
+#[cfg(feature = "test-fixtures")]
+#[path = "online_cutover_write_park.rs"]
+mod write_park;
+
 static NEXT_REQ_SEQ: AtomicU64 = AtomicU64::new(100);
 
 fn next_request_id() -> Vec<u8> {

@@ -1,0 +1,362 @@
+#!/usr/bin/env python3
+# req: CQA-009
+"""Write-park and swap evidence for the contract cutover proposal (ADR-0380).
+
+ADR-0380 decision 2 measures the readiness lag bound (sequences and frame
+bytes) and decision 11 the swap budget; the proposal deadline is the park
+ceiling less the swap budget. This script owns both halves:
+
+  --check (default)  Validates the committed evidence: its schema, that every
+                     measured run parked writes without a failure and inside
+                     the park ceiling, that the bounds follow from the
+                     measurements by the stated rule, and that the constants
+                     the server compiles (crates/riffdb-server/src/
+                     cutover_quorum.rs) are exactly those bounds. Cheap; CI
+                     runs it.
+  --measure          Opt-in. Runs the ignored real-daemon measurement
+                     (tests/storage_recovery/online_cutover_write_park.rs),
+                     one primary and one attached follower under continuous
+                     Group-durability writes, repeated cutovers under local
+                     acknowledgement, and prints the evidence for this host's
+                     profile. With --write it replaces that profile in the
+                     committed evidence and recomputes the bounds; it never
+                     edits the server constants.
+
+The evidence records machines by specification only (CPU model, logical CPU
+count, memory), never a host name, address or path.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent
+EVIDENCE = ROOT / "release/evidence/wp-958/cutover-write-park.json"
+CONSTANTS = ROOT / "crates/riffdb-server/src/cutover_quorum.rs"
+STORAGE_API = ROOT / "crates/riffdb-storage-api/src"
+SCHEMA = "riffdb.cutover-write-park-evidence.v1"
+# The bounds rule: the largest value measured on any profile, times the
+# margin, rounded up to the step, and never below the floor.
+MARGIN = 2
+SEQUENCE_STEP = 16
+SEQUENCE_FLOOR = 32
+BYTE_STEP = 1024 * 1024
+# Never below decision 2's starting point: one large transaction a follower
+# has not acknowledged yet must not keep it out of readiness on its own.
+BYTE_FLOOR = 8 * 1024 * 1024
+SWAP_STEP_MS = 50
+MAX_RUNS = 32
+MAX_PARKED = 4096
+SAFE_TEXT = re.compile(r"^[A-Za-z0-9 .,()@+\-_]{1,96}$")
+RUN_FIELDS = (
+    "run",
+    "writers",
+    "writes",
+    "failed_writes",
+    "hold_windows",
+    "swap_us",
+    "hold_to_proposal_us",
+    "proposal_to_activating_us",
+    "activating_to_commit_us",
+    "commit_to_rename_us",
+    "rename_to_release_us",
+    "readiness_lag_sequences",
+    "readiness_lag_bytes",
+)
+
+
+def refuse(message: str) -> None:
+    print(f"cutover_write_park_evidence_invalid: {message}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def integer(value: Any, label: str) -> int:
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        refuse(f"{label} is not a nonnegative integer")
+    return value
+
+
+def safe_text(value: Any, label: str) -> str:
+    if not isinstance(value, str) or not SAFE_TEXT.match(value):
+        refuse(f"{label} is not a short specification string")
+    return value
+
+
+def round_up(value: int, step: int) -> int:
+    return max(step, math.ceil(value / step) * step)
+
+
+def percentile(sorted_values: list[int], fraction: float) -> int:
+    if not sorted_values:
+        return 0
+    index = min(len(sorted_values) - 1, math.ceil(fraction * len(sorted_values)) - 1)
+    return sorted_values[max(0, index)]
+
+
+def park_ceiling_ms() -> int:
+    for path in sorted(STORAGE_API.rglob("*.rs")):
+        match = re.search(
+            r"pub const CUTOVER_HOLD_MAX_DURATION_MS: u64 = ([0-9_]+);", path.read_text()
+        )
+        if match:
+            return int(match.group(1).replace("_", ""))
+    refuse("CUTOVER_HOLD_MAX_DURATION_MS is not declared")
+    raise AssertionError
+
+
+def compiled_bounds() -> dict[str, int]:
+    text = CONSTANTS.read_text()
+    patterns = {
+        "readiness_lag_sequences": r"pub\(crate\) const READINESS_LAG_BOUND_SEQUENCES: u64 = ([0-9_]+);",
+        "readiness_lag_bytes": r"pub\(crate\) const READINESS_LAG_BOUND_BYTES: u64 = ([0-9_]+);",
+        "swap_budget_ms": r"pub\(crate\) const PROPOSAL_SWAP_BUDGET: Duration = Duration::from_millis\(([0-9_]+)\);",
+    }
+    bounds = {}
+    for name, pattern in patterns.items():
+        match = re.search(pattern, text)
+        if not match:
+            refuse(f"{CONSTANTS.relative_to(ROOT)} does not declare {name} as a literal")
+        bounds[name] = int(match.group(1).replace("_", ""))
+    return bounds
+
+
+def held_notice_budget_ms() -> int:
+    match = re.search(
+        r"pub\(crate\) const HELD_NOTICE_DELIVERY_BUDGET: Duration = Duration::from_millis\(([0-9_]+)\);",
+        CONSTANTS.read_text(),
+    )
+    if not match:
+        refuse("HELD_NOTICE_DELIVERY_BUDGET is not declared as a literal")
+    return int(match.group(1).replace("_", ""))
+
+
+def derive_bounds(profiles: list[dict[str, Any]], ceiling_ms: int) -> dict[str, Any]:
+    sequences = max(p["readiness_lag"]["sequences_max"] for p in profiles)
+    lag_bytes = max(p["readiness_lag"]["bytes_max"] for p in profiles)
+    swap_us = max(p["swap_us"]["max"] for p in profiles)
+    held_notice_ms = held_notice_budget_ms()
+    # A local-acknowledgement swap sends no held notice; a quorum swap waits
+    # up to the delivery budget for it, so the budget adds that wait.
+    swap_budget_ms = (
+        round_up(math.ceil(MARGIN * swap_us / 1000), SWAP_STEP_MS) + held_notice_ms
+    )
+    if swap_budget_ms >= ceiling_ms:
+        refuse(f"the swap budget {swap_budget_ms} ms leaves no proposal deadline")
+    return {
+        "rule": (
+            f"largest measured value on any profile times {MARGIN}, rounded up to "
+            f"{SEQUENCE_STEP} sequences, {BYTE_STEP} bytes or {SWAP_STEP_MS} ms, "
+            f"at least {SEQUENCE_FLOOR} sequences and {BYTE_FLOOR} bytes; the swap "
+            f"budget adds the {held_notice_ms} ms held-notice delivery budget"
+        ),
+        "held_notice_delivery_ms": held_notice_ms,
+        "margin": MARGIN,
+        "readiness_lag_sequences": max(SEQUENCE_FLOOR, round_up(MARGIN * sequences, SEQUENCE_STEP)),
+        "readiness_lag_bytes": max(BYTE_FLOOR, round_up(MARGIN * lag_bytes, BYTE_STEP)),
+        "swap_budget_ms": swap_budget_ms,
+        "park_ceiling_ms": ceiling_ms,
+        "proposal_deadline_ms": ceiling_ms - swap_budget_ms,
+    }
+
+
+def summarize(runs: list[dict[str, Any]], ceiling_ms: int) -> dict[str, Any]:
+    parked = sorted(v for run in runs for v in run["parked_write_us"])
+    swaps = sorted(run["swap_us"] for run in runs)
+    return {
+        "parked_writes": {
+            "count": len(parked),
+            "failed": sum(run["failed_writes"] for run in runs),
+            "p50_us": percentile(parked, 0.50),
+            "p99_us": percentile(parked, 0.99),
+            "max_us": parked[-1] if parked else 0,
+        },
+        "swap_us": {"p50": percentile(swaps, 0.50), "max": swaps[-1]},
+        "readiness_lag": {
+            "sequences_max": max(run["readiness_lag_sequences"] for run in runs),
+            "bytes_max": max(run["readiness_lag_bytes"] for run in runs),
+        },
+        "park_ceiling_ms": ceiling_ms,
+    }
+
+
+def validate_run(run: Any, label: str, ceiling_ms: int) -> dict[str, Any]:
+    if not isinstance(run, dict):
+        refuse(f"{label} is not an object")
+    for field in RUN_FIELDS:
+        integer(run.get(field), f"{label}.{field}")
+    parked = run.get("parked_write_us")
+    if not isinstance(parked, list) or len(parked) > MAX_PARKED:
+        refuse(f"{label}.parked_write_us is not a bounded list")
+    for index, value in enumerate(parked):
+        integer(value, f"{label}.parked_write_us[{index}]")
+    if run["failed_writes"] != 0:
+        refuse(f"{label} failed {run['failed_writes']} writes (CQA-004)")
+    if run["hold_windows"] < 1:
+        refuse(f"{label} held no writes")
+    if run["readiness_lag_bytes"] >= 2**63:
+        refuse(f"{label} readiness lag was beyond the measured range")
+    if any(value >= ceiling_ms * 1000 for value in parked):
+        refuse(f"{label} parked a write beyond the {ceiling_ms} ms park ceiling")
+    phases = sum(
+        run[field]
+        for field in (
+            "hold_to_proposal_us",
+            "proposal_to_activating_us",
+            "activating_to_commit_us",
+            "commit_to_rename_us",
+            "rename_to_release_us",
+        )
+    )
+    if phases != run["swap_us"]:
+        refuse(f"{label} phases do not add up to the swap")
+    return run
+
+
+def validate(evidence: Any) -> None:
+    if not isinstance(evidence, dict) or evidence.get("schema") != SCHEMA:
+        refuse(f"schema is not {SCHEMA}")
+    if evidence.get("requirement") != "CQA-009":
+        refuse("requirement is not CQA-009")
+    ceiling_ms = park_ceiling_ms()
+    profiles = evidence.get("profiles")
+    if not isinstance(profiles, list) or not profiles:
+        refuse("no measured profile")
+    names = set()
+    for index, profile in enumerate(profiles):
+        label = f"profiles[{index}]"
+        if not isinstance(profile, dict):
+            refuse(f"{label} is not an object")
+        name = safe_text(profile.get("profile"), f"{label}.profile")
+        if name in names:
+            refuse(f"profile {name} appears twice")
+        names.add(name)
+        machine = profile.get("machine")
+        if not isinstance(machine, dict):
+            refuse(f"{label}.machine is not an object")
+        safe_text(machine.get("cpu_model"), f"{label}.machine.cpu_model")
+        integer(machine.get("logical_cpus"), f"{label}.machine.logical_cpus")
+        integer(machine.get("memory_gib"), f"{label}.machine.memory_gib")
+        safe_text(machine.get("storage"), f"{label}.machine.storage")
+        if profile.get("durability") != "Group" or profile.get("acknowledgement") != "local":
+            refuse(f"{label} is not production-default Group durability under local acknowledgement")
+        runs = profile.get("runs")
+        if not isinstance(runs, list) or not 1 <= len(runs) <= MAX_RUNS:
+            refuse(f"{label}.runs is not 1 to {MAX_RUNS} runs")
+        for run_index, run in enumerate(runs):
+            validate_run(run, f"{label}.runs[{run_index}]", ceiling_ms)
+        if profile.get("summary") != summarize(runs, ceiling_ms):
+            refuse(f"{label}.summary does not follow from its runs")
+    summaries = [profile["summary"] for profile in profiles]
+    bounds = derive_bounds(summaries, ceiling_ms)
+    if evidence.get("bounds") != bounds:
+        refuse("bounds do not follow from the measurements by the stated rule")
+    compiled = compiled_bounds()
+    for name, value in compiled.items():
+        if bounds[name] != value:
+            refuse(
+                f"the server compiles {name} = {value}, the evidence derives {bounds[name]}"
+            )
+    pending = evidence.get("pending_profiles")
+    if not isinstance(pending, list):
+        refuse("pending_profiles is not a list")
+    for index, value in enumerate(pending):
+        safe_text(value, f"pending_profiles[{index}]")
+
+
+def machine_spec() -> dict[str, Any]:
+    cpu_model = "unknown"
+    for line in Path("/proc/cpuinfo").read_text().splitlines():
+        if line.startswith("model name"):
+            cpu_model = re.sub(r"[^A-Za-z0-9 .,()@+\-_]", "", line.split(":", 1)[1]).strip()
+            break
+    memory_kib = 0
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        if line.startswith("MemTotal:"):
+            memory_kib = int(line.split()[1])
+    return {
+        "cpu_model": cpu_model[:96],
+        "logical_cpus": os.cpu_count() or 0,
+        "memory_gib": round(memory_kib / (1024 * 1024)),
+    }
+
+
+def measure(runs: int, writers: int, profile: str, storage: str) -> dict[str, Any]:
+    if not 1 <= runs <= MAX_RUNS:
+        refuse(f"--runs must be 1 to {MAX_RUNS}")
+    with tempfile.TemporaryDirectory(prefix="write-park-") as scratch:
+        out = Path(scratch) / "runs.jsonl"
+        env = dict(os.environ)
+        env["RIFFDB_WRITE_PARK_OUT"] = str(out)
+        env["RIFFDB_WRITE_PARK_RUNS"] = str(runs)
+        env["RIFFDB_WRITE_PARK_WRITERS"] = str(writers)
+        command = [
+            "cargo", "test", "-p", "riffdb-server", "--features", "test-fixtures",
+            "--test", "online_migration_cutover_matrix", "--",
+            "--ignored", "--exact", "write_park::measure_cutover_write_park_and_swap",
+            "--test-threads", "1",
+        ]
+        result = subprocess.run(command, cwd=ROOT, env=env, check=False)
+        if result.returncode != 0:
+            refuse("the measurement failed")
+        lines = [line for line in out.read_text().splitlines() if line.strip()]
+    ceiling_ms = park_ceiling_ms()
+    measured = [validate_run(json.loads(line), f"run {i}", ceiling_ms) for i, line in enumerate(lines)]
+    machine = machine_spec()
+    machine["storage"] = storage
+    return {
+        "profile": profile,
+        "machine": machine,
+        "durability": "Group",
+        "acknowledgement": "local",
+        "build": "test profile (debug), primary and follower daemons on one host",
+        "runs": measured,
+        "summary": summarize(measured, ceiling_ms),
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="validate the committed evidence (default)")
+    mode.add_argument("--measure", action="store_true", help="run the measurement on this host")
+    parser.add_argument("--runs", type=int, default=16)
+    parser.add_argument("--writers", type=int, default=1)
+    parser.add_argument("--profile", default="workstation")
+    parser.add_argument("--storage", default="local NVMe")
+    parser.add_argument("--write", action="store_true", help="with --measure, update the committed evidence")
+    args = parser.parse_args()
+    if not args.measure:
+        validate(json.loads(EVIDENCE.read_text()))
+        print(f"cutover write-park evidence ok: {EVIDENCE.relative_to(ROOT)}")
+        return
+    profile = measure(args.runs, args.writers, safe_text(args.profile, "--profile"), safe_text(args.storage, "--storage"))
+    if not args.write:
+        print(json.dumps(profile, indent=2))
+        return
+    evidence = json.loads(EVIDENCE.read_text()) if EVIDENCE.exists() else {
+        "schema": SCHEMA,
+        "requirement": "CQA-009",
+        "record": "ADR-0380 decisions 2 and 11",
+        "pending_profiles": [],
+        "profiles": [],
+    }
+    evidence["profiles"] = [p for p in evidence["profiles"] if p["profile"] != profile["profile"]]
+    evidence["profiles"].append(profile)
+    evidence["pending_profiles"] = [p for p in evidence["pending_profiles"] if p != profile["profile"]]
+    evidence["bounds"] = derive_bounds([p["summary"] for p in evidence["profiles"]], park_ceiling_ms())
+    EVIDENCE.parent.mkdir(parents=True, exist_ok=True)
+    EVIDENCE.write_text(json.dumps(evidence, indent=2) + "\n")
+    print(json.dumps(evidence["bounds"], indent=2))
+
+
+if __name__ == "__main__":
+    main()

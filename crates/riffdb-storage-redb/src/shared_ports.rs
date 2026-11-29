@@ -304,6 +304,15 @@ impl RedbSharedPorts {
         }
     }
 
+    /// Captures the published durable view the replication source frames
+    /// from, read-only, for sizing a follower's lag in frame bytes
+    /// (`ADR-0380` decision 2). Never the writer.
+    pub fn published_changelog_snapshot_v3(
+        &self,
+    ) -> Result<Arc<dyn riffdb_storage_api::PublishedDurableSnapshot>, StorageError> {
+        self.operational().published_changelog_snapshot_v3()
+    }
+
     /// Opens the ADR-0182 background scrub over this shared read handle: the
     /// complete exact-end walk on a pinned MVCC snapshot, holding no mutation
     /// lease while the writer stays live.

@@ -120,6 +120,7 @@ trap - EXIT INT TERM
 ./scripts/replication-acceptance --self-test
 ./scripts/check-handbook-audience --self-test
 ./scripts/check-dirty-recovery-evidence
+./scripts/check-cutover-write-park-evidence
 ./scripts/check-online-retention-interference
 ./scripts/check-online-retention-interference --summary release/evidence/wp-811/online-retention-interference.json --minimum-keep-up 0.00292
 ./scripts/check-generated

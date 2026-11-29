@@ -563,6 +563,8 @@ pub(crate) fn drive_online_migration_to_convergence(
                             .wait_retry_delay(crate::cutover_quorum::READINESS_RECHECK, cancel);
                         continue;
                     }
+                    #[cfg(feature = "test-fixtures")]
+                    observe_readiness_lag(shared_ports);
                     drop(projections);
                     drop(stage);
                     return Ok(OnlineMigrationBackgroundOutcome::ReadyForCutover(Box::new(
@@ -827,17 +829,70 @@ fn proposal_ready(
     shared_ports: &RedbSharedPorts,
     operation_id: ContractMigrationOperationId,
 ) -> bool {
+    // The snapshot is captured first, so the head read after it is at or
+    // beyond its end; a member's frames are sized up to whichever is first.
+    let Ok(snapshot) = shared_ports.published_changelog_snapshot_v3() else {
+        return false;
+    };
     shared_ports
         .observe_replication_source_progress_for_voters_v3(None)
         .is_ok_and(|progress| {
             let history = progress.history();
+            let within_bytes = |after| {
+                crate::cutover_quorum::lag_frame_bytes(
+                    snapshot.as_ref(),
+                    history.lineage(),
+                    after,
+                    history.tail(),
+                    crate::cutover_quorum::READINESS_LAG_BOUND_SEQUENCES,
+                    crate::cutover_quorum::READINESS_LAG_BOUND_BYTES,
+                )
+                .is_some()
+            };
             quorum.ready(
                 operation_id,
                 history.tail(),
                 history.lineage().leadership_epoch().get(),
                 Instant::now(),
+                &within_bytes,
             )
         })
+}
+
+/// Fixture-only: reports how far the slowest registered follower's
+/// acknowledged position trails the head when the stage is ready to
+/// propose, in sequences and frame bytes, for the readiness bound's
+/// measurement (`CQA-009`). Nothing when no follower is registered.
+#[cfg(feature = "test-fixtures")]
+fn observe_readiness_lag(shared_ports: &RedbSharedPorts) {
+    let Ok(snapshot) = shared_ports.published_changelog_snapshot_v3() else {
+        return;
+    };
+    let Ok(progress) = shared_ports.observe_replication_source_progress_for_voters_v3(None) else {
+        return;
+    };
+    let Some(oldest) = progress.oldest_acknowledged() else {
+        return;
+    };
+    let history = progress.history();
+    let sequences = history
+        .tail()
+        .sequence()
+        .get()
+        .saturating_sub(oldest.sequence().get());
+    let bytes = crate::cutover_quorum::lag_frame_bytes(
+        snapshot.as_ref(),
+        history.lineage(),
+        oldest,
+        history.tail(),
+        4_096,
+        256 * 1024 * 1024,
+    )
+    .unwrap_or(u64::MAX);
+    crate::online_cutover_probe::observe(
+        crate::online_cutover_probe::OnlineCutoverTestPoint::ReadinessLag { sequences, bytes },
+        None,
+    );
 }
 
 pub(crate) fn reconstruct_online_plan(

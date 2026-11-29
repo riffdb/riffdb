@@ -88,26 +88,40 @@ fn the_activation_threshold_is_k_plus_one_or_the_whole_set() {
 fn readiness_needs_the_threshold_inside_the_lag_bound_and_is_renewed_by_each_open() {
     let quorum = table(1, any_registered(3));
     let now = Instant::now();
-    let head = point(200, 7);
-    quorum.record([1; 16], 4, point(200 - 64, 1), ready(), now);
-    assert!(!quorum.ready(operation(), head, 4, now), "one of two");
+    let any = |_: ChangelogHistoryPointV3| true;
+    let bound = READINESS_LAG_BOUND_SEQUENCES;
+    let head = point(bound + 1_000, 7);
+    quorum.record([1; 16], 4, point(1_000, 1), ready(), now);
+    assert!(!quorum.ready(operation(), head, 4, now, &any), "one of two");
     // A follower beyond the lag bound does not count.
-    quorum.record([2; 16], 4, point(200 - 65, 1), ready(), now);
-    assert!(!quorum.ready(operation(), head, 4, now), "lagging");
-    quorum.record([2; 16], 4, point(199, 1), ready(), now);
-    assert!(quorum.ready(operation(), head, 4, now));
+    quorum.record([2; 16], 4, point(999, 1), ready(), now);
+    assert!(!quorum.ready(operation(), head, 4, now, &any), "lagging");
+    quorum.record([2; 16], 4, point(bound + 999, 1), ready(), now);
+    assert!(quorum.ready(operation(), head, 4, now, &any));
+    // Nor does one whose frames to the head exceed the byte bound.
+    let within_bytes = |after: ChangelogHistoryPointV3| after.sequence().get() != 1_000;
+    assert!(
+        !quorum.ready(operation(), head, 4, now, &within_bytes),
+        "lagging in bytes"
+    );
     // Another epoch's report does not count.
-    assert!(!quorum.ready(operation(), head, 5, now));
+    assert!(!quorum.ready(operation(), head, 5, now, &any));
     // An open without the report leaves readiness.
-    quorum.record([2; 16], 4, point(199, 1), CutoverStreamReportsV1::NONE, now);
-    assert!(!quorum.ready(operation(), head, 4, now));
+    quorum.record(
+        [2; 16],
+        4,
+        point(bound + 999, 1),
+        CutoverStreamReportsV1::NONE,
+        now,
+    );
+    assert!(!quorum.ready(operation(), head, 4, now, &any));
     // A report lives for its lifetime only.
-    quorum.record([2; 16], 4, point(199, 1), ready(), now);
-    assert!(!quorum.ready(operation(), head, 4, now + Duration::from_secs(61)));
+    quorum.record([2; 16], 4, point(bound + 999, 1), ready(), now);
+    assert!(!quorum.ready(operation(), head, 4, now + Duration::from_secs(61), &any));
     // Unknown counting sets are never ready (fail closed).
     let unknown = table(1, None);
-    unknown.record([1; 16], 4, point(199, 1), ready(), now);
-    assert!(!unknown.ready(operation(), head, 4, now));
+    unknown.record([1; 16], 4, point(bound + 999, 1), ready(), now);
+    assert!(!unknown.ready(operation(), head, 4, now, &any));
 }
 
 // req: MIG-023, REP-006, CQA-003

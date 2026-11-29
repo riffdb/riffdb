@@ -827,6 +827,11 @@ pub(crate) async fn execute_single_db_online_cutover(
 
     // 7. Install the successor's routes and release the parked callers.
     cutover_route.install_and_release(next_graph.active_generation_routes());
+    #[cfg(feature = "test-fixtures")]
+    crate::online_cutover_probe::observe(
+        crate::online_cutover_probe::OnlineCutoverTestPoint::SuccessorReleased,
+        None,
+    );
     Ok((next_graph, next_routing, None))
 }
 

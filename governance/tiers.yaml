@@ -131,6 +131,12 @@ checks:           # path-triggered checks; `run` entries are executed in order; 
       crates/riffdb-query-module/**, crates/riffdb-policy/**,
       fixtures/adapters/**, scripts/downstream-adapter-check]
     run: [./scripts/downstream-adapter-check --self-test, ./scripts/downstream-adapter-check]
+  # The cutover readiness bounds and swap budget the server compiles must be
+  # the ones the committed write-park evidence derives (ADR-0380, CQA-009).
+  - when: [crates/riffdb-server/src/cutover_quorum.rs,
+      crates/riffdb-storage-api/src/online_migration_delta.rs,
+      release/evidence/wp-958/**, scripts/check-cutover-write-park-evidence]
+    run: [./scripts/check-cutover-write-park-evidence]
   - when: [crates/**]
     run: [./scripts/check-file-size-guard, ./scripts/check-panic-allowances,
       ./scripts/check-production-prints --self-test, ./scripts/check-production-prints]
