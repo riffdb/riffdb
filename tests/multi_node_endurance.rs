@@ -296,6 +296,9 @@ fn multi_node_endurance_evidence_names_slots_only() {
     ] {
         assert_eq!(classify_text(text), Some(class), "{text}");
     }
+    // A read's numeric token sequence is not a credential; a token string is.
+    assert!(scan(&serde_json::json!({"token_sequence": 12, "token": null})).is_empty());
+    assert!(!scan(&serde_json::json!({"api_token": "anything"})).is_empty());
     let scratch = ScratchDir::new("multi-node-endurance-disclosure").expect("scratch");
     let ran = run_cases(scratch.path(), Some("END-018"));
     assert!(ran >= 9, "the END-018 cases ran: {ran}");

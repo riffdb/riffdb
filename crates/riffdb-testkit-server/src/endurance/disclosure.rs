@@ -389,6 +389,10 @@ fn slot_like(text: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
+fn is_plain_number(value: &Value) -> bool {
+    matches!(value, Value::Number(_) | Value::Null | Value::Bool(_))
+}
+
 /// Every disclosure in `value`, at most [`MAX_FINDINGS`].
 #[must_use]
 pub fn scan(value: &Value) -> Vec<Finding> {
@@ -421,7 +425,11 @@ fn walk(value: &Value, path: &mut String, depth: usize, out: &mut Vec<Finding>) 
                         .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
                         .take(32),
                 );
-                if let Some(class) = classify_key(key) {
+                if let Some(class) = classify_key(key)
+                    && !(class == DisclosureClass::Credential && is_plain_number(inner))
+                {
+                    // A credential-named key holding a number or nothing (a
+                    // read's `token_sequence`) carries no credential.
                     report(out, class, path);
                 } else if let Some(class) = classify_text(key) {
                     report(out, class, path);
