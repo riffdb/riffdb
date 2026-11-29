@@ -2757,7 +2757,7 @@ messages
     5 plan_root_hash optional bytes
     6 compatibility optional .riffdb.v1.ContractCompatibilitySummary
     7 serving_floor_version optional uint64 proto3-optional oneof=_serving_floor_version
-  riffdb.v1.ContractMigrationOperation fields=17
+  riffdb.v1.ContractMigrationOperation fields=22
     1 operation_id optional bytes
     2 kind optional .riffdb.v1.ContractMigrationOperationKind
     3 contract_lineage optional string
@@ -2775,6 +2775,11 @@ messages
     15 delta_commits_applied optional uint64
     16 lag_commits optional uint64
     17 catch_up_lagging optional bool
+    18 followers_stage_ready optional uint32
+    19 followers_prepared optional uint32
+    20 followers_required optional uint32
+    21 proposal_attempts optional uint64
+    22 last_withdrawal optional .riffdb.v1.OnlineContractMigrationWithdrawal
   riffdb.v1.ContractMismatchDetails fields=1
     1 active_contract_version optional uint64
   riffdb.v1.ContractSelection fields=2
@@ -4642,7 +4647,7 @@ enums
     1 OFFLINE_MAINTENANCE_START_DISPOSITION_ACCEPTED
     2 OFFLINE_MAINTENANCE_START_DISPOSITION_ALREADY_ACCEPTED
     3 OFFLINE_MAINTENANCE_START_DISPOSITION_TERMINAL
-  riffdb.v1.OnlineContractMigrationPhase values=9
+  riffdb.v1.OnlineContractMigrationPhase values=11
     0 ONLINE_CONTRACT_MIGRATION_PHASE_UNSPECIFIED
     1 ONLINE_CONTRACT_MIGRATION_PHASE_SNAPSHOTTING
     2 ONLINE_CONTRACT_MIGRATION_PHASE_BACKFILLING
@@ -4652,6 +4657,16 @@ enums
     6 ONLINE_CONTRACT_MIGRATION_PHASE_COMPLETE
     7 ONLINE_CONTRACT_MIGRATION_PHASE_FAILED_CLOSED
     8 ONLINE_CONTRACT_MIGRATION_PHASE_ABORTED
+    9 ONLINE_CONTRACT_MIGRATION_PHASE_PROPOSED
+    10 ONLINE_CONTRACT_MIGRATION_PHASE_ACTIVATING
+  riffdb.v1.OnlineContractMigrationWithdrawal values=7
+    0 ONLINE_CONTRACT_MIGRATION_WITHDRAWAL_UNSPECIFIED
+    1 ONLINE_CONTRACT_MIGRATION_WITHDRAWAL_DEADLINE
+    2 ONLINE_CONTRACT_MIGRATION_WITHDRAWAL_PREPARE_REFUSED
+    3 ONLINE_CONTRACT_MIGRATION_WITHDRAWAL_PAUSED
+    4 ONLINE_CONTRACT_MIGRATION_WITHDRAWAL_ABORTED
+    5 ONLINE_CONTRACT_MIGRATION_WITHDRAWAL_MEMBERSHIP_CHANGE
+    6 ONLINE_CONTRACT_MIGRATION_WITHDRAWAL_RESTART
   riffdb.v1.OutboxDeliveryState values=5
     0 OUTBOX_DELIVERY_STATE_UNSPECIFIED
     1 OUTBOX_DELIVERY_STATE_PENDING

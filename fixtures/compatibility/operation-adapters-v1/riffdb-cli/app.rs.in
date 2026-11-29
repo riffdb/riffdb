@@ -4882,7 +4882,7 @@ async fn wait_for_contract_migration_completion(
         return Ok(op.clone());
     }
 
-    let mut last_sig: Option<(i32, i32, u64, u64, u64, u64, bool)> = None;
+    let mut last_sig: Option<MigrationProgressSignature> = None;
     let mut emitted_lines = 0_usize;
     let mut transient_errors = 0_usize;
     if let Some(op) = initial_operation {
@@ -4973,11 +4973,14 @@ fn is_transient_migration_poll_error(error: &ClientError) -> bool {
     )
 }
 
+/// The fields whose change prints a new progress line.
+type MigrationProgressSignature = (i32, i32, u64, u64, u64, u64, bool, u32, u32, u32, u64, i32);
+
 fn maybe_emit_migration_progress_stderr(
     output_mode: OutputMode,
     operation_id: ContractMigrationOperationId,
     op: &v1::ContractMigrationOperation,
-    last_sig: &mut Option<(i32, i32, u64, u64, u64, u64, bool)>,
+    last_sig: &mut Option<MigrationProgressSignature>,
     emitted_lines: &mut usize,
     max_lines: usize,
 ) {
@@ -4992,6 +4995,11 @@ fn maybe_emit_migration_progress_stderr(
         op.delta_commits_applied,
         op.lag_commits,
         op.catch_up_lagging,
+        op.followers_stage_ready,
+        op.followers_prepared,
+        op.followers_required,
+        op.proposal_attempts,
+        op.last_withdrawal,
     );
     if *last_sig == Some(sig) {
         return;
@@ -5014,7 +5022,41 @@ fn maybe_emit_migration_progress_stderr(
             v1::OnlineContractMigrationPhase::Complete => "complete",
             v1::OnlineContractMigrationPhase::FailedClosed => "failed_closed",
             v1::OnlineContractMigrationPhase::Aborted => "aborted",
+            v1::OnlineContractMigrationPhase::Proposed => "proposed",
+            v1::OnlineContractMigrationPhase::Activating => "activating",
         };
+        if matches!(
+            online,
+            v1::OnlineContractMigrationPhase::Proposed
+                | v1::OnlineContractMigrationPhase::Activating
+        ) || op.proposal_attempts != 0
+        {
+            let withdrawal = match v1::OnlineContractMigrationWithdrawal::try_from(
+                op.last_withdrawal,
+            ) {
+                Ok(v1::OnlineContractMigrationWithdrawal::Deadline) => " last_withdrawal=deadline",
+                Ok(v1::OnlineContractMigrationWithdrawal::PrepareRefused) => {
+                    " last_withdrawal=prepare_refused"
+                }
+                Ok(v1::OnlineContractMigrationWithdrawal::Paused) => " last_withdrawal=paused",
+                Ok(v1::OnlineContractMigrationWithdrawal::Aborted) => " last_withdrawal=aborted",
+                Ok(v1::OnlineContractMigrationWithdrawal::MembershipChange) => {
+                    " last_withdrawal=membership_change"
+                }
+                Ok(v1::OnlineContractMigrationWithdrawal::Restart) => " last_withdrawal=restart",
+                Ok(v1::OnlineContractMigrationWithdrawal::Unspecified) | Err(_) => "",
+            };
+            let _ = writeln!(
+                io::stderr(),
+                "migration {operation_id}: online_phase={online_label} proposal_attempts={} followers_stage_ready={}/{} followers_prepared={}/{}{withdrawal}",
+                op.proposal_attempts,
+                op.followers_stage_ready,
+                op.followers_required,
+                op.followers_prepared,
+                op.followers_required,
+            );
+            return;
+        }
         let lag_note = if op.catch_up_lagging {
             " [catch_up_lagging]"
         } else {
@@ -18572,6 +18614,11 @@ mod tests {
             delta_commits_applied: 0,
             lag_commits: 0,
             catch_up_lagging: false,
+            followers_stage_ready: 0,
+            followers_prepared: 0,
+            followers_required: 0,
+            proposal_attempts: 0,
+            last_withdrawal: v1::OnlineContractMigrationWithdrawal::Unspecified as i32,
         };
 
         let Ok(running) = classify_installation_migration_response(

@@ -7379,6 +7379,29 @@ pub enum OnlineContractMigrationObservationPhase {
     FailedClosed,
     /// Operator-aborted cleanly with zero disruption to live `v1` state.
     Aborted,
+    /// A quorum cutover is proposed at the predecessor tail and waits for the
+    /// followers to prepare it (`ADR-0380`).
+    Proposed,
+    /// The proposed cutover is held by the follower quorum and is being
+    /// activated (`ADR-0380`).
+    Activating,
+}
+
+/// Why the last quorum cutover proposal was withdrawn (`ADR-0380` decision 12).
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum OnlineContractMigrationWithdrawal {
+    /// The proposal was not held by its deadline.
+    Deadline,
+    /// A follower refused to prepare the composed cutover.
+    PrepareRefused,
+    /// An operator paused the migration while it was proposed.
+    Paused,
+    /// An operator aborted the migration while it was proposed.
+    Aborted,
+    /// A membership change needed the proposal withdrawn.
+    MembershipChange,
+    /// The primary restarted, or shut down gracefully, while proposed.
+    Restart,
 }
 
 /// Fixed-size live progress telemetry attached to online contract migration observations (`MIG-024`).
@@ -7396,6 +7419,16 @@ pub struct OnlineContractMigrationProgress {
     pub lag_commits: u64,
     /// Structured warning when sustained write saturation prevents delta convergence.
     pub catch_up_lagging: bool,
+    /// Counting followers whose stage is ready for a proposal (`ADR-0380` decision 17).
+    pub followers_stage_ready: u32,
+    /// Counting followers that prepared the current attempt.
+    pub followers_prepared: u32,
+    /// Followers the activation threshold requires; zero without a quorum.
+    pub followers_required: u32,
+    /// Proposal attempts made so far.
+    pub proposal_attempts: u64,
+    /// Why the last attempt was withdrawn, if one was.
+    pub last_withdrawal: Option<OnlineContractMigrationWithdrawal>,
 }
 
 /// One bounded API-neutral migration receipt observation.

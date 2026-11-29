@@ -4428,7 +4428,19 @@ fn validate_contract_migration_operation(
             || operation.changed_rows != 0
             || operation.delta_commits_applied != 0
             || operation.lag_commits != 0
-            || operation.catch_up_lagging)
+            || operation.catch_up_lagging
+            || operation.followers_stage_ready != 0
+            || operation.followers_prepared != 0
+            || operation.followers_required != 0
+            || operation.proposal_attempts != 0
+            || operation.last_withdrawal != 0)
+    {
+        return Err(PublicWireError::InconsistentFields);
+    }
+    let withdrawal = v1::OnlineContractMigrationWithdrawal::try_from(operation.last_withdrawal)
+        .map_err(|_| PublicWireError::InvalidEnum)?;
+    if withdrawal != v1::OnlineContractMigrationWithdrawal::Unspecified
+        && operation.proposal_attempts == 0
     {
         return Err(PublicWireError::InconsistentFields);
     }

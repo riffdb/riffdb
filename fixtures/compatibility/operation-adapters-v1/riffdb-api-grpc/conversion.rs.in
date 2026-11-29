@@ -65,7 +65,8 @@ use riffdb_service::{
     NormalCreateCapabilityResult, OfflineMaintenanceObservationFailure,
     OfflineMaintenanceObservationPhase, OfflineMaintenanceOperationObservation,
     OfflineMaintenanceStartDisposition, OfflineMaintenanceStartResult,
-    OnlineContractMigrationObservationPhase, OperationSchemaArtifact, OperationSchemaCatalog,
+    OnlineContractMigrationObservationPhase, OnlineContractMigrationWithdrawal,
+    OperationSchemaArtifact, OperationSchemaCatalog,
     OperationSchemaCatalogIdentity, OperationSchemaIdentity, OutboxDeliveryState,
     OutcomeResourceLocator, PageLimit, PageRequest, PauseContractMigrationRequest,
     PreBootstrapLifecycle, ProjectionFailureCode, ProjectionLifecycle, ProjectionUnavailableReason,
@@ -5439,6 +5440,11 @@ fn contract_migration_operation_to_proto(
         delta_commits_applied,
         lag_commits,
         catch_up_lagging,
+        followers_stage_ready,
+        followers_prepared,
+        followers_required,
+        proposal_attempts,
+        last_withdrawal,
     ) = match operation.online_progress() {
         None => (
             v1::OnlineContractMigrationPhase::Unspecified as i32,
@@ -5447,6 +5453,11 @@ fn contract_migration_operation_to_proto(
             0,
             0,
             false,
+            0,
+            0,
+            0,
+            0,
+            v1::OnlineContractMigrationWithdrawal::Unspecified as i32,
         ),
         Some(p) => {
             let phase = match p.online_phase {
@@ -5474,6 +5485,33 @@ fn contract_migration_operation_to_proto(
                 OnlineContractMigrationObservationPhase::Aborted => {
                     v1::OnlineContractMigrationPhase::Aborted
                 }
+                OnlineContractMigrationObservationPhase::Proposed => {
+                    v1::OnlineContractMigrationPhase::Proposed
+                }
+                OnlineContractMigrationObservationPhase::Activating => {
+                    v1::OnlineContractMigrationPhase::Activating
+                }
+            };
+            let withdrawal = match p.last_withdrawal {
+                None => v1::OnlineContractMigrationWithdrawal::Unspecified,
+                Some(OnlineContractMigrationWithdrawal::Deadline) => {
+                    v1::OnlineContractMigrationWithdrawal::Deadline
+                }
+                Some(OnlineContractMigrationWithdrawal::PrepareRefused) => {
+                    v1::OnlineContractMigrationWithdrawal::PrepareRefused
+                }
+                Some(OnlineContractMigrationWithdrawal::Paused) => {
+                    v1::OnlineContractMigrationWithdrawal::Paused
+                }
+                Some(OnlineContractMigrationWithdrawal::Aborted) => {
+                    v1::OnlineContractMigrationWithdrawal::Aborted
+                }
+                Some(OnlineContractMigrationWithdrawal::MembershipChange) => {
+                    v1::OnlineContractMigrationWithdrawal::MembershipChange
+                }
+                Some(OnlineContractMigrationWithdrawal::Restart) => {
+                    v1::OnlineContractMigrationWithdrawal::Restart
+                }
             };
             (
                 phase as i32,
@@ -5482,6 +5520,11 @@ fn contract_migration_operation_to_proto(
                 p.delta_commits_applied,
                 p.lag_commits,
                 p.catch_up_lagging,
+                p.followers_stage_ready,
+                p.followers_prepared,
+                p.followers_required,
+                p.proposal_attempts,
+                withdrawal as i32,
             )
         }
     };
@@ -5507,6 +5550,11 @@ fn contract_migration_operation_to_proto(
         delta_commits_applied,
         lag_commits,
         catch_up_lagging,
+        followers_stage_ready,
+        followers_prepared,
+        followers_required,
+        proposal_attempts,
+        last_withdrawal,
     }
 }
 
