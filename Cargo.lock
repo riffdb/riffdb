@@ -2615,6 +2615,7 @@ dependencies = [
  "riffdb-storage-redb",
  "riffdb-testkit",
  "riffdb-types",
+ "rustix",
  "serde",
  "serde_json",
  "tokio",

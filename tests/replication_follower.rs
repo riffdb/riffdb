@@ -25,6 +25,8 @@ mod exact_reads;
 mod export;
 #[path = "replication_follower/follower_maintenance.rs"]
 mod follower_maintenance;
+#[path = "replication_follower/history_oracle.rs"]
+mod history_oracle;
 #[path = "replication_follower/interrupted_restore.rs"]
 mod interrupted_restore;
 #[path = "replication_follower/keep_up.rs"]

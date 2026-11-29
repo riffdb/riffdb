@@ -671,6 +671,51 @@ harness, and a misclassified error is an injected-defect test.
 Items 1 to 6, 8, and 14 are also checked continuously over a sliding window so
 a violation stops the run within minutes.
 
+### History format and checker
+
+The recorder and checker live in `riffdb_testkit_server::history`. Each
+worker writes one JSON-lines file: a header naming the schema
+`riffdb.multi-node-endurance-history/v1`, the worker, its language, and the
+clock `linux-clock-monotonic-ns`, then one record per line in order time
+(return time for an operation). Record kinds are `write` and `read` (per-key
+appends and reads), `probe`, `fault` and `recovered`, `checkpoint` with its
+`log` chunks, `consumers`, `event_intent`, `effect`, `consumer_position`,
+`outbox`, `saga`, `conservation`, `ann`, `replication_refusal`,
+`projection_status`, `fence`, `promotion`, and `migration`. Every field is
+bounded: a line is at most 1 MiB, a name 128 bytes, a read's tail window 256
+entries, a log chunk 4,096 elements, and an unknown field is malformed.
+
+The Rust recorder is `history::recorder::Recorder`; the Go, TypeScript, and
+Python recorders are in `tests/endurance_history/recorders/`. All four read
+`CLOCK_MONOTONIC`, take the return time under the lock that orders the file,
+and refuse a record out of order. The `endurance_history` test runs each
+language's self-test and checks its times lie between two Rust clock reads.
+
+The append model makes the check linear. Elements are unique, a write's
+acknowledged outcome names its position, and a read returns its key's length
+and the window of positions ending there. The final quiescent checkpoint's
+logs, which every live node must export identically, are the one order per
+key. `check_complete` streams the files in order time once, then joins facts
+by external sort over scratch files: by idempotency key, by key and position,
+by element, by key and time, by key and commit sequence, by commit sequence,
+and by event. Memory is bounded by the sort's run size, one key's 256-entry
+ring, and one join group, never by history length. `check_continuous` keeps
+only what a sliding window (600 seconds by default) holds per key, element,
+idempotency key, and consumer effect. Anything the window cannot decide, such
+as a lost write or a replica difference, is left to the complete check.
+
+The result-class table is computed from the public error registry: a code
+whose recovery action is to resolve with the same idempotency key is
+`unknown`, every other registered code is `failed`, and a code outside the
+registry is an untyped error. The latency histogram is log-linear with 128
+sub-buckets per octave from 1 microsecond to 120 seconds (relative error
+below 1/128), keeps the exact maximum, and refuses a sample outside that
+range. Each report lists the first 64 violations, counts every one, and quotes
+up to eight lines of the first violation's records as its counterexample.
+
+Items 11 and 15 are judged by the campaign validator from conversion and
+resource observations, not from the client history.
+
 ## Classification and evidence
 
 Proposed schemas: `riffdb.multi-node-endurance-manifest/v1`, `-catalog/v1`,
@@ -874,7 +919,9 @@ per-machine host-validity script; the TicketDesk lifecycle load probe, window
 accounting, and successor-contract generator; the real-daemon process
 controller in the server testkit; the replication relay used by the follower
 tests and the TLS-severing relay used by driver conformance; the process-cut
-conventions of the storage recovery tests.
+conventions of the storage recovery tests; the history recorders in four
+languages and the checker, with injected-defect tests and a clean recorded
+two-node history (`riffdb_testkit_server::history`).
 
 Not reusable as is: the simulator models storage only, with no network or
 replication, so it contributes seeded schedules and nothing else here. The
@@ -883,7 +930,6 @@ stop.
 
 To build: multi-machine orchestration, phase deadlines, teardown, ledger, and
 role tracking; a per-link relay that severs, delays, and forms non-transitive
-partitions; the device-mapper storage stall and the clock step; the history
-recorder in four languages and the checker, with injected-defect tests; the
+partitions; the device-mapper storage stall and the clock step; the
 pre-phase 0.2.5 driver; the `orderdesk` application and the TicketDesk
 additions; the scenario catalog and set; the receipt and its validator.
