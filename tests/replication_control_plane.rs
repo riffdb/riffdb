@@ -20,6 +20,8 @@
 
 #[path = "replication_control_plane/failover.rs"]
 mod failover;
+#[path = "replication_control_plane/fences.rs"]
+mod fences;
 #[allow(dead_code)]
 #[path = "replication_follower/oracle.rs"]
 mod oracle;

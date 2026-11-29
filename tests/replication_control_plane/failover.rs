@@ -12,18 +12,18 @@ use riffdb_storage_api::{
 };
 
 /// The followers' registration holds, by node id.
-const HOLDS: [[u8; 16]; 2] = [[0x02; 16], [0x03; 16]];
+pub(super) const HOLDS: [[u8; 16]; 2] = [[0x02; 16], [0x03; 16]];
 /// Each node's fixture name, by node id.
 const NAMES: [&str; 3] = ["primary", "follower", "peer"];
 
-fn name(id: u64) -> &'static str {
+pub(super) fn name(id: u64) -> &'static str {
     NAMES[usize::try_from(id - 1).unwrap()]
 }
 
 /// Three voters of one control group over one database.
 pub(super) struct Voters {
     pub(super) fixture: Fixture,
-    certificates: Certificates,
+    pub(super) certificates: Certificates,
     ports: [ExtraPort; 3],
     pub(super) lineage: ChangelogLineageV3,
     pub(super) admin: riffdb_client_rust::CallMetadata,
@@ -36,7 +36,7 @@ pub(super) struct Voters {
 }
 
 impl Voters {
-    fn cluster(&self, id: u64) -> u16 {
+    pub(super) fn cluster(&self, id: u64) -> u16 {
         self.ports[usize::try_from(id - 1).unwrap()].port()
     }
 
@@ -204,10 +204,22 @@ impl Voters {
         environment: &[(&str, &str)],
         deadline: Instant,
     ) {
+        self.form_each(seed, [environment, environment], deadline)
+            .await;
+    }
+
+    /// As [`Self::form_with`], starting nodes 2 and 3 with their own
+    /// environments, in that order.
+    pub(super) async fn form_each(
+        &mut self,
+        seed: &[(&str, &str)],
+        followers: [&[(&str, &str)]; 2],
+        deadline: Instant,
+    ) {
         self.start(1, seed);
         expect_line(self.node(1), "riffdbd-ready-v1\t", deadline);
-        self.start(2, environment);
-        self.start(3, environment);
+        self.start(2, followers[0]);
+        self.start(3, followers[1]);
         // Each joiner's plane starts before the seed can promote it.
         for id in [2, 3] {
             expect_line(
@@ -245,13 +257,13 @@ impl Voters {
 }
 
 /// What one survivor printed or did within a slice.
-enum Seen {
+pub(super) enum Seen {
     Line(String),
     Quiet,
     Exited,
 }
 
-fn seen(process: &ChildProcessController, slice: Duration) -> Seen {
+pub(super) fn seen(process: &ChildProcessController, slice: Duration) -> Seen {
     match process.wait_for_readiness("riffdb", slice) {
         Ok(line) => Seen::Line(line),
         Err(ChildProcessError::UnexpectedReadiness | ChildProcessError::ReadinessTimeout) => {
@@ -310,7 +322,7 @@ pub(super) fn await_designee(
 
 /// One write of `probe` released by node `id` (retried while its outcome
 /// is unknown or the node unavailable): its result.
-async fn released_on(
+pub(super) async fn released_on(
     voters: &Voters,
     id: u64,
     probe: u8,
@@ -365,7 +377,7 @@ async fn released_on(
 /// The designee's store after it stopped: exactly one Promotion
 /// transaction, a valid store at `epoch` with a new incarnation, and a
 /// record whose evidence holds both survivors' reports and RPO 0.
-fn assert_promoted_once(voters: &Voters, designee: u64) -> ChangelogLineageV3 {
+pub(super) fn assert_promoted_once(voters: &Voters, designee: u64) -> ChangelogLineageV3 {
     let fixture = &voters.fixture;
     let owner = riffdb_storage_redb::RedbMaintenanceStorage::open_for_promotion_recovery(
         fixture.database(name(designee)),
@@ -1170,14 +1182,14 @@ async fn a_continued_primary_writes_after_a_leadership_blip_without_reattaching_
 
 /// A retained receipt: its sequence, attribution and, for an epoch step,
 /// (from-epoch, to-epoch).
-type RetainedReceipt = (
+pub(super) type RetainedReceipt = (
     u64,
     riffdb_storage_api::ChangelogAttributionV3,
     Option<(u64, u64)>,
 );
 
 /// Every receipt retained in the stopped store at `path`, in order.
-fn retained_receipts(path: &std::path::Path) -> Vec<RetainedReceipt> {
+pub(super) fn retained_receipts(path: &std::path::Path) -> Vec<RetainedReceipt> {
     use riffdb_storage_api::{ChangelogAttributionV3, OwnedSnapshotReader as _};
     let ports = open_primary(path);
     let pin = ports

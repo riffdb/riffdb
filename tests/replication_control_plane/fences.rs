@@ -1,0 +1,451 @@
+//! The vote and durability fences over real daemons (ADR-0387 decision 6a,
+//! annex 4.1; ADR-0405 decision 6): a frame delivered after a member's vote
+//! moved above its epoch is refused and acknowledged by no one; a role change
+//! rebinds the plane's frontier source and epoch stepper to the new graph;
+//! a follower's reports and acknowledgements read its durable received
+//! frontier while its read publication trails; and a designee completed by
+//! restart recovery restarts as the primary. Each hold is a file the test
+//! creates and removes, and each daemon reports when the hold takes effect.
+
+use super::failover::{
+    Seen, Voters, assert_promoted_once, await_designee, name, released_on, retained_receipts, seen,
+};
+use super::*;
+
+/// Whether the role state at `path` records the `Primary` role.
+fn records_primary(path: &std::path::Path) -> Option<String> {
+    let recorded: String = std::fs::read_to_string(path)
+        .ok()?
+        .split_whitespace()
+        .collect();
+    recorded
+        .contains("\"role\":\"primary\"")
+        .then_some(recorded)
+}
+
+/// The path of the hold file `file` under the fixture root, as text.
+fn hold_path(voters: &Voters, file: &str) -> (PathBuf, String) {
+    let path = voters.fixture.root().join(file);
+    let text = path.to_str().unwrap().to_owned();
+    (path, text)
+}
+
+/// The number after the last tab of an observation `line`.
+fn last_number(line: &str) -> u64 {
+    line.rsplit('\t').next().unwrap().parse().unwrap()
+}
+
+/// Node `id`'s application frontier as its own Stats report it: what its
+/// published reads have applied.
+async fn applied_on(voters: &Voters, id: u64) -> Option<u64> {
+    let mut client = voters.fixture.client(name(id)).await;
+    let stats = client
+        .stats(
+            v1::StatsRequest {
+                request_id: fresh_request_id(),
+            },
+            &voters.admin,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("node {id} stats: {error:?}"));
+    match stats
+        .replication
+        .and_then(|replication| replication.applied_frontier)
+        .and_then(|frontier| frontier.application)
+        .and_then(|position| position.position)
+    {
+        Some(v1::frontier_position::Position::AppliedThrough(through)) => Some(through),
+        _ => None,
+    }
+}
+
+/// Node `id`'s frontier report, asked by member 1 under its own leaf and
+/// the replication credential; retried while the node does not answer one.
+async fn report_of(
+    voters: &Voters,
+    id: u64,
+    deadline: Instant,
+) -> riffdb_proto::control::v1::ControlFrontierReportV1 {
+    let token = std::fs::read_to_string(voters.fixture.root().join("replication.token")).unwrap();
+    loop {
+        assert!(Instant::now() < deadline, "node {id} never reported");
+        if let Outcome::Answered(control_frontier_report_response_v1::Result::Report(report)) =
+            frontier_report(
+                &voters.certificates,
+                id,
+                voters.cluster(id),
+                Some(&voters.certificates.nodes[0]),
+                Some(token.trim()),
+                1,
+                id,
+            )
+            .await
+        {
+            return report;
+        }
+        // Each request is one bounded round trip; a refusal is asked again.
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Reads `process`'s lines until one starts with `wanted`, returning it.
+fn line_of(process: &ChildProcessController, wanted: &str, deadline: Instant) -> String {
+    expect_line(process, &format!("{OBSERVED}\t{wanted}"), deadline)
+}
+
+/// ADR-0387 decision 6a and annex 4.1 (CPC-006, REP-003): node 2's stream
+/// from the primary is held with a frame of epoch e in hand, not yet
+/// durable, while the primary's control traffic is cut both ways. The
+/// survivors elect a new leader and node 2's vote moves above e; node 3,
+/// which acknowledged the frame, is designated. Released only then, the
+/// late frame is refused by node 2: it applies nothing of it, and the
+/// primary records no acknowledgement of it from node 2.
+// req: CPC-006, REP-003
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_refuses_a_frame_delivered_after_its_vote_and_acknowledges_none() {
+    let deadline = Instant::now() + 6 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare(50).await;
+    let (stream, stream_text) = hold_path(&voters, "stream.hold");
+    let (cut, cut_text) = hold_path(&voters, "control.cut");
+    voters
+        .form_each(
+            &[("RIFFDB_TEST_CONTROL_CUT", cut_text.as_str())],
+            [&[("RIFFDB_TEST_STREAM_HOLD", stream_text.as_str())], &[]],
+            deadline,
+        )
+        .await;
+
+    // Node 2 holds the next frame it receives; node 3 acknowledges it, so
+    // the write is released under the quorum of one.
+    std::fs::write(&stream, b"").unwrap();
+    let late = released_on(&voters, 1, 0x7c, deadline).await;
+    assert!(!late.replayed);
+    let written = late.commit_sequence.expect("a committed write");
+    let held = last_number(&line_of(voters.node(2), "stream-held\t", deadline));
+    assert!(
+        applied_on(&voters, 2).await < Some(written),
+        "node 2 holds the frame unapplied"
+    );
+
+    // The primary is cut off; node 2 votes above the held frame's epoch.
+    std::fs::write(&cut, b"").unwrap();
+    line_of(voters.node(1), "control-cut", deadline);
+    let voted = loop {
+        let voted = last_number(&line_of(voters.node(2), "voted\t", deadline));
+        if voted > held {
+            break voted;
+        }
+    };
+    let (designee, _) = await_designee(&voters, None, deadline);
+    assert_eq!(
+        designee, 3,
+        "the holder of the released write is designated"
+    );
+
+    // The late frame reaches node 2's vote check only now.
+    std::fs::remove_file(&stream).unwrap();
+    line_of(voters.node(2), "stream-released", deadline);
+    loop {
+        assert!(Instant::now() < deadline, "node 2 never refused the frame");
+        match seen(voters.node(2), Duration::from_millis(100)) {
+            Seen::Line(line) if line.starts_with(&format!("{OBSERVED}\tframe-refused\t")) => {
+                assert_eq!(last_number(&line), held, "the held frame's epoch");
+                break;
+            }
+            Seen::Line(line) => assert!(
+                !line.starts_with("riffdbd-test-failure-v1") && !line.ends_with("\tfailed"),
+                "node 2: {line}"
+            ),
+            Seen::Exited => panic!("node 2 exited"),
+            Seen::Quiet => {}
+        }
+        assert!(
+            applied_on(&voters, 2).await < Some(written),
+            "node 2 applied a frame of epoch {held} received after its vote at {voted}"
+        );
+    }
+    assert!(applied_on(&voters, 2).await < Some(written));
+
+    for id in [2, 3, 1] {
+        voters.stop(id);
+    }
+    // Node 2's store never held the frame, and the primary recorded no
+    // acknowledgement of it from node 2: of its two followers only one,
+    // node 3, acknowledged the write.
+    let follower = super::oracle::follower(&voters.fixture.database(name(2)))
+        .durable_history()
+        .unwrap();
+    assert!(follower.tail().frontier().application().map(|s| s.get()) < Some(written));
+    let progress = open_primary(&voters.fixture.database(name(1)))
+        .shared_ports()
+        .observe_replication_source_progress_v3()
+        .unwrap();
+    let acknowledged = |k: u32| {
+        progress
+            .kth_follower_acknowledged(std::num::NonZeroU32::new(k).unwrap())
+            .and_then(|point| point.frontier().application())
+            .map(|sequence| sequence.get())
+    };
+    assert!(acknowledged(1) >= Some(written), "node 3 acknowledged it");
+    assert!(
+        acknowledged(2) < Some(written),
+        "node 2 acknowledged nothing of the late frame"
+    );
+}
+
+/// ADR-0405 decision 6 and ADR-0403 over real daemons: the primary dies and
+/// a survivor is designated by `Fork`. Its promotion replaces its follower
+/// graph by a primary graph, and the plane's frontier source and epoch
+/// stepper follow: its frontier reports carry the new incarnation at the
+/// designated epoch, and once leadership moves away and back it is continued
+/// by an epoch step written through the new graph's stepper, after which it
+/// reports the stepped epoch and releases a new write.
+// req: CPC-028, CPC-027
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fork_designees_promotion_rebinds_the_plane_to_its_primary_graph() {
+    let deadline = Instant::now() + 6 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare(51).await;
+    let transfers = [
+        hold_path(&voters, "transfer-2"),
+        hold_path(&voters, "transfer-3"),
+    ];
+    voters
+        .form_each(
+            &[],
+            [
+                &[("RIFFDB_TEST_TRANSFER", transfers[0].1.as_str())],
+                &[("RIFFDB_TEST_TRANSFER", transfers[1].1.as_str())],
+            ],
+            deadline,
+        )
+        .await;
+    let acknowledged = released_on(&voters, 1, 0x7d, deadline).await;
+    assert!(!acknowledged.replayed);
+    let before = [
+        report_of(&voters, 2, deadline).await,
+        report_of(&voters, 3, deadline).await,
+    ];
+    let old = voters.lineage.history_incarnation();
+    for report in &before {
+        assert_eq!(report.history_incarnation, old);
+    }
+    voters.kill(1);
+    let (designee, _) = await_designee(&voters, None, deadline);
+    let other = 5 - designee;
+    let index = usize::try_from(designee - 2).unwrap();
+
+    // The plane reads the promoted primary graph: the new incarnation at
+    // the designated epoch, above the follower graph's.
+    let promoted = loop {
+        let report = report_of(&voters, designee, deadline).await;
+        if report.history_incarnation != old {
+            break report;
+        }
+    };
+    assert_eq!(
+        promoted.history_incarnation,
+        old + 1,
+        "the Fork's incarnation"
+    );
+    assert!(promoted.leadership_epoch > before[index].leadership_epoch);
+    let fresh = released_on(&voters, designee, 0x7e, deadline).await;
+    assert!(!fresh.replayed, "a write at the designated epoch");
+    // The reports follow the new graph's head as it writes.
+    let written = loop {
+        let report = report_of(&voters, designee, deadline).await;
+        if report.transaction_sequence > promoted.transaction_sequence {
+            break report;
+        }
+    };
+    assert_eq!(
+        (written.history_incarnation, written.leadership_epoch),
+        (promoted.history_incarnation, promoted.leadership_epoch)
+    );
+
+    // Leadership moves to the other survivor and back: the designee is
+    // continued, stepping its epoch through the new graph's stepper.
+    std::fs::write(&transfers[index].0, other.to_string()).unwrap();
+    line_of(
+        voters.node(designee),
+        &format!("transferred\t{other}"),
+        deadline,
+    );
+    loop {
+        let line = line_of(voters.node(designee), "designation\t", deadline);
+        assert!(
+            !line.ends_with("\tOperator") && !line.ends_with("\tFailed"),
+            "{line}"
+        );
+        if line.ends_with("\tDesignated") {
+            break;
+        }
+    }
+    std::fs::remove_file(&transfers[index].0).unwrap();
+    let continued = loop {
+        let report = report_of(&voters, designee, deadline).await;
+        if report.leadership_epoch > promoted.leadership_epoch {
+            break report;
+        }
+    };
+    assert_eq!(
+        continued.history_incarnation, promoted.history_incarnation,
+        "Continue keeps the incarnation"
+    );
+    let after = released_on(&voters, designee, 0x7f, deadline).await;
+    assert!(!after.replayed);
+    assert!(after.commit_sequence > fresh.commit_sequence);
+    voters.stop(other);
+    voters.stop(designee);
+
+    // The designee's store holds that step, from the designated epoch to
+    // the continued one, and its lineage is the continued epoch.
+    let path = voters.fixture.database(name(designee));
+    let steps = retained_receipts(&path)
+        .into_iter()
+        .filter_map(|(_, _, step)| step)
+        .collect::<Vec<_>>();
+    assert!(
+        steps.contains(&(promoted.leadership_epoch, continued.leadership_epoch)),
+        "a step from the designated epoch to the continued one: {steps:?}"
+    );
+    let lineage = assert_promoted_once(&voters, designee);
+    assert_eq!(lineage.leadership_epoch().get(), continued.leadership_epoch);
+}
+
+/// ADR-0387 annex 4.1 (CPC-006): with node 3 stopped, node 2 is the only
+/// follower that can acknowledge, and its read publication is held after
+/// durability. The primary still releases a write on its first attempt,
+/// so node 2's acknowledgement carried its durable received frontier; its
+/// published reads trail that write, while its frontier report names its
+/// durable received frame exactly; and the released write lies within that
+/// durable frontier.
+// req: CPC-006
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_followers_report_and_acknowledgement_use_its_durable_frontier_while_publication_trails()
+{
+    use riffdb_ticketdesk::*;
+    let deadline = Instant::now() + 4 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare(52).await;
+    let (hold, hold_text) = hold_path(&voters, "publication.hold");
+    voters
+        .form_each(
+            &[],
+            [&[("RIFFDB_TEST_PUBLICATION_HOLD", hold_text.as_str())], &[]],
+            deadline,
+        )
+        .await;
+    voters.stop(3);
+    std::fs::write(&hold, b"").unwrap();
+    let mut client = TicketDeskClient::new(
+        voters.fixture.application_client_for(name(1)).await,
+        voters.application.clone(),
+        riffdb_client_rust::AttemptBudget::new(1).unwrap(),
+    );
+    let released = client
+        .create_organization(CreateOrganizationInput {
+            name: "trailing publication".into(),
+            organization_id: riffdb_app_baseline_core::format_uuid([0x7c; 16]),
+            idempotency_key: "trailing-publication-probe".into(),
+        })
+        .await
+        .unwrap_or_else(|error| {
+            panic!("released only on node 2's durable acknowledgement: {error:?}")
+        });
+    assert!(!released.replayed);
+    let written = released.commit_sequence.expect("a committed write");
+    let kept = last_number(&line_of(voters.node(2), "publication-held\t", deadline));
+    assert!(
+        applied_on(&voters, 2).await < Some(written),
+        "node 2's published reads trail the write"
+    );
+    let report = report_of(&voters, 2, deadline).await;
+    // The report reaches the kept-back durable frame, which the published
+    // reads still do not.
+    assert!(
+        report.transaction_sequence >= kept,
+        "node 2 reports its durable received frame {kept}, not its published reads: {report:?}"
+    );
+    assert!(applied_on(&voters, 2).await < Some(written));
+    voters.stop(2);
+    voters.stop(1);
+
+    // Nothing was reported or released beyond node 2's durable frontier.
+    let durable = super::oracle::follower(&voters.fixture.database(name(2)))
+        .durable_history()
+        .unwrap();
+    let tail = durable.tail();
+    assert!(
+        tail.frontier().application().map(|s| s.get()) >= Some(written),
+        "the released write lies within node 2's durable frontier"
+    );
+    assert!(report.transaction_sequence <= tail.sequence().get());
+    assert_eq!(
+        (report.leadership_epoch, report.history_incarnation),
+        (
+            durable.lineage().leadership_epoch().get(),
+            durable.lineage().history_incarnation(),
+        )
+    );
+    assert_eq!(report.history_hash.len(), 32);
+}
+
+/// ADR-0405 decision 6: a designee killed at `CutoverPending` is completed
+/// by the designation recovery path at restart, which records its `Primary`
+/// role state for its store; it then stops cleanly and starts again as the
+/// primary of the promoted store, replaying the acknowledged write and
+/// releasing a new one, with exactly one Promotion transaction.
+// req: CPC-028, REP-005
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_designee_completed_by_restart_recovery_restarts_as_the_primary() {
+    let deadline = Instant::now() + 6 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare(53).await;
+    let edge = "live-cutover-pending";
+    voters
+        .form(&[("RIFFDB_PROMOTION_ABORT", edge)], deadline)
+        .await;
+    let acknowledged = released_on(&voters, 1, 0x74, deadline).await;
+    voters.kill(1);
+    let (designee, exited) = await_designee(&voters, Some(edge), deadline);
+    assert!(exited, "the designee aborted at {edge}");
+    voters.nodes[usize::try_from(designee - 1).unwrap()]
+        .take()
+        .unwrap()
+        .wait_for_exit(GROUP_TIMEOUT)
+        .unwrap();
+    let role_state = voters
+        .fixture
+        .data_directory(name(designee))
+        .join("replication-role-state-v1.json");
+    assert!(
+        records_primary(&role_state).is_none(),
+        "the abort fell before the live cutover recorded the role"
+    );
+    voters.start(designee, &[]);
+    let (completed, _) = await_designee(&voters, None, deadline);
+    assert_eq!(completed, designee);
+    let replay = released_on(&voters, designee, 0x74, deadline).await;
+    assert!(replay.replayed);
+    voters.stop(designee);
+
+    let recorded = records_primary(&role_state).expect("restart recovery records the role");
+    assert!(
+        recorded.contains(&format!(
+            "\"history_incarnation\":{}",
+            voters.lineage.history_incarnation() + 1
+        )),
+        "{recorded}"
+    );
+
+    // Started again with its follower configuration unchanged, it serves as
+    // the primary of the promoted store.
+    voters.start(designee, &[]);
+    expect_line(voters.node(designee), "riffdbd-ready-v1\t", deadline);
+    let again = released_on(&voters, designee, 0x74, deadline).await;
+    assert!(again.replayed);
+    assert_eq!(again.commit_sequence, acknowledged.commit_sequence);
+    let fresh = released_on(&voters, designee, 0x75, deadline).await;
+    assert!(!fresh.replayed, "the restarted primary admits a write");
+    voters.stop(5 - designee);
+    voters.stop(designee);
+    assert_promoted_once(&voters, designee);
+}

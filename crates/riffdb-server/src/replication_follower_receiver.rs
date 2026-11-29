@@ -160,6 +160,10 @@ pub struct FollowerReceiver {
         tokio::sync::oneshot::Sender<Vec<u8>>,
         tokio::sync::oneshot::Receiver<()>,
     )>,
+    /// A durable frame's reads a test's publication hold kept back, with
+    /// the projection changes they owe.
+    #[cfg(feature = "test-fixtures")]
+    held_publication: Option<(FollowerReadView, Vec<riffdb_types::ProjectionIdentity>)>,
 }
 struct TailStream {
     source: Box<dyn ReplicationItemSource>,
@@ -235,6 +239,8 @@ impl FollowerReceiver {
             pending_cutover: None,
             #[cfg(test)]
             received_barrier: None,
+            #[cfg(feature = "test-fixtures")]
+            held_publication: None,
             stream: None,
             lineage,
             hold_id,
@@ -380,6 +386,8 @@ impl FollowerReceiver {
         peer: &dyn ReplicationSourcePort,
         stop: &mut worker::StopSignal,
     ) -> Result<Option<Point>, Failure> {
+        #[cfg(feature = "test-fixtures")]
+        self.release_held_publication().map_err(storage)?;
         let mut publication_attempt = self.reads.attempt();
         // A pending attachment acknowledges at its open, so it waits for the
         // vote. A plain follower still connects without acknowledging: frames
@@ -671,7 +679,16 @@ impl FollowerReceiver {
         // full decode in the apply step binds this same header epoch, and
         // refuses bytes with no readable header.
         let frame_epoch = ChangelogFrameV3::peek_leadership_epoch(&bytes);
+        // A test's hold on the stream: the frame is in hand, not yet durable,
+        // so the vote check below runs only once the test releases it.
+        #[cfg(feature = "test-fixtures")]
+        crate::control_plane_host::fixture::hold_received_frame(frame_epoch).await;
         if frame_epoch.is_some_and(|epoch| !self.vote_admits_epoch(epoch)) {
+            #[cfg(feature = "test-fixtures")]
+            crate::control_plane_host::fixture::observe(&format!(
+                "frame-refused\t{}",
+                frame_epoch.unwrap_or_default()
+            ));
             self.owner = Some(owner);
             publication_attempt.complete();
             return Err(vote_fenced());
@@ -808,12 +825,54 @@ impl FollowerReceiver {
             self.stream = Some(stream);
         }
         let applied_lineage = view.history().lineage();
-        self.reads.publish(view, &changed).map_err(storage)?;
+        self.publish_received(view, changed).map_err(storage)?;
         self.follow_applied_lineage(applied_lineage);
         self.source_head = source_head;
         self.owner = Some(owner);
         publication_attempt.complete();
         Ok(Some(applied))
+    }
+
+    /// Publishes the reads of a frame just made durable. Under a test's
+    /// publication hold the view is kept back instead, the latest replacing
+    /// an earlier one, so publication trails durability while frames keep
+    /// arriving and being acknowledged; the next publication after the
+    /// release carries every kept-back projection change.
+    fn publish_received(
+        &mut self,
+        view: FollowerReadView,
+        changed: Vec<riffdb_types::ProjectionIdentity>,
+    ) -> Result<(), StorageError> {
+        #[cfg(feature = "test-fixtures")]
+        let changed = {
+            let mut changed = changed;
+            if let Some((_, held)) = self.held_publication.take() {
+                for identity in held {
+                    if !changed.contains(&identity) {
+                        changed.push(identity);
+                    }
+                }
+            }
+            if crate::control_plane_host::fixture::publication_held(view.history().tail()) {
+                self.held_publication = Some((view, changed));
+                return Ok(());
+            }
+            changed
+        };
+        self.reads.publish(view, &changed)
+    }
+
+    /// Publishes a view a test's publication hold kept back, once released.
+    #[cfg(feature = "test-fixtures")]
+    fn release_held_publication(&mut self) -> Result<(), StorageError> {
+        let Some((view, changed)) = self.held_publication.take() else {
+            return Ok(());
+        };
+        if crate::control_plane_host::fixture::publication_held(view.history().tail()) {
+            self.held_publication = Some((view, changed));
+            return Ok(());
+        }
+        self.reads.publish(view, &changed)
     }
 
     /// Opens one stream from the durable position, which is also this

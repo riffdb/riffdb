@@ -908,6 +908,10 @@ impl ControlPlaneRpcHandler for ControlPlaneEndpoint {
     ) -> Pin<Box<dyn Future<Output = Vec<u8>> + Send + '_>> {
         Box::pin(async move {
             let refuse = |refusal| wire::encode_reply(method, &Err(refusal));
+            #[cfg(feature = "test-fixtures")]
+            if fixture::control_cut() {
+                return refuse(ControlRpcRefusal::Unavailable);
+            }
             match self.policy.authorize_replication(&principal) {
                 Ok(ReplicationDecision::Allow(_)) => {}
                 Ok(ReplicationDecision::Deny(_)) => {
@@ -1054,7 +1058,13 @@ impl ControlPeerTransport for GrpcControlTransport {
         let encoded = wire::encode_request(&request);
         let authorization = self.authorization.clone();
         let database = Arc::clone(&self.database);
+        #[cfg(feature = "test-fixtures")]
+        let cut = fixture::control_cut();
         Box::pin(async move {
+            #[cfg(feature = "test-fixtures")]
+            if cut {
+                return Err(ControlTransportError::Unreachable);
+            }
             let client = client.ok_or(ControlTransportError::Unreachable)?;
             let (method, bytes) = encoded?;
             let response = client
@@ -1085,6 +1095,7 @@ pub(crate) mod fixture {
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::PathBuf;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     use riffdb_replication::{ControlPlane, ControlPlaneConfig, ControlPlaneError};
@@ -1284,6 +1295,79 @@ pub(crate) mod fixture {
     }
 
     static OBSERVE: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
+
+    /// Writes one observation line, once the fixture's plane is configured.
+    pub(crate) fn observe(line: &str) {
+        if let Some(observe) = OBSERVE.get() {
+            observe(&format!("{PREFIX}\t{line}"));
+        }
+    }
+
+    /// Whether the file named by the environment variable `name` exists.
+    fn held(name: &str) -> bool {
+        std::env::var_os(name).is_some_and(|path| PathBuf::from(path).exists())
+    }
+
+    /// Reports `line` once per episode of `flag` being raised: true only on
+    /// the call that raised it.
+    fn report_once(flag: &AtomicBool, raised: bool, line: &str) {
+        if !raised {
+            flag.store(false, Ordering::Release);
+        } else if !flag.swap(true, Ordering::AcqRel) {
+            observe(line);
+        }
+    }
+
+    static CUT_REPORTED: AtomicBool = AtomicBool::new(false);
+    static PUBLICATION_REPORTED: AtomicBool = AtomicBool::new(false);
+
+    /// The test's cut of this node's control traffic: while the file named by
+    /// `RIFFDB_TEST_CONTROL_CUT` exists, every control RPC this node sends
+    /// fails as unreachable and every one it receives is refused as
+    /// unavailable, so its peers hear nothing from it and it hears nothing
+    /// from them; the data plane is untouched. Reports `control-cut` once.
+    pub(crate) fn control_cut() -> bool {
+        let cut = held("RIFFDB_TEST_CONTROL_CUT");
+        report_once(&CUT_REPORTED, cut, "control-cut");
+        cut
+    }
+
+    /// The test's hold on the replication stream: while the file named by
+    /// `RIFFDB_TEST_STREAM_HOLD` exists, the follower receiver keeps a frame
+    /// it has just received, before its vote check and its durable append.
+    /// Reports `stream-held` with the frame's epoch once, then watches for the
+    /// file's removal, the test's explicit release, and reports
+    /// `stream-released`; it gives up after two minutes, so a lost release
+    /// cannot hold a daemon forever.
+    pub(crate) async fn hold_received_frame(epoch: Option<u64>) {
+        if !held("RIFFDB_TEST_STREAM_HOLD") {
+            return;
+        }
+        observe(&format!("stream-held\t{}", epoch.unwrap_or_default()));
+        let mut tick = tokio::time::interval(Duration::from_millis(10));
+        for _ in 0..12_000 {
+            if !held("RIFFDB_TEST_STREAM_HOLD") {
+                break;
+            }
+            tick.tick().await;
+        }
+        observe("stream-released");
+    }
+
+    /// The test's hold on a follower's read publication: while the file named
+    /// by `RIFFDB_TEST_PUBLICATION_HOLD` exists, the receiver keeps back the
+    /// reads of each frame it made durable, so publication trails the durable
+    /// received frontier. Reports `publication-held` with the kept-back
+    /// tail's sequence once per hold.
+    pub(crate) fn publication_held(tail: riffdb_storage_api::ChangelogHistoryPointV3) -> bool {
+        let held = held("RIFFDB_TEST_PUBLICATION_HOLD");
+        report_once(
+            &PUBLICATION_REPORTED,
+            held,
+            &format!("publication-held\t{}", tail.sequence().get()),
+        );
+        held
+    }
 
     /// The test's hold on the read-index gate: while the file named by
     /// `RIFFDB_TEST_GATE_HOLD` exists, a confirmation round does not start.
@@ -1486,12 +1570,22 @@ pub(crate) mod fixture {
         let mut formed = driver.members.is_empty();
         let mut leading = false;
         let mut joining = true;
+        let mut voted = None;
         let mut tick = tokio::time::interval(Duration::from_millis(50));
         loop {
             // Once, when the node first holds a membership recording it.
             if joining && !plane.is_joining() {
                 joining = false;
                 observe(&format!("{PREFIX}\tmember\t{id}"));
+            }
+            // Each epoch the persisted vote maps to, as the vote cell
+            // publishes it.
+            let vote = super::vote_cell().and_then(|cell| cell.epoch());
+            if vote != voted {
+                voted = vote;
+                if let Some(epoch) = vote {
+                    observe(&format!("{PREFIX}\tvoted\t{}", epoch.get()));
+                }
             }
             tick.tick().await;
             let now_leading = plane.is_leader();
