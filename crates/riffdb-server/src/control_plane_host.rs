@@ -66,6 +66,9 @@ mod graph;
 
 mod material;
 mod member_tls;
+mod registrations;
+
+pub(crate) use registrations::{Registrar, registered};
 
 /// Concurrent inbound control RPCs one endpoint decodes at once.
 const MAX_INBOUND_CONTROL_RPCS: usize = 4 * MAX_CONTROL_MEMBERS_V1;
@@ -324,6 +327,12 @@ pub(crate) fn initialise(
     // clock, so a platform without one is refused before anything exists.
     lease_clock(boottime_source())?;
     let cluster_id = sample_cluster_id(|bytes| getrandom::fill(bytes))?;
+    // The node's own record carries the registration hold a later primary
+    // registers it under (ADR-0410 decision 4).
+    let member = ControlMemberV1 {
+        registration_hold: Some(sample_registration_hold().ok_or(ControlPlaneStartError::Entropy)?),
+        ..settings.own.clone()
+    };
     let store = match create_control_store(owner, settings.node_entropy, cluster_id) {
         Ok(store) => store,
         Err(ControlPlaneStartError::Store(error))
@@ -340,7 +349,7 @@ pub(crate) fn initialise(
         epoch_base: lineage.leadership_epoch().get(),
         policy,
     };
-    ControlPlane::seed_cluster(&store, init, settings.own.clone()).map_err(|_| {
+    ControlPlane::seed_cluster(&store, init, member.clone()).map_err(|_| {
         riffdb_storage_api::StorageError::new(
             riffdb_storage_api::StorageErrorKind::InvariantViolation,
             None,
@@ -350,7 +359,7 @@ pub(crate) fn initialise(
     Ok(Ok(Initialised {
         cluster_id,
         node_id: store.identity().node_id,
-        member: settings.own.clone(),
+        member,
         policy,
     }))
 }
@@ -398,12 +407,29 @@ pub(crate) fn admission(
     data_epoch: Option<riffdb_types::LeadershipEpochV1>,
 ) -> Option<Arc<riffdb_commit::ControlAdmission>> {
     let cells = plane_cells()?;
-    Some(Arc::new(riffdb_commit::ControlAdmission::new(
-        cells.authority,
-        cells.vote,
-        cells.clock,
-        data_epoch,
-    )))
+    // Nothing is admitted at an epoch until every member and learner is
+    // registered at it (ADR-0410 decision 4, CPC-012).
+    Some(Arc::new(
+        riffdb_commit::ControlAdmission::new(cells.authority, cells.vote, cells.clock, data_epoch)
+            .with_registration(Arc::new(registrations::PlaneRegistrations)),
+    ))
+}
+
+/// Most draws `sample_registration_hold` takes; an all-zero draw names no
+/// hold.
+const MAX_HOLD_DRAWS: usize = 8;
+
+/// Samples a new member's registration hold (ADR-0387 decision 3, ADR-0410
+/// decision 4) through riffdb-server's ADR-0018 getrandom ownership.
+pub(crate) fn sample_registration_hold() -> Option<[u8; 16]> {
+    for _ in 0..MAX_HOLD_DRAWS {
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes).ok()?;
+        if riffdb_storage_api::ReplicationSourceHoldIdV1::new(bytes).is_some() {
+            return Some(bytes);
+        }
+    }
+    None
 }
 
 /// The running plane's read-index confirmation: a node with no running plane
@@ -464,7 +490,9 @@ pub(crate) fn voter_population() -> Option<VoterPopulation> {
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .and_then(std::sync::Weak::upgrade);
-        plane.map_or_else(Vec::new, |plane| voter_holds(&plane.applied().membership))
+        plane.map_or_else(Vec::new, |plane| {
+            voter_holds(&plane.applied().membership, plane.node_id())
+        })
     }))
 }
 
@@ -514,6 +542,7 @@ pub(crate) fn quorum_configurations() -> Option<QuorumConfigurations> {
             configurations.push(VoterConfiguration {
                 holds: proposed
                     .iter()
+                    .filter(|voter| **voter != plane.node_id())
                     .filter_map(|voter| membership.members().get(voter)?.registration_hold)
                     .filter_map(riffdb_storage_api::ReplicationSourceHoldIdV1::new)
                     .collect(),
@@ -776,10 +805,12 @@ pub(crate) fn freeze_for_designation(
     checked
 }
 
-/// The registration holds `membership` records for its voters, in node-id
-/// order; bounded by the membership's member limit.
+/// The registration holds `membership` records for its voters other than
+/// `me`, whose own hold is registered only on another primary's store, in
+/// node-id order; bounded by the membership's member limit.
 fn voter_holds(
     membership: &riffdb_storage_api::control_store::ControlMembershipV1,
+    me: ControlNodeIdV1,
 ) -> Vec<riffdb_storage_api::ReplicationSourceHoldIdV1> {
     let voters = membership
         .configurations()
@@ -789,13 +820,14 @@ fn voter_holds(
         .collect::<std::collections::BTreeSet<_>>();
     voters
         .iter()
+        .filter(|voter| **voter != me)
         .filter_map(|voter| membership.members().get(voter)?.registration_hold)
         .filter_map(riffdb_storage_api::ReplicationSourceHoldIdV1::new)
         .collect()
 }
 
-/// Each configuration of `membership`, in order, with its voters' holds in
-/// node-id order and whether `me` is one of its voters; bounded by the
+/// Each configuration of `membership`, in order, with its voters' holds
+/// other than `me`'s in node-id order and whether `me` is one of its voters; bounded by the
 /// membership's configuration and member limits.
 fn voter_configurations(
     membership: &riffdb_storage_api::control_store::ControlMembershipV1,
@@ -807,6 +839,7 @@ fn voter_configurations(
         .map(|voters| VoterConfiguration {
             holds: voters
                 .iter()
+                .filter(|voter| **voter != me)
                 .filter_map(|voter| membership.members().get(voter)?.registration_hold)
                 .filter_map(riffdb_storage_api::ReplicationSourceHoldIdV1::new)
                 .collect(),
@@ -1094,11 +1127,19 @@ pub(crate) fn attach(
     history: HistoryReader,
     stepper: Option<EpochStepper>,
     promoter: Option<Arc<crate::promotion_admission::PromotionController>>,
+    registrar: Option<Registrar>,
 ) -> Option<ControlGraphBinding> {
     let settings = active()?;
+    // A primary graph registers every member and learner before it admits
+    // anything (ADR-0410 decision 4); its registrar stops with the graph.
+    let registrations = registrar.and_then(|registrar| {
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
+        Some(runtime.spawn(registrations::run(registrar)).abort_handle())
+    });
     let binding = ControlGraphBinding {
         binding: GRAPH.bind(history, stepper, promoter),
         lifecycle: Arc::downgrade(lifecycle),
+        registrations,
     };
     {
         let mut installer = INSTALLER.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1135,10 +1176,15 @@ pub(crate) fn attach(
 pub(crate) struct ControlGraphBinding {
     binding: u64,
     lifecycle: std::sync::Weak<ProductionLifecycleRoute>,
+    /// The primary graph's registrar task.
+    registrations: Option<tokio::task::AbortHandle>,
 }
 
 impl Drop for ControlGraphBinding {
     fn drop(&mut self) {
+        if let Some(registrations) = self.registrations.take() {
+            registrations.abort();
+        }
         GRAPH.unbind(self.binding);
         let mut installer = INSTALLER.lock().unwrap_or_else(PoisonError::into_inner);
         let own = installer.lifecycle.as_ref().is_some_and(|(lifecycle, _)| {

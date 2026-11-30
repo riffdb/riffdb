@@ -23,6 +23,15 @@ message StoredReplicationAdministrationV1 {
   message ConfiguredExpiry {
     uint64 registration_administration_sequence = 1;
   }
+  // ADR-0410 decision 4 and Amendment 1: a new primary's registration of a
+  // member's or learner's membership hold, authorized by its applied
+  // designation, vote and membership rather than a capability. The principal
+  // is the fixed service principal `riffdb-control-plane` (actor kind
+  // Service), the ingress is ControlPlane, and the epoch is the designation's.
+  message ControlPlane {
+    AuditPrincipalV1 principal = 1;
+    uint64 designation_epoch = 2;
+  }
   uint64 administration_sequence = 1;
   TimestampV1 timestamp = 2;
   Action action = 3;
@@ -38,5 +47,6 @@ message StoredReplicationAdministrationV1 {
   oneof origin {
     Explicit explicit = 11;
     ConfiguredExpiry configured_expiry = 12;
+    ControlPlane control_plane = 13;
   }
 }

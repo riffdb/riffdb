@@ -679,7 +679,37 @@ async fn a_joining_node_hears_only_its_initial_voters_until_it_applies_its_membe
         ),
         Err(ControlPlaneError::InvalidMembership)
     );
+    // The registration hold is the cluster's, assigned by `member add`
+    // (ADR-0410 decision 4): a configuration naming a hold the output does
+    // not record is refused, and one naming none takes the recorded hold.
+    let mut held = member(joiner);
+    held.registration_hold = Some([0x5a; 16]);
+    assert_eq!(
+        ControlPlane::store_initial_membership(nodes[1].store().as_ref(), initial(&added), &held),
+        Err(ControlPlaneError::InvalidMembership)
+    );
     assert_eq!(nodes[1].store().read_initial_membership().unwrap(), None);
+    let mut members = added.members().clone();
+    members.insert(joiner, held.clone());
+    let assigned = ControlMembershipV1::new(added.configurations().to_vec(), members).unwrap();
+    ControlPlane::store_initial_membership(
+        nodes[1].store().as_ref(),
+        initial(&assigned),
+        &member(joiner),
+    )
+    .unwrap();
+    assert_eq!(
+        nodes[1]
+            .store()
+            .read_initial_membership()
+            .unwrap()
+            .unwrap()
+            .membership
+            .members()
+            .get(&joiner)
+            .and_then(|record| record.registration_hold),
+        Some([0x5a; 16])
+    );
 
     // A stale `member add` output whose only voter is another node: the
     // joiner hears that voter's appends alone, and nothing else at all.

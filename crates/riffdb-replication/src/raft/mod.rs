@@ -186,8 +186,8 @@ impl Binding {
 
     /// Stores the initial membership a joining node is started with
     /// (ADR-0393 decision 5, ADR-0387 annex 4.5's join step), only when its
-    /// cluster id is this store's and it records this node exactly as
-    /// `own_record`, the node's configuration. Replaces a stored one; once
+    /// cluster id is this store's and it records this node at the endpoint
+    /// and TLS identity of `own_record`, the node's configuration. Replaces a stored one; once
     /// the node has applied a membership that records it, stores nothing.
     pub(crate) fn store_initial_membership(
         store: &dyn ControlStorePort,
@@ -198,8 +198,17 @@ impl Binding {
         if initial.cluster_id != identity.cluster_id {
             return Err(ControlPlaneError::ForeignCluster);
         }
-        if initial.membership.members().get(&identity.node_id) != Some(own_record)
-            || initial.membership.configurations().is_empty()
+        // The registration hold is the cluster's, assigned by `member add`
+        // (ADR-0410 decision 4): compared only when the configuration names
+        // one.
+        let recorded = initial.membership.members().get(&identity.node_id);
+        if !recorded.is_some_and(|recorded| {
+            recorded.endpoint == own_record.endpoint
+                && recorded.tls_identity == own_record.tls_identity
+                && own_record
+                    .registration_hold
+                    .is_none_or(|hold| recorded.registration_hold == Some(hold))
+        }) || initial.membership.configurations().is_empty()
             || !members_use_tls(&initial.membership)
             || membership_from_record(&initial.membership).is_err()
         {

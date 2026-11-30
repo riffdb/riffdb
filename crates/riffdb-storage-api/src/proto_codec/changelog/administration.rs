@@ -37,6 +37,13 @@ pub fn encode_replication_administration_v1(
                 registration_administration_sequence: registration.get(),
             })
         }
+        Origin::ControlPlane {
+            principal,
+            designation_epoch,
+        } => fields::Origin::ControlPlane(fields::ControlPlane {
+            principal: Some(audit_principal_to_proto(principal)),
+            designation_epoch: designation_epoch.get(),
+        }),
     };
     encode_message(
         RECORD,
@@ -103,6 +110,11 @@ pub fn decode_replication_administration_v1(
                     value.registration_administration_sequence,
                 )
                 .ok_or_else(DurableCodecError::corrupt)?,
+            },
+            fields::Origin::ControlPlane(value) => Origin::ControlPlane {
+                principal: audit_principal_from_proto(require(value.principal)?)?,
+                designation_epoch: LeadershipEpochV1::new(value.designation_epoch)
+                    .ok_or_else(DurableCodecError::corrupt)?,
             },
         };
         let after = source_hold_v2::from_wire(require(v.after)?)?;

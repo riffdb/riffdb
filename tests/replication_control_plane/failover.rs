@@ -13,6 +13,19 @@ use riffdb_storage_api::{
 
 /// The followers' registration holds, by node id.
 pub(super) const HOLDS: [[u8; 16]; 2] = [[0x02; 16], [0x03; 16]];
+/// The seed primary's registration hold, which a later primary registers it
+/// under (ADR-0410 decision 4).
+pub(super) const PRIMARY_HOLD: [u8; 16] = [0x0a; 16];
+/// A registration no member's record carries.
+pub(super) const NON_MEMBER_HOLD: [u8; 16] = [0x7e; 16];
+
+/// Node `id`'s registration hold.
+pub(super) fn hold(id: u64) -> [u8; 16] {
+    match id {
+        1 => PRIMARY_HOLD,
+        _ => HOLDS[usize::try_from(id - 2).unwrap()],
+    }
+}
 /// Each node's fixture name, by node id.
 const NAMES: [&str; 3] = ["primary", "follower", "peer"];
 
@@ -33,6 +46,9 @@ pub(super) struct Voters {
     /// Whether the cluster's policy is quorum acknowledgement with automatic
     /// failover; otherwise local acknowledgement.
     quorum: bool,
+    /// The operator registrations' generations: the followers', by node
+    /// id, then the non-member's.
+    pub(super) generations: [u64; 3],
 }
 
 impl Voters {
@@ -41,11 +57,11 @@ impl Voters {
     }
 
     fn record(&self, id: u64) -> String {
-        let record = format!("{id}@https://127.0.0.1:{}", self.cluster(id));
-        match id {
-            1 => record,
-            _ => format!("{record}#{}", hex(&HOLDS[usize::try_from(id - 2).unwrap()])),
-        }
+        format!(
+            "{id}@https://127.0.0.1:{}#{}",
+            self.cluster(id),
+            hex(&hold(id))
+        )
     }
 
     /// Prepares the store, registrations and followers under `policy`'s
@@ -73,8 +89,12 @@ impl Voters {
         let replication = create_replication_capability(&mut client, &admin).await;
         fixture.write_protected("replication.token", replication.as_bytes());
         workload::deploy(&mut client, &admin).await;
-        for hold in HOLDS {
-            register_hold(&mut client, &admin, lineage, hold, 4096).await;
+        let mut generations = [0; 3];
+        for (generation, hold) in generations
+            .iter_mut()
+            .zip(HOLDS.into_iter().chain([NON_MEMBER_HOLD]))
+        {
+            *generation = register_hold(&mut client, &admin, lineage, hold, 4096).await;
         }
         let application = riffdb_client_rust::CallMetadata::authenticated(
             riffdb_client_rust::BearerCredential::new(
@@ -119,6 +139,7 @@ impl Voters {
             database,
             nodes: [None, None, None],
             quorum,
+            generations,
         }
     }
 
@@ -153,6 +174,8 @@ impl Voters {
                     "local"
                 },
             )
+            .unwrap()
+            .env("RIFFDB_TEST_CONTROL_HOLD", hex(&PRIMARY_HOLD))
             .unwrap()
         } else {
             spec(
@@ -374,6 +397,24 @@ pub(super) async fn released_on(
     }
 }
 
+/// The retry on node `id` of `probe`, which `acknowledged` released under
+/// the deposed primary: the designee registered every member with its hold
+/// at the anchor, which holds the quorum-acknowledged write (ADR-0410
+/// decision 4), so the retry replays that outcome, released.
+pub(super) async fn replayed_on(
+    voters: &Voters,
+    id: u64,
+    probe: u8,
+    acknowledged: &riffdb_client_rust::TypedCommandResult<
+        riffdb_ticketdesk::CreateOrganizationOutcome,
+    >,
+    deadline: Instant,
+) {
+    let replayed = released_on(voters, id, probe, deadline).await;
+    assert!(replayed.replayed, "probe {probe:02x} replays its outcome");
+    assert_eq!(replayed.commit_sequence, acknowledged.commit_sequence);
+}
+
 /// One write of `probe` on node `id`, admitted but never released: the
 /// designation's policy counts K follower acknowledgements at its epoch
 /// (ADR-0387 annex 4.8, ADR-0408 decision 4), and no survivor re-attaches to
@@ -507,6 +548,129 @@ pub(super) fn assert_promoted_once(voters: &Voters, designee: u64) -> ChangelogL
     lineage
 }
 
+/// The registrations of node `id`'s store, read while it is stopped, whose
+/// holds are at `lineage`'s history incarnation, in audit order, and its
+/// application commit head.
+pub(super) fn registrations_at_incarnation(
+    voters: &Voters,
+    id: u64,
+    lineage: ChangelogLineageV3,
+) -> (
+    Vec<riffdb_storage_api::StoredReplicationAdministrationV1>,
+    Option<u64>,
+) {
+    use riffdb_storage_api::{
+        AdministrationAuditReader as _, AdministrationAuditScan, AdministrationAuditScanRequest,
+        ReplicationAdministrationActionV1, StorageScanLimit, StoredAdministrationAuditRecordV1,
+    };
+    let ports = open_primary(&voters.fixture.database(name(id)));
+    let incarnation = lineage.history_incarnation();
+    // A reopened promoted store builds its command locator in the
+    // background; its audit is unavailable until that completes.
+    let started = Instant::now();
+    let scan = loop {
+        match ports.scan_administration_audit(AdministrationAuditScanRequest::new(
+            None,
+            StorageScanLimit::new(500).unwrap(),
+        )) {
+            Err(error)
+                if error.kind() == riffdb_storage_api::StorageErrorKind::Unavailable
+                    && started.elapsed() < GROUP_TIMEOUT =>
+            {
+                std::thread::yield_now();
+            }
+            scan => break scan.unwrap(),
+        }
+    };
+    let AdministrationAuditScan::ExactEnd { records } = scan else {
+        panic!("bounded administration evidence must end");
+    };
+    let registrations = records
+        .into_iter()
+        .filter_map(|record| match record.into_parts().0 {
+            StoredAdministrationAuditRecordV1::Replication(value)
+                if value.action() == ReplicationAdministrationActionV1::RegisterFollower
+                    && value.after().hold().lineage().history_incarnation() == incarnation =>
+            {
+                Some(*value)
+            }
+            _ => None,
+        })
+        .collect();
+    let head = ports
+        .shared_ports()
+        .read_application_frontier()
+        .unwrap()
+        .map(|head| head.get());
+    (registrations, head)
+}
+
+/// ADR-0410 decision 4 and Amendment 1 (CPC-012): the designee's store
+/// holds exactly one registration of every other member's and learner's
+/// hold at its own lineage, attached with the hold at its anchor, each
+/// audited under the `riffdb-control-plane` service principal at the
+/// designation's epoch, and every one written before the first
+/// application write of its incarnation. Returns them.
+pub(super) fn assert_registered_at_anchor(
+    voters: &Voters,
+    designee: u64,
+    lineage: ChangelogLineageV3,
+) -> Vec<riffdb_storage_api::StoredReplicationAdministrationV1> {
+    use riffdb_storage_api::{FollowerRegistrationPhaseV1, ReplicationAdministrationOriginV1};
+    let (registrations, head) = registrations_at_incarnation(voters, designee, lineage);
+    let mut registered = registrations
+        .iter()
+        .map(|record| *record.after().hold().id().as_bytes())
+        .collect::<Vec<_>>();
+    registered.sort_unstable();
+    let mut expected = [1, 2, 3]
+        .into_iter()
+        .filter(|id| *id != designee)
+        .map(hold)
+        .collect::<Vec<_>>();
+    expected.sort_unstable();
+    assert_eq!(
+        registered, expected,
+        "exactly one registration of every other member's hold"
+    );
+    let anchor = registrations[0].after().hold().fence();
+    for record in &registrations {
+        let after = record.after();
+        assert_eq!(
+            after.hold().lineage().history_incarnation(),
+            lineage.history_incarnation()
+        );
+        assert_eq!(after.hold().fence(), anchor, "every hold at the anchor");
+        assert_eq!(after.phase(), FollowerRegistrationPhaseV1::Attached);
+        // Nothing of the application was written between the anchor and
+        // the registration: it precedes the incarnation's first write.
+        assert_eq!(
+            record.observed().frontier().application(),
+            anchor.frontier().application(),
+            "registered before any application write"
+        );
+        let ReplicationAdministrationOriginV1::ControlPlane {
+            principal,
+            designation_epoch,
+        } = record.origin()
+        else {
+            panic!("a control-plane registration, not an operator's")
+        };
+        assert_eq!(principal.principal_id().as_str(), "riffdb-control-plane");
+        assert_eq!(principal.actor_kind(), riffdb_types::ActorKind::Service);
+        assert_eq!(
+            *designation_epoch,
+            after.hold().lineage().leadership_epoch()
+        );
+        assert!(*designation_epoch > voters.lineage.leadership_epoch());
+    }
+    assert!(
+        head > anchor.frontier().application().map(|head| head.get()),
+        "the designee admitted a write after registering"
+    );
+    registrations
+}
+
 /// ADR-0405's check: the primary is killed after a quorum-acknowledged
 /// write; the survivors designate by `Fork`, and the designee promotes and
 /// admits a write at the designated epoch with a new incarnation that reads
@@ -527,10 +691,11 @@ async fn a_fork_designee_promotes_after_its_primary_dies() {
 
     let (designee, _) = await_designee(&voters, None, deadline);
     let other = 5 - designee;
-    // The earlier write's retry and a new write are admitted at the
-    // designated epoch but not released: the designation's quorum:1 policy
-    // needs a follower acknowledgement, and re-attachment is WP-984's.
-    unreleased_on(&voters, designee, 0x72, deadline).await;
+    // The earlier write's retry replays its released outcome; a new write
+    // is admitted at the designated epoch but not released: the
+    // designation's quorum:1 policy needs a follower acknowledgement, and
+    // re-attachment is WP-984's.
+    replayed_on(&voters, designee, 0x72, &acknowledged, deadline).await;
     unreleased_on(&voters, designee, 0x73, deadline).await;
 
     // An operator promotion on the other survivor is refused before drain.
@@ -635,8 +800,8 @@ async fn a_designee_killed_at(edge: &str) {
     voters.start(designee, &[]);
     let (completed, _) = await_designee(&voters, None, deadline);
     assert_eq!(completed, designee, "the same survivor completes");
-    // The retry is admitted but not released before WP-984's re-attachment.
-    unreleased_on(&voters, designee, 0x74, deadline).await;
+    // The retry replays the quorum-acknowledged outcome.
+    replayed_on(&voters, designee, 0x74, &acknowledged, deadline).await;
     voters.stop(5 - designee);
     voters.stop(designee);
     assert_promoted_once(&voters, designee);
@@ -673,8 +838,11 @@ async fn a_designee_killed_after_its_cutover_commits_promotes_once() {
 /// write (RPO 0 in its receipt). The deposed primary, restarted over its own
 /// store, releases nothing: every write it answers is refused, never a fresh
 /// commit, while the designee keeps admitting; it releases once a follower
-/// re-attaches, which is WP-984's.
-// req: REP-005, REP-006
+/// re-attaches, which is WP-984's. Before its first write the designee
+/// registers every other member at its anchor under the control plane's
+/// service principal (ADR-0410 decision 4, CPC-012), and restarted it writes
+/// no registration again.
+// req: REP-005, REP-006, CPC-012
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_of_three_voters_designate_a_new_primary_after_the_primary_dies() {
     use riffdb_ticketdesk::*;
@@ -685,7 +853,7 @@ async fn two_of_three_voters_designate_a_new_primary_after_the_primary_dies() {
     assert!(!acknowledged.replayed);
     voters.kill(1);
     let (designee, _) = await_designee(&voters, None, deadline);
-    unreleased_on(&voters, designee, 0x72, deadline).await;
+    replayed_on(&voters, designee, 0x72, &acknowledged, deadline).await;
 
     // The deposed primary restarts over its store at its old epoch.
     let deposed = voters.fixture.database(name(1));
@@ -740,9 +908,38 @@ async fn two_of_three_voters_designate_a_new_primary_after_the_primary_dies() {
         before,
         "the deposed primary committed nothing locally"
     );
+    // Idempotent by hold id: restarted, the designee is designated again,
+    // finds every registration already written, writes none, and admits.
+    voters.stop(designee);
+    voters.start(designee, &[]);
+    let mut already = 0;
+    while already < 2 {
+        let line = expect_line(
+            voters.node(designee),
+            &format!("{OBSERVED}\tregistration\t"),
+            deadline,
+        );
+        // A round may be refused or unavailable while the vote or the
+        // coordinator settles; none registers anything again.
+        assert!(
+            !line.ends_with("\tregistered"),
+            "nothing registered again: {line}"
+        );
+        already += usize::from(line.ends_with("\talready"));
+    }
+    expect_line(
+        voters.node(designee),
+        &format!("{OBSERVED}\tregistered\t"),
+        deadline,
+    );
+    unreleased_on(&voters, designee, 0x74, deadline).await;
     voters.stop(5 - designee);
     voters.stop(designee);
-    assert_promoted_once(&voters, designee);
+    let lineage = assert_promoted_once(&voters, designee);
+    // CPC-012: before its first write the designee registered every other
+    // member, the deposed primary among them, at its anchor, exactly once
+    // across both designations.
+    assert_registered_at_anchor(&voters, designee, lineage);
 }
 
 /// ADR-0387 decision 7: with all three voters live, the writing primary's
@@ -1382,5 +1579,112 @@ async fn a_primary_killed_between_designation_and_step_steps_once_on_restart() {
         steps.last().unwrap().2,
         lineage.leadership_epoch().get(),
         "the lineage is the last step's epoch"
+    );
+}
+
+/// CPC-012: the registration of a current member is never retired. On a
+/// formed cluster under local acknowledgement, an operator `RetireFollower`
+/// of a registration no member's record carries retires it at exactly the
+/// source's epoch, while the same retirement of either follower member's
+/// registration is refused as `registration_conflict`, and both stay
+/// registered.
+// req: CPC-012
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_current_members_registration_is_never_retired() {
+    use riffdb_storage_api::FollowerRegistrationPhaseV1;
+    let deadline = Instant::now() + 4 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare_with(48, false).await;
+    voters.form(&[], deadline).await;
+    let mut client = voters.fixture.client(name(1)).await;
+    let lineage = voters.lineage;
+    let retire = |hold: [u8; 16], generation: u64, epoch: u64| v1::RetireFollowerRequest {
+        request_id: fresh_request_id(),
+        target: Some(v1::ReplicationFollowerTarget {
+            database_id: lineage.database_id().as_bytes().to_vec(),
+            history_incarnation: lineage.history_incarnation(),
+            leadership_epoch: epoch,
+            hold_id: hold.to_vec(),
+        }),
+        registration_generation: generation,
+    };
+    // The source's epoch is the one the non-member's retirement succeeds at.
+    let base = lineage.leadership_epoch().get();
+    let mut current = None;
+    for epoch in base..base + 16 {
+        match client
+            .retire_follower(
+                retire(NON_MEMBER_HOLD, voters.generations[2], epoch),
+                &voters.admin,
+            )
+            .await
+            .unwrap()
+            .result
+        {
+            Some(v1::retire_follower_response::Result::Receipt(_)) => {
+                current = Some(epoch);
+                break;
+            }
+            Some(v1::retire_follower_response::Result::Refusal(refusal))
+                if refusal == v1::FollowerAdministrationRefusal::LineageMismatch as i32 => {}
+            other => panic!("retiring the non-member's registration at {epoch}: {other:?}"),
+        }
+    }
+    let epoch = current.expect("a non-member's registration is retired at the source's epoch");
+    for id in [2, 3] {
+        let generation = voters.generations[usize::try_from(id - 2).unwrap()];
+        assert_eq!(
+            client
+                .retire_follower(retire(hold(id), generation, epoch), &voters.admin)
+                .await
+                .unwrap()
+                .result,
+            Some(v1::retire_follower_response::Result::Refusal(
+                v1::FollowerAdministrationRefusal::RegistrationConflict as i32
+            )),
+            "member {id}'s registration is never retired"
+        );
+    }
+    drop(client);
+    voters.stop(2);
+    voters.stop(3);
+    voters.stop(1);
+    let live = |hold: [u8; 16]| {
+        use riffdb_storage_api::{
+            AdministrationAuditReader as _, AdministrationAuditScan,
+            AdministrationAuditScanRequest, StorageScanLimit, StoredAdministrationAuditRecordV1,
+        };
+        let ports = open_primary(&voters.fixture.database(name(1)));
+        let AdministrationAuditScan::ExactEnd { records } = ports
+            .scan_administration_audit(AdministrationAuditScanRequest::new(
+                None,
+                StorageScanLimit::new(500).unwrap(),
+            ))
+            .unwrap()
+        else {
+            panic!("bounded administration evidence must end");
+        };
+        records
+            .into_iter()
+            .filter_map(|record| match record.into_parts().0 {
+                StoredAdministrationAuditRecordV1::Replication(value)
+                    if *value.after().hold().id().as_bytes() == hold =>
+                {
+                    Some(value.after().phase())
+                }
+                _ => None,
+            })
+            .next_back()
+    };
+    for id in [2, 3] {
+        assert_ne!(
+            live(hold(id)),
+            Some(FollowerRegistrationPhaseV1::Retired),
+            "member {id} stays registered"
+        );
+        assert!(live(hold(id)).is_some());
+    }
+    assert_eq!(
+        live(NON_MEMBER_HOLD),
+        Some(FollowerRegistrationPhaseV1::Retired)
     );
 }

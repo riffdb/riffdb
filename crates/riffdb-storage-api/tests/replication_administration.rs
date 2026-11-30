@@ -305,7 +305,100 @@ fn substituted_target_sequence_or_observation_is_refused() {
     );
 }
 
-fn cases() -> [Record; 4] {
+/// The control plane's registration origin at `epoch` (ADR-0410 decision 4).
+fn control(kind: ActorKind, epoch: u64) -> Origin {
+    Origin::ControlPlane {
+        principal: AuditPrincipalV1::new(
+            ActorId::new("riffdb-control-plane").unwrap(),
+            kind,
+            CapabilityId::from_unix_milliseconds_and_random(1_700_000_000_000, [4; 10]).unwrap(),
+            NonZeroU64::new(1).unwrap(),
+        ),
+        designation_epoch: LeadershipEpochV1::new(epoch).unwrap(),
+    }
+}
+
+/// ADR-0410 decision 4 and Amendment 1 (CPC-012): a control-plane origin
+/// records only a registration, by a service principal, at the hold's own
+/// epoch, with no expiry or degradation, placed either attached at an
+/// anchor no later than the observation or awaiting bootstrap at it.
+// req: CPC-012
+#[test]
+fn a_control_plane_registration_is_a_service_registration_at_its_own_epoch() {
+    let observed = point(8, 3, 2);
+    let pending = Policy::new(
+        hold(observed),
+        observed,
+        FollowerHoldBudget::new(2).unwrap(),
+        None,
+        Phase::AwaitingBootstrap,
+        None,
+    )
+    .unwrap();
+    let anchor = point(6, 2, 1);
+    let attached = Policy::new(
+        hold(anchor),
+        observed,
+        FollowerHoldBudget::new(2).unwrap(),
+        None,
+        Phase::Attached,
+        None,
+    )
+    .unwrap();
+    let initial = LeadershipEpochV1::initial().get();
+    for after in [pending, attached] {
+        assert!(
+            record(
+                Action::RegisterFollower,
+                None,
+                after,
+                observed,
+                control(ActorKind::Service, initial)
+            )
+            .is_ok()
+        );
+        // Not a service, or not the hold's epoch.
+        for origin in [
+            control(ActorKind::Human, initial),
+            control(ActorKind::Service, initial + 1),
+        ] {
+            assert!(record(Action::RegisterFollower, None, after, observed, origin).is_err());
+        }
+    }
+    // Never with an expiry, nor for any action but a new registration.
+    let expiring = policy(observed, Phase::AwaitingBootstrap, 9, None);
+    assert!(
+        record(
+            Action::RegisterFollower,
+            None,
+            expiring,
+            observed,
+            control(ActorKind::Service, initial)
+        )
+        .is_err()
+    );
+    let retired = Policy::new(
+        hold(anchor),
+        observed,
+        FollowerHoldBudget::new(2).unwrap(),
+        None,
+        Phase::Retired,
+        None,
+    )
+    .unwrap();
+    assert!(
+        record(
+            Action::RetireFollower,
+            Some(State::Registered(attached)),
+            retired,
+            point(9, 3, 3),
+            control(ActorKind::Service, initial)
+        )
+        .is_err()
+    );
+}
+
+fn cases() -> [Record; 5] {
     let observed = point(8, 3, 2);
     let pending = policy(observed, Phase::AwaitingBootstrap, 7, None);
     let legacy = hold(point(6, 2, 1));
@@ -339,6 +432,22 @@ fn cases() -> [Record; 4] {
             Origin::ConfiguredExpiry {
                 registration: AdministrationSequence::new(3).unwrap(),
             },
+        )
+        .unwrap(),
+        record(
+            Action::RegisterFollower,
+            None,
+            Policy::new(
+                hold(legacy.fence()),
+                observed,
+                FollowerHoldBudget::new(1 << 20).unwrap(),
+                None,
+                Phase::Attached,
+                None,
+            )
+            .unwrap(),
+            observed,
+            control(ActorKind::Service, LeadershipEpochV1::initial().get()),
         )
         .unwrap(),
     ]

@@ -413,6 +413,8 @@ async fn change(
 ) -> Result<ClusterResult, ClusterAdministrationPortError> {
     let unknown =
         |node: Option<ControlNodeIdV1>| node.ok_or(ClusterAdministrationPortError::Unavailable);
+    // The hold an added learner is registered under (ADR-0410 decision 4).
+    let mut added_hold = None;
     let membership = match change {
         // Served before a plane is looked up; never reaches a running one.
         ClusterChange::Initialize(_) => {
@@ -432,14 +434,19 @@ async fn change(
             node_id,
             endpoint,
             tls_identity,
-        } => ControlMembershipChange::AddLearner {
-            node: unknown(node(node_id))?,
-            record: ControlMemberV1 {
-                endpoint,
-                tls_identity,
-                registration_hold: None,
-            },
-        },
+        } => {
+            let hold = control_plane_host::sample_registration_hold()
+                .ok_or(ClusterAdministrationPortError::Unavailable)?;
+            added_hold = riffdb_storage_api::ReplicationSourceHoldIdV1::new(hold);
+            ControlMembershipChange::AddLearner {
+                node: unknown(node(node_id))?,
+                record: ControlMemberV1 {
+                    endpoint,
+                    tls_identity,
+                    registration_hold: Some(hold),
+                },
+            }
+        }
         ClusterChange::PromoteLearner(node_id) => ControlMembershipChange::Promote {
             node: unknown(node(node_id))?,
         },
@@ -452,9 +459,17 @@ async fn change(
         },
     };
     match plane.change_membership(membership, barrier.as_ref()).await {
-        Ok(_) => status_of(&plane)
-            .map(ClusterResult::Status)
-            .ok_or(ClusterAdministrationPortError::OutcomeUnknown),
+        Ok(_) => {
+            // The primary registers the added learner before the change
+            // answers, bounded by the quorum timeout; one still pending then
+            // completes on the registrar's next round.
+            if let Some(hold) = added_hold {
+                let _registered = control_plane_host::registered(hold, barrier.timeout).await;
+            }
+            status_of(&plane)
+                .map(ClusterResult::Status)
+                .ok_or(ClusterAdministrationPortError::OutcomeUnknown)
+        }
         Err(refusal) => membership_refusal(refusal)
             .map(ClusterResult::Refused)
             .ok_or(ClusterAdministrationPortError::OutcomeUnknown),

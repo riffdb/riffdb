@@ -860,6 +860,22 @@ are not part of the `v0.2.5` artifacts.
   joining node cannot yet be started from `member add`, so a production
   cluster has one voter. See
   `docs/operations/CONTROL-PLANE-CONFIGURATION.md`.
+- **Control-plane registrations (`ADR-0410` decision 4, `CPC-012`).**
+  `cluster init` and `member add` give each member a random registration
+  hold, shown in `cluster status`. A designated primary registers every
+  other member and learner at its own lineage (after a failover with the
+  hold at its anchor; a learner added later awaiting its bootstrap) before
+  it admits any write at its epoch. Each registration is the same
+  `RegisterFollower` row and hold, written atomically with one audit record
+  under the `riffdb-control-plane` service principal and the designation's
+  epoch, authorized only by the node's applied designation, vote and
+  membership, and idempotent by hold id; no request or configuration can
+  ask for one. An operator `follower retire` of a current member's
+  registration refuses with `registration_conflict`. The replication
+  administration record gains a `control_plane` origin, which changes its
+  schema hash: stores written by an earlier build are refused at open, as
+  for every durable format change before 1.0. See
+  `docs/operations/CLUSTER-ADMINISTRATION.md`.
 
 ## Product Binaries
 

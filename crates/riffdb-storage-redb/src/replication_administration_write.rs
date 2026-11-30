@@ -67,6 +67,121 @@ impl ReplicationAdministrationAwaitingDecision for RedbReplicationAdministration
     fn abandon(self) {}
 }
 
+impl riffdb_storage_api::ControlRegistrationPort for RedbOperationalPorts {
+    fn register_control_member(
+        &self,
+        request: riffdb_storage_api::ControlRegistrationRequestV1,
+        timestamp: riffdb_types::Timestamp,
+        authorize: &mut dyn FnMut(riffdb_types::LeadershipEpochV1) -> bool,
+    ) -> Result<riffdb_storage_api::ControlRegistrationOutcomeV1, StorageError> {
+        if self.shared.is_follower_mode() {
+            return Err(storage_error(StorageErrorKind::Unavailable));
+        }
+        let write = Barrier::acquire(Arc::clone(&self.shared))?.begin()?;
+        register_control_member(write, request, timestamp, authorize)
+    }
+}
+
+/// ADR-0410 decision 4 and Amendment 1: one control-plane registration in
+/// `write`, authorized by `authorize` at the store's epoch before anything is
+/// read for the write; idempotent by hold id.
+fn register_control_member(
+    write: ControlWrite,
+    request: riffdb_storage_api::ControlRegistrationRequestV1,
+    timestamp: riffdb_types::Timestamp,
+    authorize: &mut dyn FnMut(riffdb_types::LeadershipEpochV1) -> bool,
+) -> Result<riffdb_storage_api::ControlRegistrationOutcomeV1, StorageError> {
+    use riffdb_storage_api::{
+        ControlRegistrationOutcomeV1 as Outcome, ControlRegistrationPlacementV1 as Placement,
+        ControlRegistrationRefusalV1 as Refusal,
+    };
+    let history = write.history();
+    let lineage = history.lineage();
+    if !authorize(lineage.leadership_epoch()) {
+        return Ok(Outcome::Refused(Refusal::NotAuthorized));
+    }
+    let key = Hold::storage_key_for(request.hold(), Kind::FollowerAcknowledgement);
+    let (before, count) = {
+        let holds = write
+            .transaction()?
+            .open_table(SOURCE_HOLDS)
+            .map_err(table_error)?;
+        let before = holds
+            .get(key.as_slice())
+            .map_err(precommit_storage_error)?
+            .map(|row| {
+                decode_replication_source_hold(row.value())
+                    .map(|v| *v.value())
+                    .map_err(crate::error::codec_error)
+            })
+            .transpose()?;
+        (before, holds.len().map_err(precommit_storage_error)?)
+    };
+    match before {
+        None => {}
+        // Idempotent by hold id: a live registration of this hold at this
+        // lineage, or one it continues from, is the registration.
+        Some(State::Registered(policy))
+            if policy.phase() != Phase::Retired
+                && policy.hold().lineage().continues_into(lineage) =>
+        {
+            return Ok(Outcome::AlreadyRegistered);
+        }
+        Some(_) => return Ok(Outcome::Refused(Refusal::Conflict)),
+    }
+    if count >= MAX_REPLICATION_SOURCE_HOLDS_V1 {
+        return Ok(Outcome::Refused(Refusal::CapacityExhausted));
+    }
+    let tail = history.tail();
+    let (fence, phase) = match request.placement() {
+        // The anchor must still be resumable on this store.
+        Placement::Anchor => {
+            let anchor = history.anchor();
+            if !history.minimum_resume().precedes_or_equals(anchor)
+                || !anchor.precedes_or_equals(tail)
+            {
+                return Ok(Outcome::Refused(Refusal::Conflict));
+            }
+            (anchor, Phase::Attached)
+        }
+        Placement::Bootstrap => (tail, Phase::AwaitingBootstrap),
+    };
+    let target = riffdb_types::ReplicationFollowerAuditTargetV1::new(
+        lineage.database_id(),
+        lineage.history_incarnation(),
+        lineage.leadership_epoch(),
+        request.hold(),
+    )
+    .ok_or_else(invariant)?;
+    let after = Policy::new(
+        Hold::new(
+            request.hold(),
+            Kind::FollowerAcknowledgement,
+            lineage,
+            fence,
+        ),
+        tail,
+        request.budget(),
+        None,
+        phase,
+        None,
+    )
+    .map_err(value_error)?;
+    commit_transition(
+        write,
+        timestamp,
+        Action::RegisterFollower,
+        target,
+        None,
+        after,
+        Origin::ControlPlane {
+            principal: request.principal().clone(),
+            designation_epoch: lineage.leadership_epoch(),
+        },
+    )
+    .map(Outcome::Registered)
+}
+
 fn current(write: &ControlWrite, candidate: &Candidate) -> Result<Option<Current>, StorageError> {
     let transaction = write.transaction()?;
     let capabilities = transaction.open_table(CAPABILITIES).map_err(table_error)?;

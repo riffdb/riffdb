@@ -1625,6 +1625,22 @@ impl riffdb_storage_api::ReplicationRegistrationMaintenancePort for RedbSharedPo
     }
 }
 
+impl riffdb_storage_api::ControlRegistrationPort for RedbSharedPorts {
+    fn register_control_member(
+        &self,
+        request: riffdb_storage_api::ControlRegistrationRequestV1,
+        timestamp: riffdb_types::Timestamp,
+        authorize: &mut dyn FnMut(riffdb_types::LeadershipEpochV1) -> bool,
+    ) -> Result<riffdb_storage_api::ControlRegistrationOutcomeV1, StorageError> {
+        riffdb_storage_api::ControlRegistrationPort::register_control_member(
+            &self.operational(),
+            request,
+            timestamp,
+            authorize,
+        )
+    }
+}
+
 impl riffdb_storage_api::EpochStepPort for RedbSharedPorts {
     fn step_epoch(
         &self,

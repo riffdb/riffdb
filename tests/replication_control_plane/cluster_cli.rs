@@ -442,5 +442,77 @@ async fn a_production_configured_primary_is_initialised_and_led_through_the_cli(
     ];
     expected.sort();
     assert_eq!(members, expected);
+    // ADR-0410 decision 4: init and `member add` give each member a
+    // registration hold, and the primary registers the added learner under
+    // it, awaiting its bootstrap, before `member add` answers.
+    let hold_of = |status: &Value, id: u64| {
+        let hold = status["members"]
+            .as_array()
+            .expect("members")
+            .iter()
+            .find(|member| member["node_id"] == id)
+            .and_then(|member| member["registration_hold"].as_str())
+            .unwrap_or_else(|| panic!("member {id} carries a registration hold: {status}"))
+            .to_owned();
+        assert_eq!(hold.len(), 32);
+        assert_ne!(hold, "0".repeat(32));
+        hold
+    };
+    let own = hold_of(&added, node_id);
+    let learner_hold = hold_of(&added, learner_id);
+    assert_ne!(own, learner_hold);
     stop(&mut node);
+    let registrations = control_registrations(&fixture.database("primary"));
+    assert_eq!(
+        registrations
+            .iter()
+            .map(|(hold, _)| hold.clone())
+            .collect::<Vec<_>>(),
+        [learner_hold],
+        "the learner is registered once, and the node's own hold is not"
+    );
+    assert_eq!(
+        registrations[0].1,
+        riffdb_storage_api::FollowerRegistrationPhaseV1::AwaitingBootstrap
+    );
+}
+
+/// The control-plane registrations of the stopped store at `database`: each
+/// hold in hex with its phase, in audit order.
+fn control_registrations(
+    database: &std::path::Path,
+) -> Vec<(String, riffdb_storage_api::FollowerRegistrationPhaseV1)> {
+    use riffdb_storage_api::{
+        AdministrationAuditReader as _, AdministrationAuditScan, AdministrationAuditScanRequest,
+        ReplicationAdministrationOriginV1, StorageScanLimit, StoredAdministrationAuditRecordV1,
+    };
+    let ports = open_primary(database);
+    let AdministrationAuditScan::ExactEnd { records } = ports
+        .scan_administration_audit(AdministrationAuditScanRequest::new(
+            None,
+            StorageScanLimit::new(500).unwrap(),
+        ))
+        .unwrap()
+    else {
+        panic!("bounded administration evidence must end");
+    };
+    records
+        .into_iter()
+        .filter_map(|record| match record.into_parts().0 {
+            StoredAdministrationAuditRecordV1::Replication(value) => {
+                let ReplicationAdministrationOriginV1::ControlPlane { principal, .. } =
+                    value.origin()
+                else {
+                    return None;
+                };
+                assert_eq!(principal.principal_id().as_str(), "riffdb-control-plane");
+                assert_eq!(principal.actor_kind(), riffdb_types::ActorKind::Service);
+                Some((
+                    hex(value.after().hold().id().as_bytes()),
+                    value.after().phase(),
+                ))
+            }
+            _ => None,
+        })
+        .collect()
 }

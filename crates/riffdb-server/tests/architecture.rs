@@ -759,3 +759,60 @@ fn maintenance_status_reads_take_no_slot_custody_or_receipt_lock() {
         );
     }
 }
+
+/// ADR-0410 Amendment 1: the control-plane registration intent is
+/// unreachable from every request handler, configuration value, CLI command
+/// and public RPC. Across every workspace crate's sources, only the
+/// coordinator that defines it and the server's control-plane host
+/// registrar name the intent or its submission, and only the host binds the
+/// registration authority to admission.
+#[test]
+// req: CPC-012
+fn the_control_plane_registration_intent_is_built_only_by_the_control_plane_host() {
+    const HOST: &str = "riffdb-server/src/control_plane_host.rs";
+    const REGISTRAR: &str = "riffdb-server/src/control_plane_host/registrations.rs";
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("the crates directory");
+    let mut seen = std::collections::BTreeSet::new();
+    for entry in std::fs::read_dir(crates).expect("read crates directory") {
+        let source = entry.expect("read crate entry").path().join("src");
+        if !source.is_dir() {
+            continue;
+        }
+        for (path, text) in rust_sources(&source) {
+            let relative = path
+                .strip_prefix(crates)
+                .expect("a crate source")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let in_commit = relative.starts_with("riffdb-commit/src/");
+            for token in ["ControlRegistrationIntent", "submit_control_registration"] {
+                if text.contains(token) {
+                    assert!(
+                        in_commit || relative == REGISTRAR,
+                        "{relative} names {token}: only the control-plane host builds a control-plane registration"
+                    );
+                    seen.insert((token, in_commit));
+                }
+            }
+            for token in ["ControlRegistrationAuthority", ".with_registration("] {
+                if text.contains(token) {
+                    assert!(
+                        in_commit || relative == HOST || relative == REGISTRAR,
+                        "{relative} names {token}: only the control-plane host binds the registration authority"
+                    );
+                }
+            }
+        }
+    }
+    // The scan found the definition and the one builder.
+    for expected in [
+        ("ControlRegistrationIntent", true),
+        ("ControlRegistrationIntent", false),
+        ("submit_control_registration", true),
+        ("submit_control_registration", false),
+    ] {
+        assert!(seen.contains(&expected), "missing {expected:?}");
+    }
+}

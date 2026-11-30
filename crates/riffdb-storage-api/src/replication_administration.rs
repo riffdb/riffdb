@@ -9,6 +9,9 @@ pub use transaction::*;
 #[path = "replication_registration_maintenance.rs"]
 mod maintenance;
 pub use maintenance::*;
+#[path = "replication_control_registration.rs"]
+mod control_registration;
+pub use control_registration::*;
 
 use crate::{
     AuditPrincipalV1, ChangelogHistoryPointV3 as Point, ChangelogTransactionSequence,
@@ -55,6 +58,17 @@ pub enum ReplicationAdministrationOriginV1 {
     ConfiguredExpiry {
         /// Original authorized registration's administration receipt sequence.
         registration: AdministrationSequence,
+    },
+    /// A new primary's registration of a member's or learner's membership
+    /// hold, authorized by its applied designation, vote and membership, never
+    /// by a capability (ADR-0410 decision 4 and Amendment 1). Its ingress is
+    /// `ControlPlane`.
+    ControlPlane {
+        /// The fixed service principal `riffdb-control-plane`, actor kind
+        /// `Service`, with a capability id minted per registration.
+        principal: AuditPrincipalV1,
+        /// The designation's epoch, which is the store's epoch at the write.
+        designation_epoch: riffdb_types::LeadershipEpochV1,
     },
 }
 impl std::fmt::Debug for ReplicationAdministrationOriginV1 {
@@ -143,6 +157,32 @@ impl StoredReplicationAdministrationV1 {
             return Err(Error::IdentityMismatch);
         }
         match (action, before, &origin) {
+            (
+                Action::RegisterFollower,
+                None,
+                Origin::ControlPlane {
+                    principal,
+                    designation_epoch,
+                },
+            ) => {
+                // Registered at the store's own lineage at the designation's
+                // epoch, attached with the hold at or below the observed
+                // predecessor (the store's anchor, or the predecessor itself
+                // for a learner that still bootstraps).
+                if principal.actor_kind() != riffdb_types::ActorKind::Service
+                    || *designation_epoch != lineage.leadership_epoch()
+                    || after.registered_at() != observed
+                    || after.degraded_at().is_some()
+                    || after.expires_at().is_some()
+                {
+                    return Err(Error::InvalidShape);
+                }
+                match after.phase() {
+                    Phase::Attached => {}
+                    Phase::AwaitingBootstrap if hold.fence() == observed => {}
+                    _ => return Err(Error::InvalidShape),
+                }
+            }
             (Action::RegisterFollower, prior, Origin::Explicit { .. }) => {
                 if after.registered_at() != observed || after.degraded_at().is_some() {
                     return Err(Error::InvalidShape);

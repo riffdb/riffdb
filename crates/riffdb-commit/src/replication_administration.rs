@@ -95,6 +95,7 @@ pub(crate) fn drive_replication_administration<
     clock: &dyn AuthorizationClock,
     lifecycle: &dyn CommandExecutionLifecycle,
     preparation: AuthorizedReplicationAdministrationPreparation,
+    members: Option<&dyn crate::ControlRegistrationAuthority>,
 ) -> Result<ReplicationAdministrationExecutionResult, ControlPlaneExecutionError> {
     let principal = preparation.principal();
     let candidate = ReplicationAdministrationCandidateV1::new(
@@ -150,6 +151,21 @@ pub(crate) fn drive_replication_administration<
         return Err(internal_defect(
             ControlPlaneExecutionErrorDetail::CapabilityFacts,
         ));
+    }
+    // CPC-012: the registration of a member or learner the control plane's
+    // applied membership records is never retired; the operator removes the
+    // member first. Refused with nothing written, after authorization.
+    if preparation.request().action()
+        == riffdb_storage_api::ReplicationAdministrationActionV1::RetireFollower
+        && members
+            .is_some_and(|members| members.is_member_hold(preparation.request().target().hold_id()))
+    {
+        awaiting.abandon();
+        return Ok(ReplicationAdministrationExecutionResult {
+            outcome: ReplicationAdministrationResultV1::Refused(
+                ReplicationAdministrationRefusal::RegistrationConflict,
+            ),
+        });
     }
     let outcome = awaiting
         .commit(ReplicationAdministrationIntentV1::new(candidate, timestamp))

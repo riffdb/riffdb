@@ -126,6 +126,12 @@ remain. An exact retirement retry returns the original retirement receipt;
 a stale generation refuses. A registration already released by configured
 expiry cannot be reported as a successful explicit retirement.
 
+On a node that hosts a control plane, the registration of a current
+cluster member or learner is written by the control plane itself, under
+the `riffdb-control-plane` service principal, and an operator retirement of
+it refuses with `registration_conflict`; see
+[Cluster Administration](CLUSTER-ADMINISTRATION.md#registrations).
+
 The closed refusal results are `lineage_mismatch`, `registration_conflict`,
 `registration_missing_or_stale`, `expiry_reached`, and `capacity_exhausted`.
 Authentication, authorization, transport and uncertain-outcome errors use the

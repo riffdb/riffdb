@@ -27,8 +27,9 @@ holds no control store yet. It samples a new random cluster id from the
 operating system, creates the node's control store, and commits a cluster
 of one voter, this node, with the policy given (local acknowledgement by
 default). It names the database and takes the store's current leadership
-epoch as the cluster's epoch base. It answers with the new cluster in the
-`cluster status` form, with no designated primary yet.
+epoch as the cluster's epoch base, and gives the node a random registration
+hold (see [Registrations](#registrations)). It answers with the new cluster
+in the `cluster status` form, with no designated primary yet.
 
 Restart `riffdbd` after `cluster init`. The control plane starts on the
 next start, designates this node, and continues its history: the
@@ -50,7 +51,8 @@ riffdb cluster status
 ```
 
 This prints the cluster id, the answering node, every member with its
-endpoint, TLS identity and role (`voter` or `learner`), whether a
+endpoint, TLS identity, registration hold and role (`voter` or `learner`),
+whether a
 membership change is in progress, the designated primary's node id, and the
 policy (`mode`, `acknowledgement_count`, `auto_failover`).
 
@@ -65,7 +67,10 @@ riffdb cluster member replace --voter <id> --learner <id>
 
 A new node always joins as a learner. A learner becomes a voter only when
 it has caught up. Each change answers with the membership it produced, or a
-typed refusal that changed nothing.
+typed refusal that changed nothing. `member add` gives the learner a random
+registration hold, and the primary registers the learner under it, awaiting
+its bootstrap, before the command answers (see
+[Registrations](#registrations)).
 
 Before a change appends a configuration that changes the voters, the
 primary settles any open contract cutover. A proposed cutover is withdrawn
@@ -86,6 +91,41 @@ In practice, removing a live voter while another voter is down can fail.
 For example, in a three-voter cluster with node 2 stopped, removing node 3
 is refused: a write that only node 3 acknowledged would otherwise be lost.
 Remove the dead voter first while a majority is still live.
+
+## Registrations
+
+Every member record carries a registration hold: a 16-byte id, shown as 32
+hex characters in `cluster status`. The primary keeps one follower
+registration per hold (`replication_source_holds/v1`), the same row an
+operator's `follower register` writes, so it retains the history the member
+resumes from.
+
+The control plane writes these registrations itself; no command, RPC or
+configuration value asks for one. When a node is designated, and before it
+admits any application write or release at its epoch, it registers every
+other member and learner at its own lineage. After a failover the hold sits
+at the new primary's anchor. A learner added later is registered at the
+current tail, awaiting its bootstrap. Each registration is written through
+the coordinator under the fixed service principal `riffdb-control-plane`
+(actor kind `Service`, ingress `ControlPlane`), with the hold, the
+registration row and one administration audit record in one transaction.
+The audit record names the designation's epoch. A registration is written
+only while this node's latest applied designation names it at the store's
+epoch, its vote maps to that epoch, and the applied membership records the
+hold; anything else writes nothing and is retried. Registration is
+idempotent by hold id: a restart, or a later designation of the same node,
+finds the registration and writes nothing.
+
+An operator `follower retire` of a current member's or learner's
+registration is refused with `registration_conflict` and changes nothing.
+Remove the member from the cluster first.
+
+> **Release limit.** Until every member is registered at the designated
+> epoch, the primary admits nothing at that epoch, so a registration that
+> cannot be written (the 4,096-entry hold limit, or a hold id an operator
+> already retired) keeps the primary closed. Followers re-attaching to a
+> new primary, and a rebuild of a follower behind its anchor, are not
+> available yet.
 
 ## Changing the policy
 

@@ -838,6 +838,15 @@ impl ProductionGraphBuilder {
             });
             stepper
         });
+        // The registrar of every member and learner, which opens admission
+        // at a designated epoch once each is registered (ADR-0410 decision 4).
+        let control_registrar =
+            control_admission
+                .clone()
+                .map(|admission| crate::control_plane_host::Registrar {
+                    executor: coordinator.control_plane_executor(),
+                    admission,
+                });
         // `ADR-0380`: under quorum acknowledgement a contract cutover is
         // proposed only once enough followers are ready and activated only
         // once it is held; the source records the followers' reports.
@@ -1377,6 +1386,7 @@ impl ProductionGraphBuilder {
             }),
             control_stepper,
             None,
+            control_registrar,
         );
         let lifecycle_for_hosted: Arc<dyn riffdb_api_grpc::GrpcLifecycleRoute> = lifecycle.clone();
         let hosted_service: Arc<dyn ApplicationService> =

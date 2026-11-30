@@ -330,8 +330,9 @@ fn expect_line(process: &ChildProcessController, wanted: &str, deadline: Instant
 
 /// Waits until `seed` forms its group of `voters` and its control plane has
 /// designated it. A primary under a control plane admits writes only once
-/// designated, and a `Continue` designation only once its store stepped to
-/// the designated epoch. Returns whether the designation came first.
+/// designated, a `Continue` designation only once its store stepped to the
+/// designated epoch, and either only once it registered every other member
+/// at that epoch. Returns whether the designation came first.
 fn expect_formed_and_designated(
     seed: &ChildProcessController,
     voters: usize,
@@ -339,7 +340,9 @@ fn expect_formed_and_designated(
 ) -> bool {
     let formed_line = format!("{OBSERVED}\tformed\t{voters}");
     let (mut formed, mut designated, mut first) = (false, false, false);
-    while !(formed && designated) {
+    // And registered every other member at its epoch (ADR-0410 decision 4).
+    let mut registered = false;
+    while !(formed && designated && registered) {
         let line = expect_line(seed, OBSERVED, deadline);
         assert!(
             !line.ends_with("\tfailed") && !line.ends_with("\tform-failed"),
@@ -352,6 +355,8 @@ fn expect_formed_and_designated(
         {
             first |= !formed;
             designated = true;
+        } else if line.starts_with(&format!("{OBSERVED}\tregistered\t")) {
+            registered = true;
         }
     }
     first

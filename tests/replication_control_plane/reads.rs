@@ -182,12 +182,14 @@ async fn causal_bounded_and_available_reads_never_wait_on_the_read_index_gate() 
         .unwrap(),
     )
     .unwrap();
-    loop {
+    // Designated, and every member registered, so it admits writes
+    // (ADR-0410 decision 4).
+    let (mut designated, mut registered) = (false, false);
+    while !(designated && registered) {
         let line = expect_line(&seed, OBSERVED, deadline);
-        if line.starts_with(&format!("{OBSERVED}\tdesignation\t")) && line.ends_with("\tDesignated")
-        {
-            break;
-        }
+        designated |= line.starts_with(&format!("{OBSERVED}\tdesignation\t"))
+            && line.ends_with("\tDesignated");
+        registered |= line.starts_with(&format!("{OBSERVED}\tregistered\t"));
     }
     // A write, released through the open gate.
     let written = {

@@ -4401,7 +4401,7 @@ pub struct StoredReplicationAdministrationV1 {
     pub after: ::core::option::Option<StoredReplicationSourceHoldV2>,
     #[prost(oneof = "stored_replication_administration_v1::Before", tags = "7, 8, 9")]
     pub before: ::core::option::Option<stored_replication_administration_v1::Before>,
-    #[prost(oneof = "stored_replication_administration_v1::Origin", tags = "11, 12")]
+    #[prost(oneof = "stored_replication_administration_v1::Origin", tags = "11, 12, 13")]
     pub origin: ::core::option::Option<stored_replication_administration_v1::Origin>,
 }
 /// Nested message and enum types in `StoredReplicationAdministrationV1`.
@@ -4419,6 +4419,13 @@ pub mod stored_replication_administration_v1 {
     pub struct ConfiguredExpiry {
         #[prost(uint64, tag = "1")]
         pub registration_administration_sequence: u64,
+    }
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+    pub struct ControlPlane {
+        #[prost(message, optional, tag = "1")]
+        pub principal: ::core::option::Option<super::AuditPrincipalV1>,
+        #[prost(uint64, tag = "2")]
+        pub designation_epoch: u64,
     }
     #[derive(
         Clone,
@@ -4477,6 +4484,8 @@ pub mod stored_replication_administration_v1 {
         Explicit(Explicit),
         #[prost(message, tag = "12")]
         ConfiguredExpiry(ConfiguredExpiry),
+        #[prost(message, tag = "13")]
+        ControlPlane(ControlPlane),
     }
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

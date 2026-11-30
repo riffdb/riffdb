@@ -29,6 +29,7 @@ mod command_selection_policy;
 mod command_validation;
 mod control_authority;
 mod control_plane;
+mod control_registration;
 mod control_release_gate;
 mod coordinator_time;
 mod idempotency_inspection;
@@ -54,9 +55,9 @@ pub use audit_executor::{
     CapabilityCreateReceipt, CapabilityRevokeReceipt, CatalogDeploymentReceipt,
     CommandExecutionAdmissionError, CommandExecutionCapacityPermit, CommandExecutionReceipt,
     CommandExecutor, CommandIdempotencyInspector, ControlPlaneExecutionAdmissionError,
-    ControlPlaneExecutionCapacityPermit, ControlPlaneExecutor, CoordinatorCutoverSealHandle,
-    CoordinatorFenceHandle, CoordinatorLifecycleState, CoordinatorShutdownError,
-    CoordinatorStartError, CoordinatorWorkloadCapacity, EpochStepReceipt,
+    ControlPlaneExecutionCapacityPermit, ControlPlaneExecutor, ControlRegistrationReceipt,
+    CoordinatorCutoverSealHandle, CoordinatorFenceHandle, CoordinatorLifecycleState,
+    CoordinatorShutdownError, CoordinatorStartError, CoordinatorWorkloadCapacity, EpochStepReceipt,
     FollowerAcknowledgementReceipt, PrimaryFenceReceipt, QueryModuleDeploymentReceipt,
     ReactiveModulePublicationReceipt, ReadOnlyExecutionReceipt, ReplicationAdministrationReceipt,
     ReplicationRegistrationMaintenanceReceipt, RunningCommandCoordinator,
@@ -97,6 +98,9 @@ pub use control_plane::{
     ReactiveModulePublicationPreparation, ReplicationAdministrationExecutionResult,
     ReplicationAdministrationOutcome, ReplicationAdministrationRefusal,
     ReplicationAdministrationResultReceipt,
+};
+pub use control_registration::{
+    CONTROL_PLANE_PRINCIPAL, ControlRegistrationAuthority, ControlRegistrationIntent,
 };
 pub use control_release_gate::{
     ControlConfirmationRound, ControlReleaseGate, ControlReleaseRefusal,

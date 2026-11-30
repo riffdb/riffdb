@@ -1072,6 +1072,27 @@ impl ControlPlaneExecutionCapacityPermit {
         Ok(EpochStepReceipt { receiver })
     }
 
+    /// Submits one control-plane registration (ADR-0410 decision 4 and
+    /// Amendment 1). The writer commits it only as the registration authority
+    /// bound to its control admission authorizes it, under that authority's
+    /// report lock, inside the registration's write transaction; without one
+    /// it refuses with nothing written. It is admitted while admission is
+    /// closed: a new primary registers before it admits anything.
+    #[doc(hidden)]
+    pub fn submit_control_registration(
+        self,
+        intent: crate::ControlRegistrationIntent,
+    ) -> Result<ControlRegistrationReceipt, ControlPlaneExecutionAdmissionError> {
+        let (permit, submission) = self.into_submission()?;
+        let (completion, receiver) = oneshot::channel();
+        let _sender = permit.send(CoordinatorMessage::ControlRegistration {
+            intent: Box::new(intent),
+            completion,
+        });
+        drop(submission);
+        Ok(ControlRegistrationReceipt { receiver })
+    }
+
     /// Submits one bounded continuation of persisted registration policy.
     pub fn submit_replication_maintenance(
         self,
@@ -1257,6 +1278,29 @@ impl EpochStepReceipt {
     pub async fn completion(
         self,
     ) -> Result<riffdb_storage_api::EpochStepOutcomeV1, riffdb_storage_api::StorageError> {
+        self.receiver.await.unwrap_or_else(|_| {
+            Err(riffdb_storage_api::StorageError::new(
+                riffdb_storage_api::StorageErrorKind::CommitStatusUnknown,
+                None,
+            ))
+        })
+    }
+}
+
+/// Completion of one control-plane registration. Dropping the waiter does
+/// not cancel it; a lost reply is an unknown outcome the next attempt finds,
+/// since the registration is idempotent by hold id.
+#[doc(hidden)]
+pub struct ControlRegistrationReceipt {
+    receiver: oneshot::Receiver<
+        Result<riffdb_storage_api::ControlRegistrationOutcomeV1, riffdb_storage_api::StorageError>,
+    >,
+}
+impl ControlRegistrationReceipt {
+    pub async fn completion(
+        self,
+    ) -> Result<riffdb_storage_api::ControlRegistrationOutcomeV1, riffdb_storage_api::StorageError>
+    {
         self.receiver.await.unwrap_or_else(|_| {
             Err(riffdb_storage_api::StorageError::new(
                 riffdb_storage_api::StorageErrorKind::CommitStatusUnknown,
@@ -2098,6 +2142,8 @@ impl RunningCommandCoordinator {
             + ReplicationAdministrationTransactionPort
             + PrimaryFenceTransactionPort
             + riffdb_storage_api::EpochStepPort
+            + riffdb_storage_api::ControlRegistrationPort
+            + riffdb_storage_api::ControlRegistrationPort
             + ReplicationRegistrationMaintenancePort
             + ReplicationPrimaryAdmissionReadPort
             + CapabilityBootstrapAdministrationRepository
@@ -2155,6 +2201,8 @@ impl RunningCommandCoordinator {
             + ReplicationAdministrationTransactionPort
             + PrimaryFenceTransactionPort
             + riffdb_storage_api::EpochStepPort
+            + riffdb_storage_api::ControlRegistrationPort
+            + riffdb_storage_api::ControlRegistrationPort
             + ReplicationRegistrationMaintenancePort
             + ReplicationPrimaryAdmissionReadPort
             + CapabilityBootstrapAdministrationRepository
@@ -2219,6 +2267,8 @@ impl RunningCommandCoordinator {
             + ReplicationAdministrationTransactionPort
             + PrimaryFenceTransactionPort
             + riffdb_storage_api::EpochStepPort
+            + riffdb_storage_api::ControlRegistrationPort
+            + riffdb_storage_api::ControlRegistrationPort
             + ReplicationRegistrationMaintenancePort
             + ReplicationPrimaryAdmissionReadPort
             + CapabilityBootstrapAdministrationRepository
@@ -2272,6 +2322,8 @@ impl RunningCommandCoordinator {
             + ReplicationAdministrationTransactionPort
             + PrimaryFenceTransactionPort
             + riffdb_storage_api::EpochStepPort
+            + riffdb_storage_api::ControlRegistrationPort
+            + riffdb_storage_api::ControlRegistrationPort
             + ReplicationRegistrationMaintenancePort
             + ReplicationPrimaryAdmissionReadPort
             + CapabilityBootstrapAdministrationRepository
@@ -2327,6 +2379,8 @@ impl RunningCommandCoordinator {
             + ReplicationAdministrationTransactionPort
             + PrimaryFenceTransactionPort
             + riffdb_storage_api::EpochStepPort
+            + riffdb_storage_api::ControlRegistrationPort
+            + riffdb_storage_api::ControlRegistrationPort
             + ReplicationRegistrationMaintenancePort
             + ReplicationPrimaryAdmissionReadPort
             + CapabilityBootstrapAdministrationRepository
@@ -2835,6 +2889,15 @@ enum CoordinatorMessage {
             Result<ReplicationRegistrationMaintenanceResultV1, ControlPlaneExecutionError>,
         >,
     },
+    ControlRegistration {
+        intent: Box<crate::ControlRegistrationIntent>,
+        completion: oneshot::Sender<
+            Result<
+                riffdb_storage_api::ControlRegistrationOutcomeV1,
+                riffdb_storage_api::StorageError,
+            >,
+        >,
+    },
     CapabilityRevoke {
         preparation: Box<CapabilityRevokePreparation>,
         completion:
@@ -2919,6 +2982,18 @@ trait CoordinatorActorOperations: Send {
         ))
     }
 
+    fn register_control_member(
+        &mut self,
+        _intent: &crate::ControlRegistrationIntent,
+        _authority: Option<Arc<dyn crate::ControlRegistrationAuthority>>,
+    ) -> Result<riffdb_storage_api::ControlRegistrationOutcomeV1, riffdb_storage_api::StorageError>
+    {
+        Err(riffdb_storage_api::StorageError::new(
+            riffdb_storage_api::StorageErrorKind::Unavailable,
+            None,
+        ))
+    }
+
     fn maintain_replication(
         &mut self,
     ) -> Result<ReplicationRegistrationMaintenanceResultV1, ControlPlaneExecutionError>;
@@ -2926,6 +3001,15 @@ trait CoordinatorActorOperations: Send {
         &mut self,
         preparation: AuthorizedReplicationAdministrationPreparation,
     ) -> Result<ReplicationAdministrationExecutionResult, ControlPlaneExecutionError>;
+    /// As [`Self::administer_replication`], refusing to retire the
+    /// registration of a member or learner `members` records (CPC-012).
+    fn administer_replication_guarded(
+        &mut self,
+        preparation: AuthorizedReplicationAdministrationPreparation,
+        _members: Option<Arc<dyn crate::ControlRegistrationAuthority>>,
+    ) -> Result<ReplicationAdministrationExecutionResult, ControlPlaneExecutionError> {
+        self.administer_replication(preparation)
+    }
     fn append_audit(
         &mut self,
         input: &dyn AdministrationAuditInputView,
@@ -3062,6 +3146,7 @@ where
         + ReplicationAdministrationTransactionPort
         + PrimaryFenceTransactionPort
         + riffdb_storage_api::EpochStepPort
+        + riffdb_storage_api::ControlRegistrationPort
         + ReplicationRegistrationMaintenancePort
         + CapabilityBootstrapAdministrationRepository
         + Send,
@@ -3079,6 +3164,48 @@ where
         request: riffdb_storage_api::EpochStepRequestV1,
     ) -> Result<riffdb_storage_api::EpochStepOutcomeV1, riffdb_storage_api::StorageError> {
         riffdb_storage_api::EpochStepPort::step_epoch(&self.repository, request)
+    }
+
+    fn register_control_member(
+        &mut self,
+        intent: &crate::ControlRegistrationIntent,
+        authority: Option<Arc<dyn crate::ControlRegistrationAuthority>>,
+    ) -> Result<riffdb_storage_api::ControlRegistrationOutcomeV1, riffdb_storage_api::StorageError>
+    {
+        // A capability id minted for this registration, as for a
+        // designation promotion's service principal (ADR-0405 decision 5).
+        let capability = self
+            .service_uuids
+            .next_uuid_v7()
+            .ok()
+            .and_then(|bytes| riffdb_types::CapabilityId::from_bytes(bytes).ok());
+        let timestamp = self.administration_clock.now().map_err(|_| {
+            riffdb_storage_api::StorageError::new(
+                riffdb_storage_api::StorageErrorKind::Unavailable,
+                None,
+            )
+        })?;
+        crate::control_registration::drive_control_registration(
+            &self.repository,
+            authority,
+            capability,
+            timestamp,
+            intent,
+        )
+    }
+
+    fn administer_replication_guarded(
+        &mut self,
+        preparation: AuthorizedReplicationAdministrationPreparation,
+        members: Option<Arc<dyn crate::ControlRegistrationAuthority>>,
+    ) -> Result<ReplicationAdministrationExecutionResult, ControlPlaneExecutionError> {
+        drive_replication_administration(
+            &self.repository,
+            self.authorization_clock.as_ref(),
+            &self.lifecycle,
+            preparation,
+            members.as_deref(),
+        )
     }
 
     fn append_audit(
@@ -3267,6 +3394,7 @@ where
             self.authorization_clock.as_ref(),
             &self.lifecycle,
             preparation,
+            None,
         )
     }
     fn maintain_replication(
@@ -4178,6 +4306,7 @@ impl CommandWriter {
                 CoordinatorMessage::ReadOnlyCommand { .. }
                     | CoordinatorMessage::IdempotencyInspection { .. }
                     | CoordinatorMessage::EpochStep { .. }
+                    | CoordinatorMessage::ControlRegistration { .. }
                     | CoordinatorMessage::Shutdown
             ),
             WorkUnit::Shutdown => false,
@@ -4598,7 +4727,24 @@ impl CommandWriter {
                 preparation,
                 completion,
             } => {
-                let result = self.operations.administer_replication(*preparation);
+                // A current member's registration is never retired (CPC-012).
+                let members = self
+                    .control
+                    .get()
+                    .and_then(|control| control.registration_authority());
+                let result = self
+                    .operations
+                    .administer_replication_guarded(*preparation, members);
+                let _receiver_may_be_dropped = completion.send(result);
+            }
+            CoordinatorMessage::ControlRegistration { intent, completion } => {
+                // Authorized only by the control plane bound to admission,
+                // never by the caller (ADR-0410 Amendment 1).
+                let authority = self
+                    .control
+                    .get()
+                    .and_then(|control| control.registration_authority());
+                let result = self.operations.register_control_member(&intent, authority);
                 let _receiver_may_be_dropped = completion.send(result);
             }
             CoordinatorMessage::FollowerAcknowledgement {
@@ -5387,10 +5533,12 @@ fn reject_work_unit_not_admitted(unit: WorkUnit) {
                 let _ =
                     completion.send(Err(ControlPlaneExecutionError::control_admission_closed()));
             }
-            // Reads, the epoch step and shutdown are never refused here.
+            // Reads, the epoch step, control-plane registrations and
+            // shutdown are never refused here.
             CoordinatorMessage::ReadOnlyCommand { .. }
             | CoordinatorMessage::IdempotencyInspection { .. }
             | CoordinatorMessage::EpochStep { .. }
+            | CoordinatorMessage::ControlRegistration { .. }
             | CoordinatorMessage::Shutdown => {}
         },
         WorkUnit::Shutdown => {}
@@ -5616,6 +5764,12 @@ fn reject_message_fenced(
                 None,
             )));
         }
+        CoordinatorMessage::ControlRegistration { completion, .. } => {
+            let _ = completion.send(Err(riffdb_storage_api::StorageError::new(
+                riffdb_storage_api::StorageErrorKind::Unavailable,
+                None,
+            )));
+        }
         CoordinatorMessage::ReplicationMaintenance { completion } => {
             let _ = completion.send(Err(ControlPlaneExecutionError::coordinator_fenced_for(
                 cause,
@@ -5685,6 +5839,12 @@ fn reject_message_stopped(message: CoordinatorMessage) {
                 None,
             )));
         }
+        CoordinatorMessage::ControlRegistration { completion, .. } => {
+            let _ = completion.send(Err(riffdb_storage_api::StorageError::new(
+                riffdb_storage_api::StorageErrorKind::Unavailable,
+                None,
+            )));
+        }
         CoordinatorMessage::ReplicationMaintenance { completion } => {
             let _ = completion.send(Err(ControlPlaneExecutionError::coordinator_stopped()));
         }
@@ -5724,6 +5884,7 @@ fn command_grouping_class(message: &CoordinatorMessage) -> CommandGroupingClass 
         | CoordinatorMessage::ReplicationAdministration { .. }
         | CoordinatorMessage::FollowerAcknowledgement { .. }
         | CoordinatorMessage::EpochStep { .. }
+        | CoordinatorMessage::ControlRegistration { .. }
         | CoordinatorMessage::ReplicationMaintenance { .. }
         | CoordinatorMessage::CapabilityRevoke { .. }
         | CoordinatorMessage::CapabilityBootstrap { .. }

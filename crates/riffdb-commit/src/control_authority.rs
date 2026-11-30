@@ -394,6 +394,13 @@ pub struct ControlAdmission {
     clock: Arc<dyn ControlLeaseClock>,
     /// The leadership epoch the store's writes carry; zero while none.
     data_epoch: AtomicU64,
+    /// The control plane's authority over its own registrations; with one,
+    /// nothing is admitted at an epoch until every member and learner is
+    /// registered at it (ADR-0410 decision 4, CPC-012).
+    registration: Option<Arc<dyn crate::ControlRegistrationAuthority>>,
+    /// The epoch every member and learner was last registered at; zero while
+    /// none.
+    registered_epoch: AtomicU64,
 }
 
 impl std::fmt::Debug for ControlAdmission {
@@ -402,6 +409,7 @@ impl std::fmt::Debug for ControlAdmission {
             .field("authority", &self.authority)
             .field("vote", &self.vote)
             .field("data_epoch", &self.data_epoch)
+            .field("registered_epoch", &self.registered_epoch)
             .finish_non_exhaustive()
     }
 }
@@ -422,7 +430,41 @@ impl ControlAdmission {
             vote,
             clock,
             data_epoch: AtomicU64::new(data_epoch.map_or(0, LeadershipEpochV1::get)),
+            registration: None,
+            registered_epoch: AtomicU64::new(0),
         }
+    }
+
+    /// Binds the control plane's registration authority: from then on a
+    /// request is admitted at an epoch only once [`Self::mark_registered`]
+    /// recorded that every member and learner is registered at it, and the
+    /// coordinator commits a control-plane registration only as `authority`
+    /// authorizes it (ADR-0410 decision 4 and Amendment 1).
+    #[must_use]
+    pub fn with_registration(
+        mut self,
+        authority: Arc<dyn crate::ControlRegistrationAuthority>,
+    ) -> Self {
+        self.registration = Some(authority);
+        self
+    }
+
+    /// The bound registration authority, if any.
+    #[must_use]
+    pub fn registration_authority(&self) -> Option<Arc<dyn crate::ControlRegistrationAuthority>> {
+        self.registration.clone()
+    }
+
+    /// Records that every member and learner is registered at `epoch`.
+    pub fn mark_registered(&self, epoch: LeadershipEpochV1) {
+        self.registered_epoch
+            .fetch_max(epoch.get(), Ordering::SeqCst);
+    }
+
+    /// The epoch every member and learner was last registered at.
+    #[must_use]
+    pub fn registered_epoch(&self) -> Option<LeadershipEpochV1> {
+        LeadershipEpochV1::new(self.registered_epoch.load(Ordering::SeqCst))
     }
 
     /// Records that the store now writes at `epoch`: after a promotion or a
@@ -450,6 +492,11 @@ impl ControlAdmission {
     fn check(&self) -> Result<LeadershipEpochV1, AdmissionRefusal> {
         let epoch = self.authority.check(&self.vote, self.clock.now())?;
         if self.data_epoch.load(Ordering::SeqCst) != epoch.get() {
+            return Err(AdmissionRefusal::Closed);
+        }
+        if self.registration.is_some()
+            && self.registered_epoch.load(Ordering::SeqCst) != epoch.get()
+        {
             return Err(AdmissionRefusal::Closed);
         }
         Ok(epoch)
@@ -618,6 +665,57 @@ mod tests {
             Err(AdmissionRefusal::Closed),
             "a request admitted at 3 is never released at 7"
         );
+    }
+
+    struct NoAuthority;
+    impl crate::ControlRegistrationAuthority for NoAuthority {
+        fn authorizes(
+            &self,
+            _: LeadershipEpochV1,
+            _: riffdb_types::ReplicationSourceHoldIdV1,
+        ) -> bool {
+            false
+        }
+        fn is_member_hold(&self, _: riffdb_types::ReplicationSourceHoldIdV1) -> bool {
+            false
+        }
+    }
+
+    /// ADR-0410 decision 4 (CPC-012): with the control plane's registration
+    /// authority bound, nothing is admitted at an epoch until every member
+    /// and learner is registered at it; a registration at an earlier epoch
+    /// admits nothing at a later one, and the registered epoch never moves
+    /// back.
+    // req: CPC-012
+    #[test]
+    fn nothing_is_admitted_at_an_epoch_before_its_registrations() {
+        let cell = Arc::new(AdmissionAuthorityCell::closed());
+        let writer = cell.try_claim_writer().unwrap();
+        let vote = Arc::new(ControlVoteCell::new());
+        let admission = ControlAdmission::new(
+            Arc::clone(&cell),
+            Arc::clone(&vote),
+            Arc::new(MonotonicLeaseClock::new()),
+            Some(epoch(4)),
+        )
+        .with_registration(Arc::new(NoAuthority));
+        assert!(admission.registration_authority().is_some());
+        vote.publish(epoch(4));
+        writer.open(epoch(4), AuthorityInstant::UNBOUNDED);
+        assert_eq!(admission.registered_epoch(), None);
+        assert!(admission.admit().is_err(), "not yet registered");
+        assert!(admission.step_authorized(epoch(4)), "the step is not gated");
+        admission.mark_registered(epoch(4));
+        assert_eq!(admission.registered_epoch(), Some(epoch(4)));
+        assert!(admission.admit().is_ok());
+        vote.publish(epoch(5));
+        writer.open(epoch(5), AuthorityInstant::UNBOUNDED);
+        admission.set_data_epoch(epoch(5));
+        assert!(admission.admit().is_err(), "registered at 4, not at 5");
+        admission.mark_registered(epoch(3));
+        assert_eq!(admission.registered_epoch(), Some(epoch(4)));
+        admission.mark_registered(epoch(5));
+        assert!(admission.admit().is_ok());
     }
 
     #[test]

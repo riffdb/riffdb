@@ -639,3 +639,196 @@ fn lifecycle_process_crashes_recover_complete_receipt_hold_and_allocator_or_neit
         }
     }
 }
+
+/// The control plane's fixed service principal, with capability `seed`.
+fn control_principal(seed: u8) -> AuditPrincipalV1 {
+    AuditPrincipalV1::new(
+        riffdb_types::ActorId::new("riffdb-control-plane").unwrap(),
+        riffdb_types::ActorKind::Service,
+        capability_id(seed),
+        std::num::NonZeroU64::MIN,
+    )
+}
+
+fn control_request(
+    hold: u8,
+    placement: riffdb_storage_api::ControlRegistrationPlacementV1,
+) -> riffdb_storage_api::ControlRegistrationRequestV1 {
+    riffdb_storage_api::ControlRegistrationRequestV1::new(
+        ReplicationSourceHoldIdV1::new([hold; 16]).unwrap(),
+        placement,
+        FollowerHoldBudget::new(1 << 20).unwrap(),
+        control_principal(hold),
+    )
+}
+
+/// The stored hold row of `hold`.
+fn hold_row(
+    ports: &RedbOperationalPorts,
+    hold: u8,
+) -> Option<riffdb_storage_api::ReplicationSourceHoldStateV1> {
+    let key = riffdb_storage_api::ReplicationSourceHoldV1::storage_key_for(
+        ReplicationSourceHoldIdV1::new([hold; 16]).unwrap(),
+        riffdb_storage_api::ReplicationSourceHoldKindV1::FollowerAcknowledgement,
+    );
+    let pin = ports.shared.database.begin_read().unwrap();
+    let holds = pin
+        .open_table(crate::changelog_v3_activation::SOURCE_HOLDS)
+        .unwrap();
+    holds.get(key.as_slice()).unwrap().map(|row| {
+        *riffdb_storage_api::proto_codec::decode_replication_source_hold(row.value())
+            .unwrap()
+            .value()
+    })
+}
+
+/// ADR-0410 decision 4 and Amendment 1 (CPC-012): a control-plane
+/// registration is asked for its authority inside its write transaction at
+/// the store's epoch, writes nothing when refused, and otherwise writes the
+/// registration row, its hold and one audit record naming the control
+/// plane's service principal and the designation epoch, atomically; a repeat
+/// by hold id writes nothing, also after a restart.
+// req: CPC-012
+#[test]
+fn control_registration_is_authorized_atomic_and_idempotent_by_hold_id() {
+    use riffdb_storage_api::{
+        ControlRegistrationOutcomeV1 as Outcome, ControlRegistrationPlacementV1 as Placement,
+        ControlRegistrationPort as _, ControlRegistrationRefusalV1 as Refusal,
+        FollowerRegistrationPhaseV1, ReplicationAdministrationOriginV1,
+        ReplicationSourceHoldStateV1,
+    };
+    let (scope, ports, _) = fixture();
+    let before = history(&ports);
+    let audits = audit_count(&ports);
+    let epoch = ports.shared.durable_commit_epoch();
+    let at = Timestamp::new(40, 0).unwrap();
+
+    // Refused authority: asked at the store's epoch, nothing written.
+    let mut asked = Vec::new();
+    assert_eq!(
+        ports
+            .register_control_member(control_request(0x51, Placement::Anchor), at, &mut |e| {
+                asked.push(e);
+                false
+            })
+            .unwrap(),
+        Outcome::Refused(Refusal::NotAuthorized)
+    );
+    assert_eq!(asked, [before.lineage().leadership_epoch()]);
+    assert_eq!(audit_count(&ports), audits);
+    assert_eq!(ports.shared.durable_commit_epoch(), epoch);
+    assert_eq!(history(&ports), before);
+    assert_eq!(hold_row(&ports, 0x51), None);
+
+    // Authorized at the anchor: row, hold and audit record together.
+    let Outcome::Registered(record) = ports
+        .register_control_member(control_request(0x51, Placement::Anchor), at, &mut |_| true)
+        .unwrap()
+    else {
+        panic!("registered");
+    };
+    assert_eq!(audit_count(&ports), audits + 1);
+    assert_eq!(record.before(), None);
+    let after = record.after();
+    assert_eq!(after.phase(), FollowerRegistrationPhaseV1::Attached);
+    assert_eq!(after.hold().fence(), before.anchor());
+    assert_eq!(after.hold().lineage(), before.lineage());
+    let ReplicationAdministrationOriginV1::ControlPlane {
+        principal,
+        designation_epoch,
+    } = record.origin()
+    else {
+        panic!("a control-plane origin");
+    };
+    assert_eq!(principal.principal_id().as_str(), "riffdb-control-plane");
+    assert_eq!(principal.actor_kind(), riffdb_types::ActorKind::Service);
+    assert_eq!(*designation_epoch, before.lineage().leadership_epoch());
+    assert_eq!(
+        hold_row(&ports, 0x51),
+        Some(ReplicationSourceHoldStateV1::Registered(after))
+    );
+
+    // Idempotent by hold id, under a fresh capability and either placement.
+    let epoch = ports.shared.durable_commit_epoch();
+    for placement in [Placement::Anchor, Placement::Bootstrap] {
+        assert_eq!(
+            ports
+                .register_control_member(control_request(0x51, placement), at, &mut |_| true)
+                .unwrap(),
+            Outcome::AlreadyRegistered
+        );
+    }
+    assert_eq!(audit_count(&ports), audits + 1);
+    assert_eq!(ports.shared.durable_commit_epoch(), epoch);
+
+    // A learner added under this primary awaits its bootstrap at the tail
+    // the registration found.
+    let tail = history(&ports).tail();
+    let Outcome::Registered(learner) = ports
+        .register_control_member(control_request(0x52, Placement::Bootstrap), at, &mut |_| true)
+        .unwrap()
+    else {
+        panic!("registered");
+    };
+    assert_eq!(
+        learner.after().phase(),
+        FollowerRegistrationPhaseV1::AwaitingBootstrap
+    );
+    assert_eq!(learner.after().hold().fence(), tail);
+    assert!(learner.administration_sequence() > record.administration_sequence());
+
+    // A restart finds both, and writes nothing.
+    drop(ports);
+    let ports = reopen_operational(&scope.0);
+    let epoch = ports.shared.durable_commit_epoch();
+    for hold in [0x51, 0x52] {
+        assert_eq!(
+            ports
+                .register_control_member(control_request(hold, Placement::Anchor), at, &mut |_| true)
+                .unwrap(),
+            Outcome::AlreadyRegistered
+        );
+    }
+    assert_eq!(audit_count(&ports), audits + 2);
+    assert_eq!(ports.shared.durable_commit_epoch(), epoch);
+    crate::changelog_v3_roots::validate_retained_history(
+        &ports.shared.database.begin_read().unwrap(),
+    )
+    .unwrap();
+}
+
+/// A control-plane registration never revives a retired registration of
+/// the same hold id: it is refused as a conflict and writes nothing.
+// req: CPC-012
+#[test]
+fn control_registration_of_a_retired_hold_is_a_conflict() {
+    use riffdb_storage_api::{
+        ControlRegistrationOutcomeV1 as Outcome, ControlRegistrationPlacementV1 as Placement,
+        ControlRegistrationPort as _, ControlRegistrationRefusalV1 as Refusal,
+    };
+    let (_scope, ports, target) = fixture();
+    let ResultV1::Applied(original) = execute(&ports, register(target)) else {
+        panic!("registration");
+    };
+    assert!(matches!(
+        execute(
+            &ports,
+            Request::retire(request_id(31), target, original.generation())
+        ),
+        ResultV1::Applied(_)
+    ));
+    let audits = audit_count(&ports);
+    let row = hold_row(&ports, 0x71);
+    assert_eq!(
+        ports
+            .register_control_member(
+                control_request(0x71, Placement::Anchor),
+                Timestamp::new(40, 0).unwrap(),
+                &mut |_| true
+            )
+            .unwrap(),
+        Outcome::Refused(Refusal::Conflict)
+    );
+    assert_eq!(audit_count(&ports), audits);
+    assert_eq!(hold_row(&ports, 0x71), row);
+}

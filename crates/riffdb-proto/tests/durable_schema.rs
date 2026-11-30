@@ -1928,7 +1928,11 @@ fn closed_oneof_and_enum_registries_are_exact() {
             ),
             (
                 "riffdb.storage.v1.StoredReplicationAdministrationV1.origin".to_owned(),
-                vec![("explicit", 11), ("configured_expiry", 12)],
+                vec![
+                    ("explicit", 11),
+                    ("configured_expiry", 12),
+                    ("control_plane", 13),
+                ],
             ),
             (
                 "riffdb.storage.v1.StoredAdministrationSequenceAllocatorV1.state".to_owned(),
@@ -2508,7 +2512,7 @@ fn replication_administration_nested_origin_and_closed_actions_are_exact() {
             .iter()
             .map(|v| v.name())
             .collect::<Vec<_>>(),
-        ["Explicit", "ConfiguredExpiry"]
+        ["Explicit", "ConfiguredExpiry", "ControlPlane"]
     );
     let explicit = &record.nested_type[0];
     assert_eq!(
@@ -2531,6 +2535,31 @@ fn replication_administration_nested_origin_and_closed_actions_are_exact() {
             .map(|f| (f.name(), f.number()))
             .collect::<Vec<_>>(),
         [("registration_administration_sequence", 1)]
+    );
+    // ADR-0410 Amendment 1: the control-plane origin names its service
+    // principal and the designation's epoch.
+    let control_plane = &record.nested_type[2];
+    assert_eq!(
+        control_plane
+            .field
+            .iter()
+            .map(|f| (f.name(), f.number()))
+            .collect::<Vec<_>>(),
+        [("principal", 1), ("designation_epoch", 2)]
+    );
+    assert_eq!(
+        record
+            .field
+            .iter()
+            .filter(|f| f.oneof_index.is_some())
+            .map(|f| (f.name(), f.number()))
+            .skip(3)
+            .collect::<Vec<_>>(),
+        [
+            ("explicit", 11),
+            ("configured_expiry", 12),
+            ("control_plane", 13)
+        ]
     );
 }
 
@@ -2640,10 +2669,12 @@ fn registry_completion_descriptor_is_exact_and_predecessor_digest_remains_frozen
     // ADR-0398 added the store instance identity to the follower record in
     // place, before 1.0, which changed this digest once. ADR-0403 decision 9
     // added the minimum-resume epoch to the changelog history record in place,
-    // before 1.0, which changed it again.
+    // before 1.0, which changed it again. ADR-0410 decision 4 added the
+    // control-plane origin to the replication administration record in place,
+    // before 1.0, which changed it once more.
     assert_eq!(
         digest_hex,
-        "d633e6ca6e03adb406fbbee1a6c5a7314660dfe748f30bb95db4c9f40c49b74c"
+        "167145ea098c612f7aa79e15b5e26ef3fe8ff122ec531a8145e7b0d7bf3ea2ef"
     );
     assert_ne!(digest, record_registry_digest());
 }
