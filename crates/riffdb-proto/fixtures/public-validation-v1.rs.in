@@ -12491,6 +12491,159 @@ fn validate_acknowledge_promotion_receipt_loss_response(
 impl_public_message!(v1::AcknowledgePromotionReceiptLossRequest, MAX_PUBLIC_REQUEST_BYTES, 1, &[], &[], preflight_acknowledge_promotion_receipt_loss, validate_acknowledge_promotion_receipt_loss);
 impl_public_message!(v1::AcknowledgePromotionReceiptLossResponse, MAX_PUBLIC_RESPONSE_BYTES, 1, &[], &[], preflight_acknowledge_promotion_receipt_loss_response, validate_acknowledge_promotion_receipt_loss_response);
 
+// The cluster operator surface (ADR-0387 decision 12). Member text is
+// bounded by a DNS name's length; the member list by twice the voter limit.
+const MAX_CLUSTER_MEMBER_TEXT_BYTES: usize = 253;
+const MAX_CLUSTER_MEMBERS: usize = 2 * riffdb_types::MAX_REPLICATION_VOTERS_V1;
+fn preflight_cluster_policy(input: &[u8]) -> Result<(), PublicWireError> {
+    preflight_nested_message(input, 3, &[], &[], &[], &[])
+}
+fn preflight_cluster_member(input: &[u8]) -> Result<(), PublicWireError> {
+    preflight_nested_message(input, 5, &[], &[], &[], &[])
+}
+fn preflight_cluster_status(input: &[u8]) -> Result<(), PublicWireError> {
+    preflight_nested_message(
+        input,
+        6,
+        &[3],
+        &[],
+        &[
+            NestedRule { field: 3, preflight: preflight_cluster_member },
+            NestedRule { field: 6, preflight: preflight_cluster_policy },
+        ],
+        &[RepeatedRule { field: 3, maximum: MAX_CLUSTER_MEMBERS, wire: RepeatedWire::LengthDelimited }],
+    )
+}
+fn preflight_cluster_learner(input: &[u8]) -> Result<(), PublicWireError> {
+    preflight_nested_message(input, 3, &[], &[], &[], &[])
+}
+fn preflight_cluster_voter_replacement(input: &[u8]) -> Result<(), PublicWireError> {
+    preflight_nested_message(input, 2, &[], &[], &[], &[])
+}
+fn preflight_get_cluster_status(input: &[u8]) -> Result<(), PublicWireError> {
+    preflight_nested_message(input, 1, &[], &[], &[], &[])
+}
+fn preflight_get_cluster_status_response(input: &[u8]) -> Result<(), PublicWireError> {
+    preflight_nested_message(
+        input,
+        2,
+        &[],
+        &[&[1, 2]],
+        &[NestedRule { field: 1, preflight: preflight_cluster_status }],
+        &[],
+    )
+}
+fn preflight_change_cluster(input: &[u8]) -> Result<(), PublicWireError> {
+    preflight_nested_message_with_limit(
+        input,
+        MAX_PUBLIC_REQUEST_BYTES,
+        6,
+        &[],
+        &[&[2, 3, 4, 5, 6]],
+        &[
+            NestedRule { field: 2, preflight: preflight_cluster_learner },
+            NestedRule { field: 5, preflight: preflight_cluster_voter_replacement },
+            NestedRule { field: 6, preflight: preflight_cluster_policy },
+        ],
+        &[],
+    )
+}
+fn preflight_change_cluster_response(input: &[u8]) -> Result<(), PublicWireError> {
+    preflight_nested_message(
+        input,
+        2,
+        &[],
+        &[&[1, 2]],
+        &[NestedRule { field: 1, preflight: preflight_cluster_status }],
+        &[],
+    )
+}
+fn cluster_text(text: &str) -> Result<(), PublicWireError> {
+    if text.is_empty() || text.len() > MAX_CLUSTER_MEMBER_TEXT_BYTES {
+        return Err(PublicWireError::InvalidValue);
+    }
+    Ok(())
+}
+fn cluster_node(node_id: u64) -> Result<(), PublicWireError> {
+    if node_id == 0 {
+        return Err(PublicWireError::InvalidIdentity);
+    }
+    Ok(())
+}
+fn validate_cluster_policy(policy: &v1::ClusterPolicy) -> Result<(), PublicWireError> {
+    match v1::ClusterAcknowledgementMode::try_from(policy.mode) {
+        Ok(v1::ClusterAcknowledgementMode::Unspecified) | Err(_) => Err(PublicWireError::InvalidEnum),
+        Ok(_) => Ok(()),
+    }
+}
+fn validate_cluster_refusal(refusal: i32) -> Result<(), PublicWireError> {
+    match v1::ClusterRefusal::try_from(refusal) {
+        Ok(v1::ClusterRefusal::Unspecified) | Err(_) => Err(PublicWireError::InvalidEnum),
+        Ok(_) => Ok(()),
+    }
+}
+fn validate_cluster_status(status: &v1::ClusterStatus) -> Result<(), PublicWireError> {
+    if status.cluster_id.len() != 16 {
+        return Err(PublicWireError::InvalidIdentity);
+    }
+    cluster_node(status.node_id)?;
+    if status.members.len() > MAX_CLUSTER_MEMBERS {
+        return Err(PublicWireError::TooManyItems);
+    }
+    let mut previous = 0;
+    for member in &status.members {
+        cluster_node(member.node_id)?;
+        if member.node_id <= previous {
+            return Err(PublicWireError::InvalidValue);
+        }
+        previous = member.node_id;
+        cluster_text(&member.endpoint)?;
+        cluster_text(&member.tls_identity)?;
+        if !(member.registration_hold.is_empty() || member.registration_hold.len() == 16) {
+            return Err(PublicWireError::InvalidIdentity);
+        }
+    }
+    validate_cluster_policy(status.policy.as_ref().ok_or(PublicWireError::MissingRequiredField)?)
+}
+fn validate_get_cluster_status(message: &v1::GetClusterStatusRequest) -> Result<(), PublicWireError> {
+    request_id(&message.request_id)
+}
+fn validate_get_cluster_status_response(
+    message: &v1::GetClusterStatusResponse,
+) -> Result<(), PublicWireError> {
+    match message.result.as_ref().ok_or(PublicWireError::MissingRequiredField)? {
+        v1::get_cluster_status_response::Result::Status(status) => validate_cluster_status(status),
+        v1::get_cluster_status_response::Result::Refused(refusal) => validate_cluster_refusal(*refusal),
+    }
+}
+fn validate_change_cluster(message: &v1::ChangeClusterRequest) -> Result<(), PublicWireError> {
+    request_id(&message.request_id)?;
+    match message.change.as_ref().ok_or(PublicWireError::MissingRequiredField)? {
+        v1::change_cluster_request::Change::AddLearner(learner) => {
+            cluster_node(learner.node_id)?;
+            cluster_text(&learner.endpoint)?;
+            cluster_text(&learner.tls_identity)
+        }
+        v1::change_cluster_request::Change::PromoteLearner(node)
+        | v1::change_cluster_request::Change::RemoveMember(node) => cluster_node(*node),
+        v1::change_cluster_request::Change::ReplaceVoter(replacement) => {
+            cluster_node(replacement.voter_node_id)?;
+            cluster_node(replacement.learner_node_id)
+        }
+        v1::change_cluster_request::Change::SetPolicy(policy) => validate_cluster_policy(policy),
+    }
+}
+fn validate_change_cluster_response(message: &v1::ChangeClusterResponse) -> Result<(), PublicWireError> {
+    match message.result.as_ref().ok_or(PublicWireError::MissingRequiredField)? {
+        v1::change_cluster_response::Result::Changed(status) => validate_cluster_status(status),
+        v1::change_cluster_response::Result::Refused(refusal) => validate_cluster_refusal(*refusal),
+    }
+}
+impl_public_message!(v1::GetClusterStatusRequest, MAX_PUBLIC_REQUEST_BYTES, 1, &[], &[], preflight_get_cluster_status, validate_get_cluster_status);
+impl_public_message!(v1::GetClusterStatusResponse, MAX_PUBLIC_RESPONSE_BYTES, 2, &[], &[&[1, 2]], preflight_get_cluster_status_response, validate_get_cluster_status_response);
+impl_public_message!(v1::ChangeClusterRequest, MAX_PUBLIC_REQUEST_BYTES, 6, &[], &[&[2, 3, 4, 5, 6]], preflight_change_cluster, validate_change_cluster);
+impl_public_message!(v1::ChangeClusterResponse, MAX_PUBLIC_RESPONSE_BYTES, 2, &[], &[&[1, 2]], preflight_change_cluster_response, validate_change_cluster_response);
+
 #[cfg(test)]
 mod application_reimport_tests {
     use super::*;
