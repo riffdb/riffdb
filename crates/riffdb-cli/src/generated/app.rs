@@ -3855,11 +3855,12 @@ async fn application_command(
                     capability_id
                 }
             };
+            let principal = format!("app:{}", locked.manifest().application_name());
             let disposition = match create_compiled_role_binding(
                 PreparedRoleBinding {
                     role: compiled_role.clone(),
-                    bound_grant: None,
-                    principal: format!("app:{}", locked.manifest().application_name()),
+                    bound_grant: deployment_role_grant(&compiled_role, &principal),
+                    principal,
                     actor_kind: RoleActorKind::Service,
                     lifetime_seconds: lifetime_seconds.to_string(),
                     audiences: vec![authentication_audience.clone()],
@@ -11392,11 +11393,12 @@ async fn rotate_application_credential(
 
     if rotation.phase == ApplicationCredentialRotationPhase::IntentRetained {
         let successor_id = rotation.successor_capability_id.clone();
+        let principal = format!("app:{}", role.application_name());
         let disposition = create_compiled_role_binding(
             PreparedRoleBinding {
                 role: role.clone(),
-                bound_grant: None,
-                principal: format!("app:{}", role.application_name()),
+                bound_grant: deployment_role_grant(role, &principal),
+                principal,
                 actor_kind: RoleActorKind::Service,
                 lifetime_seconds: lifetime_seconds.to_string(),
                 audiences: vec![authentication_audience.to_owned()],
@@ -12216,6 +12218,22 @@ fn role_description(role: &CompiledApplicationRole) -> serde_json::Value {
             "field": output.field(),
         })).collect::<Vec<_>>(),
     })
+}
+
+/// The grant an application deployment provisions for its service principal.
+///
+/// Deployment accepts no principal-fact input, so a role that declares no
+/// facts binds the complete empty fact set exactly as `role bind` does. That
+/// bound grant carries every operation the role names, including the reactive,
+/// query, and command permissions the compiler withholds from the unbound
+/// grant once the contract declares any row policy (ADR-0114). A role that
+/// declares facts keeps the unbound grant: deployment cannot bind facts it
+/// was never given.
+fn deployment_role_grant(
+    role: &CompiledApplicationRole,
+    principal: &str,
+) -> Option<CapabilityGrantV1> {
+    bind_role_principal_facts(role, principal, None).ok()
 }
 
 fn bind_role_principal_facts(

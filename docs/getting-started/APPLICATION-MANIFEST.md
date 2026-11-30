@@ -325,6 +325,19 @@ must exactly match the symbolic `principal_fact_schemas` reported by
 [Row policies](../security/ROW-POLICIES.md). Generated application clients
 never receive the document, policy bytecode, or a policy-bypass parameter.
 
+`riffdb application deploy --provision-role <ROLE>`, `riffdb push
+--provision-role <ROLE>` and `riffdb application bind-dev-role` bind the role for the principal `app:<application>` with actor
+kind `service`, exactly as `role bind` without `--principal-facts`. A role
+that declares no principal facts therefore receives the same complete grant
+from deployment as from `role bind`. That includes the event streams,
+watches, subscriptions, queries and commands that the compiler withholds from
+the role's unbound grant once the contract declares any row policy.
+Deployment takes no facts document. A role that declares principal facts, or
+whose selected policy needs a UUID principal, is provisioned with its unbound
+grant only; bind it with `role bind --principal-facts` instead. A credential
+minted before this rule keeps its old grant until `--replace-role-credential`
+rotates it.
+
 `tenant_scope` is exact author intent. A role declaring `"tenant"` requires
 `--tenant <tenant-id>` on check, describe, bind, development binding, and
 provisioning. A role declaring `"global"` requires that `--tenant` be omitted.

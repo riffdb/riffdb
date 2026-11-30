@@ -448,6 +448,22 @@ are not part of the `v0.2.5` artifacts.
   acknowledgement on any other stream, or of a point the open's checks
   refuse, closes the stream with the typed refusal. A follower and primary
   must run the same release. See `docs/operations/FOLLOWER-ADMINISTRATION.md`.
+- **A deployment-provisioned role credential carries the role's full grant.**
+  `riffdb application deploy --provision-role`, `riffdb push
+  --provision-role` and `application bind-dev-role` minted the role's unbound grant. Once a contract declares any
+  row policy, the compiler withholds the role's event streams, watches and
+  subscriptions from that grant, and also its queries and commands over a
+  protected entity. The credential was then refused `authorization_denied`,
+  for example on every event-stream consume and status call, while `riffdb
+  role bind` of the same role worked. Provisioning and its credential
+  rotation now bind the role for `app:<application>` exactly as `role bind`
+  without `--principal-facts`, when the role declares no principal facts. A
+  credential minted before this fix keeps its old grant: rerun deploy with
+  `--provision-role <role> --replace-role-credential` to replace it. A role
+  that declares principal facts is still provisioned with its unbound grant;
+  bind it with `role bind --principal-facts`. No wire message, stored record,
+  role identity or lock changes. See
+  `docs/getting-started/APPLICATION-MANIFEST.md`.
 
 ## Product Binaries
 

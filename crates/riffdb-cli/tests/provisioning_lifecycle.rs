@@ -820,6 +820,215 @@ fn fresh_vector_contract_reports_healthy_staleness_and_provisions_role() -> Test
     Ok(())
 }
 
+/// A credential minted by `application deploy --provision-role` carries the
+/// same authority as `role bind` of the same role. The contract declares a row
+/// policy on an entity the role never touches, so the role's event stream is
+/// unprotected and the role binds an empty principal-fact set; the deployed
+/// credential must open, pull and read the status of that stream exactly as
+/// the explicitly bound credential does (WP-973 endurance finding).
+// req: DX-004
+#[test]
+fn deploy_provisioned_role_consumes_its_event_stream_like_role_bind() -> TestResult<()> {
+    const ROLE: &str = "StreamReader";
+    const POLICY: &str = "\n  row policy LabelAccess on Label {\n    \
+        allow read when true\n    allow create when true\n  }\n}\n";
+    const ORGANIZATION: &str =
+        r#"organization_id={"type":"uuid","value":"018f0f8b-7c6d-7e31-8a4f-2c2d37a52b11"}"#;
+
+    let bins = WorkspaceBinaries::resolve()?;
+    let work = tempfile::Builder::new()
+        .prefix("riffdb-prov-stream-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+
+    // The reactive ticketdesk application with one row policy on `Label` and
+    // a single role that consumes only the `TicketEvents` stream.
+    let app_src = work.path().join("stream-app");
+    copy_dir_recursive(&workspace_root().join("examples/ticketdesk"), &app_src)?;
+    let contract_path = app_src.join("riffdb/contract.riff");
+    let contract = fs::read_to_string(&contract_path)?;
+    let protected = contract
+        .trim_end()
+        .strip_suffix('}')
+        .ok_or_else(|| err("ticketdesk contract no longer ends its contract block"))?;
+    fs::write(&contract_path, format!("{protected}{POLICY}"))?;
+    let manifest_path = app_src.join("riffdb.application.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&manifest_path)?)?;
+    let object = manifest
+        .as_object_mut()
+        .ok_or_else(|| err("ticketdesk manifest is not an object"))?;
+    // Row policies need the V6 source, whose roles name their selected policies.
+    object.insert("schema".to_owned(), json!("riffdb.application-source/v6"));
+    object.insert(
+        "roles".to_owned(),
+        json!([{
+            "name": ROLE,
+            "environment": "development",
+            "tenant_scope": "global",
+            "queries": [],
+            "commands": [],
+            "event_streams": ["TicketEvents"],
+            "watch_queries": [],
+            "agent_subscriptions": [],
+            "row_policies": []
+        }]),
+    );
+    fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest)?)?;
+    let locked = run_cli(&bins.riffdb, &app_src, &["application", "lock", "--write"])?;
+    if !locked.status.success() {
+        return Err(err(format!(
+            "locking the stream application failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&locked.stdout),
+            String::from_utf8_lossy(&locked.stderr),
+        )));
+    }
+    let lock: Value =
+        serde_json::from_slice(&fs::read(app_src.join("riffdb.application.lock.json"))?)?;
+    let module_hash = lock["reactive_modules"][0]["module_hash"]
+        .as_str()
+        .ok_or_else(|| err(format!("lock has no reactive module hash: {lock}")))?
+        .to_owned();
+
+    let server_port = reserve_loopback_port()?;
+    let certs = TlsMaterial::copy_from_fixtures(work.path())?;
+    let server_config = write_multi_db_server_config(work.path(), server_port, &certs)?;
+    let mut server = DaemonProcess::spawn(&bins.riffdbd, &server_config)?;
+    server.wait_ready()?;
+    let endpoint = format!("https://127.0.0.1:{server_port}");
+    let ca_pem = path_str(&certs.ca_pem)?.to_owned();
+    let connection = [
+        "--output",
+        "json",
+        "--endpoint",
+        endpoint.as_str(),
+        "--tls-trust-root",
+        ca_pem.as_str(),
+        "--database",
+        "default",
+    ];
+
+    let creds_dir = work.path().join("creds");
+    fs::create_dir_all(&creds_dir)?;
+    fs::set_permissions(&creds_dir, fs::Permissions::from_mode(0o700))?;
+    let op_cred = creds_dir.join("operator.credential");
+    let op_cred_str = path_str(&op_cred)?.to_owned();
+    let boot = run_cli_json(
+        &bins.riffdb,
+        work.path(),
+        &[
+            &connection[..],
+            &[
+                "capability",
+                "bootstrap",
+                "--operator",
+                "--bearer-output",
+                &op_cred_str,
+            ],
+        ]
+        .concat(),
+    )?;
+    assert_eq!(boot["ok"], true, "{boot}");
+
+    let deployments = work.path().join("deployments");
+    fs::create_dir_all(&deployments)?;
+    fs::set_permissions(&deployments, fs::Permissions::from_mode(0o700))?;
+    let provisioned = creds_dir.join("provisioned.credential");
+    let deploy = run_cli_json(
+        &bins.riffdb,
+        work.path(),
+        &[
+            &connection[..],
+            &[
+                "--credential-file",
+                &op_cred_str,
+                "application",
+                "deploy",
+                path_str(&manifest_path)?,
+                "--lock",
+                path_str(&app_src.join("riffdb.application.lock.json"))?,
+                "--provision-role",
+                ROLE,
+                "--deployment-dir",
+                path_str(&deployments)?,
+                "--credential-output",
+                path_str(&provisioned)?,
+            ],
+        ]
+        .concat(),
+    )?;
+    assert_eq!(deploy["ok"], true, "{deploy}");
+
+    let bound = creds_dir.join("bound.credential");
+    let bind = run_cli_json(
+        &bins.riffdb,
+        work.path(),
+        &[
+            &connection[..],
+            &[
+                "--credential-file",
+                &op_cred_str,
+                "role",
+                "bind",
+                path_str(&manifest_path)?,
+                "--role",
+                ROLE,
+                "--principal",
+                "app:stream-reader-bound",
+                "--actor-kind",
+                "service",
+                "--audience",
+                SERVER_AUDIENCE,
+                "--credential-output",
+                path_str(&bound)?,
+            ],
+        ]
+        .concat(),
+    )?;
+    assert_eq!(bind["ok"], true, "{bind}");
+
+    // Consume opens the durable consumer and pulls one bounded batch; status
+    // reads it back. Both credentials must be admitted by the authorizer.
+    for (label, credential) in [("bound", &bound), ("provisioned", &provisioned)] {
+        let consumer = format!("reader-{label}");
+        let selection = [
+            "--module-hash",
+            module_hash.as_str(),
+            "--operation",
+            "TicketEvents",
+            "--parameter",
+            ORGANIZATION,
+            "--consumer-name",
+            consumer.as_str(),
+        ];
+        for verb in ["consume", "status"] {
+            let out = run_cli(
+                &bins.riffdb,
+                work.path(),
+                &[
+                    &connection[..],
+                    &["--credential-file", path_str(credential)?, "event", verb],
+                    &selection[..],
+                ]
+                .concat(),
+            )?;
+            let body: Value = serde_json::from_slice(&out.stdout).map_err(|e| {
+                err(format!(
+                    "event {verb} emitted no JSON ({e}): stdout={} stderr={}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr),
+                ))
+            })?;
+            assert_eq!(
+                body["ok"], true,
+                "event {verb} with the {label} {ROLE} credential was refused: {body}"
+            );
+        }
+    }
+
+    server.stop()?;
+    Ok(())
+}
+
 #[cfg(feature = "test-fixtures")]
 fn verify_abort_retention_fixture(work: &Path) -> TestResult<()> {
     let abort_dir = work.join("abort-retention");
