@@ -223,11 +223,10 @@ pub fn policy_well_formed(policy: &ControlReplicationPolicyV1) -> bool {
     }
 }
 
-/// Bound on retries of a phase the library answers as in progress, each one
-/// tick apart: an earlier phase or the leader's first entry commits within a
-/// few heartbeats.
-const PHASE_RETRIES: usize = 400;
-const PHASE_TICK: Duration = Duration::from_millis(25);
+/// Bound on one phase, from its first proposal until it is applied: an
+/// earlier phase or the leader's first entry commits within a few
+/// heartbeats, so a phase still open after this is refused as in progress.
+const PHASE_BOUND: Duration = Duration::from_secs(10);
 
 fn refusal(error: ControlPlaneError) -> ControlMembershipRefusal {
     match error {
@@ -519,31 +518,41 @@ impl ControlPlane {
         &self,
         phase: ControlMembershipV1,
     ) -> Result<(), ControlMembershipRefusal> {
-        for _ in 0..PHASE_RETRIES {
+        let deadline = tokio::time::Instant::now() + PHASE_BOUND;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(ControlMembershipRefusal::InProgress);
+            }
             match self.binding.propose_membership(phase.clone()).await {
-                Ok(()) => return self.phase_committed().await,
+                Ok(()) => return self.phase_committed(deadline).await,
+                // The previous phase, or the leader's blank entry, has not
+                // committed yet: wait for the library's next progress.
                 Err(ControlPlaneError::MembershipInProgress) => {
-                    tokio::time::sleep(PHASE_TICK).await;
+                    if !self.binding.wait_metrics_change(remaining).await {
+                        return Err(ControlMembershipRefusal::InProgress);
+                    }
                 }
                 Err(error) => return Err(refusal(error)),
             }
         }
-        Err(ControlMembershipRefusal::InProgress)
     }
 
-    /// Waits, within the phase bound, until the appended phase is applied
-    /// on the leader, so the next phase, and the operator's next change,
-    /// starts from it.
-    async fn phase_committed(&self) -> Result<(), ControlMembershipRefusal> {
-        for _ in 0..PHASE_RETRIES {
-            if !self.is_leader() {
-                return Err(ControlMembershipRefusal::NotLeader);
-            }
-            if self.binding.membership_committed() {
-                return Ok(());
-            }
-            tokio::time::sleep(PHASE_TICK).await;
+    /// Waits, until `deadline`, on the library's applied-index
+    /// notifications until the appended phase is applied on the leader, so
+    /// the next phase, and the operator's next change, starts from it.
+    async fn phase_committed(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), ControlMembershipRefusal> {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if self.binding.wait_membership_committed(remaining).await {
+            return Ok(());
         }
-        Err(ControlMembershipRefusal::InProgress)
+        Err(if self.is_leader() {
+            ControlMembershipRefusal::InProgress
+        } else {
+            ControlMembershipRefusal::NotLeader
+        })
     }
 }

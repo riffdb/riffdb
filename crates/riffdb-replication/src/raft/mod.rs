@@ -658,6 +658,39 @@ impl Binding {
         appended <= applied
     }
 
+    /// Waits, at most `bound`, on the library's metrics notifications until
+    /// the membership entry the leader last appended is applied. False when
+    /// the bound passes, the library stops, or this node stops leading.
+    pub(crate) async fn wait_membership_committed(&self, bound: Duration) -> bool {
+        let mut metrics = self.raft.metrics();
+        tokio::time::timeout(bound, async {
+            loop {
+                if self.leader_metrics().is_err() {
+                    return false;
+                }
+                if self.membership_committed() {
+                    return true;
+                }
+                if metrics.changed().await.is_err() {
+                    return false;
+                }
+            }
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    /// Waits, at most `bound`, for the library's next metrics change:
+    /// an append, a commit or an apply. False when the bound passes or the
+    /// library stops.
+    pub(crate) async fn wait_metrics_change(&self, bound: Duration) -> bool {
+        let mut metrics = self.raft.metrics();
+        matches!(
+            tokio::time::timeout(bound, metrics.changed()).await,
+            Ok(Ok(()))
+        )
+    }
+
     /// Appends a replication policy entry on the leader. The range checks
     /// are the caller's: `ControlPlane::change_policy` for the operator
     /// surface, none for the test-fixture `propose_policy`.
