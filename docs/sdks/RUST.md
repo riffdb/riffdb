@@ -187,7 +187,10 @@ directly. `start_<saga>(&input, wait)` returns a `ClientStartSagaResult`;
 `resume_<saga>` return `Option<ClientSagaInstanceView>`, where `None` means no
 visible instance has the identity. A wait above 30 seconds is refused with
 `InvalidInput` before anything is sent, and cancel takes only the saga
-identity. See
+identity. Only `start_saga` takes an expected contract version; `get_saga`,
+`await_saga`, `cancel_saga` and `resume_saga` take none, and the view's
+`contract_version` and `plan_hash` report the version and saga plan the
+instance was started under. See
 [Invoking, awaiting, cancelling, and resuming sagas](../contracts/WORKFLOWS.md#invoking-awaiting-cancelling-and-resuming-sagas).
 
 Contextual reactions are resolved differently, because the server, not the

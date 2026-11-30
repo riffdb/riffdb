@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import timedelta
 import json
 import os
 from pathlib import Path
@@ -7,6 +8,7 @@ import time
 from uuid import UUID
 
 from client import (
+    BookSlotInput,
     ConsumeTokenInput,
     ConsumeTokenTokenConsumed,
     ConsumeTokenTokenMissing,
@@ -23,6 +25,8 @@ from client import (
     ItemsByTitlesParams,
     OpenBudgetAccountAccountOpened,
     OpenBudgetAccountInput,
+    OpenSlotInput,
+    RaiseCreditLimitInput,
     RecordSpendInput,
     RecordSpendSpendRecorded,
     ReviseBudgetNoteInput,
@@ -43,6 +47,7 @@ from riffdb_application import (
     OutcomeUnknown,
     QueryOptions,
     RiffDbApplicationError,
+    SagaInstanceView,
     SyncApplicationTransport,
     Timestamp,
     VerifiedTlsConfig,
@@ -207,6 +212,16 @@ def main() -> None:
 
     with connect_transport(uncertain=False) as transport:
         client = DriverConformanceClient(transport, AttemptBudget(3))
+
+        evolution_phase = os.environ.get("RIFFDB_CONFORMANCE_EVOLUTION")
+        if evolution_phase:
+            print(
+                json.dumps(
+                    run_evolution_phase(client, evolution_phase, prefix, surface_name),
+                    separators=(",", ":"),
+                )
+            )
+            return
 
         sync_dir = os.environ.get("RIFFDB_CONFORMANCE_RESTART_SYNC")
         if sync_dir:
@@ -651,6 +666,117 @@ def main() -> None:
             separators=(",", ":"),
         )
     )
+
+
+def run_evolution_phase(
+    client: DriverConformanceClient, phase: str, prefix: str, surface_name: str
+) -> dict[str, object]:
+    """ADR-0409 Amendment 1: by-identity saga operations answer with the
+    instance's identity. "start" parks two sagas through the v1 facade; once
+    v2 is active with v1 in the serving window, "v1" reads, resumes and
+    cancels them through the v1 facade and "v2" reads them through the v2
+    facade generated from the v2 bindings. Every view must name version 1 and
+    the v1 plan hash."""
+    organization = UUID(f"018f0f8b-7c6d-7e31-8a4f-00000000{prefix}70")
+    sagas = [
+        (
+            UUID(f"018f0f8b-7c6d-7e31-8a4f-00000000{prefix}74"),
+            UUID(f"018f0f8b-7c6d-7e31-8a4f-00000000{prefix}71"),
+            UUID(f"018f0f8b-7c6d-7e31-8a4f-00000000{prefix}72"),
+        ),
+        (
+            UUID(f"018f0f8b-7c6d-7e31-8a4f-00000000{prefix}75"),
+            UUID(f"018f0f8b-7c6d-7e31-8a4f-00000000{prefix}76"),
+            UUID(f"018f0f8b-7c6d-7e31-8a4f-00000000{prefix}77"),
+        ),
+    ]
+
+    def identity(view: SagaInstanceView | None, what: str) -> dict[str, object]:
+        if view is None:
+            raise RuntimeError(f"{surface_name} {what} lost a v1 saga")
+        return {"contract_version": view.contract_version, "plan_hash": view.plan_hash}
+
+    def await_status(saga_id: UUID, wanted: str) -> SagaInstanceView:
+        deadline = time.monotonic() + 60
+        while True:
+            view = client.await_book_slot(str(saga_id), timedelta(seconds=2))
+            if view is None:
+                raise RuntimeError(f"{surface_name} saga await lost saga {saga_id}")
+            if view.status == wanted:
+                return view
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    f"{surface_name} saga {saga_id} did not reach {wanted}; last {view.status}"
+                )
+
+    if phase == "start":
+        for saga_id, slot_id, account_id in sagas:
+            client.open_slot(
+                OpenSlotInput(
+                    slot_id=slot_id,
+                    capacity=10,
+                    request_id=f"driver-conformance-{surface_name}-evolution-{slot_id}",
+                    organization_id=organization,
+                )
+            )
+            client.open_budget_account(
+                OpenBudgetAccountInput(
+                    note="evolution account",
+                    account_id=account_id,
+                    request_id=f"driver-conformance-{surface_name}-evolution-{account_id}",
+                    credit_limit=5,
+                    organization_id=organization,
+                )
+            )
+            client.start_book_slot(
+                BookSlotInput(
+                    amount=50,
+                    saga_id=saga_id,
+                    slot_id=slot_id,
+                    quantity=2,
+                    account_id=account_id,
+                    idempotency_key=f"driver-conformance-{surface_name}-evolution-{saga_id}",
+                    organization_id=organization,
+                )
+            )
+            await_status(saga_id, "blocked_retryable")
+        return {"phase": "start", "parked": 2}
+    if phase == "v1":
+        (resumed_id, _, resumed_account), (cancelled_id, _, _) = sagas
+        identities = [
+            identity(client.get_book_slot(str(saga_id)), "v1 get after v2 activation")
+            for saga_id in (resumed_id, cancelled_id)
+        ]
+        client.raise_credit_limit(
+            RaiseCreditLimitInput(
+                account_id=resumed_account,
+                request_id=f"driver-conformance-{surface_name}-evolution-raise",
+                credit_limit=1000,
+                organization_id=organization,
+            )
+        )
+        identities.append(
+            identity(client.resume_book_slot(str(resumed_id)), "v1 resume after v2 activation")
+        )
+        completed = await_status(resumed_id, "completed")
+        identities.append(identity(completed, "v1 await"))
+        cancelled = client.cancel_book_slot(str(cancelled_id))
+        identities.append(identity(cancelled, "v1 cancel after v2 activation"))
+        assert cancelled is not None
+        return {
+            "phase": "v1",
+            "identities": identities,
+            "resumed": completed.status,
+            "cancel_requested": cancelled.cancel_requested,
+        }
+    if phase == "v2":
+        return {
+            "phase": "v2",
+            "identities": [
+                identity(client.get_book_slot(str(saga_id)), "v2 get") for saga_id, _, _ in sagas
+            ],
+        }
+    raise RuntimeError(f"unknown evolution phase: {phase}")
 
 
 if __name__ == "__main__":

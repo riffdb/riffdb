@@ -70,6 +70,12 @@ type SagaInstanceView struct {
 	StepLedger          []SagaStep
 	StepLedgerJSON      string
 	TerminalOutcomeJSON string
+	// ContractVersion and PlanHash name the contract version and saga plan
+	// the instance was started under and stays pinned to (ADR-0409
+	// Amendment 1). They are data about the instance and are never checked
+	// against the facade's own contract version.
+	ContractVersion uint64
+	PlanHash        string
 }
 
 // SagaStartResult is the disposition and instance view a saga start returns.
@@ -298,7 +304,32 @@ func DecodeSagaView(value Value) (*SagaInstanceView, error) {
 	if uint64(len(view.StepLedger)) != view.StepCount {
 		return nil, errInvalidSagaResponse
 	}
+	if view.ContractVersion, err = unsigned("contract_version", ^uint64(0)); err != nil {
+		return nil, err
+	}
+	if view.ContractVersion == 0 {
+		return nil, errInvalidSagaResponse
+	}
+	if view.PlanHash, err = text("plan_hash"); err != nil {
+		return nil, err
+	}
+	if !isLowerHexPlanHash(view.PlanHash) {
+		return nil, errInvalidSagaResponse
+	}
 	return &view, nil
+}
+
+func isLowerHexPlanHash(text string) bool {
+	if len(text) != 64 {
+		return false
+	}
+	for index := 0; index < len(text); index++ {
+		character := text[index]
+		if !(character >= '0' && character <= '9') && !(character >= 'a' && character <= 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func decodeSagaLedger(text string) ([]SagaStep, error) {

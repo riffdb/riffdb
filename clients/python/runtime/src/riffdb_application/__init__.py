@@ -621,6 +621,11 @@ class SagaInstanceView:
     step_ledger: tuple[SagaStep, ...]
     step_ledger_json: str
     terminal_outcome_json: str
+    # The contract version and saga plan hash the instance was started under
+    # and stays pinned to (ADR-0409 Amendment 1): data about the instance,
+    # never checked against the facade's own identity.
+    contract_version: int
+    plan_hash: str
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -738,8 +743,12 @@ def decode_saga_view(outcome: object) -> SagaInstanceView | None:
             step_ledger=_saga_ledger(step_ledger_json),
             step_ledger_json=step_ledger_json,
             terminal_outcome_json=terminal_outcome_json,
+            contract_version=_saga_unsigned(outcome, "contract_version", 2**64 - 1),
+            plan_hash=_saga_text(outcome, "plan_hash"),
         )
-        if len(view.step_ledger) != step_count:
+        if len(view.step_ledger) != step_count or view.contract_version == 0:
+            raise ValueError
+        if len(view.plan_hash) != 64 or any(c not in "0123456789abcdef" for c in view.plan_hash):
             raise ValueError
         return view
     except (KeyError, TypeError, ValueError, OverflowError):
@@ -1001,10 +1010,16 @@ class SyncApplicationTransport:
         request["maximum_submissions"] = attempts.maximum_submissions
         expected_plan = request["plan_hash"]
         expected_version = request["contract_version"]
+        # A saga get, await, cancel, or resume answers with the instance's own
+        # identity, so its result is not checked against the facade's
+        # (ADR-0409 Amendment 1); the instance identity is in the saga view.
+        by_identity = request.get("by_identity") is True
         try:
             encoded = json.dumps(request, separators=(",", ":"))
             result = _command_result(json.loads(self._client.execute_command(encoded)))
-            if result.plan_hash != expected_plan or result.contract_version != expected_version:
+            if not by_identity and (
+                result.plan_hash != expected_plan or result.contract_version != expected_version
+            ):
                 raise ProtocolError("RiffDB application identity mismatch")
             return result
         except (
@@ -1197,10 +1212,16 @@ class AsyncApplicationTransport:
         request["maximum_submissions"] = attempts.maximum_submissions
         expected_plan = request["plan_hash"]
         expected_version = request["contract_version"]
+        # A saga get, await, cancel, or resume answers with the instance's own
+        # identity, so its result is not checked against the facade's
+        # (ADR-0409 Amendment 1); the instance identity is in the saga view.
+        by_identity = request.get("by_identity") is True
         try:
             encoded = json.dumps(request, separators=(",", ":"))
             result = _command_result(json.loads(await self._client.execute_command(encoded)))
-            if result.plan_hash != expected_plan or result.contract_version != expected_version:
+            if not by_identity and (
+                result.plan_hash != expected_plan or result.contract_version != expected_version
+            ):
                 raise ProtocolError("RiffDB application identity mismatch")
             return result
         except (

@@ -2175,6 +2175,117 @@ async fn await_millis_is_saga_input_and_never_a_wait() {
     assert_eq!(awaited.outcome().outcome_name().as_str(), "SagaStatus");
 }
 
+/// One field of a `SagaStatus` result record, by its declared position.
+fn saga_status_field(result: &riffdb_service::ExecuteCommandResult, field: u32) -> CanonicalValue {
+    let riffdb_service::ExecuteCommandResult::ReadOnlyExecuted(read_only) = result else {
+        panic!("expected ReadOnlyExecuted for a saga result");
+    };
+    assert_eq!(read_only.outcome().outcome_name().as_str(), "SagaStatus");
+    let field = FieldId::new(field).expect("field id");
+    read_only
+        .outcome()
+        .value()
+        .fields()
+        .iter()
+        .find(|(id, _)| *id == field)
+        .map(|(_, value)| value.clone())
+        .expect("SagaStatus field")
+}
+
+// ADR-0409 Amendment 1 decision 2: get, await, cancel and resume address an
+// existing instance by `saga_id`. A compiled saga name sent as the command
+// must be that instance's saga name; another saga's name is invalid input,
+// and a refused cancel or resume changes nothing.
+// req: DRV-001, GEN-005
+#[tokio::test]
+async fn a_by_identity_saga_operation_under_another_saga_name_is_refused_as_invalid_input() {
+    let server = SagaTestServer::new("saga-by-identity-name-mismatch");
+    let principal = server.issue_principal("name-mismatch-orchestrator", 3600, 1);
+    let saga_id = SagaId::from_unix_milliseconds_and_random(530, [0x8c; 10]).expect("saga id");
+    server
+        .service
+        .execute_command(
+            server.request_context(&principal, 1),
+            ExecuteCommandRequest::new(
+                SourceName::new("CheckoutOrder").unwrap(),
+                None,
+                submitted_record(vec![
+                    ("__saga_op", SubmittedValue::string("start").unwrap()),
+                    (
+                        "idempotency_key",
+                        SubmittedValue::string("by-identity-name-mismatch").unwrap(),
+                    ),
+                    (
+                        "saga_id",
+                        SubmittedValue::string(saga_id.to_string()).unwrap(),
+                    ),
+                    ("order_id", SubmittedValue::U64(961)),
+                    ("sku", SubmittedValue::U64(761)),
+                    ("user_id", SubmittedValue::U64(861)),
+                    ("quantity", SubmittedValue::U64(1)),
+                    ("amount", SubmittedValue::U64(10)),
+                    ("reject_order", SubmittedValue::Bool(false)),
+                ]),
+            )
+            .unwrap(),
+        )
+        .await
+        .expect("start CheckoutOrder");
+    server.spawner.wait_for_idle().await;
+    let read = |seed: u64| {
+        server.service.execute_command(
+            server.request_context(&principal, seed),
+            ExecuteCommandRequest::new(
+                SourceName::new("CheckoutOrder").unwrap(),
+                None,
+                submitted_record(vec![
+                    ("__saga_op", SubmittedValue::string("get").unwrap()),
+                    (
+                        "saga_id",
+                        SubmittedValue::string(saga_id.to_string()).unwrap(),
+                    ),
+                ]),
+            )
+            .unwrap(),
+        )
+    };
+    let before = read(2).await.expect("get under the instance's saga name");
+    for (ordinal, operation) in ["get", "await", "cancel", "resume"].into_iter().enumerate() {
+        let mut fields = vec![
+            ("__saga_op", SubmittedValue::string(operation).unwrap()),
+            (
+                "saga_id",
+                SubmittedValue::string(saga_id.to_string()).unwrap(),
+            ),
+        ];
+        if operation == "await" {
+            fields.push(("__await_millis", SubmittedValue::U64(0)));
+        }
+        let error = server
+            .service
+            .execute_command(
+                server.request_context(&principal, 10 + ordinal as u64),
+                ExecuteCommandRequest::new(
+                    SourceName::new("UncompensatedAuditCheckout").unwrap(),
+                    None,
+                    submitted_record(fields),
+                )
+                .unwrap(),
+            )
+            .await
+            .expect_err("another saga's name is refused for this instance");
+        assert_invalid_saga_input(&error, ValidationCode::InvalidValue);
+    }
+    // The refused cancel recorded no cancel request on the instance.
+    let after = read(20).await.expect("get after the refused operations");
+    assert_eq!(saga_status_field(&before, 9), CanonicalValue::Bool(false));
+    assert_eq!(
+        saga_status_field(&after, 9),
+        CanonicalValue::Bool(false),
+        "a refused cancel recorded a cancel request"
+    );
+}
+
 #[tokio::test]
 async fn saga_worker_recovers_unexpired_lease_without_external_notification() {
     for default_group in [true, false] {

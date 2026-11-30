@@ -225,6 +225,14 @@ func run() error {
 		return err
 	}
 
+	if phase := os.Getenv("RIFFDB_CONFORMANCE_EVOLUTION"); phase != "" {
+		report, err := runEvolutionPhase(ctx, client, phase)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(report)
+	}
+
 	if syncDir := os.Getenv("RIFFDB_CONFORMANCE_RESTART_SYNC"); syncDir != "" {
 		before, err := client.ItemPage(ctx, generated.ItemPageParams{OrganizationId: organizationID, ItemId: itemID})
 		if err != nil {
@@ -575,4 +583,113 @@ func run() error {
 		WideCursorPagesMinTwo: widePagesMinTwo,
 		WideCursorTotal:       len(observedSeqs),
 	})
+}
+
+// ADR-0409 Amendment 1: by-identity saga operations answer with the
+// instance's identity. "start" parks two sagas through the v1 facade; once v2
+// is active with v1 in the serving window, "v1" reads, resumes and cancels
+// them through the v1 facade and "v2" reads them through a v2 facade built
+// from the v2 bindings. Every view must name version 1 and the v1 plan hash.
+const evolutionOrganization = "018f0f8b-7c6d-7e31-8a4f-000000000270"
+
+var evolutionSagas = [2][3]string{
+	{"018f0f8b-7c6d-7e31-8a4f-000000000274", "018f0f8b-7c6d-7e31-8a4f-000000000271", "018f0f8b-7c6d-7e31-8a4f-000000000272"},
+	{"018f0f8b-7c6d-7e31-8a4f-000000000275", "018f0f8b-7c6d-7e31-8a4f-000000000276", "018f0f8b-7c6d-7e31-8a4f-000000000277"},
+}
+
+func sagaIdentity(view *riffdb.SagaInstanceView) map[string]any {
+	return map[string]any{"contract_version": view.ContractVersion, "plan_hash": view.PlanHash}
+}
+
+func awaitBookSlotStatus(ctx context.Context, client *generated.Client, sagaID string, wanted riffdb.SagaStatus) (*riffdb.SagaInstanceView, error) {
+	deadline := time.Now().Add(45 * time.Second)
+	for {
+		view, err := client.AwaitBookSlot(ctx, sagaID, 2*time.Second)
+		if err != nil {
+			return nil, err
+		}
+		if view == nil {
+			return nil, fmt.Errorf("Go saga await lost saga %s", sagaID)
+		}
+		if view.Status == wanted {
+			return view, nil
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("Go saga %s did not reach %s; last status %s", sagaID, wanted, view.Status)
+		}
+	}
+}
+
+func runEvolutionPhase(ctx context.Context, client *generated.Client, phase string) (map[string]any, error) {
+	switch phase {
+	case "start":
+		for _, saga := range evolutionSagas {
+			sagaID, slotID, accountID := saga[0], saga[1], saga[2]
+			if _, err := client.OpenSlot(ctx, generated.OpenSlotInput{SlotId: slotID, Capacity: 10, RequestId: "driver-conformance-go-evolution-" + slotID, OrganizationId: evolutionOrganization}); err != nil {
+				return nil, err
+			}
+			if _, err := client.OpenBudgetAccount(ctx, generated.OpenBudgetAccountInput{Note: "evolution account", AccountId: accountID, RequestId: "driver-conformance-go-evolution-" + accountID, CreditLimit: 5, OrganizationId: evolutionOrganization}); err != nil {
+				return nil, err
+			}
+			if _, err := client.StartBookSlot(ctx, generated.BookSlotInput{Amount: 50, SagaId: sagaID, SlotId: slotID, Quantity: 2, AccountId: accountID, IdempotencyKey: "driver-conformance-go-evolution-" + sagaID, OrganizationId: evolutionOrganization}, nil); err != nil {
+				return nil, err
+			}
+			if _, err := awaitBookSlotStatus(ctx, client, sagaID, riffdb.SagaBlockedRetryable); err != nil {
+				return nil, err
+			}
+		}
+		return map[string]any{"phase": "start", "parked": 2}, nil
+	case "v1":
+		resumedID, resumedAccount, cancelledID := evolutionSagas[0][0], evolutionSagas[0][2], evolutionSagas[1][0]
+		identities := []map[string]any{}
+		for _, sagaID := range []string{resumedID, cancelledID} {
+			view, err := client.GetBookSlot(ctx, sagaID)
+			if err != nil {
+				return nil, fmt.Errorf("Go v1 get after v2 activation: %w", err)
+			}
+			if view == nil {
+				return nil, errors.New("Go v1 get lost a v1 saga after v2 activation")
+			}
+			identities = append(identities, sagaIdentity(view))
+		}
+		if _, err := client.RaiseCreditLimit(ctx, generated.RaiseCreditLimitInput{AccountId: resumedAccount, RequestId: "driver-conformance-go-evolution-raise", CreditLimit: 1000, OrganizationId: evolutionOrganization}); err != nil {
+			return nil, err
+		}
+		resumed, err := client.ResumeBookSlot(ctx, resumedID)
+		if err != nil {
+			return nil, fmt.Errorf("Go v1 resume after v2 activation: %w", err)
+		}
+		if resumed == nil {
+			return nil, errors.New("Go v1 resume lost a v1 saga after v2 activation")
+		}
+		identities = append(identities, sagaIdentity(resumed))
+		completed, err := awaitBookSlotStatus(ctx, client, resumedID, riffdb.SagaCompleted)
+		if err != nil {
+			return nil, err
+		}
+		identities = append(identities, sagaIdentity(completed))
+		cancelled, err := client.CancelBookSlot(ctx, cancelledID)
+		if err != nil {
+			return nil, fmt.Errorf("Go v1 cancel after v2 activation: %w", err)
+		}
+		if cancelled == nil {
+			return nil, errors.New("Go v1 cancel lost a v1 saga after v2 activation")
+		}
+		identities = append(identities, sagaIdentity(cancelled))
+		return map[string]any{"phase": "v1", "identities": identities, "resumed": string(completed.Status), "cancel_requested": cancelled.CancelRequested}, nil
+	case "v2":
+		identities := []map[string]any{}
+		for _, saga := range evolutionSagas {
+			view, err := client.GetBookSlot(ctx, saga[0])
+			if err != nil {
+				return nil, fmt.Errorf("Go v2 get of a v1 saga: %w", err)
+			}
+			if view == nil {
+				return nil, errors.New("Go v2 get lost a v1 saga")
+			}
+			identities = append(identities, sagaIdentity(view))
+		}
+		return map[string]any{"phase": "v2", "identities": identities}, nil
+	}
+	return nil, fmt.Errorf("unknown evolution phase: %s", phase)
 }

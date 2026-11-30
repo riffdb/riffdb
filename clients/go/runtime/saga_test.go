@@ -27,6 +27,8 @@ func sagaRecord(status, disposition string) Value {
 		"diagnostic_reason":     Null(),
 		"step_ledger_json":      String(`[{"step_index":0,"step_name":"hold","direction":"forward","command_name":"HoldSlot","outcome_id":1,"outcome_name":"SlotHeld","effect_disposition":"effectful","step_idempotency_key":"k"}]`),
 		"terminal_outcome_json": String("{}"),
+		"contract_version":      U64(1),
+		"plan_hash":             String("7acf61313c79ed36dd1eea3d95cc64915dd0e47a4bdbbca847b4d4791ac8c114"),
 	})
 }
 
@@ -36,6 +38,10 @@ func TestSagaViewIsClosedAndAbsenceMeansNotFound(t *testing.T) {
 	view, err := DecodeSagaView(sagaRecord("completed", "observed"))
 	if err != nil || view == nil || view.Status != SagaCompleted || view.Disposition != SagaObserved || len(view.StepLedger) != 1 || view.StepLedger[0].StepName != "hold" {
 		t.Fatalf("completed view did not decode: %+v %v", view, err)
+	}
+	// ADR-0409 Amendment 1: the instance's identity is data on the view.
+	if view.ContractVersion != 1 || view.PlanHash != "7acf61313c79ed36dd1eea3d95cc64915dd0e47a4bdbbca847b4d4791ac8c114" {
+		t.Fatalf("view lost the instance identity: %+v", view)
 	}
 	absent, err := DecodeSagaView(Record(map[string]Value{"status": String("not_found"), "disposition": String("not_found")}))
 	if err != nil || absent != nil {

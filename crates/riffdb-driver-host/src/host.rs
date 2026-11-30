@@ -1125,9 +1125,15 @@ impl DriverHost {
                         "correct_request",
                     );
                 }
+                // A saga get, await, cancel, or resume acts on an instance that
+                // is already pinned: it carries no contract version and answers
+                // with the instance's identity (`ADR-0409` Amendment 1).
+                let expected_version =
+                    (!crate::protocol_core::is_saga_by_identity_input(&application_input))
+                        .then(|| self.inner.catalog.contract_version());
                 let command = match ApplicationCommand::new(
                     spec.symbol(),
-                    Some(self.inner.catalog.contract_version()),
+                    expected_version,
                     application_input,
                 ) {
                     Ok(command) => command,

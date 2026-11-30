@@ -382,6 +382,18 @@ are not part of the `v0.2.5` artifacts.
     optional view; `cancel` takes only the saga identity. The view's status
     and disposition are closed sets, and the TypeScript `outcome` union is
     removed. See `docs/contracts/WORKFLOWS.md`.
+  - By-identity saga operations answer with the instance's identity
+    (ADR-0409 Amendment 1). `get`, `await`, `cancel` and `resume` carry no
+    expected contract version and get no serving-window check, so a facade
+    for an older served version keeps working on its sagas after a newer
+    version is activated; the service used to report the active version for
+    them. The `StableApplicationClient` `get_saga`, `await_saga`,
+    `cancel_saga` and `resume_saga` methods lose their
+    `expected_contract_version` argument; `start_saga` keeps it. The saga
+    view gains `contract_version` and `plan_hash` in every binding and in
+    the MCP saga tool output schema, and no binding checks a by-identity
+    result against its generated constants. A by-identity operation sent
+    under another saga's compiled name is refused as invalid input.
 
 ## Product Binaries
 

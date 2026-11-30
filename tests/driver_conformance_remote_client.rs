@@ -210,6 +210,11 @@ async fn run_async() -> TestResult<()> {
 
     let mut client = connect_client(&endpoint, &trust_root, &credential_path, 3).await?;
 
+    if let Ok(phase) = std::env::var("RIFFDB_CONFORMANCE_EVOLUTION") {
+        println!("{}", run_evolution_phase(&mut client, &phase).await?);
+        return Ok(());
+    }
+
     if std::env::var_os("RIFFDB_CONFORMANCE_EXPECT_AUTH_DIAG").is_some() {
         let error = client
             .items_by_ids(generated::ItemsByIdsParams {
@@ -992,6 +997,140 @@ async fn settle_blocked_authority_sagas(
         return Err(format!("Rust resumed saga has the wrong ledger: {completed:?}").into());
     }
     Ok(())
+}
+
+// ADR-0409 Amendment 1: by-identity saga operations answer with the
+// instance's identity. `start` parks two sagas under v1; once v2 is active
+// with v1 still in the serving window, `v1` reads, resumes and cancels them
+// through this v1 facade, and `v2` reads them again under a v2 role
+// credential. The script checks that every view names version 1 and the v1
+// BookSlot plan hash. The generated Rust by-identity methods send no contract
+// version, so a v2 Rust facade sends exactly the request this one sends.
+const EVOLUTION_ORGANIZATION: &str = "018f0f8b-7c6d-7e31-8a4f-000000000170";
+const EVOLUTION_RESUMED: (&str, &str, &str) = (
+    "018f0f8b-7c6d-7e31-8a4f-000000000174",
+    "018f0f8b-7c6d-7e31-8a4f-000000000171",
+    "018f0f8b-7c6d-7e31-8a4f-000000000172",
+);
+const EVOLUTION_CANCELLED: (&str, &str, &str) = (
+    "018f0f8b-7c6d-7e31-8a4f-000000000175",
+    "018f0f8b-7c6d-7e31-8a4f-000000000176",
+    "018f0f8b-7c6d-7e31-8a4f-000000000177",
+);
+
+fn saga_identity(view: &ClientSagaInstanceView) -> serde_json::Value {
+    let plan_hash: String = view
+        .plan_hash
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    serde_json::json!({
+        "contract_version": view.contract_version,
+        "plan_hash": plan_hash,
+    })
+}
+
+async fn run_evolution_phase(
+    client: &mut generated::DriverConformanceClient,
+    phase: &str,
+) -> TestResult<serde_json::Value> {
+    match phase {
+        "start" => {
+            for (saga_id, slot_id, account_id) in [EVOLUTION_RESUMED, EVOLUTION_CANCELLED] {
+                client
+                    .open_slot(generated::OpenSlotInput {
+                        slot_id: slot_id.to_owned(),
+                        capacity: 10,
+                        request_id: format!("driver-conformance-rust-evolution-{slot_id}"),
+                        organization_id: EVOLUTION_ORGANIZATION.to_owned(),
+                    })
+                    .await?;
+                client
+                    .open_budget_account(generated::OpenBudgetAccountInput {
+                        note: "evolution account".to_owned(),
+                        account_id: account_id.to_owned(),
+                        request_id: format!("driver-conformance-rust-evolution-{account_id}"),
+                        credit_limit: 5,
+                        organization_id: EVOLUTION_ORGANIZATION.to_owned(),
+                    })
+                    .await?;
+                let input = generated::BookSlotInput {
+                    amount: 50,
+                    saga_id: saga_id.to_owned(),
+                    slot_id: slot_id.to_owned(),
+                    quantity: 2,
+                    account_id: account_id.to_owned(),
+                    idempotency_key: format!("driver-conformance-rust-evolution-{saga_id}"),
+                    organization_id: EVOLUTION_ORGANIZATION.to_owned(),
+                };
+                client.start_book_slot(&input, None).await?;
+                await_saga_status(
+                    client,
+                    saga_id,
+                    &[ClientSagaStatus::BlockedRetryable],
+                    Duration::from_secs(60),
+                )
+                .await?;
+            }
+            Ok(serde_json::json!({"phase": "start", "parked": 2}))
+        }
+        "v1" => {
+            let (resumed_id, _, resumed_account) = EVOLUTION_RESUMED;
+            let (cancelled_id, _, _) = EVOLUTION_CANCELLED;
+            let mut identities = Vec::new();
+            for saga_id in [resumed_id, cancelled_id] {
+                let read = client
+                    .get_book_slot(saga_id)
+                    .await?
+                    .ok_or("Rust v1 get lost a v1 saga after v2 activation")?;
+                identities.push(saga_identity(&read));
+            }
+            client
+                .raise_credit_limit(generated::RaiseCreditLimitInput {
+                    account_id: resumed_account.to_owned(),
+                    request_id: "driver-conformance-rust-evolution-raise".to_owned(),
+                    credit_limit: 1_000,
+                    organization_id: EVOLUTION_ORGANIZATION.to_owned(),
+                })
+                .await?;
+            let resumed = client
+                .resume_book_slot(resumed_id)
+                .await?
+                .ok_or("Rust v1 resume lost a v1 saga after v2 activation")?;
+            identities.push(saga_identity(&resumed));
+            let completed = await_saga_status(
+                client,
+                resumed_id,
+                &[ClientSagaStatus::Completed],
+                Duration::from_secs(60),
+            )
+            .await?;
+            identities.push(saga_identity(&completed));
+            let cancelled = client
+                .cancel_book_slot(cancelled_id)
+                .await?
+                .ok_or("Rust v1 cancel lost a v1 saga after v2 activation")?;
+            identities.push(saga_identity(&cancelled));
+            Ok(serde_json::json!({
+                "phase": "v1",
+                "identities": identities,
+                "resumed": completed.status.as_str(),
+                "cancel_requested": cancelled.cancel_requested,
+            }))
+        }
+        "v2" => {
+            let mut identities = Vec::new();
+            for (saga_id, _, _) in [EVOLUTION_RESUMED, EVOLUTION_CANCELLED] {
+                let read = client
+                    .get_book_slot(saga_id)
+                    .await?
+                    .ok_or("Rust v2 get lost a v1 saga")?;
+                identities.push(saga_identity(&read));
+            }
+            Ok(serde_json::json!({"phase": "v2", "identities": identities}))
+        }
+        other => Err(format!("unknown evolution phase: {other}").into()),
+    }
 }
 
 fn required(name: &str) -> TestResult<String> {

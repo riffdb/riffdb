@@ -749,6 +749,133 @@ done
 jq -e '.saga_blocked_authority == true and .saga_cancelled == "compensated" and .saga_resumed == "completed"' \
     "$work_root/rust-revoked.json" >/dev/null
 
+# Cell 5: contract evolution (ADR-0409 Amendment 1). Every binding parks two
+# BookSlot sagas through its v1 facade. A v2 that adds one enum variant is
+# then activated, which keeps v1 in the serving window. Through the v1
+# facade, get, resume, await and cancel must answer with the instance's
+# identity (version 1 and the v1 BookSlot plan hash), and a v2 facade built
+# from the v2 bindings must read the same identity. The application role's
+# original capability is revoked by cell 4, so the v1 surfaces use the
+# renewal capability and the v2 surfaces the capability the v2 deploy binds.
+v1_saga_plan_hash="$(jq -r '.roles[].definition.commands[] | select(.name == "BookSlot") | .plan_hash' "$work_root/application/riffdb.application.lock.json")"
+evolution_surfaces=(rust go typescript python python-socket)
+
+start_evolution_driver() {
+    local label="$1" app_dir="$2" credential_path="$3" target_sock="$4"
+    cat >"$work_root/$label-driver.toml" <<EOF
+[driver]
+socket = "$target_sock"
+
+[application]
+lock_file = "$app_dir/riffdb.application.lock.json"
+manifest_file = "$app_dir/generated/riffdb.application.exact.json"
+operation_catalog_file = "$app_dir/generated/mcp/tools.json"
+database = "default"
+role = "DriverConformanceApplication"
+
+[remote]
+endpoint = "https://127.0.0.1:$port"
+tls_trust_root = "$work_root/ca.pem"
+tls_server_name = "127.0.0.1"
+credential_file = "$credential_path"
+pool_connections = 2
+streams_per_connection = 16
+EOF
+    chmod 0600 "$work_root/$label-driver.toml"
+    target/debug/riffdb-driverd "$work_root/$label-driver.toml" \
+        >"$work_root/$label-driver.stdout" 2>"$work_root/$label-driver.stderr" &
+}
+
+run_evolution_phase() {
+    local phase="$1" socket_path="$2" identity_path="$3" credential_path="$4"
+    local go_bin="$5" ts_client="$6" python_path="$7"
+    RIFFDB_CONFORMANCE_EVOLUTION="$phase" RIFFDB_CONFORMANCE_CREDENTIAL="$credential_path" \
+        run_rust_surface >"$work_root/rust-evolution-$phase.json"
+    RIFFDB_CONFORMANCE_EVOLUTION="$phase" RIFFDB_CONFORMANCE_SOCKET="$socket_path" \
+        RIFFDB_CONFORMANCE_IDENTITY="$identity_path" \
+        "$go_bin" >"$work_root/go-evolution-$phase.json"
+    RIFFDB_CONFORMANCE_EVOLUTION="$phase" RIFFDB_CONFORMANCE_SOCKET="$socket_path" \
+        RIFFDB_CONFORMANCE_IDENTITY="$identity_path" \
+        RIFFDB_CONFORMANCE_TYPESCRIPT_GENERATED="$ts_client" \
+        node "$application_source/runner/typescript.mjs" >"$work_root/typescript-evolution-$phase.json"
+    RIFFDB_CONFORMANCE_EVOLUTION="$phase" RIFFDB_CONFORMANCE_CREDENTIAL="$credential_path" \
+        PYTHONPATH="$python_path" \
+        "$python_bin" "$application_source/runner/python.py" >"$work_root/python-evolution-$phase.json"
+    RIFFDB_CONFORMANCE_EVOLUTION="$phase" RIFFDB_CONFORMANCE_SOCKET="$socket_path" \
+        RIFFDB_CONFORMANCE_TRANSPORT=driver_socket \
+        PYTHONPATH="$python_path" \
+        "$python_bin" "$application_source/runner/python.py" >"$work_root/python-socket-evolution-$phase.json"
+}
+
+evolution_v1_socket="$sock_dir/e1.sock"
+start_evolution_driver evolution-v1 "$work_root/application" "$renewal_credential" "$evolution_v1_socket"
+evolution_v1_driver_pid=$!
+wait_for_socket "$evolution_v1_socket" "$evolution_v1_driver_pid" "$work_root/evolution-v1-driver.stderr" "evolution v1 driver host"
+run_evolution_phase start "$evolution_v1_socket" "$work_root/identity.json" "$renewal_credential" \
+    "$go_runner" "$work_root/typescript/client.js" "$work_root/application/generated/python"
+
+application_v2="$work_root/application-v2"
+cp -R "$work_root/application" "$application_v2"
+rm -rf "$application_v2/.riffdb"
+sed -i 's/^contract DriverConformance version 1 {$/contract DriverConformance version 2 {/; s/^    Closed,$/    Closed,\n    Frozen,/' \
+    "$application_v2/riffdb/contract.riff"
+jq '.contract.version = 2' "$application_v2/riffdb.application.json" >"$application_v2/riffdb.application.json.next"
+mv "$application_v2/riffdb.application.json.next" "$application_v2/riffdb.application.json"
+(
+    cd "$application_v2"
+    "$cli_bin" --config "$work_root/operator-client.toml" application lock --write \
+        riffdb.application.json --lock riffdb.application.lock.json >/dev/null
+    "$cli_bin" --config "$work_root/operator-client.toml" application deploy \
+        riffdb.application.json --lock riffdb.application.lock.json \
+        --provision-role DriverConformanceApplication --lifetime-seconds 3600 >/dev/null
+)
+v2_credential="$application_v2/.riffdb/deployments/default/application.credential"
+[[ -f "$v2_credential" ]] || { echo "v2 application credential was not provisioned" >&2; exit 1; }
+
+run_evolution_phase v1 "$evolution_v1_socket" "$work_root/identity.json" "$renewal_credential" \
+    "$go_runner" "$work_root/typescript/client.js" "$work_root/application/generated/python"
+
+# The v2 facades: bindings generated from the v2 lock, a driver host serving
+# the v2 catalog, and the v2 role capability.
+evolution_v2_socket="$sock_dir/e2.sock"
+start_evolution_driver evolution-v2 "$application_v2" "$v2_credential" "$evolution_v2_socket"
+evolution_v2_driver_pid=$!
+wait_for_socket "$evolution_v2_socket" "$evolution_v2_driver_pid" "$work_root/evolution-v2-driver.stderr" "evolution v2 driver host"
+manifest_hash="$(jq -r '.exact_manifest_hash' "$application_v2/riffdb.application.lock.json")"
+catalog_hash="$(jq -r '.artifacts[] | select(.kind == "mcp") | .content_hash' "$application_v2/riffdb.application.lock.json")"
+bundle_hash="$(jq -r '.contract.bundle_hash' "$application_v2/riffdb.application.lock.json")"
+role_hash="$(jq -r '.roles[] | select(.definition.name == "DriverConformanceApplication") | .definition_hash' "$application_v2/riffdb.application.lock.json")"
+write_identity_file "https://127.0.0.1:$port" "$work_root/identity-v2.json"
+jq '.contractVersion = 2' "$work_root/identity-v2.json" >"$work_root/identity-v2.json.next"
+mv "$work_root/identity-v2.json.next" "$work_root/identity-v2.json"
+GOCACHE="$GOCACHE" GOPATH="$GOPATH" GOPROXY="$go_proxy" \
+    go -C "$application_v2" mod edit -replace "riffdb.dev/application=$repo_root/clients/go/runtime"
+GOCACHE="$GOCACHE" GOPATH="$GOPATH" GOPROXY="$go_proxy" \
+    go -C "$application_v2" build -o "$work_root/go-conformance-runner-v2" ./runner/go
+"$typescript_tsc" \
+    "$application_v2/generated/typescript/client.ts" \
+    --target ES2022 --module NodeNext --moduleResolution NodeNext --strict --skipLibCheck \
+    --outDir "$work_root/typescript-v2"
+run_evolution_phase v2 "$evolution_v2_socket" "$work_root/identity-v2.json" "$v2_credential" \
+    "$work_root/go-conformance-runner-v2" "$work_root/typescript-v2/client.js" "$application_v2/generated/python"
+
+for surface in "${evolution_surfaces[@]}"; do
+    for phase in v1 v2; do
+        jq -e --arg plan_hash "$v1_saga_plan_hash" \
+            '(.identities | length) > 0
+             and all(.identities[]; . == {"contract_version": 1, "plan_hash": $plan_hash})' \
+            "$work_root/$surface-evolution-$phase.json" >/dev/null || {
+            echo "$surface $phase did not answer with the v1 saga identity:" >&2
+            cat "$work_root/$surface-evolution-$phase.json" >&2
+            exit 1
+        }
+    done
+    jq -e '.resumed == "completed" and .cancel_requested == true' \
+        "$work_root/$surface-evolution-v1.json" >/dev/null
+done
+kill_bg_pid "$evolution_v2_driver_pid"
+kill_bg_pid "$evolution_v1_driver_pid"
+
 ./scripts/check-driver-conformance-manifests
 
 kill -TERM "$driver_pid"

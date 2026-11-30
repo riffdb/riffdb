@@ -211,3 +211,82 @@ async fn an_uncertain_in_process_saga_operation_is_never_offered_to_recovery() {
         "a saga operation is never offered to RecoverOutcome"
     );
 }
+
+fn saga_operation_request(operation: &str, by_identity: bool) -> String {
+    format!(
+        r#"{{"contract_lineage":"TicketDesk","contract_version":2,"command_name":"RefundSaga","plan_hash":"{}","input":{{"__saga_op":{{"kind":"string","value":"{operation}"}},"saga_id":{{"kind":"string","value":"py-saga-2"}}}},"maximum_submissions":1,"by_identity":{by_identity}}}"#,
+        "5b".repeat(32),
+    )
+}
+
+// ADR-0409 Amendment 1: a saga get, await, cancel, or resume answers with
+// the instance's identity, here version 1 and another plan hash, so a
+// by-identity request is not checked against the facade's version 2. The
+// same answer to a request that is not by identity is still refused.
+// req: DRV-001, GEN-005
+#[tokio::test]
+async fn a_by_identity_saga_operation_accepts_the_instance_identity() {
+    let answer = || {
+        StableApplicationClient::scripted_for_test(v1::GetActiveContractResponse::default())
+            .push_scripted_command(Ok(v1::ExecuteCommandResponse {
+                status: v1::execute_command_response::CompletionStatus::Committed as i32,
+                contract_version: 1,
+                plan_hash: PLAN_HASH.to_vec(),
+                outcome_type: "SagaStatus".to_owned(),
+                outcome: Some(v1::Value {
+                    kind: Some(v1::value::Kind::RecordValue(v1::ValueRecord {
+                        fields: Vec::new(),
+                    })),
+                }),
+                ..v1::ExecuteCommandResponse::default()
+            }))
+    };
+    for operation in ["get", "await", "cancel", "resume"] {
+        let parsed = parse_in_process_command(&saga_operation_request(operation, true))
+            .expect("by-identity saga operation");
+        assert!(parsed.by_identity);
+        let result = dispatch_command(
+            &mut answer(),
+            &CallMetadata::default(),
+            parsed.command,
+            parsed.attempts,
+            (!parsed.by_identity)
+                .then_some((parsed.expected_contract_version, parsed.expected_plan_hash)),
+        )
+        .await
+        .expect("the instance identity is accepted");
+        assert_eq!((result.contract_version, result.plan_hash), (1, PLAN_HASH));
+    }
+    let pinned =
+        parse_in_process_command(&saga_operation_request("get", false)).expect("saga operation");
+    assert!(!pinned.by_identity);
+    assert!(matches!(
+        dispatch_command(
+            &mut answer(),
+            &CallMetadata::default(),
+            pinned.command,
+            pinned.attempts,
+            Some((pinned.expected_contract_version, pinned.expected_plan_hash)),
+        )
+        .await,
+        Err(ApplicationClientError::InvalidResponse)
+    ));
+}
+
+// Only a saga get, await, cancel, or resume may be sent by identity.
+// req: DRV-001
+#[test]
+fn only_a_by_identity_saga_operation_may_skip_the_contract_version() {
+    for refused in [
+        saga_operation_request("start", true),
+        request().replace(
+            r#""maximum_submissions":1"#,
+            r#""maximum_submissions":1,"by_identity":true"#,
+        ),
+    ] {
+        assert_eq!(
+            parse_in_process_command(&refused).err(),
+            Some(ProtocolCoreError::InvalidInput)
+        );
+    }
+}

@@ -305,6 +305,17 @@ operations and sends the request the Rust client sends:
   name, and a named `__saga_<op>__<Name>` command is refused as invalid input.
   The by-identity `__saga_<op>__` form with an empty suffix is the operator
   CLI's path.
+- **Contract versions.** Only `start` binds a contract version: it is checked
+  against the serving window and pins the instance to that version and its
+  saga plan. `get`, `await`, `cancel`, and `resume` act on an instance that is
+  already pinned. They carry no expected contract version and get no
+  serving-window check, so a facade generated for an older version that is
+  still served reads, cancels, and resumes its sagas after a newer version is
+  activated. Each answers with the instance's own identity, never the active
+  version's.
+- **Saga name.** A `get`, `await`, `cancel`, or `resume` sent under a compiled
+  saga name must name the instance's saga. Another saga's name is refused as
+  invalid input before anything is written.
 - **Waits.** A wait is a Rust `Duration`, a Go `time.Duration`, a Python
   `timedelta`, or TypeScript `bigint` milliseconds. A wait above 30 seconds is
   refused before anything is sent.
@@ -316,7 +327,11 @@ operations and sends the request the Rust client sends:
   `aborted_clean`, `aborted_uncompensated`, `compensated`, `blocked_retryable`,
   `blocked_authority`, and `compensation_failed`. `disposition` is one of
   `admitted`, `replayed`, and `observed`. Any other value is an invalid
-  response error.
+  response error. `contract_version` and `plan_hash` (64 lowercase hex digits)
+  name the version and saga plan the instance was started under. They are data
+  about the instance: no binding checks them against its generated constants,
+  so they may differ from the facade's own version. An uncertain `cancel` or
+  `resume` is still reported as outcome unknown.
 
 A saga with a known failed compensation remains in `CompensationFailed` when
 cancelled or resumed. Both operations return the same retained failure and

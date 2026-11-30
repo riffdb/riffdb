@@ -1513,7 +1513,9 @@ pub fn generate_mcp_commands(
                         ]
                     },
                     "step_ledger_json": {"type": "string", "maxLength": 65536},
-                    "terminal_outcome_json": {"type": "string", "maxLength": 65536}
+                    "terminal_outcome_json": {"type": "string", "maxLength": 65536},
+                    "contract_version": {"type": "integer", "minimum": 1},
+                    "plan_hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
                 },
                 "required": [
                     "outcome",
@@ -1531,7 +1533,9 @@ pub fn generate_mcp_commands(
                     "terminal_outcome_name",
                     "diagnostic_reason",
                     "step_ledger_json",
-                    "terminal_outcome_json"
+                    "terminal_outcome_json",
+                    "contract_version",
+                    "plan_hash"
                 ],
                 "type": "object"
             }]

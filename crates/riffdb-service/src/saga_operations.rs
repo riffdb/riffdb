@@ -81,7 +81,7 @@ impl SagaApplication for RiffDbService {
             context.control().fork(),
             ServiceOperationV1::ResolveCommandOutcome,
             ingress,
-            async move { get_saga_impl(service, &context, request).await },
+            async move { get_saga_impl(service, &context, request, None).await },
         )
     }
 
@@ -96,7 +96,7 @@ impl SagaApplication for RiffDbService {
             context.control().fork(),
             ServiceOperationV1::ResolveCommandOutcome,
             ingress,
-            async move { await_saga_impl(service, &context, request).await },
+            async move { await_saga_impl(service, &context, request, None).await },
         )
     }
 
@@ -111,7 +111,7 @@ impl SagaApplication for RiffDbService {
             context.control().fork(),
             ServiceOperationV1::ExecuteCommand,
             ingress,
-            async move { cancel_saga_impl(service, &context, request).await },
+            async move { cancel_saga_impl(service, &context, request, None).await },
         )
     }
 
@@ -126,7 +126,7 @@ impl SagaApplication for RiffDbService {
             context.control().fork(),
             ServiceOperationV1::ExecuteCommand,
             ingress,
-            async move { resume_saga_impl(service, &context, request).await },
+            async move { resume_saga_impl(service, &context, request, None).await },
         )
     }
 }
@@ -446,6 +446,21 @@ fn successor(
 fn park_compensation(parts: &mut StoredSagaInstancePartsV2, reason: SagaCompensationStuckReasonV1) {
     parts.lifecycle_status = SagaLifecycleStatusV1::CompensationFailed;
     parts.stuck_reason = (parts.row_format == SagaRowFormatV1::V2).then_some(reason);
+}
+
+/// `ADR-0409` Amendment 1 decision 2: a by-identity operation sent under a
+/// compiled saga name must name the instance's own saga. The check runs after
+/// the caller is authorized for the instance and before anything is written.
+fn ensure_saga_name(
+    instance: &StoredSagaInstanceV2,
+    expected_saga_name: Option<&str>,
+) -> ServiceResult<()> {
+    match expected_saga_name {
+        Some(name) if name != instance.saga_name() => {
+            Err(invalid_saga_request(ValidationCode::InvalidValue).into())
+        }
+        _ => Ok(()),
+    }
 }
 
 fn invalid_saga_request(code: ValidationCode) -> PublicError {
@@ -777,6 +792,7 @@ async fn get_saga_impl(
     service: Arc<RiffDbServiceInner>,
     context: &RequestContext,
     request: GetSagaRequest,
+    expected_saga_name: Option<&str>,
 ) -> ServiceResult<GetSagaResult> {
     let port = saga_port(&service)?;
     ensure_caller_can_access_any_saga(&service, context).await?;
@@ -795,6 +811,7 @@ async fn get_saga_impl(
     };
 
     authorize_existing_saga(&service, context, &instance).await?;
+    ensure_saga_name(&instance, expected_saga_name)?;
     let result = GetSagaResult::Found(Box::new(SagaInstanceView::from_stored(&instance)));
     ensure_response_budget(&result)?;
     Ok(result)
@@ -804,6 +821,7 @@ async fn await_saga_impl(
     service: Arc<RiffDbServiceInner>,
     context: &RequestContext,
     request: AwaitSagaRequest,
+    expected_saga_name: Option<&str>,
 ) -> ServiceResult<GetSagaResult> {
     let port = saga_port(&service)?;
     ensure_caller_can_access_any_saga(&service, context).await?;
@@ -822,6 +840,7 @@ async fn await_saga_impl(
     };
 
     authorize_existing_saga(&service, context, &initial).await?;
+    ensure_saga_name(&initial, expected_saga_name)?;
     let now = sample_logical_now(context.principal());
     let current = if initial.lifecycle_status().is_terminal() || request.maximum_wait().is_zero() {
         initial
@@ -846,6 +865,7 @@ async fn cancel_saga_impl(
     service: Arc<RiffDbServiceInner>,
     context: &RequestContext,
     request: CancelSagaRequest,
+    expected_saga_name: Option<&str>,
 ) -> ServiceResult<GetSagaResult> {
     let port = saga_port(&service)?;
     ensure_caller_can_access_any_saga(&service, context).await?;
@@ -871,6 +891,9 @@ async fn cancel_saga_impl(
     for _ in 0..8 {
         // Owner isolation is checked against the revision each attempt replaces.
         authorize_existing_saga(&service, context, &current).await?;
+        // A saga's name never changes, so a mismatch refuses the first attempt
+        // before anything is written.
+        ensure_saga_name(&current, expected_saga_name)?;
         if current.lifecycle_status().is_terminal()
             || current.lifecycle_status() == SagaLifecycleStatusV1::CompensationFailed
         {
@@ -1126,6 +1149,7 @@ async fn resume_saga_impl(
     service: Arc<RiffDbServiceInner>,
     context: &RequestContext,
     request: ResumeSagaRequest,
+    expected_saga_name: Option<&str>,
 ) -> ServiceResult<GetSagaResult> {
     let port = saga_port(&service)?;
     ensure_caller_can_access_any_saga(&service, context).await?;
@@ -1153,6 +1177,9 @@ async fn resume_saga_impl(
         // exact revision this compare-and-swap replaces, so a concurrent status
         // or authority change is re-evaluated, never reused.
         authorize_existing_saga(&service, context, &current).await?;
+        // A saga's name never changes, so a mismatch refuses the first attempt
+        // before anything is written.
+        ensure_saga_name(&current, expected_saga_name)?;
         // `ADR-0381` decision 8: on a V2 row a compensation denied under its
         // pin is retried by resume under the same, still vacant identity.
         let retry_denied_compensation = current.row_format() == SagaRowFormatV1::V2
@@ -1433,14 +1460,31 @@ async fn load_saga_bundle(
     control: &RequestControl,
     instance: &StoredSagaInstanceV2,
 ) -> ServiceResult<ValidatedContractBundle> {
+    load_pinned_contract_bundle(
+        service,
+        control,
+        instance.contract_lineage(),
+        instance.contract_version(),
+        instance.contract_bundle_hash(),
+    )
+    .await
+}
+
+/// Loads the exact contract bundle a saga instance is pinned to.
+async fn load_pinned_contract_bundle(
+    service: &RiffDbServiceInner,
+    control: &RequestControl,
+    lineage: &riffdb_types::ContractLineage,
+    version: riffdb_types::ContractVersion,
+    bundle_hash: riffdb_types::ContractBundleHash,
+) -> ServiceResult<ValidatedContractBundle> {
     let bundle = wait_with_control(
         control,
         service.providers.deadline_scheduler.as_ref(),
-        service.providers.catalog.prepare_contract_version(
-            control,
-            instance.contract_lineage().clone(),
-            instance.contract_version(),
-        ),
+        service
+            .providers
+            .catalog
+            .prepare_contract_version(control, lineage.clone(), version),
     )
     .await
     .map_err(map_wait_error)?
@@ -1451,7 +1495,7 @@ async fn load_saga_bundle(
             InternalDefect::LowerIntegrity,
         )
     })?;
-    if bundle.bundle_hash() != instance.contract_bundle_hash() {
+    if bundle.bundle_hash() != bundle_hash {
         return Err(service.internal_failure(
             ServiceOperationV1::ExecuteCommand,
             InternalDefect::LowerIntegrity,
@@ -3588,6 +3632,10 @@ pub(crate) async fn try_execute_saga_command(
         }
     };
 
+    // `ADR-0409` Amendment 1 decision 1: only `start` binds a contract
+    // version. get, await, cancel, and resume act on an instance that is
+    // already pinned, carry no expected version, and get no serving-window
+    // check; an expected version sent with one is not consulted.
     let requested_version = request
         .expected_contract_version()
         .unwrap_or_else(|| active.pointer().contract_version());
@@ -3602,9 +3650,15 @@ pub(crate) async fn try_execute_saga_command(
     let op = if let Some(op) = explicit_op {
         op
     } else {
-        let Some(_saga_plan) = candidate_bundle.bundle().schema().saga_plan(command_str) else {
+        let names_saga = candidate_bundle
+            .bundle()
+            .schema()
+            .saga_plan(command_str)
+            .is_some()
+            || serving_window_saga_plan(&active, command_str).is_some();
+        if !names_saga {
             return Ok(None);
-        };
+        }
         match extract_submitted_string_field(request.input(), "__saga_op")?
             .as_deref()
             .unwrap_or("start")
@@ -3618,12 +3672,13 @@ pub(crate) async fn try_execute_saga_command(
         }
     };
 
-    let Some(target_bundle) = active.serving_window_bundle(requested_version) else {
-        return Err(PublicError::contract_mismatch(active.pointer().contract_version()).into());
-    };
-
-    match op {
+    let (by_identity_op, saga_name) = match op {
         SagaCommandDispatchOp::Start(saga_name) => {
+            let Some(target_bundle) = active.serving_window_bundle(requested_version) else {
+                return Err(
+                    PublicError::contract_mismatch(active.pointer().contract_version()).into(),
+                );
+            };
             let Some(saga_plan) = target_bundle.bundle().schema().saga_plan(&saga_name) else {
                 return Err(invalid_saga_request(ValidationCode::InvalidValue).into());
             };
@@ -3670,156 +3725,145 @@ pub(crate) async fn try_execute_saga_command(
                 disposition,
                 Some(result.instance()),
             )?;
-            Ok(Some(cmd_result))
+            return Ok(Some(cmd_result));
         }
-        SagaCommandDispatchOp::Get(saga_name_hint) => {
-            let saga_plan_hint = saga_name_hint
-                .as_deref()
-                .and_then(|name| target_bundle.bundle().schema().saga_plan(name));
-            let Some(saga_id) = extract_submitted_saga_id(request.input(), saga_plan_hint)? else {
-                return Err(invalid_saga_request(ValidationCode::MissingRequiredValue).into());
-            };
-            let get_result =
-                get_saga_impl(Arc::clone(service), context, GetSagaRequest::new(saga_id)).await?;
-            let (disposition, instance) = match &get_result {
-                GetSagaResult::Found(view) => ("observed", Some(view.as_ref())),
-                GetSagaResult::NotFound => ("not_found", None),
-            };
-            let resolved_name = instance
-                .map(SagaInstanceView::saga_name)
-                .or(saga_name_hint.as_deref())
-                .unwrap_or("unknown");
-            let saga_plan = active
-                .bundle()
-                .bundle()
-                .schema()
-                .saga_plan(resolved_name)
-                .or(saga_plan_hint);
-            let cmd_result = build_saga_command_result(
-                service,
-                active.bundle(),
-                saga_plan,
-                saga_id,
-                resolved_name,
-                disposition,
-                instance,
-            )?;
-            Ok(Some(cmd_result))
+        SagaCommandDispatchOp::Get(saga_name) => (SagaByIdentityOp::Get, saga_name),
+        SagaCommandDispatchOp::Await(saga_name) => (SagaByIdentityOp::Await, saga_name),
+        SagaCommandDispatchOp::Cancel(saga_name) => (SagaByIdentityOp::Cancel, saga_name),
+        SagaCommandDispatchOp::Resume(saga_name) => (SagaByIdentityOp::Resume, saga_name),
+    };
+    execute_saga_by_identity(
+        service,
+        context,
+        request,
+        &active,
+        by_identity_op,
+        saga_name.as_deref(),
+    )
+    .await
+    .map(Some)
+}
+
+#[derive(Clone, Copy)]
+enum SagaByIdentityOp {
+    Get,
+    Await,
+    Cancel,
+    Resume,
+}
+
+/// The newest serving-window plan compiled under `saga_name`, if any.
+fn serving_window_saga_plan<'a>(
+    active: &'a riffdb_catalog::ActiveCatalogSnapshot,
+    saga_name: &str,
+) -> Option<&'a SagaPlanV1> {
+    active
+        .serving_window_bundles()
+        .iter()
+        .rev()
+        .find_map(|bundle| bundle.bundle().schema().saga_plan(saga_name))
+}
+
+/// Runs get, await, cancel, or resume on one saga instance and answers with
+/// the instance's own identity: the contract version and saga plan hash it
+/// was started under, never the active bundle's (`ADR-0409` Amendment 1).
+async fn execute_saga_by_identity(
+    service: &Arc<RiffDbServiceInner>,
+    context: &RequestContext,
+    request: &ExecuteCommandRequest,
+    active: &riffdb_catalog::ActiveCatalogSnapshot,
+    op: SagaByIdentityOp,
+    saga_name: Option<&str>,
+) -> ServiceResult<ExecuteCommandResult> {
+    let saga_plan_hint = saga_name.and_then(|name| serving_window_saga_plan(active, name));
+    let Some(saga_id) = extract_submitted_saga_id(request.input(), saga_plan_hint)? else {
+        return Err(invalid_saga_request(ValidationCode::MissingRequiredValue).into());
+    };
+    let result = match op {
+        SagaByIdentityOp::Get => {
+            get_saga_impl(
+                Arc::clone(service),
+                context,
+                GetSagaRequest::new(saga_id),
+                saga_name,
+            )
+            .await?
         }
-        SagaCommandDispatchOp::Await(saga_name_hint) => {
-            let saga_plan_hint = saga_name_hint
-                .as_deref()
-                .and_then(|name| active.bundle().bundle().schema().saga_plan(name));
-            let Some(saga_id) = extract_submitted_saga_id(request.input(), saga_plan_hint)? else {
-                return Err(invalid_saga_request(ValidationCode::MissingRequiredValue).into());
-            };
+        SagaByIdentityOp::Await => {
             let max_wait = extract_submitted_await_window(request.input(), true)?
                 .unwrap_or_else(|| Duration::from_secs(5));
             let await_req = AwaitSagaRequest::new(saga_id, max_wait)
                 .map_err(|_| invalid_saga_request(ValidationCode::OutOfRange))?;
-            let get_result = await_saga_impl(Arc::clone(service), context, await_req).await?;
-            let (disposition, instance) = match &get_result {
-                GetSagaResult::Found(view) => ("observed", Some(view.as_ref())),
-                GetSagaResult::NotFound => ("not_found", None),
-            };
-            let resolved_name = instance
-                .map(SagaInstanceView::saga_name)
-                .or(saga_name_hint.as_deref())
-                .unwrap_or("unknown");
-            let saga_plan = active
-                .bundle()
-                .bundle()
-                .schema()
-                .saga_plan(resolved_name)
-                .or(saga_plan_hint);
-            let cmd_result = build_saga_command_result(
-                service,
-                active.bundle(),
-                saga_plan,
-                saga_id,
-                resolved_name,
-                disposition,
-                instance,
-            )?;
-            Ok(Some(cmd_result))
+            await_saga_impl(Arc::clone(service), context, await_req, saga_name).await?
         }
-        SagaCommandDispatchOp::Cancel(saga_name_hint) => {
-            let saga_plan_hint = saga_name_hint
-                .as_deref()
-                .and_then(|name| active.bundle().bundle().schema().saga_plan(name));
-            let Some(saga_id) = extract_submitted_saga_id(request.input(), saga_plan_hint)? else {
-                return Err(invalid_saga_request(ValidationCode::MissingRequiredValue).into());
-            };
-            let get_result = cancel_saga_impl(
+        SagaByIdentityOp::Cancel => {
+            cancel_saga_impl(
                 Arc::clone(service),
                 context,
                 CancelSagaRequest::new(saga_id),
+                saga_name,
             )
-            .await?;
-            let (disposition, instance) = match &get_result {
-                GetSagaResult::Found(view) => ("observed", Some(view.as_ref())),
-                GetSagaResult::NotFound => ("not_found", None),
-            };
-            let resolved_name = instance
-                .map(SagaInstanceView::saga_name)
-                .or(saga_name_hint.as_deref())
-                .unwrap_or("unknown");
-            let saga_plan = active
-                .bundle()
-                .bundle()
-                .schema()
-                .saga_plan(resolved_name)
-                .or(saga_plan_hint);
-            let cmd_result = build_saga_command_result(
-                service,
-                active.bundle(),
-                saga_plan,
-                saga_id,
-                resolved_name,
-                disposition,
-                instance,
-            )?;
-            Ok(Some(cmd_result))
+            .await?
         }
-        SagaCommandDispatchOp::Resume(saga_name_hint) => {
-            let saga_plan_hint = saga_name_hint
-                .as_deref()
-                .and_then(|name| active.bundle().bundle().schema().saga_plan(name));
-            let Some(saga_id) = extract_submitted_saga_id(request.input(), saga_plan_hint)? else {
-                return Err(invalid_saga_request(ValidationCode::MissingRequiredValue).into());
-            };
-            let get_result = resume_saga_impl(
+        SagaByIdentityOp::Resume => {
+            resume_saga_impl(
                 Arc::clone(service),
                 context,
                 ResumeSagaRequest::new(saga_id),
+                saga_name,
             )
-            .await?;
-            let (disposition, instance) = match &get_result {
-                GetSagaResult::Found(view) => ("observed", Some(view.as_ref())),
-                GetSagaResult::NotFound => ("not_found", None),
-            };
-            let resolved_name = instance
-                .map(SagaInstanceView::saga_name)
-                .or(saga_name_hint.as_deref())
-                .unwrap_or("unknown");
-            let saga_plan = active
-                .bundle()
-                .bundle()
-                .schema()
-                .saga_plan(resolved_name)
-                .or(saga_plan_hint);
-            let cmd_result = build_saga_command_result(
-                service,
-                active.bundle(),
-                saga_plan,
-                saga_id,
-                resolved_name,
-                disposition,
-                instance,
-            )?;
-            Ok(Some(cmd_result))
+            .await?
         }
-    }
+    };
+    let GetSagaResult::Found(view) = &result else {
+        return build_saga_command_result(
+            service,
+            active.bundle(),
+            saga_plan_hint,
+            saga_id,
+            saga_name.unwrap_or("unknown"),
+            "not_found",
+            None,
+        );
+    };
+    let view = view.as_ref();
+    // The instance's pinned bundle: from the active catalog when it still
+    // holds that exact version, otherwise loaded by its identity.
+    let held = (active.pointer().lineage() == view.contract_lineage())
+        .then(|| {
+            active
+                .lineage_bundle(view.contract_version())
+                .filter(|bundle| bundle.bundle_hash() == view.contract_bundle_hash())
+        })
+        .flatten();
+    let loaded;
+    let bundle = if let Some(bundle) = held {
+        bundle
+    } else {
+        loaded = load_pinned_contract_bundle(
+            service,
+            context.control(),
+            view.contract_lineage(),
+            view.contract_version(),
+            view.contract_bundle_hash(),
+        )
+        .await?;
+        &loaded
+    };
+    let saga_plan = bundle
+        .bundle()
+        .schema()
+        .saga_plan(view.saga_name())
+        .filter(|plan| plan.plan_hash() == view.saga_plan_hash());
+    build_saga_command_result(
+        service,
+        bundle,
+        saga_plan,
+        saga_id,
+        view.saga_name(),
+        "observed",
+        Some(view),
+    )
 }
 
 /// Accepts the by-identity `__saga_<op>__` form only with an empty suffix
@@ -3992,6 +4036,16 @@ fn parse_uuid_bytes(text: &str) -> Option<[u8; 16]> {
     (hex_index == 16 && high_nibble.is_none()).then_some(out)
 }
 
+fn lower_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    out
+}
+
 fn format_uuid_bytes(bytes: &[u8; 16]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(36);
@@ -4071,6 +4125,13 @@ fn build_saga_command_result(
     let cancel_requested_val = instance.is_some_and(SagaInstanceView::cancel_requested);
     let retry_count_val = instance.map_or(0_u64, |view| u64::from(view.retry_count()));
     let step_count_val = instance.map_or(0_u64, |view| view.step_ledger().len() as u64);
+    // `ADR-0409` Amendment 1 decision 3: the identity the instance was started
+    // under, carried as data so every transport reports it.
+    let contract_version_val = instance.map_or_else(
+        || bundle.contract_version().get(),
+        |view| view.contract_version().get(),
+    );
+    let plan_hash_hex = lower_hex(plan_hash.as_bytes());
 
     let step_ledger_json = if let Some(view) = instance {
         let entries = view
@@ -4227,6 +4288,8 @@ fn build_saga_command_result(
             "terminal_outcome_json",
             make_str_type(65536)?,
         ),
+        FieldSchema::new(make_field_id(16)?, "contract_version", ValueType::u64()),
+        FieldSchema::new(make_field_id(17)?, "plan_hash", make_str_type(64)?),
     ]
     .into_iter()
     .collect::<Result<Vec<_>, _>>()
@@ -4265,6 +4328,11 @@ fn build_saga_command_result(
         (make_field_id(13)?, diagnostic_reason_val),
         (make_field_id(14)?, make_str_val(&step_ledger_json)?),
         (make_field_id(15)?, make_str_val(&terminal_outcome_json)?),
+        (
+            make_field_id(16)?,
+            CanonicalValue::U64(contract_version_val),
+        ),
+        (make_field_id(17)?, make_str_val(&plan_hash_hex)?),
     ];
 
     let payload_schema = RecordSchema::new(

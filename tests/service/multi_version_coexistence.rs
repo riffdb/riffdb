@@ -146,6 +146,68 @@ async fn account_balance(
     }
 }
 
+/// `ADR-0409` Amendment 1 decisions 2, 3 and 5: once v2 is active, a saga
+/// started under v1 is read, awaited, cancelled and resumed by identity, with
+/// no expected contract version, through a v1 and a v2 client. Every result
+/// names the identity its start returned (v1 and the v1 plan hash), in the
+/// response and in the view, never the active bundle's version.
+// req: DRV-001, GEN-005
+async fn by_identity_saga_operations_answer_with_the_start_identity(
+    v1_client: &mut riffdb_client_rust::StableApplicationClient,
+    v1_metadata: &riffdb_client_rust::CallMetadata,
+    v2_client: &mut riffdb_client_rust::StableApplicationClient,
+    v2_metadata: &riffdb_client_rust::CallMetadata,
+    saga_id: &str,
+    started: &riffdb_client_rust::ApplicationCommandResult,
+) -> TestResult<()> {
+    assert_eq!(
+        started.contract_version, 1,
+        "a v1-pinned saga start names version 1 while v2 is active"
+    );
+    let start_plan_hash: String = started
+        .plan_hash
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let clients = [(v1_client, v1_metadata), (v2_client, v2_metadata)];
+    for (facade, (client, metadata)) in ["v1", "v2"].into_iter().zip(clients) {
+        for operation in ["get", "await", "cancel", "resume"] {
+            let mut input = BTreeMap::from([
+                (
+                    "__saga_op".to_owned(),
+                    ApplicationValue::String(operation.to_owned()),
+                ),
+                (
+                    "saga_id".to_owned(),
+                    ApplicationValue::String(saga_id.to_owned()),
+                ),
+            ]);
+            if operation == "await" {
+                input.insert("__await_millis".to_owned(), ApplicationValue::U64(0));
+            }
+            let command = ApplicationCommand::new("CrossOrgCredit".to_owned(), None, input)?;
+            let result = execute_grpc_command(client, metadata, command, 3).await?;
+            assert_eq!(
+                (result.contract_version, result.plan_hash),
+                (started.contract_version, started.plan_hash),
+                "{facade} {operation} must answer with the instance's start identity"
+            );
+            assert_eq!(
+                (
+                    outcome_field(&result, "contract_version"),
+                    outcome_field(&result, "plan_hash"),
+                ),
+                (
+                    Some(&ApplicationValue::U64(1)),
+                    Some(&ApplicationValue::String(start_plan_hash.clone())),
+                ),
+                "{facade} {operation} view must carry the instance's identity as data"
+            );
+        }
+    }
+    Ok(())
+}
+
 // req: SGC-001
 /// `ADR-0378` obligation `blocked-saga-terminates`, and on a catalog V3 store
 /// `SGC-001` (`ADR-0381`).
@@ -1370,6 +1432,15 @@ async fn run_multi_version_coexistence_in(
         outcome_field(&new_v1_saga_res, "status"),
         Some(&ApplicationValue::String("completed".to_owned()))
     );
+    by_identity_saga_operations_answer_with_the_start_identity(
+        &mut grpc_v1,
+        &meta_v1,
+        &mut grpc_v2,
+        &meta_v2,
+        &uuid_str(502),
+        &new_v1_saga_res,
+    )
+    .await?;
 
     // A v1 Rust saga facade pins its contract version like every other binding
     // (ADR-0409 decision 1): started through `StableApplicationClient` while v2

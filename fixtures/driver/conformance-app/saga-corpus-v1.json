@@ -22,7 +22,9 @@
     "terminal_outcome_name": "SlotBooked",
     "diagnostic_reason": null,
     "step_ledger_json": "[{\"step_index\":0,\"step_name\":\"hold\",\"direction\":\"forward\",\"command_name\":\"HoldSlot\",\"outcome_id\":1,\"outcome_name\":\"SlotHeld\",\"effect_disposition\":\"effectful\",\"step_idempotency_key\":\"018f0f8b-7c6d-7e31-8a4f-000000000304\"}]",
-    "terminal_outcome_json": "{}"
+    "terminal_outcome_json": "{}",
+    "contract_version": 1,
+    "plan_hash": "7acf61313c79ed36dd1eea3d95cc64915dd0e47a4bdbbca847b4d4791ac8c114"
   },
   "views": [
     { "overrides": {}, "expected_error_class": "none" },
@@ -42,6 +44,10 @@
     { "overrides": { "status": "InProgress" }, "expected_error_class": "invalid_response" },
     { "overrides": { "disposition": "started" }, "expected_error_class": "invalid_response" },
     { "overrides": { "step_count": 2 }, "expected_error_class": "invalid_response" },
-    { "overrides": { "retry_count": 256 }, "expected_error_class": "invalid_response" }
+    { "overrides": { "retry_count": 256 }, "expected_error_class": "invalid_response" },
+    { "overrides": { "contract_version": 2 }, "expected_error_class": "none" },
+    { "overrides": { "contract_version": 0 }, "expected_error_class": "invalid_response" },
+    { "overrides": { "plan_hash": "7ACF61313C79ED36DD1EEA3D95CC64915DD0E47A4BDBBCA847B4D4791AC8C114" }, "expected_error_class": "invalid_response" },
+    { "overrides": { "plan_hash": "7acf61313c79ed36" }, "expected_error_class": "invalid_response" }
   ]
 }

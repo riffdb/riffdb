@@ -288,6 +288,10 @@ pub struct InProcessCommand {
     pub expected_contract_version: u64,
     /// Expected plan identity on the returned outcome.
     pub expected_plan_hash: [u8; 32],
+    /// A saga get, await, cancel, or resume: it carries no contract version,
+    /// and its result is checked against no generated identity, because it
+    /// answers with the instance's own identity (`ADR-0409` Amendment 1).
+    pub by_identity: bool,
     /// Canonical driver request material used for binding equivalence tests.
     pub request: DriverRequest,
 }
@@ -369,6 +373,8 @@ struct PythonCommandRequest {
     plan_hash: String,
     input: BTreeMap<String, Value>,
     maximum_submissions: u32,
+    #[serde(default)]
+    by_identity: bool,
 }
 
 /// Normalizes the existing in-process Python named-query request through the
@@ -460,9 +466,13 @@ pub fn parse_in_process_command(source: &str) -> Result<InProcessCommand, Protoc
     };
     let request = validated_invoke(&parsed.command_name, &input, options)?;
     let input = lower_driver_fields(input)?;
-    let command =
-        ApplicationCommand::new(parsed.command_name, Some(parsed.contract_version), input)
-            .map_err(map_application_input)?;
+    // Only a saga get, await, cancel, or resume may be sent by identity.
+    if parsed.by_identity && !is_saga_by_identity_input(&input) {
+        return Err(ProtocolCoreError::InvalidInput);
+    }
+    let expected_version = (!parsed.by_identity).then_some(parsed.contract_version);
+    let command = ApplicationCommand::new(parsed.command_name, expected_version, input)
+        .map_err(map_application_input)?;
     let attempts =
         AttemptBudget::new(parsed.maximum_submissions).ok_or(ProtocolCoreError::InvalidInput)?;
     Ok(InProcessCommand {
@@ -471,8 +481,20 @@ pub fn parse_in_process_command(source: &str) -> Result<InProcessCommand, Protoc
         contract_lineage: parsed.contract_lineage,
         expected_contract_version: parsed.contract_version,
         expected_plan_hash: plan_hash,
+        by_identity: parsed.by_identity,
         request,
     })
+}
+
+/// Whether a command input is a saga get, await, cancel, or resume, the
+/// operations that act on an already pinned instance (`ADR-0409` Amendment 1).
+#[must_use]
+pub(crate) fn is_saga_by_identity_input(input: &BTreeMap<String, ApplicationValue>) -> bool {
+    matches!(
+        input.get("__saga_op"),
+        Some(ApplicationValue::String(operation))
+            if matches!(operation.as_str(), "get" | "await" | "cancel" | "resume")
+    )
 }
 
 /// Applies the authoritative host value grammar and bounds to one legacy

@@ -169,7 +169,9 @@ if (process.env.RIFFDB_CONFORMANCE_EXPECT_STORED === "1") {
   try {
     const client = new DriverConformanceClient(new DriverGeneratedApplicationTransport(driver), 3);
 
-    if (process.env.RIFFDB_CONFORMANCE_RESTART_SYNC) {
+    if (process.env.RIFFDB_CONFORMANCE_EVOLUTION) {
+      console.log(JSON.stringify(await runEvolutionPhase(client, process.env.RIFFDB_CONFORMANCE_EVOLUTION)));
+    } else if (process.env.RIFFDB_CONFORMANCE_RESTART_SYNC) {
       const syncDir = process.env.RIFFDB_CONFORMANCE_RESTART_SYNC;
       const before = await client.itemPage({ organization_id: organizationId, item_id: itemId });
       if (before.value.outcome !== "Found") {
@@ -560,4 +562,63 @@ if (process.env.RIFFDB_CONFORMANCE_EXPECT_STORED === "1") {
   } finally {
     await driver.shutdown();
   }
+}
+
+// ADR-0409 Amendment 1: by-identity saga operations answer with the
+// instance's identity. "start" parks two sagas through the v1 facade; once v2
+// is active with v1 in the serving window, "v1" reads, resumes and cancels
+// them through the v1 facade and "v2" reads them through the v2 facade
+// compiled from the v2 bindings. Every view must name version 1 and the v1
+// plan hash.
+async function runEvolutionPhase(client, phase) {
+  const organization = "018f0f8b-7c6d-7e31-8a4f-000000000370";
+  const sagas = [
+    ["018f0f8b-7c6d-7e31-8a4f-000000000374", "018f0f8b-7c6d-7e31-8a4f-000000000371", "018f0f8b-7c6d-7e31-8a4f-000000000372"],
+    ["018f0f8b-7c6d-7e31-8a4f-000000000375", "018f0f8b-7c6d-7e31-8a4f-000000000376", "018f0f8b-7c6d-7e31-8a4f-000000000377"],
+  ];
+  const identity = (view) => ({ contract_version: view.contractVersion, plan_hash: view.planHash });
+  const awaitStatus = async (sagaId, wanted) => {
+    const deadline = Date.now() + 60_000;
+    for (;;) {
+      const view = await client.awaitBookSlot(sagaId, 2_000n);
+      if (view === null) throw new Error(`TypeScript saga await lost saga ${sagaId}`);
+      if (view.status === wanted) return view;
+      if (Date.now() >= deadline) throw new Error(`TypeScript saga ${sagaId} did not reach ${wanted}; last status ${view.status}`);
+    }
+  };
+  const present = (view, what) => {
+    if (view === null) throw new Error(`TypeScript ${what} lost a v1 saga`);
+    return view;
+  };
+  if (phase === "start") {
+    for (const [sagaId, slotId, accountId] of sagas) {
+      await client.openSlot({ slot_id: slotId, capacity: 10n, request_id: `driver-conformance-typescript-evolution-${slotId}`, organization_id: organization });
+      await client.openBudgetAccount({ note: "evolution account", account_id: accountId, request_id: `driver-conformance-typescript-evolution-${accountId}`, credit_limit: 5n, organization_id: organization });
+      await client.startBookSlot({ amount: 50n, saga_id: sagaId, slot_id: slotId, quantity: 2n, account_id: accountId, idempotency_key: `driver-conformance-typescript-evolution-${sagaId}`, organization_id: organization });
+      await awaitStatus(sagaId, "blocked_retryable");
+    }
+    return { phase: "start", parked: 2 };
+  }
+  if (phase === "v1") {
+    const [[resumedId, , resumedAccount], [cancelledId]] = sagas;
+    const identities = [];
+    for (const sagaId of [resumedId, cancelledId]) {
+      identities.push(identity(present(await client.getBookSlot(sagaId), "v1 get after v2 activation")));
+    }
+    await client.raiseCreditLimit({ account_id: resumedAccount, request_id: "driver-conformance-typescript-evolution-raise", credit_limit: 1000n, organization_id: organization });
+    identities.push(identity(present(await client.resumeBookSlot(resumedId), "v1 resume after v2 activation")));
+    const completed = await awaitStatus(resumedId, "completed");
+    identities.push(identity(completed));
+    const cancelled = present(await client.cancelBookSlot(cancelledId), "v1 cancel after v2 activation");
+    identities.push(identity(cancelled));
+    return { phase: "v1", identities, resumed: completed.status, cancel_requested: cancelled.cancelRequested };
+  }
+  if (phase === "v2") {
+    const identities = [];
+    for (const [sagaId] of sagas) {
+      identities.push(identity(present(await client.getBookSlot(sagaId), "v2 get")));
+    }
+    return { phase: "v2", identities };
+  }
+  throw new Error(`unknown evolution phase: ${phase}`);
 }

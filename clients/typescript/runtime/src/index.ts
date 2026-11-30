@@ -425,6 +425,12 @@ interface CommandRequest<I, R> {
   readonly inputSchema: ApplicationValueSchema;
   readonly outcomeSchemas: Readonly<Record<string, ApplicationValueSchema>>;
   readonly decodeError: (value: unknown) => Error;
+  /**
+   * A saga get, await, cancel, or resume: it carries no contract version and
+   * answers with the instance's own identity, so its result is not checked
+   * against the facade's (ADR-0409 Amendment 1).
+   */
+  readonly byIdentity?: true;
   readonly outcomeType?: R;
 }
 
@@ -654,10 +660,10 @@ export class CliApplicationTransport {
     }
     const input = encodeValue(request.input, request.inputSchema);
     const args = this.baseArguments(attemptBudget);
-    args.push(
-      "command", "run", request.commandName,
-      "--expected-version", String(request.contractVersion),
-    );
+    args.push("command", "run", request.commandName);
+    if (request.byIdentity !== true) {
+      args.push("--expected-version", String(request.contractVersion));
+    }
     const envelope = await this.invoke(args, input, request.decodeError);
     return decodeTypedCommandResult(exactObject(envelope.result), request);
   }
@@ -2120,7 +2126,8 @@ function decodeTypedCommandResult<I, R>(
   result: Record<string, unknown>,
   request: CommandRequest<I, R>,
 ): TypedCommandResult<R> {
-  if (expectHash(result.plan_hash) !== request.planHash) {
+  const planHash = expectHash(result.plan_hash);
+  if (request.byIdentity !== true && planHash !== request.planHash) {
     throw new Error("RiffDB application identity mismatch");
   }
   const outcomeName = expectSymbol(result.outcome_type);
@@ -2131,7 +2138,7 @@ function decodeTypedCommandResult<I, R>(
   const typed: TypedCommandResult<R> = {
     outcome,
     contractVersion: positiveNumber(result.contract_version),
-    planHash: request.planHash,
+    planHash,
     replayed: result.status === "replayed",
   };
   if (result.commit_sequence === undefined) return typed;

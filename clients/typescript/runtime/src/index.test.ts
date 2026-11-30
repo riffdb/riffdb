@@ -201,6 +201,63 @@ process.stdout.write(JSON.stringify({
   }
 });
 
+// ADR-0409 Amendment 1: a saga get, await, cancel, or resume answers with the
+// instance's identity. The CLI transport sends it without an expected
+// version and returns that identity; an ordinary command with the same answer
+// is still refused.
+test("by-identity saga operations carry no version and keep the instance identity", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "riffdb-typescript-saga-identity-"));
+  const executable = join(directory, "riffdb-fake.cjs");
+  await writeFile(executable, `#!/usr/bin/env node
+if (process.argv.includes("--expected-version")) {
+  process.stdout.write(JSON.stringify({ schema: "riffdb.cli.output/v1", ok: false, error: { code: "RDB-CONTRACT-0101" } }) + "\\n");
+  process.exit(1);
+}
+process.stdout.write(JSON.stringify({
+  schema: "riffdb.cli.output/v1",
+  ok: true,
+  result: {
+    plan_hash: "${"e".repeat(64)}",
+    outcome_type: "SagaStatus",
+    outcome: { type: "record", fields: [] },
+    contract_version: "1",
+    status: "executed",
+  },
+}) + "\\n");
+`);
+  await chmod(executable, 0o700);
+  const request = {
+    contractLineage: "SagaContract",
+    contractVersion: 2,
+    commandName: "BookSlot",
+    planHash: "d".repeat(64),
+    input: { __saga_op: "get", saga_id: "id" },
+    idempotencyKey: "id",
+    inputSchema: {
+      kind: "record" as const,
+      fields: [
+        { name: "__saga_op", schema: { kind: "string" as const } },
+        { name: "saga_id", schema: { kind: "string" as const } },
+      ],
+    },
+    outcomeSchemas: { SagaStatus: { kind: "record" as const, fields: [] } },
+    decodeError: () => new Error("unexpected application error"),
+  };
+  try {
+    const transport = new CliApplicationTransport({
+      riffdbPath: executable,
+      endpoint: "http://127.0.0.1:7443",
+      credentialFile: join(directory, "credential"),
+    });
+    const result = await transport.executeCommand({ ...request, byIdentity: true }, 3);
+    assert.equal(result.contractVersion, 1);
+    assert.equal(result.planHash, "e".repeat(64));
+    await assert.rejects(transport.executeCommand(request, 3));
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("named queries reject a returned plan outside the generated exact identity", async () => {
   const directory = await mkdtemp(join(tmpdir(), "riffdb-typescript-query-identity-"));
   const executable = join(directory, "riffdb-fake.cjs");

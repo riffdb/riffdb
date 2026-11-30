@@ -583,7 +583,7 @@ impl NativeSyncClient {
                             &self.metadata,
                             request.command,
                             request.attempts,
-                            Some((
+                            (!request.by_identity).then_some((
                                 request.expected_contract_version,
                                 request.expected_plan_hash,
                             )),
@@ -819,7 +819,7 @@ impl NativeAsyncClient {
                         &metadata,
                         request.command,
                         request.attempts,
-                        Some((
+                        (!request.by_identity).then_some((
                             request.expected_contract_version,
                             request.expected_plan_hash,
                         )),

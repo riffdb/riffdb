@@ -86,7 +86,10 @@ wait)`, `Cancel<Saga>` and `Resume<Saga>`, returning `*riffdb.SagaInstanceView`.
 A nil view means no visible instance has the identity. A wait above
 `riffdb.MaxSagaWait` (30 seconds) is refused before anything is sent, cancel
 takes only the saga identity, and `Status` and `Disposition` are closed
-`riffdb.SagaStatus` and `riffdb.SagaDisposition` values. See
+`riffdb.SagaStatus` and `riffdb.SagaDisposition` values. `ContractVersion` and
+`PlanHash` report the version and saga plan the instance was started under,
+which can be older than the facade's own after a newer version is activated.
+See
 [Invoking, awaiting, cancelling, and resuming sagas](../contracts/WORKFLOWS.md#invoking-awaiting-cancelling-and-resuming-sagas).
 
 For a repository created with `riffdb init --generator go`, author `main.go`

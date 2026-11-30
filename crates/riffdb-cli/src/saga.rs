@@ -210,6 +210,8 @@ struct SagaCliOutput {
     diagnostic_reason: Option<String>,
     step_ledger: serde_json::Value,
     terminal_outcome: serde_json::Value,
+    contract_version: u64,
+    plan_hash: String,
 }
 
 impl SagaCliOutput {
@@ -234,6 +236,12 @@ impl SagaCliOutput {
             diagnostic_reason: view.diagnostic_reason,
             step_ledger,
             terminal_outcome,
+            contract_version: view.contract_version,
+            plan_hash: view
+                .plan_hash
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
         }
     }
 }

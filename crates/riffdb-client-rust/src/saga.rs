@@ -175,6 +175,12 @@ pub struct ClientSagaInstanceView {
     pub step_ledger_json: String,
     /// Raw JSON object of terminal outcome fields when present.
     pub terminal_outcome_json: String,
+    /// Contract version the instance was started under and stays pinned to
+    /// (`ADR-0409` Amendment 1). Data about the instance, never checked
+    /// against the facade's own contract version.
+    pub contract_version: u64,
+    /// Saga plan hash the instance was started under.
+    pub plan_hash: [u8; 32],
 }
 
 /// Result of starting or replaying a compiled saga.
@@ -242,6 +248,11 @@ pub fn decode_saga_command_result(
     let diagnostic_reason = get_opt_str("diagnostic_reason")?;
     let step_ledger_json = get_str("step_ledger_json")?;
     let terminal_outcome_json = get_str("terminal_outcome_json")?;
+    let contract_version = match fields.get("contract_version") {
+        Some(ApplicationValue::U64(v)) if *v > 0 => *v,
+        _ => return Err(ApplicationClientError::InvalidResponse),
+    };
+    let plan_hash = parse_plan_hash_hex(&get_str("plan_hash")?)?;
     let step_ledger = parse_step_ledger_json(&step_ledger_json)?;
     if u64::try_from(step_ledger.len()).ok() != Some(step_count) {
         return Err(ApplicationClientError::InvalidResponse);
@@ -264,7 +275,27 @@ pub fn decode_saga_command_result(
         step_ledger,
         step_ledger_json,
         terminal_outcome_json,
+        contract_version,
+        plan_hash,
     }))
+}
+
+/// Parses a saga plan hash: exactly 64 lowercase hexadecimal digits.
+fn parse_plan_hash_hex(text: &str) -> Result<[u8; 32], ApplicationClientError> {
+    let digit = |byte: u8| match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        _ => Err(ApplicationClientError::InvalidResponse),
+    };
+    let bytes = text.as_bytes();
+    if bytes.len() != 64 {
+        return Err(ApplicationClientError::InvalidResponse);
+    }
+    let mut out = [0_u8; 32];
+    for (index, pair) in bytes.chunks_exact(2).enumerate() {
+        out[index] = (digit(pair[0])? << 4) | digit(pair[1])?;
+    }
+    Ok(out)
 }
 
 struct StrictJsonCursor<'a> {
@@ -673,7 +704,6 @@ impl StableApplicationClient {
     pub async fn get_saga(
         &mut self,
         saga_name: Option<&str>,
-        expected_contract_version: Option<u64>,
         saga_id: &str,
         attempts: AttemptBudget,
         metadata: &CallMetadata,
@@ -688,7 +718,9 @@ impl StableApplicationClient {
             ApplicationValue::String(saga_id.to_owned()),
         );
         let cmd_name = saga_name.map_or_else(|| "__saga_get__".to_owned(), str::to_owned);
-        let cmd = ApplicationCommand::saga_operation(cmd_name, expected_contract_version, input)?;
+        // By-identity operations carry no contract version: the instance is
+        // already pinned (`ADR-0409` Amendment 1 decision 1).
+        let cmd = ApplicationCommand::saga_operation(cmd_name, None, input)?;
         let res = self.execute_command(cmd, attempts, metadata).await?;
         decode_saga_command_result(&res)
     }
@@ -697,7 +729,6 @@ impl StableApplicationClient {
     pub async fn await_saga(
         &mut self,
         saga_name: Option<&str>,
-        expected_contract_version: Option<u64>,
         saga_id: &str,
         max_wait: Duration,
         attempts: AttemptBudget,
@@ -715,7 +746,9 @@ impl StableApplicationClient {
         );
         input.insert("__await_millis".to_owned(), ApplicationValue::U64(millis));
         let cmd_name = saga_name.map_or_else(|| "__saga_await__".to_owned(), str::to_owned);
-        let cmd = ApplicationCommand::saga_operation(cmd_name, expected_contract_version, input)?;
+        // By-identity operations carry no contract version: the instance is
+        // already pinned (`ADR-0409` Amendment 1 decision 1).
+        let cmd = ApplicationCommand::saga_operation(cmd_name, None, input)?;
         let res = self.execute_command(cmd, attempts, metadata).await?;
         decode_saga_command_result(&res)
     }
@@ -724,7 +757,6 @@ impl StableApplicationClient {
     pub async fn cancel_saga(
         &mut self,
         saga_name: Option<&str>,
-        expected_contract_version: Option<u64>,
         saga_id: &str,
         attempts: AttemptBudget,
         metadata: &CallMetadata,
@@ -739,7 +771,9 @@ impl StableApplicationClient {
             ApplicationValue::String(saga_id.to_owned()),
         );
         let cmd_name = saga_name.map_or_else(|| "__saga_cancel__".to_owned(), str::to_owned);
-        let cmd = ApplicationCommand::saga_operation(cmd_name, expected_contract_version, input)?;
+        // By-identity operations carry no contract version: the instance is
+        // already pinned (`ADR-0409` Amendment 1 decision 1).
+        let cmd = ApplicationCommand::saga_operation(cmd_name, None, input)?;
         let res = self.execute_command(cmd, attempts, metadata).await?;
         decode_mutating_saga_result(&res)
     }
@@ -748,7 +782,6 @@ impl StableApplicationClient {
     pub async fn resume_saga(
         &mut self,
         saga_name: Option<&str>,
-        expected_contract_version: Option<u64>,
         saga_id: &str,
         attempts: AttemptBudget,
         metadata: &CallMetadata,
@@ -763,7 +796,9 @@ impl StableApplicationClient {
             ApplicationValue::String(saga_id.to_owned()),
         );
         let cmd_name = saga_name.map_or_else(|| "__saga_resume__".to_owned(), str::to_owned);
-        let cmd = ApplicationCommand::saga_operation(cmd_name, expected_contract_version, input)?;
+        // By-identity operations carry no contract version: the instance is
+        // already pinned (`ADR-0409` Amendment 1 decision 1).
+        let cmd = ApplicationCommand::saga_operation(cmd_name, None, input)?;
         let res = self.execute_command(cmd, attempts, metadata).await?;
         decode_mutating_saga_result(&res)
     }
@@ -961,12 +996,20 @@ mod tests {
             "terminal_outcome_json".to_owned(),
             ApplicationValue::String("{}".to_owned()),
         );
+        fields.insert("contract_version".to_owned(), ApplicationValue::U64(1));
+        fields.insert(
+            "plan_hash".to_owned(),
+            ApplicationValue::String("ab".repeat(32)),
+        );
 
+        // The envelope's identity is not the instance's: a by-identity
+        // result reports the instance identity from the record
+        // (`ADR-0409` Amendment 1).
         let result = ApplicationCommandResult {
             outcome: Some("SagaStatus".to_owned()),
             outcome_value: Some(ApplicationValue::Record(fields)),
             commit_sequence: None,
-            contract_version: 1,
+            contract_version: 2,
             plan_hash: [0u8; 32],
             replayed: false,
             outcome_uri: None,
@@ -974,6 +1017,8 @@ mod tests {
         let view = decode_saga_command_result(&result)
             .expect("decode ok")
             .expect("some view");
+        assert_eq!(view.contract_version, 1);
+        assert_eq!(view.plan_hash, [0xab; 32]);
         assert_eq!(view.saga_name, "CheckoutOrder");
         assert_eq!(view.status, ClientSagaStatus::Compensated);
         assert_eq!(view.disposition, ClientSagaDisposition::Admitted);

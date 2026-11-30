@@ -324,7 +324,7 @@ class {{ outcome.name }}:
         result = {{ client.await }}self._transport._execute_command(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name={{ saga.wire_name }}, plan_hash={{ saga.constant }}_SAGA_PLAN_HASH,
-            input=request, attempts=self._command_attempts,
+            input=request, attempts=self._command_attempts, by_identity=True,
         )
         return decode_saga_view(result.outcome)
 

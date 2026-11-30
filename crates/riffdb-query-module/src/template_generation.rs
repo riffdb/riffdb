@@ -71,22 +71,22 @@ impl {{ languages.rust.client.name }} {
 
     /// Reads one `{{ saga.name }}` saga; `None` means no visible instance has this identity.
     pub async fn get_{{ saga.method }}(&mut self, saga_id: &str) -> Result<Option<riffdb_client_rust::ClientSagaInstanceView>, ApplicationClientError> {
-        self.client.get_saga(Some("{{ saga.name }}"), Some(CONTRACT_VERSION), saga_id, self.command_attempts, &self.metadata).await
+        self.client.get_saga(Some("{{ saga.name }}"), saga_id, self.command_attempts, &self.metadata).await
     }
 
     /// Awaits one `{{ saga.name }}` saga for at most `wait` (at most 30 s).
     pub async fn await_{{ saga.method }}(&mut self, saga_id: &str, wait: std::time::Duration) -> Result<Option<riffdb_client_rust::ClientSagaInstanceView>, ApplicationClientError> {
-        self.client.await_saga(Some("{{ saga.name }}"), Some(CONTRACT_VERSION), saga_id, wait, self.command_attempts, &self.metadata).await
+        self.client.await_saga(Some("{{ saga.name }}"), saga_id, wait, self.command_attempts, &self.metadata).await
     }
 
     /// Requests cancellation and compensation of one `{{ saga.name }}` saga; repeating it under the same identity is its recovery.
     pub async fn cancel_{{ saga.method }}(&mut self, saga_id: &str) -> Result<Option<riffdb_client_rust::ClientSagaInstanceView>, ApplicationClientError> {
-        self.client.cancel_saga(Some("{{ saga.name }}"), Some(CONTRACT_VERSION), saga_id, self.command_attempts, &self.metadata).await
+        self.client.cancel_saga(Some("{{ saga.name }}"), saga_id, self.command_attempts, &self.metadata).await
     }
 
     /// Resumes one blocked `{{ saga.name }}` saga under the caller's authority.
     pub async fn resume_{{ saga.method }}(&mut self, saga_id: &str) -> Result<Option<riffdb_client_rust::ClientSagaInstanceView>, ApplicationClientError> {
-        self.client.resume_saga(Some("{{ saga.name }}"), Some(CONTRACT_VERSION), saga_id, self.command_attempts, &self.metadata).await
+        self.client.resume_saga(Some("{{ saga.name }}"), saga_id, self.command_attempts, &self.metadata).await
     }
 {% endfor %}}
 "#;
@@ -122,14 +122,18 @@ export interface SagaInstanceView {
   readonly stepLedger: ReadonlyArray<SagaStep>;
   readonly stepLedgerJson: string;
   readonly terminalOutcomeJson: string;
+  readonly contractVersion: number;
+  readonly planHash: string;
 }
 export interface SagaStartResult { readonly disposition: SagaDisposition; readonly instance: SagaInstanceView; }
+/** A saga get, await, cancel, or resume: it carries no contract version and answers with the instance's own identity, which the transport does not check against this facade's (ADR-0409 Amendment 1). */
+export type SagaOperationRequest = CommandRequest<Record<string, unknown>, SagaWireView> & { readonly byIdentity: true };
 type SagaRecordField = { readonly name: string; readonly schema: ApplicationValueSchema; readonly wireId?: number };
-type SagaWireView = { readonly outcome: string; readonly saga_id: string; readonly saga_name: string; readonly execution_role: string; readonly status: string; readonly disposition: string; readonly revision: bigint; readonly fencing_token: bigint; readonly current_step_index: bigint; readonly cancel_requested: boolean; readonly retry_count: bigint; readonly step_count: bigint; readonly terminal_outcome_name: string | null; readonly diagnostic_reason: string | null; readonly step_ledger_json: string; readonly terminal_outcome_json: string };
+type SagaWireView = { readonly outcome: string; readonly saga_id: string; readonly saga_name: string; readonly execution_role: string; readonly status: string; readonly disposition: string; readonly revision: bigint; readonly fencing_token: bigint; readonly current_step_index: bigint; readonly cancel_requested: boolean; readonly retry_count: bigint; readonly step_count: bigint; readonly terminal_outcome_name: string | null; readonly diagnostic_reason: string | null; readonly step_ledger_json: string; readonly terminal_outcome_json: string; readonly contract_version: bigint; readonly plan_hash: string };
 const SAGA_STATUSES: ReadonlySet<string> = new Set<string>(["running_forward", "compensating", "completed", "aborted_clean", "aborted_uncompensated", "compensated", "blocked_retryable", "blocked_authority", "compensation_failed"]);
 const SAGA_DISPOSITIONS: ReadonlySet<string> = new Set<string>(["admitted", "replayed", "observed"]);
 const SAGA_OPTIONAL_TEXT: ApplicationValueSchema = { kind: "optional", value: { kind: "string" } };
-const SAGA_VIEW_SCHEMAS: Readonly<Record<string, ApplicationValueSchema>> = { SagaStatus: { kind: "record", fields: [{ name: "saga_id", schema: { kind: "string" } }, { name: "saga_name", schema: { kind: "string" } }, { name: "execution_role", schema: { kind: "string" } }, { name: "status", schema: { kind: "string" } }, { name: "disposition", schema: { kind: "string" } }, { name: "revision", schema: { kind: "u64" } }, { name: "fencing_token", schema: { kind: "u64" } }, { name: "current_step_index", schema: { kind: "u64" } }, { name: "cancel_requested", schema: { kind: "bool" } }, { name: "retry_count", schema: { kind: "u64" } }, { name: "step_count", schema: { kind: "u64" } }, { name: "terminal_outcome_name", schema: SAGA_OPTIONAL_TEXT }, { name: "diagnostic_reason", schema: SAGA_OPTIONAL_TEXT }, { name: "step_ledger_json", schema: { kind: "string" } }, { name: "terminal_outcome_json", schema: { kind: "string" } }] } };
+const SAGA_VIEW_SCHEMAS: Readonly<Record<string, ApplicationValueSchema>> = { SagaStatus: { kind: "record", fields: [{ name: "saga_id", schema: { kind: "string" } }, { name: "saga_name", schema: { kind: "string" } }, { name: "execution_role", schema: { kind: "string" } }, { name: "status", schema: { kind: "string" } }, { name: "disposition", schema: { kind: "string" } }, { name: "revision", schema: { kind: "u64" } }, { name: "fencing_token", schema: { kind: "u64" } }, { name: "current_step_index", schema: { kind: "u64" } }, { name: "cancel_requested", schema: { kind: "bool" } }, { name: "retry_count", schema: { kind: "u64" } }, { name: "step_count", schema: { kind: "u64" } }, { name: "terminal_outcome_name", schema: SAGA_OPTIONAL_TEXT }, { name: "diagnostic_reason", schema: SAGA_OPTIONAL_TEXT }, { name: "step_ledger_json", schema: { kind: "string" } }, { name: "terminal_outcome_json", schema: { kind: "string" } }, { name: "contract_version", schema: { kind: "u64" } }, { name: "plan_hash", schema: { kind: "string" } }] } };
 const SAGA_OPERATION_FIELD: SagaRecordField = { name: "__saga_op", schema: { kind: "string" } };
 const SAGA_IDENTITY_FIELD: SagaRecordField = { name: "saga_id", schema: { kind: "string" } };
 const SAGA_WAIT_FIELD: SagaRecordField = { name: "__await_millis", schema: { kind: "u64" } };
@@ -164,7 +168,8 @@ export function decodeSagaView(outcome: unknown): SagaInstanceView | null {
     return { stepIndex: sagaIndex(step["step_index"], 0xffff), stepName: sagaText(step["step_name"]), direction: sagaText(step["direction"]), commandName: sagaText(step["command_name"]), outcomeId: sagaIndex(step["outcome_id"], 0xffffffff), outcomeName: sagaText(step["outcome_name"]), effectDisposition: sagaText(step["effect_disposition"]), stepIdempotencyKey: sagaText(step["step_idempotency_key"]) };
   });
   if (BigInt(stepLedger.length) !== wire.step_count || wire.current_step_index > 0xffffn || wire.retry_count > 0xffn) throw invalidSagaView();
-  return { sagaId: wire.saga_id, sagaName: wire.saga_name, executionRole: wire.execution_role, status: wire.status as SagaStatus, disposition: wire.disposition as SagaDisposition, revision: wire.revision, fencingToken: wire.fencing_token, currentStepIndex: Number(wire.current_step_index), cancelRequested: wire.cancel_requested, retryCount: Number(wire.retry_count), stepCount: wire.step_count, terminalOutcomeName: wire.terminal_outcome_name, diagnosticReason: wire.diagnostic_reason, stepLedger, stepLedgerJson: wire.step_ledger_json, terminalOutcomeJson: wire.terminal_outcome_json };
+  if (typeof wire.contract_version !== "bigint" || wire.contract_version < 1n || wire.contract_version > BigInt(Number.MAX_SAFE_INTEGER) || typeof wire.plan_hash !== "string" || !/^[0-9a-f]{64}$/.test(wire.plan_hash)) throw invalidSagaView();
+  return { sagaId: wire.saga_id, sagaName: wire.saga_name, executionRole: wire.execution_role, status: wire.status as SagaStatus, disposition: wire.disposition as SagaDisposition, revision: wire.revision, fencingToken: wire.fencing_token, currentStepIndex: Number(wire.current_step_index), cancelRequested: wire.cancel_requested, retryCount: Number(wire.retry_count), stepCount: wire.step_count, terminalOutcomeName: wire.terminal_outcome_name, diagnosticReason: wire.diagnostic_reason, stepLedger, stepLedgerJson: wire.step_ledger_json, terminalOutcomeJson: wire.terminal_outcome_json, contractVersion: Number(wire.contract_version), planHash: wire.plan_hash };
 }
 export function decodeSagaStart(outcome: unknown): SagaStartResult {
   const instance = decodeSagaView(outcome);
@@ -184,11 +189,11 @@ export function start{{ saga.pascal }}Request(input: {{ saga.name }}Input, waitM
   const request: Record<string, unknown> = waitMillis === undefined ? { ...input, __saga_op: "start" } : { ...input, __saga_op: "start", __await_millis: sagaWaitMillis(waitMillis) };
   return { driverOperation: { name: "{{ saga.operation }}", inputSchemaHash: "{{ saga.schema_hash }}" }, contractLineage: CONTRACT_LINEAGE, contractVersion: CONTRACT_VERSION, commandName: "{{ saga.name }}", planHash: {{ saga.constant }}_SAGA_PLAN_HASH, input: request, idempotencyKey, inputSchema: { kind: "record", fields }, outcomeSchemas: SAGA_VIEW_SCHEMAS, decodeError: decodeApplicationError };
 }
-export function {{ saga.function }}OperationRequest(operation: "get" | "await" | "cancel" | "resume", sagaId: string, waitMillis?: bigint): CommandRequest<Record<string, unknown>, SagaWireView> {
+export function {{ saga.function }}OperationRequest(operation: "get" | "await" | "cancel" | "resume", sagaId: string, waitMillis?: bigint): SagaOperationRequest {
   if ((operation === "await") !== (waitMillis !== undefined)) throw new Error("only a saga await carries a wait");
   const fields = waitMillis === undefined ? [SAGA_OPERATION_FIELD, SAGA_IDENTITY_FIELD] : [SAGA_OPERATION_FIELD, SAGA_IDENTITY_FIELD, SAGA_WAIT_FIELD];
   const request: Record<string, unknown> = waitMillis === undefined ? { __saga_op: operation, saga_id: sagaId } : { __saga_op: operation, saga_id: sagaId, __await_millis: sagaWaitMillis(waitMillis) };
-  return { driverOperation: { name: "{{ saga.operation }}", inputSchemaHash: "{{ saga.schema_hash }}" }, contractLineage: CONTRACT_LINEAGE, contractVersion: CONTRACT_VERSION, commandName: "{{ saga.name }}", planHash: {{ saga.constant }}_SAGA_PLAN_HASH, input: request, idempotencyKey: sagaId, inputSchema: { kind: "record", fields }, outcomeSchemas: SAGA_VIEW_SCHEMAS, decodeError: decodeApplicationError };
+  return { driverOperation: { name: "{{ saga.operation }}", inputSchemaHash: "{{ saga.schema_hash }}" }, contractLineage: CONTRACT_LINEAGE, contractVersion: CONTRACT_VERSION, commandName: "{{ saga.name }}", planHash: {{ saga.constant }}_SAGA_PLAN_HASH, input: request, idempotencyKey: sagaId, inputSchema: { kind: "record", fields }, outcomeSchemas: SAGA_VIEW_SCHEMAS, decodeError: decodeApplicationError, byIdentity: true };
 }
 {% endfor %}
 "#;
@@ -1342,9 +1347,7 @@ mod tests {
         assert!(go.contains("(riffdb.SagaStartResult, error)"));
         assert!(go.contains("(*riffdb.SagaInstanceView, error)"));
         assert!(!go.contains("cancelIdempotencyKey") && !go.contains("\"await_millis\""));
-        assert!(rust.contains(
-            "self.client.cancel_saga(Some(\"CheckoutOrder\"), Some(CONTRACT_VERSION), saga_id"
-        ));
+        assert!(rust.contains("self.client.cancel_saga(Some(\"CheckoutOrder\"), saga_id"));
         assert!(rust.contains(
             "self.client.start_saga(\"CheckoutOrder\", Some(CONTRACT_VERSION), None, fields"
         ));
