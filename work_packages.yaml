@@ -38957,7 +38957,7 @@ work_packages:
 - id: WP-973
   name: Campaign workload, saga example application, and TicketDesk additions
   tier: guarantee
-  depends_on: [WP-972, WP-1001, WP-1002, WP-1003]
+  depends_on: [WP-972, WP-1001, WP-1002, WP-1003, WP-1004]
   objective: Implement ADR-0385 decisions 6 and 7. Add the per-key append entity,
     the grouped projection, the over-bound projection, and the columnar view to
     a TicketDesk campaign application with a chain of successor contracts; add
@@ -42524,4 +42524,41 @@ work_packages:
   standing_design_tests:
     interface_safety: No generated binding fails to build for any feature combination, and no binding refuses or accepts an application uuid value another binding treats differently.
     scale: A few prelude functions per binding; nine small matrix applications compiled once per language.
+  human_review_triggers: *id001
+- id: WP-1004
+  name: Causal vector reads at the primary wait for the token, not the storage head
+  tier: guarantee
+  depends_on: []
+  objective: After exact acceptance of ADR-0412, serve vector reads by their own freshness
+    class rather than requiring the projection epoch to equal the storage head (decision 1),
+    admit only candidates whose embedding write is at or before the reported frontier
+    (decision 2), wait only for the class condition within the declared bound (decision 3),
+    and report an over-ceiling candidate set as QueryUnavailable (decision 4).
+  requirements: [VEC-005, VEC-010, VEC-011]
+  required_adrs: [ADR-0412, ADR-0086, ADR-0091, ADR-0372]
+  allowed_paths:
+  - work_packages.yaml
+  - adr/0412-causal-vector-reads-wait-for-the-token-not-the-head.md
+  - crates/riffdb-server/src/columnar_vector_view.rs
+  - crates/riffdb-server/src/columnar_adapter.rs
+  - crates/riffdb-service/src/symbolic_query.rs
+  - tests/replication_follower.rs
+  - tests/replication_follower/**
+  - docs/getting-started/VECTOR-SEARCH.md
+  - release/RELEASE_NOTES.md
+  deliverables:
+  - A public-boundary test, written first and run RED on main, in which a causal nearest read of the caller's own write is refused while a writer in another organization commits, and served with frontier at or after its token once fixed.
+  - The serve condition per freshness class in columnar_vector_view.rs without the epoch-equals-head refusal.
+  - Candidate admission that excludes a candidate whose embedding write is after the reported frontier, with a server test for both sides of the bound.
+  - A wait bounded only by the declared max_wait_ms (or the AdmissionHead readiness wait) and the request deadline, and a test that a token above the head is refused FreshnessUnsatisfied after that wait.
+  - The over-ceiling refusal mapped to QueryUnavailable and not retried, and the columnar_reads nearest() helper without its FreshnessUnsatisfied retry loop.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1004
+  - ./scripts/ci-all
+  exit_gate: With a concurrent writer in another organization, every causal nearest read of
+    the caller's own committed write at the primary is served in the boundary test, and a
+    token above the head is refused FreshnessUnsatisfied after the declared wait.
+  standing_design_tests:
+    interface_safety: No caller can opt out of the token wait, row policy at the current head, or organization scope, and no candidate is ranked with a vector whose model was not checked.
+    scale: The wait is bounded by the declared wait and the deadline; admission evidence keeps ADR-0372's 500-row pages and candidate ceiling.
   human_review_triggers: *id001
