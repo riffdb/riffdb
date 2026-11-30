@@ -91,6 +91,32 @@ operations the freeze holds.
    withdrawal, and both backstops are cleared
    (`proposal_driver` and `quorum_proposal` fence tests).
 
+### Amendment 2: the measured cutover bounds (proposed)
+
+WP-958 measured the decision 2 and 11 bounds under CQA-009, on a development
+workstation (AMD Ryzen 9 7950X, consumer NVMe, debug build) and on the C3D
+bench profile (8 vCPU AMD EPYC 9B14, GCP pd-balanced, release build), both
+under Group durability with one continuous writer, 16 runs on C3D. The
+maintainer ruled on 2026-11-30 that the C3D profile alone is the bench
+profile: N1 is retired and E2 is not needed. The evidence and the derivation
+rule are `release/evidence/wp-958/cutover-write-park.json`, checked by
+`scripts/check-cutover-write-park-evidence`.
+
+1. **Readiness lag (decision 2).** The bound is 400 changelog transactions and
+   8 MiB of frames: twice the largest lag measured on either profile (195
+   transactions and 0.67 MiB, on C3D), rounded up to a multiple of 16, with the
+   byte bound at its 8 MiB floor.
+2. **Swap budget and deadline (decision 11).** The swap budget is 1,550 ms:
+   twice the largest measured hold-to-release swap (626.6 ms, on the
+   workstation's debug build; C3D's largest is 125.6 ms), rounded up to 50 ms,
+   plus the 250 ms held-notice delivery budget. The proposal deadline is
+   therefore 1,450 ms of the 3 s park ceiling, and at most
+   `quorum_ack_timeout_ms`. On C3D every parked write was answered within
+   206.9 ms, and a 4,096-intent audit drain took at most 126.9 ms.
+3. **Requirement.** The acceptance commit restates `CQA-009` in the annex:
+   "measured on both bench profiles" becomes "measured on the C3D bench
+   profile".
+
 ## Options considered
 
 1. **Swap last, C as bytes, hold at the existing transport gate:** chosen.
