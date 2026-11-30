@@ -86,11 +86,15 @@ def validate_rows(matrix: dict[str, Any], flags_from_model: set[str]) -> None:
         )
 
 
-def run(command: list[str], *, cwd: Path, env: dict[str, str] | None = None) -> None:
-    result = subprocess.run(command, cwd=cwd, env=env, capture_output=True, text=True)
+def run(command: list[str], *, cwd: Path, env: dict[str, str] | None = None) -> str:
+    try:
+        result = subprocess.run(command, cwd=cwd, env=env, capture_output=True, text=True)
+    except OSError as error:
+        raise MatrixError(f"`{command[0]}` could not be run: {error.strerror or error}") from None
     if result.returncode != 0:
         output = (result.stdout + result.stderr).strip()
         raise MatrixError(f"`{' '.join(command[:3])} ...` failed:\n{output[-6000:]}")
+    return result.stdout
 
 
 def tool_environment(work: Path) -> dict[str, str]:
@@ -106,12 +110,27 @@ def tool_environment(work: Path) -> dict[str, str]:
     return env
 
 
+def cargo_target_directory(env: dict[str, str] | None = None) -> Path:
+    """Cargo's own answer, so CARGO_TARGET_DIR and build.target-dir are honored."""
+    metadata = run(
+        ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"], cwd=ROOT, env=env
+    )
+    try:
+        return Path(json.loads(metadata)["target_directory"])
+    except (ValueError, KeyError, TypeError):
+        raise MatrixError("cargo metadata did not report a target directory") from None
+
+
 def cli_binary() -> Path:
     injected = os.environ.get("RIFFDB_BINDING_MATRIX_CLI_BIN")
     if injected:
-        return Path(injected)
-    run(["cargo", "build", "--quiet", "--locked", "-p", "riffdb-cli", "--bin", "riffdb"], cwd=ROOT)
-    return ROOT / "target/debug/riffdb"
+        binary = Path(injected)
+    else:
+        run(["cargo", "build", "--quiet", "--locked", "-p", "riffdb-cli", "--bin", "riffdb"], cwd=ROOT)
+        binary = cargo_target_directory() / "debug/riffdb"
+    if not binary.is_file():
+        raise MatrixError(f"the riffdb CLI is not at {binary}")
+    return binary
 
 
 def typescript_compiler() -> list[str]:
@@ -260,6 +279,11 @@ def self_test(work: Path) -> None:
     expect_failure("a corpus row without a model flag", lambda: validate_rows(matrix, flags - {"sagas"}))
     partial = dict(matrix, rows=[row for row in matrix["rows"] if row["name"] != "reactive"])
     expect_failure("a corpus without a single-feature row", lambda: validate_rows(partial, flags))
+    expect_failure("a missing tool", lambda: run([str(work / "no-such-tool")], cwd=work))
+    redirected = work / "redirected-target"
+    if cargo_target_directory(dict(os.environ, CARGO_TARGET_DIR=str(redirected))) != redirected:
+        raise MatrixError("self-test: the CLI path ignores CARGO_TARGET_DIR")
+    print("self-test: a missing tool fails cleanly and the CLI path follows CARGO_TARGET_DIR", flush=True)
 
     rows_root = work / "rows"
     rows_root.mkdir()
