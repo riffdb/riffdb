@@ -40,6 +40,11 @@ impl PrimaryAdmissionGate {
     }
 
     #[cfg(any(test, feature = "simulation", feature = "test-fixtures"))]
+    /// Whether a primary fence has durably fenced this gate.
+    pub(crate) fn is_fenced(&self) -> bool {
+        self.state.load(Ordering::Acquire) & FENCED != 0
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             state: AtomicUsize::new(0),

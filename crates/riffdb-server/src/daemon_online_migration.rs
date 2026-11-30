@@ -82,6 +82,8 @@ async fn settle_on_live_predecessor(
     };
     let operation_id = proposed.operation_id;
     let coordinator_seal = coordinator_seal.ok_or(())?;
+    let fence_observer = coordinator_seal.clone();
+    let fenced = move || fence_observer.is_primary_fenced();
     let binding = match &cutover_quorum {
         Some(quorum) => {
             let binding = proposal_binding(&predecessor_ports, &proposed)?;
@@ -113,8 +115,16 @@ async fn settle_on_live_predecessor(
             };
             if let Some(cause) = cause {
                 quorum.set_proposal(None);
-                withdraw(maintenance, predecessor_ports, audits, operation_id, cause).await?;
-                return Ok(Settled::Ended(CutoverSwap::Withdrawn(cause)));
+                return withdraw_or_end_fenced(
+                    maintenance,
+                    predecessor_ports,
+                    audits,
+                    operation_id,
+                    cause,
+                    &fenced,
+                )
+                .await
+                .map(Settled::Ended);
             }
             Some(binding)
         }
@@ -153,20 +163,37 @@ async fn settle_on_live_predecessor(
             return Ok(Settled::Activating(activating));
         }
         ActivationDecision::Withdraw(cause) => cause,
-        ActivationDecision::Ended => {
-            let cause = CutoverWithdrawalCause::Superseded;
-            return Ok(Settled::Ended(
-                match withdraw(maintenance, predecessor_ports, audits, operation_id, cause).await {
-                    Ok(()) => CutoverSwap::Withdrawn(cause),
-                    // Nothing activated, and nothing past the fence may
-                    // commit: end the attempt where it stands.
-                    Err(()) => CutoverSwap::KeepV1(KeepV1Reason::Fenced),
-                },
-            ));
-        }
+        ActivationDecision::Ended => CutoverWithdrawalCause::Superseded,
     };
-    withdraw(maintenance, predecessor_ports, audits, operation_id, cause).await?;
-    Ok(Settled::Ended(CutoverSwap::Withdrawn(cause)))
+    withdraw_or_end_fenced(
+        maintenance,
+        predecessor_ports,
+        audits,
+        operation_id,
+        cause,
+        &fenced,
+    )
+    .await
+    .map(Settled::Ended)
+}
+
+/// Withdraws the attempt, or, on a store a primary fence has stopped, ends it
+/// where it stands: nothing activated, and nothing past the fence may commit,
+/// so the receipt stays `Proposed` and the fenced predecessor answers the
+/// parked callers. Any other refused withdrawal is an error.
+async fn withdraw_or_end_fenced(
+    maintenance: &MaintenanceController,
+    predecessor_ports: riffdb_storage_redb::RedbSharedPorts,
+    audits: &crate::proposal_audit::ProposalAuditDiversion,
+    operation_id: riffdb_types::ContractMigrationOperationId,
+    cause: CutoverWithdrawalCause,
+    fenced: &dyn Fn() -> bool,
+) -> Result<CutoverSwap, ()> {
+    match withdraw(maintenance, predecessor_ports, audits, operation_id, cause).await {
+        Ok(()) => Ok(CutoverSwap::Withdrawn(cause)),
+        Err(()) if fenced() => Ok(CutoverSwap::KeepV1(KeepV1Reason::Fenced)),
+        Err(()) => Err(()),
+    }
 }
 
 /// Freezes the hold rows for a proposal and waits for the follower
@@ -678,7 +705,10 @@ pub(crate) async fn execute_single_db_online_cutover(
             return Ok((graph, routing, worker));
         }
         Err(()) => {
-            holds.resume();
+            // Neither withdrawn nor activated: the parked callers get a typed
+            // retryable answer, and the held workers and the audit freeze stay
+            // as they are, so nothing commits ahead of the withdrawal start-up
+            // makes (`ADR-0380` decision 12).
             cutover_route
                 .gate()
                 .fail_hold(riffdb_errors::PublicError::storage_unavailable());
@@ -1085,7 +1115,10 @@ pub(crate) async fn execute_multi_db_online_cutover(
                 Err(Some(swap))
             }
             Err(()) => {
-                holds.resume();
+                // Neither withdrawn nor activated: the parked callers get a typed
+                // retryable answer, and the held workers and the audit freeze stay
+                // as they are, so nothing commits ahead of the withdrawal start-up
+                // makes (`ADR-0380` decision 12).
                 cutover_route
                     .gate()
                     .fail_hold(riffdb_errors::PublicError::storage_unavailable());

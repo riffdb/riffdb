@@ -57,9 +57,8 @@ pub use audit_executor::{
     ControlPlaneExecutionCapacityPermit, ControlPlaneExecutor, CoordinatorCutoverSealHandle,
     CoordinatorFenceHandle, CoordinatorLifecycleState, CoordinatorShutdownError,
     CoordinatorStartError, CoordinatorWorkloadCapacity, EpochStepReceipt,
-    FollowerAcknowledgementReceipt,
-    PrimaryFenceReceipt, QueryModuleDeploymentReceipt, ReactiveModulePublicationReceipt,
-    ReadOnlyExecutionReceipt, ReplicationAdministrationReceipt,
+    FollowerAcknowledgementReceipt, PrimaryFenceReceipt, QueryModuleDeploymentReceipt,
+    ReactiveModulePublicationReceipt, ReadOnlyExecutionReceipt, ReplicationAdministrationReceipt,
     ReplicationRegistrationMaintenanceReceipt, RunningCommandCoordinator,
     prepare_write_ahead_audit_intent,
 };

@@ -1910,6 +1910,13 @@ impl CoordinatorCutoverSealHandle {
     pub fn is_sealed(&self) -> bool {
         self.submission_gate.is_cutover_sealed()
     }
+
+    /// Whether a primary fence has durably fenced this coordinator, so the
+    /// predecessor commits nothing more, a cutover withdrawal included.
+    #[must_use]
+    pub fn is_primary_fenced(&self) -> bool {
+        self.submission_gate.primary.is_fenced()
+    }
 }
 
 impl fmt::Debug for CoordinatorCutoverSealHandle {

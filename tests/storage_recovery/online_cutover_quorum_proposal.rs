@@ -243,6 +243,9 @@ struct QuorumProposal {
     app_meta: CallMetadata,
     operation_id: ContractMigrationOperationId,
     follower: ScriptedFollower,
+    /// A fence capability, the registered follower's target and its
+    /// registration generation, for `FenceReplicationPrimary`.
+    fence: (CallMetadata, v1::ReplicationFollowerTarget, u64),
 }
 
 impl QuorumProposal {
@@ -289,11 +292,13 @@ impl QuorumProposal {
             leadership_epoch: lineage.leadership_epoch().get(),
             hold_id: FOLLOWER.to_vec(),
         };
-        let Some(v1::register_follower_response::Result::Receipt(_)) = client
+        let fence_meta =
+            super::promotion_mid_backfill::create_fence_capability(&mut client, &admin_meta).await;
+        let Some(v1::register_follower_response::Result::Receipt(registered)) = client
             .register_follower(
                 v1::RegisterFollowerRequest {
                     request_id: next_request_id(),
-                    target: Some(target),
+                    target: Some(target.clone()),
                     hold_budget_sequences: 4096,
                     expires_at_application_sequence: None,
                 },
@@ -399,6 +404,7 @@ impl QuorumProposal {
             app_meta,
             operation_id,
             follower,
+            fence: (fence_meta, target, registered.registration_generation),
         }
     }
 
@@ -1132,4 +1138,109 @@ async fn an_acknowledgement_admitted_before_the_freeze_commits_before_p() {
     );
     drop(prepared);
     cluster.fixture.stop(&mut cluster.primary);
+}
+
+// A primary fence committed while a quorum proposal is open leaves a store
+// that refuses the withdrawal. The attempt then ends where it stands, as on a
+// locally acknowledging primary: the daemon keeps serving, the parked write
+// is answered by the fenced predecessor with a typed error, and nothing
+// activates.
+// req: MIG-022, MIG-023, CQA-004
+#[cfg(feature = "test-fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fence_while_a_quorum_proposal_is_open_ends_the_attempt_and_keeps_serving() {
+    let mut cluster = QuorumProposal::start("quorum-fence", 0xb1, &["ProposalDurable@1"]).await;
+    let ready = Reports {
+        stage_ready: Some(cluster.operation_id),
+        ..Reports::default()
+    };
+    let _readiness = cluster.follower.open(ready);
+    cluster.take_edge("ProposalDurable").await;
+    let (fence_meta, target, registration_generation) = cluster.fence.clone();
+    let fenced = tokio::time::timeout(
+        Duration::from_secs(10),
+        cluster.client.fence_replication_primary(
+            v1::FenceReplicationPrimaryRequest {
+                request_id: next_request_id(),
+                operation_id: next_request_id(),
+                target: Some(target),
+                registration_generation,
+            },
+            &fence_meta,
+        ),
+    )
+    .await
+    .expect("the fence is a control the open proposal admits");
+    match fenced {
+        Ok(response) => assert!(
+            matches!(
+                response.result,
+                Some(v1::fence_replication_primary_response::Result::Receipt(_))
+            ),
+            "{response:?}"
+        ),
+        // Committed locally, unacknowledged inside the quorum timeout.
+        Err(error) => assert_eq!(
+            error.public_error().map(|public| public.kind()),
+            Some(PublicErrorKind::OutcomeUnknown),
+            "{error:?}"
+        ),
+    }
+    let parked_write = {
+        let mut client = cluster.client.clone();
+        let meta = cluster.app_meta.clone();
+        tokio::spawn(async move {
+            client
+                .execute(
+                    v1::ExecuteCommandRequest {
+                        request_id: next_request_id(),
+                        command_name: "SaveRow".into(),
+                        expected_contract_version: Some(1),
+                        input: Some(record_val(vec![
+                            ("idempotency_key", str_val("parked-behind-the-fence")),
+                            ("id", u64_val(ROWS + 2)),
+                            ("value", i64_val(1)),
+                        ])),
+                    },
+                    &meta,
+                )
+                .await
+        })
+    };
+    // The proposal reaches its deadline unprepared.
+    cluster.release("ProposalDurable@1");
+    let answered = tokio::time::timeout(Duration::from_secs(15), parked_write)
+        .await
+        .expect("the parked write is answered")
+        .expect("the write task");
+    let error = answered.expect_err("the fenced predecessor refuses the parked write");
+    assert!(error.public_error().is_some(), "a typed answer: {error:?}");
+    assert!(
+        !cluster
+            .barrier_dir
+            .join("reached.ActivatingDurable")
+            .exists(),
+        "a fenced attempt never activates"
+    );
+    // The daemon is still up and answers status and reads.
+    let status = cluster.status().await;
+    assert_eq!(
+        status.operation_id,
+        cluster.operation_id.as_bytes().to_vec()
+    );
+    assert_eq!(
+        active_contract_version(&mut cluster.client, &cluster.app_meta).await,
+        1
+    );
+    let _ = cluster
+        .primary
+        .kill(RPC_TIMEOUT)
+        .expect("the daemon is still running");
+    let receipt = cluster.receipt();
+    assert_eq!(receipt.proposal_attempts(), 1);
+    assert_eq!(
+        receipt.current_phase(),
+        OnlineMigrationPhaseV1::Proposed,
+        "a fenced primary commits no withdrawal"
+    );
 }
