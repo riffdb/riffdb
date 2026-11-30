@@ -42777,3 +42777,53 @@ work_packages:
     interface_safety: The stream's client half can express only an acknowledgement for its own hold and lineage, checked by ADR-0296's proof and the vote; no application surface changes and the replication permission stays administrative.
     scale: One acknowledgement in flight per stream within the 1,024-byte request ceiling, coalesced per turn and at most 32 frames or 20 ms apart; audit rows grow with establishments, not with frames or acknowledgements.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-11-30'
+    requirements_satisfied: [REP-003, REP-006]
+    evidence: >-
+      RED on main (7e953c0b3): tests/replication_control_plane/acknowledgement.rs
+      audit_only_administrative_answers_are_released_under_quorum_acknowledgement failed with
+      "static quorum: audit-only answer 0 was not released: OutcomeUnknown after 2.0037s"
+      (AbandonSaga of an absent saga under quorum_ack_followers = 1, quorum_ack_timeout_ms =
+      2000). GREEN: the static-quorum phase and the control-plane phase (two voters, policy
+      quorum:1) each release three audit-only answers within the timeout.
+      sixty_four_acknowledgements_travel_on_one_stream_and_the_tail_rests releases 64 audit-only
+      answers in a row, then finds exactly two StreamChangelog Started/Succeeded pairs on the
+      primary (the bootstrap stream and the one stream that carried every acknowledgement), and
+      after a restart and a 2 s rest the primary tail moves only by the restart's bounded
+      receipts. Server tests: hold_only_and_control_only_frames_are_each_acknowledged_on_the_open_stream
+      and continuous_receiver_acknowledges_an_applied_batch_on_its_quiet_open_stream (one open, the
+      acknowledgement sent on it within the quiet window); the real TLS source test
+      replication_tls_real_source_transfers_complete_bootstrap_and_attaches_exact_successor
+      acknowledges an audit-only frame on the open stream and the source records one hold
+      receipt; replication_tls_refuses_an_acknowledgement_on_a_tail_stream closes a tail stream
+      with InvalidPosition; production_source_bootstrap_resumes_exact_pages_and_attaches_to_retained_successors
+      refuses foreign-lineage, stale-epoch and unknown-position acknowledgements with the open's
+      typed refusals and records nothing; the vote test sends no acknowledgement above the
+      stream's epoch. The replication_follower (69) and replication_control_plane (27) suites
+      pass. ./scripts/acceptance --wp WP-1005 --range 56367080c..HEAD: fmt, clippy,
+      check-allowed-paths, version topology, file-size, panic and print guards and helm render
+      pass; nextest ran 7466 tests with one failure, zero_downtime_evolution campaign 4, which
+      cannot invoke tsc (no node_modules in this worktree), after campaigns 1 to 3 (including the
+      StreamChangelog campaign) passed; check-generated, handbook check and
+      check-container-startup fail only on their TypeScript/Node and container steps, after the
+      stale riffdb-proto package assets and a handbook ADR citation were fixed.
+      check-requirement-coverage, check-adr-obligations and check-acceptance-commits pass.
+    decisions_taken:
+    - The request is ReplicationStreamRequest, a oneof of the unchanged StreamChangelogRequest
+      open and ReplicationAcknowledgement, after the ApplicationSessionRequest precedent, within
+      the same 1,024-byte ceiling.
+    - Each acknowledgement repeats the acknowledging open's handshake and cursor checks against
+      the current publication, then acknowledge_follower; the half is a service trait taken
+      once at establishment, and BootstrapSourceJobs derives Clone to share it.
+    - The gRPC handler reads the request half for the stream's life and applies one
+      acknowledgement at a time, coalescing to the latest; an acknowledgement on a tail,
+      bootstrap or fence-evidence stream is refused InvalidPosition.
+    - The follower always opens Follower (or Attach). A stream that cannot carry an owed
+      acknowledgement (opened as a tail under a vote, or before an epoch step the follower has
+      since applied) ends once the vote admits it, and the reopen acknowledges.
+    - crates/riffdb-server/src/replication_peer.rs and the two replication transport test
+      files, outside allowed_paths, carry the acknowledgement half through the verified peer
+      and move the wire tests to the bidirectional request (internal tier, noted by
+      check-allowed-paths).
