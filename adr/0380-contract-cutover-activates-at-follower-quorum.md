@@ -66,6 +66,31 @@ This record amends ADR-0352 decision 1.4 (order of the final phase) and decision
 22. **SPEC wording.** The acceptance commit installs, verbatim and after ADR-0384's and ADR-0387's SPEC edits, the five passages of the annex's section 2, in this order: `MIG-022`'s final sentence replaced; `MIG-023` replaced whole (readiness, the prepared marker, the counting sets and threshold, the held notice under the vote check, and the withdrawal); `REP-005`, as ADR-0387 replaces it, appended with decisions 14 and 15; `REP-006`, as ADR-0387 replaces it, appended with the activation rule; and `REP-010`, as ADR-0384 replaces it, appended with the protocol-revision refusal.
 23. **Requirements and acceptance.** This record keeps no deferred obligation, because no proof exists at acceptance. Each planned proof is a pending requirement owned by the package that builds it: `CQA-001` and `CQA-002` by WP-953, `CQA-003` to `CQA-009` by WP-958, `CQA-010` to `CQA-015` by WP-959, `CQA-016` by WP-960 and `CQA-017` by WP-955, with wording, owners and planned proof names in `docs/architecture/CONTRACT-CUTOVER-QUORUM-PENDING-REQUIREMENTS.md`, whose text at the accepted revision is part of this record. The acceptance commit, after ADR-0387's, follows that annex's mechanics: it registers `CQA-*` in SPEC Appendix E and adds the identifiers to `SPEC.md` section 4.8 with that wording, to `requirements` here and to each owning package's `requirements`; until then none of them appears in any of those files. It also installs decision 22's SPEC text, as that annex's section 2 gives it. A package cannot close without a `req:` tag for each identifier it owns on a public-boundary test or a script `./scripts/ci-all` runs.
 
+### Amendment 1: a primary fence commits with its own audit (proposed)
+
+WP-958 found that the decision 5 backstops refuse a primary fence's own
+`Started` and terminal service-audit rows while `Proposed`, so the fence that
+decision 5 says "ends the attempt by design" and decision 17 lets bypass the
+gate fails with `StorageUnavailable`. Decision 5's last sentence, "No audit
+path reaches the coordinator during the freeze", was written about the
+operations the freeze holds.
+
+1. **The fence is admitted whole.** While `Proposed`, the coordinator and the
+   store flag admit a `FenceReplicationPrimary` operation's own service-audit
+   rows and its `PrimaryFence` transaction, and nothing else the backstops
+   refuse today. Its first commit after P ends the attempt under decision 1;
+   the node then neither withdraws nor activates, as decision 13 states for a
+   designation that ends admission, and clears both backstops.
+2. **Reading of decision 5.** "No audit path reaches the coordinator during the
+   freeze" applies to the operations decisions 3 to 6 hold or defer. A fence's
+   audit is part of the fence, which decision 5 already accounts for.
+3. **While `Activating`** nothing changes: Held(C) is known, and the backstops
+   keep refusing every commit other than C until the swap.
+4. **Proof.** WP-958: a fence committed while `Proposed` returns success with
+   its audit rows committed after P, the attempt ends fenced with no
+   withdrawal, and both backstops are cleared
+   (`proposal_driver` and `quorum_proposal` fence tests).
+
 ## Options considered
 
 1. **Swap last, C as bytes, hold at the existing transport gate:** chosen.
