@@ -42621,8 +42621,16 @@ work_packages:
     follow_ups:
     - Generated TypeScript for reactive applications fails tsc --noUnusedLocals (createLiveStore,
       applicationSseRelay imports); the matrix runs tsc --strict only. Not fixed here.
-    - riffdb-driverd closes the connection on a request frame that fails value validation (socket.rs read loop), so a client
-      without local validation sees an uncertain outcome rather than RDB-INPUT-0101.
+    - riffdb-driverd closes the connection on a request frame with an invalid value
+      (crates/riffdb-driver-host/src/socket.rs:458, `Err(_)=>break`), so a client without local
+      validation sees an uncertain outcome rather than RDB-INPUT-0101. This is a GEN-005 gap on
+      the raw socket protocol.
+    - The Go and TypeScript bindings need a typed local invalid-input error. Today a refused
+      uuid is an untyped errors.New (Go) or Error (TypeScript), and the conformance runners
+      match it by message text.
+    - The scaffold's `#![allow(dead_code)]` wrapper around the generated Rust client
+      (crates/riffdb-cli/src/scaffold.rs:3690) is now redundant, since the generated module
+      carries its own reasoned allowances.
     - fixtures/vector-exit/generated-client.rs has no scripts/generate-* wrapper, so
       check-generated does not regenerate or check it.
 - id: WP-1004
