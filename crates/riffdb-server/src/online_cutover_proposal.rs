@@ -350,6 +350,11 @@ pub(crate) fn withdraw_proposed_cutover(
     operation_id: ContractMigrationOperationId,
     cause: CutoverWithdrawalCause,
 ) -> Result<OnlineMigrationPhaseV1, ()> {
+    #[cfg(feature = "test-fixtures")]
+    crate::online_cutover_probe::observe(
+        crate::online_cutover_probe::OnlineCutoverTestPoint::WithdrawalCommitting,
+        None,
+    );
     let phase = {
         let _receipt_guard = maintenance_storage.lock_online_receipt().map_err(|_| ())?;
         let slot = maintenance_storage.read().map_err(|_| ())?;

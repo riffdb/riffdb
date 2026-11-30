@@ -35,6 +35,9 @@ pub enum OnlineCutoverTestPoint {
     /// A pause or abort found the receipt `Proposed` and asked the driver
     /// to withdraw. No gate.
     WithdrawalRequested,
+    /// The driver is about to commit the withdrawal of a `Proposed`
+    /// attempt, before it takes the online receipt lock. No gate.
+    WithdrawalCommitting,
     /// After the withdrawal committed and the receipt left `Proposed`,
     /// before the attempt's written-ahead audit intents commit. No gate.
     WithdrawalBeforeIntents,

@@ -9,6 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use riffdb_api_grpc::CutoverPermitAttempt;
+use riffdb_server::cutover_hold_gate::CutoverHoldGate;
 use riffdb_server::test_fixtures::{
     FollowerBackfillTestPoint, MaintenanceStatusTestPoint, OnlineCutoverTestPoint as Point,
     install_follower_backfill_probe, install_maintenance_status_probe,
@@ -47,6 +48,35 @@ fn wait_for_marker(dir: &Path, name: &str, timeout: Duration) {
     }
 }
 
+/// Waits for `release.<entry>` while an edge is parked. With a captured gate
+/// it publishes `gate-parked.<n>` whenever the number of parked callers
+/// changes, so a test knows a write has parked before it acts.
+fn wait_for_release_reporting(
+    dir: &Path,
+    name: &str,
+    timeout: Duration,
+    gate: Option<&Arc<CutoverHoldGate>>,
+) {
+    let target = dir.join(name);
+    let deadline = Instant::now() + timeout;
+    let mut reported = None;
+    while !target.exists() {
+        if let Some(gate) = gate {
+            let parked = gate.parked_waiter_count();
+            if reported != Some(parked) {
+                write_marker(dir, &format!("gate-parked.{parked}"));
+                reported = Some(parked);
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for barrier marker {}",
+            target.display()
+        );
+        thread::yield_now();
+    }
+}
+
 fn main() -> std::process::ExitCode {
     let barrier_dir = std::env::var_os("RIFFDB_ONLINE_CUTOVER_BARRIER_DIR").map(PathBuf::from);
     let pause_after_tail = std::env::var_os("RIFFDB_CUTOVER_PAUSE_AFTER_TAIL").is_some();
@@ -56,12 +86,20 @@ fn main() -> std::process::ExitCode {
         std::env::var_os("RIFFDB_CUTOVER_PARK_AFTER_BACKUP_PUBLICATION").is_some();
     let park_startup_reconcile =
         std::env::var_os("RIFFDB_CUTOVER_PARK_STARTUP_RECONCILE").is_some();
+    // An adversarial schedule for the withdrawal's ordering (`ADR-0380`
+    // decision 12): when the driver is about to commit a withdrawal and the
+    // gate has already released its parked callers, they are let finish
+    // first, so a release before the withdrawal shows in the changelog.
+    let finish_released_before_withdrawal =
+        std::env::var_os("RIFFDB_CUTOVER_FINISH_RELEASED_BEFORE_WITHDRAWAL").is_some();
 
     if let Some(dir) = barrier_dir {
         let slow_permit_taken = Arc::new(AtomicBool::new(false));
         let tail_paused_once = Arc::new(AtomicBool::new(false));
         let snapshot_paused_once = Arc::new(AtomicBool::new(false));
         let held_guard = Arc::new(Mutex::new(None));
+        // The database's gate, captured when the hold begins.
+        let captured_gate: Mutex<Option<Arc<CutoverHoldGate>>> = Mutex::new(None);
         // A comma-separated list of proposal edges. `Edge` parks the edge's
         // first occurrence and `Edge@n` its n-th; each is released by
         // `release.<entry>`.
@@ -105,6 +143,19 @@ fn main() -> std::process::ExitCode {
                 file.write_all(line.as_bytes())
                     .expect("append the edge log");
                 file.flush().expect("flush the edge log");
+            }
+            if let (Point::BeforeHoldBegin, Some(gate)) = (point, gate) {
+                *captured_gate.lock().expect("captured gate lock") = Some(Arc::clone(gate));
+            }
+            if point == Point::WithdrawalCommitting && finish_released_before_withdrawal {
+                let gate = captured_gate.lock().expect("captured gate lock").clone();
+                if let Some(gate) = gate.filter(|gate| !gate.is_holding()) {
+                    let deadline = Instant::now() + Duration::from_secs(30);
+                    while gate.parked_waiter_count() > 0 || gate.in_flight_count() > 0 {
+                        assert!(Instant::now() < deadline, "released callers never finished");
+                        thread::yield_now();
+                    }
+                }
             }
             match point {
                 Point::BeforeHoldBegin => {
@@ -155,6 +206,7 @@ fn main() -> std::process::ExitCode {
                 | Point::CutoverCommittedBeforeRename
                 | Point::RenamedBeforeSuccessorOpen
                 | Point::WithdrawalRequested
+                | Point::WithdrawalCommitting
                 | Point::WithdrawalBeforeIntents
                 | Point::WithdrawalCommitted
                 | Point::AcknowledgementAdmitted
@@ -177,10 +229,12 @@ fn main() -> std::process::ExitCode {
                     };
                     if let Some(entry) = entry {
                         write_marker(&dir, &format!("parked.{entry}"));
-                        wait_for_marker(
+                        let gate = captured_gate.lock().expect("captured gate lock").clone();
+                        wait_for_release_reporting(
                             &dir,
                             &format!("release.{entry}"),
                             Duration::from_secs(120),
+                            gate.as_ref(),
                         );
                     }
                 }

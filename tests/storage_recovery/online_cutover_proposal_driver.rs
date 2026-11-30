@@ -49,16 +49,32 @@ const ROWS: u64 = 12;
 
 impl ParkedProposal {
     async fn start(label: &str, seed: u8, park: ParkAt) -> Self {
-        Self::start_inner(label, seed, &[park], false).await
+        Self::start_inner(label, seed, &[park], false, &[]).await
+    }
+
+    /// As [`Self::start`], with the fixture daemon given `env` as well.
+    async fn start_with_env(
+        label: &str,
+        seed: u8,
+        park: ParkAt,
+        env: &[(&'static str, &'static str)],
+    ) -> Self {
+        Self::start_inner(label, seed, &[park], false, env).await
     }
 
     /// As [`Self::start`], parked at each of `parks` in turn, with a follower
     /// registered and a fence capability made before the migration starts.
     async fn start_fenceable(label: &str, seed: u8, parks: &[ParkAt]) -> Self {
-        Self::start_inner(label, seed, parks, true).await
+        Self::start_inner(label, seed, parks, true, &[]).await
     }
 
-    async fn start_inner(label: &str, seed: u8, parks: &[ParkAt], fenceable: bool) -> Self {
+    async fn start_inner(
+        label: &str,
+        seed: u8,
+        parks: &[ParkAt],
+        fenceable: bool,
+        env: &[(&'static str, &'static str)],
+    ) -> Self {
         let park = parks[0];
         let fixture = ClusterFixture::new(label);
         let barrier_dir = fixture.root.path().join("cutover-barriers");
@@ -88,7 +104,7 @@ impl ParkedProposal {
             })
             .collect::<Vec<_>>()
             .join(",");
-        let mut envs: Vec<(&str, &str)> = Vec::new();
+        let mut envs: Vec<(&str, &str)> = env.to_vec();
         if parks
             .iter()
             .any(|park| matches!(park, ParkAt::BeforeProposal))
@@ -246,6 +262,57 @@ impl ParkedProposal {
 
     fn stop(&mut self) {
         self.fixture.stop(&mut self.primary);
+    }
+
+    /// `P` of the attempt in flight, from its proposal sidecar. The daemon
+    /// holds the maintenance storage, so the file is read directly.
+    fn proposed_predecessor(&self) -> riffdb_storage_api::ChangelogHistoryPointV3 {
+        let name = self.operation_id.to_string();
+        let mut pending = vec![self.fixture.root.path().to_path_buf()];
+        while let Some(directory) = pending.pop() {
+            for entry in fs::read_dir(&directory).expect("read directory").flatten() {
+                let path = entry.path();
+                if !entry.file_type().expect("file type").is_dir() {
+                    continue;
+                }
+                if entry.file_name().to_str() == Some(name.as_str()) {
+                    let bytes = fs::read(path.join("online-proposal-v1"))
+                        .expect("read the proposal sidecar");
+                    return riffdb_storage_api::OnlineMigrationProposalSidecarV1::decode_recovering(
+                        &bytes,
+                    )
+                    .expect("decode the proposal sidecar")
+                    .sidecar
+                    .cutover()
+                    .predecessor();
+                }
+                pending.push(path);
+            }
+        }
+        panic!("no directory for the operation");
+    }
+
+    /// The stopped primary's changelog transactions after `after`, in order.
+    fn transactions_after(
+        &self,
+        after: riffdb_storage_api::ChangelogHistoryPointV3,
+    ) -> Vec<riffdb_storage_api::AuthoritativeTransactionV3> {
+        let ports = open_primary_ports(&self.fixture.database("primary"));
+        let snapshot = ports.published_changelog_snapshot_v3().expect("snapshot");
+        let lineage = snapshot
+            .authoritative_state_v3()
+            .expect("state")
+            .history()
+            .lineage();
+        let mut cursor = snapshot
+            .changelog_receipts_v3(lineage, after)
+            .expect("receipts after P");
+        let mut transactions = Vec::new();
+        while let Some(transaction) = cursor.next_receipt().expect("next receipt") {
+            assert!(transactions.len() < 64, "bounded history after P");
+            transactions.push(transaction);
+        }
+        transactions
     }
 }
 
@@ -758,4 +825,102 @@ async fn a_fence_racing_activating_is_refused_retryably_and_completes_on_the_suc
     let receipt = parked.receipt();
     assert_eq!(receipt.current_phase(), OnlineMigrationPhaseV1::Complete);
     assert_eq!(receipt.proposal_attempts(), 1);
+}
+
+// The withdrawal is the predecessor's first transaction after `P`, ahead of
+// the write parked on the open proposal and of anything a resumed worker
+// commits: the gate releases only after it commits. The fixture lets any
+// caller the gate has already released finish before the withdrawal
+// commits, so a release ahead of the withdrawal would put the parked write
+// first in the changelog.
+// req: CQA-005, MIG-023
+#[cfg(feature = "test-fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_withdrawal_is_the_first_transaction_after_p_ahead_of_every_released_write() {
+    use riffdb_storage_api::ChangelogAttributionV3 as A;
+    let mut parked = ParkedProposal::start_with_env(
+        "proposal-withdrawal-order",
+        0xb0,
+        ParkAt::Edge("ProposalDurable"),
+        &[("RIFFDB_CUTOVER_FINISH_RELEASED_BEFORE_WITHDRAWAL", "1")],
+    )
+    .await;
+    let predecessor = parked.proposed_predecessor();
+    let parked_write = {
+        let mut client = parked.client.clone();
+        let meta = parked.app_meta.clone();
+        tokio::spawn(async move {
+            exec_save_row(&mut client, &meta, Some(1), ROWS + 1, 5).await;
+        })
+    };
+    wait_for_barrier_file(&parked.barrier_dir, "gate-parked.1").await;
+    let pause = {
+        let mut control = parked.fixture.client("primary").await;
+        let meta = parked.app_meta.clone();
+        let operation = parked.operation_id.as_bytes().to_vec();
+        tokio::spawn(async move {
+            control
+                .pause_contract_migration(
+                    v1::PauseContractMigrationRequest {
+                        request_id: next_request_id(),
+                        operation_id: operation,
+                    },
+                    &meta,
+                )
+                .await
+        })
+    };
+    wait_for_barrier_file(&parked.barrier_dir, "reached.WithdrawalRequested").await;
+    release_barrier_file(
+        &parked.barrier_dir,
+        &ParkAt::Edge("ProposalDurable").release(),
+    );
+    let paused = pause.await.expect("pause task");
+    parked_write
+        .await
+        .expect("the parked write is answered by the predecessor");
+    parked.stop();
+
+    let transactions = parked.transactions_after(predecessor);
+    let attributions: Vec<_> = transactions.iter().map(|t| t.attribution()).collect();
+    let first = transactions.first().expect("a transaction after P");
+    assert_eq!(
+        first.binding().predecessor,
+        Some(predecessor.sequence()),
+        "the history continues from P"
+    );
+    assert_eq!(
+        first.attribution(),
+        A::ContractMigrationBatch,
+        "the transaction after P is the withdrawal, ahead of every released write and \
+         resumed worker: {attributions:?}"
+    );
+    let write = transactions
+        .iter()
+        .position(|transaction| {
+            transaction.binding().covered_frontier.application()
+                != transaction.binding().predecessor_frontier.application()
+        })
+        .unwrap_or_else(|| panic!("the parked write committed after P: {attributions:?}"));
+    assert!(write > 0, "the parked write follows the withdrawal");
+    match paused.expect("pause while proposed").result {
+        Some(v1::pause_contract_migration_response::Result::Found(found)) => assert_eq!(
+            found.online_phase,
+            v1::OnlineContractMigrationPhase::Paused as i32,
+            "{found:?}"
+        ),
+        other => panic!("pause answered {other:?}"),
+    }
+    match riffdb_storage_redb::read_online_migration_sync_event_fixture(
+        &parked.fixture.database("primary"),
+        parked.operation_id,
+    )
+    .expect("read sync row")
+    .expect("sync row")
+    {
+        riffdb_storage_api::OnlineMigrationReplicationEventV1::Prepare(prepare) => {
+            assert_eq!(prepare.withdrawn_attempt(), NonZeroU64::new(1));
+        }
+        other => panic!("the withdrawal rewrites the Prepare, found {other:?}"),
+    }
 }
