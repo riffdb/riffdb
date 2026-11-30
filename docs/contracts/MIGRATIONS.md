@@ -142,12 +142,13 @@ then:
 
 The bounds are measured, not configured (`ADR-0380` decisions 2 and 11). A
 follower counts as ready only while its acknowledged position trails the
-primary's head by at most 256 changelog transactions and 8 MiB of frames.
+primary's head by at most 400 changelog transactions and 8 MiB of frames.
 The swap budget is 1,550 ms, so the proposal deadline is the 3 s park
 ceiling less that, 1,450 ms, and never more than `quorum_ack_timeout_ms`.
 The values and their measurements are in
-`release/evidence/wp-958/cutover-write-park.json`. So far they have been
-measured on one workstation only. The two bench profiles are still pending.
+`release/evidence/wp-958/cutover-write-park.json`. They were measured on a
+development workstation and on the C3D bench profile (8 vCPU AMD EPYC 9B14,
+network block storage).
 
 An attempt that is not prepared by its deadline, that a follower refuses,
 or that is interrupted by a pause, abort or restart, is withdrawn. The
