@@ -476,9 +476,11 @@ Adding a voter needs no barrier: every holder of a commit stays.
 
 ### 4.5 Identity and start-up (decision 11)
 
-`cluster init` and the join step of `member add` write a join marker
-`<backup_root>/.maintenance/control-join.v1` (node id, cluster id, CRC) after
-the control store is durable. At start with a control plane configured: a
+`cluster init`, and a joiner's first start from its join file, write a join
+marker `<backup_root>/.maintenance/control-join.v1` (node id, cluster id, CRC)
+after the control store, created with its seed or initial membership in its
+first transaction, is durable; a store without a marker gains one from its
+identity (ADR-0414). At start with a control plane configured: a
 marker without a store, or a store whose node or cluster id differs, refuses
 start with a typed remedy (`member remove` or `replace` on the cluster, then
 remove the join marker, empty the data directory and join under a new id); no
