@@ -170,7 +170,7 @@ quorum is back.
 
 - **Quorum Commit Durability (`commit_acknowledgement = "quorum"`):** The primary commits locally to the authoritative journal and holds external command outcome release until `quorum_ack_followers` distinct registered followers durably acknowledge the committed sequence. If the quorum barrier times out (`quorum_ack_timeout_ms`), `riffdbd` returns `OutcomeUnknown` so idempotent retry resolves the outcome safely.
 
-- **How followers acknowledge (ADR-0413):** A follower acknowledges on the
+- **How followers acknowledge:** A follower acknowledges on the
   replication stream it already has open. After it makes a frame durable, it
   acknowledges the latest durable point once 32 frames are waiting or the
   stream has been quiet for 20 ms, whatever the frame holds: application
