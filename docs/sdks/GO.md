@@ -44,7 +44,9 @@ riffdb.application.lock.json
 `generated/go/client.go` contains exact operation and schema identities,
 typed query parameters/results, closed command outcomes, per-item batch
 results, exact decimals/money, reactive iterators, lease operations, and live
-query cursors. `context.Context` cancellation propagates to the Rust host; a
+query cursors. It builds for every combination of contract features: for
+example, an application with vector inspection and no event stream or live
+query compiles, because the shared decoding helpers are always emitted. `context.Context` cancellation propagates to the Rust host; a
 cancelled command is never reported as failed when its outcome is uncertain.
 After sending cancellation, the Go runtime gives the local driver up to one
 second to return the operation's result. If the driver stays silent, the call

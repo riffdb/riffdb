@@ -414,6 +414,24 @@ are not part of the `v0.2.5` artifacts.
   ceiling is refused at once as `RDB-QUERY-0102` instead of
   `RDB-PROJECTION-0103`. No wire message, stored record, or SDK changes. See
   `docs/getting-started/VECTOR-SEARCH.md`.
+- **Generated bindings build for every feature combination and share one UUID
+  rule (`ADR-0411`, `WP-1003`).**
+  - A Go client generated for an application with vector inspection and no
+    event stream or live query now compiles (it failed with
+    `undefined: requiredU64`). Generated Rust clients build under
+    `#![deny(warnings)]`: prelude helpers an application may leave unused
+    carry a reasoned `dead_code` allowance. Generated Python command methods
+    type-check under `mypy --strict` when every outcome of a command is
+    field-less. `./scripts/check-sdk-runtimes` now builds the four bindings of
+    nine feature-matrix applications (`fixtures/generated-binding-matrix/`).
+  - An application `uuid` value is any 128 bits; its only text form is
+    lowercase 8-4-4-4-12. The TypeScript runtime no longer requires variant
+    bits `10`, so it accepts the nil UUID, `ffffffff-ffff-ffff-ffff-ffffffffffff`
+    and other variants as input and decodes them from stored data. The
+    generated Rust command encoder and the Go runtime now refuse uppercase or
+    misplaced-hyphen text as invalid input before sending, where Rust accepted
+    uppercase command input and Go reported an uncertain outcome. No wire,
+    durable or schema bytes change. See `docs/reference/VALUES.md`.
 
 ## Product Binaries
 

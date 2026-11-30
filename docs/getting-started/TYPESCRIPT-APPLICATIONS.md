@@ -60,6 +60,9 @@ serialize as decimal strings, and `u64`/`i64` fields within safe integer range
 serialize as JSON numbers (or decimal strings outside `Number.MAX_SAFE_INTEGER`).
 Timestamp inputs accept `Date`, ISO-8601 `string`, or `{ seconds, nanos }`, and
 `u64`/`i64` inputs accept `bigint`, safe integer `number`, or decimal `string`.
+A `uuid` input or result is any 128-bit value as lowercase 8-4-4-4-12 text,
+including the nil UUID; uppercase, braced, and unhyphenated text is refused
+before sending (see [Values and Identifiers](../reference/VALUES.md)).
 
 The generated request carries the exact contract/module/plan identities and
 compiler-owned schemas. The runtime rejects a response before returning it if

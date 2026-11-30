@@ -40,6 +40,11 @@ artifact identities; checked input and result types; declared outcomes; and the
 operation-specific client methods. The stable facade owns transport validation,
 retry classification, fresh request IDs, and uncertain-outcome recovery.
 
+The generated module builds under `#![deny(warnings)]` for every combination of
+contract features. Shared value helpers that a given application may leave
+unused carry a reasoned `#[allow(dead_code, reason = "...")]`, so a crate that
+denies warnings does not need to wrap the generated file in its own allowance.
+
 When the compiler proves that a named page is fully served by an explicit
 covering index, the generated Rust operation accepts a compact positional wire
 result and decodes it directly into the same public result type. The field
