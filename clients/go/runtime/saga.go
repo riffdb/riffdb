@@ -151,13 +151,14 @@ func InvokeSagaOperation(ctx context.Context, session *Session, operation Operat
 }
 
 // DecodeSagaStart decodes the view a saga start returns; a start always
-// returns an instance.
-func DecodeSagaStart(value Value) (SagaStartResult, error) {
+// returns an instance, and that instance must name the caller's own contract
+// version and saga plan hash (ADR-0409 Amendment 1).
+func DecodeSagaStart(value Value, contractVersion uint64, planHash string) (SagaStartResult, error) {
 	view, err := DecodeSagaView(value)
 	if err != nil {
 		return SagaStartResult{}, err
 	}
-	if view == nil {
+	if view == nil || view.ContractVersion != contractVersion || view.PlanHash != planHash {
 		return SagaStartResult{}, errInvalidSagaResponse
 	}
 	return SagaStartResult{Disposition: view.Disposition, Instance: *view}, nil

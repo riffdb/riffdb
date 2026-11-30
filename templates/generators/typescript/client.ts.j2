@@ -459,8 +459,7 @@ export function {{ command.function }}(input: {{ command.name }}Input): CommandR
 
 {% endif %}{% endfor %}{% if languages.typescript.sagas is defined %}{% for saga in languages.typescript.sagas %}  public async start{{ saga.pascal }}(input: {{ saga.name }}Input, waitMillis?: bigint): Promise<SagaStartResult> {
     const result = await this.transport.executeCommand(start{{ saga.pascal }}Request(input, waitMillis), this.commandAttemptBudget);
-    if (result.contractVersion !== CONTRACT_VERSION || result.planHash !== {{ saga.constant }}_SAGA_PLAN_HASH) throw new Error("RiffDB application identity mismatch");
-    return decodeSagaStart(result.outcome);
+    return decodeSagaStart(result.outcome, CONTRACT_VERSION, {{ saga.constant }}_SAGA_PLAN_HASH);
   }
 
   public async get{{ saga.pascal }}(sagaId: string): Promise<SagaInstanceView | null> {

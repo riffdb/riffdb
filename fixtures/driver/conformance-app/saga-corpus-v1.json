@@ -49,5 +49,16 @@
     { "overrides": { "contract_version": 0 }, "expected_error_class": "invalid_response" },
     { "overrides": { "plan_hash": "7ACF61313C79ED36DD1EEA3D95CC64915DD0E47A4BDBBCA847B4D4791AC8C114" }, "expected_error_class": "invalid_response" },
     { "overrides": { "plan_hash": "7acf61313c79ed36" }, "expected_error_class": "invalid_response" }
-  ]
+  ],
+  "start_identity": {
+    "contract_version": 1,
+    "plan_hash": "7acf61313c79ed36dd1eea3d95cc64915dd0e47a4bdbbca847b4d4791ac8c114",
+    "views": [
+      { "overrides": { "disposition": "admitted" }, "expected_error_class": "none" },
+      { "overrides": { "disposition": "replayed" }, "expected_error_class": "none" },
+      { "overrides": { "disposition": "admitted", "contract_version": 2 }, "expected_error_class": "invalid_response" },
+      { "overrides": { "disposition": "admitted", "plan_hash": "0000000000000000000000000000000000000000000000000000000000000000" }, "expected_error_class": "invalid_response" },
+      { "overrides": { "disposition": "replayed", "contract_version": 2, "plan_hash": "1111111111111111111111111111111111111111111111111111111111111111" }, "expected_error_class": "invalid_response" }
+    ]
+  }
 }

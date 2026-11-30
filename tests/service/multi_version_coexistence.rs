@@ -148,15 +148,19 @@ async fn account_balance(
 
 /// `ADR-0409` Amendment 1 decisions 2, 3 and 5: once v2 is active, a saga
 /// started under v1 is read, awaited, cancelled and resumed by identity, with
-/// no expected contract version, through a v1 and a v2 client. Every result
-/// names the identity its start returned (v1 and the v1 plan hash), in the
-/// response and in the view, never the active bundle's version.
+/// no expected contract version, through a client of each given version.
+/// Every result names the identity its start returned (v1 and the v1 plan
+/// hash), in the response and in the view, never the active bundle's.
+///
+/// Decision 2: the same operations sent under another compiled saga's name
+/// are refused as invalid input before anything is written.
 // req: DRV-001, GEN-005
 async fn by_identity_saga_operations_answer_with_the_start_identity(
-    v1_client: &mut riffdb_client_rust::StableApplicationClient,
-    v1_metadata: &riffdb_client_rust::CallMetadata,
-    v2_client: &mut riffdb_client_rust::StableApplicationClient,
-    v2_metadata: &riffdb_client_rust::CallMetadata,
+    clients: Vec<(
+        &str,
+        &mut riffdb_client_rust::StableApplicationClient,
+        &riffdb_client_rust::CallMetadata,
+    )>,
     saga_id: &str,
     started: &riffdb_client_rust::ApplicationCommandResult,
 ) -> TestResult<()> {
@@ -169,9 +173,31 @@ async fn by_identity_saga_operations_answer_with_the_start_identity(
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    let clients = [(v1_client, v1_metadata), (v2_client, v2_metadata)];
-    for (facade, (client, metadata)) in ["v1", "v2"].into_iter().zip(clients) {
+    for (facade, client, metadata) in clients {
         for operation in ["get", "await", "cancel", "resume"] {
+            let mut misnamed = BTreeMap::from([
+                (
+                    "__saga_op".to_owned(),
+                    ApplicationValue::String(operation.to_owned()),
+                ),
+                (
+                    "saga_id".to_owned(),
+                    ApplicationValue::String(saga_id.to_owned()),
+                ),
+            ]);
+            if operation == "await" {
+                misnamed.insert("__await_millis".to_owned(), ApplicationValue::U64(0));
+            }
+            let command = ApplicationCommand::new(NAME_PROBE_SAGA.to_owned(), None, misnamed)?;
+            let refusal = execute_grpc_command(client, metadata, command, 3)
+                .await
+                .expect_err("a by-identity operation under another saga's name must be refused");
+            assert_eq!(
+                refusal.semantic_error().map(|error| error.code()),
+                Some(riffdb_client_rust::ApplicationErrorCode::InputInvalid),
+                "{facade} {operation} under {NAME_PROBE_SAGA} must be invalid input: {refusal:?}"
+            );
+
             let mut input = BTreeMap::from([
                 (
                     "__saga_op".to_owned(),
@@ -206,6 +232,39 @@ async fn by_identity_saga_operations_answer_with_the_start_identity(
         }
     }
     Ok(())
+}
+
+/// A second compiled saga, staged in every version, under whose name a
+/// by-identity operation on a `CrossOrgCredit` instance is sent to prove the
+/// name check (`ADR-0409` Amendment 1 decision 2).
+const NAME_PROBE_SAGA: &str = "CreditOnce";
+
+fn with_name_probe_saga(contract: &str, command: &str, outcome: &str) -> String {
+    contract.replacen(
+        "  saga CrossOrgCredit {",
+        &format!(
+            "  saga {NAME_PROBE_SAGA} {{
+    partition_by org_a
+    input request_id: string<128>
+    input saga_id: uuid
+    input org_a: uuid
+    input account_a: uuid
+    input req_a: string<128>
+    input delta_a: i64
+    idempotency_key request_id
+    execution_role OrderOrchestrator
+
+    step credit_a {{
+      command {command}(req_a, org_a, account_a, delta_a)
+      on {outcome} (effectful) => complete CreditedOnce {{}}
+      on AccountMissing (no_effect) => abort MissingAccount {{}}
+    }}
+  }}
+
+  saga CrossOrgCredit {{"
+        ),
+        1,
+    )
 }
 
 // req: SGC-001
@@ -360,7 +419,7 @@ async fn run_multi_version_coexistence_in(
     stage_application_files(
         ws,
         1,
-        V1_CONTRACT,
+        &with_name_probe_saga(V1_CONTRACT, "CreditAccount", "Credited"),
         QUERY_GET_V1,
         QUERY_LIST_V1,
         REACTIVE_V1,
@@ -762,7 +821,7 @@ async fn run_multi_version_coexistence_in(
     stage_application_files(
         ws,
         2,
-        V2_CONTRACT,
+        &with_name_probe_saga(V2_CONTRACT, "CreditAccount", "Credited"),
         QUERY_GET_V2,
         QUERY_LIST_V1,
         REACTIVE_V2,
@@ -1433,10 +1492,10 @@ async fn run_multi_version_coexistence_in(
         Some(&ApplicationValue::String("completed".to_owned()))
     );
     by_identity_saga_operations_answer_with_the_start_identity(
-        &mut grpc_v1,
-        &meta_v1,
-        &mut grpc_v2,
-        &meta_v2,
+        vec![
+            ("v1", &mut grpc_v1, &meta_v1),
+            ("v2", &mut grpc_v2, &meta_v2),
+        ],
         &uuid_str(502),
         &new_v1_saga_res,
     )
@@ -1525,7 +1584,7 @@ async fn run_multi_version_coexistence_in(
     stage_application_files(
         ws,
         3,
-        V3_CONTRACT,
+        &with_name_probe_saga(V3_CONTRACT, "AdjustAccount", "Adjusted"),
         QUERY_GET_V3,
         QUERY_LIST_V3,
         REACTIVE_V3,
@@ -1598,6 +1657,22 @@ async fn run_multi_version_coexistence_in(
     )?;
     let v3_app = read_locked_artifacts_and_bind_role(ws, 3)?;
     let (mut grpc_v3, meta_v3) = ws.connect_app_client(&v3_app.credential_path).await?;
+
+    // ADR-0409 Amendment 1: with v3 active (a third version, after Gate B
+    // renames), the v1 instance still answers by identity with version 1
+    // through the v1 and v3 clients, and the misnamed operations are still
+    // refused. Gate B renames keep the CrossOrgCredit plan hash, so the
+    // plan-hash half of the identity is proven against a stored hash that
+    // differs from the active plan's in riffdb-server's saga worker tests.
+    by_identity_saga_operations_answer_with_the_start_identity(
+        vec![
+            ("v1 under v3", &mut grpc_v1, &meta_v1),
+            ("v3", &mut grpc_v3, &meta_v3),
+        ],
+        &uuid_str(502),
+        &new_v1_saga_res,
+    )
+    .await?;
 
     // Reopen v1 live query under `[v1 ..= v3]` (proving 3-version serving window across Gate B
     // renames!) and keep it open across in-place `riffdb contract retire-before 2` in Scenario 3!
@@ -2075,7 +2150,7 @@ async fn run_multi_version_coexistence_in(
     stage_application_files(
         ws,
         4,
-        V4_CONTRACT,
+        &with_name_probe_saga(V4_CONTRACT, "AdjustAccount", "Adjusted"),
         QUERY_GET_V4,
         QUERY_LIST_V3,
         REACTIVE_V4,

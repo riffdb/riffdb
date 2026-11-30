@@ -66,7 +66,9 @@ impl {{ languages.rust.client.name }} {
         let ApplicationValue::Record(fields) = riffdb_client_rust::raise_value(record).map_err(|_| ApplicationClientError::InvalidInput)? else {
             return Err(ApplicationClientError::InvalidInput);
         };
-        self.client.start_saga("{{ saga.name }}", Some(CONTRACT_VERSION), None, fields, wait, self.command_attempts, &self.metadata).await
+        let result = self.client.start_saga("{{ saga.name }}", Some(CONTRACT_VERSION), None, fields, wait, self.command_attempts, &self.metadata).await?;
+        result.ensure_identity(CONTRACT_VERSION, &{{ saga.constant }}_SAGA_PLAN_HASH)?;
+        Ok(result)
     }
 
     /// Reads one `{{ saga.name }}` saga; `None` means no visible instance has this identity.
@@ -171,9 +173,9 @@ export function decodeSagaView(outcome: unknown): SagaInstanceView | null {
   if (typeof wire.contract_version !== "bigint" || wire.contract_version < 1n || wire.contract_version > BigInt(Number.MAX_SAFE_INTEGER) || typeof wire.plan_hash !== "string" || !/^[0-9a-f]{64}$/.test(wire.plan_hash)) throw invalidSagaView();
   return { sagaId: wire.saga_id, sagaName: wire.saga_name, executionRole: wire.execution_role, status: wire.status as SagaStatus, disposition: wire.disposition as SagaDisposition, revision: wire.revision, fencingToken: wire.fencing_token, currentStepIndex: Number(wire.current_step_index), cancelRequested: wire.cancel_requested, retryCount: Number(wire.retry_count), stepCount: wire.step_count, terminalOutcomeName: wire.terminal_outcome_name, diagnosticReason: wire.diagnostic_reason, stepLedger, stepLedgerJson: wire.step_ledger_json, terminalOutcomeJson: wire.terminal_outcome_json, contractVersion: Number(wire.contract_version), planHash: wire.plan_hash };
 }
-export function decodeSagaStart(outcome: unknown): SagaStartResult {
+export function decodeSagaStart(outcome: unknown, contractVersion: number, planHash: string): SagaStartResult {
   const instance = decodeSagaView(outcome);
-  if (instance === null) throw invalidSagaView();
+  if (instance === null || instance.contractVersion !== contractVersion || instance.planHash !== planHash) throw invalidSagaView();
   return { disposition: instance.disposition, instance };
 }
 {% for saga in languages.typescript.sagas %}
@@ -218,7 +220,7 @@ func encode{{ saga.name }}SagaInput(input {{ saga.name }}Input) map[string]riffd
 {% for field in saga.inputs %}	{{ field.wire_name }}: {{ field.encode }},
 {% endfor %}} }
 // Start{{ saga.name }} starts or replays one saga under its saga identity; a non-nil wait is at most 30 s.
-func (client *Client) Start{{ saga.name }}(ctx context.Context, input {{ saga.name }}Input, wait *time.Duration) (riffdb.SagaStartResult, error) { {% if saga.idempotency_field %}if input.{{ saga.idempotency_field }} == "" { return riffdb.SagaStartResult{}, errors.New("saga start requires an idempotency key") }; {% endif %}request, err := riffdb.SagaStartInput(encode{{ saga.name }}SagaInput(input), wait); if err != nil { return riffdb.SagaStartResult{}, err }; response, err := client.session.Invoke(ctx, {{ saga.name }}SagaOperation, request, riffdb.Options{MaximumAttempts: client.commandAttempts}); if err != nil { return riffdb.SagaStartResult{}, err }; return riffdb.DecodeSagaStart(response.Value) }
+func (client *Client) Start{{ saga.name }}(ctx context.Context, input {{ saga.name }}Input, wait *time.Duration) (riffdb.SagaStartResult, error) { {% if saga.idempotency_field %}if input.{{ saga.idempotency_field }} == "" { return riffdb.SagaStartResult{}, errors.New("saga start requires an idempotency key") }; {% endif %}request, err := riffdb.SagaStartInput(encode{{ saga.name }}SagaInput(input), wait); if err != nil { return riffdb.SagaStartResult{}, err }; response, err := client.session.Invoke(ctx, {{ saga.name }}SagaOperation, request, riffdb.Options{MaximumAttempts: client.commandAttempts}); if err != nil { return riffdb.SagaStartResult{}, err }; return riffdb.DecodeSagaStart(response.Value, ContractVersion, {{ saga.name }}SagaPlanHash) }
 // Get{{ saga.name }} reads one saga; nil means no visible instance has this identity.
 func (client *Client) Get{{ saga.name }}(ctx context.Context, sagaID string) (*riffdb.SagaInstanceView, error) { return riffdb.InvokeSagaOperation(ctx, client.session, {{ saga.name }}SagaOperation, "get", sagaID, nil, client.commandAttempts) }
 // Await{{ saga.name }} awaits one saga for at most wait (at most 30 s).

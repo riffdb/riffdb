@@ -2286,6 +2286,129 @@ async fn a_by_identity_saga_operation_under_another_saga_name_is_refused_as_inva
     );
 }
 
+// ADR-0409 Amendment 1 decision 3: get, await, cancel and resume answer with
+// the instance's identity. Here the stored saga plan hash differs from the
+// active CheckoutOrder plan's, as it does for an instance started under an
+// older plan, and every by-identity answer carries the stored hash, in the
+// response and in the view, never the active plan's.
+// req: DRV-001, GEN-005
+#[tokio::test]
+async fn by_identity_saga_answers_carry_the_instance_plan_hash_not_the_active_plans() {
+    let server = SagaTestServer::new("saga-by-identity-plan-hash");
+    let principal = server.issue_principal("plan-hash-orchestrator", 3600, 1);
+    seed_inventory_and_wallet(&server, &principal).await;
+    let saga_id = SagaId::from_unix_milliseconds_and_random(531, [0x8d; 10]).expect("saga id");
+    server
+        .service
+        .execute_command(
+            server.request_context(&principal, 3),
+            ExecuteCommandRequest::new(
+                SourceName::new("CheckoutOrder").unwrap(),
+                None,
+                submitted_record(vec![
+                    ("__saga_op", SubmittedValue::string("start").unwrap()),
+                    (
+                        "idempotency_key",
+                        SubmittedValue::string("by-identity-plan-hash").unwrap(),
+                    ),
+                    (
+                        "saga_id",
+                        SubmittedValue::string(saga_id.to_string()).unwrap(),
+                    ),
+                    ("__await_millis", SubmittedValue::U64(5_000)),
+                    ("order_id", SubmittedValue::U64(962)),
+                    ("sku", SubmittedValue::U64(101)),
+                    ("user_id", SubmittedValue::U64(202)),
+                    ("quantity", SubmittedValue::U64(1)),
+                    ("amount", SubmittedValue::U64(10)),
+                    ("reject_order", SubmittedValue::Bool(false)),
+                ]),
+            )
+            .unwrap(),
+        )
+        .await
+        .expect("start CheckoutOrder");
+    server.spawner.wait_for_idle().await;
+    let started = stored_saga(&server, saga_id);
+    assert!(
+        started.lifecycle_status().is_terminal(),
+        "the saga must have settled: {:?}",
+        started.lifecycle_status()
+    );
+    let active_plan_hash = started.saga_plan_hash();
+    let instance_plan_hash = riffdb_types::PlanHash::from_bytes([0x5a; 32]);
+    assert_ne!(instance_plan_hash, active_plan_hash);
+    // A plan hash is immutable on a stored saga, so the instance under the
+    // older plan is admitted as its own saga, settled like the one above.
+    let saga_id = SagaId::from_unix_milliseconds_and_random(531, [0x8e; 10]).expect("saga id");
+    let mut parts = started.to_parts();
+    parts.saga_id = saga_id;
+    parts.caller_idempotency_key =
+        riffdb_types::IdempotencyKey::new("by-identity-older-plan").expect("idempotency key");
+    parts.saga_plan_hash = instance_plan_hash;
+    parts.revision = riffdb_types::SagaRevision::first();
+    parts.fencing_token = riffdb_types::SagaFencingToken::first();
+    let older_plan = parts.build().expect("instance under an older plan");
+    let admitted = server
+        .real
+        .storage
+        .admit_or_get_saga(&older_plan)
+        .expect("admit the instance under an older plan");
+    assert!(
+        matches!(
+            admitted,
+            riffdb_types::SagaAdmissionStorageOutcomeV1::Admitted(_)
+        ),
+        "{admitted:?}"
+    );
+    for (ordinal, operation) in ["get", "await", "cancel", "resume"].into_iter().enumerate() {
+        let mut fields = vec![
+            ("__saga_op", SubmittedValue::string(operation).unwrap()),
+            (
+                "saga_id",
+                SubmittedValue::string(saga_id.to_string()).unwrap(),
+            ),
+        ];
+        if operation == "await" {
+            fields.push(("__await_millis", SubmittedValue::U64(0)));
+        }
+        let result = server
+            .service
+            .execute_command(
+                server.request_context(&principal, 10 + ordinal as u64),
+                ExecuteCommandRequest::new(
+                    SourceName::new("CheckoutOrder").unwrap(),
+                    None,
+                    submitted_record(fields),
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{operation} by identity: {error:?}"));
+        let riffdb_service::ExecuteCommandResult::ReadOnlyExecuted(read_only) = &result else {
+            panic!("{operation}: expected ReadOnlyExecuted for a saga result");
+        };
+        assert_eq!(
+            (read_only.contract_version(), read_only.plan_hash()),
+            (started.contract_version(), instance_plan_hash),
+            "{operation} must answer with the instance's identity"
+        );
+        let CanonicalValue::String(view_plan_hash) = saga_status_field(&result, 17) else {
+            panic!("{operation}: the view's plan_hash must be a string");
+        };
+        assert_eq!(
+            view_plan_hash.as_str(),
+            "5a".repeat(32),
+            "{operation} view must carry the instance's plan hash"
+        );
+        assert_eq!(
+            saga_status_field(&result, 16),
+            CanonicalValue::U64(started.contract_version().get()),
+            "{operation} view must carry the instance's contract version"
+        );
+    }
+}
+
 #[tokio::test]
 async fn saga_worker_recovers_unexpired_lease_without_external_notification() {
     for default_group in [true, false] {

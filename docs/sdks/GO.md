@@ -89,7 +89,8 @@ takes only the saga identity, and `Status` and `Disposition` are closed
 `riffdb.SagaStatus` and `riffdb.SagaDisposition` values. `ContractVersion` and
 `PlanHash` report the version and saga plan the instance was started under,
 which can be older than the facade's own after a newer version is activated.
-See
+`Start<Saga>` returns an error when the view names another version or saga
+plan than the client's `ContractVersion` and `<Saga>SagaPlanHash`. See
 [Invoking, awaiting, cancelling, and resuming sagas](../contracts/WORKFLOWS.md#invoking-awaiting-cancelling-and-resuming-sagas).
 
 For a repository created with `riffdb init --generator go`, author `main.go`

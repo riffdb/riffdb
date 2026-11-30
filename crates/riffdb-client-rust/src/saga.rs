@@ -192,6 +192,26 @@ pub struct ClientStartSagaResult {
     pub instance: ClientSagaInstanceView,
 }
 
+impl ClientStartSagaResult {
+    /// Refuses a start whose instance names another contract version or saga
+    /// plan than the caller's own (`ADR-0409` Amendment 1). Every generated
+    /// start facade checks the view it returns against its generated
+    /// identity, on every transport.
+    pub fn ensure_identity(
+        &self,
+        contract_version: u64,
+        plan_hash: &[u8; 32],
+    ) -> Result<(), ApplicationClientError> {
+        if self.instance.contract_version == contract_version
+            && &self.instance.plan_hash == plan_hash
+        {
+            Ok(())
+        } else {
+            Err(ApplicationClientError::InvalidResponse)
+        }
+    }
+}
+
 /// Decodes a [`ClientSagaInstanceView`] from an [`ApplicationCommandResult`] returned by saga dispatch.
 pub fn decode_saga_command_result(
     result: &ApplicationCommandResult,
@@ -1182,6 +1202,52 @@ mod tests {
                 Ok(None) => "absent",
                 Err(ApplicationClientError::InvalidResponse) => "invalid_response",
                 Err(other) => panic!("unexpected decode failure {other:?}"),
+            };
+            assert_eq!(class, case["expected_error_class"], "{case}");
+        }
+    }
+
+    fn corpus_start_result(
+        corpus: &serde_json::Value,
+        overrides: &serde_json::Value,
+    ) -> Result<ClientStartSagaResult, ApplicationClientError> {
+        let mut fields = corpus["base_view"]
+            .as_object()
+            .expect("base view")
+            .iter()
+            .map(|(name, value)| (name.clone(), corpus_value(value)))
+            .collect::<BTreeMap<_, _>>();
+        for (name, value) in overrides.as_object().expect("overrides") {
+            fields.insert(name.clone(), corpus_value(value));
+        }
+        let mut result = status_result("completed", "admitted");
+        result.outcome_value = Some(ApplicationValue::Record(fields));
+        let instance =
+            decode_saga_command_result(&result)?.ok_or(ApplicationClientError::InvalidResponse)?;
+        Ok(ClientStartSagaResult {
+            disposition: instance.disposition,
+            instance,
+        })
+    }
+
+    // ADR-0409 Amendment 1: a start facade refuses a view that names another
+    // contract version or saga plan than its own; this is the Rust cell of the
+    // shared corpus's start-identity cases.
+    // req: GEN-005, DRV-001
+    #[test]
+    fn rust_start_refuses_a_view_of_another_identity() {
+        let corpus = saga_corpus();
+        let start = &corpus["start_identity"];
+        let version = start["contract_version"].as_u64().expect("start version");
+        let plan_hash = parse_plan_hash_hex(start["plan_hash"].as_str().expect("start plan hash"))
+            .expect("start plan hash hex");
+        for case in start["views"].as_array().expect("start views") {
+            let class = match corpus_start_result(&corpus, &case["overrides"])
+                .and_then(|result| result.ensure_identity(version, &plan_hash))
+            {
+                Ok(()) => "none",
+                Err(ApplicationClientError::InvalidResponse) => "invalid_response",
+                Err(other) => panic!("unexpected start refusal {other:?}"),
             };
             assert_eq!(class, case["expected_error_class"], "{case}");
         }

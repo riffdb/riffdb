@@ -328,10 +328,13 @@ operations and sends the request the Rust client sends:
   `blocked_authority`, and `compensation_failed`. `disposition` is one of
   `admitted`, `replayed`, and `observed`. Any other value is an invalid
   response error. `contract_version` and `plan_hash` (64 lowercase hex digits)
-  name the version and saga plan the instance was started under. They are data
-  about the instance: no binding checks them against its generated constants,
-  so they may differ from the facade's own version. An uncertain `cancel` or
-  `resume` is still reported as outcome unknown.
+  name the version and saga plan the instance was started under. A `start`
+  facade checks them in every binding: a start view that names another version
+  or saga plan than the facade's generated constants is an invalid response
+  error, the same on every transport. For `get`, `await`, `cancel`, and
+  `resume` they are data about the instance: no binding checks them against
+  its generated constants, so they may differ from the facade's own version.
+  An uncertain `cancel` or `resume` is still reported as outcome unknown.
 
 A saga with a known failed compensation remains in `CompensationFailed` when
 cancelled or resumed. Both operations return the same retained failure and

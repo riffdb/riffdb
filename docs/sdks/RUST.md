@@ -190,7 +190,10 @@ visible instance has the identity. A wait above 30 seconds is refused with
 identity. Only `start_saga` takes an expected contract version; `get_saga`,
 `await_saga`, `cancel_saga` and `resume_saga` take none, and the view's
 `contract_version` and `plan_hash` report the version and saga plan the
-instance was started under. See
+instance was started under. A generated `start_<saga>` returns
+`ApplicationClientError::InvalidResponse` when the view names another version
+or saga plan than its `CONTRACT_VERSION` and `<SAGA>_SAGA_PLAN_HASH`, through
+`ClientStartSagaResult::ensure_identity`. See
 [Invoking, awaiting, cancelling, and resuming sagas](../contracts/WORKFLOWS.md#invoking-awaiting-cancelling-and-resuming-sagas).
 
 Contextual reactions are resolved differently, because the server, not the

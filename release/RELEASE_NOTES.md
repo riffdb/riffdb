@@ -393,7 +393,12 @@ are not part of the `v0.2.5` artifacts.
     view gains `contract_version` and `plan_hash` in every binding and in
     the MCP saga tool output schema, and no binding checks a by-identity
     result against its generated constants. A by-identity operation sent
-    under another saga's compiled name is refused as invalid input.
+    under another saga's compiled name is refused as invalid input. Every
+    binding's `start` facade now checks the returned view's
+    `contract_version` and `plan_hash` against its generated constants and
+    refuses a mismatch as an invalid response on every transport; the Rust
+    and Go facades did not check it, and the TypeScript facade compared the
+    request with itself on the driver transport.
 
 ## Product Binaries
 

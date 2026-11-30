@@ -755,11 +755,17 @@ def decode_saga_view(outcome: object) -> SagaInstanceView | None:
         raise ProtocolError("RiffDB returned an invalid saga view") from None
 
 
-def decode_saga_start(outcome: object) -> SagaStartResult:
-    """Decodes a saga start result, which always carries an instance."""
+def decode_saga_start(outcome: object, *, contract_version: int, plan_hash: str) -> SagaStartResult:
+    """Decodes a saga start result, which always carries an instance.
+
+    The instance must name the caller's own contract version and saga plan
+    hash (ADR-0409 Amendment 1); any other identity is a protocol error.
+    """
     view = decode_saga_view(outcome)
     if view is None:
         raise ProtocolError("RiffDB returned no saga instance for a start")
+    if view.contract_version != contract_version or view.plan_hash != plan_hash:
+        raise ProtocolError("RiffDB returned a saga start under another identity")
     return SagaStartResult(disposition=view.disposition, instance=view)
 
 

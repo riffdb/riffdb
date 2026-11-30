@@ -103,6 +103,14 @@ func TestGoReturnsTheSharedSagaCorpusErrorClasses(t *testing.T) {
 			Overrides map[string]any `json:"overrides"`
 			Expected  string         `json:"expected_error_class"`
 		} `json:"views"`
+		StartIdentity struct {
+			ContractVersion uint64 `json:"contract_version"`
+			PlanHash        string `json:"plan_hash"`
+			Views           []struct {
+				Overrides map[string]any `json:"overrides"`
+				Expected  string         `json:"expected_error_class"`
+			} `json:"views"`
+		} `json:"start_identity"`
 	}
 	if err := json.Unmarshal(raw, &corpus); err != nil || corpus.Schema != "riffdb.saga-drift-corpus/v1" {
 		t.Fatalf("invalid saga corpus: %v", err)
@@ -148,6 +156,28 @@ func TestGoReturnsTheSharedSagaCorpusErrorClasses(t *testing.T) {
 		}
 		if class != view.Expected {
 			t.Fatalf("%v: got %s, want %s", view.Overrides, class, view.Expected)
+		}
+	}
+	// ADR-0409 Amendment 1: a start facade refuses a view that names another
+	// contract version or saga plan than its own.
+	start := corpus.StartIdentity
+	if len(start.Views) == 0 {
+		t.Fatal("the saga corpus has no start-identity cases")
+	}
+	for _, view := range start.Views {
+		fields := make(map[string]Value, len(corpus.BaseView))
+		for name, value := range corpus.BaseView {
+			fields[name] = corpusValue(value)
+		}
+		for name, value := range view.Overrides {
+			fields[name] = corpusValue(value)
+		}
+		class := "none"
+		if _, err := DecodeSagaStart(Record(fields), start.ContractVersion, start.PlanHash); err != nil {
+			class = "invalid_response"
+		}
+		if class != view.Expected {
+			t.Fatalf("start %v: got %s, want %s", view.Overrides, class, view.Expected)
 		}
 	}
 }

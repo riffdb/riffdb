@@ -316,7 +316,10 @@ class {{ outcome.name }}:
             command_name={{ saga.wire_name }}, plan_hash={{ saga.constant }}_SAGA_PLAN_HASH,
             input=encoded, attempts=self._command_attempts,
         )
-        return decode_saga_start(result.outcome)
+        return decode_saga_start(
+            result.outcome, contract_version=CONTRACT_VERSION,
+            plan_hash={{ saga.constant }}_SAGA_PLAN_HASH,
+        )
 
 {% for action in ["get", "await", "cancel", "resume"] %}    {% if client.async %}async {% endif %}def {{ action }}_{{ saga.method }}(self, saga_id: str{% if action == "await" %}, wait: timedelta{% endif %}) -> SagaInstanceView | None:
         """{% if action == "get" %}Reads one saga; None means no visible instance has this identity.{% elif action == "await" %}Awaits one saga for at most `wait` (at most 30 s).{% elif action == "cancel" %}Requests cancellation and compensation; repeating it is its recovery.{% else %}Resumes one blocked saga under the caller's authority.{% endif %}"""

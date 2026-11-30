@@ -368,5 +368,8 @@ compiled saga. Retain the caller-owned start key with the input for retries.
 is a `datetime.timedelta`, and one above 30 seconds raises `InvalidInput`
 before anything is sent. Cancel takes only the saga identity; repeating it is
 its recovery. `status` and `disposition` are closed `Literal` types, and any
-other value raises `ProtocolError`. See
+other value raises `ProtocolError`. `start_<saga>` also raises `ProtocolError`
+when the view's `contract_version` or `plan_hash` differs from the client's
+`CONTRACT_VERSION` and `<SAGA>_SAGA_PLAN_HASH`; the other operations report
+them as the instance's own identity. See
 [Invoking, awaiting, cancelling, and resuming sagas](contracts/WORKFLOWS.md#invoking-awaiting-cancelling-and-resuming-sagas).

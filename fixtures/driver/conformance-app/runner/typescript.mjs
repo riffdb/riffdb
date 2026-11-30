@@ -29,6 +29,14 @@ const { DriverConformanceClient } = generated;
     const observed = classify(() => (generated.decodeSagaView(record) === null ? "absent" : "none"), "invalid_response");
     if (observed !== view.expected_error_class) throw new Error(`TypeScript saga view ${JSON.stringify(view.overrides)} classified ${observed}`);
   }
+  // ADR-0409 Amendment 1: a start facade refuses a view that names another
+  // contract version or saga plan than its own.
+  if (corpus.start_identity.views.length === 0) throw new Error("the saga corpus has no start-identity cases");
+  for (const view of corpus.start_identity.views) {
+    const record = Object.fromEntries(Object.entries({ outcome: "SagaStatus", ...corpus.base_view, ...view.overrides }).map(([name, value]) => [name, wire(value)]));
+    const observed = classify(() => { generated.decodeSagaStart(record, corpus.start_identity.contract_version, corpus.start_identity.plan_hash); return "none"; }, "invalid_response");
+    if (observed !== view.expected_error_class) throw new Error(`TypeScript saga start ${JSON.stringify(view.overrides)} classified ${observed}`);
+  }
 }
 
 async function loadIdentity(filePath) {
