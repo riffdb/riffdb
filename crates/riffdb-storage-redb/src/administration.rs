@@ -3559,6 +3559,35 @@ where
         && provenance.commit_sequence() == commit_sequence)
 }
 
+/// Whether every intent is a `FenceReplicationPrimary` operation's own
+/// service audit: the only audits a `Proposed` cutover's store flag admits,
+/// since the fence is admitted whole (`ADR-0380` Amendment 1).
+fn only_primary_fence_audits<'a>(
+    mut intents: impl Iterator<Item = &'a ServiceAuditAppendIntentV1>,
+) -> bool {
+    intents.all(|intent| {
+        intent.operation() == riffdb_types::ServiceOperationV1::FenceReplicationPrimary
+    })
+}
+
+impl RedbOperationalPorts {
+    /// The direct write of a service-audit group, admitted past a `Proposed`
+    /// cutover's store flag only when it holds a primary fence's own audits
+    /// and nothing else (`ADR-0380` Amendment 1).
+    fn begin_service_audit_write(
+        &self,
+        intents: &[&ServiceAuditAppendIntentV1],
+    ) -> Result<RedbWriteAccess, StorageError> {
+        if only_primary_fence_audits(intents.iter().copied()) {
+            self.begin_primary_fence_audit_write()
+        } else {
+            self.begin_attributed_write(
+                riffdb_storage_api::ChangelogAttributionV3::DirectApplicationOrServiceAuditGroup,
+            )
+        }
+    }
+}
+
 impl ServiceAuditAppendRepository for RedbOperationalPorts {
     fn append_service_audit(
         &mut self,
@@ -3575,9 +3604,7 @@ impl ServiceAuditAppendRepository for RedbOperationalPorts {
         started: &ServiceAuditAppendIntentV1,
         terminal: &ServiceAuditAppendIntentV1,
     ) -> Result<ServiceAuditAppendResult, StorageError> {
-        let access = self.begin_attributed_write(
-            riffdb_storage_api::ChangelogAttributionV3::DirectApplicationOrServiceAuditGroup,
-        )?;
+        let access = self.begin_service_audit_write(&[started, terminal])?;
         // A reused client request_id already carrying any durable service-audit
         // lifecycle is a call-scoped phase conflict, not a storage invariant
         // breach (ADR-0370).
@@ -3617,9 +3644,7 @@ impl ServiceAuditAppendRepository for RedbOperationalPorts {
         {
             return Err(storage_error(StorageErrorKind::LimitExceeded));
         }
-        let access = self.begin_attributed_write(
-            riffdb_storage_api::ChangelogAttributionV3::DirectApplicationOrServiceAuditGroup,
-        )?;
+        let access = self.begin_service_audit_write(&intents.iter().collect::<Vec<_>>())?;
         let transaction = access.transaction()?;
         let allocator = validate_administration_tail(&access)?;
         let distinct_requests = intents
@@ -3736,7 +3761,11 @@ impl ServiceAuditAppendRepository for RedbOperationalPorts {
         {
             return Err(storage_error(StorageErrorKind::LimitExceeded));
         }
-        let access = self.begin_deferred_service_audit_write()?;
+        let access = if only_primary_fence_audits(intents.iter()) {
+            self.begin_deferred_primary_fence_audit_write()?
+        } else {
+            self.begin_deferred_service_audit_write()?
+        };
         validate_administration_tail(&access)?;
         let distinct_requests = intents
             .iter()

@@ -44,6 +44,23 @@ pub enum OnlineCutoverTestPoint {
     /// After the withdrawal committed and the receipt left `Proposed`,
     /// before the gate releases. No gate.
     WithdrawalCommitted,
+    /// The receipt is `Proposed`: whether the store flag and the
+    /// coordinator backstop are set (`ADR-0380` decision 5). No gate.
+    ProposalBackstops {
+        /// The predecessor's store flag.
+        store: bool,
+        /// The coordinator's backstop.
+        coordinator: bool,
+    },
+    /// The attempt ended on the live predecessor (withdrawn, or fenced):
+    /// whether the store flag and the coordinator backstop are still set.
+    /// No gate.
+    WithdrawalBackstops {
+        /// The predecessor's store flag.
+        store: bool,
+        /// The coordinator's backstop.
+        coordinator: bool,
+    },
     /// Immediately after `CuttingOver` defers back to `CatchingUp` when hold budget is exceeded.
     DeferredBackToCatchingUp,
     /// After each bounded slice of the `Snapshotting` stage copy, on the

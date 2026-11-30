@@ -1243,4 +1243,16 @@ async fn a_fence_while_a_quorum_proposal_is_open_ends_the_attempt_and_keeps_serv
         OnlineMigrationPhaseV1::Proposed,
         "a fenced primary commits no withdrawal"
     );
+    // ADR-0380 Amendment 1: the fence passed the Proposed backstops, and the
+    // attempt it ended took both off.
+    assert_eq!(
+        std::fs::read_to_string(cluster.barrier_dir.join("backstops.proposed"))
+            .expect("the proposal reported its backstops"),
+        "store=true coordinator=true"
+    );
+    assert_eq!(
+        std::fs::read_to_string(cluster.barrier_dir.join("backstops.withdrawn"))
+            .expect("the ended attempt reported its backstops"),
+        "store=false coordinator=false"
+    );
 }

@@ -505,3 +505,78 @@ fn a_sealed_coordinator_refuses_authoritative_units_retryably_and_admits_them_af
     seal.unseal();
     running.shutdown().unwrap();
 }
+
+// `ADR-0380` Amendment 1: a `Proposed` seal admits a primary fence's own
+// service audits and nothing else; an `Activating` seal admits neither.
+// req: MIG-022
+#[test]
+fn a_proposed_seal_admits_only_a_primary_fence_s_own_audits() {
+    let probe = Probe::new();
+    let running = RunningCommandCoordinator::start_audit_only(
+        capacity(3),
+        RecordingRepository::appending(probe.clone()),
+        TestClock::fixed(fixed_timestamp()),
+    )
+    .unwrap();
+    let audit = running.administration_audit_executor();
+    let seal = running.cutover_seal_handle();
+    let submit = |fill: u8, operation: ServiceOperationV1| {
+        let mut input = checked_input(fill);
+        input.operation = operation;
+        if operation == ServiceOperationV1::FenceReplicationPrimary {
+            input.targets = riffdb_types::ServiceAuditTargetsV1::new([
+                riffdb_types::ServiceAuditTargetV1::ReplicationFollower(
+                    riffdb_types::ReplicationFollowerAuditTargetV1::new(
+                        riffdb_types::DatabaseId::from_bytes(uuid_bytes(0xb7)).unwrap(),
+                        2,
+                        riffdb_types::LeadershipEpochV1::new(3).unwrap(),
+                        riffdb_types::ReplicationSourceHoldIdV1::new([0xb8; 16]).unwrap(),
+                    )
+                    .unwrap(),
+                ),
+            ])
+            .unwrap();
+        }
+        block_on(
+            block_on(audit.reserve_capacity())
+                .unwrap()
+                .submit(Box::new(input))
+                .unwrap()
+                .completion(),
+        )
+    };
+    let refused_retryably = |result: &Result<(), AdministrationAuditExecutionError>| {
+        matches!(
+            result,
+            Err(AdministrationAuditExecutionError::Storage(error))
+                if error.kind() == StorageErrorKind::Unavailable
+        )
+    };
+    seal.seal_proposal();
+    submit(0xe1, ServiceOperationV1::FenceReplicationPrimary)
+        .expect("a fence's own audit passes the Proposed seal");
+    assert_eq!(probe.calls.load(Ordering::Acquire), 1);
+    for (fill, operation) in [
+        (0xe2, ServiceOperationV1::CreateCapability),
+        (0xe3, ServiceOperationV1::RevokeCapability),
+        (0xe4, ServiceOperationV1::GetCommit),
+    ] {
+        assert!(
+            refused_retryably(&submit(fill, operation)),
+            "{operation:?} is refused while Proposed"
+        );
+    }
+    assert_eq!(
+        probe.calls.load(Ordering::Acquire),
+        1,
+        "nothing else reached storage"
+    );
+    seal.seal();
+    assert!(
+        refused_retryably(&submit(0xe5, ServiceOperationV1::FenceReplicationPrimary)),
+        "an Activating seal refuses the fence's audit too"
+    );
+    assert_eq!(probe.calls.load(Ordering::Acquire), 1);
+    seal.unseal();
+    running.shutdown().unwrap();
+}

@@ -1883,8 +1883,8 @@ impl CoordinatorFenceHandle {
 /// authoritative transaction with a request-scoped, retryable
 /// storage-unavailable refusal, between units and without storage access.
 /// Read-only commands and idempotency inspection still run. A seal for a
-/// `Proposed` cutover ([`Self::seal_proposal`]) still admits a primary fence,
-/// which ends the attempt by design; the seal for an `Activating` one
+/// `Proposed` cutover ([`Self::seal_proposal`]) still admits a primary fence
+/// and its own service audits, which end the attempt by design; the seal for an `Activating` one
 /// ([`Self::seal`]) admits nothing that commits. Sealing never changes the
 /// coordinator's lifecycle, never fences it, and is reversed by
 /// [`Self::unseal`].
@@ -1895,9 +1895,8 @@ pub struct CoordinatorCutoverSealHandle {
 
 impl CoordinatorCutoverSealHandle {
     /// For a `Proposed` cutover: refuses every later authoritative unit but a
-    /// primary fence until [`Self::seal`] or [`Self::unseal`]. The fence's
-    /// own service audits are refused too, so the daemon does not call this
-    /// yet (an open `ADR-0380` question).
+    /// primary fence and its own service audits, which are admitted whole
+    /// (`ADR-0380` Amendment 1), until [`Self::seal`] or [`Self::unseal`].
     pub fn seal_proposal(&self) {
         self.submission_gate
             .cutover_sealed
@@ -5211,6 +5210,35 @@ const fn work_unit_is_primary_fence(unit: &WorkUnit) -> bool {
     )
 }
 
+/// Whether a unit holds only a `FenceReplicationPrimary` operation's own
+/// service audits, which a `Proposed` cutover admits with the fence itself
+/// (`ADR-0380` Amendment 1).
+fn work_unit_is_primary_fence_audit(unit: &WorkUnit) -> bool {
+    fn fence_audit(input: &dyn AdministrationAuditInputView) -> bool {
+        *input.operation() == riffdb_types::ServiceOperationV1::FenceReplicationPrimary
+    }
+    fn fence_submission(submission: &AdministrationAuditSubmission) -> bool {
+        match submission {
+            AdministrationAuditSubmission::Single(input) => fence_audit(input.as_ref()),
+            AdministrationAuditSubmission::FusedPair { started, terminal } => {
+                fence_audit(started.as_ref()) && fence_audit(terminal.as_ref())
+            }
+        }
+    }
+    match unit {
+        WorkUnit::Single(CoordinatorMessage::AdministrationAudit { submission, .. }) => {
+            fence_submission(submission)
+        }
+        WorkUnit::AuditGroup(group) => {
+            !group.is_empty()
+                && group
+                    .iter()
+                    .all(|(submission, _)| fence_submission(submission))
+        }
+        _ => false,
+    }
+}
+
 fn work_unit_may_commit(unit: &WorkUnit) -> bool {
     !matches!(
         unit,
@@ -5536,7 +5564,8 @@ impl Drop for ActorMessagePanicGuard {
 
 /// The coordinator's cutover backstop is clear.
 const CUTOVER_SEAL_OPEN: u8 = 0;
-/// A contract cutover is `Proposed`: only a primary fence may commit.
+/// A contract cutover is `Proposed`: only a primary fence and its own
+/// service audits may commit.
 const CUTOVER_SEAL_PROPOSED: u8 = 1;
 /// A held cutover is `Activating`: nothing may commit.
 const CUTOVER_SEAL_ACTIVATING: u8 = 2;
@@ -5569,7 +5598,9 @@ impl SubmissionGate {
         match self.cutover_sealed.load(Ordering::SeqCst) {
             CUTOVER_SEAL_OPEN => false,
             CUTOVER_SEAL_PROPOSED => {
-                work_unit_may_commit(unit) && !work_unit_is_primary_fence(unit)
+                work_unit_may_commit(unit)
+                    && !work_unit_is_primary_fence(unit)
+                    && !work_unit_is_primary_fence_audit(unit)
             }
             _ => work_unit_may_commit(unit),
         }

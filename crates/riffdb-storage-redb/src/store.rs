@@ -3950,11 +3950,31 @@ impl RedbOperationalPorts {
         self.begin_deferred_maintenance_write(&mut WriteBeginTiming::default())
     }
 
+    /// The deferred write of a primary fence's own service audits: admitted
+    /// past the `Proposed` store flag, since the fence is admitted whole
+    /// (`ADR-0380` Amendment 1), and refused once the cutover is
+    /// `Activating` or the store is fenced.
+    pub(crate) fn begin_deferred_primary_fence_audit_write(
+        &self,
+    ) -> Result<RedbWriteAccess, StorageError> {
+        self.begin_deferred_maintenance_write_inner(&mut WriteBeginTiming::default(), false, true)?
+            .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))
+    }
+
+    /// The direct write of a primary fence's own service audits, admitted as
+    /// [`Self::begin_deferred_primary_fence_audit_write`] is.
+    pub(crate) fn begin_primary_fence_audit_write(&self) -> Result<RedbWriteAccess, StorageError> {
+        self.begin_attributed_write_admitting(
+            riffdb_storage_api::ChangelogAttributionV3::DirectApplicationOrServiceAuditGroup,
+            true,
+        )
+    }
+
     pub(crate) fn begin_deferred_maintenance_write(
         &self,
         timing: &mut WriteBeginTiming,
     ) -> Result<RedbWriteAccess, StorageError> {
-        self.begin_deferred_maintenance_write_inner(timing, false)?
+        self.begin_deferred_maintenance_write_inner(timing, false, false)?
             .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))
     }
 
@@ -3962,13 +3982,19 @@ impl RedbOperationalPorts {
         &self,
         timing: &mut WriteBeginTiming,
         yield_pending: bool,
+        admits_proposed: bool,
     ) -> Result<Option<RedbWriteAccess>, StorageError> {
         let waiting = Instant::now();
         let lease = self.shared.mutation_gate.acquire()?;
         let acquired = Instant::now();
         timing.gate_wait_us = elapsed_us(waiting, acquired);
+        let sealed = if admits_proposed {
+            self.shared.cutover_activating()
+        } else {
+            self.shared.cutover_sealed()
+        };
         if self.shared.write_fenced.load(Ordering::Acquire)
-            || self.shared.cutover_sealed()
+            || sealed
             || self.shared.application_commit_profile != RedbCommitProfile::Standard
         {
             return Err(storage_error(StorageErrorKind::Unavailable));

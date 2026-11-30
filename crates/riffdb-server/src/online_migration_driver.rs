@@ -610,6 +610,7 @@ pub(crate) fn propose_online_stage_under_cutover_hold(
     prepared: PreparedOnlineMigrationCutover,
     commit_profile: RedbCommitProfile,
     convergence_deadline: Option<Instant>,
+    coordinator_seal: Option<&riffdb_commit::CoordinatorCutoverSealHandle>,
 ) -> Result<OnlineCutoverStageOutcome, ()> {
     let operation_id = prepared.operation_id;
     let plan = prepared.plan;
@@ -797,6 +798,14 @@ pub(crate) fn propose_online_stage_under_cutover_hold(
             }
             _ => {}
         }
+        // Decision 5: from the moment the receipt is `Proposed` the store
+        // flag and the coordinator backstop refuse every authoritative write
+        // but a primary fence and this attempt's withdrawal. They are set
+        // first, so no unheld writer lands between `Proposed` and them; a
+        // failed proposal leaves them set and the daemon fails closed.
+        v1_shared_ports.seal_for_cutover_proposal();
+        let coordinator_seal = coordinator_seal.ok_or(())?;
+        coordinator_seal.seal_proposal();
         let (proposed, composed) = RedbOnlineMigrationController::propose_cutover(
             maintenance,
             &stage,

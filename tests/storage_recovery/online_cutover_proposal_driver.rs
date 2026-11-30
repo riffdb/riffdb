@@ -669,6 +669,7 @@ async fn a_fence_committed_while_proposed_ends_the_attempt_instead_of_activating
     let mut parked =
         ParkedProposal::start_fenceable("proposal-fence", 0xa0, &[ParkAt::Edge("ProposalDurable")])
             .await;
+    let predecessor = parked.proposed_predecessor();
     let (fence_meta, target, registration_generation) =
         parked.fence.clone().expect("fenceable start");
     let fenced = tokio::time::timeout(
@@ -736,6 +737,55 @@ async fn a_fence_committed_while_proposed_ends_the_attempt_instead_of_activating
     assert_eq!(receipt.proposal_attempts(), 1);
     assert_eq!(receipt.last_withdrawal(), None);
     assert!(parked.stage_exists(), "the unpublished stage is kept");
+    // ADR-0380 Amendment 1: the fence was admitted whole. Its Started audit
+    // is the first transaction after P, its PrimaryFence follows, its
+    // terminal audit follows that, and no withdrawal was committed.
+    {
+        use riffdb_storage_api::ChangelogAttributionV3 as A;
+        let transactions = parked.transactions_after(predecessor);
+        let attributions: Vec<_> = transactions.iter().map(|t| t.attribution()).collect();
+        assert_eq!(
+            transactions.first().map(|t| t.binding().predecessor),
+            Some(Some(predecessor.sequence())),
+            "the history continues from P: {attributions:?}"
+        );
+        let audit = |attribution: &A| {
+            matches!(
+                attribution,
+                A::JournaledServiceAudit | A::DirectApplicationOrServiceAuditGroup
+            )
+        };
+        assert!(
+            attributions.first().is_some_and(audit),
+            "the fence's Started audit is the first transaction after P: {attributions:?}"
+        );
+        let fence = attributions
+            .iter()
+            .position(|attribution| *attribution == A::PrimaryFence)
+            .unwrap_or_else(|| panic!("the fence committed after P: {attributions:?}"));
+        assert_eq!(
+            fence, 1,
+            "the fence follows its Started audit: {attributions:?}"
+        );
+        assert!(
+            attributions.get(fence + 1).is_some_and(audit),
+            "the fence's terminal audit committed after it: {attributions:?}"
+        );
+        assert!(
+            !attributions.contains(&A::ContractMigrationBatch),
+            "a fenced attempt commits no withdrawal: {attributions:?}"
+        );
+    }
+    // The fence passed the Proposed backstops (it ends the attempt by
+    // design), and the ended attempt took them off.
+    assert_eq!(
+        fs::read_to_string(parked.barrier_dir.join("backstops.proposed")).expect("backstops"),
+        "store=true coordinator=true"
+    );
+    assert_eq!(
+        fs::read_to_string(parked.barrier_dir.join("backstops.withdrawn")).expect("backstops"),
+        "store=false coordinator=false"
+    );
 }
 
 // A primary fence that reaches the coordinator once the activation critical
@@ -846,6 +896,14 @@ async fn the_withdrawal_is_the_first_transaction_after_p_ahead_of_every_released
     )
     .await;
     let predecessor = parked.proposed_predecessor();
+    // Decision 5: the backstops are set from the moment the receipt is
+    // Proposed, not only at Activating.
+    assert_eq!(
+        fs::read_to_string(parked.barrier_dir.join("backstops.proposed"))
+            .expect("the proposal reported its backstops"),
+        "store=true coordinator=true",
+        "the store flag and the coordinator backstop are set while Proposed"
+    );
     let parked_write = {
         let mut client = parked.client.clone();
         let meta = parked.app_meta.clone();
@@ -903,6 +961,12 @@ async fn the_withdrawal_is_the_first_transaction_after_p_ahead_of_every_released
         })
         .unwrap_or_else(|| panic!("the parked write committed after P: {attributions:?}"));
     assert!(write > 0, "the parked write follows the withdrawal");
+    assert_eq!(
+        fs::read_to_string(parked.barrier_dir.join("backstops.withdrawn"))
+            .expect("the withdrawal reported its backstops"),
+        "store=false coordinator=false",
+        "the committed withdrawal cleared the store flag and the coordinator backstop"
+    );
     match paused.expect("pause while proposed").result {
         Some(v1::pause_contract_migration_response::Result::Found(found)) => assert_eq!(
             found.online_phase,

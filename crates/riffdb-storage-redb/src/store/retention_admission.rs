@@ -60,6 +60,6 @@ impl RedbOperationalPorts {
         &self,
         timing: &mut WriteBeginTiming,
     ) -> Result<Option<RedbWriteAccess>, StorageError> {
-        self.begin_deferred_maintenance_write_inner(timing, true)
+        self.begin_deferred_maintenance_write_inner(timing, true, false)
     }
 }

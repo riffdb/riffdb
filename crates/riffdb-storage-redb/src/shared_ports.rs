@@ -695,10 +695,9 @@ impl RedbSharedPorts {
 
     /// Sets the store flag for a cutover that becomes `Proposed` (`ADR-0380`
     /// decision 5): from now every authoritative write site refuses
-    /// retryably, except a primary fence, which ends the attempt by design,
-    /// and the proposal's own withdrawal, which clears the flag as it
-    /// commits. The daemon does not set it yet: a fence's own service audits
-    /// would meet it, and whether they pass is an open ADR question.
+    /// retryably, except a primary fence with its own service audits, which
+    /// ends the attempt by design (Amendment 1), and the proposal's own
+    /// withdrawal, which clears the flag as it commits.
     pub fn seal_for_cutover_proposal(&self) {
         self.0.cutover_seal.store(
             crate::store::CUTOVER_SEAL_PROPOSED,

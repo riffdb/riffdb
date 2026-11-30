@@ -82,8 +82,7 @@ async fn settle_on_live_predecessor(
     };
     let operation_id = proposed.operation_id;
     let coordinator_seal = coordinator_seal.ok_or(())?;
-    let fence_observer = coordinator_seal.clone();
-    let fenced = move || fence_observer.is_primary_fenced();
+    let backstops = coordinator_seal.clone();
     let binding = match &cutover_quorum {
         Some(quorum) => {
             let binding = proposal_binding(&predecessor_ports, &proposed)?;
@@ -121,7 +120,7 @@ async fn settle_on_live_predecessor(
                     audits,
                     operation_id,
                     cause,
-                    &fenced,
+                    &backstops,
                 )
                 .await
                 .map(Settled::Ended);
@@ -171,7 +170,7 @@ async fn settle_on_live_predecessor(
         audits,
         operation_id,
         cause,
-        &fenced,
+        &backstops,
     )
     .await
     .map(Settled::Ended)
@@ -180,20 +179,36 @@ async fn settle_on_live_predecessor(
 /// Withdraws the attempt, or, on a store a primary fence has stopped, ends it
 /// where it stands: nothing activated, and nothing past the fence may commit,
 /// so the receipt stays `Proposed` and the fenced predecessor answers the
-/// parked callers. Any other refused withdrawal is an error.
+/// parked callers. Either way the proposal's backstops come off (the
+/// withdrawal clears the store flag as it commits). Any other refused
+/// withdrawal is an error and leaves them set.
 async fn withdraw_or_end_fenced(
     maintenance: &MaintenanceController,
     predecessor_ports: riffdb_storage_redb::RedbSharedPorts,
     audits: &crate::proposal_audit::ProposalAuditDiversion,
     operation_id: riffdb_types::ContractMigrationOperationId,
     cause: CutoverWithdrawalCause,
-    fenced: &dyn Fn() -> bool,
+    coordinator_seal: &riffdb_commit::CoordinatorCutoverSealHandle,
 ) -> Result<CutoverSwap, ()> {
-    match withdraw(maintenance, predecessor_ports, audits, operation_id, cause).await {
-        Ok(()) => Ok(CutoverSwap::Withdrawn(cause)),
-        Err(()) if fenced() => Ok(CutoverSwap::KeepV1(KeepV1Reason::Fenced)),
-        Err(()) => Err(()),
-    }
+    let store = predecessor_ports.clone();
+    let ended = match withdraw(maintenance, predecessor_ports, audits, operation_id, cause).await {
+        Ok(()) => CutoverSwap::Withdrawn(cause),
+        Err(()) if coordinator_seal.is_primary_fenced() => {
+            store.release_cutover_seal();
+            CutoverSwap::KeepV1(KeepV1Reason::Fenced)
+        }
+        Err(()) => return Err(()),
+    };
+    coordinator_seal.unseal();
+    #[cfg(feature = "test-fixtures")]
+    crate::online_cutover_probe::observe(
+        crate::online_cutover_probe::OnlineCutoverTestPoint::WithdrawalBackstops {
+            store: store.is_cutover_sealed(),
+            coordinator: coordinator_seal.is_sealed(),
+        },
+        None,
+    );
+    Ok(ended)
 }
 
 /// Freezes the hold rows for a proposal and waits for the follower
@@ -619,6 +634,7 @@ pub(crate) async fn execute_single_db_online_cutover(
     let signal = maintenance.begin_cutover_proposal(operation_id);
     let _freeze = hold_row_freeze;
     let opening_audits = audits.clone();
+    let proposal_seal = graph.coordinator_cutover_seal();
     let stage_outcome = match tokio::task::spawn_blocking(move || {
         let outcome = propose_online_stage_under_cutover_hold(
             &storage,
@@ -626,9 +642,20 @@ pub(crate) async fn execute_single_db_online_cutover(
             prepared,
             commit_profile,
             convergence_deadline,
+            proposal_seal.as_ref(),
         );
         if let Ok(OnlineCutoverStageOutcome::Proposed(proposed)) = &outcome {
             opening_audits.open_log(&storage, proposed.operation_id);
+            #[cfg(feature = "test-fixtures")]
+            crate::online_cutover_probe::observe(
+                crate::online_cutover_probe::OnlineCutoverTestPoint::ProposalBackstops {
+                    store: v1_shared_ports.is_cutover_sealed(),
+                    coordinator: proposal_seal
+                        .as_ref()
+                        .is_some_and(riffdb_commit::CoordinatorCutoverSealHandle::is_sealed),
+                },
+                None,
+            );
             #[cfg(feature = "test-fixtures")]
             crate::online_cutover_probe::observe(
                 crate::online_cutover_probe::OnlineCutoverTestPoint::ProposalDurable,
@@ -1068,6 +1095,7 @@ pub(crate) async fn execute_multi_db_online_cutover(
         let signal = maintenance.begin_cutover_proposal(operation_id);
         let _freeze = hold_row_freeze;
         let opening_audits = audits.clone();
+        let proposal_seal = live_graph.coordinator_cutover_seal();
         let stage_outcome = match tokio::task::spawn_blocking(move || {
             let outcome = propose_online_stage_under_cutover_hold(
                 &storage,
@@ -1075,9 +1103,20 @@ pub(crate) async fn execute_multi_db_online_cutover(
                 prepared,
                 commit_profile,
                 convergence_deadline,
+                proposal_seal.as_ref(),
             );
             if let Ok(OnlineCutoverStageOutcome::Proposed(proposed)) = &outcome {
                 opening_audits.open_log(&storage, proposed.operation_id);
+                #[cfg(feature = "test-fixtures")]
+                crate::online_cutover_probe::observe(
+                    crate::online_cutover_probe::OnlineCutoverTestPoint::ProposalBackstops {
+                        store: v1_shared_ports.is_cutover_sealed(),
+                        coordinator: proposal_seal
+                            .as_ref()
+                            .is_some_and(riffdb_commit::CoordinatorCutoverSealHandle::is_sealed),
+                    },
+                    None,
+                );
                 #[cfg(feature = "test-fixtures")]
                 crate::online_cutover_probe::observe(
                     crate::online_cutover_probe::OnlineCutoverTestPoint::ProposalDurable,

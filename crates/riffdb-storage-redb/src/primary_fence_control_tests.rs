@@ -570,3 +570,84 @@ fn predecessor_original_capture_refuses_fenced_receipt_without_unadmitted_resolu
         Some(&record)
     );
 }
+
+// `ADR-0380` Amendment 1: the `Proposed` store flag admits a primary fence's
+// own service audits, on the direct and the journaled path, and refuses every
+// other audit and a group that mixes them; the `Activating` flag refuses the
+// fence's audits too.
+// req: MIG-022, CQA-004
+#[test]
+fn a_proposed_store_flag_admits_only_a_primary_fence_s_own_audits() {
+    for journal in [false, true] {
+        let (_path, mut ports, request) = attached_source(crate::RedbCommitProfile::Standard);
+        let record = finish(&ports, request).unwrap();
+        let shared = ports.shared_ports();
+        let intent = |seed: u8, operation| {
+            ServiceAuditAppendIntentV1::new(
+                request_id(seed),
+                Timestamp::new(20, 0).unwrap(),
+                operation,
+                ServiceAuditPhaseV1::Started,
+                record.principal().clone(),
+                ServiceIngressKindV1::Grpc,
+                ServiceAuditTargetsV1::new([ServiceAuditTargetV1::ReplicationFollower(
+                    record.target(),
+                )])
+                .unwrap(),
+                None,
+                ServiceAuditLinkV1::None,
+            )
+            .unwrap()
+        };
+        let mut append = |batch: &[ServiceAuditAppendIntentV1]| {
+            if journal {
+                ports
+                    .submit_service_audit_group(batch)
+                    .and_then(|submitted| match submitted {
+                        riffdb_storage_api::ServiceAuditGroupAppend::Complete(result) => {
+                            Ok(result)
+                        }
+                        riffdb_storage_api::ServiceAuditGroupAppend::Submitted(pending) => {
+                            pending.wait()
+                        }
+                    })
+            } else {
+                ports.append_service_audit_group(batch)
+            }
+        };
+        shared.seal_for_cutover_proposal();
+        let fence = append(&[intent(90, ServiceOperationV1::FenceReplicationPrimary)])
+            .expect("the fence's own audit passes the Proposed flag");
+        assert!(matches!(
+            fence.as_slice(),
+            [ServiceAuditAppendResult::Appended(_)]
+        ));
+        for batch in [
+            vec![intent(91, ServiceOperationV1::CreateCapability)],
+            vec![intent(92, ServiceOperationV1::RetireFollower)],
+            vec![
+                intent(93, ServiceOperationV1::FenceReplicationPrimary),
+                intent(94, ServiceOperationV1::CreateCapability),
+            ],
+        ] {
+            let refused = append(&batch).expect_err("any other audit meets the Proposed flag");
+            assert_eq!(refused.kind(), StorageErrorKind::Unavailable);
+        }
+        // The seal publishes the journaled prefix before it compares the
+        // tail, so the second attempt meets a settled one.
+        let sealed = (0..2).any(|_| {
+            let tail = shared.changelog_history_tail_v3().unwrap();
+            matches!(
+                shared
+                    .seal_for_held_cutover(tail, || -> Result<(), ()> { Ok(()) })
+                    .unwrap(),
+                crate::CutoverSealOutcome::Sealed(Ok(()))
+            )
+        });
+        assert!(sealed, "the Activating flag is set");
+        let refused = append(&[intent(95, ServiceOperationV1::FenceReplicationPrimary)])
+            .expect_err("the Activating flag refuses the fence's audit");
+        assert_eq!(refused.kind(), StorageErrorKind::Unavailable);
+        shared.release_cutover_seal();
+    }
+}

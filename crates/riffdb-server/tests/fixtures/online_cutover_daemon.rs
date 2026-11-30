@@ -252,6 +252,17 @@ fn main() -> std::process::ExitCode {
                 }
                 // Logged above, never held.
                 Point::ReadinessLag { .. } => {}
+                // Reported, never held: the proposal's backstops.
+                Point::ProposalBackstops { store, coordinator } => write_marker_with(
+                    &dir,
+                    "backstops.proposed",
+                    format!("store={store} coordinator={coordinator}").as_bytes(),
+                ),
+                Point::WithdrawalBackstops { store, coordinator } => write_marker_with(
+                    &dir,
+                    "backstops.withdrawn",
+                    format!("store={store} coordinator={coordinator}").as_bytes(),
+                ),
                 Point::SuccessorReleased => {
                     write_marker(&dir, "reached.SuccessorReleased");
                 }

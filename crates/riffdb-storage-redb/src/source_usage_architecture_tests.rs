@@ -769,9 +769,12 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // for WP-958 (ADR-0380 decision 5): the reversible cutover seal flag
         // refuses the existing write sites beside `write_fenced`; no table
         // recipe changed. The flag gained a `Proposed` state that admits the
-        // proposal's withdrawal; no table recipe changed.
+        // proposal's withdrawal; no table recipe changed. Renewed for
+        // ADR-0380 Amendment 1: the direct and deferred audit writes admit a
+        // primary fence's own audits past the `Proposed` flag; no table
+        // recipe changed.
         "store.rs",
-        "d314757b07c58ec591a987cb2a6fa834f0159c4e4bf4ea79380b3a42dfaeddfb",
+        "c93870ebe494fdbd51e84c89a2a1222a1fee028f9a9129e950ab59dab38fac49",
     ),
     (
         // Renewed for WP-978 (ADR-0399): `SourceCreation::LegacyFixture`,
