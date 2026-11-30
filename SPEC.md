@@ -1646,15 +1646,17 @@ amend Stage B so the asynchronous tier precedes and does not require consensus.
   ceil(N/2) − 1 to N − 1 for every configuration it creates, and MUST be refused
   otherwise or if it removes the designated primary.
 - `CPC-011`: A member or learner whose history is a prefix of the designee's
-  lineage MUST re-attach without operator action; a node past its fork point
-  whose suffix epochs were all designated under quorum acknowledgement MUST
-  truncate exactly that suffix and re-attach without operator action; any other
-  diverged node MUST be refused as `history_diverged` with its data kept and
-  MUST rejoin only through `riffdb follower rebootstrap`, whose receipt records
-  accepted loss.
-- `CPC-012`: A new primary MUST hold a registration for every member and learner
-  before admitting writes, and the registration of a current member MUST NOT be
-  retired.
+  lineage MUST re-attach without operator action, by resuming, by crossing the
+  designee's anchor in place from its predecessor tail, or by a rebuild from the
+  designee under `CPC-029`; a node past its fork point whose suffix epochs were
+  all designated under quorum acknowledgement MUST truncate exactly that suffix
+  and re-attach without operator action; any other diverged node MUST be refused
+  as `history_diverged` with its data kept and MUST rejoin only through `riffdb
+  follower rebootstrap`, whose receipt records accepted loss.
+- `CPC-012`: A new primary MUST register every member and learner at its own
+  lineage, with the hold at its anchor, through the audited registration
+  operation before admitting writes, and the registration of a current member
+  MUST NOT be retired.
 - `CPC-013`: A switchover under a control plane MUST close writes and reads
   before the transfer, be lossless, preserve the history incarnation and
   re-attach the former primary at `S_handoff + 1`; an operator promotion MUST be
@@ -1687,8 +1689,8 @@ amend Stage B so the asynchronous tier precedes and does not require consensus.
 - `CPC-018`: A node MUST refuse to start when its join marker exists and its
   control store is missing or carries another node or cluster id; control RPCs
   with a foreign cluster id MUST be refused; and a member's database MUST NOT be
-  restored, wiped or rewound except by suffix truncation until it is removed
-  from the membership.
+  restored, wiped or rewound except by suffix truncation or a rebuild from the
+  designee under `CPC-029` until it is removed from the membership.
 - `CPC-019`: A suffix truncation MUST be preceded by a durable, audited receipt
   on the primary naming the node, fork point, range and its first, last and
   chained digests; MUST remove only frames past the fork point; MUST complete or
@@ -1815,6 +1817,16 @@ amend Stage B so the asynchronous tier precedes and does not require consensus.
   designee below its epoch MUST be designated again by `Fork`. While a control
   plane is configured, an operator promotion other than a lossless switchover
   MUST be refused before drain (ADR-0405).
+- `CPC-029`: A member or learner whose history is a prefix of the designee's
+  lineage below the designee's minimum resume point, other than at an anchor's
+  predecessor tail, MUST be rebuilt from the designee without operator action
+  into a sibling store under its registration and the bootstrap transfer limits,
+  swapped in only after it validates and while its vote maps to the source's
+  epoch, one rebuild per node at a time, serving no read and sending no
+  acknowledgement until re-attached, and completing or resuming after a kill at
+  any step with the old store intact until the swap; a node holding a frame past
+  its fork point MUST NOT be rebuilt except by suffix truncation after its
+  receipt.
 
 ### Follower columnar views (ADR-0178 amendment accepted 2026-09-15)
 

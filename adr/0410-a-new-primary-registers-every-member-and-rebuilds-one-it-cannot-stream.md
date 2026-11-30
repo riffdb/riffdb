@@ -1,11 +1,11 @@
 ---
 adr: "0410"
 title: A New Primary Registers Every Member And Rebuilds One It Cannot Stream
-status: proposed
+status: accepted
 tier: guarantee
 date: 2026-11-29
-accepted: null
-acceptance: null
+accepted: 2026-11-30
+acceptance: 'maintainer, in session, 2026-11-30: exact text, with its annex text, accepted as it stands at 0281d6d80'
 requires: [ADR-0387, ADR-0326, ADR-0403, ADR-0405, ADR-0408]
 amends:
   - ADR-0387 decision 8, by meeting its registration rule with fresh audited registrations at the new primary's lineage; decision 10, by replacing premise U6 with decisions 1 to 3 here; decision 11 and annex 4.5, by admitting decision 3's rebuild beside truncation; and annex 4.6 and section 6, by the annex text decision 5 names.

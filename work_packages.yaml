@@ -40132,8 +40132,8 @@ work_packages:
     CPC-007, CPC-010 to CPC-013 and CPC-016 to CPC-019; CPC-007 moved here
     from WP-983 by a plan scope edit (coordinator, 2026-11-27) because its
     re-attachment and post-failover write rest on decision 10, U5 and U6.
-  requirements: [REP-005, REP-006, REP-011, CPC-007, CPC-010, CPC-011, CPC-012, CPC-013, CPC-016, CPC-017, CPC-018, CPC-019, CPC-024, CPC-025, CPC-026]
-  required_adrs: [ADR-0387, ADR-0393, ADR-0353, ADR-0374, ADR-0376, ADR-0384]
+  requirements: [REP-005, REP-006, REP-011, CPC-007, CPC-010, CPC-011, CPC-012, CPC-013, CPC-016, CPC-017, CPC-018, CPC-019, CPC-024, CPC-025, CPC-026, CPC-029]
+  required_adrs: [ADR-0387, ADR-0393, ADR-0353, ADR-0374, ADR-0376, ADR-0384, ADR-0410]
   allowed_paths:
   - work_packages.yaml
   - adr/README.md
