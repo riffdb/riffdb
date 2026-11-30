@@ -42810,6 +42810,26 @@ work_packages:
       check-container-startup fail only on their TypeScript/Node and container steps, after the
       stale riffdb-proto package assets and a handbook ADR citation were fixed.
       check-requirement-coverage, check-adr-obligations and check-acceptance-commits pass.
+      Review FIX round (rebased onto 1b2e5dd92). Each fix is proven by killing a mutant at
+      its test: replication_tls_refuses_an_acknowledgement_after_revocation (a quiet
+      Follower stream, capability revoked, then one acknowledgement: AuthorizationDenied, no
+      hold advance, no audit submission) fails with authorize_context deleted from
+      ReplicationAcknowledgements::acknowledge; replication_tls_refuses_an_acknowledgement_once_replication_is_not_admitted
+      fails with the new per-turn admission check disabled; a_replay_after_only_audit_receipts_is_released
+      (an answer, then a denied RevokeCapability whose audit row is the only later receipt,
+      then the idempotent replay) fails with OutcomeUnknown after 2.004 s when the receiver
+      again skips acknowledging hold and standalone service-audit frames, a mutant both earlier
+      daemon tests survive; the_worker_reopens_to_acknowledge_without_retry_pacing (paused
+      clock, a stream with no acknowledgement half) fails when the worker paces that end at
+      250 ms. after_an_epoch_step_the_acknowledging_reopen_is_not_paced proves the receiver
+      grants the unpaced reopen once after an epoch step and not again until an
+      acknowledgement travels on a stream. The tail-rest check is now exact: a tail reader on
+      the running primary waits for the hold receipt recording the follower's acknowledgement
+      of a probe, samples the tail, and finds it unchanged after the rest window. The new tests
+      wait on hooks (a server-side acknowledgement hook on the real TLS source, recorded
+      acknowledgement notifications) instead of sleep polling. take_acknowledgements is a
+      required trait method. The optional schedule test for the vote re-check under the report
+      lock was not added.
     decisions_taken:
     - The request is ReplicationStreamRequest, a oneof of the unchanged StreamChangelogRequest
       open and ReplicationAcknowledgement, after the ApplicationSessionRequest precedent, within
@@ -42827,3 +42847,11 @@ work_packages:
       files, outside allowed_paths, carry the acknowledgement half through the verified peer
       and move the wire tests to the bidirectional request (internal tier, noted by
       check-allowed-paths).
+    - An end that owes an acknowledging reopen is reopened by the worker without retry
+      pacing once; a repeat with no acknowledgement carried on a stream in between is paced,
+      so a source that never carries acknowledgements cannot make the worker spin.
+    - Each acknowledgement turn checks lifecycle admission first and closes the stream
+      Unavailable once replication is no longer admitted, as an acknowledging open would be
+      refused.
+    - ReplicationItemSource::take_acknowledgements has no default, so a wrapper must decide
+      whether it forwards its inner stream's half.
