@@ -99,6 +99,47 @@ value's hash), which selects the sibling store decision 10 already names.
    suffix truncation after its receipt." The annex changes as its separate
    commit states; ADR-0387's body is unchanged.
 
+### Amendment 1: a control-plane registration is authorized by the designation, not a capability (proposed 2026-11-30)
+
+Decision 4 registers members through `RegisterFollower` under the
+`riffdb-control-plane` principal. That operation is authorized twice against
+the caller's stored capability: by policy when the request is admitted, and
+again inside the commit coordinator (`replication_administration.rs:99-141`).
+The service principal holds no stored capability, and must not: a stored
+capability is a grant that can be minted, exported or claimed. ADR-0405's own
+promotion path does not use a capability either. It builds the principal
+inside the server and is fenced by the committed designation (decision 5
+there). This amendment gives registration the same shape, as etcd and Raft
+implementations do for internal membership bookkeeping, which never passes
+through client authorization.
+
+1. **A separate commit intent.** The new primary commits each registration as
+   a control-plane registration intent of the commit coordinator. It is not a
+   `RegisterFollower` request: no policy or capability check runs, and no
+   request path, configuration value, CLI command or public RPC can construct
+   it. Only the server's control-plane host builds it, as it builds the
+   ADR-0405 promotion.
+2. **Authorized by consensus state.** The coordinator commits the intent only
+   when all of these hold, all read under the report lock in the same
+   transaction: the node's latest applied designation names this node at the
+   store's current epoch; the node's vote maps to that epoch; and the hold
+   being registered belongs to a member or learner the applied membership
+   records. Anything else is refused as `control_registration_refused`, and
+   nothing is written.
+3. **The same record and audit.** It writes the same registration row and hold
+   as `RegisterFollower`, with the hold at the anchor. It writes one audit
+   record with actor kind `Service`, principal `riffdb-control-plane`, ingress
+   `ControlPlane` and the designation's epoch. It is idempotent by hold id.
+   Operator `RegisterFollower` and its authorization are unchanged.
+4. **Proof.** These tests run against real daemons:
+   - after a failover, every member has exactly one audited control-plane
+     registration before the first application write;
+   - a repeated registration writes nothing;
+   - after the vote moves above the designation's epoch, a registration is
+     refused, and so is one for a hold the membership does not record.
+   A compile-fail or architecture test shows the intent is unreachable from
+   `riffdb-service`'s request handlers and from configuration.
+
 ## Options considered
 
 1. **Rebuild every member, even one at the predecessor tail:** simpler, but a
