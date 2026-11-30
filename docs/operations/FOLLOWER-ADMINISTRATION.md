@@ -170,6 +170,28 @@ quorum is back.
 
 - **Quorum Commit Durability (`commit_acknowledgement = "quorum"`):** The primary commits locally to the authoritative journal and holds external command outcome release until `quorum_ack_followers` distinct registered followers durably acknowledge the committed sequence. If the quorum barrier times out (`quorum_ack_timeout_ms`), `riffdbd` returns `OutcomeUnknown` so idempotent retry resolves the outcome safely.
 
+- **How followers acknowledge (ADR-0413):** A follower acknowledges on the
+  replication stream it already has open. After it makes a frame durable, it
+  acknowledges the latest durable point once 32 frames are waiting or the
+  stream has been quiet for 20 ms, whatever the frame holds: application
+  writes, administrative audit only, or the primary's own hold receipts. It
+  does not reopen the stream to acknowledge, so one stream establishment (one
+  `StreamChangelog` Started/Succeeded audit pair) carries every
+  acknowledgement for the stream's life, and an answer whose only durable
+  effect is audit is released like any other. A follower whose persisted
+  vote is above the stream's epoch sends no acknowledgement. Every open also
+  acknowledges the follower's durable position, as before.
+
+  On the wire, `ReplicationService/StreamChangelog` is bidirectional. The
+  first request is the `StreamChangelogRequest` open; each later request is a
+  `ReplicationAcknowledgement` naming one point. The primary applies at most
+  one at a time and coalesces the rest into the latest, checks the replication
+  permission again before each, and accepts them only on `Follower` and
+  `Attach` streams. An acknowledgement on a tail, bootstrap or fence-evidence
+  stream, or of a point the open's checks refuse (foreign lineage, stale
+  epoch, unknown position), closes the stream with that typed refusal.
+  Followers and primaries must run the same release.
+
 Fencing requires the distinct global, all-partition
 `fence_replication_primary` permission and a currently attached registration.
 It drains admitted commands, permanently refuses subsequent authoritative

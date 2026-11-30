@@ -445,7 +445,13 @@ impl tonic::codec::Encoder for UncheckedRequestEncoder {
             item.encode(destination)
                 .map_err(|_| tonic::Status::internal("test request encoding failed"))
         }
-        unchecked_encode(item, destination)
+        // The bidirectional stream's first request carries the open (ADR-0413).
+        unchecked_encode(
+            v1::ReplicationStreamRequest {
+                request: Some(v1::replication_stream_request::Request::Open(item)),
+            },
+            destination,
+        )
     }
 }
 impl tonic::codec::Decoder for ResponseDecoder {
@@ -557,7 +563,7 @@ async fn replication_cleartext_listener_refuses_before_authentication_even_with_
         .metadata_mut()
         .insert("x-forwarded-proto", "https".parse().unwrap());
     assert_eq!(
-        bounded(client.stream_changelog(request))
+        bounded(client.stream_changelog(riffdb_proto::replication_open_only(request)))
             .await
             .unwrap_err()
             .code(),
@@ -575,10 +581,11 @@ async fn replication_tls_binds_handshake_and_withholds_bytes_after_revocation_or
         let mut harness = Harness::new();
         let (_scope, mut transport, channel) = tls(&harness.application).await;
         let mut client = ReplicationServiceClient::new(channel);
-        let mut stream = bounded(client.stream_changelog(request()))
-            .await
-            .unwrap()
-            .into_inner();
+        let mut stream =
+            bounded(client.stream_changelog(riffdb_proto::replication_open_only(request())))
+                .await
+                .unwrap()
+                .into_inner();
         bounded(harness.entered.recv()).await.unwrap();
         let observed = harness.source.requests.lock().unwrap()[0].clone();
         assert_eq!(observed.database_id, database_id());
@@ -761,7 +768,7 @@ async fn replication_tls_rejects_bad_credentials_and_preserves_typed_terminal_re
     let mut missing = request();
     missing.metadata_mut().remove("authorization");
     assert_eq!(
-        bounded(client.stream_changelog(missing))
+        bounded(client.stream_changelog(riffdb_proto::replication_open_only(missing)))
             .await
             .unwrap_err()
             .code(),
@@ -773,7 +780,7 @@ async fn replication_tls_rejects_bad_credentials_and_preserves_typed_terminal_re
         tonic::metadata::MetadataValue::from_bytes(b"bootstrap"),
     );
     assert_eq!(
-        bounded(client.stream_changelog(bootstrap))
+        bounded(client.stream_changelog(riffdb_proto::replication_open_only(bootstrap)))
             .await
             .unwrap_err()
             .code(),
@@ -787,7 +794,7 @@ async fn replication_tls_rejects_bad_credentials_and_preserves_typed_terminal_re
             .unwrap(),
     );
     assert_eq!(
-        bounded(client.stream_changelog(invalid))
+        bounded(client.stream_changelog(riffdb_proto::replication_open_only(invalid)))
             .await
             .unwrap_err()
             .code(),
@@ -808,10 +815,11 @@ async fn replication_tls_rejects_bad_credentials_and_preserves_typed_terminal_re
         (S::Unavailable, R::Unavailable),
     ] {
         *harness.source.refusal.lock().unwrap() = Some(ReplicationFailure::Source(source));
-        let mut stream = bounded(client.stream_changelog(request()))
-            .await
-            .unwrap()
-            .into_inner();
+        let mut stream =
+            bounded(client.stream_changelog(riffdb_proto::replication_open_only(request())))
+                .await
+                .unwrap()
+                .into_inner();
         assert_eq!(
             bounded(stream.message()).await.unwrap().unwrap().item,
             Some(v1::stream_changelog_response::Item::Refusal(
@@ -829,7 +837,7 @@ async fn replication_tls_cancelled_client_releases_its_pending_source() {
     let mut harness = Harness::new();
     let (_scope, mut transport, channel) = tls(&harness.application).await;
     let mut client = ReplicationServiceClient::new(channel);
-    let stream = bounded(client.stream_changelog(request()))
+    let stream = bounded(client.stream_changelog(riffdb_proto::replication_open_only(request())))
         .await
         .unwrap()
         .into_inner();
@@ -865,10 +873,12 @@ async fn replication_tls_bootstrap_maps_resume_and_withholds_manifest_or_page_af
         let mut harness = Harness::new();
         let (_scope, mut transport, channel) = tls(&harness.application).await;
         let mut client = ReplicationServiceClient::new(channel);
-        let mut stream = bounded(client.stream_changelog(bootstrap_wire_request(withhold_page)))
-            .await
-            .unwrap()
-            .into_inner();
+        let mut stream = bounded(client.stream_changelog(riffdb_proto::replication_open_only(
+            bootstrap_wire_request(withhold_page),
+        )))
+        .await
+        .unwrap()
+        .into_inner();
         bounded(harness.entered.recv()).await.unwrap();
         let observed = harness.source.requests.lock().unwrap()[0].clone();
         assert_eq!(observed.after_sequence, 0);
@@ -912,16 +922,63 @@ async fn replication_tls_bootstrap_maps_resume_and_withholds_manifest_or_page_af
     }
 }
 
+/// ADR-0413 decision 2: acknowledgements are accepted only on `Follower` and
+/// `Attach` streams. One sent on a tail stream closes it with the typed
+/// invalid-position refusal and nothing reaches the source.
+// req: REP-003, REP-006
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replication_tls_refuses_an_acknowledgement_on_a_tail_stream() {
+    let mut harness = Harness::new();
+    let (_scope, mut transport, channel) = tls(&harness.application).await;
+    let mut client = ReplicationServiceClient::new(channel);
+    let (send, requests) = mpsc::channel(2);
+    let (metadata, extensions, open) = request().into_parts();
+    send.try_send(v1::ReplicationStreamRequest {
+        request: Some(v1::replication_stream_request::Request::Open(open.clone())),
+    })
+    .unwrap();
+    let mut stream = bounded(client.stream_changelog(Request::from_parts(
+        metadata,
+        extensions,
+        tokio_stream::wrappers::ReceiverStream::new(requests),
+    )))
+    .await
+    .unwrap()
+    .into_inner();
+    bounded(harness.entered.recv()).await.unwrap();
+    send.try_send(v1::ReplicationStreamRequest {
+        request: Some(v1::replication_stream_request::Request::Acknowledgement(
+            v1::ReplicationAcknowledgement {
+                acknowledged: open.after.clone(),
+            },
+        )),
+    })
+    .unwrap();
+    assert_eq!(
+        bounded(stream.message()).await.unwrap().unwrap().item,
+        Some(v1::stream_changelog_response::Item::Refusal(
+            v1::ReplicationRefusal::InvalidPosition as i32
+        ))
+    );
+    assert!(bounded(stream.message()).await.unwrap().is_none());
+    assert_eq!(harness.source.requests.lock().unwrap().len(), 1);
+    drop(send);
+    drop(client);
+    bounded(transport.drain_after_signal()).await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn replication_tls_delivers_the_full_bootstrap_page_ceiling_then_ends_without_tail() {
     let mut harness = Harness::new();
     let (_scope, mut transport, channel) = tls(&harness.application).await;
     let mut client =
         ReplicationServiceClient::new(channel).max_decoding_message_size(32 * 1024 * 1024 + 1024);
-    let mut stream = bounded(client.stream_changelog(bootstrap_wire_request(false)))
-        .await
-        .unwrap()
-        .into_inner();
+    let mut stream = bounded(client.stream_changelog(riffdb_proto::replication_open_only(
+        bootstrap_wire_request(false),
+    )))
+    .await
+    .unwrap()
+    .into_inner();
     bounded(harness.entered.recv()).await.unwrap();
     harness
         .frames
@@ -966,7 +1023,7 @@ async fn replication_tls_attachment_keeps_exact_acknowledgement_and_manifest_in_
         manifest: checked_manifest::bytes(),
         acknowledged: message.after.take(),
     });
-    let mut stream = bounded(client.stream_changelog(request))
+    let mut stream = bounded(client.stream_changelog(riffdb_proto::replication_open_only(request)))
         .await
         .unwrap()
         .into_inner();

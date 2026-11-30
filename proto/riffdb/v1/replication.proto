@@ -74,6 +74,24 @@ message StreamChangelogRequest {
   reserved "max_catalog_version";
 }
 
+// A follower's acknowledgement of one durable point on the stream's lineage,
+// for the hold the stream opened with (ADR-0413). It covers every frame up to
+// that point, re-establishes nothing and is never audited.
+message ReplicationAcknowledgement {
+  ReplicationPosition acknowledged = 1;
+}
+
+// One request of the bidirectional replication stream. The first is exactly
+// one `open`; every later one is an `acknowledgement`, accepted only on the
+// Follower and Attach phases. Any other later request closes the stream with
+// a typed refusal.
+message ReplicationStreamRequest {
+  oneof request {
+    StreamChangelogRequest open = 1;
+    ReplicationAcknowledgement acknowledgement = 2;
+  }
+}
+
 enum ReplicationRefusal {
   REPLICATION_REFUSAL_UNSPECIFIED = 0;
   REPLICATION_REFUSAL_FOREIGN_LINEAGE = 1;

@@ -85,6 +85,22 @@ pub mod generated {
     include!(concat!(env!("OUT_DIR"), "/riffdb.v1.rs"));
 }
 
+/// Lifts one replication open into the bidirectional `StreamChangelog`
+/// request, with no acknowledgement after it (ADR-0413): a tail reader's
+/// request half closes once the open is sent, and its frames still flow.
+#[cfg(feature = "client")]
+pub fn replication_open_only(
+    request: tonic::Request<v1::StreamChangelogRequest>,
+) -> tonic::Request<
+    impl tonic::codegen::tokio_stream::Stream<Item = v1::ReplicationStreamRequest> + Send + 'static,
+> {
+    request.map(|open| {
+        tonic::codegen::tokio_stream::once(v1::ReplicationStreamRequest {
+            request: Some(v1::replication_stream_request::Request::Open(open)),
+        })
+    })
+}
+
 /// Generated client-only Tonic bindings for `riffdb.app.v1`.
 #[cfg(feature = "client")]
 #[allow(missing_docs, clippy::large_enum_variant)]

@@ -79,7 +79,11 @@ async fn stream_establishment_and_denial_audit_survive_source_kill_in_both_profi
         let mut replication = ReplicationServiceClient::new(fixture.channel("primary").await);
         tokio::time::timeout(Duration::from_secs(30), async {
             let mut denied = replication
-                .stream_changelog(request(160, &admin_token, history))
+                .stream_changelog(riffdb_proto::replication_open_only(request(
+                    160,
+                    &admin_token,
+                    history,
+                )))
                 .await
                 .unwrap()
                 .into_inner();
@@ -91,7 +95,9 @@ async fn stream_establishment_and_denial_audit_survive_source_kill_in_both_profi
             );
             assert!(denied.message().await.unwrap().is_none());
             let mut stream = replication
-                .stream_changelog(request(161, &token, history))
+                .stream_changelog(riffdb_proto::replication_open_only(request(
+                    161, &token, history,
+                )))
                 .await
                 .unwrap()
                 .into_inner();

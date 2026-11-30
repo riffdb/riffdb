@@ -51,8 +51,20 @@ impl ReplicationService for Relay {
     type StreamChangelogStream = ReceiverStream<Result<v1::StreamChangelogResponse, Status>>;
     async fn stream_changelog(
         &self,
-        request: Request<v1::StreamChangelogRequest>,
+        request: Request<tonic::Streaming<v1::ReplicationStreamRequest>>,
     ) -> Result<Response<Self::StreamChangelogStream>, Status> {
+        // The bidirectional stream (ADR-0413): the open first, then the
+        // follower's acknowledgements, all relayed upstream unchanged.
+        let (metadata, extensions, mut inbound) = request.into_parts();
+        let first = inbound
+            .message()
+            .await?
+            .ok_or_else(|| Status::invalid_argument("test relay needs an open"))?;
+        let Some(v1::replication_stream_request::Request::Open(open)) = first.request.clone()
+        else {
+            return Err(Status::invalid_argument("test relay needs an open"));
+        };
+        let request = Request::from_parts(metadata, extensions, open);
         let attachment = request.get_ref().attachment.is_some();
         if let Some((expected, require_attachment, observed)) =
             self.control.lock().unwrap().resume.take()
@@ -103,18 +115,34 @@ impl ReplicationService for Relay {
                 .await
                 .map_err(|_| Status::cancelled("test attachment interrupted"))?;
         }
+        let (metadata, extensions, _) = request.into_parts();
+        let (forward, forwarded) = mpsc::channel(1);
+        let _ = forward.try_send(first);
+        let relay_requests = tokio::spawn(async move {
+            while let Ok(Some(message)) = inbound.message().await {
+                if forward.send(message).await.is_err() {
+                    break;
+                }
+            }
+        });
         let mut upstream = self
             .upstream
             .clone()
-            .stream_changelog(request)
+            .stream_changelog(Request::from_parts(
+                metadata,
+                extensions,
+                ReceiverStream::new(forwarded),
+            ))
             .await?
             .into_inner();
         let (send, receive) = mpsc::channel(1);
         let control = self.control.clone();
         let mut jobs = self.jobs.lock().unwrap();
-        if jobs.len() == 512 {
+        if jobs.len() >= 512 {
+            relay_requests.abort();
             return Err(Status::resource_exhausted("test relay stream bound"));
         }
+        jobs.push(relay_requests);
         jobs.push(tokio::spawn(async move {
             loop {
                 let item = tokio::select! {
@@ -413,7 +441,7 @@ pub(super) async fn assert_foreign_tail_refused(
     credential.set_sensitive(true);
     request.metadata_mut().insert("authorization", credential);
     tokio::time::timeout(TIMEOUT, async {
-        let mut response = ReplicationServiceClient::new(channel).stream_changelog(request).await.unwrap().into_inner();
+        let mut response = ReplicationServiceClient::new(channel).stream_changelog(riffdb_proto::replication_open_only(request)).await.unwrap().into_inner();
         assert!(matches!(response.message().await.unwrap().unwrap().item,
             Some(v1::stream_changelog_response::Item::Refusal(value)) if value == v1::ReplicationRefusal::ForeignLineage as i32));
         assert!(response.message().await.unwrap().is_none());

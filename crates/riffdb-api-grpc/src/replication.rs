@@ -31,14 +31,10 @@ impl ReplicationService for GrpcApplication {
 
     async fn stream_changelog(
         &self,
-        request: Request<v1::StreamChangelogRequest>,
+        request: Request<tonic::Streaming<v1::ReplicationStreamRequest>>,
     ) -> Result<Response<Self::StreamChangelogStream>, Status> {
-        if !self.replication_confidential {
-            return Err(Status::permission_denied(
-                "replication requires a confidential connection",
-            ));
-        }
-        let (metadata, _, message) = split_request(request);
+        self.refuse_unconfidential_replication()?;
+        let (metadata, _, mut inbound) = split_request(request);
         let lifecycle = self.select_lifecycle(&metadata)?;
         let service = lifecycle
             .admit_replication()
@@ -47,8 +43,19 @@ impl ReplicationService for GrpcApplication {
         // ADR-0391 decisions 1 and 4: authenticate and admit first, then
         // reject a structurally invalid request with the one fixed error.
         let (principal, deadline) = self.pre_authenticate_security(&metadata, &security)?;
-        riffdb_proto::validate_public_message(&message)
+        // ADR-0413 decision 2: the first request is exactly one open.
+        let first =
+            tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), inbound.message())
+                .await
+                .map_err(|_| crate::error::structural_validation_status())??
+                // The checked codec's own status, as for any other request: an
+                // oversized first request is `OutOfRange`.
+                .ok_or_else(crate::error::structural_validation_status)?;
+        riffdb_proto::validate_public_message(&first)
             .map_err(|_| crate::error::structural_validation_status())?;
+        let Some(v1::replication_stream_request::Request::Open(message)) = first.request else {
+            return Err(crate::error::structural_validation_status());
+        };
         let request_id = riffdb_types::RequestId::from_bytes(
             message
                 .request_id
@@ -64,7 +71,7 @@ impl ReplicationService for GrpcApplication {
             Ok(handshake) => handshake,
             Err(error) => return Ok(Response::new(terminal(error))),
         };
-        let subscription =
+        let mut subscription =
             match tokio::time::timeout_at(deadline, service.stream_changelog(context, handshake))
                 .await
             {
@@ -72,10 +79,37 @@ impl ReplicationService for GrpcApplication {
                 Ok(Err(error)) => return Ok(Response::new(terminal(error))),
                 Err(_) => return Ok(Response::new(terminal(ReplicationFailure::Unavailable))),
             };
+        // ADR-0413 decision 2: later requests are acknowledgements, applied
+        // one at a time beside the frame pull. A refusal closes the stream.
+        let (refused, refusals) = tokio::sync::oneshot::channel();
+        // The request half stays read for the stream's life: dropping it
+        // would cancel the whole call.
+        let acknowledgements = AbortOnDrop(
+            tokio::spawn(apply_acknowledgements(
+                inbound,
+                subscription.take_acknowledgements(),
+                refused,
+            ))
+            .abort_handle(),
+        );
         let stream = futures_util::stream::unfold(
-            Some((subscription, lifecycle, service, cancellation)),
+            Some((
+                subscription,
+                lifecycle,
+                service,
+                cancellation,
+                Some(refusals),
+                acknowledgements,
+            )),
             move |state| async move {
-                let (mut subscription, lifecycle, service, cancellation) = state?;
+                let (
+                    mut subscription,
+                    lifecycle,
+                    service,
+                    cancellation,
+                    mut refusals,
+                    acknowledgements,
+                ) = state?;
                 let admitted = || {
                     lifecycle
                         .admit_replication()
@@ -84,16 +118,40 @@ impl ReplicationService for GrpcApplication {
                 if !admitted() {
                     return Some((Ok(refusal(ReplicationFailure::Unavailable)), None));
                 }
-                let next = tokio::time::timeout_at(deadline, subscription.next_item()).await;
+                // One pull per item, never restarted: only a refusal drops it.
+                let next = {
+                    let pull = tokio::time::timeout_at(deadline, subscription.next_item());
+                    tokio::pin!(pull);
+                    loop {
+                        match refusals.as_mut() {
+                            Some(refused) => tokio::select! {
+                                biased;
+                                error = refused => match error {
+                                    // The pending pull is dropped: this stream ends.
+                                    Ok(error) => return Some((Ok(refusal(error)), None)),
+                                    // The acknowledgement half ended without a refusal.
+                                    Err(_) => refusals = None,
+                                },
+                                next = &mut pull => break next,
+                            },
+                            None => break pull.await,
+                        }
+                    }
+                };
                 if !admitted() {
                     return Some((Ok(refusal(ReplicationFailure::Unavailable)), None));
                 }
+                let state = (
+                    subscription,
+                    lifecycle,
+                    service,
+                    cancellation,
+                    refusals,
+                    acknowledgements,
+                );
                 match next {
                     Ok(Ok(Some(frame))) => match encode_item(frame) {
-                        Ok(item) => Some((
-                            Ok(item),
-                            Some((subscription, lifecycle, service, cancellation)),
-                        )),
+                        Ok(item) => Some((Ok(item), Some(state))),
                         Err(error) => Some((Ok(refusal(error)), None)),
                     },
                     Ok(Ok(None)) => None,
@@ -104,6 +162,124 @@ impl ReplicationService for GrpcApplication {
         );
         Ok(Response::new(Box::pin(stream)))
     }
+}
+
+impl GrpcApplication {
+    /// Refuses replication on a connection that is not confidential, before
+    /// any credential is read.
+    pub(crate) fn refuse_unconfidential_replication(&self) -> Result<(), Status> {
+        if self.replication_confidential {
+            Ok(())
+        } else {
+            Err(Status::permission_denied(
+                "replication requires a confidential connection",
+            ))
+        }
+    }
+}
+
+/// Ends the acknowledgement task when the response stream ends.
+struct AbortOnDrop(tokio::task::AbortHandle);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+type AcknowledgementTurn = Pin<
+    Box<
+        dyn std::future::Future<
+                Output = (
+                    riffdb_service::ReplicationAcknowledgements,
+                    Result<(), ReplicationFailure>,
+                ),
+            > + Send,
+    >,
+>;
+
+/// Reads every later request as one acknowledgement. At most one is applied
+/// at a time; those that arrive meanwhile coalesce into the latest, which the
+/// next turn applies (ADR-0413 decision 2). A client that half-closes only
+/// stops acknowledging. Any refusal is sent once and ends this task. A
+/// stream with no acknowledgement half (a bootstrap or fence-evidence
+/// stream) refuses any acknowledgement as an invalid position.
+async fn apply_acknowledgements(
+    mut inbound: tonic::Streaming<v1::ReplicationStreamRequest>,
+    half: Option<riffdb_service::ReplicationAcknowledgements>,
+    refused: tokio::sync::oneshot::Sender<ReplicationFailure>,
+) {
+    let accepts = half.is_some();
+    let mut idle = half;
+    let mut turn: Option<AcknowledgementTurn> = None;
+    let mut pending = None;
+    let mut reading = true;
+    loop {
+        if pending.is_some() && !accepts {
+            let _ = refused.send(ReplicationFailure::Source(
+                ReplicationStreamErrorV3::InvalidPosition,
+            ));
+            return;
+        }
+        if turn.is_none()
+            && let Some(point) = pending.take()
+            && let Some(half) = idle.take()
+        {
+            turn = Some(Box::pin(half.acknowledge_owned(point)));
+        }
+        if !reading && turn.is_none() {
+            return;
+        }
+        tokio::select! {
+            message = inbound.message(), if reading => match message {
+                Ok(Some(message)) => match acknowledgement(&message) {
+                    Ok(point) => pending = Some(point),
+                    Err(error) => {
+                        let _ = refused.send(error);
+                        return;
+                    }
+                },
+                Ok(None) => reading = false,
+                Err(_) => {
+                    let _ = refused.send(ReplicationFailure::Unavailable);
+                    return;
+                }
+            },
+            completed = async {
+                match turn.as_mut() {
+                    Some(turn) => turn.await,
+                    None => std::future::pending().await,
+                }
+            }, if turn.is_some() => {
+                turn = None;
+                let (half, result) = completed;
+                if let Err(error) = result {
+                    let _ = refused.send(error);
+                    return;
+                }
+                idle = Some(half);
+            },
+        }
+    }
+}
+
+/// Decodes one later request. Only an acknowledgement is accepted.
+fn acknowledgement(
+    message: &v1::ReplicationStreamRequest,
+) -> Result<riffdb_service::ChangelogHistoryPointV3, ReplicationFailure> {
+    let invalid = || ReplicationFailure::Source(ReplicationStreamErrorV3::InvalidPosition);
+    riffdb_proto::validate_public_message(message).map_err(|_| invalid())?;
+    let Some(v1::replication_stream_request::Request::Acknowledgement(acknowledgement)) =
+        &message.request
+    else {
+        return Err(invalid());
+    };
+    let (sequence, hash, frontier) =
+        position_fields(acknowledgement.acknowledged.clone().ok_or_else(invalid)?)?;
+    Ok(riffdb_service::ChangelogHistoryPointV3::new(
+        riffdb_auth::ChangelogTransactionSequence::new(sequence).ok_or_else(invalid)?,
+        hash,
+        frontier,
+    ))
 }
 
 fn handshake(

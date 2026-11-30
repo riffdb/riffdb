@@ -62,6 +62,12 @@ struct FiniteStream {
     remaining: bool,
 }
 impl ReplicationItemSource for FiniteStream {
+    fn take_acknowledgements(
+        &mut self,
+    ) -> Option<Box<dyn riffdb_service::ReplicationAcknowledgementSink>> {
+        self.source.take_acknowledgements()
+    }
+
     fn next_item(&mut self) -> ReplicationFuture<'_, Option<ReplicationItem>> {
         Box::pin(async move {
             if !std::mem::take(&mut self.remaining) {
@@ -192,10 +198,12 @@ async fn continuous_receiver_attaches_after_local_ack_and_reconnects_without_idl
             requests[0].after_sequence,
             fixture.manifest.fence().history().tail().sequence().get()
         );
+        // Every later open acknowledges the durable position (ADR-0413
+        // decision 2); re-acknowledging it writes nothing.
         assert!(
             requests[1..]
                 .iter()
-                .all(|r| matches!(r.phase, ReplicationPhase::Tail)
+                .all(|r| matches!(r.phase, ReplicationPhase::Follower { .. })
                     && r.after_sequence <= applied.sequence().get())
         );
     }
@@ -661,8 +669,8 @@ async fn continuous_receiver_cancelled_blocking_apply_retains_the_sole_writer_un
             .unwrap(),
         applied
     );
+    // Every open acknowledges the durable position (ADR-0413 decision 2).
     assert!(recovered.attachment.is_none());
-    assert!(recovered.report_pending);
     recovered.close().await.unwrap();
 }
 

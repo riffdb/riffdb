@@ -18,6 +18,8 @@
 //! a timer.
 // req: REP-003, CPC-021, CPC-022, CPC-023
 
+#[path = "replication_control_plane/acknowledgement.rs"]
+mod acknowledgement;
 #[path = "replication_control_plane/failover.rs"]
 mod failover;
 #[path = "replication_control_plane/fences.rs"]

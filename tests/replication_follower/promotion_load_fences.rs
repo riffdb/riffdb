@@ -114,7 +114,7 @@ pub(super) async fn assert_old_stream_refused(
     request.metadata_mut().insert("authorization", credential);
     let channel = fixture.channel("follower").await;
     tokio::time::timeout(Duration::from_secs(30), async {
-        let mut stream = ReplicationServiceClient::new(channel).stream_changelog(request).await.unwrap().into_inner();
+        let mut stream = ReplicationServiceClient::new(channel).stream_changelog(riffdb_proto::replication_open_only(request)).await.unwrap().into_inner();
         assert!(matches!(stream.message().await.unwrap().unwrap().item,
             Some(v1::stream_changelog_response::Item::Refusal(value)) if value == v1::ReplicationRefusal::ForeignLineage as i32));
         assert!(stream.message().await.unwrap().is_none());

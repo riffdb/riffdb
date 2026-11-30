@@ -14,7 +14,8 @@ import "riffdb/v1/query.proto";
 import "riffdb/v1/replication.proto";
 
 service ReplicationService {
-  rpc StreamChangelog(StreamChangelogRequest) returns (stream StreamChangelogResponse);
+  // Bidirectional (ADR-0413): the first request opens, later ones acknowledge.
+  rpc StreamChangelog(stream ReplicationStreamRequest) returns (stream StreamChangelogResponse);
 }
 
 service ContractService {

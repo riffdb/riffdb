@@ -169,7 +169,27 @@ pub trait ReplicationSourcePort: Send + Sync {
 /// blocking work retains its capacity until completion.
 pub trait ReplicationItemSource: Send {
     /// Returns one whole item, or the end of this bounded connection lifetime.
+    /// Dropping a pending call while it waits for the next item keeps the
+    /// stream; dropping it during a bounded read may end it as unavailable.
     fn next_item(&mut self) -> ReplicationFuture<'_, Option<ReplicationItem>>;
+
+    /// Takes this stream's acknowledgement half (ADR-0413 decision 2). Only a
+    /// stream opened on the `Follower` or `Attach` phase has one, and it can
+    /// acknowledge only the hold and lineage the stream opened with. `None`
+    /// means acknowledgements cannot be carried on this stream.
+    fn take_acknowledgements(&mut self) -> Option<Box<dyn ReplicationAcknowledgementSink>> {
+        None
+    }
+}
+
+/// The follower-to-source half of one open stream (ADR-0413 decision 2).
+/// Each call names one durable point on the stream's lineage and covers every
+/// frame up to it. It never re-establishes the stream and appends no audit.
+pub trait ReplicationAcknowledgementSink: Send {
+    /// Applies, or hands off for application, one acknowledgement. A refusal
+    /// is the typed outcome an acknowledging open with that point receives,
+    /// and closes the stream.
+    fn acknowledge(&mut self, point: ChangelogHistoryPointV3) -> ReplicationFuture<'_, ()>;
 }
 
 /// Administrative application surface shared by transport adapters.
@@ -246,11 +266,105 @@ impl ReplicationApplication for ReplicationService {
 /// capability state after framing and any wait. Failure permanently closes it.
 pub struct ReplicationSubscription {
     service: Arc<RiffDbServiceInner>,
-    context: RequestContext,
+    context: Arc<RequestContext>,
     database_id: DatabaseId,
     source: Option<ItemCustody>,
     emission: Emission,
     finished: bool,
+    acknowledgements: Option<ReplicationAcknowledgements>,
+}
+
+/// The acknowledgement half of one established stream (ADR-0413). Each
+/// acknowledgement passes the stream's fresh current-policy check first; a
+/// denial closes the stream with bounded telemetry and no audit row. Any
+/// refusal closes this half permanently; the transport then closes the
+/// stream with that typed refusal.
+pub struct ReplicationAcknowledgements {
+    service: Arc<RiffDbServiceInner>,
+    context: Arc<RequestContext>,
+    database_id: DatabaseId,
+    /// `None` when the source offers no acknowledgement half, or once closed.
+    sink: Option<Box<dyn ReplicationAcknowledgementSink>>,
+    /// Only the `Follower` and `Attach` phases accept acknowledgements.
+    accepts: bool,
+}
+
+impl ReplicationAcknowledgements {
+    /// Applies one acknowledgement. The caller keeps at most one in flight.
+    pub async fn acknowledge(
+        &mut self,
+        point: ChangelogHistoryPointV3,
+    ) -> Result<(), ReplicationFailure> {
+        if !self.accepts {
+            self.sink = None;
+            return Err(ReplicationFailure::Source(
+                ReplicationStreamErrorV3::InvalidPosition,
+            ));
+        }
+        let Some(mut sink) = self.sink.take() else {
+            return Err(ReplicationFailure::Unavailable);
+        };
+        let result = crate::catch_continuation_panic(async {
+            authorize_context(&self.service, &self.context, self.database_id)?;
+            if self.context.control().is_cancelled()
+                || self.context.control().is_deadline_exceeded()
+            {
+                return Err(ReplicationFailure::Unavailable);
+            }
+            crate::wait::wait_with_control(
+                self.context.control(),
+                self.service.providers.deadline_scheduler.as_ref(),
+                sink.acknowledge(point),
+            )
+            .await
+            .map_err(|_| ReplicationFailure::Unavailable)?
+        })
+        .await
+        .unwrap_or(Err(ReplicationFailure::Source(
+            ReplicationStreamErrorV3::CorruptHistory,
+        )));
+        match result {
+            Ok(()) => {
+                self.sink = Some(sink);
+                Ok(())
+            }
+            Err(error) => {
+                record_closure(&self.service, error);
+                Err(error)
+            }
+        }
+    }
+
+    /// Moves this half through one acknowledgement, for a transport that
+    /// keeps one in flight while it reads the next.
+    pub async fn acknowledge_owned(
+        mut self,
+        point: ChangelogHistoryPointV3,
+    ) -> (Self, Result<(), ReplicationFailure>) {
+        let result = self.acknowledge(point).await;
+        (self, result)
+    }
+}
+
+impl std::fmt::Debug for ReplicationAcknowledgements {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReplicationAcknowledgements([redacted])")
+    }
+}
+
+fn record_closure(service: &RiffDbServiceInner, error: ReplicationFailure) {
+    let event = match error {
+        ReplicationFailure::AuthorizationDenied => {
+            crate::ServiceTelemetryEvent::StreamClosedByPolicy
+        }
+        ReplicationFailure::Source(ReplicationStreamErrorV3::CorruptHistory) => {
+            crate::ServiceTelemetryEvent::InternalIntegrity {
+                operation: riffdb_types::ServiceOperationV1::StreamChangelog,
+            }
+        }
+        _ => crate::ServiceTelemetryEvent::CursorUnavailable,
+    };
+    service.providers.telemetry.record(event);
 }
 
 struct ItemCustody(Option<Box<dyn ReplicationItemSource>>);
@@ -310,6 +424,12 @@ impl Emission {
 }
 
 impl ReplicationSubscription {
+    /// Takes the stream's acknowledgement half once. On a phase other than
+    /// `Follower` or `Attach` the half refuses every acknowledgement.
+    pub fn take_acknowledgements(&mut self) -> Option<ReplicationAcknowledgements> {
+        self.acknowledgements.take()
+    }
+
     /// Pulls one item under fresh authority; emission never acknowledges remote
     /// durability or releases a source retention hold.
     pub async fn next_item(&mut self) -> Result<Option<ReplicationItem>, ReplicationFailure> {
@@ -363,19 +483,8 @@ impl ReplicationSubscription {
         if !self.finished {
             self.source = Some(source);
         }
-        if let Err(error) = &result {
-            let event = match error {
-                ReplicationFailure::AuthorizationDenied => {
-                    crate::ServiceTelemetryEvent::StreamClosedByPolicy
-                }
-                ReplicationFailure::Source(ReplicationStreamErrorV3::CorruptHistory) => {
-                    crate::ServiceTelemetryEvent::InternalIntegrity {
-                        operation: riffdb_types::ServiceOperationV1::StreamChangelog,
-                    }
-                }
-                _ => crate::ServiceTelemetryEvent::CursorUnavailable,
-            };
-            self.service.providers.telemetry.record(event);
+        if let Err(error) = result {
+            record_closure(&self.service, error);
         }
         result
     }

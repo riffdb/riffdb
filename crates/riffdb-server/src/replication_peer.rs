@@ -228,17 +228,26 @@ struct PeerItems {
     deadline: Instant,
 }
 impl ReplicationItemSource for PeerItems {
+    fn take_acknowledgements(
+        &mut self,
+    ) -> Option<Box<dyn riffdb_service::ReplicationAcknowledgementSink>> {
+        self.owner.as_mut()?.stream.take_acknowledgements()
+    }
+
     fn next_item(&mut self) -> ReplicationFuture<'_, Option<Item>> {
         Box::pin(async move {
-            let Some(mut owner) = self.owner.take() else {
+            // Cancel-safe while it waits: the owner stays in place until the
+            // wire stream answers, then is fused on every terminal outcome.
+            let Some(owner) = self.owner.as_mut() else {
                 return Ok(None);
             };
             if Instant::now() >= self.deadline {
+                self.owner = None;
                 return Err(unavailable());
             }
-            let item = tokio::time::timeout_at(self.deadline, owner.stream.next_item())
-                .await
-                .map_err(|_| unavailable())??;
+            let item = tokio::time::timeout_at(self.deadline, owner.stream.next_item()).await;
+            let owner = self.owner.take().ok_or_else(unavailable)?;
+            let item = item.map_err(|_| unavailable())??;
             if Instant::now() >= self.deadline {
                 return Err(unavailable());
             }

@@ -17,11 +17,11 @@ use riffdb_storage_api::{
 };
 pub use worker::RunningFollowerReceiver;
 
+/// At most this many durable frames wait for one acknowledgement.
 const REPORT_FRAMES: u8 = 32;
-/// How long a stream may stay quiet before a follower reopens it to
-/// acknowledge the durable appends it has not yet reported. Appends that
-/// arrive within it coalesce into one acknowledgement, and at most
-/// `REPORT_FRAMES` frames ever wait for one.
+/// How long a stream may stay quiet before a follower acknowledges, on that
+/// open stream, the durable frames it has not yet acknowledged. Frames that
+/// arrive within it coalesce into one acknowledgement (ADR-0413 decision 1).
 const ACKNOWLEDGEMENT_QUIET: Duration = Duration::from_millis(20);
 
 impl BootstrapReceiverBuildJob {
@@ -148,8 +148,6 @@ pub struct FollowerReceiver {
     /// acknowledged once received (ADR-0387 decision 6a).
     vote: Option<Arc<riffdb_commit::ControlVoteCell>>,
     attachment: Option<Manifest>,
-    report_pending: bool,
-    immediate_ack_flush: bool,
     projection: Option<FollowerProjectionTail>,
     reads: reads::Publication,
     startup: Option<crate::startup::FollowerStartupEvidence>,
@@ -167,9 +165,24 @@ pub struct FollowerReceiver {
 }
 struct TailStream {
     source: Box<dyn ReplicationItemSource>,
+    /// The acknowledgement half of a `Follower` or `Attach` stream.
+    acknowledgements: Option<Box<dyn riffdb_service::ReplicationAcknowledgementSink>>,
+    /// The lineage the stream's handshake bound; every acknowledgement on
+    /// it names a point of this lineage, under this epoch.
+    lineage: ChangelogLineageV3,
     deadline: Instant,
     claim_pending: bool,
+    /// Durable frames applied from this stream and not yet acknowledged.
     frames: u8,
+    /// The latest durable point not yet acknowledged on this stream.
+    owed: Option<Point>,
+}
+impl TailStream {
+    /// Records one durable frame applied from this stream.
+    fn applied(&mut self, point: Point) {
+        self.frames = self.frames.saturating_add(1).min(REPORT_FRAMES);
+        self.owed = Some(point);
+    }
 }
 /// Outcome of one stream open that kept the durable owner.
 enum Opened {
@@ -246,15 +259,9 @@ impl FollowerReceiver {
             hold_id,
             vote: None,
             attachment,
-            report_pending: true,
-            immediate_ack_flush: false,
             projection: Some(FollowerProjectionTail::default()),
             reads: reads::Publication::new(),
         }
-    }
-
-    pub(crate) fn take_immediate_ack_flush(&mut self) -> bool {
-        std::mem::take(&mut self.immediate_ack_flush)
     }
 
     /// Fences this receiver by the control plane's vote cell.
@@ -371,8 +378,8 @@ impl FollowerReceiver {
     /// Applies and locally acknowledges one exact successor, or returns `None`
     /// at a bounded connection end. The next step reconnects from local durable
     /// state. The peer must own verified confidential transport and credentials.
-    /// Reports are batched at 32 frames or EOF; control-only hold receipts never
-    /// create a new report by themselves, preventing idle acknowledgement churn.
+    /// Every durable frame, whatever its receipts, is acknowledged on the open
+    /// stream after at most 32 frames or 20 ms of quiet (ADR-0413).
     pub async fn advance(
         &mut self,
         peer: &dyn ReplicationSourcePort,
@@ -417,10 +424,6 @@ impl FollowerReceiver {
                 let frame = ChangelogFrameV3::decode(&pending_bytes).map_err(|_| corrupt())?;
                 let covered = Point::from_receipt(frame.receipts().last().ok_or_else(corrupt)?)
                     .map_err(|_| corrupt())?;
-                let meaningful = frame
-                    .receipts()
-                    .iter()
-                    .any(crate::replication_source::receipt_requires_tail_ack_flush);
                 let changes = projection.plan(&frame)?;
                 check_cancel(cancellation)?;
                 match online_migration.apply_frame_with_parallel_migration(
@@ -453,7 +456,7 @@ impl FollowerReceiver {
                         Ok((
                             applier,
                             (
-                                Some((applied, meaningful, swapped_generation, view, changed)),
+                                Some((applied, swapped_generation, view, changed)),
                                 None,
                                 projection,
                                 online_migration,
@@ -492,25 +495,18 @@ impl FollowerReceiver {
                 publication_attempt.complete();
                 return Ok(None);
             }
-            let (applied, meaningful, swapped_generation, view, changed) =
+            let (applied, swapped_generation, view, changed) =
                 completed.ok_or_else(|| storage(corrupt()))?;
             if let Some(mut stream) = stream {
                 if stream.claim_pending {
                     owner = retire_scratch(owner).await.map_err(storage)?;
                     self.attachment = None;
-                    self.report_pending = false;
                     stream.claim_pending = false;
                 }
-                self.report_pending |= meaningful;
-                stream.frames = stream.frames.saturating_add(1).min(REPORT_FRAMES);
-                if !swapped_generation
-                    && Instant::now() < stream.deadline
-                    && (!self.report_pending || stream.frames < REPORT_FRAMES)
-                {
+                stream.applied(applied);
+                if !swapped_generation && Instant::now() < stream.deadline {
                     self.stream = Some(stream);
                 }
-            } else {
-                self.report_pending |= meaningful;
             }
             let applied_lineage = view.history().lineage();
             self.reads.publish(view, &changed).map_err(storage)?;
@@ -554,28 +550,64 @@ impl FollowerReceiver {
             crate::follower_online_migration::FollowerOnlineMigrationTracker::has_pending_backfill,
         );
         let base_deadline = stream.deadline;
-        // A durable append this stream's open has not reported is owed an
-        // acknowledgement. Frames that arrive within the quiet window share
-        // one; a window with none flushes it by an acknowledging reopen.
-        // A member whose vote is above its applied epoch cannot acknowledge
-        // until it applies the step; its reopen would only tail again.
-        let acknowledgement_owed =
-            self.report_pending && !stream.claim_pending && self.vote_admits_lineage();
-        let item_deadline = if has_pending_backfill {
-            base_deadline.min(Instant::now() + Duration::from_millis(200))
-        } else if acknowledgement_owed {
-            base_deadline.min(Instant::now() + ACKNOWLEDGEMENT_QUIET)
-        } else {
-            base_deadline
-        };
-        let result = if Instant::now() >= item_deadline {
-            None
-        } else {
-            stop.network(async {
-                tokio::time::timeout_at(item_deadline, stream.source.next_item()).await
-            })
-            .await
-            .and_then(Result::ok)
+        let result = loop {
+            // ADR-0413 decision 1: at most 32 durable frames wait for one
+            // acknowledgement, sent on this open stream.
+            if stream.frames >= REPORT_FRAMES
+                && let Err(error) = self.acknowledge_on_stream(&mut stream, stop).await
+            {
+                return self.acknowledgement_failed(owner, error, publication_attempt);
+            }
+            // An owed acknowledgement waits only for the quiet window; the
+            // frames that arrive within it share it.
+            let acknowledgement_owed = self.acknowledgement_sendable(&stream);
+            let reopen_owed = self.stream_cannot_acknowledge(&stream);
+            let item_deadline = if has_pending_backfill {
+                base_deadline.min(Instant::now() + Duration::from_millis(200))
+            } else {
+                base_deadline
+            };
+            let item_deadline = if acknowledgement_owed || reopen_owed {
+                item_deadline.min(Instant::now() + ACKNOWLEDGEMENT_QUIET)
+            } else {
+                item_deadline
+            };
+            let received = if Instant::now() >= item_deadline {
+                Some(None)
+            } else {
+                // A pending pull dropped at its deadline keeps the stream.
+                stop.network(async {
+                    tokio::time::timeout_at(item_deadline, stream.source.next_item())
+                        .await
+                        .ok()
+                })
+                .await
+            };
+            match received {
+                Some(Some(result)) => break Some(result),
+                // Stopped: the owner returns; the stream closes.
+                None => break None,
+                Some(None) => {}
+            }
+            // The window ended quiet: acknowledge on the open stream, never
+            // by reopening it, and keep receiving.
+            if acknowledgement_owed {
+                if let Err(error) = self.acknowledge_on_stream(&mut stream, stop).await {
+                    return self.acknowledgement_failed(owner, error, publication_attempt);
+                }
+                if !has_pending_backfill && Instant::now() < base_deadline {
+                    continue;
+                }
+            } else if reopen_owed {
+                // A stream that cannot carry the owed acknowledgement (a
+                // tail-only stream, or one opened before an epoch step this
+                // follower applied since) ends once the vote admits it; the
+                // next open acknowledges the durable position.
+                self.owner = Some(owner);
+                publication_attempt.complete();
+                return Ok(None);
+            }
+            break None;
         };
         let Some(result) = result else {
             // If an online migration stage still has pending backfill batches,
@@ -612,10 +644,7 @@ impl FollowerReceiver {
                 // Only retain the open stream if `base_deadline` has not elapsed
                 // during the backfill slice; otherwise let the next iteration
                 // reconnect promptly so verified primary liveness refreshes (F-48).
-                // An owed acknowledgement is flushed by the reopen instead.
-                if acknowledgement_owed {
-                    self.immediate_ack_flush = true;
-                } else if Instant::now() < base_deadline && step_outcome.is_ok() {
+                if Instant::now() < base_deadline && step_outcome.is_ok() {
                     self.stream = Some(stream);
                 }
                 publication_attempt.complete();
@@ -623,9 +652,6 @@ impl FollowerReceiver {
             }
             // No storage work has started for this receive. Expiry closes only
             // the network stream; an uncertain claim remains pending for retry.
-            // A quiet stream owing an acknowledgement reopens at once to
-            // report the durable position.
-            self.immediate_ack_flush |= acknowledgement_owed;
             self.owner = Some(owner);
             publication_attempt.complete();
             return Ok(None);
@@ -658,12 +684,6 @@ impl FollowerReceiver {
             if stream.claim_pending {
                 owner = retire_scratch(owner).await.map_err(storage)?;
                 self.attachment = None;
-                self.report_pending = false;
-            } else if self.report_pending {
-                // Clean EOF from the source after emitting meaningful frames:
-                // reconnect immediately to report the durable ack rather than
-                // waiting the idle EOF retry interval.
-                self.immediate_ack_flush = true;
             }
             self.owner = Some(owner);
             publication_attempt.complete();
@@ -719,10 +739,6 @@ impl FollowerReceiver {
                 return Err(corrupt());
             }
             validate_source_head(source_head, previous_head, covered)?;
-            let meaningful = frame
-                .receipts()
-                .iter()
-                .any(crate::replication_source::receipt_requires_tail_ack_flush);
             let changes = projection.plan(&frame)?;
             check_cancel(cancellation)?;
             match online_migration.apply_frame_with_parallel_migration(
@@ -754,7 +770,7 @@ impl FollowerReceiver {
                     Ok((
                         applier,
                         (
-                            Some((applied, meaningful, swapped_generation, view, changed)),
+                            Some((applied, swapped_generation, view, changed)),
                             None,
                             projection,
                             online_migration,
@@ -808,20 +824,15 @@ impl FollowerReceiver {
             publication_attempt.complete();
             return Ok(None);
         }
-        let (applied, meaningful, swapped_generation, view, changed) =
+        let (applied, swapped_generation, view, changed) =
             completed.ok_or_else(|| storage(corrupt()))?;
         if stream.claim_pending {
             owner = retire_scratch(owner).await.map_err(storage)?;
             self.attachment = None;
-            self.report_pending = false;
             stream.claim_pending = false;
         }
-        self.report_pending |= meaningful;
-        stream.frames = stream.frames.saturating_add(1).min(REPORT_FRAMES);
-        if !swapped_generation
-            && Instant::now() < stream.deadline
-            && (!self.report_pending || stream.frames < REPORT_FRAMES)
-        {
+        stream.applied(applied);
+        if !swapped_generation && Instant::now() < stream.deadline {
             self.stream = Some(stream);
         }
         let applied_lineage = view.history().lineage();
@@ -831,6 +842,82 @@ impl FollowerReceiver {
         self.owner = Some(owner);
         publication_attempt.complete();
         Ok(Some(applied))
+    }
+
+    /// Whether `stream` owes an acknowledgement it can carry now: it has an
+    /// acknowledgement half, its handshake lineage is this follower's
+    /// applied lineage, and no persisted vote maps above that epoch.
+    fn acknowledgement_sendable(&self, stream: &TailStream) -> bool {
+        stream.owed.is_some()
+            && !stream.claim_pending
+            && stream.acknowledgements.is_some()
+            && stream.lineage == self.lineage
+            && self.vote_admits_lineage()
+    }
+
+    /// Whether `stream` owes an acknowledgement it can never carry, while
+    /// the vote would admit one on a stream opened now.
+    fn stream_cannot_acknowledge(&self, stream: &TailStream) -> bool {
+        stream.owed.is_some()
+            && !stream.claim_pending
+            && (stream.acknowledgements.is_none() || stream.lineage != self.lineage)
+            && self.vote_admits_lineage()
+    }
+
+    /// Sends the owed acknowledgement on the open stream. It is sent only
+    /// if, under the report lock that orders it against every frontier
+    /// report, no persisted vote maps above the stream's epoch (ADR-0387
+    /// decision 6a, as an acknowledging open is); otherwise it stays owed and
+    /// nothing is sent. A refusal closes the stream.
+    async fn acknowledge_on_stream(
+        &mut self,
+        stream: &mut TailStream,
+        stop: &mut worker::StopSignal,
+    ) -> Result<(), Failure> {
+        if !self.acknowledgement_sendable(stream) {
+            return Ok(());
+        }
+        let (Some(point), Some(acknowledgements)) = (stream.owed, stream.acknowledgements.as_mut())
+        else {
+            return Ok(());
+        };
+        let epoch = stream.lineage.leadership_epoch();
+        if let Some(vote) = &self.vote
+            && !vote.under_report_lock(|voted| voted.is_none_or(|voted| voted <= epoch))
+        {
+            return Ok(());
+        }
+        let deadline = stream.deadline;
+        match stop
+            .network(async {
+                tokio::time::timeout_at(deadline, acknowledgements.acknowledge(point)).await
+            })
+            .await
+        {
+            Some(Ok(Ok(()))) => {
+                stream.owed = None;
+                stream.frames = 0;
+                Ok(())
+            }
+            Some(Ok(Err(error))) => Err(error),
+            None | Some(Err(_)) => Err(Failure::Unavailable),
+        }
+    }
+
+    /// A refused or failed acknowledgement closes the stream. As for a
+    /// failed receive, the durable writer is kept for the transient class
+    /// and, under a control plane, for a stale-epoch refusal.
+    fn acknowledgement_failed(
+        &mut self,
+        owner: Custody<RedbFollowerApplier>,
+        error: Failure,
+        mut publication_attempt: reads::Attempt,
+    ) -> Result<Option<Point>, Failure> {
+        if transient(error) || self.behind_a_step(error) {
+            self.owner = Some(owner);
+            publication_attempt.complete();
+        }
+        Err(error)
     }
 
     /// Publishes the reads of a frame just made durable. Under a test's
@@ -907,17 +994,17 @@ impl FollowerReceiver {
         .map_err(storage)?;
         let (owner, (position, lineage)) = returned.separate();
         self.lineage = lineage;
+        // Every open acknowledges the durable position; later acknowledgements
+        // travel on the open stream (ADR-0413 decision 2).
         let phase = match self.attachment {
             Some(manifest) => ReplicationPhase::Attach {
                 manifest: manifest.encode().map_err(|_| storage(corrupt()))?,
             },
-            None if self.report_pending => ReplicationPhase::Follower {
+            None => ReplicationPhase::Follower {
                 hold_id: *self.hold_id.as_bytes(),
             },
-            None => ReplicationPhase::Tail,
         };
-        // Only an acknowledging open reports the durable position.
-        let mut reports_position = !matches!(phase, ReplicationPhase::Tail);
+        let mut reports_position = true;
         let mut request = ReplicationRequest {
             database_id: lineage.database_id(),
             history_incarnation: lineage.history_incarnation(),
@@ -962,11 +1049,18 @@ impl FollowerReceiver {
             .network(async { tokio::time::timeout_at(open_deadline, peer.open(request)).await })
             .await
         {
-            Some(Ok(Ok(source))) => Opened::Stream(TailStream {
+            Some(Ok(Ok(mut source))) => Opened::Stream(TailStream {
+                acknowledgements: if reports_position {
+                    source.take_acknowledgements()
+                } else {
+                    None
+                },
                 source,
+                lineage,
                 deadline: open_deadline,
-                claim_pending: self.report_pending && reports_position,
+                claim_pending: reports_position,
                 frames: 0,
+                owed: None,
             }),
             Some(Ok(Err(error))) => Opened::Failed(error),
             None | Some(Err(_)) => Opened::Idle,

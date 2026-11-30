@@ -21,6 +21,8 @@ const LIFETIME: Duration = Duration::from_secs(15 * 60);
 /// One source's fixed capacity for live source pins and open transfer files.
 /// Private scratch-directory inventory and durable hold budgets are separate
 /// requirements: dropping a job retains artifacts and never removes a hold.
+/// A clone shares the same capacity, acknowledgement turns and notifier.
+#[derive(Clone)]
 pub struct BootstrapSourceJobs {
     backend: SourceBackend,
     capacity: Arc<Semaphore>,

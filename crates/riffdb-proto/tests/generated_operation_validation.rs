@@ -180,13 +180,12 @@ fn generated_inventory_covers_every_registry_operation_in_tag_order() {
     assert_eq!(
         (stream.request, stream.response),
         (
-            "riffdb.v1.StreamChangelogRequest",
+            "riffdb.v1.ReplicationStreamRequest",
             "riffdb.v1.StreamChangelogResponse"
         )
     );
-    // The retired catalog negotiation fields are reserved (ADR-0384 decision
-    // 4, ADR-0399), so neither message carries them.
-    assert_eq!((stream.request_fields, stream.response_fields), (13, 6));
+    // ADR-0413: the bidirectional request is one open or one acknowledgement.
+    assert_eq!((stream.request_fields, stream.response_fields), (2, 6));
     assert_eq!(
         (stream.request_bytes, stream.response_bytes),
         (1024, 32 * 1024 * 1024 + 1024)

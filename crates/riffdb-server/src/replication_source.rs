@@ -57,36 +57,9 @@ fn read_frame_batch(
     }
     batch
 }
+// A stream ends only at its idle or lifetime limit, a failure or a refusal;
+// followers acknowledge on the open stream (ADR-0413 decision 3).
 const IDLE_LIMIT: Duration = Duration::from_secs(30);
-/// Short tail-idle window after emitting one or more non-hold frames on a
-/// stream so an attached follower flushes its durable ack promptly when
-/// traffic pauses at a non-multiple of `REPORT_FRAMES` (32), without
-/// disrupting 32-frame batching under active traffic or causing reconnect
-/// churn on idle streams (hold-only receipts never arm this timer).
-const EMITTED_TAIL_ACK_FLUSH_IDLE: Duration = Duration::from_millis(50);
-
-/// Returns `true` when `receipt` carries state beyond replication control/audit
-/// noise (`ReplicationSourceHold` or standalone `ServiceAudit` receipts), so
-/// emitting it should arm the short tail-ack flush window without creating a
-/// self-amplifying `StreamChangelog` audit reconnect loop.
-pub(crate) fn receipt_requires_tail_ack_flush(
-    receipt: &riffdb_storage_api::AuthoritativeTransactionV3,
-) -> bool {
-    use riffdb_storage_api::ChangelogAttributionV3 as A;
-    match receipt.attribution() {
-        A::ReplicationSourceHold | A::JournaledServiceAudit => false,
-        A::DirectApplicationOrServiceAuditGroup => {
-            receipt.binding().covered_frontier.application()
-                != receipt.binding().predecessor_frontier.application()
-        }
-        _ => true,
-    }
-}
-
-fn frame_has_meaningful_receipts(bytes: &[u8]) -> bool {
-    riffdb_storage_api::ChangelogFrameV3::decode(bytes)
-        .is_ok_and(|frame| frame.receipts().iter().any(receipt_requires_tail_ack_flush))
-}
 const LIFETIME_LIMIT: Duration = Duration::from_secs(15 * 60);
 
 async fn bounded_read<T: Send + 'static>(
@@ -260,6 +233,7 @@ impl ReplicationSourcePort for PublishedReplicationSource {
             .await
             .map_err(|_| ReplicationFailure::Unavailable)?
             .map_err(ReplicationFailure::Source)?;
+            let mut acknowledged_hold = None;
             if let riffdb_service::ReplicationPhase::Follower { hold_id } = request.phase {
                 let id = riffdb_storage_api::ReplicationSourceHoldIdV1::new(hold_id)
                     .ok_or_else(invalid)?;
@@ -267,6 +241,7 @@ impl ReplicationSourcePort for PublishedReplicationSource {
                     .acknowledge_follower(id, lineage, after, publications.clone())
                     .await
                     .map_err(bootstrap::storage_failure)?;
+                acknowledged_hold = Some(id);
             }
             if let riffdb_service::ReplicationPhase::Attach { manifest } = &request.phase {
                 let manifest = riffdb_storage_api::ReplicationBootstrapManifestV1::decode(manifest)
@@ -280,21 +255,25 @@ impl ReplicationSourcePort for PublishedReplicationSource {
                     .attach(manifest, after)
                     .await
                     .map_err(bootstrap::storage_failure)?;
+                acknowledged_hold = Some(manifest.fence().hold_id());
             }
-            let idle_limit = IDLE_LIMIT;
-            let tail_ack_flush = matches!(
-                request.phase,
-                riffdb_service::ReplicationPhase::Follower { .. }
-                    | riffdb_service::ReplicationPhase::Attach { .. }
-            );
+            // ADR-0413 decision 2: an acknowledging phase carries later
+            // acknowledgements for the hold and lineage it opened with.
+            let acknowledgements = acknowledged_hold.map(|hold| PublishedAcknowledgements {
+                jobs: self.bootstrap.clone(),
+                hold,
+                lineage,
+                request: request.clone(),
+                publications: publications.clone(),
+                permit: Arc::clone(&permit),
+            });
             Ok(Box::new(PublishedFrames {
                 publications,
                 cursor: Some(cursor),
                 pending: FrameBatch::default(),
                 expires,
-                idle_limit,
-                tail_ack_flush,
-                emitted_meaningful_frames: false,
+                idle_limit: IDLE_LIMIT,
+                acknowledgements,
                 permit,
             }) as Box<dyn ReplicationItemSource>)
         })
@@ -333,12 +312,57 @@ struct PublishedFrames {
     pending: FrameBatch,
     expires: tokio::time::Instant,
     idle_limit: Duration,
-    tail_ack_flush: bool,
-    emitted_meaningful_frames: bool,
+    acknowledgements: Option<PublishedAcknowledgements>,
     permit: Arc<OwnedSemaphorePermit>,
 }
 
+/// One acknowledging stream's half (ADR-0413 decision 2). Each acknowledgement
+/// takes the path an acknowledging open takes: the open's handshake checks of
+/// the point against the current publication (the typed foreign-lineage,
+/// stale-epoch, pruned and invalid-position refusals), then
+/// `acknowledge_follower` with ADR-0296's proof and pacing. It shares the
+/// stream's capacity permit and can name no other hold or lineage.
+struct PublishedAcknowledgements {
+    jobs: BootstrapSourceJobs,
+    hold: riffdb_storage_api::ReplicationSourceHoldIdV1,
+    lineage: ChangelogLineageV3,
+    request: ReplicationRequest,
+    publications: ReplicationPublishedSnapshots,
+    permit: Arc<OwnedSemaphorePermit>,
+}
+
+impl riffdb_service::ReplicationAcknowledgementSink for PublishedAcknowledgements {
+    fn acknowledge(&mut self, point: ChangelogHistoryPointV3) -> ReplicationFuture<'_, ()> {
+        Box::pin(async move {
+            let handshake = bootstrap::handshake(&self.request, self.lineage, point)?;
+            let pin = self
+                .publications
+                .latest()
+                .map_err(ReplicationFailure::Source)?
+                .ok_or(ReplicationFailure::Unavailable)?;
+            bounded_read(Arc::clone(&self.permit), move || {
+                ChangelogFrameCursorV3::open(pin.as_ref(), handshake).map(drop)
+            })
+            .await
+            .map_err(|_| ReplicationFailure::Unavailable)?
+            .map_err(ReplicationFailure::Source)?;
+            self.jobs
+                .acknowledge_follower(self.hold, self.lineage, point, self.publications.clone())
+                .await
+                .map_err(bootstrap::storage_failure)
+        })
+    }
+}
+
 impl ReplicationItemSource for PublishedFrames {
+    fn take_acknowledgements(
+        &mut self,
+    ) -> Option<Box<dyn riffdb_service::ReplicationAcknowledgementSink>> {
+        self.acknowledgements
+            .take()
+            .map(|half| Box::new(half) as Box<dyn riffdb_service::ReplicationAcknowledgementSink>)
+    }
+
     fn next_item(&mut self) -> ReplicationFuture<'_, Option<riffdb_service::ReplicationItem>> {
         Box::pin(async move {
             loop {
@@ -365,9 +389,6 @@ impl ReplicationItemSource for PublishedFrames {
                     );
                 }
                 if let Some(frame) = self.pending.frames.pop_front() {
-                    if frame_has_meaningful_receipts(&frame) {
-                        self.emitted_meaningful_frames = true;
-                    }
                     return Ok(Some(riffdb_service::ReplicationItem::Frame(frame)));
                 }
                 if let Some(error) = self.pending.failure {
@@ -400,20 +421,14 @@ impl ReplicationItemSource for PublishedFrames {
                 self.cursor = Some(returned);
                 self.pending = batch.map_err(ReplicationFailure::Source)?;
                 if let Some(frame) = self.pending.frames.pop_front() {
-                    if frame_has_meaningful_receipts(&frame) {
-                        self.emitted_meaningful_frames = true;
-                    }
                     return Ok(Some(riffdb_service::ReplicationItem::Frame(frame)));
                 }
                 if let Some(error) = self.pending.failure {
                     return Err(ReplicationFailure::Source(error));
                 }
-                let idle_wait = if self.tail_ack_flush && self.emitted_meaningful_frames {
-                    self.idle_limit.min(EMITTED_TAIL_ACK_FLUSH_IDLE)
-                } else {
-                    self.idle_limit
-                };
-                let deadline = self.expires.min(tokio::time::Instant::now() + idle_wait);
+                let deadline = self
+                    .expires
+                    .min(tokio::time::Instant::now() + self.idle_limit);
                 let pin = match tokio::time::timeout_at(deadline, self.publications.changed()).await
                 {
                     Ok(result) => result.map_err(ReplicationFailure::Source)?,
@@ -437,81 +452,6 @@ impl ReplicationItemSource for PublishedFrames {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn tail_ack_flush_ignores_hold_and_standalone_service_audit_receipts() {
-        use riffdb_storage_api::{
-            AuthoritativeMutationV3, AuthoritativeNamespaceV1, AuthoritativeTransactionBindingV3,
-            AuthoritativeTransactionV3, ChangelogAttributionV3 as A, ChangelogTransactionSequence,
-        };
-        use riffdb_types::{AdministrationSequence, CommitSequence, DatabaseId, DualFrontier};
-
-        let make = |attribution: A, app_before: u64, app_after: u64, admin_after: u64| {
-            let pred = DualFrontier::new(
-                CommitSequence::new(app_before),
-                AdministrationSequence::new(1),
-            );
-            let cov = DualFrontier::new(
-                CommitSequence::new(app_after),
-                AdministrationSequence::new(admin_after),
-            );
-            let binding = AuthoritativeTransactionBindingV3 {
-                database_id: DatabaseId::from_unix_milliseconds_and_random(100, [7; 10]).unwrap(),
-                history_incarnation: 1,
-                sequence: ChangelogTransactionSequence::new(2).unwrap(),
-                predecessor: Some(ChangelogTransactionSequence::new(1).unwrap()),
-                prior_history_hash: [0x22; 32],
-                predecessor_frontier: pred,
-                covered_frontier: cov,
-            };
-            let mutations = if attribution == A::ReplicationSourceHold {
-                Vec::new()
-            } else {
-                vec![
-                    AuthoritativeMutationV3::put(AuthoritativeNamespaceV1::Audit, b"k", None, b"v")
-                        .unwrap(),
-                ]
-            };
-            AuthoritativeTransactionV3::new(binding, attribution, mutations).unwrap()
-        };
-
-        assert!(!receipt_requires_tail_ack_flush(&make(
-            A::ReplicationSourceHold,
-            0,
-            0,
-            1
-        )));
-        assert!(!receipt_requires_tail_ack_flush(&make(
-            A::JournaledServiceAudit,
-            0,
-            0,
-            2
-        )));
-        assert!(!receipt_requires_tail_ack_flush(&make(
-            A::DirectApplicationOrServiceAuditGroup,
-            5,
-            5,
-            2
-        )));
-        assert!(receipt_requires_tail_ack_flush(&make(
-            A::DirectApplicationOrServiceAuditGroup,
-            5,
-            6,
-            2
-        )));
-        assert!(receipt_requires_tail_ack_flush(&make(
-            A::JournaledApplicationGroup,
-            5,
-            6,
-            1
-        )));
-        assert!(receipt_requires_tail_ack_flush(&make(
-            A::ContractMigrationCutover,
-            5,
-            5,
-            2
-        )));
-    }
 
     // req: REP-003, PERF-007
     #[test]

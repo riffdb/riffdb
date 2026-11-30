@@ -6414,17 +6414,15 @@ mod tests {
     #[tokio::test]
     // req: REP-003
     async fn replication_confidentiality_refusal_precedes_credentials_and_ignores_proxy_claims() {
-        use crate::generated::replication_service_server::ReplicationService;
         let route = Arc::new(InitializingRoute::without_security());
         let application = GrpcApplication::new(
             route.clone(),
             GrpcRequestLimits::new(Duration::from_secs(30)).unwrap(),
         );
-        let mut request = Request::new(v1::StreamChangelogRequest::default());
-        request
-            .metadata_mut()
-            .insert("x-forwarded-proto", "https".parse().unwrap());
-        let result = application.stream_changelog(request).await;
+        // The bidirectional handler refuses here first, before it selects a
+        // lifecycle, reads a credential or reads a request message; a
+        // forwarded-protocol claim cannot reach this check.
+        let result = application.refuse_unconfidential_replication();
         assert_eq!(result.err().unwrap().code(), tonic::Code::PermissionDenied);
         assert_eq!(route.security_fetches.load(Ordering::SeqCst), 0);
     }

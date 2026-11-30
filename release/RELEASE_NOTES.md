@@ -432,6 +432,22 @@ are not part of the `v0.2.5` artifacts.
     misplaced-hyphen text as invalid input before sending, where Rust accepted
     uppercase command input and Go reported an uncertain outcome. No wire,
     durable or schema bytes change. See `docs/reference/VALUES.md`.
+- **Followers acknowledge every durable frame on the open replication stream
+  (ADR-0413).** Under `commit_acknowledgement = "quorum"`, with or without a
+  control plane, an administrative answer whose only durable effect is audit
+  (for example `AbandonSaga` of an unknown saga) used to wait out
+  `quorum_ack_timeout_ms` and return `OutcomeUnknown`, because a follower
+  acknowledged such a frame only by reopening its stream. A follower now
+  sends `ReplicationAcknowledgement` messages on its open stream after at
+  most 32 durable frames or 20 ms of quiet, whatever the frame holds, so the
+  answer is released. Breaking for raw gRPC callers, with no compatibility
+  path (ADR-0399): `ReplicationService/StreamChangelog` is bidirectional. Its
+  request stream is `ReplicationStreamRequest`: the first message is the
+  unchanged `StreamChangelogRequest` open, and later messages are
+  acknowledgements, accepted only on `Follower` and `Attach` streams. An
+  acknowledgement on any other stream, or of a point the open's checks
+  refuse, closes the stream with the typed refusal. A follower and primary
+  must run the same release. See `docs/operations/FOLLOWER-ADMINISTRATION.md`.
 
 ## Product Binaries
 

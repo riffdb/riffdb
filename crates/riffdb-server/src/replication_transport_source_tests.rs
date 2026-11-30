@@ -65,10 +65,11 @@ async fn replication_tls_real_source_transfers_complete_bootstrap_and_attaches_e
         message.catalog_digest = history.lineage().catalog_digest().to_vec();
         request
     };
-    let mut stream = bounded(client.stream_changelog(make_request()))
-        .await
-        .unwrap()
-        .into_inner();
+    let mut stream =
+        bounded(client.stream_changelog(riffdb_proto::replication_open_only(make_request())))
+            .await
+            .unwrap()
+            .into_inner();
     let Some(Item::BootstrapManifest(bytes)) =
         bounded(stream.message()).await.unwrap().unwrap().item
     else {
@@ -95,7 +96,7 @@ async fn replication_tls_real_source_transfers_complete_bootstrap_and_attaches_e
     let phase = resume.get_mut().bootstrap.as_mut().unwrap();
     phase.resume_manifest = manifest.encode().unwrap();
     phase.after_page = manifest.page_count();
-    let mut stream = bounded(client.stream_changelog(resume))
+    let mut stream = bounded(client.stream_changelog(riffdb_proto::replication_open_only(resume)))
         .await
         .unwrap()
         .into_inner();
@@ -229,10 +230,11 @@ async fn replication_tls_real_source_transfers_complete_bootstrap_and_attaches_e
             ),
         }),
     });
-    let mut stream = bounded(client.stream_changelog(attachment))
-        .await
-        .unwrap()
-        .into_inner();
+    let mut stream =
+        bounded(client.stream_changelog(riffdb_proto::replication_open_only(attachment)))
+            .await
+            .unwrap()
+            .into_inner();
     let Some(Item::Frame(bytes)) = bounded(stream.message()).await.unwrap().unwrap().item else {
         panic!("successor")
     };
@@ -377,7 +379,42 @@ async fn replication_tls_real_source_transfers_complete_bootstrap_and_attaches_e
         .unwrap();
     let applied = bounded(following.advance(&peer)).await.unwrap().unwrap();
     assert!(applied.sequence() > locally_durable.sequence());
-    following.close().await.unwrap();
+    // ADR-0413 decision 1: the audit-only frame just applied is acknowledged
+    // on the open stream within the quiet window, over the real wire, and the
+    // source records it as the hold's next receipt. Nothing reopens.
+    let history = || {
+        ports
+            .published_changelog_snapshot_v3()
+            .unwrap()
+            .authoritative_state_v3()
+            .unwrap()
+            .history()
+    };
+    assert_eq!(history().tail(), applied);
+    let acknowledged_on_stream = async {
+        loop {
+            let current = history();
+            if current.tail().sequence() > applied.sequence() {
+                return current;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let acknowledged = tokio::select! {
+        result = following.advance(&peer) => panic!("the open stream ended: {result:?}"),
+        current = acknowledged_on_stream => current,
+        () = tokio::time::sleep(Duration::from_secs(10)) => {
+            panic!("an audit-only frame must be acknowledged on the open stream")
+        }
+    };
+    assert_eq!(
+        acknowledged.tail().sequence(),
+        applied.sequence().checked_next().unwrap(),
+        "one hold receipt records the acknowledgement"
+    );
+    // The receive this test abandoned holds the writer's custody; the
+    // receiver is dropped rather than closed.
+    drop(following);
     drop(peer);
     drop(client);
     bounded(transport.drain_after_signal()).await.unwrap();

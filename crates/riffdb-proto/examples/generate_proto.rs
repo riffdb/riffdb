@@ -3309,6 +3309,8 @@ fn validate_service_inventory(descriptor_set: &FileDescriptorSet) -> Result<(), 
             };
             let input_type = match *method {
                 "Open" => ".riffdb.v1.ApplicationSessionRequest".to_owned(),
+                // ADR-0413: the bidirectional replication stream.
+                "StreamChangelog" => ".riffdb.v1.ReplicationStreamRequest".to_owned(),
                 "Execute" | "RecoverOutcome" => ".riffdb.v1.ExecuteCommandRequest".to_owned(),
                 "ExecuteBatch" => ".riffdb.v1.ExecuteCommandBatchRequest".to_owned(),
                 "StreamEventConsumer" => ".riffdb.v1.ConsumeEventStreamRequest".to_owned(),
@@ -3343,7 +3345,7 @@ fn validate_service_inventory(descriptor_set: &FileDescriptorSet) -> Result<(), 
                 input_type,
                 output_type,
                 *server_streaming,
-                *method == "Open",
+                matches!(*method, "Open" | "StreamChangelog"),
             )
         })
         .collect::<Vec<_>>();

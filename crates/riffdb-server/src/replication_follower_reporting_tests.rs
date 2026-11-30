@@ -1,6 +1,7 @@
-//! Isolated exact V3 control receipts prove receiver batching and retries.
+//! Isolated exact V3 control receipts prove receiver batching and retries,
+//! and that every durable frame is acknowledged on the open stream (ADR-0413).
 //! Full authoritative workload equivalence is a separate package exit proof.
-// req: REP-002, REP-003, REC-001, PERF-007
+// req: REP-002, REP-003, REP-006, REC-001, PERF-007
 use super::*;
 use riffdb_storage_api::{
     AuthoritativeTransactionBindingV3, AuthoritativeTransactionV3, ChangelogAttributionV3,
@@ -12,12 +13,44 @@ struct ReceiptPeer {
     lineage: ChangelogLineageV3,
     receipts: Vec<AuthoritativeTransactionV3>,
     requests: Mutex<Vec<ReplicationRequest>>,
+    /// Every acknowledgement sent on an open stream, in order.
+    acknowledgements: Arc<Acknowledged>,
+}
+#[derive(Default)]
+struct Acknowledged {
+    points: Mutex<Vec<Point>>,
+    sent: tokio::sync::Notify,
+}
+impl Acknowledged {
+    fn points(&self) -> Vec<Point> {
+        self.points.lock().unwrap().clone()
+    }
 }
 struct ReceiptStream {
     frames: VecDeque<Vec<u8>>,
     head: Option<riffdb_service::ReplicationSourceHead>,
+    acknowledgements: Option<Arc<Acknowledged>>,
+}
+struct RecordedAcknowledgements(Arc<Acknowledged>);
+impl riffdb_service::ReplicationAcknowledgementSink for RecordedAcknowledgements {
+    fn acknowledge(&mut self, point: Point) -> ReplicationFuture<'_, ()> {
+        Box::pin(async move {
+            self.0.points.lock().unwrap().push(point);
+            self.0.sent.notify_one();
+            Ok(())
+        })
+    }
 }
 impl ReplicationItemSource for ReceiptStream {
+    fn take_acknowledgements(
+        &mut self,
+    ) -> Option<Box<dyn riffdb_service::ReplicationAcknowledgementSink>> {
+        self.acknowledgements.take().map(|acknowledged| {
+            Box::new(RecordedAcknowledgements(acknowledged))
+                as Box<dyn riffdb_service::ReplicationAcknowledgementSink>
+        })
+    }
+
     fn next_item(&mut self) -> ReplicationFuture<'_, Option<ReplicationItem>> {
         Box::pin(async move {
             Ok(self.frames.pop_front().map(|bytes| {
@@ -63,15 +96,39 @@ impl ReplicationSourcePort for ReceiptPeer {
                     receipt.binding().covered_frontier,
                 )
             });
-            Ok(Box::new(ReceiptStream { frames, head }) as Box<dyn ReplicationItemSource>)
+            let acknowledgements = matches!(
+                request.phase,
+                ReplicationPhase::Follower { .. } | ReplicationPhase::Attach { .. }
+            )
+            .then(|| Arc::clone(&self.acknowledgements));
+            Ok(Box::new(ReceiptStream {
+                frames,
+                head,
+                acknowledgements,
+            }) as Box<dyn ReplicationItemSource>)
         })
     }
 }
 fn receipts(manifest: Manifest, count: usize) -> ReceiptPeer {
+    let attributions = (0..count)
+        .map(|index| {
+            if index == count - 1 {
+                ChangelogAttributionV3::ReplicationSourceHold
+            } else {
+                ChangelogAttributionV3::HistoryReclamation
+            }
+        })
+        .collect::<Vec<_>>();
+    receipts_with(manifest, &attributions)
+}
+
+/// One single-receipt frame per attribution, each a control receipt with no
+/// state mutation and an unchanged frontier.
+fn receipts_with(manifest: Manifest, attributions: &[ChangelogAttributionV3]) -> ReceiptPeer {
     let lineage = manifest.fence().history().lineage();
     let mut position = manifest.fence().history().tail();
     let mut receipts = Vec::new();
-    for index in 0..count {
+    for attribution in attributions {
         let receipt = AuthoritativeTransactionV3::new(
             AuthoritativeTransactionBindingV3 {
                 database_id: lineage.database_id(),
@@ -82,11 +139,7 @@ fn receipts(manifest: Manifest, count: usize) -> ReceiptPeer {
                 covered_frontier: position.frontier(),
                 prior_history_hash: position.history_hash(),
             },
-            if index == count - 1 {
-                ChangelogAttributionV3::ReplicationSourceHold
-            } else {
-                ChangelogAttributionV3::HistoryReclamation
-            },
+            *attribution,
             vec![],
         )
         .unwrap();
@@ -97,6 +150,7 @@ fn receipts(manifest: Manifest, count: usize) -> ReceiptPeer {
         lineage,
         receipts,
         requests: Mutex::new(vec![]),
+        acknowledgements: Arc::default(),
     }
 }
 
@@ -126,24 +180,28 @@ async fn continuous_receiver_reports_after_bounded_batches_and_flushes_progress_
             peer.receipts.last().unwrap().binding().covered_frontier
         );
     }
-    assert_eq!(peer.requests.lock().unwrap().len(), 2);
-    assert_eq!(receiver.advance(&peer).await.unwrap(), None); // EOF with pending progress
-    assert_eq!(receiver.advance(&peer).await.unwrap(), None); // report final durable point
-    assert_eq!(receiver.advance(&peer).await.unwrap(), None); // idle read-only tail
+    // All 34 frames arrive on the attaching stream, which acknowledged the
+    // first 32 on that stream instead of reopening (ADR-0413 decision 1).
+    assert_eq!(peer.requests.lock().unwrap().len(), 1);
+    assert_eq!(
+        peer.acknowledgements.points(),
+        [Point::from_receipt(&peer.receipts[31]).unwrap()]
+    );
+    assert_eq!(receiver.advance(&peer).await.unwrap(), None); // the source closes
+    assert_eq!(receiver.advance(&peer).await.unwrap(), None); // the reopen's EOF
     {
+        // A stream that ended owing frames is reopened; that open carries
+        // the durable position, as every open does.
         let requests = peer.requests.lock().unwrap();
-        assert_eq!(requests.len(), 4);
+        assert_eq!(requests.len(), 2);
         assert!(matches!(requests[0].phase, ReplicationPhase::Attach { .. }));
-        for (index, receipt) in [(1, &peer.receipts[31]), (2, &peer.receipts[33])] {
-            assert!(
-                matches!(requests[index].phase, ReplicationPhase::Follower { hold_id } if hold_id == *fixture.manifest.fence().hold_id().as_bytes())
-            );
-            let point = Point::from_receipt(receipt).unwrap();
-            assert_eq!(requests[index].after_sequence, point.sequence().get());
-            assert_eq!(requests[index].after_hash, point.history_hash());
-            assert_eq!(requests[index].after_frontier, point.frontier());
-        }
-        assert!(matches!(requests[3].phase, ReplicationPhase::Tail));
+        assert!(
+            matches!(requests[1].phase, ReplicationPhase::Follower { hold_id } if hold_id == *fixture.manifest.fence().hold_id().as_bytes())
+        );
+        let point = Point::from_receipt(&peer.receipts[33]).unwrap();
+        assert_eq!(requests[1].after_sequence, point.sequence().get());
+        assert_eq!(requests[1].after_hash, point.history_hash());
+        assert_eq!(requests[1].after_frontier, point.frontier());
     }
     receiver.close().await.unwrap();
     let reopened = crate::startup::open_redb_follower_startup(&fixture.path, inputs()).unwrap();
@@ -467,6 +525,12 @@ impl ReplicationSourcePort for QuietPeer<'_> {
     }
 }
 impl ReplicationItemSource for QuietStream {
+    fn take_acknowledgements(
+        &mut self,
+    ) -> Option<Box<dyn riffdb_service::ReplicationAcknowledgementSink>> {
+        self.0.take_acknowledgements()
+    }
+
     fn next_item(&mut self) -> ReplicationFuture<'_, Option<ReplicationItem>> {
         Box::pin(async move {
             match self.0.next_item().await? {
@@ -477,12 +541,12 @@ impl ReplicationItemSource for QuietStream {
     }
 }
 
-/// A follower acknowledges each durable append batch once its stream falls
-/// quiet, without waiting for the source to close the stream, for a frame
-/// count, or for the stream's lifetime.
-// req: REP-002, REP-004
+/// A follower acknowledges each durable append batch on its open stream
+/// once that stream falls quiet, without reopening it and without waiting
+/// for the source to close it, for a frame count, or for its lifetime.
+// req: REP-002, REP-003, REP-004, REP-006
 #[tokio::test]
-async fn continuous_receiver_acknowledges_an_applied_batch_once_its_stream_falls_quiet() {
+async fn continuous_receiver_acknowledges_an_applied_batch_on_its_quiet_open_stream() {
     let (fixture, build) = fixture().await;
     let peer = receipts(fixture.manifest, 2);
     let quiet = QuietPeer {
@@ -495,32 +559,71 @@ async fn continuous_receiver_acknowledges_an_applied_batch_once_its_stream_falls
         .unwrap();
     receiver.advance(&quiet).await.unwrap().unwrap();
     let applied = receiver.advance(&quiet).await.unwrap().unwrap();
+    assert!(peer.acknowledgements.points().is_empty());
     // The stream stays open and silent. The bound only fails the test; the
     // acknowledgement comes from the follower's own quiet window.
-    let flushed = tokio::time::timeout(Duration::from_secs(10), receiver.advance(&quiet))
-        .await
-        .expect("an applied batch must be acknowledged while the stream is quiet");
-    assert_eq!(flushed.unwrap(), None);
-    assert!(receiver.take_immediate_ack_flush());
-    assert_eq!(receiver.advance(&quiet).await.unwrap(), None);
-    {
-        let requests = peer.requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        assert!(matches!(requests[0].phase, ReplicationPhase::Attach { .. }));
-        assert!(matches!(
-            requests[1].phase,
-            ReplicationPhase::Follower { hold_id } if hold_id == *fixture.manifest.fence().hold_id().as_bytes()
-        ));
-        assert_eq!(requests[1].after_sequence, applied.sequence().get());
-        assert_eq!(requests[1].after_hash, applied.history_hash());
+    let sent = peer.acknowledgements.sent.notified();
+    tokio::select! {
+        result = receiver.advance(&quiet) => panic!("the quiet stream ended: {result:?}"),
+        () = sent => {}
+        () = tokio::time::sleep(Duration::from_secs(10)) => {
+            panic!("an applied batch must be acknowledged while the stream is quiet")
+        }
     }
-    receiver.close().await.unwrap();
+    assert_eq!(peer.acknowledgements.points(), [applied]);
+    let requests = peer.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1, "acknowledging never reopens the stream");
+    assert!(matches!(requests[0].phase, ReplicationPhase::Attach { .. }));
+}
+
+/// ADR-0413 decision 1: a frame holding only a hold receipt, or only another
+/// control receipt that changes no frontier, is acknowledged like any other,
+/// within the quiet window, on the open stream. (A service-audit-only frame
+/// is acknowledged over the real source and wire in
+/// `replication_tls_real_source_transfers_complete_bootstrap_and_attaches_exact_successor`.)
+// req: REP-003, REP-006
+#[tokio::test]
+async fn hold_only_and_control_only_frames_are_each_acknowledged_on_the_open_stream() {
+    for attribution in [
+        ChangelogAttributionV3::ReplicationSourceHold,
+        ChangelogAttributionV3::HistoryReclamation,
+    ] {
+        let (fixture, build) = fixture().await;
+        let peer = receipts_with(fixture.manifest, &[attribution]);
+        let quiet = QuietPeer {
+            peer: &peer,
+            quiet: AtomicBool::new(false),
+        };
+        let mut receiver = build
+            .publish_and_follow(fixture.path.clone())
+            .await
+            .unwrap();
+        let applied = receiver.advance(&quiet).await.unwrap().unwrap();
+        assert_eq!(applied, Point::from_receipt(&peer.receipts[0]).unwrap());
+        let durable = std::time::Instant::now();
+        let sent = peer.acknowledgements.sent.notified();
+        tokio::select! {
+            result = receiver.advance(&quiet) => panic!("the quiet stream ended: {result:?}"),
+            () = sent => {}
+            () = tokio::time::sleep(Duration::from_secs(10)) => {
+                panic!("{attribution:?}: the durable frame was never acknowledged")
+            }
+        }
+        // The quiet window is 20 ms; the slack absorbs scheduling only.
+        assert!(
+            durable.elapsed() < Duration::from_secs(2),
+            "{attribution:?}: acknowledged after {:?}",
+            durable.elapsed()
+        );
+        assert_eq!(peer.acknowledgements.points(), [applied], "{attribution:?}");
+        assert_eq!(peer.requests.lock().unwrap().len(), 1, "{attribution:?}");
+    }
 }
 
 /// A member whose vote moved above its applied epoch owes no acknowledgement
-/// it could send: its reopen would only tail. It keeps the quiet stream, on
-/// which the step it waits for arrives, instead of reopening every window.
-// req: CPC-006
+/// it could send. It keeps the quiet stream, on which the step it waits for
+/// arrives, sends nothing on it and does not reopen.
+// req: CPC-006, REP-003
 #[tokio::test]
 async fn continuous_receiver_behind_its_vote_keeps_a_quiet_stream() {
     let (fixture, build) = fixture().await;
@@ -553,4 +656,7 @@ async fn continuous_receiver_behind_its_vote_keeps_a_quiet_stream() {
     drop(quiet_wait);
     tokio::time::resume();
     assert_eq!(peer.requests.lock().unwrap().len(), 1);
+    // ADR-0413 decision 1 under ADR-0387 decision 6a: no acknowledgement is
+    // sent under a vote above the stream's epoch.
+    assert!(peer.acknowledgements.points().is_empty());
 }

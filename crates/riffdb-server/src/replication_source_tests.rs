@@ -265,7 +265,7 @@ async fn production_source_bootstrap_resumes_exact_pages_and_attaches_to_retaine
         advanced.tail().sequence(),
         before.tail().sequence().checked_next().unwrap()
     );
-    drop(source.open(follower).await.unwrap());
+    drop(source.open(follower.clone()).await.unwrap());
     assert_eq!(
         current_history(),
         advanced,
@@ -280,6 +280,76 @@ async fn production_source_bootstrap_resumes_exact_pages_and_attaches_to_retaine
         ))
     );
     assert_eq!(current_history(), advanced);
+
+    // ADR-0413 decision 2: an acknowledgement on an open stream takes the
+    // acknowledging open's checks. A tail stream has no acknowledgement half;
+    // a point of a foreign lineage, a stale epoch or an unknown position is
+    // the same typed refusal the open gives, and records nothing.
+    let mut tail = follower.clone();
+    tail.phase = ReplicationPhase::Tail;
+    assert!(
+        source
+            .open(tail)
+            .await
+            .unwrap()
+            .take_acknowledgements()
+            .is_none()
+    );
+    publisher.observe_published_snapshot_v3(ports.published_changelog_snapshot_v3().unwrap());
+    let mut open = follower.clone();
+    open.after_sequence = advanced.tail().sequence().get();
+    open.after_hash = advanced.tail().history_hash();
+    open.after_frontier = advanced.tail().frontier();
+    let mut stream = source.open(open.clone()).await.unwrap();
+    assert!(stream.take_acknowledgements().is_some());
+    assert!(stream.take_acknowledgements().is_none(), "taken once");
+    let at_open = current_history();
+    let hold = riffdb_storage_api::ReplicationSourceHoldIdV1::new(id).unwrap();
+    for fault in 0..3 {
+        let mut request = open.clone();
+        let mut point = at_open.tail();
+        let expected = match fault {
+            0 => {
+                request.history_incarnation += 1;
+                riffdb_errors::ReplicationStreamErrorV3::ForeignLineage
+            }
+            1 => {
+                request.leadership_epoch += 1;
+                riffdb_errors::ReplicationStreamErrorV3::StaleEpoch
+            }
+            _ => {
+                let mut hash = point.history_hash();
+                hash[0] ^= 1;
+                point = riffdb_storage_api::ChangelogHistoryPointV3::new(
+                    point.sequence(),
+                    hash,
+                    point.frontier(),
+                );
+                riffdb_errors::ReplicationStreamErrorV3::InvalidPosition
+            }
+        };
+        let mut half = PublishedAcknowledgements {
+            jobs: source.bootstrap.clone(),
+            hold,
+            lineage: request_lineage(&request).unwrap(),
+            request,
+            publications: source.publications.clone(),
+            permit: Arc::new(
+                Arc::new(tokio::sync::Semaphore::new(1))
+                    .try_acquire_owned()
+                    .unwrap(),
+            ),
+        };
+        assert_eq!(
+            riffdb_service::ReplicationAcknowledgementSink::acknowledge(&mut half, point)
+                .await
+                .err(),
+            Some(ReplicationFailure::Source(expected)),
+            "fault {fault}"
+        );
+        assert_eq!(current_history(), at_open);
+    }
+    drop(stream);
 }
 
 #[tokio::test]

@@ -683,7 +683,11 @@ fn service_inventory_and_completed_phase_zero_messages_are_exact() {
             .filter(|method| method.4)
             .map(|method| (method.0.as_str(), method.1.as_str()))
             .collect::<Vec<_>>(),
-        vec![("ApplicationSessionService", "Open")]
+        // ADR-0413: replication acknowledgements travel on the open stream.
+        vec![
+            ("ApplicationSessionService", "Open"),
+            ("ReplicationService", "StreamChangelog"),
+        ]
     );
     assert_eq!(
         methods
@@ -864,6 +868,8 @@ fn service_inventory_and_completed_phase_zero_messages_are_exact() {
         "AbandonSagaResponse",
         "AcknowledgePromotionReceiptLossRequest",
         "AcknowledgePromotionReceiptLossResponse",
+        "ReplicationAcknowledgement",
+        "ReplicationStreamRequest",
     ];
     assert!(
         completed
@@ -875,7 +881,7 @@ fn service_inventory_and_completed_phase_zero_messages_are_exact() {
             .keys()
             .filter(|name| name.starts_with("riffdb.v1."))
             .count(),
-        330
+        332
     );
     assert_eq!(
         messages
@@ -1111,6 +1117,13 @@ fn fence_evidence_is_a_bounded_phase_on_the_existing_replication_rpc() {
     assert_eq!(replication.method.len(), 1);
     assert_eq!(replication.method[0].name(), "StreamChangelog");
     assert!(replication.method[0].server_streaming());
+    // ADR-0413: the stream is bidirectional, an open then acknowledgements.
+    assert!(replication.method[0].client_streaming());
+    assert_eq!(
+        replication.method[0].input_type(),
+        ".riffdb.v1.ReplicationStreamRequest"
+    );
+    assert_eq!(<riffdb_proto::v1::ReplicationStreamRequest as riffdb_proto::PublicMessage>::MAX_ENCODED_BYTES, 1024);
     assert_eq!(<riffdb_proto::v1::StreamChangelogRequest as riffdb_proto::PublicMessage>::MAX_ENCODED_BYTES, 1024);
     assert_eq!(<riffdb_proto::v1::StreamChangelogResponse as riffdb_proto::PublicMessage>::MAX_ENCODED_BYTES, 32 * 1024 * 1024 + 1024);
 }

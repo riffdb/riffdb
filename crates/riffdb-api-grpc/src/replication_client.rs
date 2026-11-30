@@ -1,6 +1,7 @@
 //! Bounded outbound wire conversion; channel trust belongs to server composition.
 use riffdb_proto::{generated::replication_service_client::ReplicationServiceClient, v1};
 use riffdb_service::{
+    ChangelogHistoryPointV3 as Point, ReplicationAcknowledgementSink,
     ReplicationFailure as Failure, ReplicationFuture, ReplicationItem as Item,
     ReplicationItemSource, ReplicationPhase, ReplicationRequest,
 };
@@ -41,6 +42,10 @@ impl ReplicationWireClient {
         database: &DatabaseAlias,
     ) -> Result<Box<dyn ReplicationItemSource>, Failure> {
         let deadline = Instant::now() + LIFETIME;
+        let acknowledging = matches!(
+            input.phase,
+            ReplicationPhase::Follower { .. } | ReplicationPhase::Attach { .. }
+        );
         let follower_hold_id = match &input.phase {
             ReplicationPhase::Follower { hold_id } => hold_id.to_vec(),
             _ => Vec::new(),
@@ -107,7 +112,7 @@ impl ReplicationWireClient {
                 )
             }
         };
-        let mut request = tonic::Request::new(v1::StreamChangelogRequest {
+        let open = v1::StreamChangelogRequest {
             request_id: request_id.into_bytes().to_vec(),
             database_id: input.database_id.into_bytes().to_vec(),
             history_incarnation: input.history_incarnation,
@@ -121,7 +126,41 @@ impl ReplicationWireClient {
             attachment,
             follower_hold_id,
             fence_evidence,
-        });
+        };
+        // ADR-0413 decision 2: the open, then the latest acknowledgement each
+        // time the transport takes one. A watch keeps at most one waiting and
+        // coalesces the rest; dropping the sender half-closes the stream.
+        let (acknowledgements, latest) = tokio::sync::watch::channel(None);
+        let requests =
+            futures_util::stream::unfold((Some(open), latest), |(open, mut latest)| async move {
+                if let Some(open) = open {
+                    let request = v1::ReplicationStreamRequest {
+                        request: Some(v1::replication_stream_request::Request::Open(open)),
+                    };
+                    return Some((request, (None, latest)));
+                }
+                loop {
+                    latest.changed().await.ok()?;
+                    let point: Option<Point> = *latest.borrow_and_update();
+                    if let Some(point) = point {
+                        let request = v1::ReplicationStreamRequest {
+                            request: Some(
+                                v1::replication_stream_request::Request::Acknowledgement(
+                                    v1::ReplicationAcknowledgement {
+                                        acknowledged: Some(wire_position(
+                                            point.sequence().get(),
+                                            point.history_hash(),
+                                            point.frontier(),
+                                        )),
+                                    },
+                                ),
+                            ),
+                        };
+                        return Some((request, (None, latest)));
+                    }
+                }
+            });
+        let mut request = tonic::Request::new(requests);
 
         authorization.set_sensitive(true);
         request
@@ -140,24 +179,51 @@ impl ReplicationWireClient {
         Ok(Box::new(WireItems {
             stream: Some(response.into_inner()),
             deadline,
+            acknowledgements: acknowledging.then_some(acknowledgements),
         }))
     }
 }
 struct WireItems {
     stream: Option<tonic::Streaming<v1::StreamChangelogResponse>>,
     deadline: Instant,
+    acknowledgements: Option<tokio::sync::watch::Sender<Option<Point>>>,
+}
+/// Hands each acknowledgement to the open stream's request half. Delivery and
+/// application are the source's; a refusal arrives as the stream's terminal
+/// item.
+struct WireAcknowledgements(tokio::sync::watch::Sender<Option<Point>>);
+impl ReplicationAcknowledgementSink for WireAcknowledgements {
+    fn acknowledge(&mut self, point: Point) -> ReplicationFuture<'_, ()> {
+        Box::pin(async move {
+            if self.0.is_closed() {
+                return Err(unavailable());
+            }
+            self.0.send_replace(Some(point));
+            Ok(())
+        })
+    }
 }
 impl ReplicationItemSource for WireItems {
+    fn take_acknowledgements(&mut self) -> Option<Box<dyn ReplicationAcknowledgementSink>> {
+        self.acknowledgements.take().map(|sender| {
+            Box::new(WireAcknowledgements(sender)) as Box<dyn ReplicationAcknowledgementSink>
+        })
+    }
+
     fn next_item(&mut self) -> ReplicationFuture<'_, Option<Item>> {
         Box::pin(async move {
-            let Some(mut stream) = self.stream.take() else {
+            // Cancel-safe: the stream stays in place while its next message
+            // is awaited, and is fused on every terminal outcome.
+            let Some(stream) = self.stream.as_mut() else {
                 return Ok(None);
             };
             if Instant::now() >= self.deadline {
+                self.stream = None;
                 return Err(unavailable());
             }
-            let message = tokio::time::timeout_at(self.deadline, stream.message())
-                .await
+            let message = tokio::time::timeout_at(self.deadline, stream.message()).await;
+            let stream = self.stream.take().ok_or_else(unavailable)?;
+            let message = message
                 .map_err(|_| unavailable())?
                 .map_err(transport_failure)?;
             if Instant::now() >= self.deadline {

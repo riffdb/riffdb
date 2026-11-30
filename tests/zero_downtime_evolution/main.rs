@@ -988,7 +988,10 @@ async fn test_stream_changelog_refuses_a_non_v3_catalog() -> TestResult<()> {
             req.metadata_mut().insert("authorization", auth);
             req.metadata_mut()
                 .insert(riffdb_proto::DATABASE_METADATA_KEY, "default".parse()?);
-            let mut stream = client.stream_changelog(req).await?.into_inner();
+            let mut stream = client
+                .stream_changelog(riffdb_proto::replication_open_only(req))
+                .await?
+                .into_inner();
             let first = stream
                 .message()
                 .await?

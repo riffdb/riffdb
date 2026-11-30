@@ -134,8 +134,20 @@ pub(super) async fn establish(
     }
     // The source contract bounds its work and retains capacity through real
     // completion. Never drop this future because the transport disappeared.
-    let source = match source.open(request).await {
-        Ok(source) => ItemCustody::new(source),
+    // ADR-0413 decision 2: only these phases carry acknowledgements.
+    let accepts = matches!(
+        request.phase,
+        ReplicationPhase::Follower { .. } | ReplicationPhase::Attach { .. }
+    );
+    let (source, sink) = match source.open(request).await {
+        Ok(mut source) => {
+            let sink = if accepts {
+                source.take_acknowledgements()
+            } else {
+                None
+            };
+            (ItemCustody::new(source), sink)
+        }
         Err(error) => {
             let phase = if custody {
                 ServiceAuditPhaseV1::OutcomeUncertain
@@ -155,13 +167,21 @@ pub(super) async fn establish(
         finish(&service, &context, &begun, ServiceAuditPhaseV1::Cancelled).await?;
         return Err(ReplicationFailure::Unavailable);
     }
+    let context = Arc::new(context);
     let subscription = ReplicationSubscription {
         service: service.clone(),
-        context,
+        context: Arc::clone(&context),
         database_id,
         source: Some(source),
         emission,
         finished: false,
+        acknowledgements: Some(ReplicationAcknowledgements {
+            service: service.clone(),
+            context,
+            database_id,
+            sink,
+            accepts,
+        }),
     };
     finish(
         &service,

@@ -140,7 +140,7 @@ async fn run(
                 retry = initial_retry;
                 refused_behind_a_step = 0;
                 receiver.report_source_stall(false);
-                if receiver.has_pending_cutover() || receiver.take_immediate_ack_flush() {
+                if receiver.has_pending_cutover() {
                     continue;
                 }
             }
