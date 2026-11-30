@@ -4060,6 +4060,10 @@
                     "cancel_requested": {
                       "type": "boolean"
                     },
+                    "contract_version": {
+                      "minimum": 1,
+                      "type": "integer"
+                    },
                     "current_step_index": {
                       "minimum": 0,
                       "type": "integer"
@@ -4089,6 +4093,10 @@
                     },
                     "outcome": {
                       "const": "SagaStatus",
+                      "type": "string"
+                    },
+                    "plan_hash": {
+                      "pattern": "^[0-9a-f]{64}$",
                       "type": "string"
                     },
                     "retry_count": {
@@ -4151,7 +4159,9 @@
                     "terminal_outcome_name",
                     "diagnostic_reason",
                     "step_ledger_json",
-                    "terminal_outcome_json"
+                    "terminal_outcome_json",
+                    "contract_version",
+                    "plan_hash"
                   ],
                   "type": "object"
                 }
@@ -4320,7 +4330,7 @@
       "mcp_identity": {
         "command_id": 1000001,
         "composed_output": {
-          "schema_hash": "3738aca5ac7b11253b35d413a6d778dd5f62d6dfb8712fc0ab60471e2a1df50a",
+          "schema_hash": "d1af463221c4c36f68716ffafad175f15fc1cd05ac7b5a7873518ccf01ec1dbf",
           "schema_id": "riffdb.command-operation-envelope/v1+compiler-outcome"
         },
         "input_schema": {
@@ -4336,7 +4346,7 @@
         "outcome_schema": {
           "command_id": 1000001,
           "key": "command_outcome_union",
-          "schema_hash": "92c27368bd734579a1e460a317b44f313b8fde51345891876a7606f0e1b9eff2",
+          "schema_hash": "3a049fa0ee92f47fa2af39640261d94fa3d570e45114a6e7fe7dbafea6a5051d",
           "schema_id": "riffdb.generated-schema/command-outcome-union/1000001/v1"
         },
         "tool_name": "riffdb_cmd_driver_conformance_book_slot"
@@ -4352,6 +4362,10 @@
             "properties": {
               "cancel_requested": {
                 "type": "boolean"
+              },
+              "contract_version": {
+                "minimum": 1,
+                "type": "integer"
               },
               "current_step_index": {
                 "minimum": 0,
@@ -4382,6 +4396,10 @@
               },
               "outcome": {
                 "const": "SagaStatus",
+                "type": "string"
+              },
+              "plan_hash": {
+                "pattern": "^[0-9a-f]{64}$",
                 "type": "string"
               },
               "retry_count": {
@@ -4444,7 +4462,9 @@
               "terminal_outcome_name",
               "diagnostic_reason",
               "step_ledger_json",
-              "terminal_outcome_json"
+              "terminal_outcome_json",
+              "contract_version",
+              "plan_hash"
             ],
             "type": "object"
           }

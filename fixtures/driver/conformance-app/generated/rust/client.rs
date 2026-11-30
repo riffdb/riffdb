@@ -2670,21 +2670,21 @@ impl DriverConformanceClient {
 
     /// Reads one `BookSlot` saga; `None` means no visible instance has this identity.
     pub async fn get_book_slot(&mut self, saga_id: &str) -> Result<Option<riffdb_client_rust::ClientSagaInstanceView>, ApplicationClientError> {
-        self.client.get_saga(Some("BookSlot"), Some(CONTRACT_VERSION), saga_id, self.command_attempts, &self.metadata).await
+        self.client.get_saga(Some("BookSlot"), saga_id, self.command_attempts, &self.metadata).await
     }
 
     /// Awaits one `BookSlot` saga for at most `wait` (at most 30 s).
     pub async fn await_book_slot(&mut self, saga_id: &str, wait: std::time::Duration) -> Result<Option<riffdb_client_rust::ClientSagaInstanceView>, ApplicationClientError> {
-        self.client.await_saga(Some("BookSlot"), Some(CONTRACT_VERSION), saga_id, wait, self.command_attempts, &self.metadata).await
+        self.client.await_saga(Some("BookSlot"), saga_id, wait, self.command_attempts, &self.metadata).await
     }
 
     /// Requests cancellation and compensation of one `BookSlot` saga; repeating it under the same identity is its recovery.
     pub async fn cancel_book_slot(&mut self, saga_id: &str) -> Result<Option<riffdb_client_rust::ClientSagaInstanceView>, ApplicationClientError> {
-        self.client.cancel_saga(Some("BookSlot"), Some(CONTRACT_VERSION), saga_id, self.command_attempts, &self.metadata).await
+        self.client.cancel_saga(Some("BookSlot"), saga_id, self.command_attempts, &self.metadata).await
     }
 
     /// Resumes one blocked `BookSlot` saga under the caller's authority.
     pub async fn resume_book_slot(&mut self, saga_id: &str) -> Result<Option<riffdb_client_rust::ClientSagaInstanceView>, ApplicationClientError> {
-        self.client.resume_saga(Some("BookSlot"), Some(CONTRACT_VERSION), saga_id, self.command_attempts, &self.metadata).await
+        self.client.resume_saga(Some("BookSlot"), saga_id, self.command_attempts, &self.metadata).await
     }
 }

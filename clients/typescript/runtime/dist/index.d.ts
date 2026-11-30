@@ -139,6 +139,12 @@ interface CommandRequest<I, R> {
     readonly inputSchema: ApplicationValueSchema;
     readonly outcomeSchemas: Readonly<Record<string, ApplicationValueSchema>>;
     readonly decodeError: (value: unknown) => Error;
+    /**
+     * A saga get, await, cancel, or resume: it carries no contract version and
+     * answers with the instance's own identity, so its result is not checked
+     * against the facade's (ADR-0409 Amendment 1).
+     */
+    readonly byIdentity?: true;
     readonly outcomeType?: R;
 }
 interface VectorInspectionRequest<P, R> {

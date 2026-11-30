@@ -376,7 +376,10 @@ export class CliApplicationTransport {
         }
         const input = encodeValue(request.input, request.inputSchema);
         const args = this.baseArguments(attemptBudget);
-        args.push("command", "run", request.commandName, "--expected-version", String(request.contractVersion));
+        args.push("command", "run", request.commandName);
+        if (request.byIdentity !== true) {
+            args.push("--expected-version", String(request.contractVersion));
+        }
         const envelope = await this.invoke(args, input, request.decodeError);
         return decodeTypedCommandResult(exactObject(envelope.result), request);
     }
@@ -1601,7 +1604,8 @@ function decodeDriverDecimal(value, schema) {
     return attachDecimalToJson({ coefficientTwosComplement: coefficient, precision: schema.precision, scale: schema.scale });
 }
 function decodeTypedCommandResult(result, request) {
-    if (expectHash(result.plan_hash) !== request.planHash) {
+    const planHash = expectHash(result.plan_hash);
+    if (request.byIdentity !== true && planHash !== request.planHash) {
         throw new Error("RiffDB application identity mismatch");
     }
     const outcomeName = expectSymbol(result.outcome_type);
@@ -1613,7 +1617,7 @@ function decodeTypedCommandResult(result, request) {
     const typed = {
         outcome,
         contractVersion: positiveNumber(result.contract_version),
-        planHash: request.planHash,
+        planHash,
         replayed: result.status === "replayed",
     };
     if (result.commit_sequence === undefined)

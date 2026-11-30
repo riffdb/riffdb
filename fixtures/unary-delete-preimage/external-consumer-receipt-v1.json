@@ -27,10 +27,10 @@
       "typescript"
     ],
     "runner_source_hashes": {
-      "go": "1ec6303b6883a1a36ec4e031516fb12d97554460df6896d215c72a06c28ec2b8",
-      "python": "d4182509b9a5771b42380e4a64e305d66ab2ef63f69190b6bfccccb309314d65",
-      "rust": "3c65daca6c65c2a191ab3e49db9b3dd4c85a43bf25982f75f32d4994895354bb",
-      "typescript": "4cb2e8408f0eae711c81394d086fd86afe174526c47d3051144ae2c427bb157a"
+      "go": "f3f945a111501dab3314c5eac186825a27b480d9e73c5b43ed879e9a76ceb234",
+      "python": "598a20f3a5e1f2d7eeb63d27118054df1923d3b515b6e5d126ed7e5d0ed7e723",
+      "rust": "fe8387e564db9d5ad61eeed99e502cf8909966a6a7b03679c7c3983cd04bdad7",
+      "typescript": "da36bd64d84497468ba6b4b6845467974874915fd749ddacb8029d39a4e65721"
     },
     "workspace": "temporary_directory_outside_repository"
   },
@@ -43,22 +43,22 @@
     {
       "kind": "mcp",
       "path": "fixtures/driver/conformance-app/generated/mcp/tools.json",
-      "sha256": "6e20b735d99d32601c11a99e1a4b693ec4c4fd6fb1bc751e2bf92c298009e546"
+      "sha256": "6bf63c9e4fa34c2ffc5aa25040fe8c3e5ab06bc5fc1090ab3c5449a3213d135b"
     },
     {
       "kind": "python",
       "path": "fixtures/driver/conformance-app/generated/python/client.py",
-      "sha256": "cb137f192ef9912fb3e14319ca45dbbcd01e1cdea5b7c227cffc104ee42736c3"
+      "sha256": "21ad7cd6d86467eb9aabb5ee526314045572f298561e279293540a557a05a1f6"
     },
     {
       "kind": "rust",
       "path": "fixtures/driver/conformance-app/generated/rust/client.rs",
-      "sha256": "3493c53ee320685578c0f277943c6b3faafaad16961ae14ad6393be42c815aa1"
+      "sha256": "a4b2a268a29b0e197da5ea9a138bf357a8ed97dfb9586238c43fca1d33a5a363"
     },
     {
       "kind": "typescript",
       "path": "fixtures/driver/conformance-app/generated/typescript/client.ts",
-      "sha256": "77d3f7ac3ebdd866c3613e762090497da9277403f863b10a5e763d6781776bc7"
+      "sha256": "1463e67d476b193b577ad57d93b81b7343c804b9c8ee71a36d6623fc4a410dcd"
     }
   ],
   "observation": {
@@ -81,7 +81,7 @@
   "schema": "riffdb.unary-delete-preimage-external-acceptance/v1",
   "source_lock": {
     "path": "fixtures/driver/conformance-app/riffdb.application.lock.json",
-    "sha256": "104362b4edf7c6d4c459e826184d65368c4c96c311647596e7ff5c8f42cec19a"
+    "sha256": "2905c1b8e72813e9f9cdff27d50f78fe985c035f4eb1ff88da044205585d8d94"
   },
   "status": "passed",
   "verified_semantics": {

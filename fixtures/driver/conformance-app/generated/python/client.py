@@ -1233,7 +1233,7 @@ class DriverConformanceClient:
         result = self._transport._execute_command(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="BookSlot", plan_hash=BOOK_SLOT_SAGA_PLAN_HASH,
-            input=request, attempts=self._command_attempts,
+            input=request, attempts=self._command_attempts, by_identity=True,
         )
         return decode_saga_view(result.outcome)
 
@@ -1243,7 +1243,7 @@ class DriverConformanceClient:
         result = self._transport._execute_command(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="BookSlot", plan_hash=BOOK_SLOT_SAGA_PLAN_HASH,
-            input=request, attempts=self._command_attempts,
+            input=request, attempts=self._command_attempts, by_identity=True,
         )
         return decode_saga_view(result.outcome)
 
@@ -1253,7 +1253,7 @@ class DriverConformanceClient:
         result = self._transport._execute_command(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="BookSlot", plan_hash=BOOK_SLOT_SAGA_PLAN_HASH,
-            input=request, attempts=self._command_attempts,
+            input=request, attempts=self._command_attempts, by_identity=True,
         )
         return decode_saga_view(result.outcome)
 
@@ -1263,7 +1263,7 @@ class DriverConformanceClient:
         result = self._transport._execute_command(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="BookSlot", plan_hash=BOOK_SLOT_SAGA_PLAN_HASH,
-            input=request, attempts=self._command_attempts,
+            input=request, attempts=self._command_attempts, by_identity=True,
         )
         return decode_saga_view(result.outcome)
 
@@ -1780,7 +1780,7 @@ class AsyncDriverConformanceClient:
         result = await self._transport._execute_command(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="BookSlot", plan_hash=BOOK_SLOT_SAGA_PLAN_HASH,
-            input=request, attempts=self._command_attempts,
+            input=request, attempts=self._command_attempts, by_identity=True,
         )
         return decode_saga_view(result.outcome)
 
@@ -1790,7 +1790,7 @@ class AsyncDriverConformanceClient:
         result = await self._transport._execute_command(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="BookSlot", plan_hash=BOOK_SLOT_SAGA_PLAN_HASH,
-            input=request, attempts=self._command_attempts,
+            input=request, attempts=self._command_attempts, by_identity=True,
         )
         return decode_saga_view(result.outcome)
 
@@ -1800,7 +1800,7 @@ class AsyncDriverConformanceClient:
         result = await self._transport._execute_command(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="BookSlot", plan_hash=BOOK_SLOT_SAGA_PLAN_HASH,
-            input=request, attempts=self._command_attempts,
+            input=request, attempts=self._command_attempts, by_identity=True,
         )
         return decode_saga_view(result.outcome)
 
@@ -1810,7 +1810,7 @@ class AsyncDriverConformanceClient:
         result = await self._transport._execute_command(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name="BookSlot", plan_hash=BOOK_SLOT_SAGA_PLAN_HASH,
-            input=request, attempts=self._command_attempts,
+            input=request, attempts=self._command_attempts, by_identity=True,
         )
         return decode_saga_view(result.outcome)
 
