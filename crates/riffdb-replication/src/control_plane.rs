@@ -262,8 +262,10 @@ pub trait ControlDesignee: Send + Sync + 'static {
 
 /// A running control plane of one database on this node.
 pub struct ControlPlane {
-    binding: Arc<Binding>,
+    pub(crate) binding: Arc<Binding>,
     driver: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Serialises operator membership and policy changes on this node.
+    pub(crate) changes: tokio::sync::Mutex<()>,
 }
 
 impl Drop for ControlPlane {
@@ -357,6 +359,7 @@ impl ControlPlane {
                 .await?,
             ),
             driver: Mutex::new(None),
+            changes: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -459,6 +462,13 @@ impl ControlPlane {
     #[must_use]
     pub fn members_caught_up(&self) -> bool {
         self.binding.members_caught_up()
+    }
+
+    /// Whether, on the leader, member `node` holds the leader's whole log,
+    /// the condition `member promote` and `member replace` require.
+    #[must_use]
+    pub fn member_caught_up(&self, node: ControlNodeIdV1) -> bool {
+        self.binding.member_caught_up(node)
     }
 
     /// Holds or releases this process's lease renewal: while held, the

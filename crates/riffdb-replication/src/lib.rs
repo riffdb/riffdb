@@ -16,6 +16,7 @@
 
 mod control_plane;
 mod designation;
+mod membership;
 mod raft;
 pub mod rpc;
 pub mod wire;
@@ -28,4 +29,8 @@ pub use control_plane::{
 pub use designation::{
     ControlRanking, ControlRankingRefusal, ControlReportLineage, automatic_failover,
     automatic_fork_permitted, rank_reports, report_lineage,
+};
+pub use membership::{
+    ControlMembershipBarrier, ControlMembershipChange, ControlMembershipRefusal,
+    ControlPolicyRefusal, NoMembershipBarrier, acknowledgement_in_range, policy_well_formed,
 };

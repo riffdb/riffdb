@@ -628,9 +628,39 @@ impl Binding {
             })
     }
 
-    /// Appends a replication policy entry on the leader, unchecked: the
-    /// audited `cluster policy` surface and its K range check are WP-984's.
-    #[cfg(feature = "test-fixtures")]
+    /// Whether, on the leader, member `node` holds the leader's whole log, so
+    /// a learner may join a voter configuration without stalling the quorum
+    /// the lease and every write depend on (etcd's promote rule).
+    pub(crate) fn member_caught_up(&self, node: ControlNodeIdV1) -> bool {
+        let Ok(metrics) = self.leader_metrics() else {
+            return false;
+        };
+        if node == self.me {
+            return true;
+        }
+        metrics
+            .replication
+            .as_ref()
+            .and_then(|replicated| replicated.get(&node))
+            .and_then(|matched| matched.as_ref())
+            .map(|matched| matched.index)
+            == metrics.last_log_index
+    }
+
+    /// The membership entry the leader last appended has committed: no
+    /// membership change is in flight in the library.
+    pub(crate) fn membership_committed(&self) -> bool {
+        let Ok(metrics) = self.leader_metrics() else {
+            return false;
+        };
+        let appended = (*metrics.membership_config.log_id()).map(|log_id| log_id.index);
+        let applied = metrics.last_applied.map(|log_id| log_id.index);
+        appended <= applied
+    }
+
+    /// Appends a replication policy entry on the leader. The range checks
+    /// are the caller's: `ControlPlane::change_policy` for the operator
+    /// surface, none for the test-fixture `propose_policy`.
     pub(crate) async fn propose_policy(
         &self,
         policy: riffdb_storage_api::control_store::ControlReplicationPolicyV1,
