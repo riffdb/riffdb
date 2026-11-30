@@ -137,7 +137,13 @@ fn main() -> std::process::ExitCode {
                     Point::ReadinessLag { sequences, bytes } => {
                         format!("ReadinessLag {micros} {sequences} {bytes}\n")
                     }
-                    other => format!("{other:?} {micros}\n"),
+                    // The variant name alone: a point with fields (the
+                    // backstops) would otherwise put them before the time.
+                    other => {
+                        let name = format!("{other:?}");
+                        let name = name.split([' ', '{']).next().unwrap_or_default();
+                        format!("{name} {micros}\n")
+                    }
                 };
                 let mut file = log.lock().expect("edge log lock");
                 file.write_all(line.as_bytes())
