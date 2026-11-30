@@ -2561,13 +2561,14 @@ messages
     2 entity_type_id optional uint32
     3 field_id optional uint32
     4 allow_counts optional bool
-  riffdb.v1.ChangeClusterRequest fields=6
+  riffdb.v1.ChangeClusterRequest fields=7
     1 request_id optional bytes
     2 add_learner optional .riffdb.v1.ClusterLearner oneof=change
     3 promote_learner optional uint64 oneof=change
     4 remove_member optional uint64 oneof=change
     5 replace_voter optional .riffdb.v1.ClusterVoterReplacement oneof=change
     6 set_policy optional .riffdb.v1.ClusterPolicy oneof=change
+    7 initialize optional .riffdb.v1.ClusterInitialization oneof=change
   riffdb.v1.ChangeClusterResponse fields=2
     1 changed optional .riffdb.v1.ClusterStatus oneof=result
     2 refused optional .riffdb.v1.ClusterRefusal oneof=result
@@ -2579,6 +2580,8 @@ messages
   riffdb.v1.CheckContractMigrationResponse fields=2
     1 disposition optional .riffdb.v1.ContractMigrationStartDisposition
     2 operation optional .riffdb.v1.ContractMigrationOperation
+  riffdb.v1.ClusterInitialization fields=1
+    1 policy optional .riffdb.v1.ClusterPolicy
   riffdb.v1.ClusterLearner fields=3
     1 node_id optional uint64
     2 endpoint optional string
@@ -4472,7 +4475,7 @@ enums
     0 CLUSTER_ACKNOWLEDGEMENT_MODE_UNSPECIFIED
     1 CLUSTER_ACKNOWLEDGEMENT_MODE_LOCAL
     2 CLUSTER_ACKNOWLEDGEMENT_MODE_QUORUM
-  riffdb.v1.ClusterRefusal values=16
+  riffdb.v1.ClusterRefusal values=17
     0 CLUSTER_REFUSAL_UNSPECIFIED
     1 CLUSTER_REFUSAL_NOT_CONFIGURED
     2 CLUSTER_REFUSAL_NOT_LEADER
@@ -4489,6 +4492,7 @@ enums
     13 CLUSTER_REFUSAL_CUTOVER_UNSETTLED
     14 CLUSTER_REFUSAL_BARRIER_NOT_COVERED
     15 CLUSTER_REFUSAL_INVALID_POLICY
+    16 CLUSTER_REFUSAL_ALREADY_INITIALISED
   riffdb.v1.CommandDurability values=3
     0 COMMAND_DURABILITY_UNSPECIFIED
     1 COMMAND_DURABILITY_SYNCHRONOUS
