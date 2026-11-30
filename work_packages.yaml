@@ -42740,6 +42740,7 @@ work_packages:
   - proto/riffdb/v1/replication.proto
   - proto/riffdb/v1/services.proto
   - crates/riffdb-proto/**
+  - crates/riffdb-operation-registry/src/lib.rs
   - crates/riffdb-api-grpc/src/replication.rs
   - crates/riffdb-api-grpc/src/replication_client.rs
   - crates/riffdb-api-grpc/src/server.rs
