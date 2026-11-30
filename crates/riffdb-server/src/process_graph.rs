@@ -502,6 +502,18 @@ impl ProductionGraphBuilder {
                 SharedRedbOperationalPorts::new(operational_ports, Some(health))
             })
             .map_err(|_| ProductionGraphBuildError::CurrentView)?;
+        // `ADR-0380` decisions 12 and 16: a `Proposed` attempt left by a
+        // crash is withdrawn, and its written-ahead audit intents committed,
+        // as soon as the store is open and before any writer of this
+        // generation exists: consumer and outbox recovery, columnar control
+        // registration, the coordinator, the columnar worker and every later
+        // lane. Only the store's own activation precedes the withdrawal. A
+        // refused withdrawal fails start-up retryably; nothing is served.
+        if lifecycle.online_execution_enabled() {
+            maintenance
+                .withdraw_proposed_before_serving(&storage.shared_read_ports())
+                .map_err(|_| ProductionGraphBuildError::ProposedWithdrawal)?;
+        }
         let consumer_recovery_time = clocks
             .process_time()
             .map_err(|_| ProductionGraphBuildError::CurrentView)?;
@@ -1180,12 +1192,6 @@ impl ProductionGraphBuilder {
         let raw_service = Some(service.clone());
         let saga_service = service;
 
-        // `ADR-0380` decisions 12 and 16: a `Proposed` attempt left by a
-        // crash is withdrawn before the activated service is installed, so
-        // no write this generation serves commits ahead of the withdrawal.
-        if lifecycle.online_execution_enabled() {
-            maintenance.withdraw_proposed_before_serving(&storage.shared_read_ports());
-        }
         if let Err(source) = lifecycle.install_activated_with_telemetry(
             application_service,
             security,
@@ -2640,6 +2646,9 @@ pub(crate) enum ProductionGraphBuildError {
         source: LifecycleInstallError,
         cleanup: Option<ProductionGraphShutdownError>,
     },
+    /// A `Proposed` cutover left by a crash could not be withdrawn before
+    /// any writer started (`ADR-0380` decisions 12 and 16); retryable.
+    ProposedWithdrawal,
 }
 
 impl ProductionGraphBuildError {
@@ -2668,6 +2677,7 @@ impl ProductionGraphBuildError {
             Self::ExactTextWorker { .. } => "exact_text_worker",
             Self::SagaWorker { .. } => "saga_worker",
             Self::Activation { .. } => "activation",
+            Self::ProposedWithdrawal => "proposed_withdrawal",
         }
     }
 }
@@ -2696,7 +2706,8 @@ impl fmt::Display for ProductionGraphBuildError {
             | Self::TrustedAudience(_)
             | Self::Runtime(_)
             | Self::Observability(_)
-            | Self::BlockingDriver(_) => false,
+            | Self::BlockingDriver(_)
+            | Self::ProposedWithdrawal => false,
         };
         if cleanup_failed {
             formatter
@@ -2711,7 +2722,7 @@ impl Error for ProductionGraphBuildError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::ServerGeneration(source) => Some(source),
-            Self::CurrentView => None,
+            Self::CurrentView | Self::ProposedWithdrawal => None,
             Self::ReadableIdempotencyDigests(source) => Some(source),
             Self::TrustedAudience(source) => Some(source),
             Self::Runtime(source) => Some(source),

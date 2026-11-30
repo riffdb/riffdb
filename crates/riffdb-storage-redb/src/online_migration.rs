@@ -983,6 +983,7 @@ pub(crate) fn commit_audit_intents_grouped(
             .iter()
             .filter(|result| matches!(result, ServiceAuditAppendResult::Appended(_)))
             .count();
+        cutover_edge(CutoverEdge::IntentBatchCommitted);
     }
     Ok(appended)
 }

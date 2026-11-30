@@ -1961,17 +1961,30 @@ impl RiffDbServiceInner {
         lifecycle
             .begin_prestart_terminal(operation)
             .map_err(|_| self.internal_failure(operation, InternalDefect::ProofMismatch))?;
-        let result = self
-            .append_audit(
-                context,
-                operation,
-                phase,
-                targets,
-                None,
-                ServiceAuditLinkV1::None,
-                AuditAppendControl::Terminal,
-            )
-            .await;
+        let input = ServiceAuditInput::new(
+            context,
+            operation,
+            phase,
+            targets,
+            None,
+            ServiceAuditLinkV1::None,
+        )
+        .map_err(|_| AuditAppendFailure::subsystem());
+        let control = terminal_audit_control(context.control());
+        // `ADR-0380` Amendment 1 admits a fence that is performed, never a
+        // fence request refused before its `Started` row: that standalone
+        // row is written ahead while a proposal is open, as a stream audit
+        // is (decision 6), so the refusal stays audited without ending the
+        // attempt.
+        let written_ahead = crate::proposal_audit::is_stream_audit(operation)
+            || crate::proposal_audit::is_standalone_written_ahead_operation(operation);
+        let result = match input {
+            Ok(input) => {
+                self.append_prepared_audit_routed(&control, input, written_ahead)
+                    .await
+            }
+            Err(failure) => Err(failure),
+        };
         lifecycle.finish_terminal(result.is_ok());
         if let Err(failure) = &result {
             self.note_audit_failure_with_cause(operation, failure.cause());
@@ -2065,7 +2078,25 @@ impl RiffDbServiceInner {
         control: &RequestControl,
         input: ServiceAuditInput,
     ) -> Result<(), AuditAppendFailure> {
-        let Some(_ticket) = self.route_proposal_audit(control, &input).await? else {
+        let written_ahead = crate::proposal_audit::is_stream_audit(
+            *riffdb_commit::AdministrationAuditInputView::operation(&input),
+        );
+        self.append_prepared_audit_routed(control, input, written_ahead)
+            .await
+    }
+
+    /// Appends `input`, written ahead into an open proposal's sidecar when
+    /// `written_ahead` (`ADR-0380` decision 6).
+    async fn append_prepared_audit_routed(
+        &self,
+        control: &RequestControl,
+        input: ServiceAuditInput,
+        written_ahead: bool,
+    ) -> Result<(), AuditAppendFailure> {
+        let Some(_ticket) = self
+            .route_proposal_audit(control, &input, written_ahead)
+            .await?
+        else {
             return Ok(());
         };
         let permit = wait_with_control(
@@ -2091,23 +2122,22 @@ impl RiffDbServiceInner {
         self.await_audit_receipt(receipt).await
     }
 
-    /// Routes a stream audit around an open contract cutover proposal
-    /// (`ADR-0380` decision 6): `None` when it was written ahead into the
-    /// proposal sidecar and synced, so nothing reaches the coordinator;
-    /// otherwise the ticket that keeps it counted until the coordinator
-    /// answers it. A refused intent is refused retryably and never fails
-    /// readiness.
+    /// Routes an audit that is written ahead (`written_ahead`) around an
+    /// open contract cutover proposal (`ADR-0380` decision 6): `None` when it
+    /// was written ahead into the proposal sidecar and synced, so nothing
+    /// reaches the coordinator; otherwise the ticket that keeps it counted
+    /// until the coordinator answers it. A refused intent is refused
+    /// retryably and never fails readiness.
     async fn route_proposal_audit(
         &self,
         control: &RequestControl,
         input: &ServiceAuditInput,
+        written_ahead: bool,
     ) -> Result<Option<crate::ProposalAuditTicket>, AuditAppendFailure> {
         let Some(port) = self.providers.proposal_audit.as_ref() else {
             return Ok(Some(crate::ProposalAuditTicket::none()));
         };
-        if !crate::proposal_audit::is_stream_audit(
-            *riffdb_commit::AdministrationAuditInputView::operation(input),
-        ) {
+        if !written_ahead {
             return Ok(Some(crate::ProposalAuditTicket::none()));
         }
         for _ in 0..crate::proposal_audit::MAX_PROPOSAL_AUDIT_ROUTES {

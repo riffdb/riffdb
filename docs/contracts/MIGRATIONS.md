@@ -130,7 +130,10 @@ then:
   uses, are refused retryably with storage unavailable until the attempt
   withdraws or activates; retry them then. A primary fence commits with its own
   audit rows and ends the attempt: the node neither withdraws nor activates and
-  keeps serving the predecessor. A database with an active online migration is
+  keeps serving the predecessor. A fence request that is denied, fails or is
+  cancelled before the fence starts performs no fence: its audit row is written
+  ahead into the proposal sidecar like a stream audit, the caller gets its
+  typed refusal, and the attempt goes on. A database with an active online migration is
   never hibernated.
 - **`Activating`** — once the activation threshold `min(K + 1, |S|)` of
   followers has prepared the attempt, the primary records `Activating`, tells
@@ -152,7 +155,11 @@ withdrawal is a replicated record committed before the operation returns to
 `CatchingUp`. The stage is kept, the predecessor keeps serving, and the
 primary proposes again once followers are ready, after a backoff from 1 s to
 60 s. A primary restarted while `Proposed` commits the withdrawal and the
-written-ahead audits before it serves any request.
+written-ahead audits as soon as its store opens, before any background writer
+(consumer and outbox recovery, columnar projections, sagas, outbox delivery,
+retention) starts and before it serves any request. If the store refuses the
+withdrawal, start-up fails retryably with the graph-build class
+`proposed_withdrawal` and nothing is served; the next start tries again.
 
 `GetContractMigrationOperation` and `riffdb migrate status` report the
 `proposed` and `activating` phases with `followers_stage_ready`,

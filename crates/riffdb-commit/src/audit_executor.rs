@@ -1898,24 +1898,19 @@ impl CoordinatorCutoverSealHandle {
     /// primary fence and its own service audits, which are admitted whole
     /// (`ADR-0380` Amendment 1), until [`Self::seal`] or [`Self::unseal`].
     pub fn seal_proposal(&self) {
-        self.submission_gate
-            .cutover_sealed
-            .store(CUTOVER_SEAL_PROPOSED, Ordering::SeqCst);
+        self.submission_gate.set_cutover_seal(CUTOVER_SEAL_PROPOSED);
     }
 
     /// For an `Activating` cutover: refuses every later authoritative unit,
     /// a primary fence included, until [`Self::unseal`].
     pub fn seal(&self) {
         self.submission_gate
-            .cutover_sealed
-            .store(CUTOVER_SEAL_ACTIVATING, Ordering::SeqCst);
+            .set_cutover_seal(CUTOVER_SEAL_ACTIVATING);
     }
 
     /// Admits authoritative units again.
     pub fn unseal(&self) {
-        self.submission_gate
-            .cutover_sealed
-            .store(CUTOVER_SEAL_OPEN, Ordering::SeqCst);
+        self.submission_gate.set_cutover_seal(CUTOVER_SEAL_OPEN);
     }
 
     /// Whether the backstop is set.
@@ -5199,8 +5194,6 @@ fn reject_work_unit_not_admitted(unit: WorkUnit) {
     }
 }
 
-/// Whether a unit could commit an authoritative transaction: everything but
-/// a read-only command and an idempotency inspection.
 /// Whether a unit is a primary fence, the one authoritative unit a
 /// `Proposed` cutover admits (`ADR-0380` decision 5).
 const fn work_unit_is_primary_fence(unit: &WorkUnit) -> bool {
@@ -5210,10 +5203,15 @@ const fn work_unit_is_primary_fence(unit: &WorkUnit) -> bool {
     )
 }
 
-/// Whether a unit holds only a `FenceReplicationPrimary` operation's own
-/// service audits, which a `Proposed` cutover admits with the fence itself
-/// (`ADR-0380` Amendment 1).
-fn work_unit_is_primary_fence_audit(unit: &WorkUnit) -> bool {
+/// How many performed primary fences a `Proposed` seal tracks between their
+/// `Started` and terminal rows; a further fence's `Started` row is refused
+/// retryably.
+const MAX_SEALED_PERFORMED_FENCES: usize = 16;
+
+/// The `FenceReplicationPrimary` service audits of a unit, as a `Proposed`
+/// seal judges them (`ADR-0380` Amendment 1). `None` when the unit holds
+/// anything else.
+fn work_unit_fence_audits(unit: &WorkUnit) -> Option<Vec<&AdministrationAuditSubmission>> {
     fn fence_audit(input: &dyn AdministrationAuditInputView) -> bool {
         *input.operation() == riffdb_types::ServiceOperationV1::FenceReplicationPrimary
     }
@@ -5225,18 +5223,18 @@ fn work_unit_is_primary_fence_audit(unit: &WorkUnit) -> bool {
             }
         }
     }
-    match unit {
+    let submissions: Vec<&AdministrationAuditSubmission> = match unit {
         WorkUnit::Single(CoordinatorMessage::AdministrationAudit { submission, .. }) => {
-            fence_submission(submission)
+            vec![submission]
         }
-        WorkUnit::AuditGroup(group) => {
-            !group.is_empty()
-                && group
-                    .iter()
-                    .all(|(submission, _)| fence_submission(submission))
-        }
-        _ => false,
-    }
+        WorkUnit::AuditGroup(group) => group.iter().map(|(submission, _)| submission).collect(),
+        _ => return None,
+    };
+    (!submissions.is_empty()
+        && submissions
+            .iter()
+            .all(|submission| fence_submission(submission)))
+    .then_some(submissions)
 }
 
 fn work_unit_may_commit(unit: &WorkUnit) -> bool {
@@ -5578,6 +5576,11 @@ struct SubmissionGate {
     /// unit but a primary fence, and while it is `Activating` every one.
     /// Reversible, and never a lifecycle transition.
     cutover_sealed: AtomicU8,
+    /// The requests whose primary fence `Started` row a `Proposed` seal
+    /// admitted: a fence's terminal row is admitted only after its own
+    /// `Started` row (`ADR-0380` Amendment 1). Cleared whenever the seal
+    /// changes.
+    performed_fences: std::sync::Mutex<Vec<riffdb_types::RequestId>>,
 }
 
 impl SubmissionGate {
@@ -5586,7 +5589,68 @@ impl SubmissionGate {
             state: AtomicUsize::new(0),
             primary: Arc::new(primary),
             cutover_sealed: AtomicU8::new(CUTOVER_SEAL_OPEN),
+            performed_fences: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    /// Moves the seal to `state` and forgets the fences the last one admitted.
+    fn set_cutover_seal(&self, state: u8) {
+        self.performed_fences
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.cutover_sealed.store(state, Ordering::SeqCst);
+    }
+
+    /// Whether a `Proposed` seal admits `unit` as the audit of a performed
+    /// primary fence (`ADR-0380` Amendment 1): a fence's `Started` row, which
+    /// is written only once the fence is authorized, or a terminal row after
+    /// the `Started` row this seal admitted for the same request. A
+    /// standalone `Denied`, `Failed` or `Cancelled` fence row performs no
+    /// fence and is refused retryably, as every other audit is.
+    fn admits_performed_fence_audit(&self, unit: &WorkUnit) -> bool {
+        let Some(submissions) = work_unit_fence_audits(unit) else {
+            return false;
+        };
+        let mut performed = self
+            .performed_fences
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut started = Vec::new();
+        for submission in submissions {
+            let admitted = match submission {
+                AdministrationAuditSubmission::Single(input) => {
+                    if *input.phase() == riffdb_types::ServiceAuditPhaseV1::Started {
+                        let opens = *input.link() == riffdb_types::ServiceAuditLinkV1::None;
+                        if opens
+                            && !performed.contains(input.request_id())
+                            && !started.contains(input.request_id())
+                        {
+                            started.push(*input.request_id());
+                        }
+                        opens
+                    } else {
+                        performed.contains(input.request_id())
+                    }
+                }
+                AdministrationAuditSubmission::FusedPair {
+                    started: start,
+                    terminal,
+                } => {
+                    *start.phase() == riffdb_types::ServiceAuditPhaseV1::Started
+                        && *start.link() == riffdb_types::ServiceAuditLinkV1::None
+                        && terminal.request_id() == start.request_id()
+                }
+            };
+            if !admitted {
+                return false;
+            }
+        }
+        if performed.len() + started.len() > MAX_SEALED_PERFORMED_FENCES {
+            return false;
+        }
+        performed.extend(started);
+        true
     }
 
     fn is_cutover_sealed(&self) -> bool {
@@ -5600,7 +5664,7 @@ impl SubmissionGate {
             CUTOVER_SEAL_PROPOSED => {
                 work_unit_may_commit(unit)
                     && !work_unit_is_primary_fence(unit)
-                    && !work_unit_is_primary_fence_audit(unit)
+                    && !self.admits_performed_fence_audit(unit)
             }
             _ => work_unit_may_commit(unit),
         }

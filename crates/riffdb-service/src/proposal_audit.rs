@@ -100,6 +100,17 @@ pub(crate) const fn is_stream_audit(operation: ServiceOperationV1) -> bool {
     )
 }
 
+/// The operations whose standalone refusal (a `Denied`, `Failed` or
+/// `Cancelled` row written before any `Started` row) is written ahead while a
+/// proposal is open. A primary fence is admitted past the proposal's
+/// backstops only when it is performed (`ADR-0380` Amendment 1): its request
+/// refused before its `Started` row performs no fence, so its row must not
+/// end the attempt either.
+#[must_use]
+pub(crate) const fn is_standalone_written_ahead_operation(operation: ServiceOperationV1) -> bool {
+    matches!(operation, ServiceOperationV1::FenceReplicationPrimary)
+}
+
 /// How often one audit is routed again after the proposal it waited for
 /// ended, before it is refused retryably.
 pub(crate) const MAX_PROPOSAL_AUDIT_ROUTES: usize = 8;

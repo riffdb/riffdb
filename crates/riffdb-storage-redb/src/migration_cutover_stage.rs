@@ -55,6 +55,9 @@ pub(crate) enum CutoverEdge {
     FollowerCommitted,
     /// The withdrawal sync row is committed, before the receipt changes.
     WithdrawalCommitted,
+    /// One batch of a proposal's written-ahead audit intents is committed,
+    /// before the next batch and before the sidecar is removed.
+    IntentBatchCommitted,
 }
 
 /// Kills the process, without unwinding, right after `edge` when a
@@ -70,6 +73,7 @@ pub(crate) fn cutover_edge(_edge: CutoverEdge) {
             CutoverEdge::MarkerDurable => "marker-durable",
             CutoverEdge::FollowerCommitted => "follower-committed",
             CutoverEdge::WithdrawalCommitted => "withdrawal-committed",
+            CutoverEdge::IntentBatchCommitted => "intent-batch-committed",
         };
         if std::env::var("RIFFDB_ONLINE_CUTOVER_EDGE").as_deref() == Ok(name) {
             crate::hooks::abort_without_core_dump();

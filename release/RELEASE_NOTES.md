@@ -481,9 +481,12 @@ are not part of the `v0.2.5` artifacts.
   each. A new stream is refused retryably when the sidecar is full. While a
   proposal is open, offline maintenance starts and `DemotePrimaryToFollower`
   are refused retryably with storage unavailable, a primary fence ends the
-  attempt and the predecessor keeps serving, and a database with an active
-  online migration is not hibernated. A primary restarted while `Proposed`
-  withdraws before it serves. Release
+  attempt and the predecessor keeps serving, a fence request denied, failed
+  or cancelled before it starts is audited through the sidecar and ends
+  nothing, and a database with an active online migration is not hibernated.
+  A primary restarted while `Proposed` withdraws as soon as its store opens,
+  before any background writer starts; if the withdrawal is refused, start-up
+  fails retryably (`class=proposed_withdrawal`). Release
   limit: followers do not yet prepare a proposed cutover. Until they do, an
   online migration on a quorum-acknowledgement primary with registered
   followers stays in `CatchingUp`, and the predecessor keeps serving. See

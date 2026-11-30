@@ -389,10 +389,11 @@ pub(crate) fn reconcile_and_spawn_online_migration_if_active(
             })
         }
         riffdb_storage_api::OnlineMigrationPhaseV1::Proposed => {
-            // The withdrawal was refused (a restored-source open still
-            // building its locator index): it is retried off the start-up
-            // path, and catch-up resumes once it commits (`ADR-0380`
-            // decisions 12 and 16).
+            // The graph withdrew a `Proposed` receipt before any writer
+            // started, or failed start-up (`ADR-0380` decisions 12 and 16),
+            // so this generation never reaches here with one. Should it,
+            // the withdrawal is retried off the start-up path, and catch-up
+            // resumes once it commits.
             Ok(ReconciledOnlineMigration {
                 worker: None,
                 activating_completion: Some(spawn_proposed_withdrawal(

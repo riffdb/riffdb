@@ -3608,22 +3608,59 @@ fn only_primary_fence_audits<'a>(
     })
 }
 
+/// Under a `Proposed` store flag, whether `intent`, a primary fence's own
+/// audit, belongs to a fence that is performed (`ADR-0380` Amendment 1): its
+/// `Started` row, written only once the fence is authorized, or a terminal
+/// row closing that request's open `Started` row. A standalone `Denied`,
+/// `Failed` or `Cancelled` fence row performs no fence and is refused
+/// retryably, as every other audit is.
+fn performed_fence_audit(
+    lifecycle: Option<&ServiceLifecycle>,
+    intent: &ServiceAuditAppendIntentV1,
+) -> bool {
+    intent.phase() == ServiceAuditPhaseV1::Started
+        || matches!(
+            lifecycle,
+            Some(ServiceLifecycle::Started {
+                record,
+                terminal: false,
+            }) if record.operation() == riffdb_types::ServiceOperationV1::FenceReplicationPrimary
+        )
+}
+
 impl RedbOperationalPorts {
     /// The direct write of a service-audit group, admitted past a `Proposed`
     /// cutover's store flag only when it holds a primary fence's own audits
-    /// and nothing else (`ADR-0380` Amendment 1).
+    /// and nothing else (`ADR-0380` Amendment 1). The second value is set
+    /// when that flag admitted it, so each intent must then be part of a
+    /// performed fence ([`performed_fence_audit`]).
     fn begin_service_audit_write(
         &self,
         intents: &[&ServiceAuditAppendIntentV1],
-    ) -> Result<RedbWriteAccess, StorageError> {
+    ) -> Result<(RedbWriteAccess, bool), StorageError> {
         if only_primary_fence_audits(intents.iter().copied()) {
-            self.begin_primary_fence_audit_write()
+            let access = self.begin_primary_fence_audit_write()?;
+            Ok((access, self.proposal_sealed()))
         } else {
             self.begin_attributed_write(
                 riffdb_storage_api::ChangelogAttributionV3::DirectApplicationOrServiceAuditGroup,
             )
+            .map(|access| (access, false))
         }
     }
+
+    /// Whether a `Proposed` cutover's store flag is set; read under the
+    /// mutation lease the caller's write holds.
+    fn proposal_sealed(&self) -> bool {
+        self.shared.cutover_sealed() && !self.shared.cutover_activating()
+    }
+}
+
+/// Refuses, retryably and writing nothing, a fence audit group a `Proposed`
+/// store flag admitted whose intent is not part of a performed fence.
+fn refuse_unperformed_fence_audit<T>(access: RedbWriteAccess) -> Result<T, StorageError> {
+    access.abort()?;
+    Err(storage_error(StorageErrorKind::Unavailable))
 }
 
 impl RedbOperationalPorts {
@@ -3640,7 +3677,8 @@ impl RedbOperationalPorts {
         if intents.is_empty() || intents.len() > riffdb_storage_api::MAX_GROUPED_WRITE_TRANSITIONS {
             return Err(storage_error(StorageErrorKind::LimitExceeded));
         }
-        let access = self.begin_service_audit_write(&intents.iter().collect::<Vec<_>>())?;
+        let (access, fence_only) =
+            self.begin_service_audit_write(&intents.iter().collect::<Vec<_>>())?;
         let transaction = access.transaction()?;
         let allocator = validate_administration_tail(&access)?;
         let distinct_requests = intents
@@ -3667,6 +3705,9 @@ impl RedbOperationalPorts {
             let lifecycle = lifecycles
                 .get_mut(&intent.request_id())
                 .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
+            if fence_only && !performed_fence_audit(lifecycle.as_ref(), intent) {
+                return refuse_unperformed_fence_audit(access);
+            }
             if !service_phase_allowed(lifecycle.as_ref(), intent)
                 || !service_link_is_valid(transaction, intent)?
             {
@@ -3727,7 +3768,13 @@ impl ServiceAuditAppendRepository for RedbOperationalPorts {
         started: &ServiceAuditAppendIntentV1,
         terminal: &ServiceAuditAppendIntentV1,
     ) -> Result<ServiceAuditAppendResult, StorageError> {
-        let access = self.begin_service_audit_write(&[started, terminal])?;
+        let (access, fence_only) = self.begin_service_audit_write(&[started, terminal])?;
+        if fence_only
+            && (started.phase() != ServiceAuditPhaseV1::Started
+                || started.request_id() != terminal.request_id())
+        {
+            return refuse_unperformed_fence_audit(access);
+        }
         // A reused client request_id already carrying any durable service-audit
         // lifecycle is a call-scoped phase conflict, not a storage invariant
         // breach (ADR-0370).
@@ -3767,7 +3814,8 @@ impl ServiceAuditAppendRepository for RedbOperationalPorts {
         {
             return Err(storage_error(StorageErrorKind::LimitExceeded));
         }
-        let access = self.begin_service_audit_write(&intents.iter().collect::<Vec<_>>())?;
+        let (access, fence_only) =
+            self.begin_service_audit_write(&intents.iter().collect::<Vec<_>>())?;
         let transaction = access.transaction()?;
         let allocator = validate_administration_tail(&access)?;
         let distinct_requests = intents
@@ -3786,6 +3834,9 @@ impl ServiceAuditAppendRepository for RedbOperationalPorts {
             let lifecycle =
                 service_lifecycle_in_write(&access, &audit, intent.request_id(), sequences)?;
             drop(audit);
+            if fence_only && !performed_fence_audit(lifecycle.as_ref(), intent) {
+                return refuse_unperformed_fence_audit(access);
+            }
             matching.push(is_matching_start(lifecycle.as_ref(), intent));
             let phase_allowed = service_phase_allowed(lifecycle.as_ref(), intent);
             allowed.push(phase_allowed && service_link_is_valid(transaction, intent)?);
@@ -3855,10 +3906,11 @@ impl ServiceAuditAppendRepository for RedbOperationalPorts {
         {
             return Err(storage_error(StorageErrorKind::LimitExceeded));
         }
-        let access = if only_primary_fence_audits(intents.iter()) {
-            self.begin_deferred_primary_fence_audit_write()?
+        let (access, fence_only) = if only_primary_fence_audits(intents.iter()) {
+            let access = self.begin_deferred_primary_fence_audit_write()?;
+            (access, self.proposal_sealed())
         } else {
-            self.begin_deferred_service_audit_write()?
+            (self.begin_deferred_service_audit_write()?, false)
         };
         validate_administration_tail(&access)?;
         let distinct_requests = intents
@@ -3874,6 +3926,9 @@ impl ServiceAuditAppendRepository for RedbOperationalPorts {
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
             let lifecycle = service_lifecycle_in_access(&access, intent.request_id(), sequences)?;
+            if fence_only && !performed_fence_audit(lifecycle.as_ref(), intent) {
+                return refuse_unperformed_fence_audit(access);
+            }
             matching.push(is_matching_start(lifecycle.as_ref(), intent));
             let phase_allowed = service_phase_allowed(lifecycle.as_ref(), intent);
             allowed.push(phase_allowed && service_link_is_valid_access(&access, intent)?);

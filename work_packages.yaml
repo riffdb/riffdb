@@ -37728,18 +37728,28 @@ work_packages:
         hold is failed retryably first. This is the fail-closed answer, because the withdrawal must be
         the first transaction after P (decision 12), so no writer may resume ahead of it, and
         only start-up commits it before the transport serves.
-      - A start-up withdrawal refused with Unavailable (a restored-source open still building its
-        locator index) is retried off the start-up path with the Activating completion's backoff
-        and shutdown cancel, then resumes catch-up through the driver's apply trigger.
-      - ADR-0380 Amendment 1. While Proposed, both backstops admit a FenceReplicationPrimary
-        operation's own service audits, recognised by operation on the direct and journaled
-        paths, and its PrimaryFence transaction; a group mixing a fence audit with any other
-        is refused. A fence's first commit after P ends the attempt and the node clears both
-        backstops without withdrawing or activating.
-      - A restarted primary withdraws a Proposed attempt, and commits its intents, inside the
-        graph build before the activated service is installed. Any other receipt is still
-        reconciled by the ready process, so an operator can abort a Snapshotting receipt while
-        start-up reconciles.
+      - A restarted primary withdraws a Proposed attempt, and commits its intents, in the graph
+        build right after the store opens, before consumer and outbox recovery, columnar
+        control registration, the coordinator, the columnar worker and every later lane. Intents
+        a withdrawal left beside a receipt no longer Proposed commit there too. Any refusal of
+        that step fails start-up retryably (graph build class proposed_withdrawal); no writer
+        and no service is installed, and the next start tries again. The deferred withdrawal in
+        the ready process's reconcile is kept only as a defensive path this generation never
+        reaches. Any other receipt is still reconciled by the ready process, so an operator can
+        abort a Snapshotting receipt while start-up reconciles.
+      - ADR-0380 Amendment 1. While Proposed, both backstops admit a performed fence only, namely its
+        PrimaryFence transaction, its Started row (written only after authorize_primary_fence
+        allows it) and a terminal row after that Started row. The coordinator tracks the
+        Started rows its Proposed seal admitted (at most 16, cleared whenever the seal
+        changes); the store flag checks each fence intent against its request's lifecycle on
+        the direct, sequence, fused and journaled paths. A standalone Denied, Failed or
+        Cancelled fence row (an unprivileged principal, any hosted-HTTP fence, a cancelled or
+        failed preparation) performs no fence. Decision taken. The service writes that row
+        ahead into the proposal sidecar, as decision 6 does for stream audits, so the refusal
+        stays audited, the caller gets its typed answer, and the attempt is not ended; both
+        backstops refuse such a row retryably as a defect backstop. A fence's first commit
+        after P ends the attempt and the node clears both backstops without withdrawing or
+        activating.
       - Decision 13 is enforced at the cutover route. DemotePrimaryToFollower (and the CLI
         switchover built on it) is admitted and then answers StorageUnavailable while the gate
         is proposing. While Activating the demotion still queues behind the inline swap.
@@ -37749,8 +37759,11 @@ work_packages:
       - Verify-first (ADR-0380 Consequences, WP-958 list), recorded. The registration, archive,
         exact, projection and scrub workers commit nothing to the predecessor after P while a
         proposal is open. Every authoritative write site checks the store flag, which refuses
-        all but the fence and the withdrawal while Proposed; the exact, projection and columnar
-        workers write the derived sidecar, which carries no changelog transaction; archive and
+        all but the fence and the withdrawal while Proposed; the exact and projection workers
+        write the derived sidecar, which carries no changelog transaction; the columnar worker
+        and columnar control registration commit authoritative ColumnarProjectionControl
+        transactions (an earlier note here said otherwise; that was wrong), held while a
+        proposal is open and, on a restart, started only after the start-up withdrawal; archive and
         scrub are offline operations whose starts are refused while an online migration is
         active. the_withdrawal_is_the_first_transaction_after_p_ahead_of_every_released_write
         reads the changelog after P with the workers running. A database with an active online
@@ -37769,10 +37782,23 @@ work_packages:
         Amendment 1; decision 4 (maintenance refusal, hibernation, verify-first record);
         decision 13 for Proposed; the grouped, measured audit drain; the in-place sidecar
         append; and the restart withdrawal before serving.
-      - A restarted primary's saga, outbox and retention workers start inside the graph build
-        and are not held there. One that commits before the start-up withdrawal ends the
-        attempt as superseded (a recorded withdrawal, never an activation); the restart test
-        saw only the start-up activation ahead of the withdrawal.
+      - Review 2 (FIX verdict), fixed RED then GREEN. Finding 1. A restart while Proposed
+        committed ColumnarProjectionControl between the start-up DirtyActivation and the
+        withdrawal, and a refused start-up withdrawal was discarded while the service installed
+        unheld; quorum_proposal::a_restart_while_proposed_withdraws_before_any_writer_lane_commits
+        and a_refused_startup_withdrawal_fails_start_up_before_any_writer_commits now pass.
+        The boundary test drives the columnar lane (an unbuilt configured projection); the
+        GATE_A contract has no saga or outbox work, and those lanes already started after the
+        old withdrawal site, so they are covered structurally, not by that test. Finding 2. An
+        unprivileged fence's Denied row ended the attempt (RED was CatchingUp, last withdrawal
+        Deadline); quorum_proposal::a_denied_fence_while_proposed_leaves_the_attempt_to_activate
+        now activates on attempt 1 with the denial audited once. The hosted-HTTP fence path is
+        not driven by a boundary test; it takes the same prestart-terminal route. Finding 3.
+        online_cutover_restart's kill matrix gains intent-batch-committed (300 intents, killed
+        after the first 256-intent batch, before the sidecar is removed); the restart drain
+        appends exactly the remaining 44 and every intent is in the store once. Mutant (c),
+        service_phase_allowed removed from append_service_audit_sequence, is killed there (300
+        appended instead of 44).
       - The hibernation refusal is proven by a crate unit test over a real maintenance slot
         and multi-database graph, not by a daemon-level test.
       - The matrix failure GetActiveContract StorageUnavailable in
@@ -37790,8 +37816,17 @@ work_packages:
         migration waits in CatchingUp while v1 serves. This fails closed, and MIGRATIONS.md and
         the release notes state it.
       - A store that refuses the start-up commit of a withdrawn attempt's leftover intents
-        (Unavailable) keeps them. The next proposal refuses to start over them until a later
-        start-up commits them.
+        fails start-up retryably and keeps them; the next start commits them.
+      - Not fixed (lower severity). Demotion while Activating. cutover_hold_gate.rs keys the
+        decision 13 refusal on gate mode, not receipt phase, so between a durable Activating
+        and begin_hold() a demotion is refused when decision 13 says it should complete after
+        the swap. Fail-closed and retryable. A daemon-level multi-database hibernation test
+        (idle_hibernate with an open migration, plus a control without one) is still owed; the
+        crate unit test remains the proof.
+      - quorum_proposal::an_acknowledgement_admitted_before_the_freeze_commits_before_p failed
+        once ("the application write never reached the follower") when the module ran with
+        other daemon tests on two threads, and passed twice alone. Timing under load; not
+        related to the review fixes.
       - The bounds come from one workstation in the debug test profile, so they are
         conservative for release builds but are not yet bench evidence. ADR-0380 does not yet
         record them (CQA-009 stays partial).

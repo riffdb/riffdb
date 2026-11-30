@@ -781,35 +781,76 @@ impl MaintenanceController {
     }
 
     /// Withdraws a `Proposed` attempt left by a crash, and commits its
-    /// written-ahead audit intents, on the freshly opened store before the
-    /// graph installs its activated service: the withdrawal must precede
-    /// every write the restarted primary serves (`ADR-0380` decisions 12 and
-    /// 16). Any other receipt is left to the ready process's reconcile. A
-    /// withdrawal refused here (a restored-source open still building its
-    /// locator index) is retried off the start-up path by that reconcile,
-    /// and an unreadable receipt surfaces there too.
+    /// written-ahead audit intents, on the freshly opened store before any
+    /// writer of the graph exists: the withdrawal must be the first
+    /// transaction after the store's own activation, ahead of every lane and
+    /// every write the restarted primary serves (`ADR-0380` decisions 6, 12
+    /// and 16). Intents a withdrawal left in the sidecar of a receipt that is
+    /// no longer `Proposed` commit here too. Any other receipt is left to the
+    /// ready process's reconcile.
+    ///
+    /// Any refusal is returned, and the caller fails start-up retryably: a
+    /// store that refused the withdrawal installs no writer, so nothing can
+    /// commit ahead of it on a later attempt.
     pub(crate) fn withdraw_proposed_before_serving(
         &self,
         shared_ports: &riffdb_storage_redb::RedbSharedPorts,
-    ) {
-        let proposed = self.storage.read().ok().is_some_and(|slot| {
-            slot.ordinary_ref().ok().is_some_and(|storage| {
-                matches!(
-                    storage.active_online_contract_migration_receipt(),
-                    Ok(Some(receipt))
-                        if receipt.current_phase()
-                            == riffdb_storage_api::OnlineMigrationPhaseV1::Proposed
-                )
-            })
-        });
-        if !proposed {
-            return;
-        }
-        let Ok(build) = crate::maintenance_driver::contract_migration_backup_build_metadata()
-        else {
-            return;
+    ) -> Result<(), StorageError> {
+        use riffdb_storage_api::OnlineMigrationPhaseV1 as Phase;
+        let unavailable = || StorageError::new(StorageErrorKind::Unavailable, None);
+        let receipt = {
+            let Ok(slot) = self.storage.read() else {
+                return Err(unavailable());
+            };
+            // No ordinary store (an offline operation owns it): no online
+            // receipt can be in flight.
+            let Ok(storage) = slot.ordinary_ref() else {
+                return Ok(());
+            };
+            storage.active_online_contract_migration_receipt()?
         };
-        let _ = self.reconcile_online_migration_after_reopen(shared_ports, &build);
+        let Some(receipt) = receipt else {
+            return Ok(());
+        };
+        match receipt.current_phase() {
+            Phase::Proposed => {
+                #[cfg(feature = "test-fixtures")]
+                if std::env::var_os("RIFFDB_TEST_REFUSE_STARTUP_WITHDRAWAL").is_some() {
+                    return Err(unavailable());
+                }
+                let build = crate::maintenance_driver::contract_migration_backup_build_metadata()
+                    .map_err(|_| unavailable())?;
+                match self.reconcile_online_migration_after_reopen(shared_ports, &build)? {
+                    // The reconcile keeps a refused withdrawal `Proposed`.
+                    Some(still) if still.current_phase() == Phase::Proposed => Err(unavailable()),
+                    _ => Ok(()),
+                }
+            }
+            Phase::Backfilling | Phase::Paused | Phase::CatchingUp => {
+                let _receipt_guard = self
+                    .storage
+                    .lock_online_receipt()
+                    .map_err(|_| unavailable())?;
+                let slot = self.storage.read().map_err(|_| unavailable())?;
+                let maintenance = slot.ordinary_ref().map_err(|_| unavailable())?;
+                let operation_id = receipt.operation_id();
+                if riffdb_storage_redb::RedbOnlineMigrationController::proposal_audit_intents(
+                    maintenance,
+                    operation_id,
+                )?
+                .is_empty()
+                {
+                    return Ok(());
+                }
+                riffdb_storage_redb::RedbOnlineMigrationController::commit_proposal_audit_intents_on_store(
+                    maintenance,
+                    shared_ports,
+                    operation_id,
+                )
+                .map(|_| ())
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Reconciles a persisted online migration receipt after `v1` reopens.

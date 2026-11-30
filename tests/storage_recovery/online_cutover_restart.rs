@@ -11,9 +11,11 @@ use super::online_cutover_compose_commit::{
 use super::*;
 
 use riffdb_storage_api::{
+    AdministrationAuditReader as _, AdministrationAuditScan, AdministrationAuditScanRequest,
     ChangelogHistoryPointV3, OnlineMigrationProposalSidecarV1, OnlineMigrationReplicationEventV1,
     OnlineMigrationWithdrawalReasonV1, ProposalAuditIntentV1, ServiceAuditAppendIntentV1,
-    ServiceAuditAppendRepository as _, ServiceAuditAppendResult,
+    ServiceAuditAppendRepository as _, ServiceAuditAppendResult, StorageScanLimit,
+    StoredAdministrationAuditRecordV1,
 };
 use riffdb_storage_redb::{
     ActivatingCutoverResolution, OnlineSourceStageStanding, online_source_stage_standing,
@@ -50,6 +52,81 @@ fn stream_intent(seed: u8, phase: ServiceAuditPhaseV1) -> ProposalAuditIntentV1 
         )
         .unwrap(),
     )
+}
+
+/// One of many distinct stream-open audits, numbered `n`.
+fn numbered_intent(n: u16) -> ProposalAuditIntentV1 {
+    let [high, low] = n.to_be_bytes();
+    ProposalAuditIntentV1::new(
+        ServiceAuditAppendIntentV1::new(
+            RequestId::from_unix_milliseconds_and_random(
+                1_700_000_000_000,
+                [0x5a, 0x5a, 0x5a, high, low, 0, 0, 0, 0, 0],
+            )
+            .unwrap(),
+            Timestamp::new(1_700_000_020, u32::from(n)).unwrap(),
+            ServiceOperationV1::StreamChangelog,
+            ServiceAuditPhaseV1::Started,
+            AuditPrincipalV1::new(
+                ActorId::new("replication-follower").unwrap(),
+                ActorKind::Service,
+                CapabilityId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x22; 10])
+                    .unwrap(),
+                NonZeroU64::MIN,
+            ),
+            ServiceIngressKindV1::Grpc,
+            ServiceAuditTargetsV1::empty(),
+            None,
+            ServiceAuditLinkV1::None,
+        )
+        .unwrap(),
+    )
+}
+
+/// More intents than one drain transaction holds, so the drain commits them
+/// in two batches.
+const DRAINED_INTENTS: u16 = 300;
+
+/// How many service-audit rows the store holds for each intent's request and
+/// phase.
+fn audit_row_counts(ports: &RedbOperationalPorts, intents: &[ProposalAuditIntentV1]) -> Vec<usize> {
+    let limit = StorageScanLimit::new(64).unwrap();
+    let mut rows = Vec::new();
+    let mut after = None;
+    loop {
+        assert!(
+            rows.len() <= 4 * usize::from(DRAINED_INTENTS) + 64,
+            "bounded scan"
+        );
+        match ports
+            .scan_administration_audit(AdministrationAuditScanRequest::new(after, limit))
+            .unwrap()
+        {
+            AdministrationAuditScan::Page {
+                records,
+                next_after,
+            } => {
+                rows.extend(records.into_iter().map(|item| item.into_parts().0));
+                after = Some(next_after);
+            }
+            AdministrationAuditScan::ExactEnd { records } => {
+                rows.extend(records.into_iter().map(|item| item.into_parts().0));
+                break;
+            }
+        }
+    }
+    intents
+        .iter()
+        .map(|intent| {
+            rows.iter()
+                .filter(|row| {
+                    matches!(row, StoredAdministrationAuditRecordV1::Service(service)
+                        if service.request_id() == intent.intent().request_id()
+                            && service.phase() == intent.intent().phase())
+                })
+                .count()
+        })
+        .collect()
 }
 
 fn sidecar_path(maintenance: &RedbMaintenanceStorage) -> PathBuf {
@@ -373,13 +450,16 @@ fn a_primary_restarted_while_activating_commits_c_before_the_predecessor_opens()
 
 // --- process kill at each durable edge of the restart rules ----------------
 
-const RESTART_KILL_EDGES: [(&str, &str); 3] = [
+const RESTART_KILL_EDGES: [(&str, &str); 4] = [
     // Resolution commits C on the stage, then is killed before the rename.
     ("source-committed", "resolve"),
     // The restart's withdrawal row is committed, the receipt not yet moved.
     ("withdrawal-committed", "reconcile"),
     // An intent frame is half written when the process dies.
     ("intent-torn", "append"),
+    // The restart's withdrawal committed and the first batch of its
+    // intents drained; the second batch and the sidecar's removal have not.
+    ("intent-batch-committed", "reconcile"),
 ];
 
 #[test]
@@ -450,7 +530,7 @@ fn run_restart_kill_child(root: &Path, action: &str, edge: &str) -> std::process
         .unwrap()
 }
 
-// req: MIG-022, MIG-023, REP-005
+// req: CQA-006, MIG-022, MIG-023, REP-005
 #[cfg(unix)]
 #[test]
 fn a_process_killed_at_each_restart_edge_reopens_whole_and_converges() {
@@ -462,6 +542,23 @@ fn a_process_killed_at_each_restart_edge_reopens_whole_and_converges() {
             activating_harness(&case, false)
         } else {
             proposed_harness(&case)
+        };
+        let drained = if edge == "intent-batch-committed" {
+            let maintenance = layout.maintenance();
+            let mut log = RedbOnlineMigrationController::open_proposal_audit_log(
+                &maintenance,
+                harness_operation(),
+            )
+            .unwrap();
+            (0..DRAINED_INTENTS)
+                .map(|n| {
+                    let intent = numbered_intent(n);
+                    let _ = log.append(intent.clone()).unwrap();
+                    intent
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
         };
         let status = run_restart_kill_child(&case.0, action, edge);
         assert_eq!(
@@ -525,6 +622,49 @@ fn a_process_killed_at_each_restart_edge_reopens_whole_and_converges() {
                     }
                     other => panic!("withdrawal row is {other:?}"),
                 }
+            }
+            "intent-batch-committed" => {
+                // The withdrawal moved the receipt on, and the sidecar still
+                // holds every intent: the first batch is in the store.
+                assert_eq!(
+                    receipt(&maintenance).current_phase(),
+                    OnlineMigrationPhaseV1::CatchingUp
+                );
+                assert_eq!(
+                    RedbOnlineMigrationController::proposal_audit_intents(
+                        &maintenance,
+                        harness_operation(),
+                    )
+                    .unwrap(),
+                    drained
+                );
+                let mut ports = open_operational_standard(&layout.database, primary_database_id());
+                let committed = audit_row_counts(&ports, &drained);
+                let batch = riffdb_storage_api::MAX_GROUPED_WRITE_TRANSITIONS;
+                assert!(
+                    committed[..batch].iter().all(|count| *count == 1)
+                        && committed[batch..].iter().all(|count| *count == 0),
+                    "exactly the first batch committed before the kill"
+                );
+                // The restart drains the sidecar again, as start-up does for a
+                // receipt the withdrawal moved on: the committed batch appends
+                // nothing, the rest once each, and the sidecar goes.
+                assert_eq!(
+                    RedbOnlineMigrationController::commit_proposal_audit_intents(
+                        &maintenance,
+                        &mut ports,
+                        harness_operation(),
+                    )
+                    .unwrap(),
+                    drained.len() - batch
+                );
+                assert!(!sidecar_path(&maintenance).exists(), "the drain finished");
+                assert_eq!(
+                    audit_row_counts(&ports, &drained),
+                    vec![1; drained.len()],
+                    "each intent is in the store exactly once"
+                );
+                let _ = ports.complete_graceful_close();
             }
             "intent-torn" => {
                 let mut log = RedbOnlineMigrationController::open_proposal_audit_log(

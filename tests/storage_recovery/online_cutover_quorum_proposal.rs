@@ -1256,3 +1256,312 @@ async fn a_fence_while_a_quorum_proposal_is_open_ends_the_attempt_and_keeps_serv
         "store=false coordinator=false"
     );
 }
+
+/// The attributions a restart may commit after `P` before its withdrawal:
+/// only the store's own activation, clean close and start-up checkpoint
+/// (`ADR-0380` decisions 12 and 16).
+fn activation_only(attribution: riffdb_storage_api::ChangelogAttributionV3) -> bool {
+    use riffdb_storage_api::ChangelogAttributionV3 as Attribution;
+    matches!(
+        attribution,
+        Attribution::DirtyActivation
+            | Attribution::CleanClose
+            | Attribution::ValidatedPrefixCheckpoint
+    )
+}
+
+impl QuorumProposal {
+    /// Configures a columnar projection over `Row` the daemon has never
+    /// built: its next start registers its control and runs its first pass,
+    /// both authoritative `ColumnarProjectionControl` transactions.
+    fn configure_unbuilt_columnar_projection(&self) {
+        let mut document = fs::read_to_string(self.fixture.config("primary")).expect("read config");
+        document.push_str(
+            "\n[[projections]]\nname = \"row_values\"\nentity = \"Row\"\nprojected_fields = [\"value\"]\norg_scope_field = \"value\"\n",
+        );
+        fs::write(self.fixture.config("primary"), document).expect("write config");
+    }
+
+    /// Kills the primary while its attempt is `Proposed`, with a stream open
+    /// written ahead into the sidecar, and returns `P` and the intents.
+    async fn kill_while_proposed(
+        &mut self,
+    ) -> (
+        ChangelogHistoryPointV3,
+        Vec<riffdb_storage_api::ProposalAuditIntentV1>,
+    ) {
+        let ready = Reports {
+            stage_ready: Some(self.operation_id),
+            ..Reports::default()
+        };
+        let readiness = self.follower.open(ready.clone());
+        self.take_edge("ProposalDurable").await;
+        let (_, predecessor) = self.proposal();
+        let reopened = self.follower.open(ready);
+        let _ = self.wait_for_written_ahead_open().await;
+        self.take_edge("ProposalWaitEnded").await;
+        assert_eq!(
+            self.receipt().current_phase(),
+            OnlineMigrationPhaseV1::Proposed
+        );
+        drop(readiness);
+        drop(reopened);
+        let _ = self.primary.kill(RPC_TIMEOUT).expect("kill while proposed");
+        (predecessor, self.intents())
+    }
+
+    /// The attribution of every transaction after `from`, read off the
+    /// stopped primary's store.
+    fn attributions_after(
+        &self,
+        from: ChangelogHistoryPointV3,
+    ) -> Vec<riffdb_storage_api::ChangelogAttributionV3> {
+        let ports = open_primary_ports(&self.fixture.database("primary"));
+        let snapshot = ports.published_changelog_snapshot_v3().expect("v3");
+        let lineage = snapshot
+            .authoritative_state_v3()
+            .expect("state")
+            .history()
+            .lineage();
+        let mut cursor = snapshot
+            .changelog_receipts_v3(lineage, from)
+            .expect("receipts after P");
+        let mut attributions = Vec::new();
+        while let Some(receipt) = cursor.next_receipt().expect("next receipt") {
+            assert!(attributions.len() < 4_096, "bounded read");
+            attributions.push(receipt.attribution());
+        }
+        attributions
+    }
+}
+
+// A primary killed while Proposed restarts with a columnar projection whose
+// control registration and first pass commit at start-up. The withdrawal is
+// still the first transaction after the store's own activation: no writer of
+// the restarted generation commits between `P` and the withdrawal
+// (`ADR-0380` decisions 1, 12 and 16).
+// req: CQA-005, CQA-008, MIG-023
+#[cfg(feature = "test-fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_while_proposed_withdraws_before_any_writer_lane_commits() {
+    use riffdb_storage_api::ChangelogAttributionV3 as Attribution;
+    let mut cluster =
+        QuorumProposal::start("quorum-restart-lanes", 0xe1, &["ProposalWaitEnded"]).await;
+    let (predecessor, intents) = cluster.kill_while_proposed().await;
+    cluster.configure_unbuilt_columnar_projection();
+
+    cluster.restart().await;
+    cluster.wait_withdrawn_and_drained().await;
+    assert_eq!(
+        cluster.receipt().last_withdrawal(),
+        Some(OnlineMigrationWithdrawalReasonV1::Restart)
+    );
+    cluster.stop_and_assert_committed(&intents);
+    let attributions = cluster.attributions_after(predecessor);
+    let withdrawal = attributions
+        .iter()
+        .position(|attribution| *attribution == Attribution::ContractMigrationBatch)
+        .unwrap_or_else(|| panic!("no withdrawal after P: {attributions:?}"));
+    assert!(
+        attributions[..withdrawal]
+            .iter()
+            .all(|attribution| activation_only(*attribution)),
+        "only the store's activation precedes the withdrawal: {attributions:?}"
+    );
+    assert!(
+        attributions[withdrawal..].contains(&Attribution::ColumnarProjectionControl),
+        "the columnar lane committed at the restart, after the withdrawal: {attributions:?}"
+    );
+}
+
+// A start-up whose withdrawal is refused fails retryably before any writer
+// exists: nothing but the store's activation commits after `P`, the receipt
+// stays `Proposed` with its intents, and the next start withdraws the attempt
+// (`ADR-0380` decisions 12 and 16).
+// req: CQA-005, CQA-008, MIG-023
+#[cfg(feature = "test-fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_startup_withdrawal_fails_start_up_before_any_writer_commits() {
+    use riffdb_storage_api::ChangelogAttributionV3 as Attribution;
+    let mut cluster =
+        QuorumProposal::start("quorum-restart-refused", 0xe5, &["ProposalWaitEnded"]).await;
+    let (predecessor, intents) = cluster.kill_while_proposed().await;
+    cluster.configure_unbuilt_columnar_projection();
+
+    let mut refused = cluster.fixture.spawn_cutover_fixture(
+        &cluster.barrier_dir,
+        &[("RIFFDB_TEST_REFUSE_STARTUP_WITHDRAWAL", "1")],
+    );
+    let exit = refused
+        .wait_for_exit(STARTUP_TIMEOUT)
+        .expect("a refused start-up withdrawal ends start-up");
+    assert!(!exit.status.success(), "start-up failed: {exit:?}");
+    assert_eq!(
+        cluster.receipt().current_phase(),
+        OnlineMigrationPhaseV1::Proposed,
+        "the refused attempt is still Proposed"
+    );
+    assert_eq!(cluster.intents(), intents, "the intents are kept");
+    let attributions = cluster.attributions_after(predecessor);
+    assert!(
+        attributions
+            .iter()
+            .all(|attribution| activation_only(*attribution)),
+        "nothing but the store's activation committed after P: {attributions:?}"
+    );
+
+    cluster.restart().await;
+    cluster.wait_withdrawn_and_drained().await;
+    cluster.stop_and_assert_committed(&intents);
+    let attributions = cluster.attributions_after(predecessor);
+    let withdrawal = attributions
+        .iter()
+        .position(|attribution| *attribution == Attribution::ContractMigrationBatch)
+        .unwrap_or_else(|| panic!("no withdrawal after P: {attributions:?}"));
+    assert!(
+        attributions[..withdrawal]
+            .iter()
+            .all(|attribution| activation_only(*attribution)),
+        "only activations precede the withdrawal: {attributions:?}"
+    );
+}
+
+impl QuorumProposal {
+    /// Waits until the restarted primary has withdrawn the attempt and
+    /// drained its intents.
+    async fn wait_withdrawn_and_drained(&self) {
+        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+        while self.receipt().current_phase() == OnlineMigrationPhaseV1::Proposed
+            || !self.intents().is_empty()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the restart never withdrew the attempt and drained its intents"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// How many service-audit rows the stopped primary's store holds for
+    /// `operation` in `phase`.
+    fn service_audit_rows(
+        &self,
+        operation: riffdb_types::ServiceOperationV1,
+        phase: riffdb_types::ServiceAuditPhaseV1,
+    ) -> usize {
+        use riffdb_storage_api::{
+            AdministrationAuditReader as _, AdministrationAuditScan,
+            AdministrationAuditScanRequest, StorageScanLimit, StoredAdministrationAuditRecordV1,
+        };
+        let ports = open_primary_ports(&self.fixture.database("primary"));
+        let limit = StorageScanLimit::new(64).expect("scan limit");
+        let mut after = None;
+        let mut count = 0;
+        for _ in 0..1_024 {
+            let (records, next) = match ports
+                .scan_administration_audit(AdministrationAuditScanRequest::new(after, limit))
+                .expect("scan the administration audit")
+            {
+                AdministrationAuditScan::Page {
+                    records,
+                    next_after,
+                } => (records, Some(next_after)),
+                AdministrationAuditScan::ExactEnd { records } => (records, None),
+            };
+            count += records
+                .into_iter()
+                .map(|item| item.into_parts().0)
+                .filter(|record| {
+                    matches!(record,
+                        StoredAdministrationAuditRecordV1::Service(service)
+                            if service.operation() == operation && service.phase() == phase)
+                })
+                .count();
+            match next {
+                Some(next) => after = Some(next),
+                None => return count,
+            }
+        }
+        panic!("the administration audit scan did not end");
+    }
+}
+
+// A fence request refused before its `Started` row performs no fence: while
+// a quorum proposal is open its `Denied` row is written ahead into the
+// proposal sidecar instead of committing after `P`, so a principal without
+// the fence permission cannot end the attempt. The attempt is held and
+// activates, and the denial commits once after `C` (`ADR-0380` decision 6
+// and Amendment 1).
+// req: CQA-004, CQA-006, MIG-023
+#[cfg(feature = "test-fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_denied_fence_while_proposed_leaves_the_attempt_to_activate() {
+    use riffdb_types::{ServiceAuditPhaseV1, ServiceOperationV1};
+    let mut cluster =
+        QuorumProposal::start("quorum-denied-fence", 0xf1, &["ProposalDurable@1"]).await;
+    let ready = Reports {
+        stage_ready: Some(cluster.operation_id),
+        ..Reports::default()
+    };
+    let readiness = cluster.follower.open(ready.clone());
+    cluster.take_edge("ProposalDurable").await;
+    let (attempt, predecessor) = cluster.proposal();
+
+    // The application's principal holds no fence permission.
+    let (_, target, registration_generation) = cluster.fence.clone();
+    let denied = tokio::time::timeout(
+        Duration::from_secs(10),
+        cluster.client.fence_replication_primary(
+            v1::FenceReplicationPrimaryRequest {
+                request_id: next_request_id(),
+                operation_id: next_request_id(),
+                target: Some(target),
+                registration_generation,
+            },
+            &cluster.app_meta,
+        ),
+    )
+    .await
+    .expect("the denied fence is answered while proposed")
+    .expect_err("an unprivileged fence is denied");
+    assert_eq!(
+        denied.public_error().map(|public| public.kind()),
+        Some(PublicErrorKind::AuthorizationDenied),
+        "{denied:?}"
+    );
+    // Nothing committed after P: the follower stands at P and prepares.
+    cluster.wait_follower_at(predecessor).await;
+    drop(readiness);
+    let prepared = cluster.follower.open(Reports {
+        prepared: Some(attempt),
+        ..ready
+    });
+    cluster.release("ProposalDurable@1");
+    let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+    while cluster.receipt().current_phase() != OnlineMigrationPhaseV1::Complete {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the attempt never activated: {:?}, last withdrawal {:?}",
+            cluster.receipt().current_phase(),
+            cluster.receipt().last_withdrawal()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let receipt = cluster.receipt();
+    assert_eq!(
+        receipt.proposal_attempts(),
+        1,
+        "the denied fence ended nothing"
+    );
+    assert_eq!(receipt.last_withdrawal(), None);
+    drop(prepared);
+    cluster.fixture.stop(&mut cluster.primary);
+    assert_eq!(
+        cluster.service_audit_rows(
+            ServiceOperationV1::FenceReplicationPrimary,
+            ServiceAuditPhaseV1::Denied
+        ),
+        1,
+        "the denial is audited once"
+    );
+}
