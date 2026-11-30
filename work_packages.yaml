@@ -37694,29 +37694,53 @@ work_packages:
         catch-up of the stage did not converge within three deferred passes in some runs, and
         the cutover never started. By ADR-0352 decision 1.3 that keeps v1 serving, so it is not
         a failure of the gate.
+      - A withdrawal refused while serving for any reason but a fence ends the single-database
+        daemon, and the multi-database daemon quarantines that database's generation. The
+        hold is failed retryably first. This is the fail-closed answer, because the withdrawal must be
+        the first transaction after P (decision 12), so no writer may resume ahead of it, and
+        only start-up commits it before the transport serves.
       - A start-up withdrawal refused with Unavailable (a restored-source open still building its
         locator index) is retried off the start-up path with the Activating completion's backoff
         and shutdown cancel, then resumes catch-up through the driver's apply trigger.
     hazards:
-      - Review findings open at this head (review of f8663d2d2), each to be fixed RED then
-        GREEN before the package closes. Decision 5 and 12 conformance - the store flag and
-        coordinator seal are set only at Activating, not when the receipt becomes Proposed,
-        and an unheld writer reaching them while Proposed is not yet a request-scoped
-        refusal; Superseded caused by something other than a membership change is still
-        labelled membership_change. The store flag is not checked at
-        Barrier::try_from_continuation_observed. Decision 4 - maintenance operations that
-        bypass admission are not refused while a proposal is open, a database with an
-        active migration can be hibernated, and the archive, exact, projection and scrub
+      - Review findings, fixed RED then GREEN at this head. Mutant (c), a withdrawal after
+        the gate releases, is killed by
+        proposal_driver::the_withdrawal_is_the_first_transaction_after_p_ahead_of_every_released_write,
+        which reads the changelog after P. A superseded attempt is recorded as superseded (new
+        reason, tag and wire value 7), never as membership_change. The store flag is checked at
+        Barrier::try_from_continuation_observed. The store flag and the coordinator seal have a
+        Proposed state that admits only a primary fence and the proposal's withdrawal, which
+        clears it as it commits
+        (a_proposed_store_flag_refuses_unheld_writes_and_the_withdrawal_clears_it).
+      - Open, needs a human ADR ruling. The daemon does not yet set the Proposed backstops.
+        When it does (the wiring was tested and set aside), the primary fence's own Started
+        and terminal service audits are refused, so a fence while Proposed answers
+        StorageUnavailable and two matrix tests fail. ADR-0380 decision 5 says PrimaryFence
+        ends the attempt by design and "No audit path reaches the coordinator during the
+        freeze", and decision 17 lets FenceReplicationPrimary bypass the gate. Admitting the
+        fence's audits past the Proposed backstops matches decisions 1 and 17. Refusing them
+        matches decision 5's last sentence. Until it is decided, an unheld writer while
+        Proposed is refused only by the gate and the held workers, and one that commits ends
+        the attempt as superseded.
+      - Still open from the review. Decision 4 - maintenance operations that bypass admission
+        are not refused while a proposal is open; a database with an active online migration
+        can be hibernated (hibernation.rs try_hibernate_if_idle does not consult
+        active_online_contract_migration_receipt); and the archive, exact, projection and scrub
         workers' verify-first result is not recorded. Ordering and scale -
         commit_proposal_audit_intents commits one transaction per intent under the receipt
-        lock, RedbProposalAuditLog::append clones the sidecar per append, and on restart
-        the withdrawal and intents commit only after transport serves. No test kills
-        mutant (c), a withdrawal after the gate releases. A matrix run once got
-        GetActiveContract StorageUnavailable in
-        promotion_mid_backfill::a_renewing_voter_behind_a_pending_cutover_keeps_its_primary_leased_and_unchallenged;
-        not yet diagnosed.
+        lock (the 4,096-intent worst case against the 1,550 ms swap budget is not measured);
+        RedbProposalAuditLog::append clones the sidecar per append; and on restart the
+        withdrawal and intents commit only after transport serves.
+      - The matrix failure GetActiveContract StorageUnavailable in
+        promotion_mid_backfill::a_renewing_voter_behind_a_pending_cutover_keeps_its_primary_leased_and_unchallenged
+        came from the hand-built primary lease (ensure_primary_lease_valid with a 1 s lease
+        under auto_failover). The primary had already finished its cutover, so it was not a
+        cutover-gate read. Main removed that lease and the test in 42ba6de8d, so the failure can
+        no longer occur.
       - A sealed coordinator refuses the ADR-0403 epoch step retryably (storage
-        unavailable) while a cutover is Activating; the control plane retries after the swap.
+        unavailable) while a cutover is Activating, and while Proposed once that state is wired.
+        The control plane retries after the swap or the withdrawal. This was accepted as
+        fail-closed (delegated review, 2026-11-30).
       - Release limit. Until WP-959 lands, followers never report a stage ready or prepared, so a
         quorum-acknowledgement primary with registered followers never proposes. Its online
         migration waits in CatchingUp while v1 serves. This fails closed, and MIGRATIONS.md and

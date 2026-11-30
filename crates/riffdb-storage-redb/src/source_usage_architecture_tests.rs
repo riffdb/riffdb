@@ -768,9 +768,10 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // the retained epoch-step reader; no table recipe changed. Renewed
         // for WP-958 (ADR-0380 decision 5): the reversible cutover seal flag
         // refuses the existing write sites beside `write_fenced`; no table
-        // recipe changed.
+        // recipe changed. The flag gained a `Proposed` state that admits the
+        // proposal's withdrawal; no table recipe changed.
         "store.rs",
-        "4a2077f405be0953a2ea1d082c69ba1f6301e6fefec1ad668e78f5271b5e6a1b",
+        "d314757b07c58ec591a987cb2a6fa834f0159c4e4bf4ea79380b3a42dfaeddfb",
     ),
     (
         // Renewed for WP-978 (ADR-0399): `SourceCreation::LegacyFixture`,
