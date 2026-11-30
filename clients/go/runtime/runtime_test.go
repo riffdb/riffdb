@@ -865,3 +865,28 @@ func TestDecodeApplicationErrorEnforcesClosedAuthorizationDiagnostic(t *testing.
 		t.Fatal("expected authorization_diagnostic on non-RDB-AUTH-0214 error to fail closed")
 	}
 }
+
+// req: GEN-005, DRV-007
+func TestApplicationUUIDIsAnyCanonicalLowercaseText(t *testing.T) {
+	operation := Operation{Name: "op", InputSchemaHash: testHash}
+	for _, text := range []string{
+		"00000000-0000-0000-0000-000000000000",
+		"ffffffff-ffff-ffff-ffff-ffffffffffff",
+		"018f0f8b-7c6d-7e31-0a4f-000000000901",
+	} {
+		if err := validateOperation(operation, map[string]Value{"id": UUID(text)}); err != nil {
+			t.Fatalf("uuid %s refused: %v", text, err)
+		}
+	}
+	for _, text := range []string{
+		"018F0F8B-7C6D-7E31-8A4F-000000000902",
+		"{018f0f8b-7c6d-7e31-8a4f-000000000903}",
+		"018f0f8b7c6d7e318a4f000000000904",
+		"urn:uuid:018f0f8b-7c6d-7e31-8a4f-000000000905",
+		"018f0f8b-7c6d-7e31-8a4f0-00000000906",
+	} {
+		if err := validateOperation(operation, map[string]Value{"id": UUID(text)}); err == nil {
+			t.Fatalf("non-canonical uuid %s accepted", text)
+		}
+	}
+}

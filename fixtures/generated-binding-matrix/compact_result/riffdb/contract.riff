@@ -1,0 +1,28 @@
+contract BindingMatrix version 1 {
+
+  entity Note {
+    key (organization_id: uuid, note_id: uuid)
+    field title: string<128>
+    field shelf: string<64>
+    index by_title (organization_id, title, note_id) cover (shelf)
+  }
+
+  aggregate NoteRoot {
+    root Note
+    partition_by organization_id
+    conflict_key (organization_id, note_id)
+  }
+
+  command CreateNote {
+    input idempotency_key: string<128>
+    input organization_id: uuid
+    input note_id: uuid
+    input title: string<128>
+    input shelf: string<64>
+    idempotency_key idempotency_key
+    create Note(organization_id, note_id) as note else NoteExists {}
+    set note.title = title
+    set note.shelf = shelf
+    return Created {}
+  }
+}

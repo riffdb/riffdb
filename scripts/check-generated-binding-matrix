@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+# req: GEN-004, DRV-007, DRV-008
+"""Builds the generated bindings of every feature-matrix application (ADR-0411).
+
+Each row of fixtures/generated-binding-matrix/matrix.json names one small
+application that sets exactly its listed generation-model flags. For every row
+this check generates the four bindings with the `riffdb` CLI, proves from the
+generated text that the row sets exactly its flags, and then builds or
+type-checks all of them in one pass per language: `go build`,
+`tsc --noEmit --strict`, `mypy --strict`, and one `cargo check` of a crate that
+holds every Rust variant as a public module under `#![deny(warnings)]`.
+
+It fails when the generation model's `features` keys (plus its conditional
+`sagas` key) differ from the corpus flags, or when the rows are not exactly no
+optional feature, each feature alone with what it implies, and all features.
+
+`--self-test` proves that each language build rejects a binding that does not
+compile, that the Rust build rejects an unused generated helper, and that the
+row validation rejects a model with a flag the corpus does not cover.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent
+CORPUS = ROOT / "fixtures/generated-binding-matrix"
+MATRIX = CORPUS / "matrix.json"
+LANGUAGE_FILES = {
+    "go": "generated/go/client.go",
+    "python": "generated/python/client.py",
+    "rust": "generated/rust/client.rs",
+    "typescript": "generated/typescript/client.ts",
+}
+
+
+class MatrixError(Exception):
+    pass
+
+
+def load_matrix() -> dict[str, Any]:
+    matrix: dict[str, Any] = json.loads(MATRIX.read_text(encoding="utf-8"))
+    if matrix.get("schema") != "riffdb.generated-binding-matrix/v1":
+        raise MatrixError("unknown generated binding matrix schema")
+    return matrix
+
+
+def model_flags(matrix: dict[str, Any]) -> set[str]:
+    source = matrix["flag_source"]
+    model = json.loads((ROOT / source["model"]).read_text(encoding="utf-8"))
+    features = model[source["features_key"]]
+    if not isinstance(features, dict) or not features:
+        raise MatrixError("the generation model has no features object")
+    return set(features) | set(source["conditional_keys"])
+
+
+def validate_rows(matrix: dict[str, Any], flags_from_model: set[str]) -> None:
+    flags = matrix["flags"]
+    if sorted(flags) != flags or len(set(flags)) != len(flags):
+        raise MatrixError("matrix flags must be sorted and unique")
+    if set(flags) != flags_from_model:
+        missing = sorted(flags_from_model - set(flags))
+        extra = sorted(set(flags) - flags_from_model)
+        raise MatrixError(
+            f"generation model flags differ from the matrix corpus: missing rows {missing}, "
+            f"unknown rows {extra}"
+        )
+    if set(matrix["markers"]) != set(flags):
+        raise MatrixError("every matrix flag needs exactly one generated-text marker")
+    implies: dict[str, list[str]] = matrix["implies"]
+    expected = {"none": [], "all": list(flags)}
+    for flag in flags:
+        expected[flag] = sorted({flag, *implies.get(flag, [])})
+    observed = {row["name"]: sorted(row["features"]) for row in matrix["rows"]}
+    if len(observed) != len(matrix["rows"]) or observed != expected:
+        raise MatrixError(
+            "matrix rows must be no optional feature, each feature alone with what it "
+            f"implies, and all features; expected {expected}, found {observed}"
+        )
+
+
+def run(command: list[str], *, cwd: Path, env: dict[str, str] | None = None) -> None:
+    result = subprocess.run(command, cwd=cwd, env=env, capture_output=True, text=True)
+    if result.returncode != 0:
+        output = (result.stdout + result.stderr).strip()
+        raise MatrixError(f"`{' '.join(command[:3])} ...` failed:\n{output[-6000:]}")
+
+
+def tool_environment(work: Path) -> dict[str, str]:
+    env = dict(os.environ)
+    env.setdefault("GOCACHE", str(work / "go-cache"))
+    env.setdefault("GOPATH", str(work / "go-path"))
+    env["GOPROXY"] = "off"
+    env["GOFLAGS"] = (env.get("GOFLAGS", "") + " -buildvcs=false").strip()
+    env["MYPYPATH"] = str(ROOT / "clients/python/runtime/src")
+    env["CARGO_TARGET_DIR"] = os.environ.get(
+        "RIFFDB_BINDING_MATRIX_TARGET_DIR", str(ROOT / "target/generated-binding-matrix")
+    )
+    return env
+
+
+def cli_binary() -> Path:
+    injected = os.environ.get("RIFFDB_BINDING_MATRIX_CLI_BIN")
+    if injected:
+        return Path(injected)
+    run(["cargo", "build", "--quiet", "--locked", "-p", "riffdb-cli", "--bin", "riffdb"], cwd=ROOT)
+    return ROOT / "target/debug/riffdb"
+
+
+def typescript_compiler() -> list[str]:
+    local = ROOT / "clients/typescript/runtime/node_modules/.bin/tsc"
+    if local.exists():
+        return [str(local)]
+    found = shutil.which("tsc")
+    if found is None:
+        raise MatrixError("tsc is unavailable; run `npm --prefix clients/typescript/runtime ci`")
+    return [found]
+
+
+def python_checker() -> list[str]:
+    probe = subprocess.run(
+        [sys.executable, "-m", "mypy", "--version"], capture_output=True, text=True
+    )
+    if probe.returncode == 0:
+        return [sys.executable, "-m", "mypy"]
+    found = shutil.which("mypy")
+    if found is None:
+        raise MatrixError("mypy is unavailable")
+    return [found]
+
+
+def generate(cli: Path, matrix: dict[str, Any], rows_root: Path) -> None:
+    for row in matrix["rows"]:
+        target = rows_root / row["name"]
+        shutil.copytree(CORPUS / row["name"], target)
+        run(
+            [str(cli), "application", "lock", "--write", "riffdb.application.json",
+             "--lock", "riffdb.application.lock.json"],
+            cwd=target,
+        )
+        for flag in matrix["flags"]:
+            marker = matrix["markers"][flag]
+            text = (target / LANGUAGE_FILES[marker["binding"]]).read_text(encoding="utf-8")
+            if (marker["text"] in text) != (flag in row["features"]):
+                raise MatrixError(
+                    f"row {row['name']} does not set exactly its flags: {flag} is "
+                    f"{'present' if marker['text'] in text else 'absent'} in its bindings"
+                )
+
+
+def build_go(rows: list[str], rows_root: Path, work: Path, env: dict[str, str]) -> None:
+    (rows_root / "go.mod").write_text(
+        "module riffdb.dev/generated-binding-matrix\n\ngo 1.24\n\n"
+        "require riffdb.dev/application v0.0.0\n\n"
+        f"replace riffdb.dev/application => {ROOT / 'clients/go/runtime'}\n",
+        encoding="utf-8",
+    )
+    run(["go", "build", *[f"./{row}/generated/go" for row in rows]], cwd=rows_root, env=env)
+
+
+def build_typescript(rows: list[str], rows_root: Path, work: Path, env: dict[str, str]) -> None:
+    files = [str(rows_root / row / LANGUAGE_FILES["typescript"]) for row in rows]
+    run(
+        [*typescript_compiler(), "--noEmit", "--strict", "--target", "ES2022",
+         "--module", "NodeNext", "--moduleResolution", "NodeNext", *files],
+        cwd=work,
+        env=env,
+    )
+
+
+def build_python(rows: list[str], rows_root: Path, work: Path, env: dict[str, str]) -> None:
+    modules = work / "python"
+    modules.mkdir(exist_ok=True)
+    files = []
+    for row in rows:
+        module = modules / f"binding_matrix_{row}.py"
+        shutil.copyfile(rows_root / row / LANGUAGE_FILES["python"], module)
+        files.append(str(module))
+    run(
+        [*python_checker(), "--strict", "--no-incremental", *files],
+        cwd=work,
+        env=env,
+    )
+
+
+def build_rust(rows: list[str], rows_root: Path, work: Path, env: dict[str, str]) -> None:
+    crate = work / "rust"
+    (crate / "src").mkdir(parents=True, exist_ok=True)
+    (crate / "Cargo.toml").write_text(
+        "[package]\nname = \"riffdb-generated-binding-matrix\"\nversion = \"0.0.0\"\n"
+        "edition = \"2024\"\npublish = false\n\n[workspace]\n\n[dependencies]\n"
+        f"riffdb-client-rust = {{ path = \"{ROOT / 'crates/riffdb-client-rust'}\" }}\n",
+        encoding="utf-8",
+    )
+    shutil.copyfile(ROOT / "Cargo.lock", crate / "Cargo.lock")
+    modules = "".join(
+        f"pub mod {row} {{\n    include!(\"{rows_root / row / LANGUAGE_FILES['rust']}\");\n}}\n"
+        for row in rows
+    )
+    (crate / "src/lib.rs").write_text(
+        "//! Every generated Rust binding of the feature matrix, as public modules.\n"
+        "#![forbid(unsafe_code)]\n#![deny(warnings)]\n\n" + modules,
+        encoding="utf-8",
+    )
+    # Run from the repository so its pinned toolchain applies.
+    run(
+        ["cargo", "check", "--quiet", "--offline", "--manifest-path", str(crate / "Cargo.toml")],
+        cwd=ROOT,
+        env=env,
+    )
+
+
+BUILDERS = {
+    "go": build_go,
+    "typescript": build_typescript,
+    "python": build_python,
+    "rust": build_rust,
+}
+
+
+def check(work: Path) -> None:
+    matrix = load_matrix()
+    validate_rows(matrix, model_flags(matrix))
+    rows_root = work / "rows"
+    rows_root.mkdir()
+    generate(cli_binary(), matrix, rows_root)
+    env = tool_environment(work)
+    rows = [row["name"] for row in matrix["rows"]]
+    failures = []
+    for language, build in BUILDERS.items():
+        print(f"==> {language} bindings of {len(rows)} feature-matrix applications", flush=True)
+        try:
+            build(rows, rows_root, work, env)
+        except MatrixError as error:
+            failures.append(f"{language}: {error}")
+    if failures:
+        raise MatrixError("\n\n".join(failures))
+
+
+def expect_failure(label: str, action: Any) -> None:
+    try:
+        action()
+    except MatrixError:
+        return
+    raise MatrixError(f"self-test: {label} was accepted")
+
+
+def self_test(work: Path) -> None:
+    matrix = load_matrix()
+    flags = model_flags(matrix)
+    validate_rows(matrix, flags)
+    expect_failure("a model flag without a corpus row", lambda: validate_rows(matrix, flags | {"new_flag"}))
+    expect_failure("a corpus row without a model flag", lambda: validate_rows(matrix, flags - {"sagas"}))
+    partial = dict(matrix, rows=[row for row in matrix["rows"] if row["name"] != "reactive"])
+    expect_failure("a corpus without a single-feature row", lambda: validate_rows(partial, flags))
+
+    rows_root = work / "rows"
+    rows_root.mkdir()
+    only_none = dict(matrix, rows=[row for row in matrix["rows"] if row["name"] == "none"])
+    generate(cli_binary(), only_none, rows_root)
+    env = tool_environment(work)
+    broken = {
+        "go": "\nfunc brokenMatrixProbe() (uint64, error) { return requiredMatrixProbeHelper(nil, \"x\") }\n",
+        "typescript": "\nexport const brokenMatrixProbe: number = requiredMatrixProbeHelper();\n",
+        "python": "\n\ndef broken_matrix_probe() -> int:\n    return required_matrix_probe_helper()\n",
+        "rust": "\nfn unused_matrix_probe_helper() -> u64 { 0 }\n",
+    }
+    for language, build in BUILDERS.items():
+        path = rows_root / "none" / LANGUAGE_FILES[language]
+        original = path.read_text(encoding="utf-8")
+        build(["none"], rows_root, work, env)
+        path.write_text(original + broken[language], encoding="utf-8")
+        expect_failure(f"a {language} binding that does not build", lambda: build(["none"], rows_root, work, env))
+        path.write_text(original, encoding="utf-8")
+        print(f"self-test: {language} build rejects a binding that does not build", flush=True)
+
+
+def main() -> int:
+    arguments = sys.argv[1:]
+    if arguments not in ([], ["--self-test"]):
+        print("usage: ./scripts/check-generated-binding-matrix [--self-test]", file=sys.stderr)
+        return 2
+    task_tmp_root = Path(os.environ.get("RIFFDB_TMP_ROOT", str(Path.home() / "tmp")))
+    task_tmp_root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="riffdb-binding-matrix.", dir=task_tmp_root) as raw:
+        work = Path(raw)
+        try:
+            if arguments:
+                self_test(work)
+                print("check-generated-binding-matrix self-test passed.")
+            else:
+                check(work)
+                print("Every feature-matrix application's Rust, Go, TypeScript, and Python bindings build.")
+        except MatrixError as error:
+            print(f"check-generated-binding-matrix: {error}", file=sys.stderr)
+            return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

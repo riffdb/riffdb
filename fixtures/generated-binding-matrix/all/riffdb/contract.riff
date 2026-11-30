@@ -1,0 +1,101 @@
+contract BindingMatrix version 1 {
+
+  entity Note {
+    key (organization_id: uuid, note_id: uuid)
+    field title: string<128>
+    field shelf: string<64>
+    field secret token: string<128>
+    vector_field embedding(4, cosine, (title), staleness_slo 60,
+      model "embed-v1", current_version "2026-11-30",
+      replay_age_seconds 86400, replay_bytes 1073741824,
+      replay_backlog 100000)
+    index by_title (organization_id, title, note_id) cover (shelf)
+  }
+
+  event NoteCreated {
+    partition_by (organization_id)
+    organization_id: uuid
+    note_id: uuid
+  }
+
+  aggregate NoteRoot {
+    root Note
+    partition_by organization_id
+    conflict_key (organization_id, note_id)
+  }
+
+  command CreateNote {
+    input idempotency_key: string<128>
+    input organization_id: uuid
+    input note_id: uuid
+    input title: string<128>
+    input token: string<128>
+    input shelf: string<64>
+    input embedding: vector<4>
+    input submitted_model: string<256>
+    input submitted_version: string<256>
+    idempotency_key idempotency_key
+    create Note(organization_id, note_id) as note else NoteExists {}
+    set note.title = title
+    set note.token = token
+    set note.shelf = shelf
+    embed note.embedding = embedding
+      from (submitted_model, submitted_version)
+    emit NoteCreated { organization_id: organization_id, note_id: note_id }
+    return Created {}
+  }
+
+  entity Label {
+    key (organization_id: uuid, label_id: uuid)
+    field name: string<64>
+  }
+
+  aggregate LabelRoot {
+    root Label
+    partition_by organization_id
+    conflict_key (organization_id, label_id)
+  }
+
+  bulk command CreateLabels {
+    input request_id: uuid
+    input labels: list<Label, 1..100> aggregate_bytes <= 65536
+    idempotency_key request_id
+    for item in labels {
+      create Label(item.organization_id, item.label_id) as stored else Exists {}
+      set stored.name = item.name
+    }
+    return Written {}
+  }
+
+  command ArchiveNote {
+    input idempotency_key: string<128>
+    input organization_id: uuid
+    input note_id: uuid
+    idempotency_key idempotency_key
+    mutate Note(organization_id, note_id) as note else NoteMissing {}
+    overwrite note.title = "archived"
+    return Archived {}
+  }
+
+  role NoteOrchestrator {
+    commands (
+      ArchiveNote
+    )
+  }
+
+  saga ArchiveNoteSaga {
+    partition_by organization_id
+    input idempotency_key: string<128>
+    input saga_id: uuid
+    input organization_id: uuid
+    input note_id: uuid
+    idempotency_key idempotency_key
+    execution_role NoteOrchestrator
+
+    step archive {
+      command ArchiveNote(idempotency_key, organization_id, note_id)
+      on Archived (effectful) => complete NoteArchived {}
+      on NoteMissing (no_effect) => abort NoteUnavailable { note_id: note_id }
+    }
+  }
+}

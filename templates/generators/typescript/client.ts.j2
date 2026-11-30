@@ -193,7 +193,7 @@ export type VectorStalenessResult = { readonly kind: "staleness_summary"; readon
 export interface VectorModelVersionItem { readonly entityKey: Uint8Array; readonly model: string; readonly modelVersion: string; readonly embeddingWrite: bigint; }
 export type VectorModelVersionResult = { readonly kind: "model_version_summary"; readonly currentCount: bigint; readonly outdatedCount: bigint } | { readonly kind: "outdated_model_entities"; readonly items: ReadonlyArray<VectorModelVersionItem>; readonly observedFrontier: bigint | null };
 
-{% if languages.typescript.compact_helpers.payload %}function compactPayload(value: CompactApplicationValue, expected: string): unknown {
+{% if languages.typescript.compact_helpers.payload or languages.typescript.compact_helpers.string or languages.typescript.compact_helpers.integer or languages.typescript.compact_helpers.timestamp %}function compactPayload(value: CompactApplicationValue, expected: string): unknown {
   if (typeof value !== "object" || value === null || Array.isArray(value) || value.type !== expected) throw new Error("invalid RiffDB compact value");
   const keys = Object.keys(value);
   if (expected === "null") { if (keys.length !== 1) throw new Error("invalid RiffDB compact value"); return null; }

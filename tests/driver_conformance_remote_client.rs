@@ -214,6 +214,9 @@ async fn run_async() -> TestResult<()> {
         println!("{}", run_evolution_phase(&mut client, &phase).await?);
         return Ok(());
     }
+    if std::env::var_os("RIFFDB_CONFORMANCE_EXPECT_UUID").is_some() {
+        return run_uuid_cell(&mut client).await;
+    }
 
     if std::env::var_os("RIFFDB_CONFORMANCE_EXPECT_AUTH_DIAG").is_some() {
         let error = client
@@ -1131,6 +1134,94 @@ async fn run_evolution_phase(
         }
         other => Err(format!("unknown evolution phase: {other}").into()),
     }
+}
+
+/// Maps a call result onto the closed uuid-corpus error class.
+fn uuid_error_class<T>(result: Result<T, ApplicationClientError>) -> String {
+    match result {
+        Ok(_) => "none".to_owned(),
+        Err(ApplicationClientError::InvalidInput) => "invalid_input".to_owned(),
+        Err(error) => format!("unexpected: {error:?}"),
+    }
+}
+
+/// ADR-0411 decision 3, the Rust cell: any 128-bit value round-trips through a
+/// command and a query; every non-canonical text form is refused as invalid
+/// input.
+async fn run_uuid_cell(client: &mut generated::DriverConformanceClient) -> TestResult<()> {
+    let corpus: serde_json::Value = serde_json::from_str(&fs::read_to_string(required(
+        "RIFFDB_CONFORMANCE_UUID_CORPUS",
+    )?)?)?;
+    if corpus["schema"] != "riffdb.uuid-corpus/v1" {
+        return Err("invalid uuid corpus".into());
+    }
+    let organization_id = "018f0f8b-7c6d-7e31-8a4f-000000000910".to_owned();
+    let entries = |key: &str| -> TestResult<Vec<(String, String)>> {
+        corpus[key]
+            .as_array()
+            .ok_or("uuid corpus entries")?
+            .iter()
+            .map(|entry| {
+                Ok((
+                    entry["name"].as_str().ok_or("uuid corpus name")?.to_owned(),
+                    entry["value"]
+                        .as_str()
+                        .ok_or("uuid corpus value")?
+                        .to_owned(),
+                ))
+            })
+            .collect()
+    };
+    let input = |name: &str, item_id: &str| generated::CreateItemInput {
+        idempotency_key: format!("driver-conformance-rust-uuid-{name}"),
+        organization_id: organization_id.clone(),
+        item_id: item_id.to_owned(),
+        title: format!("uuid {name}"),
+        token_digest: "uuid-digest".to_owned(),
+    };
+    let mut round_trip = Vec::new();
+    for (name, value) in entries("round_trip")? {
+        let created = client.create_item(input(&name, &value)).await?;
+        let command = if matches!(created.outcome, generated::CreateItemOutcome::Created) {
+            "Created"
+        } else {
+            "unexpected"
+        };
+        let generated::ItemsByIdsResult::Found(found) = client
+            .items_by_ids(generated::ItemsByIdsParams {
+                organization_id: organization_id.clone(),
+                item_ids: vec![value.clone()],
+            })
+            .await?;
+        let [item] = found.items.as_slice() else {
+            return Err(format!("Rust uuid {name} query did not find the item").into());
+        };
+        round_trip
+            .push(serde_json::json!({"name": name, "command": command, "query": item.item_id}));
+    }
+    let mut invalid = Vec::new();
+    for (name, value) in entries("invalid")? {
+        let command = uuid_error_class(client.create_item(input(&name, &value)).await);
+        let query = uuid_error_class(
+            client
+                .items_by_ids(generated::ItemsByIdsParams {
+                    organization_id: value.clone(),
+                    item_ids: vec![organization_id.clone()],
+                })
+                .await,
+        );
+        invalid.push(serde_json::json!({"name": name, "command": command, "query": query}));
+    }
+    println!(
+        "{}",
+        serde_json::json!({
+            "schema": "riffdb.driver-conformance-uuid/v1",
+            "language": "rust",
+            "round_trip": round_trip,
+            "invalid": invalid,
+        })
+    );
+    Ok(())
 }
 
 fn required(name: &str) -> TestResult<String> {

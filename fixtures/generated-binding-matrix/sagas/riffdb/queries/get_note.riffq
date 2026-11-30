@@ -1,0 +1,17 @@
+query GetNote(
+    $organization_id: Note.organization_id,
+    $note_id: Note.note_id,
+) {
+    one note from Note
+        where organization_id == $organization_id && note_id == $note_id
+        else NotFound
+
+    return Found {
+        note: note {
+            note_id
+            title
+        }
+    }
+
+    outcomes Found | NotFound
+}

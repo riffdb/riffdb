@@ -51,6 +51,94 @@ func main() {
 	}
 }
 
+type uuidCase struct {
+	Name     string `json:"name"`
+	Value    string `json:"value"`
+	Expected string `json:"expected_error_class"`
+}
+
+// uuidErrorClass maps a call result onto the closed uuid-corpus error class.
+func uuidErrorClass(err error) string {
+	if err == nil {
+		return "none"
+	}
+	var applicationError *riffdb.ApplicationError
+	if errors.As(err, &applicationError) {
+		if applicationError.Details.Code == "RDB-INPUT-0101" {
+			return "invalid_input"
+		}
+		return "unexpected: " + applicationError.Details.Code
+	}
+	// The runtime refuses non-canonical uuid text before sending.
+	if err.Error() == "invalid generated RiffDB operation input" {
+		return "invalid_input"
+	}
+	return "unexpected: " + err.Error()
+}
+
+// runUUIDCell is the Go cell of ADR-0411's uuid corpus: any 128-bit value
+// round-trips through a command and a query, and every non-canonical text form
+// is refused as invalid input.
+func runUUIDCell(ctx context.Context, client *generated.Client) error {
+	raw, err := os.ReadFile(os.Getenv("RIFFDB_CONFORMANCE_UUID_CORPUS"))
+	if err != nil {
+		return err
+	}
+	var corpus struct {
+		Schema    string     `json:"schema"`
+		RoundTrip []uuidCase `json:"round_trip"`
+		Invalid   []uuidCase `json:"invalid"`
+	}
+	if err := json.Unmarshal(raw, &corpus); err != nil || corpus.Schema != "riffdb.uuid-corpus/v1" {
+		return errors.New("invalid uuid corpus")
+	}
+	organizationID := "018f0f8b-7c6d-7e31-8a4f-000000000920"
+	roundTrip := make([]map[string]string, 0, len(corpus.RoundTrip))
+	for _, entry := range corpus.RoundTrip {
+		created, err := client.CreateItem(ctx, generated.CreateItemInput{
+			IdempotencyKey: "driver-conformance-go-uuid-" + entry.Name,
+			OrganizationId: organizationID,
+			ItemId:         entry.Value,
+			Title:          "uuid " + entry.Name,
+			TokenDigest:    "uuid-digest",
+		})
+		if err != nil {
+			return fmt.Errorf("Go uuid %s command failed: %w", entry.Name, err)
+		}
+		command := "unexpected"
+		if _, ok := created.Outcome.(generated.CreateItemCreated); ok {
+			command = "Created"
+		}
+		page, err := client.ItemsByIds(ctx, generated.ItemsByIdsParams{OrganizationId: organizationID, ItemIds: []string{entry.Value}})
+		if err != nil {
+			return fmt.Errorf("Go uuid %s query failed: %w", entry.Name, err)
+		}
+		found, ok := page.Value.(generated.ItemsByIdsFound)
+		if !ok || len(found.Items) != 1 {
+			return fmt.Errorf("Go uuid %s query did not find the item", entry.Name)
+		}
+		roundTrip = append(roundTrip, map[string]string{"name": entry.Name, "command": command, "query": found.Items[0].ItemId})
+	}
+	invalid := make([]map[string]string, 0, len(corpus.Invalid))
+	for _, entry := range corpus.Invalid {
+		_, commandErr := client.CreateItem(ctx, generated.CreateItemInput{
+			IdempotencyKey: "driver-conformance-go-uuid-" + entry.Name,
+			OrganizationId: organizationID,
+			ItemId:         entry.Value,
+			Title:          "uuid " + entry.Name,
+			TokenDigest:    "uuid-digest",
+		})
+		_, queryErr := client.ItemsByIds(ctx, generated.ItemsByIdsParams{OrganizationId: entry.Value, ItemIds: []string{organizationID}})
+		invalid = append(invalid, map[string]string{"name": entry.Name, "command": uuidErrorClass(commandErr), "query": uuidErrorClass(queryErr)})
+	}
+	return json.NewEncoder(os.Stdout).Encode(map[string]any{
+		"schema":     "riffdb.driver-conformance-uuid/v1",
+		"language":   "go",
+		"round_trip": roundTrip,
+		"invalid":    invalid,
+	})
+}
+
 func loadIdentity(path string) (riffdb.Identity, error) {
 	identityBytes, err := os.ReadFile(path)
 	if err != nil {
@@ -231,6 +319,9 @@ func run() error {
 			return err
 		}
 		return json.NewEncoder(os.Stdout).Encode(report)
+	}
+	if os.Getenv("RIFFDB_CONFORMANCE_EXPECT_UUID") == "1" {
+		return runUUIDCell(ctx, client)
 	}
 
 	if syncDir := os.Getenv("RIFFDB_CONFORMANCE_RESTART_SYNC"); syncDir != "" {

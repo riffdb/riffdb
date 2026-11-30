@@ -470,6 +470,73 @@ test("generated facade adapter owns value assembly and typed page decoding", asy
   }
 });
 
+// req: GEN-005, DRV-008
+test("application uuid values are any 128 bits in lowercase 8-4-4-4-12 text", async () => {
+  const nil = "00000000-0000-0000-0000-000000000000";
+  const variantZero = "018f0f8b-7c6d-7e31-0a4f-000000000901";
+  let invocations = 0;
+  const fixture = await DriverFixture.start((request) => {
+    if (request.type !== "invoke") return undefined;
+    invocations += 1;
+    assert.deepEqual(request.input, { organization_id: { type: "uuid", value: nil } });
+    return {
+      type: "result", request_id: request.request_id,
+      value: {
+        type: "record",
+        value: {
+          outcome: { type: "enum", value: "Found" },
+          ticket: {
+            type: "record",
+            value: {
+              ticket_id: { type: "uuid", value: variantZero },
+              title: { type: "string", value: "variant zero" },
+            },
+          },
+        },
+      },
+      application_head: 12, cursor: null, replayed: false,
+    };
+  });
+  try {
+    const driver = await DriverApplicationTransport.connect({ socketPath: fixture.path, identity });
+    const transport = new DriverGeneratedApplicationTransport(driver);
+    const request = (organizationId: string) => ({
+      driverOperation: { name: "ticketdesk_get_ticket", inputSchemaHash: HASH },
+      contractLineage: "TicketDesk", contractVersion: 5,
+      contractBundleHash: HASH, moduleHash: HASH, queryName: "GetTicket", planHash: HASH,
+      parameters: { organization_id: organizationId },
+      parameterSchema: { kind: "record" as const, fields: [{ name: "organization_id", schema: { kind: "uuid" as const } }] },
+      resultSchemas: {
+        Found: {
+          kind: "record" as const,
+          fields: [{
+            name: "ticket",
+            schema: { kind: "record" as const, fields: [
+              { name: "ticket_id", schema: { kind: "uuid" as const } },
+              { name: "title", schema: { kind: "string" as const } },
+            ] },
+          }],
+        },
+      },
+      decodeError: () => new Error("unexpected"),
+    });
+    // The nil UUID is accepted as input and a variant-0 value is decoded.
+    const result = await transport.executeNamedQuery(request(nil));
+    assert.deepEqual(result.value, {
+      outcome: "Found",
+      ticket: { ticket_id: variantZero, title: "variant zero" },
+    });
+    // Uppercase, braced and unhyphenated text is refused before sending.
+    for (const text of [nil.toUpperCase().replace(/0/g, "A"), `{${nil}}`, nil.replace(/-/g, "")]) {
+      await assert.rejects(transport.executeNamedQuery(request(text)), /invalid generated RiffDB UUID input/);
+    }
+    assert.equal(invocations, 1);
+    await driver.shutdown();
+  } finally {
+    await fixture.close();
+  }
+});
+
 test("generated reactive facade retains cursors and lease evidence on one session", async () => {
   let watchCalls = 0;
   const fixture = await DriverFixture.start((request) => {

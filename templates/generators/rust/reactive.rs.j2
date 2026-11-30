@@ -1,4 +1,6 @@
+#[allow(unused_imports, reason = "generated reactive prelude; a module may declare only streams or only live queries")]
 use riffdb_client_rust::generated::{GeneratedEventConsumer, GeneratedLiveQuery};
+#[allow(unused_imports, reason = "generated reactive prelude; a module may declare only streams or only live queries")]
 use riffdb_client_rust::{ApplicationEvent, ApplicationEventCheckpoint, ApplicationEventConsumer, ApplicationEventConsumerPublicStatus, ApplicationEventMutationResult, ApplicationEventProgressCursor, ApplicationLiveQueryUpdate, ApplicationReactiveOperation, EventConsumerOptions, LiveQueryCheckpoint, LiveQueryCursor, TypedContextualBatch, TypedContextualWorkItem, TypedEventBatch, TypedLiveQueryReset, TypedLiveQuerySnapshot, TypedLiveQueryStream};
 {% for reactive in languages.rust.reactive_modules %}
 pub const {{ reactive.constant }}_REACTIVE_MODULE_HASH: [u8; 32] = [{{ reactive.hash_bytes }}];

@@ -14,7 +14,8 @@ const MAX_RESPONSE_ROWS = 65_534;
 const MAX_VALUE_DEPTH = 32;
 const HASH = /^[0-9a-f]{64}$/;
 const SYMBOL = /^[A-Za-z0-9_.-]{1,256}$/;
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+// An application uuid is any 128 bits; its only text form is lowercase 8-4-4-4-12 (ADR-0411).
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const REQUEST_ID = /^[A-Za-z0-9_.-]{1,128}$/;
 const MAX_U64 = 18_446_744_073_709_551_615n;
 const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });

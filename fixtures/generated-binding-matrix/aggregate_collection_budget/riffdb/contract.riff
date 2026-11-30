@@ -1,0 +1,46 @@
+contract BindingMatrix version 1 {
+
+  entity Note {
+    key (organization_id: uuid, note_id: uuid)
+    field title: string<128>
+  }
+
+  aggregate NoteRoot {
+    root Note
+    partition_by organization_id
+    conflict_key (organization_id, note_id)
+  }
+
+  command CreateNote {
+    input idempotency_key: string<128>
+    input organization_id: uuid
+    input note_id: uuid
+    input title: string<128>
+    idempotency_key idempotency_key
+    create Note(organization_id, note_id) as note else NoteExists {}
+    set note.title = title
+    return Created {}
+  }
+
+  entity Label {
+    key (organization_id: uuid, label_id: uuid)
+    field name: string<64>
+  }
+
+  aggregate LabelRoot {
+    root Label
+    partition_by organization_id
+    conflict_key (organization_id, label_id)
+  }
+
+  bulk command CreateLabels {
+    input request_id: uuid
+    input labels: list<Label, 1..100> aggregate_bytes <= 65536
+    idempotency_key request_id
+    for item in labels {
+      create Label(item.organization_id, item.label_id) as stored else Exists {}
+      set stored.name = item.name
+    }
+    return Written {}
+  }
+}

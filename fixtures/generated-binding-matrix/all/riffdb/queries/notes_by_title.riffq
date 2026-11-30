@@ -1,0 +1,19 @@
+query NotesByTitle(
+    $organization_id: Note.organization_id,
+    $title: Note.title,
+) {
+    many notes from Note
+        where organization_id == $organization_id && title == $title
+        order by note_id asc
+        take 50
+
+    return Found {
+        notes: notes {
+            note_id
+            title
+            shelf
+        }
+    }
+
+    outcomes Found
+}

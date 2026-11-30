@@ -23,7 +23,8 @@ const executeFile = promisify(execFile);
 const MAX_OUTPUT_BYTES = 4_194_304;
 const HASH = /^[0-9a-f]{64}$/;
 const SYMBOL = /^[A-Za-z][A-Za-z0-9_.-]{0,255}$/;
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+// An application uuid is any 128 bits; its only text form is lowercase 8-4-4-4-12 (ADR-0411).
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 export type ApplicationValueSchema =
   | { readonly kind: "bool" | "i64" | "u64" | "string" | "uuid" | "bytes" | "date" | "timestamp" | "cursor" | "limit"; readonly maximumBytes?: number }

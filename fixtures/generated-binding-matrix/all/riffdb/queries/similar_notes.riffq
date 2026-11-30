@@ -1,0 +1,21 @@
+query SimilarNotes(
+    $organization_id: Note.organization_id,
+    $query_vector: Note.embedding,
+    $k: Limit<50>,
+) {
+    source projected Note.embedding
+    freshness causal inherit_session_commit true max_wait_ms 5000
+
+    many notes from Note
+        where organization_id == $organization_id
+        nearest(embedding, $query_vector, $k)
+
+    return Found {
+        notes: notes {
+            note_id
+            title
+        }
+    }
+
+    outcomes Found
+}

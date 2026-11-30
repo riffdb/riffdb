@@ -227,7 +227,9 @@ class {{ outcome.name }}:
                 pages_remaining -= 1
                 chunk_parameters = {{ query.name }}Params({% for parameter in query.parameters %}{{ parameter.name }}={% if parameter.name == query.set_chunking.param_field %}chunk{% elif query.cursor and parameter.name == query.cursor.field %}None{% else %}parameters.{{ parameter.name }}{% endif %}{% if not loop.last %}, {% endif %}{% endfor %})
                 page = {{ client.await }}self.{{ query.method }}(chunk_parameters, QueryOptions(cursor=chunk_cursor, read_after_commit=pinned_head, consistency=options.consistency))
-                found = page.value.unwrap_found()
+                found = page.value
+                if not isinstance(found, {{ query.name }}Found):
+                    raise ValueError("expected {{ query.name }} outcome found")
                 merged.extend(found.{{ query.set_chunking.result_field }})
                 latest_page = page
                 if page.application_head > highest_head:
@@ -268,7 +270,7 @@ class {{ outcome.name }}:
             command_name={{ command.wire_name }}, plan_hash={{ command.constant }}_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[{{ command.name }}Outcome]] = {
 {% for outcome in command.outcomes %}            {{ outcome.wire_name }}: {{ outcome.name }},
 {% endfor %}        }
         result: TypedCommandResult[{{ command.name }}Outcome] = raw._map_outcome(lambda value: decode_variant(outcomes, value))
@@ -478,7 +480,7 @@ class {{ operation.name }}Item:
         reaction = next((value for value in item.available_reactions if value.name == {{ reaction.reaction_name }} and value.command_name == {{ reaction.command_wire_name }}), None)
         if reaction is None: raise ValueError("contextual reaction is unavailable")
         raw = await self._transport._execute_contextual_reaction(reactive_module_hash={{ reactive.constant }}_REACTIVE_MODULE_HASH, operation_name={{ operation.wire_name }}, parameters=encode_reactive_record(parameters, {{ operation.name }}_PARAMETER_SCHEMA), consumer_name=consumer_name, reaction_name=reaction.name, command_id=reaction.command_id, causation_token=reaction.causation_token, contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION, command_name={{ reaction.command_wire_name }}, plan_hash={{ reaction.plan_constant }}_PLAN_HASH, input=encode_record(input))
-        outcomes = {
+        outcomes: dict[str, type[{{ reaction.command_name }}Outcome]] = {
 {% for outcome in reaction.outcomes %}            {{ outcome.wire_name }}: {{ outcome.class }},
 {% endfor %}        }
 {% if reaction.workflow.revisions %}        result: TypedCommandResult[{{ reaction.command_name }}Outcome] = raw._map_outcome(lambda value: decode_variant(outcomes, value))

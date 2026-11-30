@@ -394,6 +394,36 @@ for surface in "${surfaces[@]}"; do
     }
 done
 
+# UUID cell (ADR-0411 decision 3): the nil, all-ones and variant-0 values
+# round-trip through a command and a query in every language, and uppercase,
+# braced and unhyphenated text return the same invalid-input class.
+export RIFFDB_CONFORMANCE_UUID_CORPUS="$application_source/uuid-corpus-v1.json"
+RIFFDB_CONFORMANCE_EXPECT_UUID=1 run_rust_surface >"$work_root/rust-uuid.json"
+RIFFDB_CONFORMANCE_EXPECT_UUID=1 "$go_runner" >"$work_root/go-uuid.json"
+RIFFDB_CONFORMANCE_EXPECT_UUID=1 node "$application_source/runner/typescript.mjs" >"$work_root/typescript-uuid.json"
+RIFFDB_CONFORMANCE_EXPECT_UUID=1 \
+    PYTHONPATH="$work_root/application/generated/python" \
+    "$python_bin" "$application_source/runner/python.py" >"$work_root/python-uuid.json"
+RIFFDB_CONFORMANCE_EXPECT_UUID=1 \
+    RIFFDB_CONFORMANCE_TRANSPORT=driver_socket \
+    PYTHONPATH="$work_root/application/generated/python" \
+    "$python_bin" "$application_source/runner/python.py" >"$work_root/python-socket-uuid.json"
+expected_uuid="$(jq -cS '{schema: "riffdb.driver-conformance-uuid/v1",
+    round_trip: [.round_trip[] | {name, command: "Created", query: .value}],
+    invalid: [.invalid[] | {name, command: .expected_error_class, query: .expected_error_class}]}' \
+    "$RIFFDB_CONFORMANCE_UUID_CORPUS")"
+uuid_divergent=0
+for surface in rust go typescript python python-socket; do
+    observed="$(jq -cS 'del(.language)' "$work_root/$surface-uuid.json")"
+    [[ "$observed" == "$expected_uuid" ]] || {
+        echo "$surface diverged on the shared uuid corpus: $observed" >&2
+        uuid_divergent=1
+    }
+done
+[[ "$uuid_divergent" == 0 ]] || {
+    echo "expected: $expected_uuid" >&2
+    exit 1
+}
 ./scripts/generate-unary-delete-preimage-capability --check
 
 # Fault cell 1: Live riffdb-driverd restart and in-session client reconnect

@@ -1,0 +1,15 @@
+{
+  "schema": "riffdb.uuid-corpus/v1",
+  "rule": "An application uuid value is any 128 bits; its only text form is 36 lowercase hexadecimal characters in the 8-4-4-4-12 grouping (ADR-0411 decision 3).",
+  "closed_error_classes": ["none", "invalid_input"],
+  "round_trip": [
+    { "name": "nil", "value": "00000000-0000-0000-0000-000000000000" },
+    { "name": "all_ones", "value": "ffffffff-ffff-ffff-ffff-ffffffffffff" },
+    { "name": "variant_zero", "value": "018f0f8b-7c6d-7e31-0a4f-000000000901" }
+  ],
+  "invalid": [
+    { "name": "uppercase", "value": "018F0F8B-7C6D-7E31-8A4F-000000000902", "expected_error_class": "invalid_input" },
+    { "name": "braced", "value": "{018f0f8b-7c6d-7e31-8a4f-000000000903}", "expected_error_class": "invalid_input" },
+    { "name": "unhyphenated", "value": "018f0f8b7c6d7e318a4f000000000904", "expected_error_class": "invalid_input" }
+  ]
+}

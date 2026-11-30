@@ -1,0 +1,51 @@
+{
+  "schema": "riffdb.generated-binding-matrix/v1",
+  "flag_source": {
+    "model": "fixtures/query-modules/ticketdesk.generation-model.json",
+    "features_key": "features",
+    "conditional_keys": ["sagas"]
+  },
+  "flags": [
+    "aggregate_collection_budget",
+    "compact_result",
+    "query_secret_outputs",
+    "reactive",
+    "sagas",
+    "vector",
+    "vector_inspection"
+  ],
+  "implies": {
+    "vector_inspection": ["vector"]
+  },
+  "markers": {
+    "aggregate_collection_budget": { "binding": "go", "text": "type InputBudgetCause string" },
+    "compact_result": { "binding": "rust", "text": "use riffdb_client_rust::app_v1;" },
+    "query_secret_outputs": { "binding": "go", "text": "type QuerySecretOutput struct" },
+    "reactive": { "binding": "go", "text": "type ConsumerOptions struct" },
+    "sagas": { "binding": "go", "text": "SagaPlanHash = " },
+    "vector": { "binding": "rust", "text": "fn application_vector(" },
+    "vector_inspection": { "binding": "go", "text": "type VectorInspectionOptions struct" }
+  },
+  "rows": [
+    { "name": "none", "features": [] },
+    { "name": "aggregate_collection_budget", "features": ["aggregate_collection_budget"] },
+    { "name": "compact_result", "features": ["compact_result"] },
+    { "name": "query_secret_outputs", "features": ["query_secret_outputs"] },
+    { "name": "reactive", "features": ["reactive"] },
+    { "name": "sagas", "features": ["sagas"] },
+    { "name": "vector", "features": ["vector"] },
+    { "name": "vector_inspection", "features": ["vector", "vector_inspection"] },
+    {
+      "name": "all",
+      "features": [
+        "aggregate_collection_budget",
+        "compact_result",
+        "query_secret_outputs",
+        "reactive",
+        "sagas",
+        "vector",
+        "vector_inspection"
+      ]
+    }
+  ]
+}

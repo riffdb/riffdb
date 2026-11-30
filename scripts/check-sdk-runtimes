@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# req: GEN-005, DRV-005
+# req: GEN-004, GEN-005, DRV-005, DRV-007, DRV-008
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -33,6 +33,7 @@ EOF
         echo "check-sdk-runtimes self-test failed to reject a failing Go test" >&2
         exit 1
     fi
+    RIFFDB_TMP_ROOT="$probe" ./scripts/check-generated-binding-matrix --self-test
     echo "check-sdk-runtimes self-test passed."
     exit 0
 fi
@@ -77,5 +78,8 @@ echo "==> Python runtime bridge, exact values, and mypy strict checks"
 RIFFDB_TMP_ROOT="$work_tmp" ./scripts/check-python-runtime
 mypy --strict scripts/driver_conformance_surfaces.py
 python3 scripts/driver_conformance_surfaces.py self-test
+
+echo "==> Generated binding feature matrix (ADR-0411)"
+RIFFDB_TMP_ROOT="$work_tmp" ./scripts/check-generated-binding-matrix
 
 echo "All four SDK runtime unit suites (TypeScript, Go, Rust, Python) passed."

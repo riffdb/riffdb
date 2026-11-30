@@ -179,6 +179,67 @@ if (process.env.RIFFDB_CONFORMANCE_EXPECT_STORED === "1") {
 
     if (process.env.RIFFDB_CONFORMANCE_EVOLUTION) {
       console.log(JSON.stringify(await runEvolutionPhase(client, process.env.RIFFDB_CONFORMANCE_EVOLUTION)));
+    } else if (process.env.RIFFDB_CONFORMANCE_EXPECT_UUID === "1") {
+      // ADR-0411 decision 3: any 128-bit value round-trips through a command
+      // and a query; every non-canonical text form is refused as invalid input.
+      const corpus = JSON.parse(await readFile(process.env.RIFFDB_CONFORMANCE_UUID_CORPUS, "utf8"));
+      if (corpus.schema !== "riffdb.uuid-corpus/v1") throw new Error("invalid uuid corpus");
+      const uuidOrganizationId = "018f0f8b-7c6d-7e31-8a4f-000000000930";
+      const classify = async (run) => {
+        try {
+          await run();
+          return "none";
+        } catch (error) {
+          // The generated binding refuses non-canonical text before sending;
+          // the shared driver host refuses it with RDB-INPUT-0101.
+          if (error instanceof DriverApplicationError) {
+            return error.details.code === "RDB-INPUT-0101" ? "invalid_input" : `unexpected: ${error.details.code}`;
+          }
+          return /UUID input/.test(String(error?.message)) ? "invalid_input" : `unexpected: ${error?.message}`;
+        }
+      };
+      const roundTrip = [];
+      for (const entry of corpus.round_trip) {
+        let command;
+        let query;
+        try {
+          const created = await client.createItem({
+            idempotency_key: `driver-conformance-typescript-uuid-${entry.name}`,
+            organization_id: uuidOrganizationId,
+            item_id: entry.value,
+            title: `uuid ${entry.name}`,
+            token_digest: "uuid-digest",
+          });
+          command = created.outcome.outcome;
+        } catch (error) {
+          command = `refused: ${error?.message}`;
+        }
+        try {
+          const page = await client.itemsByIds({ organization_id: uuidOrganizationId, item_ids: [entry.value] });
+          query = page.value.outcome === "Found" && page.value.items.length === 1 ? page.value.items[0].item_id : "not_found";
+        } catch (error) {
+          query = `refused: ${error?.message}`;
+        }
+        roundTrip.push({ name: entry.name, command, query });
+      }
+      const invalid = [];
+      for (const entry of corpus.invalid) {
+        const command = await classify(() => client.createItem({
+          idempotency_key: `driver-conformance-typescript-uuid-${entry.name}`,
+          organization_id: uuidOrganizationId,
+          item_id: entry.value,
+          title: `uuid ${entry.name}`,
+          token_digest: "uuid-digest",
+        }));
+        const query = await classify(() => client.itemsByIds({ organization_id: entry.value, item_ids: [uuidOrganizationId] }));
+        invalid.push({ name: entry.name, command, query });
+      }
+      console.log(JSON.stringify({
+        schema: "riffdb.driver-conformance-uuid/v1",
+        language: "typescript",
+        round_trip: roundTrip,
+        invalid,
+      }));
     } else if (process.env.RIFFDB_CONFORMANCE_RESTART_SYNC) {
       const syncDir = process.env.RIFFDB_CONFORMANCE_RESTART_SYNC;
       const before = await client.itemPage({ organization_id: organizationId, item_id: itemId });

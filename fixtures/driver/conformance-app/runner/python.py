@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import timedelta
 import json
 import os
 from pathlib import Path
 import time
+from typing import cast
 from uuid import UUID
 
 from client import (
@@ -21,6 +23,7 @@ from client import (
     ItemPageParams,
     ItemSecretFound,
     ItemSecretParams,
+    ItemsByIdsFound,
     ItemsByIdsParams,
     ItemsByTitlesParams,
     OpenBudgetAccountAccountOpened,
@@ -44,6 +47,7 @@ from riffdb_application import (
     BearerCredential,
     CallMetadata,
     DatabaseAlias,
+    InvalidInput,
     OutcomeUnknown,
     QueryOptions,
     RiffDbApplicationError,
@@ -85,6 +89,88 @@ def connect_transport(*, uncertain: bool = False) -> SyncApplicationTransport:
         server_name="127.0.0.1",
     )
     return SyncApplicationTransport.connect_verified_tls(tls, metadata)
+
+
+def uuid_error_class(run: Callable[[], object]) -> str:
+    """Maps a call onto the closed uuid-corpus error class."""
+    try:
+        run()
+    except (InvalidInput, TypeError):
+        # The binding carries a uuid as `uuid.UUID` and refuses any other
+        # value before sending, exactly as the other bindings refuse
+        # non-canonical text.
+        return "invalid_input"
+    except RiffDbApplicationError as error:
+        if error.details.code is ApplicationErrorCode.INPUT_INVALID:
+            return "invalid_input"
+        return f"unexpected: {error.details.code}"
+    return "none"
+
+
+def run_uuid_cell(client: DriverConformanceClient, surface_name: str, prefix: str) -> None:
+    """ADR-0411 decision 3: any 128-bit value round-trips through a command and
+    a query; every non-canonical text form is refused as invalid input."""
+    corpus = json.loads(
+        Path(os.environ["RIFFDB_CONFORMANCE_UUID_CORPUS"]).read_text(encoding="utf-8")
+    )
+    if corpus["schema"] != "riffdb.uuid-corpus/v1":
+        raise RuntimeError("invalid uuid corpus")
+    organization_id = UUID(f"018f0f8b-7c6d-7e31-8a4f-0000000009{prefix}")
+    round_trip = []
+    for entry in corpus["round_trip"]:
+        value = UUID(entry["value"])
+        created = client.create_item(
+            CreateItemInput(
+                idempotency_key=f"driver-conformance-{surface_name}-uuid-{entry['name']}",
+                organization_id=organization_id,
+                item_id=value,
+                title=f"uuid {entry['name']}",
+                token_digest="uuid-digest",
+            )
+        )
+        page = client.items_by_ids(
+            ItemsByIdsParams(organization_id=organization_id, item_ids=(value,))
+        )
+        found = page.value
+        if not isinstance(found, ItemsByIdsFound) or len(found.items) != 1:
+            raise RuntimeError(f"{surface_name} uuid {entry['name']} query did not find the item")
+        round_trip.append(
+            {
+                "name": entry["name"],
+                "command": "Created" if isinstance(created.outcome, CreateItemCreated) else "unexpected",
+                "query": str(found.items[0].item_id),
+            }
+        )
+    invalid = []
+    for entry in corpus["invalid"]:
+        text = cast(UUID, entry["value"])
+        command = uuid_error_class(
+            lambda: client.create_item(
+                CreateItemInput(
+                    idempotency_key=f"driver-conformance-{surface_name}-uuid-{entry['name']}",
+                    organization_id=organization_id,
+                    item_id=text,
+                    title=f"uuid {entry['name']}",
+                    token_digest="uuid-digest",
+                )
+            )
+        )
+        query = uuid_error_class(
+            lambda: client.items_by_ids(
+                ItemsByIdsParams(organization_id=text, item_ids=(organization_id,))
+            )
+        )
+        invalid.append({"name": entry["name"], "command": command, "query": query})
+    print(
+        json.dumps(
+            {
+                "schema": "riffdb.driver-conformance-uuid/v1",
+                "language": surface_name,
+                "round_trip": round_trip,
+                "invalid": invalid,
+            }
+        )
+    )
 
 
 def main() -> None:
@@ -221,6 +307,9 @@ def main() -> None:
                     separators=(",", ":"),
                 )
             )
+            return
+        if os.environ.get("RIFFDB_CONFORMANCE_EXPECT_UUID") == "1":
+            run_uuid_cell(client, surface_name, prefix)
             return
 
         sync_dir = os.environ.get("RIFFDB_CONFORMANCE_RESTART_SYNC")

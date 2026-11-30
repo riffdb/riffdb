@@ -1,0 +1,6 @@
+reactive NoteActivity version 1 {
+  stream NoteEvents($organization_id: Note.organization_id) {
+    partition (organization_id = $organization_id);
+    event NoteCreated select (organization_id, note_id);
+  }
+}

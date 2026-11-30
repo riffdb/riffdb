@@ -238,6 +238,7 @@ pub struct {{ entity.name }} {
 {% for field in entity.fields %}    pub {{ field.name }}: {{ field.type }},
 {% endfor %}}
 
+#[allow(dead_code, reason = "generated entity codec; an application may not use every entity")]
 fn encode_{{ entity.function }}_entity(value: &{{ entity.name }}) -> Result<v1::Value, GeneratedCommandError> {
     let fields = vec![
 {% for field in entity.fields %}        v1::ValueField { field_id: Some({{ field.id }}), name: String::new(), value: Some({{ field.encode }}) },
@@ -245,6 +246,7 @@ fn encode_{{ entity.function }}_entity(value: &{{ entity.name }}) -> Result<v1::
     Ok(v1::Value { kind: Some(WireKind::RecordValue(v1::ValueRecord { fields })) })
 }
 
+#[allow(dead_code, reason = "generated entity codec; an application may not use every entity")]
 fn decode_{{ entity.function }}_entity(value: v1::Value) -> Result<{{ entity.name }}, GeneratedCommandError> {
     let mut fields = wire_record_fields(value)?;
     let entity = {{ entity.name }} {
