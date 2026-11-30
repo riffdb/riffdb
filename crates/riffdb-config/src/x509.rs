@@ -525,6 +525,30 @@ fn parse_der_tlv(input: &[u8], expected_tag: u8) -> Result<(&[u8], &[u8]), Remot
     Ok((&rest[..len], &rest[len..]))
 }
 
+/// The signed parts of one DER certificate: its `tbsCertificate` with its tag
+/// and length, exactly the bytes its issuer signed, and its signature value
+/// without the BIT STRING's unused-bits octet. `None` when `der` is not one
+/// certificate of that shape. Nothing is verified here: a caller hands both
+/// to a verifier with the candidate issuer's key (ADR-0393 decision 1).
+#[must_use]
+pub fn certificate_signed_parts(der: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (certificate, rest) = parse_der_tlv(der, 0x30).ok()?;
+    if !rest.is_empty() {
+        return None;
+    }
+    let (_, after_tbs) = parse_der_tlv(certificate, 0x30).ok()?;
+    let tbs = certificate.get(..certificate.len() - after_tbs.len())?;
+    let (_, after_algorithm) = parse_der_tlv(after_tbs, 0x30).ok()?;
+    let (signature, rest) = parse_der_tlv(after_algorithm, 0x03).ok()?;
+    if !rest.is_empty() {
+        return None;
+    }
+    match signature.split_first()? {
+        (0, signature) => Some((tbs, signature)),
+        _ => None,
+    }
+}
+
 fn parse_der_time_unix(input: &[u8]) -> Result<(u64, &[u8]), RemoteConfigError> {
     let &tag = input.first().ok_or(RemoteConfigError::InvalidBound)?;
     let (bytes, rest) = parse_der_tlv(input, tag)?;

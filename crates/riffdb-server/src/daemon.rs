@@ -748,6 +748,10 @@ fn run_from_process(
 ) -> Result<(), DaemonError> {
     crate::startup_census::mark_process_start();
     let mut config = ServerConfig::from_process_args().map_err(DaemonError::Config)?;
+    // The control plane's configuration and certificate material are refused
+    // as configuration is, with their remedies, before anything is opened or
+    // written (ADR-0393 decisions 1, 2 and 12).
+    crate::control_plane_host::configure(&config).map_err(DaemonError::Config)?;
     // Before anything is written, logs included: own every data directory.
     // Under that lock the storage-format decision comes first (AFC-015): a
     // store another release wrote is refused before role-state binding reads

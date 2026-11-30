@@ -73,6 +73,10 @@ spec:
           ports:
             - name: grpc-tls
               containerPort: {{ .Values.server.listener.port }}
+            {{- if .Values.server.replication.controlPlane.enabled }}
+            - name: cluster-tls
+              containerPort: {{ .Values.server.replication.controlPlane.port }}
+            {{- end }}
           livenessProbe:
             exec:
               command: ["riffdb", "--config", "/etc/riffdb/liveness.toml", "server", "health"]
@@ -143,7 +147,17 @@ spec:
                 path: {{ .Values.server.tlsTrustRootFile }}
               - key: readiness.credential
                 path: readiness.credential
-              {{- if or (eq .Values.server.mode "follower") (gt (len .Values.server.replication.voters) 0) }}
+              {{- if .Values.server.replication.controlPlane.enabled }}
+              - key: {{ .Values.server.replication.controlPlane.memberCaFile }}
+                path: {{ .Values.server.replication.controlPlane.memberCaFile }}
+              - key: {{ .Values.server.replication.controlPlane.certificateChainFile }}
+                path: {{ .Values.server.replication.controlPlane.certificateChainFile }}
+              - key: {{ .Values.server.replication.controlPlane.privateKeyFile }}
+                path: {{ .Values.server.replication.controlPlane.privateKeyFile }}
+              - key: {{ .Values.server.replication.controlPlane.credentialFile }}
+                path: {{ .Values.server.replication.controlPlane.credentialFile }}
+              {{- end }}
+              {{- if or (eq .Values.server.mode "follower") .Values.server.replication.controlPlane.enabled }}
               - key: {{ .Values.server.replicationSource.credentialSecretKey }}
                 path: {{ .Values.server.replicationSource.credentialSecretKey }}
               {{- if ne .Values.server.replicationSource.tlsTrustRootFile .Values.server.tlsTrustRootFile }}

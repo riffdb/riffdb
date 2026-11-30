@@ -89,14 +89,34 @@ hold registration, status inspection, and audited failover.
 
 ## HA quorum, runtime role persistence, and rolling switchover
 
-To configure quorum commit durability, voter epoch fencing, or automatic failover
-on the chart, populate `server.replication` (`commitAcknowledgement`,
-`quorumAckFollowers`, `quorumAckTimeoutMilliseconds`, `autoFailover`,
-`leaseDurationMilliseconds`, `electionTimeoutMilliseconds`, and `voters`). When
-`server.replication.voters` is non-empty on a primary release, the chart also
-projects `server.replicationSource.credentialSecretKey` into
-`/run/riffdb-protected/` so the pod can transition cleanly into an attached
-follower during a planned `riffdb follower switchover`.
+To configure quorum commit durability on the chart, set
+`server.replication.commitAcknowledgement: quorum` with `quorumAckFollowers`
+and `quorumAckTimeoutMilliseconds`. Automatic failover
+(`server.replication.autoFailover: true`) needs a control plane and quorum
+acknowledgement; the chart refuses to render it otherwise.
+
+### Control plane
+
+`server.replication.controlPlane.enabled: true` on a primary release renders
+`[server.replication.control_plane]` (see
+[Control-Plane Configuration](CONTROL-PLANE-CONFIGURATION.md)), exposes the
+cluster listener on `controlPlane.port` (default 7444) through a
+`<fullname>-cluster` Service, and adds a NetworkPolicy that admits only the
+server pods of the releases listed in `controlPlane.members` (by `release`
+and `namespace`) to that port; with no members listed nothing may reach it.
+The node's TLS identity defaults to the cluster Service's DNS name,
+`<fullname>-cluster.<namespace>.svc`, which the member certificate must name.
+
+`server.secretName` must then also hold the member CA bundle, the member
+certificate chain and key, and the member replication credential, under the
+keys that `memberCaFile`, `certificateChainFile`, `privateKeyFile` and
+`credentialFile` name. Each must differ from every other protected input,
+and the cluster port from the application and metrics ports, or the chart
+refuses to render. The chart also projects
+`server.replicationSource.credentialSecretKey` into `/run/riffdb-protected/`
+so the pod can transition into an attached follower during a planned
+`riffdb follower switchover`. Form the cluster with `riffdb cluster init`
+and restart the pod.
 
 Whenever a pod executes `PromoteFollower` or `DemotePrimaryToFollower` (`riffdb
 follower switchover`), `riffdbd` atomically writes and fsyncs a CRC32C-verified

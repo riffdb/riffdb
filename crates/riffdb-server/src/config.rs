@@ -29,6 +29,9 @@ pub(crate) use follower::{
     CommitAcknowledgementMode, FollowerSourceConfig, ReplicationQuorumConfig, ServerMode,
 };
 use follower::{FollowerSourceDocument, ReplicationQuorumDocument};
+#[path = "config_control_plane.rs"]
+mod control_plane;
+pub(crate) use control_plane::{ConfiguredControlPlane, ControlPlaneMaterialRefusal};
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
@@ -2136,10 +2139,28 @@ pub(crate) enum ServerConfigError {
     InvalidRetentionConfiguration,
     InvalidLimitsConfiguration,
     InvalidFollowerConfiguration,
-    /// `voters` or `auto_failover = true` configures the hand-built
-    /// election ADR-0387 removed; automatic failover runs only over its
-    /// control plane (decision 14).
-    RemovedCustomElection,
+    /// A `voters` list is configured: voters change only through
+    /// `riffdb cluster` (ADR-0387 decisions 8 and 14).
+    ConfiguredVoters,
+    /// `auto_failover = true` without a control plane and quorum
+    /// acknowledgement (ADR-0387 decision 9).
+    AutoFailoverWithoutQuorumControlPlane,
+    /// A control plane without its cluster listener's address or endpoint
+    /// (ADR-0393 decision 1).
+    ControlPlaneWithoutClusterListener,
+    /// A control plane without its member CA (ADR-0393 decision 1).
+    ControlPlaneWithoutMemberCa,
+    /// A control plane without this member's certificate and key (ADR-0393
+    /// decision 2).
+    ControlPlaneWithoutMemberCertificate,
+    /// `max_clock_rate_error_ppm` outside 1,000 to 100,000 (ADR-0387
+    /// decision 7).
+    ControlPlaneClockRateOutOfRange,
+    /// A control-plane value is malformed or out of its bounds.
+    InvalidControlPlaneConfiguration,
+    /// The control plane's certificate material breaks ADR-0393 decision 1
+    /// or 2.
+    ControlPlaneMaterial(ControlPlaneMaterialRefusal),
     UnknownOption,
     MissingValue,
     DuplicateOption,
@@ -2232,9 +2253,28 @@ impl fmt::Display for ServerConfigError {
             Self::InvalidFollowerConfiguration => {
                 "follower source configuration is invalid or incomplete"
             }
-            Self::RemovedCustomElection => {
-                "`voters` and `auto_failover` configured the removed hand-built election; remove them from [server.replication]: automatic failover runs only over a Raft control plane"
+            Self::ConfiguredVoters => {
+                "`voters` is removed: voters and learners change only through `riffdb cluster`; remove `voters` from [server.replication], create the cluster with `riffdb cluster init` on one node and add each other node with `riffdb cluster member add`"
             }
+            Self::AutoFailoverWithoutQuorumControlPlane => {
+                "`auto_failover = true` needs a control plane and quorum acknowledgement; configure [server.replication.control_plane] with commit_acknowledgement = \"quorum\", or remove auto_failover"
+            }
+            Self::ControlPlaneWithoutClusterListener => {
+                "a control plane serves members only on its dedicated cluster listener; set listen and endpoint in [server.replication.control_plane]"
+            }
+            Self::ControlPlaneWithoutMemberCa => {
+                "a control plane needs its member CA; set member_ca in [server.replication.control_plane] to the CA bundle that issues member certificates and nothing else"
+            }
+            Self::ControlPlaneWithoutMemberCertificate => {
+                "a control plane needs this member's certificate and key; set certificate_chain and private_key in [server.replication.control_plane] to a member leaf issued for tls_identity"
+            }
+            Self::ControlPlaneClockRateOutOfRange => {
+                "max_clock_rate_error_ppm in [server.replication.control_plane] is outside 1000..=100000; set it to a bound on every member's clock-rate error in that range (default 50000)"
+            }
+            Self::InvalidControlPlaneConfiguration => {
+                "[server.replication.control_plane] is invalid: listen must be a socket address with a port, endpoint an https URL, tls_identity a canonical DNS name or IP literal, member_ca, certificate_chain, private_key and credential_file absolute paths, and lease_duration_ms in 500..=30000"
+            }
+            Self::ControlPlaneMaterial(refusal) => return refusal.fmt(formatter),
             Self::UnknownOption => "unknown riffdbd option",
             Self::MissingValue => "riffdbd option is missing its value",
             Self::DuplicateOption => "riffdbd option was supplied more than once",

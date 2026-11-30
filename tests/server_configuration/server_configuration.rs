@@ -20,6 +20,9 @@ const IDEMPOTENCY_KEYS: &[u8] = b"riffdb-idempotency-digest-keys-v1\n1:202122232
 
 type TestResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
+#[path = "control_plane.rs"]
+mod control_plane;
+
 #[test]
 fn help_runs_without_server_configuration() -> TestResult<()> {
     for flag in ["--help", "-h"] {
@@ -91,10 +94,11 @@ fn explicitly_selected_toml_can_supply_every_server_field() -> TestResult<()> {
 }
 
 // Automatic failover runs only over an ADR-0387 control plane (decision 14):
-// the hand-built election's `voters` list and `auto_failover` switch are
-// refused at start with a typed configuration error naming the remedy, before
-// any listener opens or store is created, whatever else the section holds.
-// req: REP-005
+// the hand-built election's `voters` list and an `auto_failover` switch
+// without a control plane are refused at start, each with a typed
+// configuration error naming its remedy, before any listener opens or store
+// is created, whatever else the section holds.
+// req: REP-005, CPC-016
 #[test]
 fn a_configuration_relying_on_the_removed_custom_election_refuses_to_start() -> TestResult<()> {
     let root = TestRoot::new("removed-custom-election")?;
@@ -108,19 +112,26 @@ fn a_configuration_relying_on_the_removed_custom_election_refuses_to_start() -> 
         "73737373737373737373737373737373",
     ];
     let quorum = "commit_acknowledgement = \"quorum\"\nquorum_ack_followers = 2\n";
-    for (section, case) in [
+    for (section, case, expected) in [
         (
             format!("auto_failover = true\n{quorum}voters = {voters:?}\n"),
             "automatic failover over a voter list",
+            control_plane::VOTERS,
         ),
         (
             format!("{quorum}voters = {voters:?}\n"),
             "a voter list alone",
+            control_plane::VOTERS,
         ),
-        (format!("voters = {:?}\n", &voters[..1]), "a one-voter list"),
+        (
+            format!("voters = {:?}\n", &voters[..1]),
+            "a one-voter list",
+            control_plane::VOTERS,
+        ),
         (
             format!("auto_failover = true\n{quorum}"),
             "automatic failover alone",
+            control_plane::AUTO_FAILOVER,
         ),
     ] {
         fs::write(&config, format!("{base}\n[server.replication]\n{section}"))?;
@@ -142,7 +153,7 @@ fn a_configuration_relying_on_the_removed_custom_election_refuses_to_start() -> 
         assert!(output.stdout.is_empty(), "{case} opened the listener");
         assert_eq!(
             stderr.trim_end(),
-            "RDB-CONFIG-0001: `voters` and `auto_failover` configured the removed hand-built election; remove them from [server.replication]: automatic failover runs only over a Raft control plane",
+            format!("RDB-CONFIG-0001: {expected}"),
             "{case}"
         );
         assert!(!paths.toml_database.exists(), "{case} created the store");

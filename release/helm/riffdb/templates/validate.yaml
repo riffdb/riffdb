@@ -10,11 +10,29 @@
 {{- if and .Values.server.telemetry.metrics.enabled (eq (int .Values.server.telemetry.metrics.port) (int .Values.server.listener.port)) -}}
 {{- fail "server.telemetry.metrics.port must not equal server.listener.port" -}}
 {{- end -}}
-{{- if le (int .Values.server.replication.electionTimeoutMilliseconds) (int .Values.server.replication.leaseDurationMilliseconds) -}}
-{{- fail "server.replication.electionTimeoutMilliseconds must exceed server.replication.leaseDurationMilliseconds" -}}
+{{- $plane := .Values.server.replication.controlPlane -}}
+{{- if and .Values.server.replication.autoFailover (not (and $plane.enabled (eq .Values.server.replication.commitAcknowledgement "quorum"))) -}}
+{{- fail "server.replication.autoFailover needs server.replication.controlPlane.enabled and commitAcknowledgement quorum" -}}
 {{- end -}}
-{{- if and .Values.server.replication.autoFailover (eq (len .Values.server.replication.voters) 0) -}}
-{{- fail "server.replication.voters must be non-empty when server.replication.autoFailover is true" -}}
+{{- if $plane.enabled -}}
+{{- if ne .Values.server.mode "primary" -}}
+{{- fail "server.replication.controlPlane needs server.mode primary: the cluster is formed from it with riffdb cluster init" -}}
+{{- end -}}
+{{- if eq (int $plane.port) (int .Values.server.listener.port) -}}
+{{- fail "server.replication.controlPlane.port must not equal server.listener.port" -}}
+{{- end -}}
+{{- if and .Values.server.telemetry.metrics.enabled (eq (int $plane.port) (int .Values.server.telemetry.metrics.port)) -}}
+{{- fail "server.replication.controlPlane.port must not equal server.telemetry.metrics.port" -}}
+{{- end -}}
+{{- $files := list $plane.memberCaFile $plane.certificateChainFile $plane.privateKeyFile $plane.credentialFile -}}
+{{- if ne (len (uniq $files)) 4 -}}
+{{- fail "server.replication.controlPlane files must be distinct" -}}
+{{- end -}}
+{{- range $files -}}
+{{- if has . (list "server-chain.pem" "server-key.pem" "capability.keys" "idempotency.keys" "readiness.credential" $.Values.server.tlsTrustRootFile $.Values.server.replicationSource.credentialSecretKey $.Values.server.replicationSource.tlsTrustRootFile) -}}
+{{- fail "server.replication.controlPlane files must not overlap another protected server input" -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 {{- if .Values.acceptanceJobs.enabled -}}
 {{- if eq .Values.acceptanceJobs.applicationSecretName .Values.acceptanceJobs.operatorSecretName -}}

@@ -46,6 +46,16 @@ release cannot silently deploy a different RiffDB release than it declares.
 {{- printf "%s.%s.svc" (include "riffdb.fullname" .) (include "riffdb.namespace" .) -}}
 {{- end -}}
 
+{{/* DNS name of the control plane's cluster Service. */}}
+{{- define "riffdb.clusterDnsName" -}}
+{{- printf "%s-cluster.%s.svc" (include "riffdb.fullname" .) (include "riffdb.namespace" .) -}}
+{{- end -}}
+
+{{/* TLS identity recorded for this member; its member leaf must name it. */}}
+{{- define "riffdb.memberTlsIdentity" -}}
+{{- default (include "riffdb.clusterDnsName" .) .Values.server.replication.controlPlane.tlsIdentity -}}
+{{- end -}}
+
 {{- define "riffdb.labels" -}}
 helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
 app.kubernetes.io/name: {{ include "riffdb.name" . }}

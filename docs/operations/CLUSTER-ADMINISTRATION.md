@@ -1,10 +1,12 @@
 # Cluster Administration
 
-> **Release status.** This release cannot configure a Raft control plane
-> (see [Follower Registration and Retirement](FOLLOWER-ADMINISTRATION.md#primary-fencing-promotion-and-quorum-durability)).
-> Without one, every `riffdb cluster` command answers
-> `cluster_not_configured` and changes nothing. This page describes the
-> operator surface for when a control plane is configured.
+A node takes part in a Raft control plane only when its configuration names
+one; see [Control-Plane Configuration](CONTROL-PLANE-CONFIGURATION.md).
+Without one, every `riffdb cluster` command answers
+`cluster_not_configured` and changes nothing.
+
+> **Release limit.** A joining node cannot yet be started from the output
+> of `riffdb cluster member add`, so a production cluster has one voter.
 
 A control plane's voters, learners and replication policy change only
 through `riffdb cluster`. The commands call two administration RPCs,

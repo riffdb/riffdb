@@ -84,22 +84,53 @@
             "quorumAckFollowers",
             "quorumAckTimeoutMilliseconds",
             "autoFailover",
-            "leaseDurationMilliseconds",
-            "electionTimeoutMilliseconds",
-            "voters"
+            "controlPlane"
           ],
           "properties": {
             "commitAcknowledgement": { "type": "string", "enum": ["local", "quorum"] },
             "quorumAckFollowers": { "type": "integer", "minimum": 1, "maximum": 8 },
             "quorumAckTimeoutMilliseconds": { "type": "integer", "minimum": 100, "maximum": 30000 },
             "autoFailover": { "type": "boolean" },
-            "leaseDurationMilliseconds": { "type": "integer", "minimum": 100, "maximum": 30000 },
-            "electionTimeoutMilliseconds": { "type": "integer", "minimum": 200, "maximum": 60000 },
-            "voters": {
-              "type": "array",
-              "maxItems": 8,
-              "uniqueItems": true,
-              "items": { "type": "string", "minLength": 32, "maxLength": 256 }
+            "controlPlane": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "enabled",
+                "port",
+                "tlsIdentity",
+                "memberCaFile",
+                "certificateChainFile",
+                "privateKeyFile",
+                "credentialFile",
+                "leaseDurationMilliseconds",
+                "maxClockRateErrorPpm",
+                "members"
+              ],
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                "tlsIdentity": { "type": "string", "maxLength": 253, "pattern": "^$|^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$" },
+                "memberCaFile": { "$ref": "#/definitions/secretKey" },
+                "certificateChainFile": { "$ref": "#/definitions/secretKey" },
+                "privateKeyFile": { "$ref": "#/definitions/secretKey" },
+                "credentialFile": { "$ref": "#/definitions/secretKey" },
+                "leaseDurationMilliseconds": { "type": "integer", "minimum": 500, "maximum": 30000 },
+                "maxClockRateErrorPpm": { "type": "integer", "minimum": 1000, "maximum": 100000 },
+                "members": {
+                  "type": "array",
+                  "maxItems": 16,
+                  "uniqueItems": true,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["release", "namespace"],
+                    "properties": {
+                      "release": { "$ref": "#/definitions/dnsLabel" },
+                      "namespace": { "$ref": "#/definitions/dnsLabel" }
+                    }
+                  }
+                }
+              }
             }
           }
         },

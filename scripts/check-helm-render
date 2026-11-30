@@ -79,22 +79,41 @@ if render --set server.mode=follower >/dev/null 2>&1; then
     exit 1
 fi
 
+# req: CPC-016, CPC-025
 ha_manifest="$(
     render \
         --set server.rollOnConfigChange=false \
         --set server.replication.commitAcknowledgement=quorum \
         --set server.replication.quorumAckFollowers=1 \
         --set server.replication.autoFailover=true \
-        --set 'server.replication.voters[0]=0102030405060708090a0b0c0d0e0f10@https://riffdb-follower.riffdb-alpha.svc:7443#riffdb-follower.riffdb-alpha.svc'
+        --set server.replication.controlPlane.enabled=true \
+        --set 'server.replication.controlPlane.members[0].release=riffdb-b' \
+        --set 'server.replication.controlPlane.members[0].namespace=riffdb-alpha'
 )"
-grep -Fq '[server.replication]' <<<"$ha_manifest" || {
-    echo "HA render omitted [server.replication]" >&2
+for expected in \
+    '[server.replication]' \
+    'commit_acknowledgement = "quorum"' \
+    'auto_failover = true' \
+    '[server.replication.control_plane]' \
+    'listen = "0.0.0.0:7444"' \
+    'endpoint = "https://riffdb-cluster.riffdb-alpha.svc:7444"' \
+    'tls_identity = "riffdb-cluster.riffdb-alpha.svc"' \
+    'member_ca = "/run/riffdb-protected/member-ca.pem"' \
+    'max_clock_rate_error_ppm = 50000' \
+    'key: member-key.pem' \
+    'containerPort: 7444' \
+    'name: riffdb-cluster' \
+    'kind: NetworkPolicy' \
+    'app.kubernetes.io/instance: riffdb-b'; do
+    grep -Fq -- "$expected" <<<"$ha_manifest" || {
+        echo "control-plane render omitted: $expected" >&2
+        exit 1
+    }
+done
+if grep -Eq '^\s*(voters|election_timeout_ms) =' <<<"$ha_manifest"; then
+    echo "control-plane render named a removed [server.replication] key" >&2
     exit 1
-}
-grep -Fq 'commit_acknowledgement = "quorum"' <<<"$ha_manifest" || {
-    echo "HA render omitted commit_acknowledgement = \"quorum\"" >&2
-    exit 1
-}
+fi
 grep -Fq 'key: replication-source.credential' <<<"$ha_manifest" || {
     echo "HA primary render omitted replication-source.credential mount for switchover" >&2
     exit 1
@@ -103,10 +122,20 @@ if grep -Fq 'riffdb.dev/config-checksum' <<<"$ha_manifest"; then
     echo "HA render included riffdb.dev/config-checksum despite rollOnConfigChange=false" >&2
     exit 1
 fi
-if render --set server.replication.autoFailover=true >/dev/null 2>&1; then
-    echo "HA render unexpectedly succeeded with autoFailover=true and empty voters" >&2
-    exit 1
-fi
+# Automatic failover without a control plane and quorum acknowledgement, a
+# clock-rate bound out of range, a cluster port shared with the application
+# listener, and a control plane on a follower release each fail to render.
+for refused in \
+    'server.replication.autoFailover=true' \
+    'server.replication.autoFailover=true,server.replication.controlPlane.enabled=true' \
+    'server.replication.controlPlane.enabled=true,server.replication.controlPlane.maxClockRateErrorPpm=999' \
+    'server.replication.controlPlane.enabled=true,server.replication.controlPlane.port=7443' \
+    'server.replication.controlPlane.enabled=true,server.replication.controlPlane.memberCaFile=riffdb-ca.pem'; do
+    if render --set "$refused" >/dev/null 2>&1; then
+        echo "render unexpectedly succeeded with $refused" >&2
+        exit 1
+    fi
+done
 
 if ((write)); then
     mkdir -p "$(dirname "$golden")"

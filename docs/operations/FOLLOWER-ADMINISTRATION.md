@@ -215,12 +215,14 @@ quorum_ack_followers = 1
 quorum_ack_timeout_ms = 5000
 ```
 
-Automatic failover runs only over a Raft control plane, which this release
-cannot configure yet. The hand-built election it replaces is
-removed: a `[server.replication]` section that sets `auto_failover = true` or
-lists any `voters` refuses to start with `RDB-CONFIG-0001`, naming both
-settings; remove them. Failover is the operator-driven fence and promotion
-below.
+Automatic failover runs only over a Raft control plane (see
+[Control-Plane Configuration](CONTROL-PLANE-CONFIGURATION.md)). The
+hand-built election it replaces is removed: a `[server.replication]` section
+that lists any `voters` refuses to start with `RDB-CONFIG-0001`, naming
+`riffdb cluster init` and `riffdb cluster member add`, and one that sets
+`auto_failover = true` without a control plane and
+`commit_acknowledgement = "quorum"` refuses to start too. Without a control
+plane, failover is the operator-driven fence and promotion below.
 
 Once a control plane is configured, the acknowledgement mode and
 `quorum_ack_followers` are cluster state, not node configuration: each

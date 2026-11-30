@@ -127,10 +127,13 @@ pub(crate) struct ReplicationQuorumConfig {
     /// written here must agree with it or the daemon refuses to start
     /// (ADR-0387 annex 4.8), while an unwritten one claims nothing.
     pub(crate) commit_acknowledgement_configured: bool,
-    pub(crate) auto_failover: bool,
-    pub(crate) lease_duration: Duration,
-    pub(crate) election_timeout: Duration,
+    /// `auto_failover` as written; an unwritten one claims nothing. `true`
+    /// is accepted only beside a control plane and quorum acknowledgement.
+    pub(crate) auto_failover: Option<bool>,
+    /// Always empty: a configured list is refused (ADR-0387 decision 8).
     pub(crate) voters: Vec<String>,
+    /// The node's control plane, `[server.replication.control_plane]`.
+    pub(crate) control_plane: Option<super::ConfiguredControlPlane>,
 }
 
 impl ReplicationQuorumConfig {
@@ -145,16 +148,20 @@ impl ReplicationQuorumConfig {
         }
     }
 
-    /// Whether a configured `commit_acknowledgement` disagrees with the
-    /// control plane's replicated policy, mode and K (ADR-0387 annex 4.8).
-    /// An unwritten mode claims nothing. `auto_failover` is not compared:
-    /// until WP-984 restores it, the setting refuses to start whenever it is
-    /// true, so it can never agree with a policy that permits failover.
+    /// Whether a configured `commit_acknowledgement`, acknowledgement count
+    /// or `auto_failover` disagrees with the control plane's replicated
+    /// policy (ADR-0387 annex 4.8). An unwritten setting claims nothing.
     pub(crate) fn disagrees_with(
         &self,
         policy: &riffdb_storage_api::control_store::ControlReplicationPolicyV1,
     ) -> bool {
         use riffdb_storage_api::control_store::ControlAcknowledgementModeV1 as Mode;
+        if self
+            .auto_failover
+            .is_some_and(|auto_failover| auto_failover != policy.auto_failover)
+        {
+            return true;
+        }
         if !self.commit_acknowledgement_configured {
             return false;
         }
@@ -176,10 +183,9 @@ impl Default for ReplicationQuorumConfig {
         Self {
             commit_acknowledgement: CommitAcknowledgementMode::Local,
             commit_acknowledgement_configured: false,
-            auto_failover: false,
-            lease_duration: Duration::from_millis(3_000),
-            election_timeout: Duration::from_millis(6_000),
+            auto_failover: None,
             voters: Vec::new(),
+            control_plane: None,
         }
     }
 }
@@ -191,24 +197,26 @@ pub(super) struct ReplicationQuorumDocument {
     quorum_ack_followers: Option<u32>,
     quorum_ack_timeout_ms: Option<u64>,
     auto_failover: Option<bool>,
-    lease_duration_ms: Option<u64>,
-    election_timeout_ms: Option<u64>,
     voters: Option<Vec<String>>,
+    control_plane: Option<super::control_plane::ControlPlaneDocument>,
 }
 
 impl ReplicationQuorumDocument {
     pub(super) fn resolve(self) -> Result<ReplicationQuorumConfig, ServerConfigError> {
-        // ADR-0387 decision 14: the hand-built election is gone, and automatic
-        // failover runs only over the control plane. A configuration that
-        // still names it refuses to start rather than run without it.
+        // ADR-0387 decisions 8 and 14: voters change only through the
+        // operator surface, so a configured list refuses to start rather
+        // than be ignored.
         if self
             .voters
             .as_ref()
             .is_some_and(|voters| !voters.is_empty())
-            || self.auto_failover == Some(true)
         {
-            return Err(ServerConfigError::RemovedCustomElection);
+            return Err(ServerConfigError::ConfiguredVoters);
         }
+        let control_plane = self
+            .control_plane
+            .map(super::control_plane::ControlPlaneDocument::resolve)
+            .transpose()?;
         let commit_acknowledgement_configured = self.commit_acknowledgement.is_some();
         let commit_acknowledgement = match self.commit_acknowledgement.as_deref() {
             None | Some("local") => {
@@ -235,32 +243,25 @@ impl ReplicationQuorumDocument {
             }
             Some(_) => return Err(invalid()),
         };
-        let auto_failover = self.auto_failover.unwrap_or(false);
-        let lease_ms = self.lease_duration_ms.unwrap_or(3_000);
-        let election_ms = self.election_timeout_ms.unwrap_or(6_000);
-        if !(100..=30_000).contains(&lease_ms)
-            || !(200..=60_000).contains(&election_ms)
-            || election_ms < lease_ms.saturating_add(lease_ms / 2)
+        // ADR-0387 decision 9 and annex 4.8: automatic failover runs only over
+        // a control plane whose policy is quorum acknowledgement.
+        if self.auto_failover == Some(true)
+            && (control_plane.is_none()
+                || !matches!(
+                    commit_acknowledgement,
+                    CommitAcknowledgementMode::Quorum { .. }
+                ))
         {
-            return Err(invalid());
-        }
-        let voters = self.voters.unwrap_or_default();
-        if voters.len() > riffdb_storage_api::MAX_QUORUM_ACK_FOLLOWERS_V1
-            || voters.iter().any(|v| v.is_empty() || v.len() > 256)
-            || (auto_failover && voters.is_empty())
-        {
-            return Err(invalid());
+            return Err(ServerConfigError::AutoFailoverWithoutQuorumControlPlane);
         }
         // The voter population is the control plane's applied voter
-        // configuration (ADR-0387 decision 8), never this list, which the
-        // refusal above leaves empty.
+        // configuration (ADR-0387 decision 8), never a configured list.
         Ok(ReplicationQuorumConfig {
             commit_acknowledgement,
             commit_acknowledgement_configured,
-            auto_failover,
-            lease_duration: Duration::from_millis(lease_ms),
-            election_timeout: Duration::from_millis(election_ms),
-            voters,
+            auto_failover: self.auto_failover,
+            voters: Vec::new(),
+            control_plane,
         })
     }
 }
@@ -318,6 +319,48 @@ hold_id = "71717171717171717171717171717171"
                 .is_err()
         );
     }
+    // ADR-0387 annex 4.8 (CPC-016): a written acknowledgement mode, count
+    // or `auto_failover` that differs from the replicated policy disagrees
+    // with it; an unwritten one claims nothing.
+    // req: CPC-016
+    #[test]
+    fn a_written_policy_setting_disagreeing_with_the_replicated_policy_is_detected() {
+        use riffdb_storage_api::control_store::{
+            ControlAcknowledgementModeV1 as Mode, ControlReplicationPolicyV1 as Policy,
+        };
+        let plane = "\n[control_plane]\nlisten = \"127.0.0.1:7444\"\nendpoint = \"https://node-1.example.com:7444\"\ntls_identity = \"node-1.example.com\"\nmember_ca = \"/etc/riffdb/member-ca.pem\"\ncertificate_chain = \"/etc/riffdb/member.pem\"\nprivate_key = \"/etc/riffdb/member.key\"\ncredential_file = \"/etc/riffdb/replication.token\"\n";
+        let resolve = |section: &str| {
+            toml::from_str::<ReplicationQuorumDocument>(&format!("{section}{plane}"))
+                .unwrap()
+                .resolve()
+                .unwrap()
+        };
+        let quorum = |auto_failover| Policy {
+            mode: Mode::Quorum,
+            acknowledgement_count: 1,
+            auto_failover,
+        };
+        let local = Policy {
+            mode: Mode::Local,
+            acknowledgement_count: 0,
+            auto_failover: false,
+        };
+        let unwritten = resolve("");
+        assert!(!unwritten.disagrees_with(&quorum(true)));
+        assert!(!unwritten.disagrees_with(&local));
+        let automatic = resolve(
+            "commit_acknowledgement = \"quorum\"\nquorum_ack_followers = 1\nauto_failover = true\n",
+        );
+        assert!(!automatic.disagrees_with(&quorum(true)));
+        assert!(automatic.disagrees_with(&quorum(false)));
+        assert!(automatic.disagrees_with(&local));
+        let manual = resolve("auto_failover = false\n");
+        assert!(manual.disagrees_with(&quorum(true)));
+        assert!(!manual.disagrees_with(&quorum(false)));
+        let two = resolve("commit_acknowledgement = \"quorum\"\nquorum_ack_followers = 2\n");
+        assert!(two.disagrees_with(&quorum(false)));
+    }
+
     // req: REP-002, REP-003
     #[test]
     fn follower_mode_never_defaults_to_primary_or_accepts_partial_source_configuration() {

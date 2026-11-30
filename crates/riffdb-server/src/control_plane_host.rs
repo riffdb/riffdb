@@ -2,9 +2,9 @@
 //! verified TLS, its endpoint on the dedicated cluster listener, and the
 //! frontier its reports read (decisions 2, 6b and 8; ADR-0393).
 //!
-//! A node runs a control plane only when one is configured for it. Until
-//! WP-984 adds the configuration surface, only the test-fixture daemon
-//! configures one; every other daemon opens no control store, binds no
+//! A node runs a control plane only when one is configured for it, by
+//! `[server.replication.control_plane]` (or, in the test-fixture daemon, by
+//! its environment); every other daemon opens no control store, binds no
 //! cluster listener, and serves no control RPC on any listener.
 //!
 //! The cluster listener is direct TLS that always requires a client
@@ -64,6 +64,7 @@ use crate::lifecycle::ProductionLifecycleRoute;
 #[path = "control_plane_graph.rs"]
 mod graph;
 
+mod material;
 mod member_tls;
 
 /// Concurrent inbound control RPCs one endpoint decodes at once.
@@ -106,9 +107,10 @@ pub(crate) struct ControlPlaneSettings {
     pub(crate) database: String,
     /// Timing.
     pub(crate) config: ControlPlaneConfig,
-    /// What the fixture daemon does with its running plane.
+    /// What the fixture daemon does with its running plane; `None` for a
+    /// plane configured by the public configuration.
     #[cfg(feature = "test-fixtures")]
-    pub(crate) driver: fixture::Driver,
+    pub(crate) driver: Option<fixture::Driver>,
 }
 
 static SETTINGS: OnceLock<ControlPlaneSettings> = OnceLock::new();
@@ -813,6 +815,120 @@ fn voter_configurations(
         .collect()
 }
 
+/// The application listeners' client CA bundles and server chains, which the
+/// member CA must stand apart from (ADR-0393 decision 1).
+fn application_tls(config: &crate::config::ServerConfig) -> material::ApplicationTls {
+    use crate::config::{HttpListenerConfig, McpListenerConfig};
+    let mut listeners = Vec::new();
+    if let riffdb_config::ApplicationListenerConfig::DirectTls(listener) =
+        config.application_listener()
+    {
+        listeners.push(listener);
+    }
+    if let Some(McpListenerConfig::DirectTls(listener)) = config.mcp_listener() {
+        listeners.push(listener);
+    }
+    if let Some(HttpListenerConfig::DirectTls(listener)) = config.http_listener() {
+        listeners.push(listener);
+    }
+    let mut application = material::ApplicationTls::default();
+    for listener in listeners {
+        let tls = listener.tls();
+        application
+            .server_chains
+            .push(tls.certificate_chain().as_path().to_path_buf());
+        if let Some(client_ca) = tls.client_ca_certificate() {
+            application
+                .client_cas
+                .push(client_ca.as_path().to_path_buf());
+        }
+    }
+    application
+}
+
+/// Configures this process's control plane from the public configuration,
+/// `[server.replication.control_plane]` (ADR-0393 decision 12), before any
+/// listener opens or store is created: the cluster listener must not share
+/// an address with another listener, and the certificate material must
+/// satisfy ADR-0393 decisions 1 and 2 as the files are now. A node so
+/// configured holds no cluster id until `cluster init` samples one, and its
+/// node id is sampled when its control store is created.
+///
+/// # Errors
+///
+/// A typed refusal with its remedy; nothing is configured.
+pub(crate) fn configure(
+    config: &crate::config::ServerConfig,
+) -> Result<(), crate::config::ServerConfigError> {
+    use crate::config::ServerConfigError;
+    let mut planes = config.databases().iter().filter_map(|database| {
+        database
+            .replication()
+            .control_plane
+            .as_ref()
+            .map(|plane| (database, plane))
+    });
+    let Some((database, plane)) = planes.next() else {
+        return Ok(());
+    };
+    if planes.next().is_some() {
+        return Err(ServerConfigError::ControlPlaneDatabase);
+    }
+    let other_listeners = [
+        match config.application_listener() {
+            riffdb_config::ApplicationListenerConfig::DirectTls(listener) => {
+                Some(listener.listen_address())
+            }
+            riffdb_config::ApplicationListenerConfig::LoopbackCleartext(listener) => {
+                Some(listener.listen_address())
+            }
+            riffdb_config::ApplicationListenerConfig::LocalSocket(_) => None,
+        },
+        config
+            .mcp_listener()
+            .map(|listener| listener.listen_address()),
+        config
+            .http_listener()
+            .map(|listener| listener.listen_address()),
+        config.metrics_listen_address(),
+    ];
+    if other_listeners.contains(&Some(plane.listen)) {
+        return Err(ServerConfigError::InvalidListenAddress);
+    }
+    material::check(
+        plane.member_ca.as_path(),
+        plane.certificate_chain.as_path(),
+        plane.private_key.as_path(),
+        &plane.tls_identity.as_str(),
+        &application_tls(config),
+    )
+    .map_err(ServerConfigError::ControlPlaneMaterial)?;
+    let settings = ControlPlaneSettings {
+        node_entropy: None,
+        cluster_id: None,
+        seed: None,
+        initial: None,
+        trust_root: plane.member_ca.as_path().to_path_buf(),
+        listen: plane.listen,
+        own: ControlMemberV1 {
+            endpoint: plane.endpoint.as_str().to_owned(),
+            tls_identity: plane.tls_identity.as_str(),
+            registration_hold: None,
+        },
+        credential_file: plane.credential_file.as_path().to_path_buf(),
+        certificate_chain: plane.certificate_chain.as_path().to_path_buf(),
+        private_key: plane.private_key.as_path().to_path_buf(),
+        database: database.alias().as_str().to_owned(),
+        config: plane.timing,
+        #[cfg(feature = "test-fixtures")]
+        driver: None,
+    };
+    // A plane the fixture environment configured is not configured twice.
+    SETTINGS
+        .set(settings)
+        .map_err(|_| ServerConfigError::InvalidControlPlaneConfiguration)
+}
+
 /// Configures this process's control plane; only the first call takes effect.
 #[cfg(feature = "test-fixtures")]
 pub(crate) fn install(settings: ControlPlaneSettings) -> bool {
@@ -1001,8 +1117,10 @@ pub(crate) fn attach(
     runtime.spawn(async move {
         let started = start(settings, store).await;
         #[cfg(feature = "test-fixtures")]
-        fixture::drive(&settings.driver, started).await;
-        #[cfg(not(feature = "test-fixtures"))]
+        if let Some(driver) = &settings.driver {
+            fixture::drive(driver, started).await;
+            return;
+        }
         drop(started);
     });
     Some(binding)
@@ -1568,7 +1686,7 @@ pub(crate) mod fixture {
                 snapshot_after_entries: 512,
                 entries_kept_after_snapshot: 64,
             },
-            driver: Driver { members, observe },
+            driver: Some(Driver { members, observe }),
         })
     }
 

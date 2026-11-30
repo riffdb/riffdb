@@ -297,6 +297,35 @@ fn the_member_ca_stands_apart_from_the_application_ca() {
     );
 }
 
+/// ADR-0393 decision 1: a certificate's signed parts are exactly what its
+/// issuer's key verifies, and anything but one whole certificate has none.
+// req: CPC-025
+#[test]
+fn a_certificates_signed_parts_verify_under_its_issuer_only() {
+    let rng = SystemRandom::new();
+    let now = now();
+    let ca = issue_member_ca(&rng, now - 60, now + 86_400).unwrap();
+    let other = issue_member_ca(&rng, now - 60, now + 86_400).unwrap();
+    let identity = TlsServerIdentity::parse("node-1.example.com").unwrap();
+    let leaf = issue_member_leaf(&rng, &ca, &identity, now - 60, now + 86_400).unwrap();
+    let leaf_der = der(leaf.certificate_pem());
+    let (tbs, signature) = riffdb_config::certificate_signed_parts(&leaf_der).unwrap();
+    let verifies = |issuer: &IssuedTlsIdentityPem| {
+        let issuer = der(issuer.certificate_pem());
+        webpki::EndEntityCert::try_from(&issuer)
+            .unwrap()
+            .verify_signature(webpki::ring::ECDSA_P256_SHA256, tbs, signature)
+            .is_ok()
+    };
+    assert!(verifies(&ca));
+    assert!(!verifies(&other));
+    let mut trailing = leaf_der.to_vec();
+    trailing.push(0);
+    assert!(riffdb_config::certificate_signed_parts(&trailing).is_none());
+    assert!(riffdb_config::certificate_signed_parts(&leaf_der[..leaf_der.len() - 1]).is_none());
+    assert!(riffdb_config::certificate_signed_parts(&[]).is_none());
+}
+
 /// ADR-0393 decision 12: no P-256 arithmetic remains and no entropy is read
 /// here; every key and signature is ring's.
 #[test]

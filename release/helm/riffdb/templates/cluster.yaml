@@ -1,0 +1,62 @@
+{{- $plane := .Values.server.replication.controlPlane }}
+{{- if $plane.enabled }}
+# The control plane's dedicated cluster listener (ADR-0393 decision 1): a
+# member's recorded endpoint. It always requires a member certificate.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "riffdb.fullname" . }}-cluster
+  namespace: {{ include "riffdb.namespace" . }}
+  labels:
+    {{- include "riffdb.labels" . | nindent 4 }}
+spec:
+  # Members reach each other before a pod reports ready: a member that is
+  # not ready may be the one a cluster needs to elect a primary.
+  publishNotReadyAddresses: true
+  selector:
+    {{- include "riffdb.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+  ports:
+    - name: cluster-tls
+      port: {{ $plane.port }}
+      targetPort: cluster-tls
+---
+# Only the other members' server pods may reach the cluster port
+# (ADR-0393 decision 12). Every other port of the pod is left as it was.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "riffdb.fullname" . }}-cluster
+  namespace: {{ include "riffdb.namespace" . }}
+  labels:
+    {{- include "riffdb.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "riffdb.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: server
+  policyTypes: ["Ingress"]
+  ingress:
+    # The application listener stays open to every source, as without a
+    # control plane. Metrics bind to loopback and need no rule.
+    - ports:
+        - port: {{ .Values.server.listener.port }}
+          protocol: TCP
+    {{- if $plane.members }}
+    # The cluster port admits the listed members only. With none listed no
+    # rule names it, so nothing may reach it.
+    - ports:
+        - port: {{ $plane.port }}
+          protocol: TCP
+      from:
+        {{- range $plane.members }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .namespace }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .release }}
+              app.kubernetes.io/component: server
+        {{- end }}
+    {{- end }}
+{{- end }}

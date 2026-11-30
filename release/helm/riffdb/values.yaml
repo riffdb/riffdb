@@ -38,13 +38,41 @@ server:
   rollOnConfigChange: true
 
   replication:
+    # Rendered only when it is "quorum". Under a control plane the cluster's
+    # replicated policy governs release, and a written setting must agree with
+    # it or riffdbd refuses to start: leave these at their defaults there and
+    # change the policy with `riffdb cluster policy`.
     commitAcknowledgement: local
     quorumAckFollowers: 1
     quorumAckTimeoutMilliseconds: 5000
+    # true needs controlPlane.enabled and commitAcknowledgement "quorum".
     autoFailover: false
-    leaseDurationMilliseconds: 3000
-    electionTimeoutMilliseconds: 6000
-    voters: []
+    # The Raft control plane (ADR-0387, ADR-0393): this release becomes one
+    # member, serving members only on a dedicated cluster listener that
+    # always requires a member certificate. The cluster forms through
+    # `riffdb cluster init` on one member and `riffdb cluster member add`;
+    # there is no voter list.
+    controlPlane:
+      enabled: false
+      # The cluster listener's port, published by the <fullname>-cluster
+      # Service.
+      port: 7444
+      # The TLS identity recorded for this member, which its member leaf must
+      # name. Empty means the cluster Service's DNS name,
+      # <fullname>-cluster.<namespace>.svc.
+      tlsIdentity: ""
+      # Keys within server.secretName: the member CA bundle, this member's
+      # leaf (clientAuth and serverAuth, at most 90 days) and key, and its
+      # administrative replication credential.
+      memberCaFile: member-ca.pem
+      certificateChainFile: member-chain.pem
+      privateKeyFile: member-key.pem
+      credentialFile: member-replication.credential
+      leaseDurationMilliseconds: 2000
+      maxClockRateErrorPpm: 50000
+      # Other members' releases, by release name and namespace: only their
+      # server pods may reach the cluster port.
+      members: []
 
   replicationSource:
     endpoint: ""

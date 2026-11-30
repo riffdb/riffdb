@@ -300,3 +300,147 @@ async fn cluster_init_through_the_cli_forms_a_one_voter_cluster_the_restarted_no
     assert_eq!(voters_and_learners(&removed), [(1, "voter".to_owned())]);
     stop(&mut node);
 }
+
+/// The production `riffdbd` binary configured for a control plane by its
+/// configuration file alone (`[server.replication.control_plane]`, ADR-0393
+/// decision 12): no fixture daemon and no `RIFFDB_TEST_*` variable.
+fn production_node(fixture: &Fixture) -> ChildProcessController {
+    let spec = ChildProcessSpec::new(env!("CARGO_BIN_EXE_riffdbd"))
+        .unwrap()
+        .clear_environment()
+        .arg("--config")
+        .unwrap()
+        .arg(fixture.config("primary"))
+        .unwrap();
+    ChildProcessController::spawn(&spec).unwrap()
+}
+
+/// Adds the node's control plane to its configuration file: its cluster
+/// listener on `cluster`, the member CA, its own leaf for node 1's identity,
+/// and its replication credential.
+fn configure_control_plane(fixture: &Fixture, certificates: &Certificates, cluster: u16) {
+    let config = fixture.config("primary");
+    let mut document = std::fs::read_to_string(&config).unwrap();
+    let leaf = &certificates.nodes[0];
+    document.push_str(&format!(
+        "\n[server.replication.control_plane]\n\
+         listen = \"127.0.0.1:{cluster}\"\n\
+         endpoint = \"https://127.0.0.1:{cluster}\"\n\
+         tls_identity = {identity:?}\n\
+         member_ca = {ca:?}\n\
+         certificate_chain = {certificate:?}\n\
+         private_key = {key:?}\n\
+         credential_file = {credential:?}\n",
+        identity = identity(1),
+        ca = certificates.ca,
+        certificate = leaf.certificate,
+        key = leaf.key,
+        credential = fixture.root().join("replication.token"),
+    ));
+    std::fs::write(&config, document).unwrap();
+}
+
+/// A primary configured for a control plane through the public
+/// configuration, with no fixture environment, awaits `cluster init`; `riffdb
+/// cluster init` forms a one-voter cluster of it under a sampled node id, and
+/// after a restart its plane designates it, `cluster status` reports it, and
+/// `member add` answers the membership with the new learner.
+// req: CPC-016, CPC-025
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_production_configured_primary_is_initialised_and_led_through_the_cli() {
+    let deadline = Instant::now() + GROUP_TIMEOUT;
+    let binary = riffdb_binary();
+    let fixture = Fixture::with_peers(&["peer"]);
+    let certificates = issue(&fixture);
+    let cluster = fixture.reserve_port();
+    let mut primary = fixture.start("primary", None);
+    stop(&mut primary);
+    let (_, admin, token) = seed_primary(&fixture.database("primary"));
+    let credential = fixture.write_protected("admin.token", token.as_bytes());
+    let mut primary = fixture.start("primary", None);
+    let mut client = fixture.client("primary").await;
+    let replication = create_replication_capability(&mut client, &admin).await;
+    fixture.write_protected("replication.token", replication.as_bytes());
+    drop(client);
+    stop(&mut primary);
+    let cli = Cli {
+        binary,
+        endpoint: fixture.endpoint("primary"),
+        trust_root: fixture.root().join("ca.crt"),
+        credential,
+    };
+    let store = riffdb_storage_redb::control_store_path(&fixture.database("primary"));
+    configure_control_plane(&fixture, &certificates, cluster.port());
+
+    let mut node = production_node(&fixture);
+    expect_line(&node, "riffdbd-ready-v1\t", deadline);
+    assert_eq!(
+        cli.run(&["status"]),
+        Err("cluster_not_configured".to_owned()),
+        "no plane runs before init"
+    );
+    let initialised = cli.run(&["init"]).expect("cluster init");
+    let cluster_id = initialised["cluster_id"]
+        .as_str()
+        .expect("a cluster id")
+        .to_owned();
+    assert_eq!(cluster_id.len(), 32);
+    let node_id = initialised["node_id"].as_u64().expect("a node id");
+    assert_eq!(
+        voters_and_learners(&initialised),
+        [(node_id, "voter".to_owned())]
+    );
+    assert_eq!(
+        initialised["members"][0]["endpoint"],
+        format!("https://127.0.0.1:{}", cluster.port())
+    );
+    assert_eq!(initialised["members"][0]["tls_identity"], identity(1));
+    assert!(store.exists(), "init created the control store");
+
+    stop(&mut node);
+    let mut node = production_node(&fixture);
+    expect_line(&node, "riffdbd-ready-v1\t", deadline);
+    let status = loop {
+        let status = cli.settled(&["status"], deadline).expect("cluster status");
+        if status["designated_node_id"] == node_id || Instant::now() >= deadline {
+            break status;
+        }
+    };
+    assert_eq!(status["designated_node_id"], node_id, "{status}");
+    assert_eq!(
+        status["cluster_id"],
+        cluster_id.as_str(),
+        "the cluster id persists"
+    );
+    assert_eq!(
+        voters_and_learners(&status),
+        [(node_id, "voter".to_owned())]
+    );
+    let learner = format!("https://127.0.0.1:{}", fixture.reserve_port().port());
+    let learner_id = if node_id == 2 { 3 } else { 2 };
+    let added = cli
+        .settled(
+            &[
+                "member",
+                "add",
+                "--node-id",
+                &learner_id.to_string(),
+                "--member-endpoint",
+                &learner,
+                "--tls-identity",
+                &identity(2),
+            ],
+            deadline,
+        )
+        .expect("member add");
+    assert_eq!(added["cluster_id"], cluster_id.as_str());
+    let mut members = voters_and_learners(&added);
+    members.sort();
+    let mut expected = vec![
+        (node_id, "voter".to_owned()),
+        (learner_id, "learner".to_owned()),
+    ];
+    expected.sort();
+    assert_eq!(members, expected);
+    stop(&mut node);
+}

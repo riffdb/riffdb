@@ -26,22 +26,31 @@ data:
     telemetry_flight_recorder = "/var/lib/riffdb/data/telemetry-flight.ndjson"
     telemetry_flight_interval_ms = {{ .Values.server.telemetry.flightRecorder.intervalMilliseconds }}
     {{- end }}
-    {{- if or (ne .Values.server.replication.commitAcknowledgement "local") .Values.server.replication.autoFailover (gt (len .Values.server.replication.voters) 0) }}
+    {{- $plane := .Values.server.replication.controlPlane }}
+    {{- if or (eq .Values.server.replication.commitAcknowledgement "quorum") .Values.server.replication.autoFailover $plane.enabled }}
 
     [server.replication]
-    commit_acknowledgement = {{ .Values.server.replication.commitAcknowledgement | quote }}
     {{- if eq .Values.server.replication.commitAcknowledgement "quorum" }}
+    commit_acknowledgement = "quorum"
     quorum_ack_followers = {{ .Values.server.replication.quorumAckFollowers }}
     quorum_ack_timeout_ms = {{ .Values.server.replication.quorumAckTimeoutMilliseconds }}
     {{- end }}
-    auto_failover = {{ .Values.server.replication.autoFailover }}
-    lease_duration_ms = {{ .Values.server.replication.leaseDurationMilliseconds }}
-    election_timeout_ms = {{ .Values.server.replication.electionTimeoutMilliseconds }}
-    voters = [
-      {{- range .Values.server.replication.voters }}
-      {{ . | quote }},
-      {{- end }}
-    ]
+    {{- if .Values.server.replication.autoFailover }}
+    auto_failover = true
+    {{- end }}
+    {{- if $plane.enabled }}
+
+    [server.replication.control_plane]
+    listen = "0.0.0.0:{{ $plane.port }}"
+    endpoint = "https://{{ include "riffdb.memberTlsIdentity" . }}:{{ $plane.port }}"
+    tls_identity = {{ include "riffdb.memberTlsIdentity" . | quote }}
+    member_ca = "/run/riffdb-protected/{{ $plane.memberCaFile }}"
+    certificate_chain = "/run/riffdb-protected/{{ $plane.certificateChainFile }}"
+    private_key = "/run/riffdb-protected/{{ $plane.privateKeyFile }}"
+    credential_file = "/run/riffdb-protected/{{ $plane.credentialFile }}"
+    lease_duration_ms = {{ $plane.leaseDurationMilliseconds }}
+    max_clock_rate_error_ppm = {{ $plane.maxClockRateErrorPpm }}
+    {{- end }}
     {{- end }}
     {{- if eq .Values.server.mode "follower" }}
 

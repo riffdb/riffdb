@@ -838,9 +838,28 @@ are not part of the `v0.2.5` artifacts.
   quorum policy (no follower can count in one voter) with
   `cluster_invalid_policy` or `cluster_acknowledgement_out_of_range`, and
   answers `cluster_already_initialised` on a node that holds one; the plane
-  starts at the next daemon start. This release still cannot configure a
-  control plane, so every command answers `cluster_not_configured`. See
+  starts at the next daemon start. See
   `docs/operations/CLUSTER-ADMINISTRATION.md`.
+- **Control-plane configuration.** `[server.replication.control_plane]` (or
+  `[databases.<alias>.replication.control_plane]`) configures a node's Raft
+  control plane: its dedicated cluster listener, endpoint and TLS identity,
+  member CA, member certificate and key, replication credential, lease and
+  clock-rate bound. `riffdbd` refuses, with `RDB-CONFIG-0001` and a remedy
+  before any listener opens, a control plane without its listener, member CA
+  or certificate; a member CA that equals, shares a key with, issued or was
+  issued by an application client CA; an application server certificate
+  under the member CA; a member certificate without `clientAuth` and
+  `serverAuth`, valid for more than 90 days or not naming its TLS identity;
+  and a clock-rate bound outside 1,000 to 100,000 ppm. `voters`,
+  `lease_duration_ms` and `election_timeout_ms` are removed from
+  `[server.replication]`; `voters` refuses start naming `riffdb cluster init`
+  and `member add`, and `auto_failover = true` needs a control plane and
+  quorum acknowledgement. The Helm chart adds
+  `server.replication.controlPlane` with a cluster Service and a
+  NetworkPolicy admitting only the listed members to the cluster port. A
+  joining node cannot yet be started from `member add`, so a production
+  cluster has one voter. See
+  `docs/operations/CONTROL-PLANE-CONFIGURATION.md`.
 
 ## Product Binaries
 

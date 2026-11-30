@@ -53,7 +53,7 @@ const AFTER_EVERY_CERTIFICATE: Duration = Duration::from_secs(253_402_300_800);
 /// The bounds are those rustls-webpki's own validity check reports: it checks
 /// the end entity's validity before any chain or signature, and names the
 /// bound a time outside it misses. No certificate field is parsed here.
-fn period_within_cap(leaf: &webpki::EndEntityCert<'_>) -> bool {
+pub(super) fn period_within_cap(leaf: &webpki::EndEntityCert<'_>) -> bool {
     let probe = |seconds: Duration| {
         leaf.verify_for_usage(
             &[],

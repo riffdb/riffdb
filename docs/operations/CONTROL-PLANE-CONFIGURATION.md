@@ -1,0 +1,114 @@
+# Control-Plane Configuration
+
+A node joins a Raft control plane (see [Cluster Administration](CLUSTER-ADMINISTRATION.md))
+only when its `riffdbd` configuration names one. This page describes that
+configuration: the `[server.replication.control_plane]` section, the member
+certificates it needs, and the settings `riffdbd` refuses.
+
+> **Release limit.** This release configures the control plane on the node
+> that `riffdb cluster init` runs on. `riffdb cluster member add` records a
+> learner, but a joining node cannot yet be started from its output through
+> this configuration, so a production cluster has one voter.
+
+## The section
+
+```toml
+[server.replication.control_plane]
+listen = "0.0.0.0:7444"
+endpoint = "https://db-1.example.com:7444"
+tls_identity = "db-1.example.com"
+member_ca = "/etc/riffdb/member-ca.pem"
+certificate_chain = "/etc/riffdb/member-chain.pem"
+private_key = "/etc/riffdb/member-key.pem"
+credential_file = "/etc/riffdb/replication.credential"
+# lease_duration_ms = 2000
+# max_clock_rate_error_ppm = 50000
+```
+
+For a named database, use `[databases.<alias>.replication.control_plane]`.
+A control plane governs exactly one database: a configuration with a
+control plane and any other database refuses to start.
+
+| Field | Meaning |
+| --- | --- |
+| `listen` | The cluster listener's bind address, with a port. It must differ from every other listener. |
+| `endpoint` | The `https` URL other members reach the cluster listener at. It is recorded in this node's member record. |
+| `tls_identity` | The identity recorded for this node: one canonical DNS name (lower-case, no trailing dot, no wildcard) or IP literal. Its member certificate must name it. It need not be the endpoint's host. |
+| `member_ca` | Absolute path to the member CA bundle, 1 to 64 PEM certificates. It is the only trust root for member certificates. |
+| `certificate_chain`, `private_key` | Absolute paths to this node's member certificate chain and its key. |
+| `credential_file` | Absolute path to the administrative replication credential this node presents to the other members. |
+| `lease_duration_ms` | The control-plane lease L, 500 to 30,000 ms (default 2,000). Heartbeats are sent every L/8. |
+| `max_clock_rate_error_ppm` | The bound ρ on any member's clock-rate error, 1,000 to 100,000 parts per million (default 50,000). |
+
+The cluster id is not configured. `riffdb cluster init` samples it, and the
+node id is sampled when the control store is created. A node with this
+section and no control store waits for `riffdb cluster init` and serves as a
+standalone primary until it is initialised and restarted.
+
+## The cluster listener
+
+The control plane serves control RPCs and member replication streams only on
+the cluster listener. It is direct TLS and always requires a client
+certificate that verifies against the member CA. The member certificate is
+both the listener's server certificate and the client certificate this node
+presents to other members. The application listener and its client CA are
+unchanged.
+
+## Member certificates
+
+A member certificate must:
+
+- chain to the member CA now;
+- carry both the `clientAuth` and `serverAuth` extended key usages;
+- be valid for at most 90 days, so a certificate that is never revoked still
+  expires soon;
+- have a subject alternative name equal to `tls_identity`.
+
+The member CA must be kept apart from the application's certificates.
+`riffdbd` refuses to start when a member CA certificate equals, shares a key
+with, issued, or was issued by a certificate in any application listener's
+client CA bundle (the gRPC, MCP and HTTP listeners), or when any application
+listener's server certificate verifies against the member CA. Issue member
+certificates from a dedicated CA.
+
+Renew a member certificate before it expires, one member at a time. Never
+give a new member the identity of a removed member.
+
+## Replication policy and automatic failover
+
+Under a control plane, the acknowledgement mode, the acknowledgement count
+and `auto_failover` are cluster state, set with `riffdb cluster init` and
+`riffdb cluster policy`. Leave them out of `[server.replication]`. A node
+whose `commit_acknowledgement`, `quorum_ack_followers` or `auto_failover`
+disagrees with the cluster's policy refuses to start; set them to the
+policy or remove them.
+
+`auto_failover = true` is accepted only with a control plane and
+`commit_acknowledgement = "quorum"`.
+
+The `voters` list is removed. Voters and learners change only through
+`riffdb cluster`.
+
+## Refusals
+
+Each refusal is printed as `RDB-CONFIG-0001` with its remedy, before any
+listener opens or store is created.
+
+| Configuration | Refusal |
+| --- | --- |
+| `voters` in `[server.replication]` | `voters` is removed; use `riffdb cluster init` and `riffdb cluster member add`. |
+| `auto_failover = true` without a control plane and quorum acknowledgement | Configure both, or remove `auto_failover`. |
+| No `listen` or `endpoint` | A control plane needs its cluster listener. |
+| No `member_ca` | A control plane needs its member CA. |
+| No `certificate_chain` or `private_key` | A control plane needs this member's certificate and key. |
+| `max_clock_rate_error_ppm` outside 1,000 to 100,000 | Set it within that range. |
+| A member CA that touches an application client CA | Issue member certificates from a dedicated CA. |
+| An application server certificate under the member CA | Issue application certificates from another CA. |
+| A member certificate not under the member CA now, without `clientAuth` or `serverAuth`, valid for more than 90 days, or not valid for `tls_identity` | Issue a member certificate that meets every rule above. |
+
+The certificate checks run when `riffdbd` starts.
+
+## Helm
+
+The chart configures a control plane with `server.replication.controlPlane`;
+see [Helm Operations](HELM-OPERATIONS.md#control-plane).
