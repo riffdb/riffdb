@@ -1,11 +1,11 @@
 ---
 adr: "0412"
 title: Causal Vector Reads Wait for the Token, Not the Head
-status: proposed
+status: accepted
 tier: guarantee
 date: 2026-11-30
-accepted: null
-acceptance: null
+accepted: 2026-11-30
+acceptance: 'maintainer, in session, 2026-11-30: exact text accepted as it stands at 92db28b3f'
 requires: [ADR-0086, ADR-0091, ADR-0372]
 amends: []
 supersedes: []
