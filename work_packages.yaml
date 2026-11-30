@@ -42363,7 +42363,7 @@ work_packages:
       check-container-startup).
 - id: WP-1002
   name: Generated saga facades compile and match the saga client runtime in four languages
-  status: done
+  status: in-progress
   tier: surface
   depends_on: []
   objective: After acceptance of ADR-0409, rewrite the Rust, Go, TypeScript and Python saga
@@ -42397,6 +42397,15 @@ work_packages:
   - docs/contracts/WORKFLOWS.md
   - docs/python-driver.md
   - release/RELEASE_NOTES.md
+  - tests/service/multi_version_coexistence.rs
+  - crates/riffdb-driver-host/src/host.rs
+  - crates/riffdb-driver-host/src/protocol_core.rs
+  - crates/riffdb-driver-host/tests/**
+  - crates/riffdb-client-python-native/src/**
+  - clients/python/runtime/tests/**
+  - fixtures/compatibility/public-adapter-freeze-v1.tsv
+  - fixtures/unary-delete-preimage/external-consumer-receipt-v1.json
+  - fixtures/driver/package-matrix-v1.json
   deliverables:
   - Saga templates whose Rust facade calls the StableApplicationClient saga methods and whose Go, TypeScript and Python facades send the identical request, with cancel taking only the saga identity.
   - Generated instance views with ADR-0334's closed status set and the admitted, replayed and observed dispositions; get, await, cancel and resume return an optional view, and the TypeScript outcome union is removed.
@@ -42404,6 +42413,7 @@ work_packages:
   - A conformance-app saga with a compensated step, its checked-in bindings in four languages, and saga entries in the shared drift corpus.
   - A public-boundary Rust test, written first and run RED, driving start, get, await, cancel and resume through the generated Rust facade against a real daemon.
   - SDK handbook pages updated for the saga facade signatures.
+  - 'amendment_1: ADR-0409 Amendment 1 (plan scope edit approved by the coordinator under delegated authority, 2026-11-30, reopening WP-1002). get, await, cancel and resume carry no expected contract version and get no serving-window check; a compiled saga name sent as the command must be the instance''s saga name or the request is invalid input; the service answers them with the instance''s pinned contract version and plan hash; the four by-identity StableApplicationClient saga methods lose their expected_contract_version parameter; every binding''s view gains contract_version and plan_hash as data and checks no by-identity result against generated constants; start is unchanged. Proven by a public-boundary test that starts the conformance saga under v1 in every binding, activates v2 with v1 in the serving window, and reads, cancels and resumes it through the v1 facade and reads it through a v2 facade, both reporting version 1 and the v1 plan hash; a service test that the by-identity identity equals the start identity after activation; and a test that a mismatched saga name is refused as invalid input.'
   acceptance_commands:
   - ./scripts/acceptance --wp WP-1002
   - ./scripts/check-sdk-runtimes
