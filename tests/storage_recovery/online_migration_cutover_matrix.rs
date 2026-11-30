@@ -3523,6 +3523,22 @@ hold_id = "01010101010101010101010101010101"
         barrier_dir: &Path,
         extra_envs: &[(&str, &str)],
     ) -> ChildProcessController {
+        let proc = self.spawn_cutover_fixture(barrier_dir, extra_envs);
+        let ready = proc
+            .wait_for_readiness("riffdbd-ready-v1\t", STARTUP_TIMEOUT)
+            .expect("cutover fixture ready");
+        assert!(ready.starts_with("riffdbd-ready-v1\t"));
+        proc
+    }
+
+    /// As [`Self::start_cutover_fixture`], without waiting for readiness: for
+    /// a start-up parked before it publishes readiness.
+    #[cfg(feature = "test-fixtures")]
+    fn spawn_cutover_fixture(
+        &self,
+        barrier_dir: &Path,
+        extra_envs: &[(&str, &str)],
+    ) -> ChildProcessController {
         let mut spec = ChildProcessSpec::new(env!("CARGO_BIN_EXE_riffdbd-online-cutover-fixture"))
             .expect("cutover fixture bin")
             .clear_environment()
@@ -3537,12 +3553,7 @@ hold_id = "01010101010101010101010101010101"
         for (k, v) in extra_envs {
             spec = spec.env(k, v).expect("extra env");
         }
-        let proc = ChildProcessController::spawn(&spec).expect("spawn cutover fixture");
-        let ready = proc
-            .wait_for_readiness("riffdbd-ready-v1\t", STARTUP_TIMEOUT)
-            .expect("cutover fixture ready");
-        assert!(ready.starts_with("riffdbd-ready-v1\t"));
-        proc
+        ChildProcessController::spawn(&spec).expect("spawn cutover fixture")
     }
 
     #[cfg(feature = "test-fixtures")]

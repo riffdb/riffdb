@@ -629,6 +629,16 @@ pub(crate) async fn try_hibernate_if_idle(
     if !running_graph.is_idle_for_hibernation() {
         return Ok(false);
     }
+    // `ADR-0380` decision 4: a database with an active online contract
+    // migration is not hibernated, and neither is one whose migration state
+    // cannot be read now.
+    if !generation
+        .maintenance
+        .as_ref()
+        .is_some_and(MaintenanceController::no_active_online_contract_migration)
+    {
+        return Ok(false);
+    }
     if !hibernatable.try_begin_hibernation(idle_timeout) {
         return Ok(false);
     }
@@ -762,6 +772,160 @@ idle_hibernate_seconds = 10
         fs::write(&config_file, config_toml).expect("write config toml");
         ServerConfig::parse([OsString::from("--config"), config_file.into_os_string()])
             .expect("parse hibernation ServerConfig")
+    }
+
+    /// An accepted online contract migration receipt with placeholder
+    /// artifacts: only its presence matters to hibernation.
+    fn accept_online_migration_receipt(maintenance: &MaintenanceController) {
+        use riffdb_storage_api::{
+            AuditPrincipalV1, ContractMigrationAdmissionV1, ContractMigrationArtifactsV1,
+            OnlineContractMigrationReceiptV1,
+        };
+        use riffdb_types::{
+            ActorId, ActorKind, CapabilityId, ContractBundleHash, ContractMigrationInputHash,
+            ContractMigrationOperationId, DatabaseId, MigrationBundleHash, RequestId,
+            ServiceIngressKindV1, Timestamp,
+        };
+        let uuid = |fill: u8| {
+            let mut bytes = [fill; 16];
+            bytes[6] = 0x70 | (fill & 0x0f);
+            bytes[8] = 0x80 | (fill & 0x3f);
+            bytes
+        };
+        let candidate = b"candidate-bundle".to_vec();
+        let migration = b"migration-bundle".to_vec();
+        let receipt = OnlineContractMigrationReceiptV1::accept(
+            DatabaseId::from_bytes(uuid(0x41)).expect("database id"),
+            ContractMigrationOperationId::from_bytes(uuid(0x42)).expect("operation id"),
+            ContractMigrationInputHash::from_bytes([0x43; 32]),
+            ContractMigrationArtifactsV1::new(
+                ContractBundleHash::from_bytes([0x44; 32]),
+                ContractBundleHash::from_bytes([0x45; 32]),
+                MigrationBundleHash::from_bytes([0x46; 32]),
+            ),
+            RedbMaintenanceStorage::contract_migration_operation_artifacts(&candidate, &migration)
+                .expect("operation artifacts"),
+            ContractMigrationAdmissionV1::new(
+                AuditPrincipalV1::new(
+                    ActorId::new("operator").expect("actor"),
+                    ActorKind::Human,
+                    CapabilityId::from_bytes(uuid(0x47)).expect("capability id"),
+                    std::num::NonZeroU64::new(1).expect("revision"),
+                ),
+                None,
+                RequestId::from_bytes(uuid(0x48)).expect("request id"),
+                Timestamp::new(1_700_000_000, 0).expect("timestamp"),
+                ServiceIngressKindV1::Grpc,
+            ),
+        );
+        maintenance
+            .storage_for_test()
+            .read()
+            .expect("maintenance slot")
+            .ordinary_ref()
+            .expect("ordinary maintenance")
+            .accept_online_contract_migration(&receipt, &candidate, &migration)
+            .expect("accept the online migration");
+    }
+
+    // `ADR-0380` decision 4: a database with an active online contract
+    // migration is not hibernated, however long it has been idle.
+    // req: MIG-022
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the held maintenance slot is the busy state under test"
+    )]
+    async fn an_idle_database_with_an_active_online_migration_is_not_hibernated() {
+        let (scope, db_path) = temporary_database_scope("hibernation-online-migration");
+        let config = build_hibernation_test_config(scope.path(), &db_path);
+        let database = config.databases()[0].clone();
+        let idle_timeout = database
+            .limits()
+            .idle_hibernate()
+            .expect("configured idle_hibernate_seconds");
+        let started_at = Timestamp::new(1_700_000_000, 0).expect("valid started_at");
+        let (maintenance_storage, _reconciliation) =
+            RedbMaintenanceStorage::open(database.database_path(), database.backup_root())
+                .expect("open maintenance storage");
+        let maintenance_lifecycle = Arc::new(MaintenanceLifecycle::ready());
+        let (maintenance_triggers, maintenance_receiver) = maintenance_trigger_channel();
+        let maintenance = MaintenanceController::new_with_migration_exclusion(
+            shared_maintenance_storage(maintenance_storage),
+            Arc::clone(&maintenance_lifecycle),
+            maintenance_triggers,
+            Arc::new(MigrationProcessExclusion::new()),
+        );
+        let (initial_active, initial_awakened) = wake_production_database(
+            &config,
+            &database,
+            started_at,
+            &maintenance_lifecycle,
+            &maintenance,
+            None,
+        )
+        .expect("start initial database generation");
+        let clock = ManualClock::new();
+        let wake = make_production_wake_fn(
+            config.clone(),
+            database.clone(),
+            started_at,
+            Arc::clone(&maintenance_lifecycle),
+            maintenance.clone(),
+            None,
+        );
+        let hibernatable = HibernatableDatabaseRoute::new(
+            initial_active,
+            clock.as_hibernation_clock(),
+            tokio::runtime::Handle::current(),
+            wake,
+        );
+        let mut multi_graph = MultiDatabaseGraph::new_primary_for_test(
+            DatabaseAlias::new("default").expect("default alias"),
+            initial_awakened.graph,
+            initial_awakened.lifecycle,
+            initial_awakened.routing,
+            Arc::clone(&maintenance_lifecycle),
+            maintenance.clone(),
+            maintenance_receiver,
+            Arc::clone(&hibernatable),
+            Some(idle_timeout),
+        );
+        let mut monitors = Vec::new();
+        let (event_sender, _event_receiver) = tokio::sync::mpsc::channel(8);
+
+        accept_online_migration_receipt(&maintenance);
+        clock.advance(idle_timeout + Duration::from_secs(5));
+        let hibernated = try_hibernate_if_idle(0, &mut multi_graph, &mut monitors, &event_sender)
+            .await
+            .expect("idle check");
+        assert!(
+            !hibernated,
+            "an active online migration keeps the database awake"
+        );
+        assert!(!hibernatable.is_hibernated());
+        assert!(multi_graph.graph.is_some(), "the graph keeps running");
+
+        // A slot that cannot be read now keeps it awake as well.
+        let held = maintenance
+            .storage_for_test()
+            .write()
+            .expect("hold the slot");
+        let hibernated = try_hibernate_if_idle(0, &mut multi_graph, &mut monitors, &event_sender)
+            .await
+            .expect("idle check");
+        drop(held);
+        assert!(
+            !hibernated,
+            "unreadable migration state keeps the database awake"
+        );
+        assert!(multi_graph.graph.is_some());
+
+        multi_graph.lifecycle.stop();
+        if let Some(graph) = multi_graph.graph.take() {
+            let _ = graph.begin_transport_shutdown();
+            let _ = graph.shutdown().await;
+        }
     }
 
     // req: NET-005, REC-001, REC-002, REC-004, PERF-007, PERF-019

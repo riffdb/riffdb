@@ -15,6 +15,7 @@ struct ParkedProposal {
     primary: ChildProcessController,
     client: RiffDbClient,
     app_meta: CallMetadata,
+    admin_meta: CallMetadata,
     operation_id: ContractMigrationOperationId,
     /// With [`ParkedProposal::start_fenceable`]: the fence capability, the
     /// registered follower target and its registration generation.
@@ -187,6 +188,7 @@ impl ParkedProposal {
             primary,
             client,
             app_meta,
+            admin_meta,
             operation_id,
             fence,
         }
@@ -987,4 +989,239 @@ async fn the_withdrawal_is_the_first_transaction_after_p_ahead_of_every_released
         }
         other => panic!("the withdrawal rewrites the Prepare, found {other:?}"),
     }
+}
+
+// ADR-0380 decision 4: offline maintenance bypasses admission, so while a
+// proposal is open each start answers the typed retryable refusal and admits
+// nothing; once the attempt ends the cutover completes undisturbed.
+// req: MIG-022, CQA-004
+#[cfg(feature = "test-fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn offline_maintenance_is_refused_retryably_while_a_proposal_is_open() {
+    let mut parked = ParkedProposal::start(
+        "proposal-maintenance",
+        0xc0,
+        ParkAt::Edge("ProposalDurable"),
+    )
+    .await;
+    let admin = parked.admin_meta.clone();
+    let operation = |seed: u8| operation_id(seed).as_bytes().to_vec();
+    let backup = parked
+        .client
+        .create_offline_backup(
+            v1::CreateOfflineBackupRequest {
+                request_id: next_request_id(),
+                operation_id: operation(0xc8),
+                backup_name: "backup-while-proposed".into(),
+            },
+            &admin,
+        )
+        .await;
+    let scrub = parked
+        .client
+        .start_offline_storage_scrub(
+            v1::StartOfflineStorageScrubRequest {
+                request_id: next_request_id(),
+                operation_id: operation(0xc9),
+            },
+            &admin,
+        )
+        .await;
+    for (name, answer) in [
+        ("CreateOfflineBackup", backup.map(|_| ())),
+        ("StartOfflineStorageScrub", scrub.map(|_| ())),
+    ] {
+        let error = answer.expect_err(name);
+        assert_eq!(
+            error.public_error().map(|public| public.kind()),
+            Some(PublicErrorKind::StorageUnavailable),
+            "{name} is refused retryably while Proposed: {error:?}"
+        );
+    }
+    release_barrier_file(
+        &parked.barrier_dir,
+        &ParkAt::Edge("ProposalDurable").release(),
+    );
+    let terminal =
+        wait_for_migration_terminal(&mut parked.client, &parked.app_meta, parked.operation_id)
+            .await;
+    assert_eq!(
+        terminal.phase,
+        v1::ContractMigrationPhase::Succeeded as i32,
+        "{terminal:?}"
+    );
+    parked.stop();
+}
+
+// ADR-0380 decision 13: a demotion (the first phase of a switchover) while a
+// proposal is open answers the typed retryable refusal at once, instead of
+// queueing behind the attempt and running when it ends; the attempt then
+// completes and the node is still the primary.
+// req: MIG-022, CQA-004
+#[cfg(feature = "test-fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_demotion_while_proposed_is_refused_retryably_and_the_cutover_completes() {
+    let mut parked = ParkedProposal::start_fenceable(
+        "proposal-demotion",
+        0xd0,
+        &[ParkAt::Edge("ProposalDurable")],
+    )
+    .await;
+    let (fence_meta, target, registration_generation) =
+        parked.fence.clone().expect("fenceable start");
+    let demoted = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        parked.client.demote_primary_to_follower(
+            v1::DemotePrimaryToFollowerRequest {
+                request_id: next_request_id(),
+                fence_operation_id: next_request_id(),
+                target: Some(target),
+                registration_generation,
+                new_source_endpoint: String::new(),
+                new_source_server_name: String::new(),
+                new_follower_hold_id: Vec::new(),
+                new_leadership_epoch: 0,
+                handoff_promotion_receipt: Vec::new(),
+                new_source_trust_root_path: String::new(),
+                new_source_credential_path: String::new(),
+            },
+            &fence_meta,
+        ),
+    )
+    .await
+    .expect("the demotion is answered while the proposal is open, not queued behind it");
+    let error = demoted.expect_err("a demotion is refused while Proposed");
+    assert_eq!(
+        error.public_error().map(|public| public.kind()),
+        Some(PublicErrorKind::StorageUnavailable),
+        "{error:?}"
+    );
+    release_barrier_file(
+        &parked.barrier_dir,
+        &ParkAt::Edge("ProposalDurable").release(),
+    );
+    let terminal =
+        wait_for_migration_terminal(&mut parked.client, &parked.app_meta, parked.operation_id)
+            .await;
+    assert_eq!(
+        terminal.phase,
+        v1::ContractMigrationPhase::Succeeded as i32,
+        "{terminal:?}"
+    );
+    // Still the primary, serving the successor.
+    parked.assert_successor_serves().await;
+    parked.stop();
+}
+
+// ADR-0380 decisions 12 and 16: a primary restarted while Proposed commits
+// the withdrawal and the attempt's written-ahead audit intents before its
+// transport serves. A write sent while start-up is parked before that
+// reconcile commits after the withdrawal, never ahead of it.
+// req: CQA-005, CQA-006, REP-005
+#[cfg(feature = "test-fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_while_proposed_withdraws_before_the_transport_serves() {
+    use riffdb_storage_api::ChangelogAttributionV3 as A;
+    let mut parked = ParkedProposal::start(
+        "proposal-restart-order",
+        0xe0,
+        ParkAt::Edge("ProposalDurable"),
+    )
+    .await;
+    let predecessor = parked.proposed_predecessor();
+    let _ = parked
+        .primary
+        .kill(RPC_TIMEOUT)
+        .expect("kill the parked daemon");
+    assert_eq!(
+        parked.receipt().current_phase(),
+        OnlineMigrationPhaseV1::Proposed
+    );
+    for marker in ["reached.ProposalDurable", "release.ProposalDurable"] {
+        let _ = fs::remove_file(parked.barrier_dir.join(marker));
+    }
+    // Start-up parks before it reconciles; readiness follows the reconcile.
+    parked.primary = parked.fixture.spawn_cutover_fixture(
+        &parked.barrier_dir,
+        &[("RIFFDB_CUTOVER_PARK_STARTUP_RECONCILE", "1")],
+    );
+    wait_for_barrier_file(&parked.barrier_dir, "reached.BeforeStartupReconcile").await;
+    let write = {
+        let mut client = parked.fixture.client("primary").await;
+        let meta = parked.app_meta.clone();
+        tokio::spawn(async move {
+            loop {
+                let answer = client
+                    .execute(
+                        v1::ExecuteCommandRequest {
+                            request_id: next_request_id(),
+                            command_name: "SaveRow".into(),
+                            expected_contract_version: None,
+                            input: Some(record_val(vec![
+                                ("idempotency_key", str_val("restart-order-write")),
+                                ("id", u64_val(ROWS + 1)),
+                                ("value", i64_val(7)),
+                            ])),
+                        },
+                        &meta,
+                    )
+                    .await;
+                match answer {
+                    Ok(response) => return response.commit_sequence,
+                    Err(_) => tokio::task::yield_now().await,
+                }
+            }
+        })
+    };
+    // Give a serving transport every chance to commit the write while the
+    // reconcile is parked; a transport that does not serve yet cannot.
+    let early = tokio::time::timeout(Duration::from_secs(3), async {
+        while !write.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .is_ok();
+    release_barrier_file(&parked.barrier_dir, "release.BeforeStartupReconcile");
+    parked
+        .primary
+        .wait_for_readiness("riffdbd-ready-v1\t", STARTUP_TIMEOUT)
+        .expect("the restarted primary becomes ready");
+    let committed = write.await.expect("the write task");
+    assert!(committed > 0);
+    assert!(
+        !early,
+        "the restarted primary answered a write before it withdrew the Proposed attempt"
+    );
+    parked.client = parked.fixture.client("primary").await;
+    let terminal =
+        wait_for_migration_terminal(&mut parked.client, &parked.app_meta, parked.operation_id)
+            .await;
+    assert_eq!(terminal.phase, v1::ContractMigrationPhase::Succeeded as i32);
+    parked.stop();
+
+    let transactions = parked.transactions_after(predecessor);
+    let attributions: Vec<_> = transactions.iter().map(|t| t.attribution()).collect();
+    let withdrawal = transactions
+        .iter()
+        .position(|t| t.attribution() == A::ContractMigrationBatch)
+        .unwrap_or_else(|| panic!("no withdrawal after P: {attributions:?}"));
+    let write = transactions
+        .iter()
+        .position(|t| {
+            t.binding().covered_frontier.application()
+                != t.binding().predecessor_frontier.application()
+        })
+        .unwrap_or_else(|| panic!("the write committed after P: {attributions:?}"));
+    assert!(
+        withdrawal < write,
+        "the withdrawal commits ahead of every write the restarted primary serves: \
+         {attributions:?}"
+    );
+    assert!(
+        transactions[..withdrawal]
+            .iter()
+            .all(|t| matches!(t.attribution(), A::DirtyActivation | A::CleanClose)),
+        "only start-up's own activation precedes the withdrawal: {attributions:?}"
+    );
 }

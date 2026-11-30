@@ -1180,6 +1180,12 @@ impl ProductionGraphBuilder {
         let raw_service = Some(service.clone());
         let saga_service = service;
 
+        // `ADR-0380` decisions 12 and 16: a `Proposed` attempt left by a
+        // crash is withdrawn before the activated service is installed, so
+        // no write this generation serves commits ahead of the withdrawal.
+        if lifecycle.online_execution_enabled() {
+            maintenance.withdraw_proposed_before_serving(&storage.shared_read_ports());
+        }
         if let Err(source) = lifecycle.install_activated_with_telemetry(
             application_service,
             security,

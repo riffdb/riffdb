@@ -64,6 +64,11 @@ impl ProductionLifecycleRoute {
         )
     }
 
+    /// Whether this process executes online contract migrations.
+    pub(crate) fn online_execution_enabled(&self) -> bool {
+        self.maintenance.online_execution_enabled()
+    }
+
     /// Begins with one process-wide private maintenance admission authority.
     pub(crate) fn new_with_maintenance(
         initializing: InitializingRiffDbService,

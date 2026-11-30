@@ -543,6 +543,41 @@ impl MaintenanceController {
         }
     }
 
+    /// The shared maintenance storage, for tests that stage receipts beside
+    /// a running generation.
+    #[cfg(test)]
+    pub(crate) fn storage_for_test(&self) -> &SharedMaintenanceStorage {
+        &self.storage
+    }
+
+    /// Whether the database may hibernate as far as online contract
+    /// migration is concerned: only when its maintenance storage is readable
+    /// now and holds no active online migration. A busy, poisoned or
+    /// unreadable slot keeps the database awake (`ADR-0380` decision 4).
+    pub(crate) fn no_active_online_contract_migration(&self) -> bool {
+        let Ok(slot) = self.storage.try_read() else {
+            return false;
+        };
+        let Ok(maintenance) = slot.ordinary_ref() else {
+            return false;
+        };
+        matches!(
+            maintenance.has_active_online_contract_migration(),
+            Ok(false)
+        )
+    }
+
+    /// Whether a cutover proposal is open: from the driver's registration of
+    /// its attempt until the receipt leaves `Proposed` and `Activating`.
+    /// Maintenance that bypasses admission answers the typed retryable
+    /// refusal meanwhile (`ADR-0380` decision 4). A poisoned slot counts as
+    /// open, so the refusal fails closed.
+    pub(crate) fn cutover_proposal_open(&self) -> bool {
+        self.active_proposal
+            .lock()
+            .map_or(true, |slot| slot.is_some())
+    }
+
     /// Asks the driver to withdraw the attempt in flight (`ADR-0380`
     /// decision 12). Refuses retryably when no attempt is registered.
     fn request_cutover_withdrawal(
@@ -743,6 +778,38 @@ impl MaintenanceController {
             operation_id,
             input_hash,
         ))
+    }
+
+    /// Withdraws a `Proposed` attempt left by a crash, and commits its
+    /// written-ahead audit intents, on the freshly opened store before the
+    /// graph installs its activated service: the withdrawal must precede
+    /// every write the restarted primary serves (`ADR-0380` decisions 12 and
+    /// 16). Any other receipt is left to the ready process's reconcile. A
+    /// withdrawal refused here (a restored-source open still building its
+    /// locator index) is retried off the start-up path by that reconcile,
+    /// and an unreadable receipt surfaces there too.
+    pub(crate) fn withdraw_proposed_before_serving(
+        &self,
+        shared_ports: &riffdb_storage_redb::RedbSharedPorts,
+    ) {
+        let proposed = self.storage.read().ok().is_some_and(|slot| {
+            slot.ordinary_ref().ok().is_some_and(|storage| {
+                matches!(
+                    storage.active_online_contract_migration_receipt(),
+                    Ok(Some(receipt))
+                        if receipt.current_phase()
+                            == riffdb_storage_api::OnlineMigrationPhaseV1::Proposed
+                )
+            })
+        });
+        if !proposed {
+            return;
+        }
+        let Ok(build) = crate::maintenance_driver::contract_migration_backup_build_metadata()
+        else {
+            return;
+        };
+        let _ = self.reconcile_online_migration_after_reopen(shared_ports, &build);
     }
 
     /// Reconciles a persisted online migration receipt after `v1` reopens.
@@ -2390,6 +2457,9 @@ fn admit_restore_retry(
     input_hash: OfflineMaintenanceInputHash,
     retry: AuthorizedRestoreRetryStart,
 ) -> Result<OfflineMaintenanceStartResult, OfflineMaintenanceStartPortError> {
+    if controller.cutover_proposal_open() {
+        return Err(OfflineMaintenanceStartPortError::Unavailable);
+    }
     if retry.request().operation_id() != operation_id || retry.request().input_hash() != input_hash
     {
         return Err(OfflineMaintenanceStartPortError::InputMismatch);
@@ -2474,6 +2544,12 @@ fn admit_start(
     controller: &MaintenanceController,
     request: AuthorizedOfflineMaintenanceStart,
 ) -> Result<OfflineMaintenanceStartResult, OfflineMaintenanceStartPortError> {
+    // `ADR-0380` decision 4: offline maintenance bypasses the cutover gate,
+    // so while a proposal is open it is refused retryably before anything
+    // is read or staged.
+    if controller.cutover_proposal_open() {
+        return Err(OfflineMaintenanceStartPortError::Unavailable);
+    }
     let request = match request {
         archive @ AuthorizedOfflineMaintenanceStart::RestoreArchivedBackup { .. } => {
             return archive::admit(controller, archive);

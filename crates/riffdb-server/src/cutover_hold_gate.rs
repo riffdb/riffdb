@@ -31,6 +31,21 @@ use riffdb_types::{
 use tokio::sync::{Notify, oneshot};
 
 use crate::hibernation::ActiveGenerationRoutes;
+
+/// The demotion a `Proposed` cutover answers with: the typed retryable
+/// refusal, before anything is authorized or changed (`ADR-0380` decision
+/// 13). The client retries once the attempt withdraws or activates.
+struct RefusedWhileProposed;
+
+impl riffdb_service::PrimaryDemotionApplication for RefusedWhileProposed {
+    fn demote_primary_to_follower(
+        &self,
+        _context: riffdb_service::RequestContext,
+        _request: riffdb_service::DemotePrimaryToFollowerRequest,
+    ) -> ServiceFuture<'static, riffdb_service::DemotePrimaryToFollowerResult> {
+        Box::pin(async { Err(PublicError::storage_unavailable().into()) })
+    }
+}
 use crate::lifecycle::ProductionLifecycleRoute;
 use crate::lifecycle_service::LifecycleApplicationService;
 use crate::process_graph::{HostedHttpDependencies, HostedMcpDependencies};
@@ -609,7 +624,14 @@ impl GrpcLifecycleRoute for CutoverHoldRoute {
     fn admit_primary_demotion(
         &self,
     ) -> Option<Arc<dyn riffdb_service::PrimaryDemotionApplication>> {
-        self.current_active()?.lifecycle.admit_primary_demotion()
+        let demotion = self.current_active()?.lifecycle.admit_primary_demotion()?;
+        // `ADR-0380` decision 13: a switchover answers a typed retryable
+        // refusal while a cutover is `Proposed`. While `Activating` it waits
+        // behind the swap, which the daemon completes first.
+        if self.gate.is_proposing() {
+            return Some(Arc::new(RefusedWhileProposed));
+        }
+        Some(demotion)
     }
 
     fn admit_replication(&self) -> Option<Arc<dyn ReplicationApplication>> {
