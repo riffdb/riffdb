@@ -1653,7 +1653,7 @@ class AdapterOperationalConformanceClient:
             command_name="ChangeInventoryRecordState", plan_hash=CHANGE_INVENTORY_RECORD_STATE_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[ChangeInventoryRecordStateOutcome]] = {
             "InventoryRecordMissing": ChangeInventoryRecordStateInventoryRecordMissing,
             "InventoryRecordStateChanged": ChangeInventoryRecordStateInventoryRecordStateChanged,
         }
@@ -1676,7 +1676,7 @@ class AdapterOperationalConformanceClient:
             command_name="CreateAuthSessions", plan_hash=CREATE_AUTH_SESSIONS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CreateAuthSessionsOutcome]] = {
             "SessionsCreated": CreateAuthSessionsSessionsCreated,
             "UserAlreadyExists": CreateAuthSessionsUserAlreadyExists,
             "SessionAlreadyExists": CreateAuthSessionsSessionAlreadyExists,
@@ -1703,7 +1703,7 @@ class AdapterOperationalConformanceClient:
             command_name="CreateDirectoryUsers", plan_hash=CREATE_DIRECTORY_USERS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CreateDirectoryUsersOutcome]] = {
             "DirectoryUsersCreated": CreateDirectoryUsersDirectoryUsersCreated,
             "DirectoryUserAlreadyExists": CreateDirectoryUsersDirectoryUserAlreadyExists,
         }
@@ -1729,7 +1729,7 @@ class AdapterOperationalConformanceClient:
             command_name="CreateDocuments", plan_hash=CREATE_DOCUMENTS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CreateDocumentsOutcome]] = {
             "DocumentsCreated": CreateDocumentsDocumentsCreated,
             "DocumentAlreadyExists": CreateDocumentsDocumentAlreadyExists,
         }
@@ -1753,7 +1753,7 @@ class AdapterOperationalConformanceClient:
             command_name="CreateInventoryRecordMissing", plan_hash=CREATE_INVENTORY_RECORD_MISSING_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CreateInventoryRecordMissingOutcome]] = {
             "InventoryRecordAlreadyExists": CreateInventoryRecordMissingInventoryRecordAlreadyExists,
             "InventoryRecordMissingCreated": CreateInventoryRecordMissingInventoryRecordMissingCreated,
         }
@@ -1776,7 +1776,7 @@ class AdapterOperationalConformanceClient:
             command_name="CreateInventoryRecords", plan_hash=CREATE_INVENTORY_RECORDS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CreateInventoryRecordsOutcome]] = {
             "InventoryRecordsCreated": CreateInventoryRecordsInventoryRecordsCreated,
             "InventoryRecordBatchAlreadyExists": CreateInventoryRecordsInventoryRecordBatchAlreadyExists,
         }
@@ -1802,7 +1802,7 @@ class AdapterOperationalConformanceClient:
             command_name="CreatePipelines", plan_hash=CREATE_PIPELINES_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CreatePipelinesOutcome]] = {
             "PipelinesCreated": CreatePipelinesPipelinesCreated,
             "PipelineAlreadyExists": CreatePipelinesPipelineAlreadyExists,
         }
@@ -1828,7 +1828,7 @@ class AdapterOperationalConformanceClient:
             command_name="LogMetrics", plan_hash=LOG_METRICS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[LogMetricsOutcome]] = {
             "MetricsLogged": LogMetricsMetricsLogged,
             "MetricAlreadyExists": LogMetricsMetricAlreadyExists,
         }
@@ -1854,7 +1854,7 @@ class AdapterOperationalConformanceClient:
             command_name="SeedObjectRelations", plan_hash=SEED_OBJECT_RELATIONS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[SeedObjectRelationsOutcome]] = {
             "FgaObjectMissing": SeedObjectRelationsFgaObjectMissing,
             "ObjectRelationsSeeded": SeedObjectRelationsObjectRelationsSeeded,
             "FgaRelationAlreadyExists": SeedObjectRelationsFgaRelationAlreadyExists,
@@ -1881,7 +1881,7 @@ class AdapterOperationalConformanceClient:
             command_name="SeedObjects", plan_hash=SEED_OBJECTS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[SeedObjectsOutcome]] = {
             "ObjectsSeeded": SeedObjectsObjectsSeeded,
             "FgaObjectAlreadyExists": SeedObjectsFgaObjectAlreadyExists,
         }
@@ -1907,7 +1907,7 @@ class AdapterOperationalConformanceClient:
             command_name="SeedRunTags", plan_hash=SEED_RUN_TAGS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[SeedRunTagsOutcome]] = {
             "RunTagsSeeded": SeedRunTagsRunTagsSeeded,
             "MlflowRunMissing": SeedRunTagsMlflowRunMissing,
             "MlflowRunTagAlreadyExists": SeedRunTagsMlflowRunTagAlreadyExists,
@@ -1934,7 +1934,7 @@ class AdapterOperationalConformanceClient:
             command_name="SeedRuns", plan_hash=SEED_RUNS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[SeedRunsOutcome]] = {
             "RunsSeeded": SeedRunsRunsSeeded,
             "MlflowRunAlreadyExists": SeedRunsMlflowRunAlreadyExists,
         }
@@ -1960,7 +1960,7 @@ class AdapterOperationalConformanceClient:
             command_name="SeedTicketComments", plan_hash=SEED_TICKET_COMMENTS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[SeedTicketCommentsOutcome]] = {
             "TicketMissing": SeedTicketCommentsTicketMissing,
             "TicketCommentsSeeded": SeedTicketCommentsTicketCommentsSeeded,
             "TicketCommentAlreadyExists": SeedTicketCommentsTicketCommentAlreadyExists,
@@ -1987,7 +1987,7 @@ class AdapterOperationalConformanceClient:
             command_name="SeedTickets", plan_hash=SEED_TICKETS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[SeedTicketsOutcome]] = {
             "TicketsSeeded": SeedTicketsTicketsSeeded,
             "TicketAlreadyExists": SeedTicketsTicketAlreadyExists,
         }
@@ -2013,7 +2013,7 @@ class AdapterOperationalConformanceClient:
             command_name="WriteTuples", plan_hash=WRITE_TUPLES_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[WriteTuplesOutcome]] = {
             "TuplesWritten": WriteTuplesTuplesWritten,
             "TupleAlreadyExists": WriteTuplesTupleAlreadyExists,
         }
@@ -2452,7 +2452,7 @@ class AsyncAdapterOperationalConformanceClient:
             command_name="ChangeInventoryRecordState", plan_hash=CHANGE_INVENTORY_RECORD_STATE_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[ChangeInventoryRecordStateOutcome]] = {
             "InventoryRecordMissing": ChangeInventoryRecordStateInventoryRecordMissing,
             "InventoryRecordStateChanged": ChangeInventoryRecordStateInventoryRecordStateChanged,
         }
@@ -2475,7 +2475,7 @@ class AsyncAdapterOperationalConformanceClient:
             command_name="CreateAuthSessions", plan_hash=CREATE_AUTH_SESSIONS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CreateAuthSessionsOutcome]] = {
             "SessionsCreated": CreateAuthSessionsSessionsCreated,
             "UserAlreadyExists": CreateAuthSessionsUserAlreadyExists,
             "SessionAlreadyExists": CreateAuthSessionsSessionAlreadyExists,
@@ -2502,7 +2502,7 @@ class AsyncAdapterOperationalConformanceClient:
             command_name="CreateDirectoryUsers", plan_hash=CREATE_DIRECTORY_USERS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CreateDirectoryUsersOutcome]] = {
             "DirectoryUsersCreated": CreateDirectoryUsersDirectoryUsersCreated,
             "DirectoryUserAlreadyExists": CreateDirectoryUsersDirectoryUserAlreadyExists,
         }
@@ -2528,7 +2528,7 @@ class AsyncAdapterOperationalConformanceClient:
             command_name="CreateDocuments", plan_hash=CREATE_DOCUMENTS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CreateDocumentsOutcome]] = {
             "DocumentsCreated": CreateDocumentsDocumentsCreated,
             "DocumentAlreadyExists": CreateDocumentsDocumentAlreadyExists,
         }
@@ -2552,7 +2552,7 @@ class AsyncAdapterOperationalConformanceClient:
             command_name="CreateInventoryRecordMissing", plan_hash=CREATE_INVENTORY_RECORD_MISSING_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CreateInventoryRecordMissingOutcome]] = {
             "InventoryRecordAlreadyExists": CreateInventoryRecordMissingInventoryRecordAlreadyExists,
             "InventoryRecordMissingCreated": CreateInventoryRecordMissingInventoryRecordMissingCreated,
         }
@@ -2575,7 +2575,7 @@ class AsyncAdapterOperationalConformanceClient:
             command_name="CreateInventoryRecords", plan_hash=CREATE_INVENTORY_RECORDS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CreateInventoryRecordsOutcome]] = {
             "InventoryRecordsCreated": CreateInventoryRecordsInventoryRecordsCreated,
             "InventoryRecordBatchAlreadyExists": CreateInventoryRecordsInventoryRecordBatchAlreadyExists,
         }
@@ -2601,7 +2601,7 @@ class AsyncAdapterOperationalConformanceClient:
             command_name="CreatePipelines", plan_hash=CREATE_PIPELINES_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CreatePipelinesOutcome]] = {
             "PipelinesCreated": CreatePipelinesPipelinesCreated,
             "PipelineAlreadyExists": CreatePipelinesPipelineAlreadyExists,
         }
@@ -2627,7 +2627,7 @@ class AsyncAdapterOperationalConformanceClient:
             command_name="LogMetrics", plan_hash=LOG_METRICS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[LogMetricsOutcome]] = {
             "MetricsLogged": LogMetricsMetricsLogged,
             "MetricAlreadyExists": LogMetricsMetricAlreadyExists,
         }
@@ -2653,7 +2653,7 @@ class AsyncAdapterOperationalConformanceClient:
             command_name="SeedObjectRelations", plan_hash=SEED_OBJECT_RELATIONS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[SeedObjectRelationsOutcome]] = {
             "FgaObjectMissing": SeedObjectRelationsFgaObjectMissing,
             "ObjectRelationsSeeded": SeedObjectRelationsObjectRelationsSeeded,
             "FgaRelationAlreadyExists": SeedObjectRelationsFgaRelationAlreadyExists,
@@ -2680,7 +2680,7 @@ class AsyncAdapterOperationalConformanceClient:
             command_name="SeedObjects", plan_hash=SEED_OBJECTS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[SeedObjectsOutcome]] = {
             "ObjectsSeeded": SeedObjectsObjectsSeeded,
             "FgaObjectAlreadyExists": SeedObjectsFgaObjectAlreadyExists,
         }
@@ -2706,7 +2706,7 @@ class AsyncAdapterOperationalConformanceClient:
             command_name="SeedRunTags", plan_hash=SEED_RUN_TAGS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[SeedRunTagsOutcome]] = {
             "RunTagsSeeded": SeedRunTagsRunTagsSeeded,
             "MlflowRunMissing": SeedRunTagsMlflowRunMissing,
             "MlflowRunTagAlreadyExists": SeedRunTagsMlflowRunTagAlreadyExists,
@@ -2733,7 +2733,7 @@ class AsyncAdapterOperationalConformanceClient:
             command_name="SeedRuns", plan_hash=SEED_RUNS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[SeedRunsOutcome]] = {
             "RunsSeeded": SeedRunsRunsSeeded,
             "MlflowRunAlreadyExists": SeedRunsMlflowRunAlreadyExists,
         }
@@ -2759,7 +2759,7 @@ class AsyncAdapterOperationalConformanceClient:
             command_name="SeedTicketComments", plan_hash=SEED_TICKET_COMMENTS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[SeedTicketCommentsOutcome]] = {
             "TicketMissing": SeedTicketCommentsTicketMissing,
             "TicketCommentsSeeded": SeedTicketCommentsTicketCommentsSeeded,
             "TicketCommentAlreadyExists": SeedTicketCommentsTicketCommentAlreadyExists,
@@ -2786,7 +2786,7 @@ class AsyncAdapterOperationalConformanceClient:
             command_name="SeedTickets", plan_hash=SEED_TICKETS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[SeedTicketsOutcome]] = {
             "TicketsSeeded": SeedTicketsTicketsSeeded,
             "TicketAlreadyExists": SeedTicketsTicketAlreadyExists,
         }
@@ -2812,7 +2812,7 @@ class AsyncAdapterOperationalConformanceClient:
             command_name="WriteTuples", plan_hash=WRITE_TUPLES_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[WriteTuplesOutcome]] = {
             "TuplesWritten": WriteTuplesTuplesWritten,
             "TupleAlreadyExists": WriteTuplesTupleAlreadyExists,
         }

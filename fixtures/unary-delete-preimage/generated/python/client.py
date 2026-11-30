@@ -211,7 +211,7 @@ class OneTimeTokenAcceptanceClient:
             command_name="ConsumeToken", plan_hash=CONSUME_TOKEN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[ConsumeTokenOutcome]] = {
             "TokenExpired": ConsumeTokenTokenExpired,
             "TokenMissing": ConsumeTokenTokenMissing,
             "TokenConsumed": ConsumeTokenTokenConsumed,
@@ -233,7 +233,7 @@ class OneTimeTokenAcceptanceClient:
             command_name="IssueToken", plan_hash=ISSUE_TOKEN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[IssueTokenOutcome]] = {
             "TokenIssued": IssueTokenTokenIssued,
             "TokenAlreadyExists": IssueTokenTokenAlreadyExists,
         }
@@ -293,7 +293,7 @@ class AsyncOneTimeTokenAcceptanceClient:
             command_name="ConsumeToken", plan_hash=CONSUME_TOKEN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[ConsumeTokenOutcome]] = {
             "TokenExpired": ConsumeTokenTokenExpired,
             "TokenMissing": ConsumeTokenTokenMissing,
             "TokenConsumed": ConsumeTokenTokenConsumed,
@@ -315,7 +315,7 @@ class AsyncOneTimeTokenAcceptanceClient:
             command_name="IssueToken", plan_hash=ISSUE_TOKEN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[IssueTokenOutcome]] = {
             "TokenIssued": IssueTokenTokenIssued,
             "TokenAlreadyExists": IssueTokenTokenAlreadyExists,
         }

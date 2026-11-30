@@ -677,7 +677,7 @@ class BetterAuthAcceptanceClient:
             command_name="ConsumeVerificationToken", plan_hash=CONSUME_VERIFICATION_TOKEN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[ConsumeVerificationTokenOutcome]] = {
             "VerificationTokenExpired": ConsumeVerificationTokenVerificationTokenExpired,
             "VerificationTokenMissing": ConsumeVerificationTokenVerificationTokenMissing,
             "VerificationTokenConsumed": ConsumeVerificationTokenVerificationTokenConsumed,
@@ -702,7 +702,7 @@ class BetterAuthAcceptanceClient:
             command_name="CreateUserAccountSessions", plan_hash=CREATE_USER_ACCOUNT_SESSIONS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CreateUserAccountSessionsOutcome]] = {
             "SignupUserExists": CreateUserAccountSessionsSignupUserExists,
             "SignupAccountExists": CreateUserAccountSessionsSignupAccountExists,
             "SignupSessionExists": CreateUserAccountSessionsSignupSessionExists,
@@ -730,7 +730,7 @@ class BetterAuthAcceptanceClient:
             command_name="DeleteUsers", plan_hash=DELETE_USERS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[DeleteUsersOutcome]] = {
             "DeleteUserMissing": DeleteUsersDeleteUserMissing,
             "UserAccountsDeleted": DeleteUsersUserAccountsDeleted,
             "CascadeLimitExceeded": DeleteUsersCascadeLimitExceeded,
@@ -755,7 +755,7 @@ class BetterAuthAcceptanceClient:
             command_name="IssueVerificationToken", plan_hash=ISSUE_VERIFICATION_TOKEN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[IssueVerificationTokenOutcome]] = {
             "VerificationTokenExists": IssueVerificationTokenVerificationTokenExists,
             "VerificationTokenIssued": IssueVerificationTokenVerificationTokenIssued,
             "VerificationTokenUserMissing": IssueVerificationTokenVerificationTokenUserMissing,
@@ -777,7 +777,7 @@ class BetterAuthAcceptanceClient:
             command_name="RefreshSession", plan_hash=REFRESH_SESSION_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[RefreshSessionOutcome]] = {
             "SessionRefreshed": RefreshSessionSessionRefreshed,
             "RefreshSessionStale": RefreshSessionRefreshSessionStale,
             "RefreshSessionExpired": RefreshSessionRefreshSessionExpired,
@@ -807,7 +807,7 @@ class BetterAuthAcceptanceClient:
             command_name="RevokeSession", plan_hash=REVOKE_SESSION_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[RevokeSessionOutcome]] = {
             "SessionRevoked": RevokeSessionSessionRevoked,
             "RevokeSessionStale": RevokeSessionRevokeSessionStale,
             "RevokeSessionMissing": RevokeSessionRevokeSessionMissing,
@@ -893,7 +893,7 @@ class AsyncBetterAuthAcceptanceClient:
             command_name="ConsumeVerificationToken", plan_hash=CONSUME_VERIFICATION_TOKEN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[ConsumeVerificationTokenOutcome]] = {
             "VerificationTokenExpired": ConsumeVerificationTokenVerificationTokenExpired,
             "VerificationTokenMissing": ConsumeVerificationTokenVerificationTokenMissing,
             "VerificationTokenConsumed": ConsumeVerificationTokenVerificationTokenConsumed,
@@ -918,7 +918,7 @@ class AsyncBetterAuthAcceptanceClient:
             command_name="CreateUserAccountSessions", plan_hash=CREATE_USER_ACCOUNT_SESSIONS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CreateUserAccountSessionsOutcome]] = {
             "SignupUserExists": CreateUserAccountSessionsSignupUserExists,
             "SignupAccountExists": CreateUserAccountSessionsSignupAccountExists,
             "SignupSessionExists": CreateUserAccountSessionsSignupSessionExists,
@@ -946,7 +946,7 @@ class AsyncBetterAuthAcceptanceClient:
             command_name="DeleteUsers", plan_hash=DELETE_USERS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[DeleteUsersOutcome]] = {
             "DeleteUserMissing": DeleteUsersDeleteUserMissing,
             "UserAccountsDeleted": DeleteUsersUserAccountsDeleted,
             "CascadeLimitExceeded": DeleteUsersCascadeLimitExceeded,
@@ -971,7 +971,7 @@ class AsyncBetterAuthAcceptanceClient:
             command_name="IssueVerificationToken", plan_hash=ISSUE_VERIFICATION_TOKEN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[IssueVerificationTokenOutcome]] = {
             "VerificationTokenExists": IssueVerificationTokenVerificationTokenExists,
             "VerificationTokenIssued": IssueVerificationTokenVerificationTokenIssued,
             "VerificationTokenUserMissing": IssueVerificationTokenVerificationTokenUserMissing,
@@ -993,7 +993,7 @@ class AsyncBetterAuthAcceptanceClient:
             command_name="RefreshSession", plan_hash=REFRESH_SESSION_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[RefreshSessionOutcome]] = {
             "SessionRefreshed": RefreshSessionSessionRefreshed,
             "RefreshSessionStale": RefreshSessionRefreshSessionStale,
             "RefreshSessionExpired": RefreshSessionRefreshSessionExpired,
@@ -1023,7 +1023,7 @@ class AsyncBetterAuthAcceptanceClient:
             command_name="RevokeSession", plan_hash=REVOKE_SESSION_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[RevokeSessionOutcome]] = {
             "SessionRevoked": RevokeSessionSessionRevoked,
             "RevokeSessionStale": RevokeSessionRevokeSessionStale,
             "RevokeSessionMissing": RevokeSessionRevokeSessionMissing,

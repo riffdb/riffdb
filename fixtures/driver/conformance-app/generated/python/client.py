@@ -819,7 +819,9 @@ class DriverConformanceClient:
                 pages_remaining -= 1
                 chunk_parameters = ItemsByIdsParams(organization_id=parameters.organization_id, item_ids=chunk)
                 page = self.items_by_ids(chunk_parameters, QueryOptions(cursor=chunk_cursor, read_after_commit=pinned_head, consistency=options.consistency))
-                found = page.value.unwrap_found()
+                found = page.value
+                if not isinstance(found, ItemsByIdsFound):
+                    raise ValueError("expected ItemsByIds outcome found")
                 merged.extend(found.items)
                 latest_page = page
                 if page.application_head > highest_head:
@@ -897,7 +899,9 @@ class DriverConformanceClient:
                 pages_remaining -= 1
                 chunk_parameters = ItemsByTitlesParams(organization_id=parameters.organization_id, titles=chunk, after=None)
                 page = self.items_by_titles(chunk_parameters, QueryOptions(cursor=chunk_cursor, read_after_commit=pinned_head, consistency=options.consistency))
-                found = page.value.unwrap_found()
+                found = page.value
+                if not isinstance(found, ItemsByTitlesFound):
+                    raise ValueError("expected ItemsByTitles outcome found")
                 merged.extend(found.items)
                 latest_page = page
                 if page.application_head > highest_head:
@@ -978,7 +982,7 @@ class DriverConformanceClient:
             command_name="ConsumeToken", plan_hash=CONSUME_TOKEN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[ConsumeTokenOutcome]] = {
             "TokenExpired": ConsumeTokenTokenExpired,
             "TokenMissing": ConsumeTokenTokenMissing,
             "TokenConsumed": ConsumeTokenTokenConsumed,
@@ -1000,7 +1004,7 @@ class DriverConformanceClient:
             command_name="CreateItem", plan_hash=CREATE_ITEM_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CreateItemOutcome]] = {
             "Created": CreateItemCreated,
             "ItemExists": CreateItemItemExists,
         }
@@ -1021,7 +1025,7 @@ class DriverConformanceClient:
             command_name="HoldSlot", plan_hash=HOLD_SLOT_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[HoldSlotOutcome]] = {
             "SlotHeld": HoldSlotSlotHeld,
             "SlotMissing": HoldSlotSlotMissing,
         }
@@ -1042,7 +1046,7 @@ class DriverConformanceClient:
             command_name="IssueToken", plan_hash=ISSUE_TOKEN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[IssueTokenOutcome]] = {
             "TokenIssued": IssueTokenTokenIssued,
             "TokenAlreadyExists": IssueTokenTokenAlreadyExists,
         }
@@ -1063,7 +1067,7 @@ class DriverConformanceClient:
             command_name="OpenBudgetAccount", plan_hash=OPEN_BUDGET_ACCOUNT_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[OpenBudgetAccountOutcome]] = {
             "AccountExists": OpenBudgetAccountAccountExists,
             "AccountOpened": OpenBudgetAccountAccountOpened,
         }
@@ -1084,7 +1088,7 @@ class DriverConformanceClient:
             command_name="OpenSlot", plan_hash=OPEN_SLOT_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[OpenSlotOutcome]] = {
             "SlotExists": OpenSlotSlotExists,
             "SlotOpened": OpenSlotSlotOpened,
         }
@@ -1105,7 +1109,7 @@ class DriverConformanceClient:
             command_name="RaiseCreditLimit", plan_hash=RAISE_CREDIT_LIMIT_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[RaiseCreditLimitOutcome]] = {
             "AccountMissing": RaiseCreditLimitAccountMissing,
             "CreditLimitRaised": RaiseCreditLimitCreditLimitRaised,
         }
@@ -1126,7 +1130,7 @@ class DriverConformanceClient:
             command_name="RecordSpend", plan_hash=RECORD_SPEND_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[RecordSpendOutcome]] = {
             "SpendRecorded": RecordSpendSpendRecorded,
             "AccountMissing": RecordSpendAccountMissing,
         }
@@ -1147,7 +1151,7 @@ class DriverConformanceClient:
             command_name="ReleaseSlot", plan_hash=RELEASE_SLOT_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[ReleaseSlotOutcome]] = {
             "SlotMissing": ReleaseSlotSlotMissing,
             "SlotReleased": ReleaseSlotSlotReleased,
         }
@@ -1168,7 +1172,7 @@ class DriverConformanceClient:
             command_name="ReviseBudgetNote", plan_hash=REVISE_BUDGET_NOTE_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[ReviseBudgetNoteOutcome]] = {
             "NoteRevised": ReviseBudgetNoteNoteRevised,
             "AccountClosed": ReviseBudgetNoteAccountClosed,
             "StaleRevision": ReviseBudgetNoteStaleRevision,
@@ -1197,7 +1201,7 @@ class DriverConformanceClient:
             command_name="WriteWideNote", plan_hash=WRITE_WIDE_NOTE_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[WriteWideNoteOutcome]] = {
             "NoteExists": WriteWideNoteNoteExists,
             "WideNoteWritten": WriteWideNoteWideNoteWritten,
         }
@@ -1369,7 +1373,9 @@ class AsyncDriverConformanceClient:
                 pages_remaining -= 1
                 chunk_parameters = ItemsByIdsParams(organization_id=parameters.organization_id, item_ids=chunk)
                 page = await self.items_by_ids(chunk_parameters, QueryOptions(cursor=chunk_cursor, read_after_commit=pinned_head, consistency=options.consistency))
-                found = page.value.unwrap_found()
+                found = page.value
+                if not isinstance(found, ItemsByIdsFound):
+                    raise ValueError("expected ItemsByIds outcome found")
                 merged.extend(found.items)
                 latest_page = page
                 if page.application_head > highest_head:
@@ -1447,7 +1453,9 @@ class AsyncDriverConformanceClient:
                 pages_remaining -= 1
                 chunk_parameters = ItemsByTitlesParams(organization_id=parameters.organization_id, titles=chunk, after=None)
                 page = await self.items_by_titles(chunk_parameters, QueryOptions(cursor=chunk_cursor, read_after_commit=pinned_head, consistency=options.consistency))
-                found = page.value.unwrap_found()
+                found = page.value
+                if not isinstance(found, ItemsByTitlesFound):
+                    raise ValueError("expected ItemsByTitles outcome found")
                 merged.extend(found.items)
                 latest_page = page
                 if page.application_head > highest_head:
@@ -1528,7 +1536,7 @@ class AsyncDriverConformanceClient:
             command_name="ConsumeToken", plan_hash=CONSUME_TOKEN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[ConsumeTokenOutcome]] = {
             "TokenExpired": ConsumeTokenTokenExpired,
             "TokenMissing": ConsumeTokenTokenMissing,
             "TokenConsumed": ConsumeTokenTokenConsumed,
@@ -1550,7 +1558,7 @@ class AsyncDriverConformanceClient:
             command_name="CreateItem", plan_hash=CREATE_ITEM_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CreateItemOutcome]] = {
             "Created": CreateItemCreated,
             "ItemExists": CreateItemItemExists,
         }
@@ -1571,7 +1579,7 @@ class AsyncDriverConformanceClient:
             command_name="HoldSlot", plan_hash=HOLD_SLOT_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[HoldSlotOutcome]] = {
             "SlotHeld": HoldSlotSlotHeld,
             "SlotMissing": HoldSlotSlotMissing,
         }
@@ -1592,7 +1600,7 @@ class AsyncDriverConformanceClient:
             command_name="IssueToken", plan_hash=ISSUE_TOKEN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[IssueTokenOutcome]] = {
             "TokenIssued": IssueTokenTokenIssued,
             "TokenAlreadyExists": IssueTokenTokenAlreadyExists,
         }
@@ -1613,7 +1621,7 @@ class AsyncDriverConformanceClient:
             command_name="OpenBudgetAccount", plan_hash=OPEN_BUDGET_ACCOUNT_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[OpenBudgetAccountOutcome]] = {
             "AccountExists": OpenBudgetAccountAccountExists,
             "AccountOpened": OpenBudgetAccountAccountOpened,
         }
@@ -1634,7 +1642,7 @@ class AsyncDriverConformanceClient:
             command_name="OpenSlot", plan_hash=OPEN_SLOT_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[OpenSlotOutcome]] = {
             "SlotExists": OpenSlotSlotExists,
             "SlotOpened": OpenSlotSlotOpened,
         }
@@ -1655,7 +1663,7 @@ class AsyncDriverConformanceClient:
             command_name="RaiseCreditLimit", plan_hash=RAISE_CREDIT_LIMIT_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[RaiseCreditLimitOutcome]] = {
             "AccountMissing": RaiseCreditLimitAccountMissing,
             "CreditLimitRaised": RaiseCreditLimitCreditLimitRaised,
         }
@@ -1676,7 +1684,7 @@ class AsyncDriverConformanceClient:
             command_name="RecordSpend", plan_hash=RECORD_SPEND_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[RecordSpendOutcome]] = {
             "SpendRecorded": RecordSpendSpendRecorded,
             "AccountMissing": RecordSpendAccountMissing,
         }
@@ -1697,7 +1705,7 @@ class AsyncDriverConformanceClient:
             command_name="ReleaseSlot", plan_hash=RELEASE_SLOT_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[ReleaseSlotOutcome]] = {
             "SlotMissing": ReleaseSlotSlotMissing,
             "SlotReleased": ReleaseSlotSlotReleased,
         }
@@ -1718,7 +1726,7 @@ class AsyncDriverConformanceClient:
             command_name="ReviseBudgetNote", plan_hash=REVISE_BUDGET_NOTE_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[ReviseBudgetNoteOutcome]] = {
             "NoteRevised": ReviseBudgetNoteNoteRevised,
             "AccountClosed": ReviseBudgetNoteAccountClosed,
             "StaleRevision": ReviseBudgetNoteStaleRevision,
@@ -1747,7 +1755,7 @@ class AsyncDriverConformanceClient:
             command_name="WriteWideNote", plan_hash=WRITE_WIDE_NOTE_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[WriteWideNoteOutcome]] = {
             "NoteExists": WriteWideNoteNoteExists,
             "WideNoteWritten": WriteWideNoteWideNoteWritten,
         }

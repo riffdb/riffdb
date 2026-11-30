@@ -1226,7 +1226,7 @@ class TicketDeskLifecycleClient:
             command_name="AddProjectMember", plan_hash=ADD_PROJECT_MEMBER_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[AddProjectMemberOutcome]] = {
             "Created": AddProjectMemberCreated,
             "UserMissing": AddProjectMemberUserMissing,
             "MemberExists": AddProjectMemberMemberExists,
@@ -1249,7 +1249,7 @@ class TicketDeskLifecycleClient:
             command_name="AttachLabel", plan_hash=ATTACH_LABEL_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[AttachLabelOutcome]] = {
             "Created": AttachLabelCreated,
             "LinkExists": AttachLabelLinkExists,
             "LabelMissing": AttachLabelLabelMissing,
@@ -1272,7 +1272,7 @@ class TicketDeskLifecycleClient:
             command_name="CloseTicketWithComment", plan_hash=CLOSE_TICKET_WITH_COMMENT_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CloseTicketWithCommentOutcome]] = {
             "Closed": CloseTicketWithCommentClosed,
             "TicketGone": CloseTicketWithCommentTicketGone,
             "AuthorMissing": CloseTicketWithCommentAuthorMissing,
@@ -1296,7 +1296,7 @@ class TicketDeskLifecycleClient:
             command_name="CreateComment", plan_hash=CREATE_COMMENT_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CreateCommentOutcome]] = {
             "Created": CreateCommentCreated,
             "AuthorMissing": CreateCommentAuthorMissing,
             "CommentExists": CreateCommentCommentExists,
@@ -1319,7 +1319,7 @@ class TicketDeskLifecycleClient:
             command_name="CreateLabel", plan_hash=CREATE_LABEL_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CreateLabelOutcome]] = {
             "Created": CreateLabelCreated,
             "LabelExists": CreateLabelLabelExists,
             "OrganizationMissing": CreateLabelOrganizationMissing,
@@ -1341,7 +1341,7 @@ class TicketDeskLifecycleClient:
             command_name="CreateOrganization", plan_hash=CREATE_ORGANIZATION_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CreateOrganizationOutcome]] = {
             "Created": CreateOrganizationCreated,
             "OrganizationExists": CreateOrganizationOrganizationExists,
         }
@@ -1362,7 +1362,7 @@ class TicketDeskLifecycleClient:
             command_name="CreateProject", plan_hash=CREATE_PROJECT_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CreateProjectOutcome]] = {
             "Created": CreateProjectCreated,
             "ProjectExists": CreateProjectProjectExists,
             "OrganizationMissing": CreateProjectOrganizationMissing,
@@ -1384,7 +1384,7 @@ class TicketDeskLifecycleClient:
             command_name="CreateTicket", plan_hash=CREATE_TICKET_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CreateTicketOutcome]] = {
             "Created": CreateTicketCreated,
             "TicketExists": CreateTicketTicketExists,
             "ProjectMissing": CreateTicketProjectMissing,
@@ -1408,7 +1408,7 @@ class TicketDeskLifecycleClient:
             command_name="CreateUser", plan_hash=CREATE_USER_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CreateUserOutcome]] = {
             "Created": CreateUserCreated,
             "UserExists": CreateUserUserExists,
             "OrganizationMissing": CreateUserOrganizationMissing,
@@ -1430,7 +1430,7 @@ class TicketDeskLifecycleClient:
             command_name="LifecycleVersion", plan_hash=LIFECYCLE_VERSION_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[LifecycleVersionOutcome]] = {
             "Missing": LifecycleVersionMissing,
             "Version": LifecycleVersionVersion,
         }
@@ -1451,7 +1451,7 @@ class TicketDeskLifecycleClient:
             command_name="OpenTicketWithLabels", plan_hash=OPEN_TICKET_WITH_LABELS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[OpenTicketWithLabelsOutcome]] = {
             "Created": OpenTicketWithLabelsCreated,
             "LinkExists": OpenTicketWithLabelsLinkExists,
             "LabelMissing": OpenTicketWithLabelsLabelMissing,
@@ -1477,7 +1477,7 @@ class TicketDeskLifecycleClient:
             command_name="SwapMemberRoles", plan_hash=SWAP_MEMBER_ROLES_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[SwapMemberRolesOutcome]] = {
             "Swapped": SwapMemberRolesSwapped,
             "MemberAMissing": SwapMemberRolesMemberAMissing,
             "MemberBMissing": SwapMemberRolesMemberBMissing,
@@ -1499,7 +1499,7 @@ class TicketDeskLifecycleClient:
             command_name="UpdateTicket", plan_hash=UPDATE_TICKET_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[UpdateTicketOutcome]] = {
             "Stale": UpdateTicketStale,
             "Updated": UpdateTicketUpdated,
             "TicketMissing": UpdateTicketTicketMissing,
@@ -1577,7 +1577,7 @@ class AsyncTicketDeskLifecycleClient:
             command_name="AddProjectMember", plan_hash=ADD_PROJECT_MEMBER_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[AddProjectMemberOutcome]] = {
             "Created": AddProjectMemberCreated,
             "UserMissing": AddProjectMemberUserMissing,
             "MemberExists": AddProjectMemberMemberExists,
@@ -1600,7 +1600,7 @@ class AsyncTicketDeskLifecycleClient:
             command_name="AttachLabel", plan_hash=ATTACH_LABEL_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[AttachLabelOutcome]] = {
             "Created": AttachLabelCreated,
             "LinkExists": AttachLabelLinkExists,
             "LabelMissing": AttachLabelLabelMissing,
@@ -1623,7 +1623,7 @@ class AsyncTicketDeskLifecycleClient:
             command_name="CloseTicketWithComment", plan_hash=CLOSE_TICKET_WITH_COMMENT_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CloseTicketWithCommentOutcome]] = {
             "Closed": CloseTicketWithCommentClosed,
             "TicketGone": CloseTicketWithCommentTicketGone,
             "AuthorMissing": CloseTicketWithCommentAuthorMissing,
@@ -1647,7 +1647,7 @@ class AsyncTicketDeskLifecycleClient:
             command_name="CreateComment", plan_hash=CREATE_COMMENT_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CreateCommentOutcome]] = {
             "Created": CreateCommentCreated,
             "AuthorMissing": CreateCommentAuthorMissing,
             "CommentExists": CreateCommentCommentExists,
@@ -1670,7 +1670,7 @@ class AsyncTicketDeskLifecycleClient:
             command_name="CreateLabel", plan_hash=CREATE_LABEL_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CreateLabelOutcome]] = {
             "Created": CreateLabelCreated,
             "LabelExists": CreateLabelLabelExists,
             "OrganizationMissing": CreateLabelOrganizationMissing,
@@ -1692,7 +1692,7 @@ class AsyncTicketDeskLifecycleClient:
             command_name="CreateOrganization", plan_hash=CREATE_ORGANIZATION_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CreateOrganizationOutcome]] = {
             "Created": CreateOrganizationCreated,
             "OrganizationExists": CreateOrganizationOrganizationExists,
         }
@@ -1713,7 +1713,7 @@ class AsyncTicketDeskLifecycleClient:
             command_name="CreateProject", plan_hash=CREATE_PROJECT_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CreateProjectOutcome]] = {
             "Created": CreateProjectCreated,
             "ProjectExists": CreateProjectProjectExists,
             "OrganizationMissing": CreateProjectOrganizationMissing,
@@ -1735,7 +1735,7 @@ class AsyncTicketDeskLifecycleClient:
             command_name="CreateTicket", plan_hash=CREATE_TICKET_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CreateTicketOutcome]] = {
             "Created": CreateTicketCreated,
             "TicketExists": CreateTicketTicketExists,
             "ProjectMissing": CreateTicketProjectMissing,
@@ -1759,7 +1759,7 @@ class AsyncTicketDeskLifecycleClient:
             command_name="CreateUser", plan_hash=CREATE_USER_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CreateUserOutcome]] = {
             "Created": CreateUserCreated,
             "UserExists": CreateUserUserExists,
             "OrganizationMissing": CreateUserOrganizationMissing,
@@ -1781,7 +1781,7 @@ class AsyncTicketDeskLifecycleClient:
             command_name="LifecycleVersion", plan_hash=LIFECYCLE_VERSION_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[LifecycleVersionOutcome]] = {
             "Missing": LifecycleVersionMissing,
             "Version": LifecycleVersionVersion,
         }
@@ -1802,7 +1802,7 @@ class AsyncTicketDeskLifecycleClient:
             command_name="OpenTicketWithLabels", plan_hash=OPEN_TICKET_WITH_LABELS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[OpenTicketWithLabelsOutcome]] = {
             "Created": OpenTicketWithLabelsCreated,
             "LinkExists": OpenTicketWithLabelsLinkExists,
             "LabelMissing": OpenTicketWithLabelsLabelMissing,
@@ -1828,7 +1828,7 @@ class AsyncTicketDeskLifecycleClient:
             command_name="SwapMemberRoles", plan_hash=SWAP_MEMBER_ROLES_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[SwapMemberRolesOutcome]] = {
             "Swapped": SwapMemberRolesSwapped,
             "MemberAMissing": SwapMemberRolesMemberAMissing,
             "MemberBMissing": SwapMemberRolesMemberBMissing,
@@ -1850,7 +1850,7 @@ class AsyncTicketDeskLifecycleClient:
             command_name="UpdateTicket", plan_hash=UPDATE_TICKET_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[UpdateTicketOutcome]] = {
             "Stale": UpdateTicketStale,
             "Updated": UpdateTicketUpdated,
             "TicketMissing": UpdateTicketTicketMissing,

@@ -530,7 +530,9 @@ class OperationalAccessCorpusClient:
                 pages_remaining -= 1
                 chunk_parameters = ItemsByCodesParams(workspace_id=parameters.workspace_id, codes=chunk, after=None)
                 page = self.items_by_codes(chunk_parameters, QueryOptions(cursor=chunk_cursor, read_after_commit=pinned_head, consistency=options.consistency))
-                found = page.value.unwrap_found()
+                found = page.value
+                if not isinstance(found, ItemsByCodesFound):
+                    raise ValueError("expected ItemsByCodes outcome found")
                 merged.extend(found.items)
                 latest_page = page
                 if page.application_head > highest_head:
@@ -608,7 +610,9 @@ class OperationalAccessCorpusClient:
                 pages_remaining -= 1
                 chunk_parameters = ItemsByCodesReverseParams(workspace_id=parameters.workspace_id, codes=chunk, after=None)
                 page = self.items_by_codes_reverse(chunk_parameters, QueryOptions(cursor=chunk_cursor, read_after_commit=pinned_head, consistency=options.consistency))
-                found = page.value.unwrap_found()
+                found = page.value
+                if not isinstance(found, ItemsByCodesReverseFound):
+                    raise ValueError("expected ItemsByCodesReverse outcome found")
                 merged.extend(found.items)
                 latest_page = page
                 if page.application_head > highest_head:
@@ -686,7 +690,9 @@ class OperationalAccessCorpusClient:
                 pages_remaining -= 1
                 chunk_parameters = ItemsByKindsParams(workspace_id=parameters.workspace_id, kinds=chunk, after=None)
                 page = self.items_by_kinds(chunk_parameters, QueryOptions(cursor=chunk_cursor, read_after_commit=pinned_head, consistency=options.consistency))
-                found = page.value.unwrap_found()
+                found = page.value
+                if not isinstance(found, ItemsByKindsFound):
+                    raise ValueError("expected ItemsByKinds outcome found")
                 merged.extend(found.items)
                 latest_page = page
                 if page.application_head > highest_head:
@@ -1043,7 +1049,9 @@ class AsyncOperationalAccessCorpusClient:
                 pages_remaining -= 1
                 chunk_parameters = ItemsByCodesParams(workspace_id=parameters.workspace_id, codes=chunk, after=None)
                 page = await self.items_by_codes(chunk_parameters, QueryOptions(cursor=chunk_cursor, read_after_commit=pinned_head, consistency=options.consistency))
-                found = page.value.unwrap_found()
+                found = page.value
+                if not isinstance(found, ItemsByCodesFound):
+                    raise ValueError("expected ItemsByCodes outcome found")
                 merged.extend(found.items)
                 latest_page = page
                 if page.application_head > highest_head:
@@ -1121,7 +1129,9 @@ class AsyncOperationalAccessCorpusClient:
                 pages_remaining -= 1
                 chunk_parameters = ItemsByCodesReverseParams(workspace_id=parameters.workspace_id, codes=chunk, after=None)
                 page = await self.items_by_codes_reverse(chunk_parameters, QueryOptions(cursor=chunk_cursor, read_after_commit=pinned_head, consistency=options.consistency))
-                found = page.value.unwrap_found()
+                found = page.value
+                if not isinstance(found, ItemsByCodesReverseFound):
+                    raise ValueError("expected ItemsByCodesReverse outcome found")
                 merged.extend(found.items)
                 latest_page = page
                 if page.application_head > highest_head:
@@ -1199,7 +1209,9 @@ class AsyncOperationalAccessCorpusClient:
                 pages_remaining -= 1
                 chunk_parameters = ItemsByKindsParams(workspace_id=parameters.workspace_id, kinds=chunk, after=None)
                 page = await self.items_by_kinds(chunk_parameters, QueryOptions(cursor=chunk_cursor, read_after_commit=pinned_head, consistency=options.consistency))
-                found = page.value.unwrap_found()
+                found = page.value
+                if not isinstance(found, ItemsByKindsFound):
+                    raise ValueError("expected ItemsByKinds outcome found")
                 merged.extend(found.items)
                 latest_page = page
                 if page.application_head > highest_head:

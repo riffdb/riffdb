@@ -506,7 +506,7 @@ class AdapterBulkConformanceClient:
             command_name="CreateDocumentGraphs", plan_hash=CREATE_DOCUMENT_GRAPHS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CreateDocumentGraphsOutcome]] = {
             "DocumentAlreadyExists": CreateDocumentGraphsDocumentAlreadyExists,
             "DocumentGraphsCreated": CreateDocumentGraphsDocumentGraphsCreated,
             "RevisionAlreadyExists": CreateDocumentGraphsRevisionAlreadyExists,
@@ -533,7 +533,7 @@ class AdapterBulkConformanceClient:
             command_name="CreatePipelinesWithSteps", plan_hash=CREATE_PIPELINES_WITH_STEPS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CreatePipelinesWithStepsOutcome]] = {
             "PipelinesCreated": CreatePipelinesWithStepsPipelinesCreated,
             "StepAlreadyExists": CreatePipelinesWithStepsStepAlreadyExists,
             "PipelineAlreadyExists": CreatePipelinesWithStepsPipelineAlreadyExists,
@@ -560,7 +560,7 @@ class AdapterBulkConformanceClient:
             command_name="CreateRestrictChildren", plan_hash=CREATE_RESTRICT_CHILDREN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CreateRestrictChildrenOutcome]] = {
             "ChildAlreadyExists": CreateRestrictChildrenChildAlreadyExists,
             "RestrictParentRequired": CreateRestrictChildrenRestrictParentRequired,
             "RestrictChildrenCreated": CreateRestrictChildrenRestrictChildrenCreated,
@@ -587,7 +587,7 @@ class AdapterBulkConformanceClient:
             command_name="CreateRestrictParents", plan_hash=CREATE_RESTRICT_PARENTS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CreateRestrictParentsOutcome]] = {
             "ParentAlreadyExists": CreateRestrictParentsParentAlreadyExists,
             "RestrictParentsCreated": CreateRestrictParentsRestrictParentsCreated,
         }
@@ -613,7 +613,7 @@ class AdapterBulkConformanceClient:
             command_name="DeleteRestrictParents", plan_hash=DELETE_RESTRICT_PARENTS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[DeleteRestrictParentsOutcome]] = {
             "ParentMissing": DeleteRestrictParentsParentMissing,
             "ParentReferenced": DeleteRestrictParentsParentReferenced,
             "RestrictParentsDeleted": DeleteRestrictParentsRestrictParentsDeleted,
@@ -646,7 +646,7 @@ class AdapterBulkConformanceClient:
             command_name="LogMetrics", plan_hash=LOG_METRICS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[LogMetricsOutcome]] = {
             "MetricsLogged": LogMetricsMetricsLogged,
             "MetricAlreadyExists": LogMetricsMetricAlreadyExists,
         }
@@ -687,7 +687,7 @@ class AdapterBulkConformanceClient:
             command_name="WritePolicyMutations", plan_hash=WRITE_POLICY_MUTATIONS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[WritePolicyMutationsOutcome]] = {
             "PolicyMutationExists": WritePolicyMutationsPolicyMutationExists,
             "PolicyMutationsWritten": WritePolicyMutationsPolicyMutationsWritten,
         }
@@ -722,7 +722,7 @@ class AdapterBulkConformanceClient:
             command_name="WriteTuples", plan_hash=WRITE_TUPLES_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[WriteTuplesOutcome]] = {
             "TuplesWritten": WriteTuplesTuplesWritten,
             "TupleAlreadyExists": WriteTuplesTupleAlreadyExists,
         }
@@ -787,7 +787,7 @@ class AsyncAdapterBulkConformanceClient:
             command_name="CreateDocumentGraphs", plan_hash=CREATE_DOCUMENT_GRAPHS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CreateDocumentGraphsOutcome]] = {
             "DocumentAlreadyExists": CreateDocumentGraphsDocumentAlreadyExists,
             "DocumentGraphsCreated": CreateDocumentGraphsDocumentGraphsCreated,
             "RevisionAlreadyExists": CreateDocumentGraphsRevisionAlreadyExists,
@@ -814,7 +814,7 @@ class AsyncAdapterBulkConformanceClient:
             command_name="CreatePipelinesWithSteps", plan_hash=CREATE_PIPELINES_WITH_STEPS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CreatePipelinesWithStepsOutcome]] = {
             "PipelinesCreated": CreatePipelinesWithStepsPipelinesCreated,
             "StepAlreadyExists": CreatePipelinesWithStepsStepAlreadyExists,
             "PipelineAlreadyExists": CreatePipelinesWithStepsPipelineAlreadyExists,
@@ -841,7 +841,7 @@ class AsyncAdapterBulkConformanceClient:
             command_name="CreateRestrictChildren", plan_hash=CREATE_RESTRICT_CHILDREN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CreateRestrictChildrenOutcome]] = {
             "ChildAlreadyExists": CreateRestrictChildrenChildAlreadyExists,
             "RestrictParentRequired": CreateRestrictChildrenRestrictParentRequired,
             "RestrictChildrenCreated": CreateRestrictChildrenRestrictChildrenCreated,
@@ -868,7 +868,7 @@ class AsyncAdapterBulkConformanceClient:
             command_name="CreateRestrictParents", plan_hash=CREATE_RESTRICT_PARENTS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CreateRestrictParentsOutcome]] = {
             "ParentAlreadyExists": CreateRestrictParentsParentAlreadyExists,
             "RestrictParentsCreated": CreateRestrictParentsRestrictParentsCreated,
         }
@@ -894,7 +894,7 @@ class AsyncAdapterBulkConformanceClient:
             command_name="DeleteRestrictParents", plan_hash=DELETE_RESTRICT_PARENTS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[DeleteRestrictParentsOutcome]] = {
             "ParentMissing": DeleteRestrictParentsParentMissing,
             "ParentReferenced": DeleteRestrictParentsParentReferenced,
             "RestrictParentsDeleted": DeleteRestrictParentsRestrictParentsDeleted,
@@ -927,7 +927,7 @@ class AsyncAdapterBulkConformanceClient:
             command_name="LogMetrics", plan_hash=LOG_METRICS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[LogMetricsOutcome]] = {
             "MetricsLogged": LogMetricsMetricsLogged,
             "MetricAlreadyExists": LogMetricsMetricAlreadyExists,
         }
@@ -968,7 +968,7 @@ class AsyncAdapterBulkConformanceClient:
             command_name="WritePolicyMutations", plan_hash=WRITE_POLICY_MUTATIONS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[WritePolicyMutationsOutcome]] = {
             "PolicyMutationExists": WritePolicyMutationsPolicyMutationExists,
             "PolicyMutationsWritten": WritePolicyMutationsPolicyMutationsWritten,
         }
@@ -1003,7 +1003,7 @@ class AsyncAdapterBulkConformanceClient:
             command_name="WriteTuples", plan_hash=WRITE_TUPLES_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[WriteTuplesOutcome]] = {
             "TuplesWritten": WriteTuplesTuplesWritten,
             "TupleAlreadyExists": WriteTuplesTupleAlreadyExists,
         }

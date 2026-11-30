@@ -542,7 +542,7 @@ class MlflowSchedulerClient:
             command_name="ClaimRun", plan_hash=CLAIM_RUN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[ClaimRunOutcome]] = {
             "ClaimStale": ClaimRunClaimStale,
             "RunClaimed": ClaimRunRunClaimed,
             "RunMissing": ClaimRunRunMissing,
@@ -573,7 +573,7 @@ class MlflowSchedulerClient:
             command_name="CompleteRun", plan_hash=COMPLETE_RUN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CompleteRunOutcome]] = {
             "FenceStale": CompleteRunFenceStale,
             "RunMissing": CompleteRunRunMissing,
             "FenceExpired": CompleteRunFenceExpired,
@@ -605,7 +605,7 @@ class MlflowSchedulerClient:
             command_name="ReleaseRun", plan_hash=RELEASE_RUN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[ReleaseRunOutcome]] = {
             "RunMissing": ReleaseRunRunMissing,
             "RunReleased": ReleaseRunRunReleased,
             "ReleaseStale": ReleaseRunReleaseStale,
@@ -673,7 +673,7 @@ class AsyncMlflowSchedulerClient:
             command_name="ClaimRun", plan_hash=CLAIM_RUN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[ClaimRunOutcome]] = {
             "ClaimStale": ClaimRunClaimStale,
             "RunClaimed": ClaimRunRunClaimed,
             "RunMissing": ClaimRunRunMissing,
@@ -704,7 +704,7 @@ class AsyncMlflowSchedulerClient:
             command_name="CompleteRun", plan_hash=COMPLETE_RUN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CompleteRunOutcome]] = {
             "FenceStale": CompleteRunFenceStale,
             "RunMissing": CompleteRunRunMissing,
             "FenceExpired": CompleteRunFenceExpired,
@@ -736,7 +736,7 @@ class AsyncMlflowSchedulerClient:
             command_name="ReleaseRun", plan_hash=RELEASE_RUN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[ReleaseRunOutcome]] = {
             "RunMissing": ReleaseRunRunMissing,
             "RunReleased": ReleaseRunRunReleased,
             "ReleaseStale": ReleaseRunReleaseStale,

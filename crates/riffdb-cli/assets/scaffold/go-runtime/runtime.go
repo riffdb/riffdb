@@ -1853,6 +1853,31 @@ func validateOperation(operation Operation, input map[string]Value) error {
 	}
 	return nil
 }
+
+// canonicalUUIDText reports whether text is the only application uuid text
+// form: 36 lowercase hexadecimal characters in the 8-4-4-4-12 grouping. Any
+// 128-bit value is accepted; version and variant bits are not checked
+// (ADR-0411).
+func canonicalUUIDText(text string) bool {
+	if len(text) != 36 {
+		return false
+	}
+	for index := 0; index < len(text); index++ {
+		character := text[index]
+		switch index {
+		case 8, 13, 18, 23:
+			if character != '-' {
+				return false
+			}
+		default:
+			if (character < '0' || character > '9') && (character < 'a' || character > 'f') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func validateValue(value Value, depth int) error {
 	return validateValueWithListBound(value, depth, maxCollection)
 }
@@ -1886,7 +1911,12 @@ func validateValueWithListBound(value Value, depth int, maxListItems int) error 
 		if _, err := strconv.ParseUint(text, 10, 64); err != nil {
 			return errors.New("invalid value")
 		}
-	case "string", "uuid", "enum", "bytes", "date":
+	case "uuid":
+		text, ok := value.Value.(string)
+		if !ok || !canonicalUUIDText(text) {
+			return errors.New("invalid value")
+		}
+	case "string", "enum", "bytes", "date":
 		text, ok := value.Value.(string)
 		if !ok || !utf8.ValidString(text) {
 			return errors.New("invalid value")

@@ -542,7 +542,7 @@ class WoodpeckerSchedulerClient:
             command_name="ClaimPipeline", plan_hash=CLAIM_PIPELINE_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[ClaimPipelineOutcome]] = {
             "ClaimStale": ClaimPipelineClaimStale,
             "ClaimInvalid": ClaimPipelineClaimInvalid,
             "ClaimExhausted": ClaimPipelineClaimExhausted,
@@ -573,7 +573,7 @@ class WoodpeckerSchedulerClient:
             command_name="ReleasePipeline", plan_hash=RELEASE_PIPELINE_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[ReleasePipelineOutcome]] = {
             "ReleaseStale": ReleasePipelineReleaseStale,
             "ReleaseInvalid": ReleasePipelineReleaseInvalid,
             "PipelineMissing": ReleasePipelinePipelineMissing,
@@ -602,7 +602,7 @@ class WoodpeckerSchedulerClient:
             command_name="StartPipeline", plan_hash=START_PIPELINE_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[StartPipelineOutcome]] = {
             "FenceStale": StartPipelineFenceStale,
             "StartStale": StartPipelineStartStale,
             "FenceExpired": StartPipelineFenceExpired,
@@ -673,7 +673,7 @@ class AsyncWoodpeckerSchedulerClient:
             command_name="ClaimPipeline", plan_hash=CLAIM_PIPELINE_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[ClaimPipelineOutcome]] = {
             "ClaimStale": ClaimPipelineClaimStale,
             "ClaimInvalid": ClaimPipelineClaimInvalid,
             "ClaimExhausted": ClaimPipelineClaimExhausted,
@@ -704,7 +704,7 @@ class AsyncWoodpeckerSchedulerClient:
             command_name="ReleasePipeline", plan_hash=RELEASE_PIPELINE_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[ReleasePipelineOutcome]] = {
             "ReleaseStale": ReleasePipelineReleaseStale,
             "ReleaseInvalid": ReleasePipelineReleaseInvalid,
             "PipelineMissing": ReleasePipelinePipelineMissing,
@@ -733,7 +733,7 @@ class AsyncWoodpeckerSchedulerClient:
             command_name="StartPipeline", plan_hash=START_PIPELINE_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[StartPipelineOutcome]] = {
             "FenceStale": StartPipelineFenceStale,
             "StartStale": StartPipelineStartStale,
             "FenceExpired": StartPipelineFenceExpired,

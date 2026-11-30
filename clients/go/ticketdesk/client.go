@@ -5581,6 +5581,27 @@ func (client *Client) SwapMemberRolesBatch(ctx context.Context, inputs []SwapMem
 	return result, nil
 }
 
+func requiredString(fields map[string]riffdb.Value, name string) (string, error) {
+	value, err := requiredField(fields, name)
+	if err != nil {
+		return "", err
+	}
+	return riffdb.StringValue(value)
+}
+func requiredU64(fields map[string]riffdb.Value, name string) (uint64, error) {
+	value, err := requiredField(fields, name)
+	if err != nil {
+		return 0, err
+	}
+	return riffdb.U64Value(value)
+}
+func requiredU32(fields map[string]riffdb.Value, name string) (uint32, error) {
+	value, err := requiredU64(fields, name)
+	if err != nil || value > uint64(^uint32(0)) {
+		return 0, errors.New("invalid RiffDB driver u32")
+	}
+	return uint32(value), nil
+}
 func requiredField(fields map[string]riffdb.Value, name string) (riffdb.Value, error) {
 	value, ok := fields[name]
 	if !ok {

@@ -838,7 +838,7 @@ class AdapterRowPolicyConformanceClient:
             command_name="AttemptDocumentTransfer", plan_hash=ATTEMPT_DOCUMENT_TRANSFER_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[AttemptDocumentTransferOutcome]] = {
             "DocumentMissing": AttemptDocumentTransferDocumentMissing,
             "DocumentTransferred": AttemptDocumentTransferDocumentTransferred,
         }
@@ -859,7 +859,7 @@ class AdapterRowPolicyConformanceClient:
             command_name="ChangeDocumentAccess", plan_hash=CHANGE_DOCUMENT_ACCESS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[ChangeDocumentAccessOutcome]] = {
             "DocumentMissing": ChangeDocumentAccessDocumentMissing,
             "DocumentAccessChanged": ChangeDocumentAccessDocumentAccessChanged,
         }
@@ -880,7 +880,7 @@ class AdapterRowPolicyConformanceClient:
             command_name="CreateArtifact", plan_hash=CREATE_ARTIFACT_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CreateArtifactOutcome]] = {
             "ArtifactExists": CreateArtifactArtifactExists,
             "ArtifactCreated": CreateArtifactArtifactCreated,
         }
@@ -901,7 +901,7 @@ class AdapterRowPolicyConformanceClient:
             command_name="CreateDocument", plan_hash=CREATE_DOCUMENT_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CreateDocumentOutcome]] = {
             "DocumentExists": CreateDocumentDocumentExists,
             "DocumentCreated": CreateDocumentDocumentCreated,
         }
@@ -922,7 +922,7 @@ class AdapterRowPolicyConformanceClient:
             command_name="CreateExperiment", plan_hash=CREATE_EXPERIMENT_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CreateExperimentOutcome]] = {
             "ExperimentExists": CreateExperimentExperimentExists,
             "ExperimentCreated": CreateExperimentExperimentCreated,
         }
@@ -943,7 +943,7 @@ class AdapterRowPolicyConformanceClient:
             command_name="CreateRun", plan_hash=CREATE_RUN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CreateRunOutcome]] = {
             "RunExists": CreateRunRunExists,
             "RunCreated": CreateRunRunCreated,
         }
@@ -964,7 +964,7 @@ class AdapterRowPolicyConformanceClient:
             command_name="FinishRun", plan_hash=FINISH_RUN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[FinishRunOutcome]] = {
             "RunMissing": FinishRunRunMissing,
             "FinishStale": FinishRunFinishStale,
             "RunFinished": FinishRunRunFinished,
@@ -987,7 +987,7 @@ class AdapterRowPolicyConformanceClient:
             command_name="LogMetric", plan_hash=LOG_METRIC_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[LogMetricOutcome]] = {
             "MetricExists": LogMetricMetricExists,
             "MetricLogged": LogMetricMetricLogged,
         }
@@ -1167,7 +1167,7 @@ class AsyncAdapterRowPolicyConformanceClient:
             command_name="AttemptDocumentTransfer", plan_hash=ATTEMPT_DOCUMENT_TRANSFER_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[AttemptDocumentTransferOutcome]] = {
             "DocumentMissing": AttemptDocumentTransferDocumentMissing,
             "DocumentTransferred": AttemptDocumentTransferDocumentTransferred,
         }
@@ -1188,7 +1188,7 @@ class AsyncAdapterRowPolicyConformanceClient:
             command_name="ChangeDocumentAccess", plan_hash=CHANGE_DOCUMENT_ACCESS_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[ChangeDocumentAccessOutcome]] = {
             "DocumentMissing": ChangeDocumentAccessDocumentMissing,
             "DocumentAccessChanged": ChangeDocumentAccessDocumentAccessChanged,
         }
@@ -1209,7 +1209,7 @@ class AsyncAdapterRowPolicyConformanceClient:
             command_name="CreateArtifact", plan_hash=CREATE_ARTIFACT_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CreateArtifactOutcome]] = {
             "ArtifactExists": CreateArtifactArtifactExists,
             "ArtifactCreated": CreateArtifactArtifactCreated,
         }
@@ -1230,7 +1230,7 @@ class AsyncAdapterRowPolicyConformanceClient:
             command_name="CreateDocument", plan_hash=CREATE_DOCUMENT_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CreateDocumentOutcome]] = {
             "DocumentExists": CreateDocumentDocumentExists,
             "DocumentCreated": CreateDocumentDocumentCreated,
         }
@@ -1251,7 +1251,7 @@ class AsyncAdapterRowPolicyConformanceClient:
             command_name="CreateExperiment", plan_hash=CREATE_EXPERIMENT_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CreateExperimentOutcome]] = {
             "ExperimentExists": CreateExperimentExperimentExists,
             "ExperimentCreated": CreateExperimentExperimentCreated,
         }
@@ -1272,7 +1272,7 @@ class AsyncAdapterRowPolicyConformanceClient:
             command_name="CreateRun", plan_hash=CREATE_RUN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[CreateRunOutcome]] = {
             "RunExists": CreateRunRunExists,
             "RunCreated": CreateRunRunCreated,
         }
@@ -1293,7 +1293,7 @@ class AsyncAdapterRowPolicyConformanceClient:
             command_name="FinishRun", plan_hash=FINISH_RUN_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[FinishRunOutcome]] = {
             "RunMissing": FinishRunRunMissing,
             "FinishStale": FinishRunFinishStale,
             "RunFinished": FinishRunRunFinished,
@@ -1316,7 +1316,7 @@ class AsyncAdapterRowPolicyConformanceClient:
             command_name="LogMetric", plan_hash=LOG_METRIC_PLAN_HASH,
             input=encode_record(input), attempts=self._command_attempts,
         )
-        outcomes = {
+        outcomes: dict[str, type[LogMetricOutcome]] = {
             "MetricExists": LogMetricMetricExists,
             "MetricLogged": LogMetricMetricLogged,
         }
