@@ -2049,7 +2049,7 @@ messages
     2 history_incarnation optional uint64
     3 registry_digest optional bytes
   riffdb.storage.v1.StoredRecordRegistryV3.Pending fields=0
-  riffdb.storage.v1.StoredReplicationAdministrationV1 fields=12
+  riffdb.storage.v1.StoredReplicationAdministrationV1 fields=13
     1 administration_sequence optional uint64
     2 timestamp optional .riffdb.storage.v1.TimestampV1
     3 action optional .riffdb.storage.v1.StoredReplicationAdministrationV1.Action
@@ -2062,8 +2062,12 @@ messages
     10 after optional .riffdb.storage.v1.StoredReplicationSourceHoldV2
     11 explicit optional .riffdb.storage.v1.StoredReplicationAdministrationV1.Explicit oneof=origin
     12 configured_expiry optional .riffdb.storage.v1.StoredReplicationAdministrationV1.ConfiguredExpiry oneof=origin
+    13 control_plane optional .riffdb.storage.v1.StoredReplicationAdministrationV1.ControlPlane oneof=origin
   riffdb.storage.v1.StoredReplicationAdministrationV1.ConfiguredExpiry fields=1
     1 registration_administration_sequence optional uint64
+  riffdb.storage.v1.StoredReplicationAdministrationV1.ControlPlane fields=2
+    1 principal optional .riffdb.storage.v1.AuditPrincipalV1
+    2 designation_epoch optional uint64
   riffdb.storage.v1.StoredReplicationAdministrationV1.Explicit fields=3
     1 request_id optional bytes
     2 principal optional .riffdb.storage.v1.AuditPrincipalV1
