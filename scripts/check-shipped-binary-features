@@ -73,6 +73,7 @@ NOT_SHIPPED = {
     "scripts/agent-domain-evidence": "evidence harness build",
     "scripts/budget-safety-demo": "local demo",
     "scripts/check-archive-cli": "check harness build",
+    "scripts/check-generated-binding-matrix": "CLI build that generates the matrix bindings for a local compile check",
     "scripts/check-handbook-recipes": "check harness build",
     "scripts/check-shipped-binary-features": "this checker's own planted examples",
     "scripts/check-ticketdesk-lifecycle-preparation": "check harness build",
