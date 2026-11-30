@@ -443,6 +443,7 @@ record with no front matter.
 | [0408](0408-designation-ranks-by-epoch-and-sequence-and-each-configuration-counts-its-own-holders.md) | Designation Ranks By Epoch And Sequence And Each Configuration Counts Its Own Holders | Accepted | guarantee |
 | [0409](0409-generated-saga-facades-match-the-saga-client-runtime.md) | Generated Saga Facades Match the Saga Client Runtime | Accepted | surface |
 | [0410](0410-a-new-primary-registers-every-member-and-rebuilds-one-it-cannot-stream.md) | A New Primary Registers Every Member And Rebuilds One It Cannot Stream | Accepted | guarantee |
+| [0411](0411-generated-bindings-emit-every-helper-they-use-and-share-one-uuid-rule.md) | Generated Bindings Emit Every Helper They Use and Share One UUID Rule | Proposed | surface |
 <!-- adr-index:end -->
 
 The human architecture review on 2026-07-12 approved the direction represented

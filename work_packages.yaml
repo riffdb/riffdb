@@ -38957,7 +38957,7 @@ work_packages:
 - id: WP-973
   name: Campaign workload, saga example application, and TicketDesk additions
   tier: guarantee
-  depends_on: [WP-972, WP-1001, WP-1002]
+  depends_on: [WP-972, WP-1001, WP-1002, WP-1003]
   objective: Implement ADR-0385 decisions 6 and 7. Add the per-key append entity,
     the grouped projection, the over-bound projection, and the columnar view to
     a TicketDesk campaign application with a chain of successor contracts; add
@@ -42471,3 +42471,57 @@ work_packages:
       cannot read a v1-pinned instance. The amendment makes them by-identity operations answered
       with the instance's pinned identity; its package needs the v1-to-v2 boundary test in every
       binding.
+- id: WP-1003
+  name: Generated bindings emit every helper they use, build across a feature matrix, and share one UUID rule
+  tier: surface
+  depends_on: []
+  objective: After acceptance of ADR-0411, move helpers used under more than one feature
+    condition into each language's prelude, with a reasoned dead_code allowance in Rust
+    (decision 1); add the binding feature matrix and its check to check-sdk-runtimes
+    (decision 2); and drop the TypeScript runtime's UUID variant check (decision 3).
+  requirements: [GEN-004, GEN-005, DRV-007, DRV-008]
+  required_adrs: [ADR-0411, ADR-0409, ADR-0018, ADR-0022]
+  allowed_paths:
+  - work_packages.yaml
+  - adr/0411-generated-bindings-emit-every-helper-they-use-and-share-one-uuid-rule.md
+  - templates/generators/**
+  - crates/riffdb-query-module/src/template_generation.rs
+  - crates/riffdb-query-module/src/generation.rs
+  - clients/typescript/runtime/src/**
+  - fixtures/generated-binding-matrix/**
+  - scripts/check-generated-binding-matrix
+  - scripts/check-sdk-runtimes
+  - scripts/driver-conformance
+  - scripts/driver_conformance_surfaces.py
+  - fixtures/driver/conformance-app/**
+  - tests/driver_conformance_remote_client.rs
+  - fixtures/**/generated/**
+  - examples/**/generated/**
+  - examples/ticketdesk/web/src/generated/**
+  - examples/app-baseline/typescript/src/**
+  - clients/typescript/ticketdesk/**
+  - clients/go/ticketdesk/**
+  - fixtures/query-modules/**
+  - fixtures/vector-exit/**
+  - fixtures/announcement-readiness/**
+  - docs/reference/VALUES.md
+  - docs/sdks/**
+  - release/RELEASE_NOTES.md
+  deliverables:
+  - A public-boundary check, written first and run RED on main, that generates the Go binding for a vector-inspection application with no event stream or live query and fails with undefined requiredU64.
+  - Go requiredString, requiredU64 and requiredU32 in the prelude; Rust prelude items carry a reasoned dead_code allowance so generated Rust builds under -D warnings.
+  - The fixtures/generated-binding-matrix corpus (no optional feature, each feature alone with what it implies, all features) and scripts/check-generated-binding-matrix with --self-test, run by check-sdk-runtimes, failing when the generation model's feature keys differ from the corpus rows.
+  - The TypeScript runtime UUID pattern without the variant check on input and decode, with a unit test, and conformance cells showing the nil UUID, the all-ones UUID and a variant-0 UUID round-trip in four languages while uppercase, braced and unhyphenated text return one invalid-input class.
+  - Regenerated checked-in bindings and the VALUES handbook page stating the UUID rule.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1003
+  - ./scripts/check-sdk-runtimes
+  - ./scripts/check-generated
+  - ./scripts/ci-all
+  exit_gate: check-sdk-runtimes builds or type-checks the Rust, Go, TypeScript and Python
+    bindings of every feature-matrix application, Rust under -D warnings, and the four
+    driver conformance runners agree on every UUID cell.
+  standing_design_tests:
+    interface_safety: No generated binding fails to build for any feature combination, and no binding refuses or accepts an application uuid value another binding treats differently.
+    scale: A few prelude functions per binding; nine small matrix applications compiled once per language.
+  human_review_triggers: *id001
