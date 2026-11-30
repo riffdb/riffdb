@@ -148,6 +148,13 @@ pub struct FollowerReceiver {
     /// acknowledged once received (ADR-0387 decision 6a).
     vote: Option<Arc<riffdb_commit::ControlVoteCell>>,
     attachment: Option<Manifest>,
+    /// The last receive ended a stream that could not carry its owed
+    /// acknowledgement, so the reopen that acknowledges is owed now.
+    reopen_to_acknowledge: bool,
+    /// A prompt reopen was taken and no acknowledgement has travelled on a
+    /// stream since: a repeat is paced, so a source with no acknowledgement
+    /// half cannot make the worker spin.
+    reopened_promptly: bool,
     projection: Option<FollowerProjectionTail>,
     reads: reads::Publication,
     startup: Option<crate::startup::FollowerStartupEvidence>,
@@ -259,6 +266,8 @@ impl FollowerReceiver {
             hold_id,
             vote: None,
             attachment,
+            reopen_to_acknowledge: false,
+            reopened_promptly: false,
             projection: Some(FollowerProjectionTail::default()),
             reads: reads::Publication::new(),
         }
@@ -335,6 +344,18 @@ impl FollowerReceiver {
 
     pub(crate) fn has_pending_cutover(&self) -> bool {
         self.pending_cutover.is_some()
+    }
+
+    /// Whether the receive that just ended owes an acknowledging reopen now
+    /// (ADR-0413 decision 3: within the 20 ms bound, not the retry pacing).
+    /// Granted once until an acknowledgement travels on a stream again, so a
+    /// source that never carries acknowledgements is paced like any other.
+    pub(crate) fn take_prompt_reopen(&mut self) -> bool {
+        if !std::mem::take(&mut self.reopen_to_acknowledge) || self.reopened_promptly {
+            return false;
+        }
+        self.reopened_promptly = true;
+        true
     }
 
     /// Transfers the matching startup proof once, with a live read publication.
@@ -602,7 +623,8 @@ impl FollowerReceiver {
                 // A stream that cannot carry the owed acknowledgement (a
                 // tail-only stream, or one opened before an epoch step this
                 // follower applied since) ends once the vote admits it; the
-                // next open acknowledges the durable position.
+                // next open acknowledges the durable position, unpaced once.
+                self.reopen_to_acknowledge = true;
                 self.owner = Some(owner);
                 publication_attempt.complete();
                 return Ok(None);
@@ -897,6 +919,7 @@ impl FollowerReceiver {
             Some(Ok(Ok(()))) => {
                 stream.owed = None;
                 stream.frames = 0;
+                self.reopened_promptly = false;
                 Ok(())
             }
             Some(Ok(Err(error))) => Err(error),

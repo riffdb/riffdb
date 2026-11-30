@@ -41,6 +41,12 @@ struct ReplyPeer<'a> {
 }
 struct Eof;
 impl ReplicationItemSource for Eof {
+    fn take_acknowledgements(
+        &mut self,
+    ) -> Option<Box<dyn riffdb_service::ReplicationAcknowledgementSink>> {
+        None
+    }
+
     fn next_item(&mut self) -> ReplicationFuture<'_, Option<ReplicationItem>> {
         Box::pin(async { Ok(None) })
     }

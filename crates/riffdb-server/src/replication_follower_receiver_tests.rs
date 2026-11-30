@@ -286,6 +286,12 @@ impl Drop for WithheldStream {
     }
 }
 impl ReplicationItemSource for WithheldStream {
+    fn take_acknowledgements(
+        &mut self,
+    ) -> Option<Box<dyn riffdb_service::ReplicationAcknowledgementSink>> {
+        self._source.take_acknowledgements()
+    }
+
     fn next_item(&mut self) -> ReplicationFuture<'_, Option<ReplicationItem>> {
         Box::pin(async move {
             self.entered.notify_one();
@@ -393,6 +399,12 @@ struct ItemStream {
     item: Option<ReplicationItem>,
 }
 impl ReplicationItemSource for ItemStream {
+    fn take_acknowledgements(
+        &mut self,
+    ) -> Option<Box<dyn riffdb_service::ReplicationAcknowledgementSink>> {
+        None
+    }
+
     fn next_item(&mut self) -> ReplicationFuture<'_, Option<ReplicationItem>> {
         Box::pin(async move { Ok(self.item.take()) })
     }
@@ -901,6 +913,12 @@ async fn a_control_plane_follower_behind_a_step_reconnects_and_only_a_foreign_li
 /// the follower after the open succeeded.
 struct RefusedStream(riffdb_service::ReplicationStreamErrorV3);
 impl ReplicationItemSource for RefusedStream {
+    fn take_acknowledgements(
+        &mut self,
+    ) -> Option<Box<dyn riffdb_service::ReplicationAcknowledgementSink>> {
+        None
+    }
+
     fn next_item(&mut self) -> ReplicationFuture<'_, Option<ReplicationItem>> {
         let refusal = self.0;
         Box::pin(async move { Err(Failure::Source(refusal)) })

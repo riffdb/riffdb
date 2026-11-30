@@ -144,6 +144,12 @@ struct PendingReceiveStream {
     receiving: Arc<tokio::sync::Notify>,
 }
 impl ReplicationItemSource for PendingReceiveStream {
+    fn take_acknowledgements(
+        &mut self,
+    ) -> Option<Box<dyn riffdb_service::ReplicationAcknowledgementSink>> {
+        None
+    }
+
     fn next_item(&mut self) -> ReplicationFuture<'_, Option<ReplicationItem>> {
         Box::pin(async move {
             self.receiving.notify_one();

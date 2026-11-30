@@ -186,7 +186,9 @@ quorum is back.
   first request is the `StreamChangelogRequest` open; each later request is a
   `ReplicationAcknowledgement` naming one point. The primary applies at most
   one at a time and coalesces the rest into the latest, checks the replication
-  permission again before each, and accepts them only on `Follower` and
+  permission again before each (a revoked capability closes the stream with
+  `AuthorizationDenied`; a node that no longer admits replication closes it
+  with `Unavailable`), and accepts them only on `Follower` and
   `Attach` streams. An acknowledgement on a tail, bootstrap or fence-evidence
   stream, or of a point the open's checks refuse (foreign lineage, stale
   epoch, unknown position), closes the stream with that typed refusal.

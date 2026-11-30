@@ -240,6 +240,12 @@ struct Frames {
 }
 
 impl ReplicationItemSource for Frames {
+    fn take_acknowledgements(
+        &mut self,
+    ) -> Option<Box<dyn riffdb_service::ReplicationAcknowledgementSink>> {
+        None
+    }
+
     fn next_item(&mut self) -> ReplicationFuture<'_, Option<ReplicationItem>> {
         self.reads.fetch_add(1, Ordering::AcqRel);
         Box::pin(async move {

@@ -287,6 +287,13 @@ struct FenceItems {
     _permit: Arc<OwnedSemaphorePermit>,
 }
 impl ReplicationItemSource for FenceItems {
+    fn take_acknowledgements(
+        &mut self,
+    ) -> Option<Box<dyn riffdb_service::ReplicationAcknowledgementSink>> {
+        // No acknowledgement half: this stream never carries one.
+        None
+    }
+
     fn next_item(&mut self) -> ReplicationFuture<'_, Option<riffdb_service::ReplicationItem>> {
         Box::pin(async move {
             let Some(evidence) = self.evidence.take() else {

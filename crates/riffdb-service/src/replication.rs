@@ -176,10 +176,9 @@ pub trait ReplicationItemSource: Send {
     /// Takes this stream's acknowledgement half (ADR-0413 decision 2). Only a
     /// stream opened on the `Follower` or `Attach` phase has one, and it can
     /// acknowledge only the hold and lineage the stream opened with. `None`
-    /// means acknowledgements cannot be carried on this stream.
-    fn take_acknowledgements(&mut self) -> Option<Box<dyn ReplicationAcknowledgementSink>> {
-        None
-    }
+    /// means acknowledgements cannot be carried on this stream. Required, so
+    /// that a wrapper cannot silently drop its inner stream's half.
+    fn take_acknowledgements(&mut self) -> Option<Box<dyn ReplicationAcknowledgementSink>>;
 }
 
 /// The follower-to-source half of one open stream (ADR-0413 decision 2).

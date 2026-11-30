@@ -153,6 +153,13 @@ impl BootstrapItems {
     }
 }
 impl ReplicationItemSource for BootstrapItems {
+    fn take_acknowledgements(
+        &mut self,
+    ) -> Option<Box<dyn riffdb_service::ReplicationAcknowledgementSink>> {
+        // No acknowledgement half: this stream never carries one.
+        None
+    }
+
     fn next_item(&mut self) -> ReplicationFuture<'_, Option<ReplicationItem>> {
         Box::pin(async move {
             // Move the sole artifact owner out before any wait; failure or

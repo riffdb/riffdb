@@ -129,6 +129,12 @@ impl Drop for ScriptedStream {
     }
 }
 impl ReplicationItemSource for ScriptedStream {
+    fn take_acknowledgements(
+        &mut self,
+    ) -> Option<Box<dyn riffdb_service::ReplicationAcknowledgementSink>> {
+        None
+    }
+
     fn next_item(&mut self) -> ReplicationFuture<'_, Option<Item>> {
         Box::pin(async move {
             if let Some(item) = self.items.pop_front() {

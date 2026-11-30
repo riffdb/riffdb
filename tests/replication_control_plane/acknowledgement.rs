@@ -22,12 +22,26 @@ async fn abandon_absent_saga(
     Result<v1::AbandonSagaResponse, riffdb_client_rust::ClientError>,
     Duration,
 ) {
+    abandon_absent_saga_as(fixture, admin, seed, fresh_request_id()).await
+}
+
+/// As `abandon_absent_saga`, under one request identity, so a repeat is an
+/// idempotent replay that commits nothing.
+async fn abandon_absent_saga_as(
+    fixture: &support::Fixture,
+    admin: &riffdb_client_rust::CallMetadata,
+    seed: u8,
+    request_id: Vec<u8>,
+) -> (
+    Result<v1::AbandonSagaResponse, riffdb_client_rust::ClientError>,
+    Duration,
+) {
     let mut client = fixture.client("primary").await;
     let started = Instant::now();
     let result = client
         .abandon_saga(
             v1::AbandonSagaRequest {
-                request_id: fresh_request_id(),
+                request_id,
                 saga_id: [
                     0x01, 0x8f, 0, 0, 0, 0, 0x70, seed, 0x80, 0, 0, 0, 0, 0, 0, seed,
                 ]
@@ -70,19 +84,6 @@ async fn assert_audit_only_answers_released(
             "{setting}: audit-only answer {attempt} took {elapsed:?}"
         );
     }
-}
-
-/// The primary's changelog tail sequence, read from its closed store.
-fn primary_tail(fixture: &support::Fixture) -> u64 {
-    open_primary(&fixture.database("primary"))
-        .published_changelog_snapshot_v3()
-        .unwrap()
-        .authoritative_state_v3()
-        .unwrap()
-        .history()
-        .tail()
-        .sequence()
-        .get()
 }
 
 /// The primary's `StreamChangelog` service-audit phases, in audit order,
@@ -193,23 +194,204 @@ async fn sixty_four_acknowledgements_travel_on_one_stream_and_the_tail_rests() {
     );
 
     // At rest: the follower reopens at its acknowledged position and stays
-    // connected; the observation window only bounds the test.
-    let at_rest = primary_tail(&fixture);
+    // connected. A tail reader on the primary observes the live tail. Once it
+    // has seen the hold receipt recording the follower's acknowledgement of a
+    // probe, the tail is sampled twice, a rest window apart, and must not move.
+    let history = primary_history(&fixture);
     let mut primary = fixture.start("primary", None);
     let mut follower = fixture.start("follower", Some("follower"));
+    let (seen, mut hold_seen) = observe_tail(&fixture, &replication, history).await;
     await_quorum_acknowledged_probe(&fixture, &application, 0x5c, deadline).await;
+    let first = tokio::time::timeout(GROUP_TIMEOUT, async {
+        loop {
+            hold_seen.changed().await.unwrap();
+            if let Some(sequence) = *hold_seen.borrow_and_update() {
+                return sequence;
+            }
+        }
+    })
+    .await
+    .expect("the follower's acknowledgement is recorded as a hold receipt");
+    // The rest window is what is observed, not a synchronization.
     tokio::time::sleep(Duration::from_secs(2)).await;
+    let second = seen.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(first, second, "the tail moved at rest");
     stop(&mut follower);
     stop(&mut primary);
-    let rested = primary_tail(&fixture);
-    // One application write, its audit and its acknowledgement's hold
-    // receipt, plus the restart's own bounded receipts; a loop of
-    // acknowledgements would add one receipt per 20 ms window.
-    assert!(
-        rested - at_rest <= 16,
-        "the tail moved by {} at rest",
-        rested - at_rest
+}
+
+/// The primary's changelog history, read from its closed store.
+fn primary_history(fixture: &support::Fixture) -> riffdb_storage_api::ChangelogHistoryStateV3 {
+    open_primary(&fixture.database("primary"))
+        .published_changelog_snapshot_v3()
+        .unwrap()
+        .authoritative_state_v3()
+        .unwrap()
+        .history()
+}
+
+/// Tails the running primary from `history`'s tail with the replication
+/// credential. Returns the last sequence seen and, once a frame of pure
+/// hold receipts ends the tail after an application frontier advance, that
+/// frame's sequence (`None` while any other frame ends it).
+async fn observe_tail(
+    fixture: &support::Fixture,
+    token: &str,
+    history: riffdb_storage_api::ChangelogHistoryStateV3,
+) -> (
+    std::sync::Arc<std::sync::atomic::AtomicU64>,
+    tokio::sync::watch::Receiver<Option<u64>>,
+) {
+    use riffdb_storage_api::{ChangelogAttributionV3, ChangelogFrameV3};
+    let frontier = |value: Option<u64>| {
+        Some(v1::FrontierPosition {
+            position: Some(match value {
+                Some(value) => v1::frontier_position::Position::AppliedThrough(value),
+                None => v1::frontier_position::Position::BeforeFirst(v1::Unit {}),
+            }),
+        })
+    };
+    let lineage = history.lineage();
+    let after = history.tail();
+    let mut request = tonic::Request::new(v1::StreamChangelogRequest {
+        request_id: fresh_request_id(),
+        database_id: lineage.database_id().as_bytes().to_vec(),
+        history_incarnation: lineage.history_incarnation(),
+        leadership_epoch: lineage.leadership_epoch().get(),
+        readable_format: ChangelogFrameV3::IDENTITY.into(),
+        catalog_digest: lineage.catalog_digest().to_vec(),
+        after: Some(v1::ReplicationPosition {
+            transaction_sequence: after.sequence().get(),
+            history_hash: after.history_hash().to_vec(),
+            application_frontier: frontier(after.frontier().application().map(|v| v.get())),
+            administration_frontier: frontier(after.frontier().administration().map(|v| v.get())),
+        }),
+        maximum_frame_bytes: riffdb_storage_api::MAX_CHANGELOG_FRAME_BYTES as u64,
+        maximum_transitions: riffdb_storage_api::MAX_STAGED_COMMANDS as u64,
+        ..Default::default()
+    });
+    let mut credential: tonic::metadata::MetadataValue<_> =
+        format!("Bearer {token}").parse().unwrap();
+    credential.set_sensitive(true);
+    request.metadata_mut().insert("authorization", credential);
+    let mut stream =
+        riffdb_api_grpc::generated::replication_service_client::ReplicationServiceClient::new(
+            fixture.channel("primary").await,
+        )
+        .max_decoding_message_size(riffdb_storage_api::MAX_CHANGELOG_FRAME_BYTES + 1024)
+        .stream_changelog(riffdb_proto::replication_open_only(request))
+        .await
+        .unwrap()
+        .into_inner();
+    let seen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(after.sequence().get()));
+    let (hold, hold_seen) = tokio::sync::watch::channel(None);
+    let recorded = std::sync::Arc::clone(&seen);
+    tokio::spawn(async move {
+        let mut application = after.frontier().application().map(|v| v.get());
+        let mut advanced = false;
+        while let Ok(Some(message)) = stream.message().await {
+            let Some(v1::stream_changelog_response::Item::Frame(bytes)) = message.item else {
+                break;
+            };
+            let frame = ChangelogFrameV3::decode(&bytes).unwrap();
+            let last = frame.receipts().last().unwrap().binding();
+            recorded.store(last.sequence.get(), std::sync::atomic::Ordering::SeqCst);
+            let covered = last.covered_frontier.application().map(|v| v.get());
+            advanced |= covered != application;
+            application = covered;
+            if advanced
+                && frame
+                    .receipts()
+                    .iter()
+                    .all(|r| r.attribution() == ChangelogAttributionV3::ReplicationSourceHold)
+            {
+                hold.send_replace(Some(last.sequence.get()));
+            } else {
+                hold.send_replace(None);
+            }
+        }
+    });
+    (seen, hold_seen)
+}
+
+/// ADR-0413 decision 1 at the boundary: when the only receipts after the last
+/// acknowledgement are standalone service-audit rows (here a denied call's),
+/// an answer that commits nothing (an idempotent replay) is released only if
+/// the follower acknowledges those audit-only frames.
+// req: REP-003, REP-006
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replay_after_only_audit_receipts_is_released() {
+    let fixture = Fixture::new();
+    let deadline = Instant::now() + GROUP_TIMEOUT;
+    let mut primary = fixture.start("primary", None);
+    stop(&mut primary);
+    let (lineage, admin, _) = seed_primary(&fixture.database("primary"));
+    primary = fixture.start("primary", None);
+    let mut client = fixture.client("primary").await;
+    let replication = create_replication_capability(&mut client, &admin).await;
+    workload::deploy(&mut client, &admin).await;
+    register_hold(&mut client, &admin, lineage, VOTER, 4096).await;
+    let application = riffdb_client_rust::CallMetadata::authenticated(
+        riffdb_client_rust::BearerCredential::new(
+            &workload::authority_token_with_seed(&mut client, &admin, 41).await,
+        )
+        .unwrap(),
     );
+    fixture.configure_source_with_hold(
+        "follower",
+        lineage,
+        &replication,
+        &fixture.endpoint("primary"),
+        &hex(&VOTER),
+    );
+    drop(client);
+    stop(&mut primary);
+    append_replication(
+        &fixture,
+        "primary",
+        "commit_acknowledgement = \"quorum\"\nquorum_ack_followers = 1\nquorum_ack_timeout_ms = 2000\n",
+    );
+    let mut primary = fixture.start("primary", None);
+    let mut follower = fixture.start("follower", Some("follower"));
+    await_quorum_acknowledged_write(&fixture, &application, deadline).await;
+    let replicator = riffdb_client_rust::CallMetadata::authenticated(
+        riffdb_client_rust::BearerCredential::new(&replication).unwrap(),
+    );
+    for attempt in 0..3u8 {
+        let request_id = fresh_request_id();
+        // The answer itself, released once its frame is acknowledged.
+        let (first, _) =
+            abandon_absent_saga_as(&fixture, &admin, 0x90 + attempt, request_id.clone()).await;
+        let first = first.unwrap();
+        // A denied call: its audit row is the only receipt that follows.
+        let denied = fixture
+            .client("primary")
+            .await
+            .revoke_capability(
+                v1::RevokeCapabilityRequest {
+                    request_id: fresh_request_id(),
+                    capability_id: capability_id(1).as_bytes().to_vec(),
+                    reason: v1::RevocationReason::Requested as i32,
+                },
+                &replicator,
+            )
+            .await;
+        assert!(denied.is_err(), "the replication principal may not revoke");
+        // The replay commits nothing; the tail it waits on is audit only.
+        let (replay, elapsed) =
+            abandon_absent_saga_as(&fixture, &admin, 0x90 + attempt, request_id.clone()).await;
+        assert_eq!(
+            replay.as_ref().ok(),
+            Some(&first),
+            "replay {attempt} after an audit-only tail: {replay:?} after {elapsed:?}"
+        );
+        assert!(
+            elapsed < QUORUM_TIMEOUT,
+            "replay {attempt} took {elapsed:?}"
+        );
+    }
+    stop(&mut follower);
+    stop(&mut primary);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

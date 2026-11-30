@@ -140,7 +140,9 @@ async fn run(
                 retry = initial_retry;
                 refused_behind_a_step = 0;
                 receiver.report_source_stall(false);
-                if receiver.has_pending_cutover() {
+                // An end that owes an acknowledging reopen reopens now: the
+                // acknowledgement is bounded by 20 ms, not by retry pacing.
+                if receiver.has_pending_cutover() || receiver.take_prompt_reopen() {
                     continue;
                 }
             }

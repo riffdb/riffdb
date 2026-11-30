@@ -88,6 +88,15 @@ impl ReplicationService for GrpcApplication {
             tokio::spawn(apply_acknowledgements(
                 inbound,
                 subscription.take_acknowledgements(),
+                {
+                    let lifecycle = Arc::clone(&lifecycle);
+                    let service = Arc::clone(&service);
+                    move || {
+                        lifecycle
+                            .admit_replication()
+                            .is_some_and(|current| Arc::ptr_eq(&current, &service))
+                    }
+                },
                 refused,
             ))
             .abort_handle(),
@@ -202,10 +211,13 @@ type AcknowledgementTurn = Pin<
 /// next turn applies (ADR-0413 decision 2). A client that half-closes only
 /// stops acknowledging. Any refusal is sent once and ends this task. A
 /// stream with no acknowledgement half (a bootstrap or fence-evidence
-/// stream) refuses any acknowledgement as an invalid position.
+/// stream) refuses any acknowledgement as an invalid position. Each turn is
+/// admitted as an acknowledging open is: once the lifecycle no longer admits
+/// this replication service, the stream closes `Unavailable`.
 async fn apply_acknowledgements(
     mut inbound: tonic::Streaming<v1::ReplicationStreamRequest>,
     half: Option<riffdb_service::ReplicationAcknowledgements>,
+    admitted: impl Fn() -> bool + Send + 'static,
     refused: tokio::sync::oneshot::Sender<ReplicationFailure>,
 ) {
     let accepts = half.is_some();
@@ -218,6 +230,10 @@ async fn apply_acknowledgements(
             let _ = refused.send(ReplicationFailure::Source(
                 ReplicationStreamErrorV3::InvalidPosition,
             ));
+            return;
+        }
+        if turn.is_none() && pending.is_some() && !admitted() {
+            let _ = refused.send(ReplicationFailure::Unavailable);
             return;
         }
         if turn.is_none()

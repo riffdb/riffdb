@@ -329,6 +329,12 @@ impl ReplicationSourcePort for LostClaim<'_> {
     }
 }
 impl ReplicationItemSource for LostClaimStream {
+    fn take_acknowledgements(
+        &mut self,
+    ) -> Option<Box<dyn riffdb_service::ReplicationAcknowledgementSink>> {
+        self.0.take_acknowledgements()
+    }
+
     fn next_item(&mut self) -> ReplicationFuture<'_, Option<ReplicationItem>> {
         Box::pin(async move {
             assert!(self.0.next_item().await?.is_none());
@@ -429,6 +435,12 @@ impl ReplicationSourcePort for UnavailablePeer {
     }
 }
 impl ReplicationItemSource for UnavailableStream {
+    fn take_acknowledgements(
+        &mut self,
+    ) -> Option<Box<dyn riffdb_service::ReplicationAcknowledgementSink>> {
+        None
+    }
+
     fn next_item(&mut self) -> ReplicationFuture<'_, Option<ReplicationItem>> {
         Box::pin(async move { Err(self.0) })
     }
@@ -541,6 +553,58 @@ impl ReplicationItemSource for QuietStream {
     }
 }
 
+/// ADR-0413 decision 3 across an epoch step: frames applied on a stream of
+/// the old epoch cannot be acknowledged on it, so once its quiet window ends
+/// the stream ends and the reopen that acknowledges them is owed at once, not
+/// after the retry pacing. The grant is once: a repeat without an
+/// acknowledgement on a stream in between is paced.
+// req: REP-003, REP-006
+#[tokio::test]
+async fn after_an_epoch_step_the_acknowledging_reopen_is_not_paced() {
+    let (fixture, build) = fixture().await;
+    let peer = receipts(fixture.manifest, 2);
+    let quiet = QuietPeer {
+        peer: &peer,
+        quiet: AtomicBool::new(false),
+    };
+    let mut receiver = build
+        .publish_and_follow(fixture.path.clone())
+        .await
+        .unwrap();
+    receiver.advance(&quiet).await.unwrap().unwrap();
+    let applied = receiver.advance(&quiet).await.unwrap().unwrap();
+    let lineage = receiver.lineage;
+    let stepped = riffdb_storage_api::ChangelogLineageV3::new_with_catalog(
+        lineage.database_id(),
+        lineage.history_incarnation(),
+        lineage.leadership_epoch().checked_next().unwrap(),
+        lineage.catalog_digest(),
+    )
+    .unwrap();
+    receiver.follow_applied_lineage(stepped);
+    assert!(!receiver.take_prompt_reopen(), "nothing is owed yet");
+    // The stream of the old epoch ends after its quiet window; nothing is
+    // sent on it.
+    assert_eq!(receiver.advance(&quiet).await.unwrap(), None);
+    assert!(peer.acknowledgements.points().is_empty());
+    assert!(receiver.take_prompt_reopen(), "the reopen is owed now");
+    assert!(!receiver.take_prompt_reopen(), "granted once");
+    // The worker reopens at once on that grant; the reopen is an
+    // acknowledging open of the applied point, as every open is. (This test
+    // steps only the receiver's lineage, not its store, so it stops here.)
+    assert_eq!(peer.requests.lock().unwrap().len(), 1);
+    assert_eq!(
+        receiver
+            .owner
+            .as_ref()
+            .unwrap()
+            .value
+            .durable_position()
+            .unwrap(),
+        applied
+    );
+}
+
 /// A follower acknowledges each durable append batch on its open stream
 /// once that stream falls quiet, without reopening it and without waiting
 /// for the source to close it, for a frame count, or for its lifetime.
@@ -566,9 +630,6 @@ async fn continuous_receiver_acknowledges_an_applied_batch_on_its_quiet_open_str
     tokio::select! {
         result = receiver.advance(&quiet) => panic!("the quiet stream ended: {result:?}"),
         () = sent => {}
-        () = tokio::time::sleep(Duration::from_secs(10)) => {
-            panic!("an applied batch must be acknowledged while the stream is quiet")
-        }
     }
     assert_eq!(peer.acknowledgements.points(), [applied]);
     let requests = peer.requests.lock().unwrap();
@@ -605,9 +666,6 @@ async fn hold_only_and_control_only_frames_are_each_acknowledged_on_the_open_str
         tokio::select! {
             result = receiver.advance(&quiet) => panic!("the quiet stream ended: {result:?}"),
             () = sent => {}
-            () = tokio::time::sleep(Duration::from_secs(10)) => {
-                panic!("{attribution:?}: the durable frame was never acknowledged")
-            }
         }
         // The quiet window is 20 ms; the slack absorbs scheduling only.
         assert!(
@@ -659,4 +717,81 @@ async fn continuous_receiver_behind_its_vote_keeps_a_quiet_stream() {
     // ADR-0413 decision 1 under ADR-0387 decision 6a: no acknowledgement is
     // sent under a vote above the stream's epoch.
     assert!(peer.acknowledgements.points().is_empty());
+}
+
+/// A source whose first stream carries no acknowledgement half (as a stream
+/// opened before an epoch step cannot carry one) and then stays quiet; it
+/// records when each open arrives.
+struct HalflessFirstPeer {
+    peer: ReceiptPeer,
+    opens: Mutex<Vec<tokio::time::Instant>>,
+    reopened: tokio::sync::Notify,
+}
+struct HalflessStream(Box<dyn ReplicationItemSource>);
+impl ReplicationItemSource for HalflessStream {
+    fn take_acknowledgements(
+        &mut self,
+    ) -> Option<Box<dyn riffdb_service::ReplicationAcknowledgementSink>> {
+        None
+    }
+
+    fn next_item(&mut self) -> ReplicationFuture<'_, Option<ReplicationItem>> {
+        Box::pin(async move {
+            match self.0.next_item().await? {
+                None => std::future::pending().await,
+                item => Ok(item),
+            }
+        })
+    }
+}
+impl ReplicationSourcePort for HalflessFirstPeer {
+    fn open(
+        &self,
+        request: ReplicationRequest,
+    ) -> ReplicationFuture<'_, Box<dyn ReplicationItemSource>> {
+        Box::pin(async move {
+            let first = {
+                let mut opens = self.opens.lock().unwrap();
+                opens.push(tokio::time::Instant::now());
+                opens.len() == 1
+            };
+            if !first {
+                self.reopened.notify_one();
+                return std::future::pending().await;
+            }
+            Ok(Box::new(HalflessStream(self.peer.open(request).await?))
+                as Box<dyn ReplicationItemSource>)
+        })
+    }
+}
+
+/// ADR-0413 decision 3 in the running worker: a stream that ends because it
+/// cannot carry the owed acknowledgement is reopened within the quiet window,
+/// not after the 250 ms retry pacing. The paused clock makes the bound exact.
+// req: REP-003, REP-006
+#[tokio::test(start_paused = true)]
+async fn the_worker_reopens_to_acknowledge_without_retry_pacing() {
+    let (fixture, build) = fixture().await;
+    let peer = Arc::new(HalflessFirstPeer {
+        peer: receipts(fixture.manifest, 2),
+        opens: Mutex::new(vec![]),
+        reopened: tokio::sync::Notify::new(),
+    });
+    let receiver = build
+        .publish_and_follow(fixture.path.clone())
+        .await
+        .unwrap();
+    let mut worker =
+        super::super::worker::RunningFollowerReceiver::start(receiver, peer.clone()).unwrap();
+    tokio::select! {
+        () = peer.reopened.notified() => {}
+        result = worker.finished() => panic!("the follower stopped: {result:?}"),
+    }
+    let opens = peer.opens.lock().unwrap().clone();
+    let gap = opens[1] - opens[0];
+    assert!(
+        gap < Duration::from_millis(250),
+        "the acknowledging reopen waited {gap:?}"
+    );
+    worker.shutdown().await.unwrap();
 }

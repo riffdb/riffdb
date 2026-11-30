@@ -213,8 +213,30 @@ struct Frames {
     frames: mpsc::Receiver<Frame>,
     entered: mpsc::Sender<()>,
     dropped: Option<oneshot::Sender<()>>,
+    /// Every acknowledgement the source applied: the hold's advances.
+    acknowledged: Option<Acknowledged>,
+}
+type Acknowledged = Arc<Mutex<Vec<riffdb_service::ChangelogHistoryPointV3>>>;
+struct RecordedAcknowledgements(Acknowledged);
+impl riffdb_service::ReplicationAcknowledgementSink for RecordedAcknowledgements {
+    fn acknowledge(
+        &mut self,
+        point: riffdb_service::ChangelogHistoryPointV3,
+    ) -> ReplicationFuture<'_, ()> {
+        self.0.lock().unwrap().push(point);
+        Box::pin(async { Ok(()) })
+    }
 }
 impl ReplicationItemSource for Frames {
+    fn take_acknowledgements(
+        &mut self,
+    ) -> Option<Box<dyn riffdb_service::ReplicationAcknowledgementSink>> {
+        self.acknowledged.take().map(|acknowledged| {
+            Box::new(RecordedAcknowledgements(acknowledged))
+                as Box<dyn riffdb_service::ReplicationAcknowledgementSink>
+        })
+    }
+
     fn next_item(&mut self) -> ReplicationFuture<'_, Option<ReplicationItem>> {
         Box::pin(async move {
             self.entered.try_send(()).unwrap();
@@ -317,6 +339,7 @@ impl GrpcLifecycleRoute for Route {
 
 struct Harness {
     _audit: audit_support::ServiceHarness,
+    acknowledged: Acknowledged,
     authority: Arc<Authority>,
     source: Arc<Source>,
     route: Arc<Route>,
@@ -331,11 +354,13 @@ impl Harness {
         let (frames, receiver) = mpsc::channel(1);
         let (entered_sender, entered) = mpsc::channel(4);
         let (dropped_sender, dropped) = oneshot::channel();
+        let acknowledged = Acknowledged::default();
         let source = Arc::new(Source {
             frames: Mutex::new(Some(Frames {
                 frames: receiver,
                 entered: entered_sender,
                 dropped: Some(dropped_sender),
+                acknowledged: Some(Arc::clone(&acknowledged)),
             })),
             requests: Mutex::new(vec![]),
             refusal: Mutex::new(None),
@@ -364,6 +389,7 @@ impl Harness {
         );
         Self {
             _audit: audit,
+            acknowledged,
             authority,
             source,
             route,
@@ -920,6 +946,110 @@ async fn replication_tls_bootstrap_maps_resume_and_withholds_manifest_or_page_af
         drop(client);
         bounded(transport.drain_after_signal()).await.unwrap();
     }
+}
+
+/// Opens a `Follower` stream whose request half stays open, and returns the
+/// sender for its later acknowledgements and the open's position.
+async fn open_follower_stream(
+    client: &mut ReplicationServiceClient<Channel>,
+) -> (
+    mpsc::Sender<v1::ReplicationStreamRequest>,
+    tonic::Streaming<v1::StreamChangelogResponse>,
+    Option<v1::ReplicationPosition>,
+) {
+    let (send, requests) = mpsc::channel(2);
+    let (metadata, extensions, mut open) = request().into_parts();
+    open.follower_hold_id = vec![0x71; 16];
+    let position = open.after.clone();
+    send.try_send(v1::ReplicationStreamRequest {
+        request: Some(v1::replication_stream_request::Request::Open(open)),
+    })
+    .unwrap();
+    let stream = bounded(client.stream_changelog(Request::from_parts(
+        metadata,
+        extensions,
+        tokio_stream::wrappers::ReceiverStream::new(requests),
+    )))
+    .await
+    .unwrap()
+    .into_inner();
+    (send, stream, position)
+}
+
+fn acknowledgement(position: Option<v1::ReplicationPosition>) -> v1::ReplicationStreamRequest {
+    v1::ReplicationStreamRequest {
+        request: Some(v1::replication_stream_request::Request::Acknowledgement(
+            v1::ReplicationAcknowledgement {
+                acknowledged: position,
+            },
+        )),
+    }
+}
+
+/// ADR-0413 decision 2 under ADR-0380 decision 8: every acknowledgement on an
+/// open stream is authorized afresh. Once the replication capability is
+/// revoked while a `Follower` stream is open and quiet, the next
+/// acknowledgement closes the stream `AuthorizationDenied`; the hold does not
+/// advance and no StreamChangelog audit row is written.
+// req: REP-003, REP-006
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replication_tls_refuses_an_acknowledgement_after_revocation() {
+    let mut harness = Harness::new();
+    let (_scope, mut transport, channel) = tls(&harness.application).await;
+    let mut client = ReplicationServiceClient::new(channel);
+    let (send, mut stream, position) = open_follower_stream(&mut client).await;
+    // The stream is established and quiet: its pull waits at the source.
+    bounded(harness.entered.recv()).await.unwrap();
+    let audited = harness._audit.audit_submission_count();
+    harness.authority.revoke();
+    send.try_send(acknowledgement(position)).unwrap();
+    assert_eq!(
+        bounded(stream.message()).await.unwrap().unwrap().item,
+        Some(v1::stream_changelog_response::Item::Refusal(
+            v1::ReplicationRefusal::AuthorizationDenied as i32
+        ))
+    );
+    assert!(bounded(stream.message()).await.unwrap().is_none());
+    assert!(
+        harness.acknowledged.lock().unwrap().is_empty(),
+        "the hold does not advance"
+    );
+    assert_eq!(
+        harness._audit.audit_submission_count(),
+        audited,
+        "no StreamChangelog audit row"
+    );
+    drop(send);
+    drop(client);
+    bounded(transport.drain_after_signal()).await.unwrap();
+}
+
+/// ADR-0413 decision 2: each acknowledgement turn is admitted as an
+/// acknowledging open is. Once the lifecycle stops admitting replication,
+/// the next acknowledgement closes the stream `Unavailable` and the hold
+/// does not advance.
+// req: REP-003, REP-006
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replication_tls_refuses_an_acknowledgement_once_replication_is_not_admitted() {
+    let mut harness = Harness::new();
+    let (_scope, mut transport, channel) = tls(&harness.application).await;
+    let mut client = ReplicationServiceClient::new(channel);
+    let (send, mut stream, position) = open_follower_stream(&mut client).await;
+    bounded(harness.entered.recv()).await.unwrap();
+    harness.route.ready.store(false, Ordering::Release);
+    send.try_send(acknowledgement(position)).unwrap();
+    assert_eq!(
+        bounded(stream.message()).await.unwrap().unwrap().item,
+        Some(v1::stream_changelog_response::Item::Refusal(
+            v1::ReplicationRefusal::Unavailable as i32
+        ))
+    );
+    assert!(bounded(stream.message()).await.unwrap().is_none());
+    assert!(harness.acknowledged.lock().unwrap().is_empty());
+    drop(send);
+    drop(client);
+    harness.route.ready.store(true, Ordering::Release);
+    bounded(transport.drain_after_signal()).await.unwrap();
 }
 
 /// ADR-0413 decision 2: acknowledgements are accepted only on `Follower` and

@@ -35,7 +35,14 @@ async fn replication_tls_real_source_transfers_complete_bootstrap_and_attaches_e
     let pin = ports.published_changelog_snapshot_v3().unwrap();
     let history = pin.authoritative_state_v3().unwrap().history();
     publisher.observe_published_snapshot_v3(pin);
-    let source = Arc::new(PublishedReplicationSource::new(publications, jobs));
+    // The source answers acknowledgements through a hook that fires once
+    // each is recorded, and counts opens.
+    let hook = Arc::new(AcknowledgementHook {
+        source: PublishedReplicationSource::new(publications, jobs),
+        opens: std::sync::atomic::AtomicUsize::new(0),
+        acknowledged: Arc::new(tokio::sync::Notify::new()),
+    });
+    let source = Arc::clone(&hook);
     let audit =
         audit_support::ServiceHarness::new(audit_support::ReadCommitMode::ImmediateNotFound, false);
     let owner = audit.replication_owner(database_id, environment(), authority.clone());
@@ -377,6 +384,7 @@ async fn replication_tls_real_source_transfers_complete_bootstrap_and_attaches_e
         )
         .await
         .unwrap();
+    let opens = hook.opens.load(std::sync::atomic::Ordering::SeqCst);
     let applied = bounded(following.advance(&peer)).await.unwrap().unwrap();
     assert!(applied.sequence() > locally_durable.sequence());
     // ADR-0413 decision 1: the audit-only frame just applied is acknowledged
@@ -391,24 +399,18 @@ async fn replication_tls_real_source_transfers_complete_bootstrap_and_attaches_e
             .history()
     };
     assert_eq!(history().tail(), applied);
-    let acknowledged_on_stream = async {
-        loop {
-            let current = history();
-            if current.tail().sequence() > applied.sequence() {
-                return current;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    };
-    let acknowledged = tokio::select! {
+    let acknowledged = hook.acknowledged.notified();
+    tokio::select! {
         result = following.advance(&peer) => panic!("the open stream ended: {result:?}"),
-        current = acknowledged_on_stream => current,
-        () = tokio::time::sleep(Duration::from_secs(10)) => {
-            panic!("an audit-only frame must be acknowledged on the open stream")
-        }
-    };
+        () = acknowledged => {}
+    }
     assert_eq!(
-        acknowledged.tail().sequence(),
+        hook.opens.load(std::sync::atomic::Ordering::SeqCst),
+        opens + 1,
+        "acknowledging never reopens the stream"
+    );
+    assert_eq!(
+        history().tail().sequence(),
         applied.sequence().checked_next().unwrap(),
         "one hold receipt records the acknowledgement"
     );
@@ -418,6 +420,64 @@ async fn replication_tls_real_source_transfers_complete_bootstrap_and_attaches_e
     drop(peer);
     drop(client);
     bounded(transport.drain_after_signal()).await.unwrap();
+}
+
+/// The real source, with a hook that fires after each acknowledgement it
+/// recorded on an open stream, and a count of opens.
+struct AcknowledgementHook {
+    source: PublishedReplicationSource,
+    opens: std::sync::atomic::AtomicUsize,
+    acknowledged: Arc<tokio::sync::Notify>,
+}
+struct HookedItems {
+    items: Box<dyn ReplicationItemSource>,
+    acknowledged: Arc<tokio::sync::Notify>,
+}
+struct HookedAcknowledgements {
+    sink: Box<dyn riffdb_service::ReplicationAcknowledgementSink>,
+    acknowledged: Arc<tokio::sync::Notify>,
+}
+impl riffdb_service::ReplicationAcknowledgementSink for HookedAcknowledgements {
+    fn acknowledge(
+        &mut self,
+        point: riffdb_service::ChangelogHistoryPointV3,
+    ) -> riffdb_service::ReplicationFuture<'_, ()> {
+        Box::pin(async move {
+            self.sink.acknowledge(point).await?;
+            self.acknowledged.notify_one();
+            Ok(())
+        })
+    }
+}
+impl ReplicationItemSource for HookedItems {
+    fn take_acknowledgements(
+        &mut self,
+    ) -> Option<Box<dyn riffdb_service::ReplicationAcknowledgementSink>> {
+        let sink = self.items.take_acknowledgements()?;
+        Some(Box::new(HookedAcknowledgements {
+            sink,
+            acknowledged: Arc::clone(&self.acknowledged),
+        }))
+    }
+
+    fn next_item(&mut self) -> riffdb_service::ReplicationFuture<'_, Option<ReplicationItem>> {
+        self.items.next_item()
+    }
+}
+impl riffdb_service::ReplicationSourcePort for AcknowledgementHook {
+    fn open(
+        &self,
+        input: ReplicationRequest,
+    ) -> riffdb_service::ReplicationFuture<'_, Box<dyn ReplicationItemSource>> {
+        Box::pin(async move {
+            self.opens.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let items = self.source.open(input).await?;
+            Ok(Box::new(HookedItems {
+                items,
+                acknowledged: Arc::clone(&self.acknowledged),
+            }) as Box<dyn ReplicationItemSource>)
+        })
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

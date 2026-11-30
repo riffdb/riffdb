@@ -536,6 +536,12 @@ struct SnapshotPeer {
 }
 struct SnapshotStream(ChangelogFrameCursorV3);
 impl riffdb_service::ReplicationItemSource for SnapshotStream {
+    fn take_acknowledgements(
+        &mut self,
+    ) -> Option<Box<dyn riffdb_service::ReplicationAcknowledgementSink>> {
+        None
+    }
+
     fn next_item(
         &mut self,
     ) -> riffdb_service::ReplicationFuture<'_, Option<riffdb_service::ReplicationItem>> {
