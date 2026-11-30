@@ -42363,7 +42363,7 @@ work_packages:
       check-container-startup).
 - id: WP-1002
   name: Generated saga facades compile and match the saga client runtime in four languages
-  status: in-progress
+  status: done
   tier: surface
   depends_on: []
   objective: After acceptance of ADR-0409, rewrite the Rust, Go, TypeScript and Python saga
@@ -42429,7 +42429,7 @@ work_packages:
   human_review_triggers: *id001
   closure:
     status: complete
-    completed_at: '2026-11-29'
+    completed_at: '2026-11-30'
     requirements_satisfied: [DRV-001, GEN-004, GEN-005]
     evidence: >-
       RED: with the BookSlot saga added to the conformance application and the old templates,
@@ -42450,7 +42450,7 @@ work_packages:
       await_millis_is_saga_input_and_never_a_wait pass with the 14 other saga worker tests.
       The shared saga corpus (fixtures/driver/conformance-app/saga-corpus-v1.json) gives
       identical classes in the Rust client, Go runtime, Python runtime and generated TypeScript
-      facade. ./scripts/check-generated passes (33 generators). ./scripts/acceptance (WP-1002 range) ran fmt, clippy, nextest over the touched and dependent crates (6187 tests, all passed), check-generated, check-sdk-runtimes and its self-test, handbook check, check-shipped-binary-features, downstream-adapter-check, file-size, panic-allowance and production-print guards, 22 of 23 steps passing; check-named-artifacts fails on adr/0384 naming scripts/build-previous-binaries, which this package does not touch. A first --wp run failed two generator tests that asserted the old saga shape (fixed in the template-test commit). check-adr-obligations passes (337 of 337 proven). Review fix: the Rust saga facade pins its contract version. RED: tests/service/multi_version_coexistence.rs starts CrossOrgCredit through a v1 StableApplicationClient while v2 is active, and the unpinned start ran the v2 CreditAccount (tier_code 215, expected 210); GREEN once the saga methods take the expected contract version and the generated facade passes Some(CONTRACT_VERSION). The widening commit now precedes the package commits; check-allowed-paths --wp WP-1002 --range <widening>..HEAD passes, while the default merge-base range still reports the package editing its own allowed_paths until the widening is on main. After the fix, ./scripts/acceptance --wp WP-1002 --range <widening>..HEAD passed 23 of 25 steps: nextest ran 6187 tests with one failure, zero_downtime_evolution's child readiness spawn, which passed alone on rerun; check-named-artifacts still fails only on adr/0384. ./scripts/driver-conformance --all-languages --remote and ./scripts/check-generated pass.
+      facade. ./scripts/check-generated passes (33 generators). ./scripts/acceptance (WP-1002 range) ran fmt, clippy, nextest over the touched and dependent crates (6187 tests, all passed), check-generated, check-sdk-runtimes and its self-test, handbook check, check-shipped-binary-features, downstream-adapter-check, file-size, panic-allowance and production-print guards, 22 of 23 steps passing; check-named-artifacts fails on adr/0384 naming scripts/build-previous-binaries, which this package does not touch. A first --wp run failed two generator tests that asserted the old saga shape (fixed in the template-test commit). check-adr-obligations passes (337 of 337 proven). Review fix: the Rust saga facade pins its contract version. RED: tests/service/multi_version_coexistence.rs starts CrossOrgCredit through a v1 StableApplicationClient while v2 is active, and the unpinned start ran the v2 CreditAccount (tier_code 215, expected 210); GREEN once the saga methods take the expected contract version and the generated facade passes Some(CONTRACT_VERSION). The widening commit now precedes the package commits; check-allowed-paths --wp WP-1002 --range <widening>..HEAD passes, while the default merge-base range still reports the package editing its own allowed_paths until the widening is on main. After the fix, ./scripts/acceptance --wp WP-1002 --range <widening>..HEAD passed 23 of 25 steps: nextest ran 6187 tests with one failure, zero_downtime_evolution's child readiness spawn, which passed alone on rerun; check-named-artifacts still fails only on adr/0384. ./scripts/driver-conformance --all-languages --remote and ./scripts/check-generated pass. Plan-hash finding (formerly a follow-up): the service answered get, await, cancel and resume with the active bundle's contract version and the instance's start plan hash, so once v2 was active Python refused a v1 client's own saga as ProtocolError and the TypeScript CLI transport refused a plan-hash mismatch. ADR-0409 Amendment 1 (accepted 2026-11-30) resolves it. Amendment 1 RED: tests/service/multi_version_coexistence.rs (a v1 CrossOrgCredit saga read through the v1 and v2 gRPC clients after v2 activation) failed with the v1 get answering contract version 2 against a start identity of 1; the saga worker test a_by_identity_saga_operation_under_another_saga_name_is_refused_as_invalid_input failed because get under UncompensatedAuditCheckout returned ReadOnlyExecuted for a CheckoutOrder instance; and the operator CLI run against a daemon with v2 active reported contract_version 2 for a saga started under v1. The cross-language cell needs the view fields this amendment adds, so against the old bindings it does not compile (Rust, Go) or reads undefined (TypeScript, Python). Amendment 1 GREEN: both service tests pass; driver-conformance cell 5 parks two BookSlot sagas through each v1 binding (Rust, Go, TypeScript, Python direct and Python driver socket), activates a v2 that adds one enum variant (v1 stays in the serving window), then through the v1 facades gets both, resumes one after raising the credit limit, awaits it to completed and cancels the other, and through v2 facades built from the v2 lock (v2 driver host and v2 capability) reads both; every view reports contract version 1 and the v1 BookSlot plan hash. ./scripts/driver-conformance --all-languages --remote passes. New unit tests: the driver host's in-process by_identity parse and identity acceptance, the TypeScript CLI transport sending no --expected-version for a by-identity request, the Rust and Go views carrying the identity, and four new saga corpus cases (contract_version 2 accepted, 0 refused, uppercase and short plan hashes refused) in every binding. ./scripts/acceptance --wp WP-1002 --range a0af8a238..HEAD: 17 of 19 steps pass; nextest ran 6308 tests with one failure, replication_follower history_oracle_accepts_a_clean_two_node_history (replica content digests differ), which failed again alone and then passed twice alone at HEAD and once at the base commit a0af8a238 (intermittent, no saga involvement); check-named-artifacts fails only on adr/0384. Review FIX round (start identity in every binding; narrowed lookup; single bundle load). RED: the shared saga corpus gained start_identity cases (expected contract version 1 and the v1 BookSlot plan hash; contract_version 2, a different plan hash, or both must be invalid_response). Against the old start decoders every binding's cell classified the contract_version 2 view as none: the Rust client test rust_start_refuses_a_view_of_another_identity, the Go runtime corpus test, the Python runtime test test_python_start_refuses_a_view_of_another_identity and the generated TypeScript facade's runner cell. GREEN: every start decoder takes the generated contract version and saga plan hash and refuses a mismatch as its invalid-response error, and all four cells pass. Public-boundary proofs: tests/service/multi_version_coexistence.rs stages a second saga (CreditOnce) in every version and sends get, await, cancel and resume under that name for a CrossOrgCredit instance over gRPC with v2 active and again with v3 active; every one is refused as RDB-INPUT-0101 (InputInvalid), and the by-identity answers through the v1, v2 and v3 clients carry version 1 and the v1 plan hash. The saga worker test by_identity_saga_answers_carry_the_instance_plan_hash_not_the_active_plans admits a settled instance under a stored plan hash that differs from the active CheckoutOrder plan's, and all four by-identity answers carry the stored hash in the response and the view. Neither proof has a RED: decision 2 and the instance plan hash were already implemented, and these add the missing boundary proofs. ./scripts/driver-conformance --all-languages --remote (GOFLAGS=-buildvcs=false) passes. ./scripts/check-generated passes (33 generators). ./scripts/acceptance --wp WP-1002 --range a45c28d47..HEAD: 18 of 19 steps pass; nextest ran 6310 tests, all passing; check-named-artifacts fails only on adr/0384.
     decisions_taken:
     - The cancel-to-compensated and blocked_authority cells run in the revoked pass. A saga
       parked blocked_retryable keeps its pending forward step, and cancel drops a pending step
@@ -42472,15 +42472,46 @@ work_packages:
     - All five StableApplicationClient saga methods take the expected contract version, so the
       Rust facade pins get, await, cancel and resume as the other bindings do today; the
       by-identity operations are revisited by the proposed ADR-0409 Amendment 1.
-    follow_ups:
-    - Pending ADR-0409 Amendment 1 (proposed, not implemented). The service answers get, await,
-      cancel and resume with the active bundle's contract version and the instance's start plan
-      hash. Python refuses either mismatch as ProtocolError and the TypeScript CLI transport
-      refuses a plan-hash mismatch, so once v2 is active a v1 client cannot read, cancel or
-      resume its own saga (a refused cancel or resume has already committed), and a v2 client
-      cannot read a v1-pinned instance. The amendment makes them by-identity operations answered
-      with the instance's pinned identity; its package needs the v1-to-v2 boundary test in every
-      binding.
+    - 'Amendment 1: get, await, cancel and resume dispatch without the requested version; a named
+      by-identity operation is accepted when the name is a saga in any serving-window bundle and
+      is refused as invalid input when it is not the instance''s saga, checked after
+      authorization and before any write. An expected version sent with a by-identity operation
+      is ignored, not refused.'
+    - 'Amendment 1: the SagaStatus record gains contract_version (field 16) and plan_hash (field
+      17, 64 lowercase hex digits), because the driver transports carry no envelope identity;
+      the MCP saga tool output schema lists both. This revises the earlier decision that the
+      MCP saga tool schema is unchanged.'
+    - 'Amendment 1: Python sends by_identity: true for a by-identity saga method; the native
+      direct path sends no version and checks no identity, the driver host sends no version for
+      any by-identity saga operation, and the TypeScript facade marks its operation requests
+      byIdentity (a SagaOperationRequest type in the saga template, so no other generated
+      client changes).'
+    - 'Amendment 1: the evolution cell''s v2 changes only an enum, because a saga change is
+      refused as locked_contract_incompatible; the BookSlot plan hash is therefore the same in
+      v1 and v2, and the contract version is what distinguishes the identities. A Rust v2
+      facade''s by-identity request is byte-identical to v1''s, so the Rust v2 phase uses the
+      v2 capability with the same generated facade.'
+    - 'Review (coordinator, delegated): the MCP saga tool output schema change is accepted as
+      required by the amendment, because that schema sets additionalProperties false and the
+      view now carries contract_version and plan_hash.'
+    - 'Review (coordinator, delegated): an expected contract version sent with a by-identity
+      operation is ignored, not refused, as accepted.'
+    - 'Review fix: every start facade checks its identity from the returned view, not the
+      response envelope, because the driver transports echo the request identity. The check
+      lives in each runtime''s start decoder (Rust ClientStartSagaResult::ensure_identity, Go
+      DecodeSagaStart, Python decode_saga_start, generated TypeScript decodeSagaStart), each
+      taking the generated CONTRACT_VERSION and saga plan hash, and refuses a mismatch as the
+      binding''s invalid-response error; the TypeScript facade''s envelope comparison is removed.'
+    - 'Review fix: the serving-window saga lookup is consulted only for a by-identity __saga_op;
+      start and ordinary commands resolve against their own version. The by-identity answer is
+      built from the pinned bundle loaded while authorizing the caller, not a second load.'
+    - 'Review fix: Gate B renames keep the CrossOrgCredit plan hash, so the plan-hash half of
+      the identity is proven in the saga worker tests with an instance admitted under a stored
+      plan hash that differs from the active plan''s (a stored plan hash is immutable, so the
+      test admits it rather than rewriting one). multi_version_coexistence stages a second saga,
+      CreditOnce, in every version (in the test file, since coexistence_fixture.rs is outside
+      allowed_paths) to send misnamed by-identity operations over gRPC.'
+    follow_ups: []
 - id: WP-1003
   name: Generated bindings emit every helper they use, build across a feature matrix, and share one UUID rule
   tier: surface
