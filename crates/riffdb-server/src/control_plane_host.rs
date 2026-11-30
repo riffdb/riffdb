@@ -75,8 +75,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// One node's control-plane configuration.
 pub(crate) struct ControlPlaneSettings {
-    /// The node id the store is created with, when it does not exist yet.
-    pub(crate) node_entropy: ControlNodeEntropyV1,
+    /// The node id the store is created with, when it does not exist yet;
+    /// `None` samples one from the operating system (ADR-0018), which
+    /// `member add` then takes from the joiner's store.
+    pub(crate) node_entropy: Option<ControlNodeEntropyV1>,
     /// The cluster the store is created for.
     pub(crate) cluster_id: ControlClusterIdV1,
     /// Seeds a created store as a one-voter cluster of this node.
@@ -162,6 +164,9 @@ pub(crate) enum ControlPlaneStartError {
     /// The configuration disagrees with the control plane: its acknowledgement
     /// mode or count with the replicated policy (annex 4.8).
     Config(crate::config::ServerConfigError),
+    /// The operating system entropy source failed, so no node id could be
+    /// sampled for a new control store.
+    Entropy,
 }
 
 impl std::fmt::Display for ControlPlaneStartError {
@@ -170,6 +175,7 @@ impl std::fmt::Display for ControlPlaneStartError {
             Self::LeaseClock(error) => error.fmt(f),
             Self::Store(error) => f.write_str(error.kind().safe_message()),
             Self::Config(error) => error.fmt(f),
+            Self::Entropy => f.write_str("the operating system entropy source is unavailable"),
         }
     }
 }
@@ -180,6 +186,41 @@ impl From<riffdb_storage_api::StorageError> for ControlPlaneStartError {
     fn from(error: riffdb_storage_api::StorageError) -> Self {
         Self::Store(error)
     }
+}
+
+/// Most draws `sample_node_entropy` takes; all-zero draws are the only ones
+/// that name no node id, so a source that keeps returning them is broken.
+const MAX_NODE_ENTROPY_DRAWS: usize = 8;
+
+/// Samples the entropy a new control store mints its node id from, through
+/// riffdb-server's ADR-0018 getrandom ownership, drawing again (bounded) on
+/// the one value that names no node id.
+fn sample_node_entropy(
+    fill: impl Fn(&mut [u8; 8]) -> Result<(), getrandom::Error>,
+) -> Result<ControlNodeEntropyV1, ControlPlaneStartError> {
+    for _ in 0..MAX_NODE_ENTROPY_DRAWS {
+        let mut bytes = [0; 8];
+        fill(&mut bytes).map_err(|_| ControlPlaneStartError::Entropy)?;
+        let entropy = ControlNodeEntropyV1::from_bytes(bytes);
+        if entropy.node_id().is_some() {
+            return Ok(entropy);
+        }
+    }
+    Err(ControlPlaneStartError::Entropy)
+}
+
+/// Creates this node's control store for `cluster_id`, with `entropy` when
+/// configured and otherwise a sampled node id.
+fn create_control_store(
+    owner: &riffdb_storage_redb::RedbMaintenanceStorage,
+    entropy: Option<ControlNodeEntropyV1>,
+    cluster_id: ControlClusterIdV1,
+) -> Result<riffdb_storage_redb::RedbControlStore, ControlPlaneStartError> {
+    let entropy = match entropy {
+        Some(entropy) => entropy,
+        None => sample_node_entropy(|bytes| getrandom::fill(bytes))?,
+    };
+    Ok(owner.create_control_store(entropy, cluster_id)?)
 }
 
 /// The production lease clock over `source`, refusing a platform without a
@@ -661,7 +702,7 @@ pub(crate) fn open_store(
         Err(error) if error.kind() == StorageErrorKind::InvariantViolation => {
             // No store yet: this node's first start.
             check(applied_policy(None)?)?;
-            let store = owner.create_control_store(settings.node_entropy, settings.cluster_id)?;
+            let store = create_control_store(owner, settings.node_entropy, settings.cluster_id)?;
             if let Some((init, member)) = &settings.seed {
                 ControlPlane::seed_cluster(&store, *init, member.clone())
                     .map_err(|_| StorageError::new(StorageErrorKind::InvariantViolation, None))?;
@@ -1315,7 +1356,7 @@ pub(crate) mod fixture {
             None => None,
         };
         Some(ControlPlaneSettings {
-            node_entropy,
+            node_entropy: Some(node_entropy),
             cluster_id,
             seed,
             initial,
@@ -1729,6 +1770,36 @@ pub(crate) mod fixture {
 
 #[cfg(test)]
 mod tests {
+    /// WP-984: a new control store mints its node id from operating-system
+    /// entropy, so two creations record distinct node ids, and a source
+    /// that only returns the one value naming no node id is refused.
+    #[test]
+    fn two_control_store_creations_record_distinct_node_ids() {
+        use riffdb_storage_api::control_store::{ControlClusterIdV1, ControlStorePort as _};
+        let cluster = ControlClusterIdV1::new([0x5a; 16]).unwrap();
+        let ids = (0..2)
+            .map(|_| {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path().canonicalize().unwrap();
+                let (owner, _) = riffdb_storage_redb::RedbMaintenanceStorage::open(
+                    root.join("database.redb"),
+                    root.join("backups"),
+                )
+                .unwrap();
+                let store = super::create_control_store(&owner, None, cluster).unwrap();
+                store.identity().node_id
+            })
+            .collect::<Vec<_>>();
+        assert_ne!(ids[0], ids[1]);
+        assert!(matches!(
+            super::sample_node_entropy(|bytes| {
+                *bytes = [0; 8];
+                Ok(())
+            }),
+            Err(super::ControlPlaneStartError::Entropy)
+        ));
+    }
+
     #[test]
     fn a_member_is_reached_only_over_https() {
         assert!(super::https_endpoint("https://node-1.example.com:7443").is_some());
