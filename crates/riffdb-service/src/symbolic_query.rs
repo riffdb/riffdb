@@ -4010,75 +4010,112 @@ async fn execute_vector_projection_with_freshness(
         return Err(PublicError::storage_unavailable().into());
     };
     let wait_deadline = (Instant::now() + max_wait).min(context.control().deadline());
-    let cancellation = columnar.notifier().cancellation();
+    let wait = wait_for_vector_freshness(
+        columnar.notifier(),
+        request.source_name(),
+        context.control(),
+        wait_deadline,
+        || provider.execute(request.clone()),
+        move || async move { begun.reauthorize_read(service, context).await.map(|_| ()) },
+    )
+    .await?;
+    match wait {
+        VectorFreshnessWait::Served(result) => Ok(result),
+        VectorFreshnessWait::Refused(error) => Err(vector_projection_failure(
+            service,
+            ServiceOperationV1::ExecuteQuery,
+            error,
+        )),
+        VectorFreshnessWait::Cancelled => Err(ServiceFailure::Cancelled),
+        VectorFreshnessWait::CapacityExceeded => Err(PublicError::storage_unavailable().into()),
+        VectorFreshnessWait::Integrity => Err(service.internal_failure(
+            ServiceOperationV1::ExecuteQuery,
+            InternalDefect::LowerIntegrity,
+        )),
+    }
+}
 
-    // The read waits only for its own class's condition, bounded by the
-    // declared wait and the request deadline (ADR-0412 decision 3). Each
-    // publish re-checks it; a publish that does not satisfy it, such as
-    // another organization's write, does not shorten the wait. Every pass
-    // parks on the notifier until the next publish, the deadline, or
-    // cancellation, so the loop ends by `wait_deadline` at the latest.
+/// How one bounded vector freshness wait ended.
+#[derive(Debug, Eq, PartialEq)]
+enum VectorFreshnessWait<T> {
+    /// The read satisfied its class and was served.
+    Served(T),
+    /// A refusal the wait does not retry, or `FreshnessUnsatisfied` at the deadline.
+    Refused(VectorProjectionPortError),
+    /// The request was cancelled.
+    Cancelled,
+    /// Every process-wide waiter slot is in use.
+    CapacityExceeded,
+    /// The notifier failed integrity.
+    Integrity,
+}
+
+/// Re-runs `attempt` on each projection publish until it is served, refused
+/// with an error the wait does not retry, or `wait_deadline` passes.
+///
+/// The read waits only for its own class's condition, bounded by the declared
+/// wait and the request deadline (ADR-0412 decision 3). A publish that does not
+/// satisfy it, such as another organization's write, does not shorten the wait:
+/// there is no observation count. Each pass registers before it reads and then
+/// parks until the next publish, the deadline, or cancellation, so the loop ends
+/// by `wait_deadline` at the latest. `on_publish` rechecks authority after each
+/// wake.
+async fn wait_for_vector_freshness<T, Fut>(
+    notifier: &crate::ColumnarNotifier,
+    source_name: &str,
+    control: &crate::RequestControl,
+    wait_deadline: Instant,
+    mut attempt: impl FnMut() -> Result<T, VectorProjectionPortError>,
+    mut on_publish: impl FnMut() -> Fut,
+) -> ServiceResult<VectorFreshnessWait<T>>
+where
+    Fut: std::future::Future<Output = ServiceResult<()>>,
+{
+    use crate::columnar_notification::ColumnarNotificationErrorKind;
+    let cancellation = notifier.cancellation();
     loop {
-        if context.control().is_cancelled() {
-            return Err(ServiceFailure::Cancelled);
+        if control.is_cancelled() {
+            return Ok(VectorFreshnessWait::Cancelled);
         }
-        let registration = columnar
-            .notifier()
-            .register(request.source_name().to_owned())
-            .map_err(|error| match error.kind() {
-                crate::columnar_notification::ColumnarNotificationErrorKind::WaiterCapacityExceeded => {
-                    PublicError::storage_unavailable().into()
-                }
-                crate::columnar_notification::ColumnarNotificationErrorKind::Integrity => {
-                    service.internal_failure(
-                        ServiceOperationV1::ExecuteQuery,
-                        InternalDefect::LowerIntegrity,
-                    )
-                }
-            })?;
-        match provider.execute(request.clone()) {
-            Ok(result) => {
-                drop(registration);
-                return Ok(result);
+        let registration = match notifier.register(source_name.to_owned()) {
+            Ok(registration) => registration,
+            Err(error) => {
+                return Ok(match error.kind() {
+                    ColumnarNotificationErrorKind::WaiterCapacityExceeded => {
+                        VectorFreshnessWait::CapacityExceeded
+                    }
+                    ColumnarNotificationErrorKind::Integrity => VectorFreshnessWait::Integrity,
+                });
             }
+        };
+        match attempt() {
+            Ok(result) => return Ok(VectorFreshnessWait::Served(result)),
             Err(
                 VectorProjectionPortError::FreshnessUnsatisfied
                 | VectorProjectionPortError::Building
                 | VectorProjectionPortError::Rebuilding,
             ) if Instant::now() < wait_deadline => {}
-            Err(error) => {
-                drop(registration);
-                return Err(vector_projection_failure(
-                    service,
-                    ServiceOperationV1::ExecuteQuery,
-                    error,
-                ));
-            }
+            Err(error) => return Ok(VectorFreshnessWait::Refused(error)),
         }
-        let wake = registration
+        match registration
             .wait_controlled_async(wait_deadline, &cancellation)
             .await
-            .map_err(|_| {
-                service.internal_failure(
-                    ServiceOperationV1::ExecuteQuery,
-                    InternalDefect::LowerIntegrity,
-                )
-            })?;
-        match wake {
-            crate::ColumnarWake::Cancelled => return Err(ServiceFailure::Cancelled),
-            crate::ColumnarWake::TimedOut => {
-                return Err(vector_projection_failure(
-                    service,
-                    ServiceOperationV1::ExecuteQuery,
+        {
+            Err(_) => return Ok(VectorFreshnessWait::Integrity),
+            Ok(crate::ColumnarWake::Cancelled) => return Ok(VectorFreshnessWait::Cancelled),
+            Ok(crate::ColumnarWake::TimedOut) => {
+                return Ok(VectorFreshnessWait::Refused(
                     VectorProjectionPortError::FreshnessUnsatisfied,
                 ));
             }
-            crate::ColumnarWake::Notified => {
-                begun.reauthorize_read(service, context).await?;
-            }
+            Ok(crate::ColumnarWake::Notified) => on_publish().await?,
         }
     }
 }
+
+#[cfg(test)]
+#[path = "symbolic_query_vector_wait_tests.rs"]
+mod vector_wait_tests;
 
 fn vector_projection_failure(
     service: &RiffDbServiceInner,
