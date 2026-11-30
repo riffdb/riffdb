@@ -5044,6 +5044,9 @@ fn maybe_emit_migration_progress_stderr(
                     " last_withdrawal=membership_change"
                 }
                 Ok(v1::OnlineContractMigrationWithdrawal::Restart) => " last_withdrawal=restart",
+                Ok(v1::OnlineContractMigrationWithdrawal::Superseded) => {
+                    " last_withdrawal=superseded"
+                }
                 Ok(v1::OnlineContractMigrationWithdrawal::Unspecified) | Err(_) => "",
             };
             let _ = writeln!(

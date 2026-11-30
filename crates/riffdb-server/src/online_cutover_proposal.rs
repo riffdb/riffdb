@@ -55,10 +55,10 @@ pub(crate) enum CutoverWithdrawalCause {
     /// An operator aborted the migration; the driver aborts it after the
     /// withdrawal, which discards the stage as abort does.
     Abort,
-    /// The predecessor committed past `P` (a primary fence, or any writer the
-    /// proposal did not hold), so `C` no longer extends its tail. Recorded
-    /// as a membership change, the only such writer the proposal admits;
-    /// the driver proposes again after the retry delay.
+    /// The predecessor committed past `P`, so `C` no longer extends its
+    /// tail. A primary fence also refuses the withdrawal, so that attempt
+    /// ends fenced instead. Recorded as superseded, never as a membership
+    /// change; the driver proposes again after the retry delay.
     Superseded,
     /// The proposal was not held by its deadline (`ADR-0380` decisions 11
     /// and 12); the driver proposes again after the retry delay.
@@ -74,7 +74,7 @@ impl CutoverWithdrawalCause {
         match self {
             Self::Pause => OnlineMigrationWithdrawalReasonV1::Paused,
             Self::Abort => OnlineMigrationWithdrawalReasonV1::Aborted,
-            Self::Superseded => OnlineMigrationWithdrawalReasonV1::MembershipChange,
+            Self::Superseded => OnlineMigrationWithdrawalReasonV1::Superseded,
             Self::Deadline => OnlineMigrationWithdrawalReasonV1::Deadline,
             Self::PrepareRefused => OnlineMigrationWithdrawalReasonV1::PrepareRefused,
         }
@@ -429,5 +429,22 @@ mod tests {
         signal.request(CutoverWithdrawalCause::Abort);
         signal.request(CutoverWithdrawalCause::Pause);
         assert_eq!(signal.requested(), Some(CutoverWithdrawalCause::Abort));
+    }
+
+    // A superseded attempt is never reported as a membership change.
+    #[test]
+    fn each_withdrawal_cause_records_its_own_reason() {
+        use OnlineMigrationWithdrawalReasonV1 as Reason;
+        assert_eq!(
+            CutoverWithdrawalCause::Superseded.reason(),
+            Reason::Superseded
+        );
+        assert_eq!(CutoverWithdrawalCause::Deadline.reason(), Reason::Deadline);
+        assert_eq!(
+            CutoverWithdrawalCause::PrepareRefused.reason(),
+            Reason::PrepareRefused
+        );
+        assert_eq!(CutoverWithdrawalCause::Pause.reason(), Reason::Paused);
+        assert_eq!(CutoverWithdrawalCause::Abort.reason(), Reason::Aborted);
     }
 }

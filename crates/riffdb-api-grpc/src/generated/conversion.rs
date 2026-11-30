@@ -5512,6 +5512,9 @@ fn contract_migration_operation_to_proto(
                 Some(OnlineContractMigrationWithdrawal::Restart) => {
                     v1::OnlineContractMigrationWithdrawal::Restart
                 }
+                Some(OnlineContractMigrationWithdrawal::Superseded) => {
+                    v1::OnlineContractMigrationWithdrawal::Superseded
+                }
             };
             (
                 phase as i32,

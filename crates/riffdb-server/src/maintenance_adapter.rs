@@ -2292,6 +2292,7 @@ const fn online_withdrawal(
         Stored::Aborted => Public::Aborted,
         Stored::MembershipChange => Public::MembershipChange,
         Stored::Restart => Public::Restart,
+        Stored::Superseded => Public::Superseded,
     }
 }
 

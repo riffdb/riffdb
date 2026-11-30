@@ -3563,6 +3563,7 @@ impl<'a> MigrationOperationDto<'a> {
             v1::OnlineContractMigrationWithdrawal::Aborted => Some("aborted"),
             v1::OnlineContractMigrationWithdrawal::MembershipChange => Some("membership_change"),
             v1::OnlineContractMigrationWithdrawal::Restart => Some("restart"),
+            v1::OnlineContractMigrationWithdrawal::Superseded => Some("superseded"),
         };
         let is_online = online_phase.is_some();
         Some(Self {

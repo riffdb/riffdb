@@ -2561,6 +2561,7 @@ pub enum OnlineContractMigrationWithdrawal {
     Aborted = 4,
     MembershipChange = 5,
     Restart = 6,
+    Superseded = 7,
 }
 impl OnlineContractMigrationWithdrawal {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -2580,6 +2581,7 @@ impl OnlineContractMigrationWithdrawal {
                 "ONLINE_CONTRACT_MIGRATION_WITHDRAWAL_MEMBERSHIP_CHANGE"
             }
             Self::Restart => "ONLINE_CONTRACT_MIGRATION_WITHDRAWAL_RESTART",
+            Self::Superseded => "ONLINE_CONTRACT_MIGRATION_WITHDRAWAL_SUPERSEDED",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -2596,6 +2598,7 @@ impl OnlineContractMigrationWithdrawal {
                 Some(Self::MembershipChange)
             }
             "ONLINE_CONTRACT_MIGRATION_WITHDRAWAL_RESTART" => Some(Self::Restart),
+            "ONLINE_CONTRACT_MIGRATION_WITHDRAWAL_SUPERSEDED" => Some(Self::Superseded),
             _ => None,
         }
     }

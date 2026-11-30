@@ -125,6 +125,10 @@ pub enum OnlineMigrationWithdrawalReasonV1 {
     MembershipChange,
     /// The primary restarted, or shut down gracefully, while proposed.
     Restart,
+    /// The predecessor committed a transaction after `P` that the proposal
+    /// did not hold, so `C` no longer extends its tail (`ADR-0380` decision
+    /// 1). Never recorded as a membership change.
+    Superseded,
 }
 
 impl OnlineMigrationWithdrawalReasonV1 {
@@ -136,6 +140,7 @@ impl OnlineMigrationWithdrawalReasonV1 {
             Self::Aborted => 4,
             Self::MembershipChange => 5,
             Self::Restart => 6,
+            Self::Superseded => 7,
         }
     }
 
@@ -147,6 +152,7 @@ impl OnlineMigrationWithdrawalReasonV1 {
             4 => Ok(Self::Aborted),
             5 => Ok(Self::MembershipChange),
             6 => Ok(Self::Restart),
+            7 => Ok(Self::Superseded),
             _ => Err(StorageValueError::InvalidShape),
         }
     }

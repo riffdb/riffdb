@@ -7402,6 +7402,9 @@ pub enum OnlineContractMigrationWithdrawal {
     MembershipChange,
     /// The primary restarted, or shut down gracefully, while proposed.
     Restart,
+    /// The predecessor committed a transaction after `P` that the proposal
+    /// did not hold, which ended the attempt.
+    Superseded,
 }
 
 /// Fixed-size live progress telemetry attached to online contract migration observations (`MIG-024`).

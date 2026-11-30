@@ -1786,6 +1786,7 @@ fn expected_enum_values() -> BTreeSet<String> {
                 "ONLINE_CONTRACT_MIGRATION_WITHDRAWAL_ABORTED",
                 "ONLINE_CONTRACT_MIGRATION_WITHDRAWAL_MEMBERSHIP_CHANGE",
                 "ONLINE_CONTRACT_MIGRATION_WITHDRAWAL_RESTART",
+                "ONLINE_CONTRACT_MIGRATION_WITHDRAWAL_SUPERSEDED",
             ][..],
         ),
         (

@@ -151,7 +151,11 @@ primary proposes again once followers are ready, after a backoff from 1 s to
 `proposed` and `activating` phases with `followers_stage_ready`,
 `followers_prepared`, `followers_required` (zero without a follower quorum),
 `proposal_attempts` and `last_withdrawal` (`deadline`, `prepare_refused`,
-`paused`, `aborted`, `membership_change` or `restart`). The CLI's progress
+`paused`, `aborted`, `membership_change`, `restart` or `superseded`).
+`membership_change` is reported only when a membership command withdrew the
+attempt. `superseded` means the predecessor committed a transaction after the
+proposal's tail that the proposal did not hold, so the attempt could no
+longer activate. The CLI's progress
 line prints them while a proposal is open, for example
 `online_phase=proposed proposal_attempts=2 followers_stage_ready=1/1 followers_prepared=0/1 last_withdrawal=deadline`.
 
