@@ -270,7 +270,23 @@ def validate(evidence: Any) -> None:
         refuse("pending_profiles is not a list")
     for index, value in enumerate(pending):
         safe_text(value, f"pending_profiles[{index}]")
-    validate_audit_intent_drain(evidence.get("audit_intent_drain"), bounds["swap_budget_ms"])
+    drains = evidence.get("audit_intent_drain")
+    if not isinstance(drains, list) or not 1 <= len(drains) <= MAX_RUNS:
+        refuse(f"audit_intent_drain is not a list of 1 to {MAX_RUNS} profile records")
+    drained = set()
+    for index, drain in enumerate(drains):
+        label = f"audit_intent_drain[{index}]"
+        if not isinstance(drain, dict):
+            refuse(f"{label} is not an object")
+        profile = safe_text(drain.get("profile"), f"{label}.profile")
+        if profile not in names:
+            refuse(f"{label} names {profile}, which has no measured profile")
+        if profile in drained:
+            refuse(f"profile {profile} has two audit intent drains")
+        drained.add(profile)
+        validate_audit_intent_drain(drain, label, bounds["swap_budget_ms"])
+    if drained != names:
+        refuse(f"profiles without an audit intent drain: {sorted(names - drained)}")
 
 
 def max_proposal_audit_intents() -> int:
@@ -281,24 +297,31 @@ def max_proposal_audit_intents() -> int:
     return int(match.group(1).replace("_", ""))
 
 
-def validate_audit_intent_drain(drain: Any, swap_budget_ms: int) -> None:
+def validate_audit_intent_drain(drain: dict[str, Any], label: str, swap_budget_ms: int) -> None:
     """ADR-0380 decision 6: the largest write-ahead audit log, drained in
-    grouped transactions, fits inside the swap budget."""
-    if not isinstance(drain, dict):
-        refuse("audit_intent_drain is not an object")
-    safe_text(drain.get("measurement"), "audit_intent_drain.measurement")
-    safe_text(drain.get("build"), "audit_intent_drain.build")
+    grouped transactions, fits inside the swap budget on every profile."""
+    safe_text(drain.get("measurement"), f"{label}.measurement")
+    safe_text(drain.get("build"), f"{label}.build")
     if drain.get("durability") != "Group":
-        refuse("audit_intent_drain is not measured under production-default Group durability")
-    intents = integer(drain.get("intents"), "audit_intent_drain.intents")
+        refuse(f"{label} is not measured under production-default Group durability")
+    intents = integer(drain.get("intents"), f"{label}.intents")
     if intents != max_proposal_audit_intents():
-        refuse(f"audit_intent_drain measures {intents} intents, not the full log")
-    grouped_us = integer(drain.get("grouped_us"), "audit_intent_drain.grouped_us")
-    integer(drain.get("single_transaction_us"), "audit_intent_drain.single_transaction_us")
+        refuse(f"{label} measures {intents} intents, not the full log")
+    grouped_us = integer(drain.get("grouped_us"), f"{label}.grouped_us")
+    integer(drain.get("single_transaction_us"), f"{label}.single_transaction_us")
+    # Repeated drains record every run; the checked value is the slowest.
+    if "grouped_us_runs" in drain:
+        runs = drain["grouped_us_runs"]
+        if not isinstance(runs, list) or not 1 <= len(runs) <= MAX_RUNS:
+            refuse(f"{label}.grouped_us_runs is not 1 to {MAX_RUNS} runs")
+        for run_index, value in enumerate(runs):
+            integer(value, f"{label}.grouped_us_runs[{run_index}]")
+        if grouped_us != max(runs):
+            refuse(f"{label}.grouped_us is not the slowest of its runs")
     if drain.get("swap_budget_ms") != swap_budget_ms:
-        refuse("audit_intent_drain compares against another swap budget")
+        refuse(f"{label} compares against another swap budget")
     if grouped_us > swap_budget_ms * 1000:
-        refuse(f"the grouped drain of {intents} intents takes {grouped_us} us, over the swap budget")
+        refuse(f"{label}: the grouped drain of {intents} intents takes {grouped_us} us, over the swap budget")
 
 
 def machine_spec() -> dict[str, Any]:
@@ -318,7 +341,9 @@ def machine_spec() -> dict[str, Any]:
     }
 
 
-def measure(runs: int, writers: int, profile: str, storage: str) -> dict[str, Any]:
+def measure(
+    runs: int, writers: int, profile: str, storage: str, release: bool
+) -> dict[str, Any]:
     if not 1 <= runs <= MAX_RUNS:
         refuse(f"--runs must be 1 to {MAX_RUNS}")
     with tempfile.TemporaryDirectory(prefix="write-park-") as scratch:
@@ -328,7 +353,8 @@ def measure(runs: int, writers: int, profile: str, storage: str) -> dict[str, An
         env["RIFFDB_WRITE_PARK_RUNS"] = str(runs)
         env["RIFFDB_WRITE_PARK_WRITERS"] = str(writers)
         command = [
-            "cargo", "test", "-p", "riffdb-server", "--features", "test-fixtures",
+            "cargo", "test", *(["--release"] if release else []),
+            "-p", "riffdb-server", "--features", "test-fixtures",
             "--test", "online_migration_cutover_matrix", "--",
             "--ignored", "--exact", "write_park::measure_cutover_write_park_and_swap",
             "--test-threads", "1",
@@ -346,7 +372,10 @@ def measure(runs: int, writers: int, profile: str, storage: str) -> dict[str, An
         "machine": machine,
         "durability": "Group",
         "acknowledgement": "local",
-        "build": "test profile (debug), primary and follower daemons on one host",
+        "build": (
+            f"{'release profile' if release else 'test profile (debug)'}, "
+            "primary and follower daemons on one host"
+        ),
         "runs": measured,
         "summary": summarize(measured, ceiling_ms),
     }
@@ -361,13 +390,14 @@ def main() -> None:
     parser.add_argument("--writers", type=int, default=1)
     parser.add_argument("--profile", default="workstation")
     parser.add_argument("--storage", default="local NVMe")
+    parser.add_argument("--release", action="store_true", help="with --measure, build the daemons and the test in the release profile")
     parser.add_argument("--write", action="store_true", help="with --measure, update the committed evidence")
     args = parser.parse_args()
     if not args.measure:
         validate(json.loads(EVIDENCE.read_text()))
         print(f"cutover write-park evidence ok: {EVIDENCE.relative_to(ROOT)}")
         return
-    profile = measure(args.runs, args.writers, safe_text(args.profile, "--profile"), safe_text(args.storage, "--storage"))
+    profile = measure(args.runs, args.writers, safe_text(args.profile, "--profile"), safe_text(args.storage, "--storage"), args.release)
     if not args.write:
         print(json.dumps(profile, indent=2))
         return
