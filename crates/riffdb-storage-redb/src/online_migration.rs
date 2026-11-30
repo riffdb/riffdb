@@ -5,8 +5,7 @@ use riffdb_storage_api::{
     BackupBuildMetadataV1, CatalogRepository, ChangelogHistoryPointV3, ComposedCutoverV1,
     ContractMigrationReceiptFailureV1, MigrationCutover, OnlineContractMigrationReceiptV1,
     OnlineMigrationPhaseV1, OnlineMigrationProposalSidecarV1, OnlineMigrationWithdrawalReasonV1,
-    ProposalAuditIntentV1, ServiceAuditAppendRepository, ServiceAuditAppendResult, StorageError,
-    StorageErrorKind,
+    ProposalAuditIntentV1, ServiceAuditAppendResult, StorageError, StorageErrorKind,
 };
 use riffdb_types::ContractMigrationOperationId;
 
@@ -502,7 +501,7 @@ impl RedbOnlineMigrationController {
     /// receipt keeps its intents; they commit after its withdrawal.
     pub fn commit_proposal_audit_intents(
         maintenance: &RedbMaintenanceStorage,
-        repository: &mut impl ServiceAuditAppendRepository,
+        repository: &mut crate::RedbOperationalPorts,
         operation_id: ContractMigrationOperationId,
     ) -> Result<usize, StorageError> {
         let receipt = maintenance
@@ -512,14 +511,7 @@ impl RedbOnlineMigrationController {
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
         let intents = Self::proposal_audit_intents(maintenance, operation_id)?;
-        let mut appended = 0;
-        for intent in &intents {
-            match repository.append_service_audit(intent.intent())? {
-                ServiceAuditAppendResult::Appended(_) => appended += 1,
-                ServiceAuditAppendResult::PhaseConflict
-                | ServiceAuditAppendResult::MatchingStart => {}
-            }
-        }
+        let appended = commit_audit_intents_grouped(repository, &intents)?;
         if receipt.current_phase() != OnlineMigrationPhaseV1::Activating {
             remove_file_durably(
                 &maintenance.online_contract_migration_proposal_sidecar_path(operation_id),
@@ -969,3 +961,32 @@ pub fn read_online_migration_sync_event_fixture(
         })
         .transpose()
 }
+
+/// Commits write-ahead audit intents in sidecar order, batched into
+/// transactions of at most `MAX_GROUPED_WRITE_TRANSITIONS` (`ADR-0380`
+/// decision 6). Within a batch each intent is judged against its request's
+/// lifecycle as the intents before it leave it, so a stream's open and its
+/// terminal may share a batch and the order is the sidecar's. One already
+/// committed appends nothing. Returns how many were appended.
+pub(crate) fn commit_audit_intents_grouped(
+    ports: &mut crate::RedbOperationalPorts,
+    intents: &[ProposalAuditIntentV1],
+) -> Result<usize, StorageError> {
+    let mut appended = 0;
+    for batch in intents.chunks(riffdb_storage_api::MAX_GROUPED_WRITE_TRANSITIONS) {
+        let batch = batch
+            .iter()
+            .map(|intent| intent.intent().clone())
+            .collect::<Vec<_>>();
+        appended += ports
+            .append_service_audit_sequence(&batch)?
+            .iter()
+            .filter(|result| matches!(result, ServiceAuditAppendResult::Appended(_)))
+            .count();
+    }
+    Ok(appended)
+}
+
+#[cfg(test)]
+#[path = "online_migration_audit_drain_tests.rs"]
+mod audit_drain_tests;

@@ -713,7 +713,10 @@ impl RedbProposalAuditLog {
     }
 
     /// Appends `intent` as one frame and syncs it, returning its 1-based
-    /// position. A full log or a repeated identity is refused unchanged.
+    /// position. A full log or a repeated identity is refused unchanged. The
+    /// intent joins the in-memory sidecar in place, so an append costs its
+    /// own frame and not a copy of the log; a failed write poisons the log,
+    /// which then refuses every append and is recovered by the next open.
     pub fn append(
         &mut self,
         intent: riffdb_storage_api::ProposalAuditIntentV1,
@@ -722,16 +725,22 @@ impl RedbProposalAuditLog {
         if self.poisoned {
             return Err(storage_error(StorageErrorKind::Unavailable));
         }
-        let mut next = self.sidecar.clone();
-        let frame = next.push_intent(intent).map_err(|error| match error {
-            riffdb_storage_api::StorageValueError::LimitExceeded
-            | riffdb_storage_api::StorageValueError::SizeOverflow => {
-                storage_error(StorageErrorKind::LimitExceeded)
-            }
-            _ => storage_error(StorageErrorKind::InvariantViolation),
-        })?;
-        let frame_len = u64::try_from(frame.len())
-            .map_err(|_| storage_error(StorageErrorKind::LimitExceeded))?;
+        let frame = self
+            .sidecar
+            .push_intent(intent)
+            .map_err(|error| match error {
+                riffdb_storage_api::StorageValueError::LimitExceeded
+                | riffdb_storage_api::StorageValueError::SizeOverflow => {
+                    storage_error(StorageErrorKind::LimitExceeded)
+                }
+                _ => storage_error(StorageErrorKind::InvariantViolation),
+            })?;
+        let Ok(frame_len) = u64::try_from(frame.len()) else {
+            self.poisoned = true;
+            return Err(storage_error(StorageErrorKind::LimitExceeded));
+        };
+        // The intent is in the in-memory sidecar from here; only a synced
+        // frame lets it stay there usefully.
         let written = (|| -> std::io::Result<()> {
             let mut file = std::fs::OpenOptions::new().write(true).open(&self.path)?;
             if file.metadata()?.len() != self.length {
@@ -746,7 +755,6 @@ impl RedbProposalAuditLog {
             return Err(storage_error(StorageErrorKind::Unavailable));
         }
         self.length = self.length.saturating_add(frame_len);
-        self.sidecar = next;
         u64::try_from(self.sidecar.intents().len())
             .ok()
             .and_then(std::num::NonZeroU64::new)

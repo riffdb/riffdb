@@ -2863,6 +2863,44 @@ enum ServiceLifecycle {
     },
 }
 
+/// Whether `intent` may follow its request's `lifecycle`: a `Started` or a
+/// standalone refusal opens a request, and one terminal that repeats the
+/// start's identity closes an open one.
+fn service_phase_allowed(
+    lifecycle: Option<&ServiceLifecycle>,
+    intent: &ServiceAuditAppendIntentV1,
+) -> bool {
+    match lifecycle {
+        None => match intent.phase() {
+            ServiceAuditPhaseV1::Started
+            | ServiceAuditPhaseV1::Denied
+            | ServiceAuditPhaseV1::Cancelled
+            | ServiceAuditPhaseV1::Failed => {
+                intent.principal().is_some() && intent.link() == ServiceAuditLinkV1::None
+            }
+            _ => false,
+        },
+        Some(ServiceLifecycle::Standalone | ServiceLifecycle::Started { terminal: true, .. }) => {
+            false
+        }
+        Some(ServiceLifecycle::Started {
+            record: started,
+            terminal: false,
+        }) => {
+            intent.phase() != ServiceAuditPhaseV1::Started
+                && started.request_id() == intent.request_id()
+                && started.operation() == intent.operation()
+                && started.principal() == intent.principal()
+                && started.ingress() == intent.ingress()
+                && started.targets() == intent.targets()
+                && started.approval_id() == intent.approval_id()
+                && (started.principal().is_some()
+                    || (intent.phase() == ServiceAuditPhaseV1::Succeeded
+                        && intent.link() == started.link()))
+        }
+    }
+}
+
 /// Whether a `Started` intent names exactly the request's existing `Started`
 /// row (open or terminated): the same operation, principal, ingress, targets
 /// and approval. Only such a start may be replayed.
@@ -3588,6 +3626,91 @@ impl RedbOperationalPorts {
     }
 }
 
+impl RedbOperationalPorts {
+    /// Appends `intents` in their order in one transaction, judging each
+    /// against its request's lifecycle as the earlier intents of this call
+    /// leave it, so one request may open and close inside the call. This is
+    /// the drain of a proposal's write-ahead audit intents (`ADR-0380`
+    /// decision 6): each intent appends exactly as it would alone, in the
+    /// same order, and one already committed appends nothing.
+    pub(crate) fn append_service_audit_sequence(
+        &mut self,
+        intents: &[ServiceAuditAppendIntentV1],
+    ) -> Result<Vec<ServiceAuditAppendResult>, StorageError> {
+        if intents.is_empty() || intents.len() > riffdb_storage_api::MAX_GROUPED_WRITE_TRANSITIONS {
+            return Err(storage_error(StorageErrorKind::LimitExceeded));
+        }
+        let access = self.begin_service_audit_write(&intents.iter().collect::<Vec<_>>())?;
+        let transaction = access.transaction()?;
+        let allocator = validate_administration_tail(&access)?;
+        let distinct_requests = intents
+            .iter()
+            .map(ServiceAuditAppendIntentV1::request_id)
+            .collect::<BTreeSet<_>>();
+        let sequences_by_request = access.service_audit_sequences_for(&distinct_requests)?;
+        let mut lifecycles = BTreeMap::new();
+        for request in &distinct_requests {
+            let audit = transaction.open_table(AUDIT).map_err(table_error)?;
+            let sequences = sequences_by_request
+                .get(request)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            lifecycles.insert(
+                *request,
+                service_lifecycle_in_write(&access, &audit, *request, sequences)?,
+            );
+        }
+        let mut next = allocator;
+        let mut appended = false;
+        let mut results = Vec::with_capacity(intents.len());
+        for intent in intents {
+            let lifecycle = lifecycles
+                .get_mut(&intent.request_id())
+                .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
+            if !service_phase_allowed(lifecycle.as_ref(), intent)
+                || !service_link_is_valid(transaction, intent)?
+            {
+                results.push(conflict(is_matching_start(lifecycle.as_ref(), intent)));
+                continue;
+            }
+            let (assigned, after) = allocate_sequences(next, 1)?;
+            let sequence = assigned
+                .first()
+                .copied()
+                .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
+            next = after;
+            let record = StoredServiceAuditRecordV1::from_intent(sequence, intent);
+            append_audit_record_in_permitted_access(
+                &access,
+                &StoredAdministrationAuditRecordV1::Service(record.clone()),
+            )?;
+            *lifecycle = Some(match lifecycle.take() {
+                Some(ServiceLifecycle::Started {
+                    record: started,
+                    terminal: false,
+                }) => ServiceLifecycle::Started {
+                    record: started,
+                    terminal: true,
+                },
+                _ if intent.phase() == ServiceAuditPhaseV1::Started => ServiceLifecycle::Started {
+                    record: record.clone(),
+                    terminal: false,
+                },
+                _ => ServiceLifecycle::Standalone,
+            });
+            appended = true;
+            results.push(ServiceAuditAppendResult::Appended(record));
+        }
+        if !appended {
+            access.abort()?;
+            return Ok(results);
+        }
+        write_administration_allocator_in_permitted_access(&access, allocator, next)?;
+        access.commit_for(RedbTestOperation::ServiceAudit)?;
+        Ok(results)
+    }
+}
+
 impl ServiceAuditAppendRepository for RedbOperationalPorts {
     fn append_service_audit(
         &mut self,
@@ -3664,36 +3787,7 @@ impl ServiceAuditAppendRepository for RedbOperationalPorts {
                 service_lifecycle_in_write(&access, &audit, intent.request_id(), sequences)?;
             drop(audit);
             matching.push(is_matching_start(lifecycle.as_ref(), intent));
-            let phase_allowed = match lifecycle {
-                None => match intent.phase() {
-                    ServiceAuditPhaseV1::Started => {
-                        intent.principal().is_some() && intent.link() == ServiceAuditLinkV1::None
-                    }
-                    ServiceAuditPhaseV1::Denied
-                    | ServiceAuditPhaseV1::Cancelled
-                    | ServiceAuditPhaseV1::Failed => {
-                        intent.principal().is_some() && intent.link() == ServiceAuditLinkV1::None
-                    }
-                    _ => false,
-                },
-                Some(ServiceLifecycle::Standalone)
-                | Some(ServiceLifecycle::Started { terminal: true, .. }) => false,
-                Some(ServiceLifecycle::Started {
-                    record: started,
-                    terminal: false,
-                }) => {
-                    intent.phase() != ServiceAuditPhaseV1::Started
-                        && started.request_id() == intent.request_id()
-                        && started.operation() == intent.operation()
-                        && started.principal() == intent.principal()
-                        && started.ingress() == intent.ingress()
-                        && started.targets() == intent.targets()
-                        && started.approval_id() == intent.approval_id()
-                        && (started.principal().is_some()
-                            || (intent.phase() == ServiceAuditPhaseV1::Succeeded
-                                && intent.link() == started.link()))
-                }
-            };
+            let phase_allowed = service_phase_allowed(lifecycle.as_ref(), intent);
             allowed.push(phase_allowed && service_link_is_valid(transaction, intent)?);
         }
 
@@ -3781,36 +3875,7 @@ impl ServiceAuditAppendRepository for RedbOperationalPorts {
                 .unwrap_or(&[]);
             let lifecycle = service_lifecycle_in_access(&access, intent.request_id(), sequences)?;
             matching.push(is_matching_start(lifecycle.as_ref(), intent));
-            let phase_allowed = match lifecycle {
-                None => match intent.phase() {
-                    ServiceAuditPhaseV1::Started => {
-                        intent.principal().is_some() && intent.link() == ServiceAuditLinkV1::None
-                    }
-                    ServiceAuditPhaseV1::Denied
-                    | ServiceAuditPhaseV1::Cancelled
-                    | ServiceAuditPhaseV1::Failed => {
-                        intent.principal().is_some() && intent.link() == ServiceAuditLinkV1::None
-                    }
-                    _ => false,
-                },
-                Some(ServiceLifecycle::Standalone)
-                | Some(ServiceLifecycle::Started { terminal: true, .. }) => false,
-                Some(ServiceLifecycle::Started {
-                    record: started,
-                    terminal: false,
-                }) => {
-                    intent.phase() != ServiceAuditPhaseV1::Started
-                        && started.request_id() == intent.request_id()
-                        && started.operation() == intent.operation()
-                        && started.principal() == intent.principal()
-                        && started.ingress() == intent.ingress()
-                        && started.targets() == intent.targets()
-                        && started.approval_id() == intent.approval_id()
-                        && (started.principal().is_some()
-                            || (intent.phase() == ServiceAuditPhaseV1::Succeeded
-                                && intent.link() == started.link()))
-                }
-            };
+            let phase_allowed = service_phase_allowed(lifecycle.as_ref(), intent);
             allowed.push(phase_allowed && service_link_is_valid_access(&access, intent)?);
         }
         let selected = intents
