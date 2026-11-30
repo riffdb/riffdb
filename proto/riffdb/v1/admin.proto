@@ -1238,3 +1238,127 @@ enum PromotionReceiptLossAcknowledgement {
 message AcknowledgePromotionReceiptLossResponse {
   PromotionReceiptLossAcknowledgement outcome = 1;
 }
+
+// ADR-0387 decision 12: the cluster operator surface of a control-plane
+// member (`riffdb cluster`). Administration surface only: no MCP tool and no
+// application SDK call reaches it. No message names an epoch, term, vote or
+// designation, forces membership or unfences.
+enum ClusterAcknowledgementMode {
+  CLUSTER_ACKNOWLEDGEMENT_MODE_UNSPECIFIED = 0;
+  CLUSTER_ACKNOWLEDGEMENT_MODE_LOCAL = 1;
+  CLUSTER_ACKNOWLEDGEMENT_MODE_QUORUM = 2;
+}
+
+// The replicated policy (ADR-0387 annex 4.8). A local policy names no
+// acknowledgement count and no automatic failover.
+message ClusterPolicy {
+  ClusterAcknowledgementMode mode = 1;
+  uint32 acknowledgement_count = 2;
+  bool auto_failover = 3;
+}
+
+// One member record of the applied membership.
+message ClusterMember {
+  uint64 node_id = 1;
+  // The member's cluster listener, an https URL.
+  string endpoint = 2;
+  // The canonical DNS name or IP literal its member leaf is valid for.
+  string tls_identity = 3;
+  // The 16-byte registration hold the primary keeps for the member; empty
+  // until one is recorded.
+  bytes registration_hold = 4;
+  // A voter of the current configuration; otherwise a learner.
+  bool voter = 5;
+}
+
+// The membership as the answering node has applied it.
+message ClusterStatus {
+  // 16 bytes.
+  bytes cluster_id = 1;
+  // The answering node.
+  uint64 node_id = 2;
+  // At most 2 * MAX_REPLICATION_VOTERS_V1 records, in node id order.
+  repeated ClusterMember members = 3;
+  // A joint configuration is applied: a membership change is in flight.
+  bool membership_changing = 4;
+  // The node the latest applied designation names; 0, which names no node,
+  // before the first designation.
+  uint64 designated_node_id = 5;
+  // The latest applied policy.
+  ClusterPolicy policy = 6;
+}
+
+// Why a cluster operation was refused; nothing changed.
+enum ClusterRefusal {
+  CLUSTER_REFUSAL_UNSPECIFIED = 0;
+  // The node hosts no control plane, or it is not running.
+  CLUSTER_REFUSAL_NOT_CONFIGURED = 1;
+  // The node does not lead the control plane; retry on the leader.
+  CLUSTER_REFUSAL_NOT_LEADER = 2;
+  // Another membership or policy change is in flight; retry.
+  CLUSTER_REFUSAL_IN_PROGRESS = 3;
+  CLUSTER_REFUSAL_ALREADY_MEMBER = 4;
+  // The record is not over https, names no identity, or its identity is in use.
+  CLUSTER_REFUSAL_INVALID_RECORD = 5;
+  CLUSTER_REFUSAL_UNKNOWN_MEMBER = 6;
+  // A new voter must first join as a learner.
+  CLUSTER_REFUSAL_NOT_LEARNER = 7;
+  CLUSTER_REFUSAL_NOT_VOTER = 8;
+  // The learner has not caught up with the control log.
+  CLUSTER_REFUSAL_LEARNER_BEHIND = 9;
+  // The designated primary leaves only after a switchover.
+  CLUSTER_REFUSAL_REMOVES_DESIGNATED_PRIMARY = 10;
+  // The acknowledgement count would leave ceil(N/2) - 1 to N - 1.
+  CLUSTER_REFUSAL_ACKNOWLEDGEMENT_OUT_OF_RANGE = 11;
+  CLUSTER_REFUSAL_LIMIT_EXCEEDED = 12;
+  // An open contract cutover could not be settled first (annex 4.10).
+  CLUSTER_REFUSAL_CUTOVER_UNSETTLED = 13;
+  // The new configuration alone did not cover the barrier target (annex 4.4).
+  CLUSTER_REFUSAL_BARRIER_NOT_COVERED = 14;
+  // A quorum policy whose count is 0, or a local one naming a count.
+  CLUSTER_REFUSAL_INVALID_POLICY = 15;
+}
+
+message GetClusterStatusRequest {
+  bytes request_id = 1;
+}
+
+message GetClusterStatusResponse {
+  oneof result {
+    ClusterStatus status = 1;
+    ClusterRefusal refused = 2;
+  }
+}
+
+message ClusterLearner {
+  // The node id the joiner's control store minted.
+  uint64 node_id = 1;
+  string endpoint = 2;
+  string tls_identity = 3;
+}
+
+message ClusterVoterReplacement {
+  uint64 voter_node_id = 1;
+  uint64 learner_node_id = 2;
+}
+
+// One explicit membership or policy change (ADR-0387 decision 8, annex 4.4
+// and 4.8), served by the leader.
+message ChangeClusterRequest {
+  bytes request_id = 1;
+  oneof change {
+    ClusterLearner add_learner = 2;
+    uint64 promote_learner = 3;
+    uint64 remove_member = 4;
+    ClusterVoterReplacement replace_voter = 5;
+    ClusterPolicy set_policy = 6;
+  }
+}
+
+message ChangeClusterResponse {
+  oneof result {
+    // The membership the change ended at.
+    ClusterStatus changed = 1;
+    ClusterRefusal refused = 2;
+  }
+}

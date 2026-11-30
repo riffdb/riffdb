@@ -1713,6 +1713,8 @@ const fn operation_name(operation: ServiceOperationV1) -> &'static str {
         ServiceOperationV1::RetireFollower => "retire_follower",
         ServiceOperationV1::AbandonSaga => "abandon_saga",
         ServiceOperationV1::AcknowledgePromotionReceiptLoss => "acknowledge_promotion_receipt_loss",
+        ServiceOperationV1::GetClusterStatus => "get_cluster_status",
+        ServiceOperationV1::ChangeCluster => "change_cluster",
         ServiceOperationV1::FenceReplicationPrimary => "fence_replication_primary",
         ServiceOperationV1::StreamChangelog => "stream_changelog",
         ServiceOperationV1::PromoteFollower => "promote_follower",

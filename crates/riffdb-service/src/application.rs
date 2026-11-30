@@ -242,6 +242,27 @@ pub trait AdministrationApplication: Send + Sync {
         Box::pin(async { Err(riffdb_errors::PublicError::storage_unavailable().into()) })
     }
 
+    /// Reads the control plane's applied membership and policy (`ADR-0387`
+    /// decision 12). Administration gRPC and CLI only.
+    fn get_cluster_status(
+        &self,
+        _context: RequestContext,
+        _request: crate::GetClusterStatusRequest,
+    ) -> ServiceFuture<'_, crate::ClusterResult> {
+        Box::pin(async { Err(riffdb_errors::PublicError::storage_unavailable().into()) })
+    }
+
+    /// Applies one explicit control-plane membership or policy change on the
+    /// leader (`ADR-0387` decisions 8 and 12). Administration gRPC and CLI
+    /// only.
+    fn change_cluster(
+        &self,
+        _context: RequestContext,
+        _request: crate::ChangeClusterRequest,
+    ) -> ServiceFuture<'_, crate::ClusterResult> {
+        Box::pin(async { Err(riffdb_errors::PublicError::storage_unavailable().into()) })
+    }
+
     /// Retires exactly the selected registration generation through durable audit.
     fn retire_follower(
         &self,

@@ -13,6 +13,8 @@ pub use riffdb_proto::DATABASE_METADATA_KEY;
 #[cfg(feature = "server")]
 mod authentication;
 #[cfg(feature = "server")]
+mod cluster_conversion;
+#[cfg(feature = "server")]
 mod codec;
 #[cfg(feature = "server")]
 mod conversion;
@@ -50,6 +52,8 @@ pub mod generated_app {
 
 #[cfg(feature = "server")]
 pub use authentication::*;
+#[cfg(feature = "server")]
+pub use cluster_conversion::*;
 #[cfg(feature = "server")]
 pub use conversion::*;
 #[cfg(feature = "server")]

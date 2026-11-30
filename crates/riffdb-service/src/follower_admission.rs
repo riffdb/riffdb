@@ -123,6 +123,8 @@ pub const fn operation_grows_authoritative_storage(operation: ServiceOperationV1
         | RetireFollower
         | AbandonSaga
         | AcknowledgePromotionReceiptLoss
+        | GetClusterStatus
+        | ChangeCluster
         | FenceReplicationPrimary
         | StreamChangelog
         | PromoteFollower => false,
@@ -160,6 +162,7 @@ pub const fn operation_uses_write_rate_bucket(operation: ServiceOperationV1) -> 
         | RetireFollower
         | AbandonSaga
         | AcknowledgePromotionReceiptLoss
+        | ChangeCluster
         | FenceReplicationPrimary
         | PromoteFollower => true,
         ValidateContract
@@ -199,6 +202,7 @@ pub const fn operation_uses_write_rate_bucket(operation: ServiceOperationV1) -> 
         | GetApplicationExportPage
         | GetApplicationExport
         | GetApplicationReimport
+        | GetClusterStatus
         | StreamChangelog => false,
     }
 }
@@ -270,6 +274,8 @@ fn requires_primary(operation: ServiceOperationV1) -> bool {
         | RetireFollower
         | AbandonSaga
         | AcknowledgePromotionReceiptLoss
+        | GetClusterStatus
+        | ChangeCluster
         | FenceReplicationPrimary
         | StreamChangelog
         | PromoteFollower => true,

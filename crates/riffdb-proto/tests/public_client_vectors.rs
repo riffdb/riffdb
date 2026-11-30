@@ -1597,6 +1597,81 @@ fn expected_enum_values() -> BTreeSet<String> {
             "PROMOTION_RECEIPT_FINDING_ACKNOWLEDGED",
         ),
         (
+            "riffdb.v1.ClusterAcknowledgementMode",
+            0,
+            "CLUSTER_ACKNOWLEDGEMENT_MODE_UNSPECIFIED",
+        ),
+        (
+            "riffdb.v1.ClusterAcknowledgementMode",
+            1,
+            "CLUSTER_ACKNOWLEDGEMENT_MODE_LOCAL",
+        ),
+        (
+            "riffdb.v1.ClusterAcknowledgementMode",
+            2,
+            "CLUSTER_ACKNOWLEDGEMENT_MODE_QUORUM",
+        ),
+        ("riffdb.v1.ClusterRefusal", 0, "CLUSTER_REFUSAL_UNSPECIFIED"),
+        (
+            "riffdb.v1.ClusterRefusal",
+            1,
+            "CLUSTER_REFUSAL_NOT_CONFIGURED",
+        ),
+        ("riffdb.v1.ClusterRefusal", 2, "CLUSTER_REFUSAL_NOT_LEADER"),
+        ("riffdb.v1.ClusterRefusal", 3, "CLUSTER_REFUSAL_IN_PROGRESS"),
+        (
+            "riffdb.v1.ClusterRefusal",
+            4,
+            "CLUSTER_REFUSAL_ALREADY_MEMBER",
+        ),
+        (
+            "riffdb.v1.ClusterRefusal",
+            5,
+            "CLUSTER_REFUSAL_INVALID_RECORD",
+        ),
+        (
+            "riffdb.v1.ClusterRefusal",
+            6,
+            "CLUSTER_REFUSAL_UNKNOWN_MEMBER",
+        ),
+        ("riffdb.v1.ClusterRefusal", 7, "CLUSTER_REFUSAL_NOT_LEARNER"),
+        ("riffdb.v1.ClusterRefusal", 8, "CLUSTER_REFUSAL_NOT_VOTER"),
+        (
+            "riffdb.v1.ClusterRefusal",
+            9,
+            "CLUSTER_REFUSAL_LEARNER_BEHIND",
+        ),
+        (
+            "riffdb.v1.ClusterRefusal",
+            10,
+            "CLUSTER_REFUSAL_REMOVES_DESIGNATED_PRIMARY",
+        ),
+        (
+            "riffdb.v1.ClusterRefusal",
+            11,
+            "CLUSTER_REFUSAL_ACKNOWLEDGEMENT_OUT_OF_RANGE",
+        ),
+        (
+            "riffdb.v1.ClusterRefusal",
+            12,
+            "CLUSTER_REFUSAL_LIMIT_EXCEEDED",
+        ),
+        (
+            "riffdb.v1.ClusterRefusal",
+            13,
+            "CLUSTER_REFUSAL_CUTOVER_UNSETTLED",
+        ),
+        (
+            "riffdb.v1.ClusterRefusal",
+            14,
+            "CLUSTER_REFUSAL_BARRIER_NOT_COVERED",
+        ),
+        (
+            "riffdb.v1.ClusterRefusal",
+            15,
+            "CLUSTER_REFUSAL_INVALID_POLICY",
+        ),
+        (
             "riffdb.v1.PromotionReceiptLossAcknowledgement",
             0,
             "PROMOTION_RECEIPT_LOSS_ACKNOWLEDGEMENT_UNSPECIFIED",

@@ -147,6 +147,12 @@ pub enum ServiceOperationV1 {
     /// (`ADR-0379` decision 11). Operator administration only; it quiets the
     /// standing finding and never lifts a fence.
     AcknowledgePromotionReceiptLoss,
+    /// Read the control plane's applied membership and policy (`ADR-0387`
+    /// decision 12). Operator administration only.
+    GetClusterStatus,
+    /// One explicit control-plane membership or policy change (`ADR-0387`
+    /// decisions 8 and 12). Operator administration only.
+    ChangeCluster,
 }
 
 /// How an operation meets an open contract cutover proposal at the
@@ -172,7 +178,7 @@ include!("generated/service_operation_cutover_hold.rs");
 
 impl ServiceOperationV1 {
     /// Every accepted v1 service operation, in tag order.
-    pub const ALL: [Self; 65] = [
+    pub const ALL: [Self; 67] = [
         Self::ValidateContract,
         Self::ExplainCommand,
         Self::DeployContract,
@@ -238,6 +244,8 @@ impl ServiceOperationV1 {
         Self::RecoverCommandOutcome,
         Self::AbandonSaga,
         Self::AcknowledgePromotionReceiptLoss,
+        Self::GetClusterStatus,
+        Self::ChangeCluster,
     ];
 
     /// Returns the stable v1 semantic tag.
@@ -309,6 +317,8 @@ impl ServiceOperationV1 {
             Self::RecoverCommandOutcome => 0x3f,
             Self::AbandonSaga => 0x40,
             Self::AcknowledgePromotionReceiptLoss => 0x41,
+            Self::GetClusterStatus => 0x42,
+            Self::ChangeCluster => 0x43,
         }
     }
 
@@ -381,6 +391,8 @@ impl ServiceOperationV1 {
             0x3f => Some(Self::RecoverCommandOutcome),
             0x40 => Some(Self::AbandonSaga),
             0x41 => Some(Self::AcknowledgePromotionReceiptLoss),
+            0x42 => Some(Self::GetClusterStatus),
+            0x43 => Some(Self::ChangeCluster),
             _ => None,
         }
     }
@@ -759,6 +771,11 @@ impl ServiceAuditTargetsV1 {
             // retired promotion it binds is the store's own, recorded in the
             // external acknowledgement (`ADR-0379` decision 11).
             ServiceOperationV1::AcknowledgePromotionReceiptLoss => self.is_empty(),
+            // A cluster operation names members by node id in its request, not
+            // as audit targets: the control plane's own log records them.
+            ServiceOperationV1::GetClusterStatus | ServiceOperationV1::ChangeCluster => {
+                self.is_empty()
+            }
             _ => true,
         }
     }
@@ -928,7 +945,7 @@ mod tests {
 
     #[test]
     fn service_operation_registry_is_exact_and_closed() {
-        let expected: Vec<u8> = (0x01..=0x41).collect();
+        let expected: Vec<u8> = (0x01..=0x43).collect();
         assert_eq!(
             ServiceOperationV1::ALL
                 .into_iter()
@@ -991,7 +1008,11 @@ mod tests {
             ServiceOperationV1::from_tag(0x41),
             Some(ServiceOperationV1::AcknowledgePromotionReceiptLoss)
         );
-        assert_eq!(ServiceOperationV1::from_tag(0x42), None);
+        assert_eq!(
+            ServiceOperationV1::from_tag(0x43),
+            Some(ServiceOperationV1::ChangeCluster)
+        );
+        assert_eq!(ServiceOperationV1::from_tag(0x44), None);
         assert_eq!(ServiceOperationV1::from_tag(u8::MAX), None);
     }
 

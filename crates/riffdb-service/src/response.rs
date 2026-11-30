@@ -706,6 +706,19 @@ impl ServiceResponseCharge for crate::AcknowledgePromotionReceiptLossResult {
         fixed_charge(2)
     }
 }
+impl sealed::Sealed for crate::ClusterResult {}
+impl ServiceResponseCharge for crate::ClusterResult {
+    fn service_response_charge_v1(
+        &self,
+    ) -> Result<ServiceResponseChargeV1, ServiceResponseChargeOverflow> {
+        // Each bounded member record, plus the status header.
+        let members = match self {
+            Self::Status(status) => status.members.len(),
+            Self::Refused(_) => 0,
+        };
+        fixed_charge(8 + 4 * members)
+    }
+}
 impl sealed::Sealed for crate::FenceReplicationPrimaryResult {}
 impl ServiceResponseCharge for crate::FenceReplicationPrimaryResult {
     fn service_response_charge_v1(

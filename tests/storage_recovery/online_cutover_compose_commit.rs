@@ -580,6 +580,78 @@ fn a_composed_and_withdrawn_cutover_leaves_the_stage_ready_and_commit_applies_th
     }
 }
 
+/// A membership change settles the open cutover first (ADR-0387 annex
+/// 4.10): with none open it finds nothing; a `Proposed` attempt is withdrawn
+/// with reason `MembershipChange` through the same withdrawal sync row,
+/// leaving the stage ready; an `Activating` attempt is reported and left
+/// exactly as it was, to be quorum-acknowledged by the caller.
+// req: CPC-017
+#[test]
+fn a_membership_change_withdraws_a_proposed_cutover_and_reports_an_activating_one() {
+    use riffdb_storage_redb::MembershipCutoverSettlement as Settlement;
+    let root = TestRoot::new("cutover-membership-settle");
+    let layout = Layout::under(&root.0);
+    let (built, ports) = build_harness(&layout, true);
+    let ports = ports.expect("ports kept");
+    let shared = ports.shared_ports();
+    let maintenance = layout.maintenance();
+    let cutover = migration_cutover(built.digest);
+    let settle =
+        || RedbOnlineMigrationController::settle_for_membership_change(&maintenance, &shared);
+
+    // CatchingUp: no attempt is open, and nothing changes.
+    let catching_up = receipt(&maintenance);
+    assert_eq!(settle().expect("settle"), Settlement::Settled);
+    assert_eq!(receipt(&maintenance), catching_up);
+
+    // Proposed: withdrawn for the membership change; the stage is at P.
+    let stage = layout.source_stage(&maintenance);
+    let before = stage_state(&stage);
+    let _ = RedbOnlineMigrationController::propose_cutover(
+        &maintenance,
+        &stage,
+        harness_operation(),
+        &cutover,
+    )
+    .expect("propose");
+    assert_eq!(settle().expect("settle"), Settlement::Withdrawn);
+    let withdrawn = receipt(&maintenance);
+    assert_eq!(
+        withdrawn.current_phase(),
+        OnlineMigrationPhaseV1::CatchingUp
+    );
+    assert_eq!(
+        withdrawn.last_withdrawal(),
+        Some(OnlineMigrationWithdrawalReasonV1::MembershipChange)
+    );
+    assert_eq!(stage_state(&stage), before, "withdrawal changed the stage");
+    // The withdrawn attempt is not withdrawn twice, and settling again
+    // finds nothing open.
+    assert!(
+        !shared
+            .emit_online_migration_withdrawal_v3(harness_operation(), NonZeroU64::MIN)
+            .unwrap()
+    );
+    assert_eq!(settle().expect("settle"), Settlement::Settled);
+
+    // Activating: reported, and left exactly as it was.
+    let _ = RedbOnlineMigrationController::propose_cutover(
+        &maintenance,
+        &stage,
+        harness_operation(),
+        &cutover,
+    )
+    .expect("propose again");
+    let activating =
+        RedbOnlineMigrationController::activate_cutover(&maintenance, harness_operation())
+            .expect("activate");
+    assert_eq!(settle().expect("settle"), Settlement::Activating);
+    assert_eq!(receipt(&maintenance), activating);
+    assert_eq!(stage_state(&stage), before);
+    drop(stage);
+    let _ = ports.complete_graceful_close();
+}
+
 /// Copies a closed or idle store and the files it owns to `to`.
 pub(super) fn copy_store_files(from: &Path, to: &Path) {
     let from_name = from.file_name().unwrap().to_string_lossy().into_owned();

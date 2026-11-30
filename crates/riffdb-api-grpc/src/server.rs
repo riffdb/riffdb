@@ -1947,6 +1947,12 @@ fn normal_v1_method(path: &str) -> Option<(ServiceOperationV1, bool, bool)> {
             false,
             false,
         )),
+        "/riffdb.v1.AdminService/GetClusterStatus" => {
+            Some((ServiceOperationV1::GetClusterStatus, false, false))
+        }
+        "/riffdb.v1.AdminService/ChangeCluster" => {
+            Some((ServiceOperationV1::ChangeCluster, false, false))
+        }
         "/riffdb.v1.AdminService/FenceReplicationPrimary" => {
             Some((ServiceOperationV1::FenceReplicationPrimary, false, false))
         }
@@ -5229,6 +5235,44 @@ impl AdminService for GrpcApplication {
         Ok(Response::new(
             crate::acknowledge_promotion_receipt_loss_result_to_proto(result),
         ))
+    }
+
+    async fn get_cluster_status(
+        &self,
+        request: Request<v1::GetClusterStatusRequest>,
+    ) -> Result<Response<v1::GetClusterStatusResponse>, Status> {
+        let (metadata, _peer, message) = split_request(request);
+        let lifecycle = self.select_lifecycle(&metadata)?;
+        let (service, principal, deadline) = self.normal_batch_invocation_with(
+            lifecycle.as_ref(),
+            ServiceOperationV1::GetClusterStatus,
+            &metadata,
+        )?;
+        let (request_id, request) = crate::get_cluster_status_request_from_proto(message)?;
+        let (context, _cancellation) =
+            Self::finish_normal_invocation(request_id, principal, deadline);
+        let result = map_service(service.get_cluster_status(context, request).await)?;
+        Ok(Response::new(crate::get_cluster_status_result_to_proto(
+            result,
+        )))
+    }
+
+    async fn change_cluster(
+        &self,
+        request: Request<v1::ChangeClusterRequest>,
+    ) -> Result<Response<v1::ChangeClusterResponse>, Status> {
+        let (metadata, _peer, message) = split_request(request);
+        let lifecycle = self.select_lifecycle(&metadata)?;
+        let (service, principal, deadline) = self.normal_batch_invocation_with(
+            lifecycle.as_ref(),
+            ServiceOperationV1::ChangeCluster,
+            &metadata,
+        )?;
+        let (request_id, request) = crate::change_cluster_request_from_proto(message)?;
+        let (context, _cancellation) =
+            Self::finish_normal_invocation(request_id, principal, deadline);
+        let result = map_service(service.change_cluster(context, request).await)?;
+        Ok(Response::new(crate::change_cluster_result_to_proto(result)))
     }
 
     async fn retire_follower(

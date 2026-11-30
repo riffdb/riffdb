@@ -32,6 +32,19 @@ pub enum ActivatingCutoverResolution {
     AwaitingDesignee,
 }
 
+/// What settling an open contract cutover before a voter configuration
+/// change found (`ADR-0387` annex 4.10).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MembershipCutoverSettlement {
+    /// No cutover attempt is open.
+    Settled,
+    /// A `Proposed` attempt was withdrawn with reason `MembershipChange`.
+    Withdrawn,
+    /// An `Activating` attempt is open: its cutover is on the primary's
+    /// history and must be quorum-acknowledged before the change appends.
+    Activating,
+}
+
 /// Storage-level coordinator driving online `Snapshotting`, crash-resumable
 /// `Backfilling` / `Paused` custody, and fail-closed stage cleanup (`ADR-0352`).
 pub struct RedbOnlineMigrationController;
@@ -764,6 +777,33 @@ impl RedbOnlineMigrationController {
         let _ = shared_ports.emit_online_migration_withdrawal_v3(operation_id, attempt)?;
         maintenance.replace_online_contract_migration_receipt(&withdrawn, &current)?;
         Ok(withdrawn)
+    }
+
+    /// Settles the open cutover attempt before a membership change appends a
+    /// voter configuration (`ADR-0387` annex 4.10): withdraws a `Proposed`
+    /// attempt with reason `MembershipChange`, exactly as
+    /// [`Self::withdraw_cutover`] does, and reports an `Activating` one
+    /// unchanged. The caller holds the online receipt lock.
+    pub fn settle_for_membership_change(
+        maintenance: &RedbMaintenanceStorage,
+        shared_ports: &RedbSharedPorts,
+    ) -> Result<MembershipCutoverSettlement, StorageError> {
+        let Some(active) = maintenance.active_online_contract_migration_receipt()? else {
+            return Ok(MembershipCutoverSettlement::Settled);
+        };
+        match active.current_phase() {
+            OnlineMigrationPhaseV1::Proposed => {
+                let _ = Self::withdraw_cutover(
+                    maintenance,
+                    shared_ports,
+                    active.operation_id(),
+                    OnlineMigrationWithdrawalReasonV1::MembershipChange,
+                )?;
+                Ok(MembershipCutoverSettlement::Withdrawn)
+            }
+            OnlineMigrationPhaseV1::Activating => Ok(MembershipCutoverSettlement::Activating),
+            _ => Ok(MembershipCutoverSettlement::Settled),
+        }
     }
 
     /// Transitions an online migration receipt from `Backfilling` to

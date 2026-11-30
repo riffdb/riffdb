@@ -1139,6 +1139,22 @@ impl ProductionGraphBuilder {
         .with_storage_capacity_reporter(Arc::new(
             crate::storage_capacity_log::StorageCapacityLog::new(database_alias),
         ));
+        // ADR-0387 decision 12: the cluster operator surface, on a node that
+        // hosts a control plane and serves as a source.
+        let providers = match replication_source.as_ref() {
+            Some(source) if crate::control_plane_host::configured() => providers
+                .with_cluster_administration(Arc::new(
+                    crate::cluster_administration::ClusterAdministration::new(
+                        crate::cluster_administration::ReleaseBarrier::new(
+                            storage.clone(),
+                            Some(source.subscribe_acknowledgements()),
+                            replication_quorum.quorum_ack_timeout(),
+                            maintenance.membership_cutover_settler(storage.clone()),
+                        ),
+                    ),
+                )),
+            _ => providers,
+        };
         let providers = providers
             .with_application_export(application_export)
             .with_application_reimport(application_reimport)

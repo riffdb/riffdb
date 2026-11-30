@@ -110,4 +110,6 @@ service AdminService {
   rpc DemotePrimaryToFollower(DemotePrimaryToFollowerRequest) returns (DemotePrimaryToFollowerResponse);
   rpc AbandonSaga(AbandonSagaRequest) returns (AbandonSagaResponse);
   rpc AcknowledgePromotionReceiptLoss(AcknowledgePromotionReceiptLossRequest) returns (AcknowledgePromotionReceiptLossResponse);
+  rpc GetClusterStatus(GetClusterStatusRequest) returns (GetClusterStatusResponse);
+  rpc ChangeCluster(ChangeClusterRequest) returns (ChangeClusterResponse);
 }

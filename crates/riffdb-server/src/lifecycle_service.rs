@@ -572,6 +572,28 @@ delegate_operation! {
 }
 
 impl AdministrationApplication for LifecycleApplicationService {
+    fn get_cluster_status(
+        &self,
+        context: RequestContext,
+        request: riffdb_service::GetClusterStatusRequest,
+    ) -> ServiceFuture<'_, riffdb_service::ClusterResult> {
+        let Some(service) = self.admit(ServiceOperationV1::GetClusterStatus) else {
+            return unavailable();
+        };
+        Box::pin(async move { service.get_cluster_status(context, request).await })
+    }
+
+    fn change_cluster(
+        &self,
+        context: RequestContext,
+        request: riffdb_service::ChangeClusterRequest,
+    ) -> ServiceFuture<'_, riffdb_service::ClusterResult> {
+        let Some(service) = self.admit(ServiceOperationV1::ChangeCluster) else {
+            return unavailable();
+        };
+        Box::pin(async move { service.change_cluster(context, request).await })
+    }
+
     fn acknowledge_promotion_receipt_loss(
         &self,
         context: RequestContext,
@@ -2318,6 +2340,34 @@ impl ContextualSubscriptionApplication for ProductionApplicationService {
 }
 
 impl AdministrationApplication for ProductionApplicationService {
+    fn get_cluster_status(
+        &self,
+        context: RequestContext,
+        request: riffdb_service::GetClusterStatusRequest,
+    ) -> ServiceFuture<'_, riffdb_service::ClusterResult> {
+        // A read of the control plane's applied state, released as any
+        // read is: only while this node still admits at its epoch.
+        let Some(admission) = self.control_admit() else {
+            return unavailable();
+        };
+        self.released_read(admission, self.service.get_cluster_status(context, request))
+    }
+
+    fn change_cluster(
+        &self,
+        context: RequestContext,
+        request: riffdb_service::ChangeClusterRequest,
+    ) -> ServiceFuture<'_, riffdb_service::ClusterResult> {
+        // A change is committed by the control plane's own log quorum before
+        // it is answered (ADR-0387 decision 8); its audit rows change no
+        // replicated data state, so, as for a fence, the answer is not held
+        // for the changelog acknowledgement quorum.
+        if self.control_admit().is_none() {
+            return unavailable();
+        }
+        self.service.change_cluster(context, request)
+    }
+
     fn acknowledge_promotion_receipt_loss(
         &self,
         context: RequestContext,

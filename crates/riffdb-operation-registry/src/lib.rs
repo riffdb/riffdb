@@ -258,7 +258,7 @@ macro_rules! declaration {
 }
 
 /// Exactly one declaration per [`ServiceOperationV1`], in stable tag order.
-pub const OPERATIONS: [OperationDeclaration; 65] = [
+pub const OPERATIONS: [OperationDeclaration; 67] = [
     declaration_with_types!(
         ValidateContract,
         "riffdb.v1",
@@ -1110,6 +1110,41 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
             Write
         )
     },
+    // The cluster operator surface (`ADR-0387` decision 12): the
+    // administration gRPC surface and the CLI only, never MCP or the
+    // application SDK surface, under promotion's administration authority.
+    OperationDeclaration {
+        ingress: &[
+            ServiceIngressKindV1::Grpc,
+            ServiceIngressKindV1::InProcessTestComparison,
+        ],
+        ..declaration!(
+            GetClusterStatus,
+            "riffdb.v1",
+            "GetClusterStatusRequest",
+            "GetClusterStatusResponse",
+            AdministerCapabilities,
+            ReadOnly,
+            OperatorProtected,
+            OPERATOR_AUDIENCE
+        )
+    },
+    OperationDeclaration {
+        ingress: &[
+            ServiceIngressKindV1::Grpc,
+            ServiceIngressKindV1::InProcessTestComparison,
+        ],
+        ..declaration!(
+            ChangeCluster,
+            "riffdb.v1",
+            "ChangeClusterRequest",
+            "ChangeClusterResponse",
+            AdministerCapabilities,
+            IdempotentMutation,
+            OperatorProtected,
+            OPERATOR_AUDIENCE
+        )
+    },
 ];
 
 /// Complete registry declaration for one public receipted offline-maintenance
@@ -1313,6 +1348,34 @@ mod tests {
         );
     }
 
+    // req: CPC-010
+    #[test]
+    fn cluster_operations_are_operator_only_grpc_administration() {
+        for (operation, tag, idempotency) in [
+            (
+                ServiceOperationV1::GetClusterStatus,
+                0x42,
+                IdempotencyClass::ReadOnly,
+            ),
+            (
+                ServiceOperationV1::ChangeCluster,
+                0x43,
+                IdempotencyClass::IdempotentMutation,
+            ),
+        ] {
+            let entry = declaration(operation);
+            assert_eq!(entry.operation.tag(), tag);
+            assert_eq!(
+                entry.permission,
+                CapabilityPermissionKindV1::AdministerCapabilities
+            );
+            assert_eq!(entry.idempotency, idempotency);
+            assert_eq!(entry.audiences, OPERATOR_AUDIENCE);
+            assert!(!entry.ingress.contains(&ServiceIngressKindV1::McpHttp));
+            assert!(!entry.ingress.contains(&ServiceIngressKindV1::RestHttp));
+        }
+    }
+
     // req: REP-003, REP-005
     #[test]
     fn replication_stream_has_its_own_auditable_service_operation() {
@@ -1428,6 +1491,8 @@ mod tests {
                     | ServiceOperationV1::RecoverCommandOutcome
                     | ServiceOperationV1::AbandonSaga
                     | ServiceOperationV1::AcknowledgePromotionReceiptLoss
+                    | ServiceOperationV1::GetClusterStatus
+                    | ServiceOperationV1::ChangeCluster
             );
             assert_eq!(
                 entry.ingress,

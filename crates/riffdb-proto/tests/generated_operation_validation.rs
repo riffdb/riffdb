@@ -173,8 +173,8 @@ fn generated_adapters_reproduce_frozen_public_fixtures_byte_for_byte() {
 #[test]
 fn generated_inventory_covers_every_registry_operation_in_tag_order() {
     assert_eq!(riffdb_proto::GENERATED_OPERATION_REGISTRY_VERSION, 1);
-    assert_eq!(riffdb_proto::GENERATED_PUBLIC_OPERATION_COUNT, 65);
-    assert_eq!(riffdb_proto::GENERATED_PUBLIC_VALIDATION_MESSAGES.len(), 65);
+    assert_eq!(riffdb_proto::GENERATED_PUBLIC_OPERATION_COUNT, 67);
+    assert_eq!(riffdb_proto::GENERATED_PUBLIC_VALIDATION_MESSAGES.len(), 67);
     let stream = &riffdb_proto::GENERATED_PUBLIC_VALIDATION_MESSAGES[60];
     assert_eq!((stream.tag, stream.operation), (0x3d, "StreamChangelog"));
     assert_eq!(
@@ -258,6 +258,17 @@ fn generated_inventory_covers_every_registry_operation_in_tag_order() {
         ),
         (1, 1)
     );
+    // The cluster operator surface (`ADR-0387` decision 12).
+    for (index, tag, operation, fields) in [
+        (65, 0x42, "GetClusterStatus", (1, 2)),
+        (66, 0x43, "ChangeCluster", (6, 2)),
+    ] {
+        let entry = &riffdb_proto::GENERATED_PUBLIC_VALIDATION_MESSAGES[index];
+        assert_eq!((entry.tag, entry.operation), (tag, operation));
+        assert_eq!(entry.request, format!("riffdb.v1.{operation}Request"));
+        assert_eq!(entry.response, format!("riffdb.v1.{operation}Response"));
+        assert_eq!((entry.request_fields, entry.response_fields), fields);
+    }
     for (index, entry) in riffdb_proto::GENERATED_PUBLIC_VALIDATION_MESSAGES
         .iter()
         .enumerate()

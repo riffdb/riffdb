@@ -210,6 +210,7 @@ pub struct ServiceProviders {
     pub(crate) installation: Option<Arc<dyn ApplicationInstallationCoordinatorPort>>,
     pub(crate) promotion_receipt_loss_acknowledgement:
         Option<Arc<dyn crate::PromotionReceiptLossAcknowledgementPort>>,
+    pub(crate) cluster_administration: Option<Arc<dyn crate::ClusterAdministrationPort>>,
     pub(crate) application_export: Option<Arc<dyn ApplicationExportCoordinatorPort>>,
     pub(crate) application_reimport: Option<Arc<dyn ApplicationReimportCoordinatorPort>>,
     pub(crate) operational: Arc<dyn OperationalStatusPort>,
@@ -287,6 +288,7 @@ impl ServiceProviders {
             migration: None,
             installation: None,
             promotion_receipt_loss_acknowledgement: None,
+            cluster_administration: None,
             application_export: None,
             application_reimport: None,
             operational,
@@ -489,6 +491,17 @@ impl ServiceProviders {
         port: Arc<dyn crate::PromotionReceiptLossAcknowledgementPort>,
     ) -> Self {
         self.promotion_receipt_loss_acknowledgement = Some(port);
+        self
+    }
+
+    /// Installs the server-private owner of the control plane's operator
+    /// surface (`ADR-0387` decision 12).
+    #[must_use]
+    pub fn with_cluster_administration(
+        mut self,
+        port: Arc<dyn crate::ClusterAdministrationPort>,
+    ) -> Self {
+        self.cluster_administration = Some(port);
         self
     }
 

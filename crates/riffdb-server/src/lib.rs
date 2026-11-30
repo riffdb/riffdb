@@ -23,6 +23,7 @@ mod application_reimport_adapter;
 mod archive_worker;
 mod auth_adapters;
 mod clocks;
+mod cluster_administration;
 mod columnar_adapter;
 mod columnar_worker;
 mod config;

@@ -60,6 +60,7 @@ use crate::batch::{
 };
 use crate::cli::{
     AgentCommand, ApplicationCommand, ApplicationLanguage, BackupCommand, CapabilityCommand,
+    ClusterAcknowledgementArg, ClusterCommand, ClusterMemberCommand,
     CapabilityLifecycleFilter, Cli, CommandCommand, CommitCommand, ContextualCommand,
     ContractCommand, ContractSelectionArgs, DemoCommand, EntityCommand, EventCommand,
     EventConsumerArgs, ExportCommand, ExportScope, FollowerCommand, FollowerSelectionArgs,
@@ -2240,6 +2241,7 @@ async fn dispatch(
         TopLevel::Query { command } => query_command(command, config, environment, stdin).await,
         TopLevel::Role { command } => role_command(command, config, environment).await,
         TopLevel::Follower { command } => follower_command(command, config, environment).await,
+        TopLevel::Cluster { command } => cluster_command(command, config, environment).await,
         TopLevel::Capability { command } => {
             capability_command(command, config, environment, stdin).await
         }
@@ -16700,6 +16702,7 @@ const fn command_identity(command: &TopLevel) -> CommandIdentity {
         TopLevel::Follower {
             command: FollowerCommand::AcknowledgeReceiptLoss,
         } => CommandIdentity::FollowerAcknowledgeReceiptLoss,
+        TopLevel::Cluster { command } => cluster_identity(command),
         TopLevel::Server {
             command: ServerCommand::Health,
         } => CommandIdentity::ServerHealth,
@@ -17981,6 +17984,187 @@ fn render_follower_promotion(
 
 /// ADR-0379 decision 11: every outcome is a success; only `acknowledged` and
 /// `already_acknowledged` change what health reports.
+const fn cluster_identity(command: &ClusterCommand) -> CommandIdentity {
+    match command {
+        ClusterCommand::Status => CommandIdentity::ClusterStatus,
+        ClusterCommand::Policy { .. } => CommandIdentity::ClusterPolicy,
+        ClusterCommand::Member { command } => match command {
+            ClusterMemberCommand::Add { .. } => CommandIdentity::ClusterMemberAdd,
+            ClusterMemberCommand::Promote { .. } => CommandIdentity::ClusterMemberPromote,
+            ClusterMemberCommand::Remove { .. } => CommandIdentity::ClusterMemberRemove,
+            ClusterMemberCommand::Replace { .. } => CommandIdentity::ClusterMemberReplace,
+        },
+    }
+}
+
+/// `riffdb cluster` (ADR-0387 decision 12): one audited administration RPC
+/// per invocation, its refusal printed as a typed error that changed nothing.
+async fn cluster_command(
+    command: ClusterCommand,
+    config: &EffectiveConfig,
+    environment: &dyn Environment,
+) -> Terminal {
+    use v1::change_cluster_request::Change;
+    let identity = cluster_identity(&command);
+    let metadata = match required_metadata(identity, config, environment) {
+        Ok(metadata) => metadata,
+        Err(terminal) => return terminal,
+    };
+    let request_id = match request_id() {
+        Ok(id) => id,
+        Err(error) => return client_error(identity, &error),
+    };
+    let change = match command {
+        ClusterCommand::Status => None,
+        ClusterCommand::Policy {
+            mode,
+            acknowledgement_count,
+            auto_failover,
+        } => Some(Change::SetPolicy(v1::ClusterPolicy {
+            mode: match mode {
+                ClusterAcknowledgementArg::Local => v1::ClusterAcknowledgementMode::Local,
+                ClusterAcknowledgementArg::Quorum => v1::ClusterAcknowledgementMode::Quorum,
+            } as i32,
+            acknowledgement_count,
+            auto_failover,
+        })),
+        ClusterCommand::Member { command } => Some(match command {
+            ClusterMemberCommand::Add {
+                node_id,
+                endpoint,
+                tls_identity,
+            } => Change::AddLearner(v1::ClusterLearner {
+                node_id: node_id.get(),
+                endpoint,
+                tls_identity,
+            }),
+            ClusterMemberCommand::Promote { node_id } => Change::PromoteLearner(node_id.get()),
+            ClusterMemberCommand::Remove { node_id } => Change::RemoveMember(node_id.get()),
+            ClusterMemberCommand::Replace { voter, learner } => {
+                Change::ReplaceVoter(v1::ClusterVoterReplacement {
+                    voter_node_id: voter.get(),
+                    learner_node_id: learner.get(),
+                })
+            }
+        }),
+    };
+    let mut client = match connect(config).await {
+        Ok(client) => client,
+        Err(error) => return client_error(identity, &error),
+    };
+    let answer = match change {
+        None => client
+            .get_cluster_status(v1::GetClusterStatusRequest { request_id }, &metadata)
+            .await
+            .map(|response| match response.result {
+                Some(v1::get_cluster_status_response::Result::Status(status)) => Ok(status),
+                Some(v1::get_cluster_status_response::Result::Refused(refusal)) => Err(refusal),
+                None => Err(0),
+            }),
+        Some(change) => client
+            .change_cluster(
+                v1::ChangeClusterRequest {
+                    request_id,
+                    change: Some(change),
+                },
+                &metadata,
+            )
+            .await
+            .map(|response| match response.result {
+                Some(v1::change_cluster_response::Result::Changed(status)) => Ok(status),
+                Some(v1::change_cluster_response::Result::Refused(refusal)) => Err(refusal),
+                None => Err(0),
+            }),
+    };
+    match answer {
+        Ok(Ok(status)) => render_cluster_status(identity, &status),
+        Ok(Err(refusal)) => render_cluster_refusal(identity, refusal),
+        Err(error) => client_error(identity, &error),
+    }
+}
+
+fn render_cluster_refusal(identity: CommandIdentity, refusal: i32) -> Terminal {
+    use v1::ClusterRefusal as Refusal;
+    let (code, message) = match Refusal::try_from(refusal) {
+        Ok(Refusal::NotConfigured) => ("cluster_not_configured", "this node hosts no running control plane"),
+        Ok(Refusal::NotLeader) => ("cluster_not_leader", "this node does not lead the control plane; retry on the leader"),
+        Ok(Refusal::InProgress) => ("cluster_change_in_progress", "a membership or policy change is in progress; retry"),
+        Ok(Refusal::AlreadyMember) => ("cluster_already_member", "the node is already a member"),
+        Ok(Refusal::InvalidRecord) => ("cluster_invalid_record", "the member record is invalid or its identity is in use"),
+        Ok(Refusal::UnknownMember) => ("cluster_unknown_member", "the node is not a member"),
+        Ok(Refusal::NotLearner) => ("cluster_not_learner", "a new voter must first join as a learner"),
+        Ok(Refusal::NotVoter) => ("cluster_not_voter", "the node is not a voter"),
+        Ok(Refusal::LearnerBehind) => ("cluster_learner_behind", "the learner has not caught up; retry"),
+        Ok(Refusal::RemovesDesignatedPrimary) => ("cluster_removes_designated_primary", "the designated primary leaves only after a switchover"),
+        Ok(Refusal::AcknowledgementOutOfRange) => ("cluster_acknowledgement_out_of_range", "the acknowledgement count would leave its range for the voters"),
+        Ok(Refusal::LimitExceeded) => ("cluster_limit_exceeded", "the voter or member limit would be exceeded"),
+        Ok(Refusal::CutoverUnsettled) => ("cluster_cutover_unsettled", "an open contract cutover was not settled; retry"),
+        Ok(Refusal::BarrierNotCovered) => ("cluster_barrier_not_covered", "the new configuration did not acknowledge what was quorum-acknowledged; membership is unchanged"),
+        Ok(Refusal::InvalidPolicy) => ("cluster_invalid_policy", "the policy is invalid"),
+        Ok(Refusal::Unspecified) | Err(_) => ("output_render_failed", "output rendering failed"),
+    };
+    local_error(identity, code, message)
+}
+
+fn render_cluster_status(identity: CommandIdentity, status: &v1::ClusterStatus) -> Terminal {
+    #[derive(Serialize)]
+    struct Member {
+        node_id: u64,
+        endpoint: String,
+        tls_identity: String,
+        registration_hold: Option<String>,
+        role: &'static str,
+    }
+    #[derive(Serialize)]
+    struct Policy {
+        mode: &'static str,
+        acknowledgement_count: u32,
+        auto_failover: bool,
+    }
+    #[derive(Serialize)]
+    struct Summary {
+        cluster_id: String,
+        node_id: u64,
+        members: Vec<Member>,
+        membership_changing: bool,
+        designated_node_id: Option<u64>,
+        policy: Policy,
+    }
+    let Some(policy) = status.policy.as_ref() else {
+        return local_error(identity, "output_render_failed", "output rendering failed");
+    };
+    let mode = match v1::ClusterAcknowledgementMode::try_from(policy.mode) {
+        Ok(v1::ClusterAcknowledgementMode::Local) => "local",
+        Ok(v1::ClusterAcknowledgementMode::Quorum) => "quorum",
+        _ => return local_error(identity, "output_render_failed", "output rendering failed"),
+    };
+    let hex = |bytes: &[u8]| bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    let summary = Summary {
+        cluster_id: hex(&status.cluster_id),
+        node_id: status.node_id,
+        members: status
+            .members
+            .iter()
+            .map(|member| Member {
+                node_id: member.node_id,
+                endpoint: member.endpoint.clone(),
+                tls_identity: member.tls_identity.clone(),
+                registration_hold: (!member.registration_hold.is_empty())
+                    .then(|| hex(&member.registration_hold)),
+                role: if member.voter { "voter" } else { "learner" },
+            })
+            .collect(),
+        membership_changing: status.membership_changing,
+        designated_node_id: (status.designated_node_id != 0).then_some(status.designated_node_id),
+        policy: Policy {
+            mode,
+            acknowledgement_count: policy.acknowledgement_count,
+            auto_failover: policy.auto_failover,
+        },
+    };
+    success(identity, "completed", &summary)
+}
+
 fn render_promotion_receipt_loss_acknowledgement(
     identity: CommandIdentity,
     response: &v1::AcknowledgePromotionReceiptLossResponse,

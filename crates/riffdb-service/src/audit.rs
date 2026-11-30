@@ -1001,6 +1001,14 @@ mod tests {
                 ServiceOperationV1::AcknowledgePromotionReceiptLoss,
                 ServiceAuditTargetsV1::empty(),
             ),
+            (
+                ServiceOperationV1::GetClusterStatus,
+                ServiceAuditTargetsV1::empty(),
+            ),
+            (
+                ServiceOperationV1::ChangeCluster,
+                ServiceAuditTargetsV1::empty(),
+            ),
         ];
 
         let public_operations = ServiceOperationV1::ALL
@@ -1019,7 +1027,7 @@ mod tests {
         let expected_nonempty_lengths = [
             0, 2, 1, 0, 1, 2, 1, 2, 2, 2, 2, 1, 0, 0, 1, 0, 0, 1, 1, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1,
             1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 1,
-            1, 0, 1, 1, 1, 0,
+            1, 0, 1, 1, 1, 0, 0, 0,
         ];
         assert_eq!(
             mapped.each_ref().map(|(_, targets)| targets.len()),

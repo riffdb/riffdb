@@ -85,6 +85,7 @@
 - [Remote and Local Application Ingress](operations/REMOTE-INGRESS.md)
 - [Follower Registration and Retirement](operations/FOLLOWER-ADMINISTRATION.md)
 - [Control-Plane Promotion](operations/CONTROL-PLANE-PROMOTION.md)
+- [Cluster Administration](operations/CLUSTER-ADMINISTRATION.md)
 - [Multiple Databases](operations/MULTIPLE-DATABASES.md)
 - [Startup Integrity and Clean Restarts](operations/STARTUP-INTEGRITY.md)
 - [Backup and Restore](backup-restore.md)

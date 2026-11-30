@@ -53,7 +53,7 @@ use riffdb_service::CurrentPolicyPort;
 use riffdb_storage_api::ChangelogHistoryStateV3;
 use riffdb_storage_api::control_store::{
     ControlClusterIdV1, ControlClusterInitV1, ControlInitialMembershipV1, ControlMemberV1,
-    ControlNodeEntropyV1, ControlStorePort, MAX_CONTROL_MEMBERS_V1,
+    ControlNodeEntropyV1, ControlNodeIdV1, ControlStorePort, MAX_CONTROL_MEMBERS_V1,
 };
 use tokio::sync::Semaphore;
 use tonic::metadata::{Ascii, MetadataValue};
@@ -367,15 +367,52 @@ pub(crate) type QuorumConfigurations = Arc<dyn Fn() -> Vec<VoterConfiguration> +
 pub(crate) fn quorum_configurations() -> Option<QuorumConfigurations> {
     SETTINGS.get()?;
     Some(Arc::new(|| {
-        let plane = RUNNING
+        let Some(plane) = running() else {
+            return Vec::new();
+        };
+        let membership = plane.applied().membership;
+        let mut configurations = voter_configurations(&membership, plane.node_id());
+        // Annex 4.4: from the start of a voter-drop barrier, the proposed
+        // configuration counts too, last.
+        if let Some(proposed) = BARRIER
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
-            .and_then(std::sync::Weak::upgrade);
-        plane.map_or_else(Vec::new, |plane| {
-            voter_configurations(&plane.applied().membership, plane.node_id())
-        })
+        {
+            configurations.push(VoterConfiguration {
+                holds: proposed
+                    .iter()
+                    .filter_map(|voter| membership.members().get(voter)?.registration_hold)
+                    .filter_map(riffdb_storage_api::ReplicationSourceHoldIdV1::new)
+                    .collect(),
+                primary_is_voter: proposed.contains(&plane.node_id()),
+            });
+        }
+        configurations
     }))
+}
+
+/// The voter configuration a running voter-drop barrier counts beside the
+/// applied ones (ADR-0387 annex 4.4), from `begin_barrier` to `end_barrier`.
+static BARRIER: Mutex<Option<std::collections::BTreeSet<ControlNodeIdV1>>> = Mutex::new(None);
+
+/// Starts counting `proposed` in every quorum release.
+pub(crate) fn begin_barrier(proposed: std::collections::BTreeSet<ControlNodeIdV1>) {
+    *BARRIER.lock().unwrap_or_else(PoisonError::into_inner) = Some(proposed);
+}
+
+/// Stops counting the barrier's configuration.
+pub(crate) fn end_barrier() {
+    *BARRIER.lock().unwrap_or_else(PoisonError::into_inner) = None;
+}
+
+/// The running control plane of this process, once started.
+pub(crate) fn running() -> Option<Arc<ControlPlane>> {
+    RUNNING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .and_then(std::sync::Weak::upgrade)
 }
 
 /// Reads the replicated policy of this node's own applied designation at an

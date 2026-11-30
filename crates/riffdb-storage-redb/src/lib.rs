@@ -601,7 +601,9 @@ pub use migration_stage::{
 #[cfg(feature = "test-fixtures")]
 #[doc(hidden)]
 pub use online_migration::read_online_migration_sync_event_fixture;
-pub use online_migration::{ActivatingCutoverResolution, RedbOnlineMigrationController};
+pub use online_migration::{
+    ActivatingCutoverResolution, MembershipCutoverSettlement, RedbOnlineMigrationController,
+};
 pub use outbox_ports::RedbOutboxPorts;
 #[cfg(feature = "test-fixtures")]
 #[doc(hidden)]

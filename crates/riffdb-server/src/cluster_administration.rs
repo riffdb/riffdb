@@ -1,0 +1,428 @@
+//! The server side of the cluster operator surface (`ADR-0387` decision 12)
+//! and the data plane's half of a membership change (decision 8, annex 4.4
+//! and 4.10).
+//!
+//! [`ClusterAdministration`] answers `GetClusterStatus` from the running
+//! control plane's applied state and runs each `ChangeCluster` to completion
+//! on its own task, so a caller that stops waiting never leaves a barrier
+//! open. [`ReleaseBarrier`] is the primary's [`ControlMembershipBarrier`]:
+//! from `begin` until `end` every quorum release also counts the proposed
+//! configuration ([`crate::control_plane_host::quorum_configurations`] reads
+//! it), `begin` fixes the target at the highest sequence quorum-acknowledged
+//! before the barrier started, and `covered` waits on the acknowledgement
+//! notifications, bounded by the quorum timeout, until the proposed
+//! configuration alone holds it.
+
+use std::collections::BTreeSet;
+use std::future::Future;
+use std::num::NonZeroU64;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::storage::SharedRedbOperationalPorts;
+use riffdb_replication::{
+    ControlMembershipBarrier, ControlMembershipChange, ControlMembershipRefusal,
+    ControlPolicyRefusal,
+};
+use riffdb_service::{
+    ClusterAcknowledgementMode, ClusterAdministrationPort, ClusterAdministrationPortError,
+    ClusterChange, ClusterMember, ClusterPolicy, ClusterRefusal, ClusterResult, ClusterStatus,
+    PortFuture,
+};
+use riffdb_storage_api::control_store::{
+    ControlAcknowledgementModeV1, ControlMemberV1, ControlNodeIdV1, ControlReplicationPolicyV1,
+};
+
+use crate::control_plane_host::{self, VoterConfiguration};
+
+/// What the barrier's settle step found (annex 4.10).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CutoverSettlement {
+    /// No contract cutover is open, or a `Proposed` one was withdrawn.
+    Settled,
+    /// An `Activating` cutover is open: it must be quorum-acknowledged first.
+    Activating,
+}
+
+/// Withdraws an open `Proposed` contract cutover and reports an
+/// `Activating` one; `None` when the receipts cannot be read, which refuses.
+pub(crate) type CutoverSettler = Arc<dyn Fn() -> Option<CutoverSettlement> + Send + Sync>;
+
+/// The primary's side of a membership change over its own releases.
+pub(crate) struct ReleaseBarrier {
+    storage: SharedRedbOperationalPorts,
+    acknowledgements: Option<tokio::sync::watch::Receiver<u64>>,
+    timeout: Duration,
+    settler: CutoverSettler,
+}
+
+impl ReleaseBarrier {
+    pub(crate) fn new(
+        storage: SharedRedbOperationalPorts,
+        acknowledgements: Option<tokio::sync::watch::Receiver<u64>>,
+        timeout: Duration,
+        settler: CutoverSettler,
+    ) -> Self {
+        Self {
+            storage,
+            acknowledgements,
+            timeout,
+            settler,
+        }
+    }
+
+    /// The K of the current epoch's designation (annex 4.4), or `None`
+    /// under local acknowledgement, when releases count no acknowledgement.
+    fn designated_k() -> Option<Option<std::num::NonZeroU32>> {
+        let plane = control_plane_host::running()?;
+        let designation = plane.applied().designation?;
+        Some(match designation.policy.mode {
+            ControlAcknowledgementModeV1::Local => None,
+            ControlAcknowledgementModeV1::Quorum => {
+                std::num::NonZeroU32::new(designation.policy.acknowledgement_count)
+            }
+        })
+    }
+
+    /// The highest changelog sequence `configuration` alone has
+    /// quorum-acknowledged under K, or 0 when it has none.
+    fn acknowledged_by(
+        &self,
+        configuration: &VoterConfiguration,
+        k: std::num::NonZeroU32,
+    ) -> Option<u64> {
+        let progress = self
+            .storage
+            .shared_read_ports()
+            .observe_replication_source_progress_for_voters_v3(Some(&configuration.holds))
+            .ok()?;
+        Some(
+            progress
+                .kth_follower_acknowledged(configuration.required_acknowledgements(k))
+                .map_or(0, |point| point.sequence().get()),
+        )
+    }
+
+    /// The highest sequence quorum-acknowledged in every configuration now
+    /// counted, or 0 when any has none.
+    fn quorum_acknowledged(&self, k: std::num::NonZeroU32) -> Option<u64> {
+        let configurations = control_plane_host::quorum_configurations()?();
+        if configurations.is_empty() {
+            return None;
+        }
+        configurations
+            .iter()
+            .map(|configuration| self.acknowledged_by(configuration, k))
+            .try_fold(u64::MAX, |lowest, sequence| Some(lowest.min(sequence?)))
+    }
+
+    /// Waits, at most the quorum timeout, until `held` is true, rechecking
+    /// it at each acknowledgement the source publishes.
+    async fn wait_until(&self, mut held: impl FnMut() -> Option<bool>) -> bool {
+        if held() == Some(true) {
+            return true;
+        }
+        let Some(acknowledgements) = &self.acknowledgements else {
+            return false;
+        };
+        let mut acknowledgements = acknowledgements.clone();
+        tokio::time::timeout(self.timeout, async move {
+            loop {
+                let _ = acknowledgements.borrow_and_update();
+                match held() {
+                    Some(true) => return true,
+                    Some(false) => {}
+                    None => return false,
+                }
+                if acknowledgements.changed().await.is_err() {
+                    return false;
+                }
+            }
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    /// The store's current changelog tail.
+    fn tail(&self) -> Option<u64> {
+        Some(
+            self.storage
+                .shared_read_ports()
+                .observe_replication_source_progress_v3()
+                .ok()?
+                .history()
+                .tail()
+                .sequence()
+                .get(),
+        )
+    }
+}
+
+impl ControlMembershipBarrier for ReleaseBarrier {
+    fn settle_cutover(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(async move {
+            match (self.settler)() {
+                None => false,
+                Some(CutoverSettlement::Settled) => true,
+                // Annex 4.10: an activated cutover is on the primary's
+                // history; it must be quorum-acknowledged before a voter
+                // configuration is appended.
+                Some(CutoverSettlement::Activating) => {
+                    let Some(k) = Self::designated_k() else {
+                        return false;
+                    };
+                    let Some(k) = k else {
+                        return true;
+                    };
+                    let Some(target) = self.tail() else {
+                        return false;
+                    };
+                    self.wait_until(|| Some(self.quorum_acknowledged(k)? >= target))
+                        .await
+                }
+            }
+        })
+    }
+
+    fn begin(&self, proposed: &BTreeSet<ControlNodeIdV1>) -> Option<u64> {
+        let k = Self::designated_k()?;
+        // From here every release also counts `proposed`; the target is
+        // read after, so nothing released before it can be above it.
+        control_plane_host::begin_barrier(proposed.clone());
+        match k {
+            None => Some(0),
+            Some(k) => {
+                let target = control_plane_host::quorum_configurations().and_then(|read| {
+                    let current = read();
+                    // The proposed configuration is the last one counted; the
+                    // target is what the others held before it began.
+                    let (_, before) = current.split_last()?;
+                    before
+                        .iter()
+                        .map(|configuration| self.acknowledged_by(configuration, k))
+                        .try_fold(u64::MAX, |lowest, sequence| Some(lowest.min(sequence?)))
+                        .filter(|target| *target != u64::MAX)
+                });
+                if target.is_none() {
+                    control_plane_host::end_barrier();
+                }
+                target
+            }
+        }
+    }
+
+    fn covered(
+        &self,
+        _proposed: &BTreeSet<ControlNodeIdV1>,
+        target: u64,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(async move {
+            let Some(k) = Self::designated_k() else {
+                return false;
+            };
+            let Some(k) = k else {
+                return true;
+            };
+            self.wait_until(|| {
+                let configurations = control_plane_host::quorum_configurations()?();
+                let proposed = configurations.last()?;
+                Some(self.acknowledged_by(proposed, k)? >= target)
+            })
+            .await
+        })
+    }
+
+    fn end(&self) {
+        control_plane_host::end_barrier();
+    }
+}
+
+/// The running control plane's operator surface.
+pub(crate) struct ClusterAdministration {
+    barrier: Arc<ReleaseBarrier>,
+}
+
+impl ClusterAdministration {
+    pub(crate) fn new(barrier: ReleaseBarrier) -> Self {
+        Self {
+            barrier: Arc::new(barrier),
+        }
+    }
+}
+
+fn policy_from(policy: ControlReplicationPolicyV1) -> ClusterPolicy {
+    ClusterPolicy {
+        mode: match policy.mode {
+            ControlAcknowledgementModeV1::Local => ClusterAcknowledgementMode::Local,
+            ControlAcknowledgementModeV1::Quorum => ClusterAcknowledgementMode::Quorum,
+        },
+        acknowledgement_count: policy.acknowledgement_count,
+        auto_failover: policy.auto_failover,
+    }
+}
+
+fn policy_to(policy: ClusterPolicy) -> ControlReplicationPolicyV1 {
+    ControlReplicationPolicyV1 {
+        mode: match policy.mode {
+            ClusterAcknowledgementMode::Local => ControlAcknowledgementModeV1::Local,
+            ClusterAcknowledgementMode::Quorum => ControlAcknowledgementModeV1::Quorum,
+        },
+        acknowledgement_count: policy.acknowledgement_count,
+        auto_failover: policy.auto_failover,
+    }
+}
+
+fn node(node_id: NonZeroU64) -> Option<ControlNodeIdV1> {
+    ControlNodeIdV1::new(node_id.get())
+}
+
+/// The applied membership of `plane`, as `cluster status` prints it.
+fn status_of(plane: &riffdb_replication::ControlPlane) -> Option<ClusterStatus> {
+    let applied = plane.applied();
+    let cluster_id = *applied.cluster_init?.cluster_id.as_bytes();
+    let configurations = applied.membership.configurations();
+    let voters = configurations.last().cloned().unwrap_or_default();
+    let members = applied
+        .membership
+        .members()
+        .iter()
+        .filter_map(|(id, record)| {
+            Some(ClusterMember {
+                node_id: NonZeroU64::new(id.get())?,
+                endpoint: record.endpoint.clone(),
+                tls_identity: record.tls_identity.clone(),
+                registration_hold: record.registration_hold,
+                voter: voters.contains(id),
+            })
+        })
+        .collect();
+    Some(ClusterStatus {
+        cluster_id,
+        node_id: NonZeroU64::new(plane.node_id().get())?,
+        members,
+        membership_changing: configurations.len() > 1,
+        designated_node_id: applied
+            .designation
+            .and_then(|designation| NonZeroU64::new(designation.node_id.get())),
+        policy: applied.policy.map(policy_from),
+    })
+}
+
+const fn membership_refusal(refusal: ControlMembershipRefusal) -> Option<ClusterRefusal> {
+    Some(match refusal {
+        ControlMembershipRefusal::NotLeader => ClusterRefusal::NotLeader,
+        ControlMembershipRefusal::InProgress => ClusterRefusal::InProgress,
+        ControlMembershipRefusal::AlreadyMember => ClusterRefusal::AlreadyMember,
+        ControlMembershipRefusal::InvalidRecord => ClusterRefusal::InvalidRecord,
+        ControlMembershipRefusal::UnknownMember => ClusterRefusal::UnknownMember,
+        ControlMembershipRefusal::NotLearner => ClusterRefusal::NotLearner,
+        ControlMembershipRefusal::NotVoter => ClusterRefusal::NotVoter,
+        ControlMembershipRefusal::LearnerBehind => ClusterRefusal::LearnerBehind,
+        ControlMembershipRefusal::RemovesDesignatedPrimary => {
+            ClusterRefusal::RemovesDesignatedPrimary
+        }
+        ControlMembershipRefusal::AcknowledgementOutOfRange => {
+            ClusterRefusal::AcknowledgementOutOfRange
+        }
+        ControlMembershipRefusal::LimitExceeded => ClusterRefusal::LimitExceeded,
+        ControlMembershipRefusal::CutoverUnsettled => ClusterRefusal::CutoverUnsettled,
+        ControlMembershipRefusal::BarrierNotCovered => ClusterRefusal::BarrierNotCovered,
+        // A stopped or failed plane: whether a phase was appended is unknown.
+        ControlMembershipRefusal::Unavailable => return None,
+    })
+}
+
+const fn policy_refusal(refusal: ControlPolicyRefusal) -> Option<ClusterRefusal> {
+    Some(match refusal {
+        ControlPolicyRefusal::NotLeader => ClusterRefusal::NotLeader,
+        ControlPolicyRefusal::MembershipInProgress => ClusterRefusal::InProgress,
+        ControlPolicyRefusal::InvalidPolicy => ClusterRefusal::InvalidPolicy,
+        ControlPolicyRefusal::AcknowledgementOutOfRange => {
+            ClusterRefusal::AcknowledgementOutOfRange
+        }
+        ControlPolicyRefusal::Unavailable => return None,
+    })
+}
+
+/// Runs one change on `plane` to completion.
+async fn change(
+    plane: Arc<riffdb_replication::ControlPlane>,
+    barrier: Arc<ReleaseBarrier>,
+    change: ClusterChange,
+) -> Result<ClusterResult, ClusterAdministrationPortError> {
+    let unknown =
+        |node: Option<ControlNodeIdV1>| node.ok_or(ClusterAdministrationPortError::Unavailable);
+    let membership = match change {
+        ClusterChange::SetPolicy(policy) => {
+            return match plane.change_policy(policy_to(policy)).await {
+                Ok(()) => status_of(&plane)
+                    .map(ClusterResult::Status)
+                    .ok_or(ClusterAdministrationPortError::OutcomeUnknown),
+                Err(refusal) => policy_refusal(refusal)
+                    .map(ClusterResult::Refused)
+                    .ok_or(ClusterAdministrationPortError::OutcomeUnknown),
+            };
+        }
+        ClusterChange::AddLearner {
+            node_id,
+            endpoint,
+            tls_identity,
+        } => ControlMembershipChange::AddLearner {
+            node: unknown(node(node_id))?,
+            record: ControlMemberV1 {
+                endpoint,
+                tls_identity,
+                registration_hold: None,
+            },
+        },
+        ClusterChange::PromoteLearner(node_id) => ControlMembershipChange::Promote {
+            node: unknown(node(node_id))?,
+        },
+        ClusterChange::RemoveMember(node_id) => ControlMembershipChange::Remove {
+            node: unknown(node(node_id))?,
+        },
+        ClusterChange::ReplaceVoter { voter, learner } => ControlMembershipChange::Replace {
+            old: unknown(node(voter))?,
+            new: unknown(node(learner))?,
+        },
+    };
+    match plane.change_membership(membership, barrier.as_ref()).await {
+        Ok(_) => status_of(&plane)
+            .map(ClusterResult::Status)
+            .ok_or(ClusterAdministrationPortError::OutcomeUnknown),
+        Err(refusal) => membership_refusal(refusal)
+            .map(ClusterResult::Refused)
+            .ok_or(ClusterAdministrationPortError::OutcomeUnknown),
+    }
+}
+
+impl ClusterAdministrationPort for ClusterAdministration {
+    fn status(&self) -> PortFuture<'_, ClusterResult, ClusterAdministrationPortError> {
+        Box::pin(async move {
+            let Some(plane) = control_plane_host::running() else {
+                return Ok(ClusterResult::Refused(ClusterRefusal::NotConfigured));
+            };
+            Ok(status_of(&plane).map_or(
+                ClusterResult::Refused(ClusterRefusal::NotConfigured),
+                ClusterResult::Status,
+            ))
+        })
+    }
+
+    fn change(
+        &self,
+        request: ClusterChange,
+    ) -> PortFuture<'_, ClusterResult, ClusterAdministrationPortError> {
+        let Some(plane) = control_plane_host::running() else {
+            return Box::pin(async { Ok(ClusterResult::Refused(ClusterRefusal::NotConfigured)) });
+        };
+        // The change runs to completion on its own task: dropping the
+        // caller's wait never leaves a barrier open or a phase half-walked.
+        let task = tokio::spawn(change(plane, Arc::clone(&self.barrier), request));
+        Box::pin(async move {
+            task.await
+                .map_err(|_| ClusterAdministrationPortError::OutcomeUnknown)?
+        })
+    }
+}

@@ -309,7 +309,7 @@ fn operator_campaigns_maintenance_and_migration_are_additive_and_never_an_mcp_su
             .lines()
             .filter(|line| line.trim_start().starts_with("rpc "))
             .count(),
-        71
+        73
     );
     assert_eq!(services.matches("rpc ExecuteBatch(").count(), 1);
     for rpc in [
@@ -339,6 +339,8 @@ fn operator_campaigns_maintenance_and_migration_are_additive_and_never_an_mcp_su
         "rpc GetApplicationReimport(",
         "rpc CancelApplicationReimport(",
         "rpc AcknowledgePromotionReceiptLoss(",
+        "rpc GetClusterStatus(",
+        "rpc ChangeCluster(",
     ] {
         assert_eq!(services.matches(rpc).count(), 1, "missing exact {rpc}");
     }
@@ -360,6 +362,9 @@ fn operator_campaigns_maintenance_and_migration_are_additive_and_never_an_mcp_su
     assert!(!normalized.contains("acknowledgepromotionreceiptloss"));
     assert!(!normalized.contains("acknowledge_promotion_receipt_loss"));
     assert!(!normalized.contains("receipt_loss"));
+    // The cluster operator surface is never an MCP tool (`ADR-0387`
+    // decision 12).
+    assert!(!normalized.contains("cluster"));
 
     for (surface, source) in [
         (
@@ -397,6 +402,10 @@ fn operator_campaigns_maintenance_and_migration_are_additive_and_never_an_mcp_su
             "promote_follower",
             "acknowledgepromotionreceiptloss",
             "acknowledge_promotion_receipt_loss",
+            "getclusterstatus",
+            "get_cluster_status",
+            "changecluster",
+            "change_cluster",
         ] {
             assert!(!normalized.contains(operation), "{surface}: {operation}");
         }

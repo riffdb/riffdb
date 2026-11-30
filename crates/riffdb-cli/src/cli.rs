@@ -239,6 +239,13 @@ pub(crate) enum TopLevel {
         #[command(subcommand)]
         command: FollowerCommand,
     },
+    /// Operator only: the control plane's membership and replicated policy
+    /// (ADR-0387 decision 12). Every change is audited and served by the
+    /// control-plane leader; none names an epoch, term, vote or designation.
+    Cluster {
+        #[command(subcommand)]
+        command: ClusterCommand,
+    },
     Server {
         #[command(subcommand)]
         command: ServerCommand,
@@ -1578,6 +1585,72 @@ pub(crate) enum CapabilityCommand {
 #[derive(Debug, Subcommand)]
 pub(crate) enum ServerCommand {
     Health,
+}
+
+/// A replicated acknowledgement mode.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum)]
+pub(crate) enum ClusterAcknowledgementArg {
+    Local,
+    Quorum,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum ClusterCommand {
+    /// Prints the applied membership: the cluster id and every member's node
+    /// id, endpoint, identity and role.
+    Status,
+    /// Appends a replicated policy, which governs from the next designation.
+    /// Refused while a membership change is in flight, for a quorum count of
+    /// 0, and unless the count is in range for the voters.
+    Policy {
+        #[arg(long, value_enum)]
+        mode: ClusterAcknowledgementArg,
+        /// K, the follower acknowledgements a quorum release needs.
+        #[arg(long, value_name = "COUNT", default_value_t = 0)]
+        acknowledgement_count: u32,
+        /// Automatic failover; quorum acknowledgement only.
+        #[arg(long)]
+        auto_failover: bool,
+    },
+    /// Changes the membership by one explicit phase sequence.
+    Member {
+        #[command(subcommand)]
+        command: ClusterMemberCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum ClusterMemberCommand {
+    /// Records a new member as a learner, under the node id its control store
+    /// minted, and prints the membership to start it with.
+    Add {
+        #[arg(long, value_name = "NONZERO_U64")]
+        node_id: std::num::NonZeroU64,
+        /// The member's cluster listener, an https URL.
+        #[arg(long, value_name = "URL")]
+        endpoint: String,
+        /// The canonical DNS name or IP literal its member leaf is valid for.
+        #[arg(long, value_name = "NAME")]
+        tls_identity: String,
+    },
+    /// Makes a caught-up learner a voter.
+    Promote {
+        #[arg(long, value_name = "NONZERO_U64")]
+        node_id: std::num::NonZeroU64,
+    },
+    /// Removes a learner, or a voter behind the voter-drop barrier. The
+    /// designated primary leaves only after a switchover.
+    Remove {
+        #[arg(long, value_name = "NONZERO_U64")]
+        node_id: std::num::NonZeroU64,
+    },
+    /// Replaces a voter by a caught-up learner behind the voter-drop barrier.
+    Replace {
+        #[arg(long, value_name = "NONZERO_U64")]
+        voter: std::num::NonZeroU64,
+        #[arg(long, value_name = "NONZERO_U64")]
+        learner: std::num::NonZeroU64,
+    },
 }
 
 #[derive(Debug, Args)]

@@ -1080,6 +1080,11 @@ enum OperationKind {
     /// promotion's lost external receipt. It names no target: the store's own
     /// retired promotion is the only one it can bind.
     AcknowledgePromotionReceiptLoss,
+    /// `ADR-0387` decision 12: the control plane's applied membership.
+    GetClusterStatus,
+    /// `ADR-0387` decisions 8 and 12: one membership or policy change. It
+    /// names members by node id; the control log records them.
+    ChangeCluster,
     CreateCapability {
         target: CapabilityCreateTargetFacts,
     },
@@ -1499,6 +1504,20 @@ impl OperationRequest {
         Self(OperationKind::AcknowledgePromotionReceiptLoss)
     }
 
+    /// Constructs the read of the control plane's applied membership
+    /// (`ADR-0387` decision 12).
+    #[must_use]
+    pub const fn get_cluster_status() -> Self {
+        Self(OperationKind::GetClusterStatus)
+    }
+
+    /// Constructs one control-plane membership or policy change (`ADR-0387`
+    /// decisions 8 and 12).
+    #[must_use]
+    pub const fn change_cluster() -> Self {
+        Self(OperationKind::ChangeCluster)
+    }
+
     /// Constructs a capability-create authorization request with complete target facts.
     #[must_use]
     pub const fn create_capability(target: CapabilityCreateTargetFacts) -> Self {
@@ -1846,6 +1865,8 @@ impl OperationRequest {
             OperationKind::AcknowledgePromotionReceiptLoss => {
                 ServiceOperationV1::AcknowledgePromotionReceiptLoss
             }
+            OperationKind::GetClusterStatus => ServiceOperationV1::GetClusterStatus,
+            OperationKind::ChangeCluster => ServiceOperationV1::ChangeCluster,
             OperationKind::CreateCapability { .. } => ServiceOperationV1::CreateCapability,
             OperationKind::RevokeCapability { .. }
             | OperationKind::RevokeAbsentCapability { .. } => ServiceOperationV1::RevokeCapability,
@@ -2112,7 +2133,9 @@ impl OperationRequest {
             OperationKind::GetHealth => PermissionRequirement::Kind(Kind::ReadHealth),
             OperationKind::GetStatistics => PermissionRequirement::Kind(Kind::ReadStatistics),
             // Promotion's own administration authority (`ADR-0379` decision 11).
-            OperationKind::AcknowledgePromotionReceiptLoss => {
+            OperationKind::AcknowledgePromotionReceiptLoss
+            | OperationKind::GetClusterStatus
+            | OperationKind::ChangeCluster => {
                 PermissionRequirement::Kind(Kind::AdministerCapabilities)
             }
             OperationKind::CreateCapability { .. } => {
@@ -2164,6 +2187,8 @@ impl OperationRequest {
             | OperationKind::TraceProvenance { .. }
             | OperationKind::GetStatistics
             | OperationKind::AcknowledgePromotionReceiptLoss
+            | OperationKind::GetClusterStatus
+            | OperationKind::ChangeCluster
             | OperationKind::ListPendingOutboxDeliveries { .. } => {
                 Some(&GLOBAL_ONLY_OPERATION_SCOPE)
             }
@@ -2254,6 +2279,8 @@ impl OperationRequest {
             | OperationKind::TailEvents { .. }
             | OperationKind::TraceProvenance { .. }
             | OperationKind::AcknowledgePromotionReceiptLoss
+            | OperationKind::GetClusterStatus
+            | OperationKind::ChangeCluster
             | OperationKind::ListPendingOutboxDeliveries { .. } => PartitionRequirement::AllOnly,
             _ => PartitionRequirement::None,
         }
@@ -2380,9 +2407,10 @@ impl OperationRequest {
             OperationKind::StartApplicationInstallation { .. } => {
                 Some(AuditClass::ControlPlaneMutation)
             }
-            OperationKind::AcknowledgePromotionReceiptLoss => {
+            OperationKind::AcknowledgePromotionReceiptLoss | OperationKind::ChangeCluster => {
                 Some(AuditClass::ControlPlaneMutation)
             }
+            OperationKind::GetClusterStatus => Some(AuditClass::AdministrativeRead),
             OperationKind::GetApplicationInstallation { .. } => {
                 Some(AuditClass::AdministrativeRead)
             }
@@ -2440,6 +2468,8 @@ impl OperationRequest {
             | OperationKind::RevokeCapability { .. }
             | OperationKind::RevokeAbsentCapability { .. }
             | OperationKind::AcknowledgePromotionReceiptLoss
+            | OperationKind::GetClusterStatus
+            | OperationKind::ChangeCluster
             | OperationKind::ListPendingOutboxDeliveries { .. } => {
                 OutputClassification::AdministrativeRedactedData
             }
@@ -2938,6 +2968,8 @@ mod tests {
             OperationRequest::get_health(),
             OperationRequest::get_statistics(),
             OperationRequest::acknowledge_promotion_receipt_loss(),
+            OperationRequest::get_cluster_status(),
+            OperationRequest::change_cluster(),
             OperationRequest::create_capability(create_target()),
             OperationRequest::revoke_capability(revoke_target(), RevocationReasonCodeV1::Requested),
             OperationRequest::list_pending_outbox_deliveries(NonZeroU16::new(10).expect("nonzero")),
@@ -3015,7 +3047,7 @@ mod tests {
     #[test]
     fn request_inventory_covers_every_shared_operation() {
         let requests = requests();
-        assert_eq!(requests.len(), 52);
+        assert_eq!(requests.len(), 54);
         // Migration, export, reimport, follower lifecycle and saga abandon
         // (authorized in-service as an unscoped orchestrator) have dedicated
         // current-policy request types:

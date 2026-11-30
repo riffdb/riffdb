@@ -728,6 +728,41 @@ impl MaintenanceController {
             .map(RedbMaintenanceStorage::promotion_receipt_finding)
     }
 
+    /// Settles an open contract cutover before a membership change appends a
+    /// voter configuration (`ADR-0387` annex 4.10): withdraws a `Proposed`
+    /// attempt with reason `MembershipChange` and reports an `Activating`
+    /// one, which the change waits to be quorum-acknowledged. `None` when the
+    /// receipts cannot be read or the withdrawal fails, which refuses the
+    /// change.
+    pub(crate) fn membership_cutover_settler(
+        &self,
+        storage: SharedRedbOperationalPorts,
+    ) -> crate::cluster_administration::CutoverSettler {
+        let controller = self.clone();
+        Arc::new(move || controller.settle_membership_cutover(&storage))
+    }
+
+    fn settle_membership_cutover(
+        &self,
+        storage: &SharedRedbOperationalPorts,
+    ) -> Option<crate::cluster_administration::CutoverSettlement> {
+        use crate::cluster_administration::CutoverSettlement;
+        use riffdb_storage_redb::MembershipCutoverSettlement as Found;
+        let shared_ports = storage.shared_read_ports();
+        let _receipt_guard = self.storage.lock_online_receipt().ok()?;
+        let slot = self.storage.try_read().ok()?;
+        let maintenance = slot.ordinary_ref().ok()?;
+        match riffdb_storage_redb::RedbOnlineMigrationController::settle_for_membership_change(
+            maintenance,
+            &shared_ports,
+        )
+        .ok()?
+        {
+            Found::Settled | Found::Withdrawn => Some(CutoverSettlement::Settled),
+            Found::Activating => Some(CutoverSettlement::Activating),
+        }
+    }
+
     /// Creates the lost promotion-receipt acknowledgement port on one blocking
     /// driver (`ADR-0379` decision 11). It writes through the maintenance
     /// slot, so it waits for a finished online task's release as a start does

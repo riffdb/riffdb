@@ -58,6 +58,22 @@ impl AdministrationApplication for RiffDbService {
         self.acknowledge_promotion_receipt_loss_operation(context, request)
     }
 
+    fn get_cluster_status(
+        &self,
+        context: RequestContext,
+        request: crate::GetClusterStatusRequest,
+    ) -> ServiceFuture<'_, crate::ClusterResult> {
+        self.get_cluster_status_operation(context, request)
+    }
+
+    fn change_cluster(
+        &self,
+        context: RequestContext,
+        request: crate::ChangeClusterRequest,
+    ) -> ServiceFuture<'_, crate::ClusterResult> {
+        self.change_cluster_operation(context, request)
+    }
+
     fn fence_replication_primary(
         &self,
         context: RequestContext,

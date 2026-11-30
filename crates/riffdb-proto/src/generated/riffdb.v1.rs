@@ -1319,6 +1319,117 @@ pub struct AcknowledgePromotionReceiptLossResponse {
     #[prost(enumeration = "PromotionReceiptLossAcknowledgement", tag = "1")]
     pub outcome: i32,
 }
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ClusterPolicy {
+    #[prost(enumeration = "ClusterAcknowledgementMode", tag = "1")]
+    pub mode: i32,
+    #[prost(uint32, tag = "2")]
+    pub acknowledgement_count: u32,
+    #[prost(bool, tag = "3")]
+    pub auto_failover: bool,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ClusterMember {
+    #[prost(uint64, tag = "1")]
+    pub node_id: u64,
+    #[prost(string, tag = "2")]
+    pub endpoint: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub tls_identity: ::prost::alloc::string::String,
+    #[prost(bytes = "vec", tag = "4")]
+    pub registration_hold: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bool, tag = "5")]
+    pub voter: bool,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ClusterStatus {
+    #[prost(bytes = "vec", tag = "1")]
+    pub cluster_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint64, tag = "2")]
+    pub node_id: u64,
+    #[prost(message, repeated, tag = "3")]
+    pub members: ::prost::alloc::vec::Vec<ClusterMember>,
+    #[prost(bool, tag = "4")]
+    pub membership_changing: bool,
+    #[prost(uint64, tag = "5")]
+    pub designated_node_id: u64,
+    #[prost(message, optional, tag = "6")]
+    pub policy: ::core::option::Option<ClusterPolicy>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct GetClusterStatusRequest {
+    #[prost(bytes = "vec", tag = "1")]
+    pub request_id: ::prost::alloc::vec::Vec<u8>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GetClusterStatusResponse {
+    #[prost(oneof = "get_cluster_status_response::Result", tags = "1, 2")]
+    pub result: ::core::option::Option<get_cluster_status_response::Result>,
+}
+/// Nested message and enum types in `GetClusterStatusResponse`.
+pub mod get_cluster_status_response {
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Result {
+        #[prost(message, tag = "1")]
+        Status(super::ClusterStatus),
+        #[prost(enumeration = "super::ClusterRefusal", tag = "2")]
+        Refused(i32),
+    }
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ClusterLearner {
+    #[prost(uint64, tag = "1")]
+    pub node_id: u64,
+    #[prost(string, tag = "2")]
+    pub endpoint: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub tls_identity: ::prost::alloc::string::String,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ClusterVoterReplacement {
+    #[prost(uint64, tag = "1")]
+    pub voter_node_id: u64,
+    #[prost(uint64, tag = "2")]
+    pub learner_node_id: u64,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ChangeClusterRequest {
+    #[prost(bytes = "vec", tag = "1")]
+    pub request_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(oneof = "change_cluster_request::Change", tags = "2, 3, 4, 5, 6")]
+    pub change: ::core::option::Option<change_cluster_request::Change>,
+}
+/// Nested message and enum types in `ChangeClusterRequest`.
+pub mod change_cluster_request {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Change {
+        #[prost(message, tag = "2")]
+        AddLearner(super::ClusterLearner),
+        #[prost(uint64, tag = "3")]
+        PromoteLearner(u64),
+        #[prost(uint64, tag = "4")]
+        RemoveMember(u64),
+        #[prost(message, tag = "5")]
+        ReplaceVoter(super::ClusterVoterReplacement),
+        #[prost(message, tag = "6")]
+        SetPolicy(super::ClusterPolicy),
+    }
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ChangeClusterResponse {
+    #[prost(oneof = "change_cluster_response::Result", tags = "1, 2")]
+    pub result: ::core::option::Option<change_cluster_response::Result>,
+}
+/// Nested message and enum types in `ChangeClusterResponse`.
+pub mod change_cluster_response {
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Result {
+        #[prost(message, tag = "1")]
+        Changed(super::ClusterStatus),
+        #[prost(enumeration = "super::ClusterRefusal", tag = "2")]
+        Refused(i32),
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum PreBootstrapLifecycle {
@@ -3221,6 +3332,111 @@ impl PromotionReceiptLossAcknowledgement {
             "PROMOTION_RECEIPT_LOSS_ACKNOWLEDGEMENT_REFUSED_LEDGER_CONFLICT" => {
                 Some(Self::RefusedLedgerConflict)
             }
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ClusterAcknowledgementMode {
+    Unspecified = 0,
+    Local = 1,
+    Quorum = 2,
+}
+impl ClusterAcknowledgementMode {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "CLUSTER_ACKNOWLEDGEMENT_MODE_UNSPECIFIED",
+            Self::Local => "CLUSTER_ACKNOWLEDGEMENT_MODE_LOCAL",
+            Self::Quorum => "CLUSTER_ACKNOWLEDGEMENT_MODE_QUORUM",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "CLUSTER_ACKNOWLEDGEMENT_MODE_UNSPECIFIED" => Some(Self::Unspecified),
+            "CLUSTER_ACKNOWLEDGEMENT_MODE_LOCAL" => Some(Self::Local),
+            "CLUSTER_ACKNOWLEDGEMENT_MODE_QUORUM" => Some(Self::Quorum),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ClusterRefusal {
+    Unspecified = 0,
+    NotConfigured = 1,
+    NotLeader = 2,
+    InProgress = 3,
+    AlreadyMember = 4,
+    InvalidRecord = 5,
+    UnknownMember = 6,
+    NotLearner = 7,
+    NotVoter = 8,
+    LearnerBehind = 9,
+    RemovesDesignatedPrimary = 10,
+    AcknowledgementOutOfRange = 11,
+    LimitExceeded = 12,
+    CutoverUnsettled = 13,
+    BarrierNotCovered = 14,
+    InvalidPolicy = 15,
+}
+impl ClusterRefusal {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "CLUSTER_REFUSAL_UNSPECIFIED",
+            Self::NotConfigured => "CLUSTER_REFUSAL_NOT_CONFIGURED",
+            Self::NotLeader => "CLUSTER_REFUSAL_NOT_LEADER",
+            Self::InProgress => "CLUSTER_REFUSAL_IN_PROGRESS",
+            Self::AlreadyMember => "CLUSTER_REFUSAL_ALREADY_MEMBER",
+            Self::InvalidRecord => "CLUSTER_REFUSAL_INVALID_RECORD",
+            Self::UnknownMember => "CLUSTER_REFUSAL_UNKNOWN_MEMBER",
+            Self::NotLearner => "CLUSTER_REFUSAL_NOT_LEARNER",
+            Self::NotVoter => "CLUSTER_REFUSAL_NOT_VOTER",
+            Self::LearnerBehind => "CLUSTER_REFUSAL_LEARNER_BEHIND",
+            Self::RemovesDesignatedPrimary => {
+                "CLUSTER_REFUSAL_REMOVES_DESIGNATED_PRIMARY"
+            }
+            Self::AcknowledgementOutOfRange => {
+                "CLUSTER_REFUSAL_ACKNOWLEDGEMENT_OUT_OF_RANGE"
+            }
+            Self::LimitExceeded => "CLUSTER_REFUSAL_LIMIT_EXCEEDED",
+            Self::CutoverUnsettled => "CLUSTER_REFUSAL_CUTOVER_UNSETTLED",
+            Self::BarrierNotCovered => "CLUSTER_REFUSAL_BARRIER_NOT_COVERED",
+            Self::InvalidPolicy => "CLUSTER_REFUSAL_INVALID_POLICY",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "CLUSTER_REFUSAL_UNSPECIFIED" => Some(Self::Unspecified),
+            "CLUSTER_REFUSAL_NOT_CONFIGURED" => Some(Self::NotConfigured),
+            "CLUSTER_REFUSAL_NOT_LEADER" => Some(Self::NotLeader),
+            "CLUSTER_REFUSAL_IN_PROGRESS" => Some(Self::InProgress),
+            "CLUSTER_REFUSAL_ALREADY_MEMBER" => Some(Self::AlreadyMember),
+            "CLUSTER_REFUSAL_INVALID_RECORD" => Some(Self::InvalidRecord),
+            "CLUSTER_REFUSAL_UNKNOWN_MEMBER" => Some(Self::UnknownMember),
+            "CLUSTER_REFUSAL_NOT_LEARNER" => Some(Self::NotLearner),
+            "CLUSTER_REFUSAL_NOT_VOTER" => Some(Self::NotVoter),
+            "CLUSTER_REFUSAL_LEARNER_BEHIND" => Some(Self::LearnerBehind),
+            "CLUSTER_REFUSAL_REMOVES_DESIGNATED_PRIMARY" => {
+                Some(Self::RemovesDesignatedPrimary)
+            }
+            "CLUSTER_REFUSAL_ACKNOWLEDGEMENT_OUT_OF_RANGE" => {
+                Some(Self::AcknowledgementOutOfRange)
+            }
+            "CLUSTER_REFUSAL_LIMIT_EXCEEDED" => Some(Self::LimitExceeded),
+            "CLUSTER_REFUSAL_CUTOVER_UNSETTLED" => Some(Self::CutoverUnsettled),
+            "CLUSTER_REFUSAL_BARRIER_NOT_COVERED" => Some(Self::BarrierNotCovered),
+            "CLUSTER_REFUSAL_INVALID_POLICY" => Some(Self::InvalidPolicy),
             _ => None,
         }
     }

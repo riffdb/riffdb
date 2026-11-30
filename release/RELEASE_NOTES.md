@@ -825,6 +825,16 @@ are not part of the `v0.2.5` artifacts.
   operational logging starts, such as this one, now carries its `RDB-CONFIG-0001` text as the `refusal`
   attribute of the `RDB-LOG-0004` start failure record; before, the record
   said only `cause: config`. See `docs/operations/TROUBLESHOOTING.md`.
+- **Cluster operator surface.** `riffdb cluster status`, `riffdb cluster
+  policy` and `riffdb cluster member add|promote|remove|replace` call the new
+  operator-only `AdminService/GetClusterStatus` and
+  `AdminService/ChangeCluster` RPCs through the service's authorization and
+  audit. They add no MCP tool. Removing a voter runs the voter-drop barrier:
+  the change is refused with `cluster_barrier_not_covered`, and the
+  membership is unchanged, unless the remaining voters alone hold every write
+  that was quorum-acknowledged before the barrier started. This release still
+  cannot configure a control plane, so every command answers
+  `cluster_not_configured`. See `docs/operations/CLUSTER-ADMINISTRATION.md`.
 
 ## Product Binaries
 

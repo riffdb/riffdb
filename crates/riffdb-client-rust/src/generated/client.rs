@@ -822,6 +822,8 @@ impl RiffDbClient {
     unary_exchange!(demote_primary_to_follower, admin, demote_primary_to_follower, v1::DemotePrimaryToFollowerRequest, v1::DemotePrimaryToFollowerResponse, riffdb_proto::validate_demote_primary_to_follower_exchange);
     unary!(abandon_saga, admin, abandon_saga, v1::AbandonSagaRequest, v1::AbandonSagaResponse);
     unary!(acknowledge_promotion_receipt_loss, admin, acknowledge_promotion_receipt_loss, v1::AcknowledgePromotionReceiptLossRequest, v1::AcknowledgePromotionReceiptLossResponse);
+    unary!(get_cluster_status, admin, get_cluster_status, v1::GetClusterStatusRequest, v1::GetClusterStatusResponse);
+    unary!(change_cluster, admin, change_cluster, v1::ChangeClusterRequest, v1::ChangeClusterResponse);
     unary_exchange!(retire_follower, admin, retire_follower, v1::RetireFollowerRequest, v1::RetireFollowerResponse, riffdb_proto::validate_retire_follower_exchange);
     unary_exchange!(fence_replication_primary, admin, fence_replication_primary, v1::FenceReplicationPrimaryRequest, v1::FenceReplicationPrimaryResponse, riffdb_proto::validate_fence_replication_primary_exchange);
     unary!(health, admin, health, v1::HealthRequest, v1::HealthResponse);

@@ -39,6 +39,7 @@ Commands:
   role         Checks, describes, binds, or revokes an exact symbolic application role
   capability
   follower     Manages audited follower retention policy and permanent primary fencing
+  cluster      Operator only: the control plane's membership and replicated policy (ADR-0387 decision 12). Every change is audited and served by the control-plane leader; none names an epoch, term, vote or designation
   server
   backup
   export       Exports one authorized symbolic application snapshot as canonical JSONL pages
@@ -849,6 +850,32 @@ Commands:
   fence-primary             Permanently fences this primary; it may remain unavailable if promotion fails
   register                  Registers or exactly replays the selected immutable policy
   retire                    Retires only the original generation reported by registration
+
+Options:
+      --config <PATH>
+      --endpoint <HTTP_OR_HTTPS_ENDPOINT>
+      --database <DATABASE>
+      --output <human|json|json-v2>        [possible values: human, json, json-v2]
+      --max-attempts <1..10>
+      --credential-file <PATH>
+      --tls-trust-root <PATH>
+      --tls-server-name <SERVER_NAME>
+      --tls-client-cert <PATH>
+      --tls-client-key <PATH>
+  -h, --help                               Print help
+```
+
+### `riffdb cluster`
+
+```text
+Operator only: the control plane's membership and replicated policy (ADR-0387 decision 12). Every change is audited and served by the control-plane leader; none names an epoch, term, vote or designation
+
+Usage: riffdb cluster [OPTIONS] <COMMAND>
+
+Commands:
+  status  Prints the applied membership: the cluster id and every member's node id, endpoint, identity and role
+  policy  Appends a replicated policy, which governs from the next designation. Refused while a membership change is in flight, for a quorum count of 0, and unless the count is in range for the voters
+  member  Changes the membership by one explicit phase sequence
 
 Options:
       --config <PATH>
@@ -3919,6 +3946,92 @@ Options:
   -h, --help                                   Print help
 ```
 
+#### `riffdb cluster status`
+
+```text
+Prints the applied membership: the cluster id and every member's node id, endpoint, identity and role
+
+Usage: riffdb cluster status [OPTIONS]
+
+Options:
+      --config <PATH>
+      --endpoint <HTTP_OR_HTTPS_ENDPOINT>
+      --database <DATABASE>
+      --output <human|json|json-v2>        [possible values: human, json, json-v2]
+      --max-attempts <1..10>
+      --credential-file <PATH>
+      --tls-trust-root <PATH>
+      --tls-server-name <SERVER_NAME>
+      --tls-client-cert <PATH>
+      --tls-client-key <PATH>
+  -h, --help                               Print help
+```
+
+#### `riffdb cluster policy`
+
+```text
+Appends a replicated policy, which governs from the next designation. Refused while a membership change is in flight, for a quorum count of 0, and unless the count is in range for the voters
+
+Usage: riffdb cluster policy [OPTIONS] --mode <MODE>
+
+Options:
+      --config <PATH>
+
+      --mode <MODE>
+          [possible values: local, quorum]
+      --acknowledgement-count <COUNT>
+          K, the follower acknowledgements a quorum release needs [default: 0]
+      --endpoint <HTTP_OR_HTTPS_ENDPOINT>
+
+      --auto-failover
+          Automatic failover; quorum acknowledgement only
+      --database <DATABASE>
+
+      --output <human|json|json-v2>
+          [possible values: human, json, json-v2]
+      --max-attempts <1..10>
+
+      --credential-file <PATH>
+
+      --tls-trust-root <PATH>
+
+      --tls-server-name <SERVER_NAME>
+
+      --tls-client-cert <PATH>
+
+      --tls-client-key <PATH>
+
+  -h, --help
+          Print help
+```
+
+#### `riffdb cluster member`
+
+```text
+Changes the membership by one explicit phase sequence
+
+Usage: riffdb cluster member [OPTIONS] <COMMAND>
+
+Commands:
+  add      Records a new member as a learner, under the node id its control store minted, and prints the membership to start it with
+  promote  Makes a caught-up learner a voter
+  remove   Removes a learner, or a voter behind the voter-drop barrier. The designated primary leaves only after a switchover
+  replace  Replaces a voter by a caught-up learner behind the voter-drop barrier
+
+Options:
+      --config <PATH>
+      --endpoint <HTTP_OR_HTTPS_ENDPOINT>
+      --database <DATABASE>
+      --output <human|json|json-v2>        [possible values: human, json, json-v2]
+      --max-attempts <1..10>
+      --credential-file <PATH>
+      --tls-trust-root <PATH>
+      --tls-server-name <SERVER_NAME>
+      --tls-client-cert <PATH>
+      --tls-client-key <PATH>
+  -h, --help                               Print help
+```
+
 #### `riffdb server health`
 
 ```text
@@ -4564,6 +4677,96 @@ Options:
       --endpoint <HTTP_OR_HTTPS_ENDPOINT>
       --database <DATABASE>
       --max-pages <1..256>                 [default: 1]
+      --output <human|json|json-v2>        [possible values: human, json, json-v2]
+      --max-attempts <1..10>
+      --credential-file <PATH>
+      --tls-trust-root <PATH>
+      --tls-server-name <SERVER_NAME>
+      --tls-client-cert <PATH>
+      --tls-client-key <PATH>
+  -h, --help                               Print help
+```
+
+##### `riffdb cluster member add`
+
+```text
+Records a new member as a learner, under the node id its control store minted, and prints the membership to start it with
+
+Usage: riffdb cluster member add [OPTIONS] --node-id <NONZERO_U64> --endpoint <URL> --tls-identity <NAME>
+
+Options:
+      --config <PATH>
+      --node-id <NONZERO_U64>
+      --endpoint <URL>                 The member's cluster listener, an https URL
+      --database <DATABASE>
+      --tls-identity <NAME>            The canonical DNS name or IP literal its member leaf is valid for
+      --output <human|json|json-v2>    [possible values: human, json, json-v2]
+      --max-attempts <1..10>
+      --credential-file <PATH>
+      --tls-trust-root <PATH>
+      --tls-server-name <SERVER_NAME>
+      --tls-client-cert <PATH>
+      --tls-client-key <PATH>
+  -h, --help                           Print help
+```
+
+##### `riffdb cluster member promote`
+
+```text
+Makes a caught-up learner a voter
+
+Usage: riffdb cluster member promote [OPTIONS] --node-id <NONZERO_U64>
+
+Options:
+      --config <PATH>
+      --node-id <NONZERO_U64>
+      --endpoint <HTTP_OR_HTTPS_ENDPOINT>
+      --database <DATABASE>
+      --output <human|json|json-v2>        [possible values: human, json, json-v2]
+      --max-attempts <1..10>
+      --credential-file <PATH>
+      --tls-trust-root <PATH>
+      --tls-server-name <SERVER_NAME>
+      --tls-client-cert <PATH>
+      --tls-client-key <PATH>
+  -h, --help                               Print help
+```
+
+##### `riffdb cluster member remove`
+
+```text
+Removes a learner, or a voter behind the voter-drop barrier. The designated primary leaves only after a switchover
+
+Usage: riffdb cluster member remove [OPTIONS] --node-id <NONZERO_U64>
+
+Options:
+      --config <PATH>
+      --node-id <NONZERO_U64>
+      --endpoint <HTTP_OR_HTTPS_ENDPOINT>
+      --database <DATABASE>
+      --output <human|json|json-v2>        [possible values: human, json, json-v2]
+      --max-attempts <1..10>
+      --credential-file <PATH>
+      --tls-trust-root <PATH>
+      --tls-server-name <SERVER_NAME>
+      --tls-client-cert <PATH>
+      --tls-client-key <PATH>
+  -h, --help                               Print help
+```
+
+##### `riffdb cluster member replace`
+
+```text
+Replaces a voter by a caught-up learner behind the voter-drop barrier
+
+Usage: riffdb cluster member replace [OPTIONS] --voter <NONZERO_U64> --learner <NONZERO_U64>
+
+Options:
+      --config <PATH>
+      --voter <NONZERO_U64>
+      --endpoint <HTTP_OR_HTTPS_ENDPOINT>
+      --learner <NONZERO_U64>
+      --database <DATABASE>
       --output <human|json|json-v2>        [possible values: human, json, json-v2]
       --max-attempts <1..10>
       --credential-file <PATH>

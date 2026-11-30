@@ -26,6 +26,8 @@ mod failover;
 mod fences;
 #[path = "replication_control_plane/hold_persistence.rs"]
 mod hold_persistence;
+#[path = "replication_control_plane/membership.rs"]
+mod membership;
 #[allow(dead_code)]
 #[path = "replication_follower/oracle.rs"]
 mod oracle;
