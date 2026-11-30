@@ -42562,3 +42562,57 @@ work_packages:
     interface_safety: No caller can opt out of the token wait, row policy at the current head, or organization scope, and no candidate is ranked with a vector whose model was not checked.
     scale: The wait is bounded by the declared wait and the deadline; admission evidence keeps ADR-0372's 500-row pages and candidate ceiling.
   human_review_triggers: *id001
+- id: WP-1005
+  name: Followers acknowledge every durable frame on the open replication stream
+  tier: guarantee
+  depends_on: []
+  objective: After exact acceptance of ADR-0413, acknowledge every durable frame whatever its
+    attribution (decision 1), carry acknowledgements as messages on a bidirectional
+    StreamChangelog instead of acknowledging reopens (decisions 2 and 3), keep the hold's
+    persistence rule (decision 4) and the release rule (decision 5), and apply decision 6's
+    SPEC text.
+  requirements: [REP-003, REP-006]
+  required_adrs: [ADR-0413, ADR-0337, ADR-0387, ADR-0296]
+  allowed_paths:
+  - SPEC.md
+  - work_packages.yaml
+  - adr/0413-followers-acknowledge-every-durable-frame-on-the-open-stream.md
+  - proto/riffdb/v1/replication.proto
+  - proto/riffdb/v1/services.proto
+  - crates/riffdb-proto/**
+  - crates/riffdb-api-grpc/src/replication.rs
+  - crates/riffdb-api-grpc/src/replication_client.rs
+  - crates/riffdb-api-grpc/src/server.rs
+  - crates/riffdb-service/src/replication.rs
+  - crates/riffdb-service/src/replication_audit.rs
+  - crates/riffdb-service/src/orchestration_replication_stream.rs
+  - crates/riffdb-server/src/replication_source.rs
+  - crates/riffdb-server/src/replication_source_bootstrap.rs
+  - crates/riffdb-server/src/replication_source_tests.rs
+  - crates/riffdb-server/src/replication_bootstrap_source.rs
+  - crates/riffdb-server/src/replication_follower_receiver.rs
+  - crates/riffdb-server/src/replication_follower_receiver_tests.rs
+  - crates/riffdb-server/src/replication_follower_reporting_tests.rs
+  - crates/riffdb-server/src/replication_follower_worker.rs
+  - tests/replication_control_plane.rs
+  - tests/replication_control_plane/**
+  - tests/replication_follower.rs
+  - tests/replication_follower/**
+  - docs/operations/FOLLOWER-ADMINISTRATION.md
+  - release/RELEASE_NOTES.md
+  deliverables:
+  - A public-boundary test on the quorum control-plane harness, written first and run RED on main, in which AbandonSaga of an absent saga under a static quorum of one and under a control plane with policy quorum:1 answers OutcomeUnknown after the quorum timeout, and is released within it once fixed.
+  - The follower acknowledging every durable frame within 32 frames or 20 ms of quiet, with receipt_requires_tail_ack_flush, the acknowledging reopen and the source's 50 ms post-emission close removed, and server tests that a hold-only and an audit-only frame are each acknowledged.
+  - A bidirectional StreamChangelog whose later request messages are ReplicationAcknowledgement only, applied through the existing acknowledge_follower path, refused with the open's typed refusal on a non-acknowledging phase, another lineage or a stale epoch, with server tests for each refusal.
+  - A real-daemon check that one establishment's Started and Succeeded rows cover at least 64 acknowledgements on one stream, and that the tail does not move at rest after the follower acknowledges it.
+  - Regenerated proto, operation-registry and wire fixtures for the bidirectional stream, for human fixture review, and the SPEC REP-003 and REP-006 text of decision 6.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1005
+  - ./scripts/ci-all
+  exit_gate: Under quorum acknowledgement, with and without a control plane, an audit-only
+    administrative answer is released within the quorum timeout in the boundary test, and
+    acknowledging appends no audit row and re-establishes no stream.
+  standing_design_tests:
+    interface_safety: The stream's client half can express only an acknowledgement for its own hold and lineage, checked by ADR-0296's proof and the vote; no application surface changes and the replication permission stays administrative.
+    scale: One acknowledgement in flight per stream within the 1,024-byte request ceiling, coalesced per turn and at most 32 frames or 20 ms apart; audit rows grow with establishments, not with frames or acknowledgements.
+  human_review_triggers: *id001

@@ -1,0 +1,202 @@
+---
+adr: "0413"
+title: Followers Acknowledge Every Durable Frame On The Open Stream
+status: proposed
+tier: guarantee
+date: 2026-11-30
+accepted: null
+acceptance: null
+requires: [ADR-0337, ADR-0387, ADR-0296]
+amends:
+  - ADR-0337 decision 1, by carrying the follower acknowledgement it names as a message on the open replication stream rather than a separate RPC.
+  - SPEC REP-003 and REP-006 (decision 6).
+supersedes: []
+requirements: [REP-003, REP-006]
+packages: [WP-1005]
+# No deferred obligation: no proof exists before building. Each planned proof
+# named under Checks is tagged with the requirement it proves when WP-1005
+# lands.
+obligations: []
+review_triggers:
+  - A follower withholds or delays past the coalescing bound an acknowledgement of a durable frame because of the attribution of its receipts.
+  - Acknowledging re-establishes a replication stream, or appends an audit record or any changelog receipt other than the hold's persisted advance.
+  - A message after the handshake is applied on a phase that does not acknowledge, or for a hold, lineage or epoch other than the stream's own.
+  - An administrative result is released while a receipt at or below its release target is counted acknowledged without a quorum acknowledging it, other than a pure hold receipt under decision 4.
+---
+# ADR-0413: Followers Acknowledge Every Durable Frame On The Open Stream
+
+## Context
+
+Under `commit_acknowledgement = "quorum"`, with or without an ADR-0387 control
+plane, an administrative operation is released only once the quorum holds the
+changelog tail observed after it completes
+(`wait_for_current_changelog_quorum`, `lifecycle_service.rs:1478-1531`).
+A follower reports its durable position only by reopening `StreamChangelog`
+(`replication_follower_receiver.rs:919-937`; the source records it at open,
+`replication_source.rs:262-269`). Every establishment is intrinsically audited:
+`Started` before the source opens and `Succeeded` before the handle is released
+(`orchestration_replication_stream.rs:58-71`, `replication_audit.rs:245`, SPEC
+"Accepted amendment: administrative replication stream audit"). Those rows are
+receipts after the acknowledged point. Acknowledging them would reopen, and
+the reopen would audit again, so a follower owes no acknowledgement for a frame
+holding only hold or standalone service-audit receipts
+(`receipt_requires_tail_ack_flush`, `replication_source.rs:68-84`, used at
+`replication_follower_receiver.rs:420-423` and `722-725`). The source also
+closes a stream 50 ms after emitting any other frame, only to force that
+reopen (`EMITTED_TAIL_ACK_FLUSH_IDLE`, `replication_source.rs:60-66, 409-413`).
+The amendment's "no per-frame audit feedback loop" is therefore kept by never
+acknowledging audits. The hold has a second loop of the same kind: each
+accepted acknowledgement commits a `ReplicationSourceHold` receipt
+(`changelog_source_control_transaction.rs:333-338`). It is broken by not
+persisting an advance across only hold receipts
+(`store_changelog_source_control.rs:179-215`) and by counting trailing hold
+receipts as acknowledged (`shared_ports.rs:230-283`).
+
+So the tail almost always ends in audit receipts no follower acknowledges, and
+an answer with no other receipt after the last acknowledgement times out. A
+real-daemon probe on the quorum harness (`tests/replication_control_plane.rs`,
+one voter follower, K = 1, 2 s timeout) ran `AbandonSaga` for an absent saga
+three times without a control plane and three times under a control plane
+with replicated policy `quorum:1`. All six answered `OutcomeUnknown` after
+2,002 to 2,004 ms. The voter's administration lag grew 2, 4, 6 through 12
+while its application lag stayed 0. In the same run `CreateCapability`, whose
+receipt is not audit-only, was released in 140 to 174 ms, and an application
+write was released. Each of the 27 administrative, consumer and read-only
+command paths that call the wait (`lifecycle_service.rs:1420-2808`) is
+exposed whenever nothing but audit receipts follows its last acknowledged
+point. That covers `AbandonSaga` and `AcknowledgePromotionReceiptLoss`, whose
+only durable effect is audit, and any answer that commits nothing. A
+linearizable read whose head is unknown waits the same way
+(`lifecycle_service.rs:1363`). Raft has the leader commit by
+index on followers' replies to every appended entry. PostgreSQL standbys send
+their flush position as status messages on the open replication connection.
+Neither reconnects to acknowledge, and neither treats an entry's kind as a
+reason to withhold the reply.
+
+## Decision
+
+1. **Every durable frame is acknowledged.** A follower, learner or registered
+   follower acknowledges every frame it makes durable, whatever its receipts'
+   attribution: application, administration, service audit, or hold. The
+   attribution classification of acknowledgements
+   (`receipt_requires_tail_ack_flush`) is removed. Acknowledgements coalesce
+   within today's bounds: one is sent after at most 32 unacknowledged durable
+   frames or 20 ms without a new frame. Each one covers every frame up to its
+   point. It is sent under the report lock and vote check of ADR-0387 decision
+   6a exactly as an acknowledging open is today.
+2. **On the open stream.** `StreamChangelog` becomes a bidirectional stream.
+   The first request message is today's `StreamChangelogRequest`, unchanged.
+   Every later request message is a `ReplicationAcknowledgement` naming a
+   durable point (sequence, history hash, frontier) on the stream's lineage.
+   It applies to the hold the stream opened with, carries no other field, and
+   fits the existing 1,024-byte request ceiling. Only the `Follower` and
+   `Attach` phases accept acknowledgements. Any later message on another phase,
+   or one naming a point off the stream's lineage or epoch, closes the stream
+   with the typed refusal an acknowledging open with that point receives
+   today. The source applies each acknowledgement through the path an open's
+   acknowledgement takes now (`acknowledge_follower`, ADR-0296 validation,
+   ADR-0380 decision 8, the REP-003 stale-epoch refusal). At most one is in
+   flight per stream, and later ones coalesce into the next turn.
+3. **Establishment is audited once; acknowledging appends nothing to audit.**
+   An establishment keeps its `Started` and `Succeeded` rows, and the
+   amendment's current-policy rechecks run before each acknowledgement is
+   applied. A denial closes the stream with bounded telemetry and no further
+   audit row, as a denial between frames does now. A follower reopens only when
+   its stream ends: lifetime, the source's idle limit, failure, or a source
+   that closes. It never reopens to acknowledge. The follower's acknowledging
+   reopen (`report_pending`, `immediate_ack_flush`) and the source's 50 ms
+   close after emission are removed. With these rows acknowledged on the open
+   stream, nothing feeds them back.
+4. **The hold persists acknowledgements without feeding itself.** Each
+   accepted acknowledgement advances the registered hold through the
+   coordinator with its `ReplicationSourceHold` receipt, as today. An advance
+   across only pure hold receipts persists nothing, and the release check
+   counts trailing pure hold receipts as acknowledged. Both rules are retained
+   unchanged. They are the only receipts so counted, and only because a hold
+   receipt records the acknowledgement itself. A service-audit receipt is
+   counted only when acknowledged.
+5. **Release is unchanged.** An administrative result is still released when
+   the quorum holds the tail observed after it is durable, and otherwise
+   answers `OutcomeUnknown` with same-key recovery. With decision 1, that tail
+   is acknowledged within the coalescing bound whatever its receipts are.
+6. **Text.** The acceptance commit changes SPEC as follows. In `REP-003`,
+   "Replication MUST be one capability-guarded server-streaming RPC whose
+   handshake binds" becomes "Replication MUST be one capability-guarded
+   bidirectional streaming RPC whose responses carry frames, whose later
+   requests carry only the follower's acknowledgements, and whose handshake,
+   its first request, binds". `REP-006` gains, after its first sentence: "A
+   follower MUST acknowledge every changelog frame it makes durable, whatever
+   the attribution of its receipts, on its open replication stream within 32
+   frames or 20 ms of quiet; an acknowledgement MUST NOT re-establish the
+   stream, and MUST NOT append an audit record or any changelog receipt other
+   than the persisted advance of its hold." ADR-0337 decision 1's
+   "via `AcknowledgeReplicationFollower`" names that message. No separate RPC
+   is added, as the stream-audit amendment requires.
+
+## Options considered
+
+1. **Acknowledge audit frames by reopening:** each reopen appends two audit
+   receipts that are owed an acknowledgement, which is the unbounded loop the
+   exclusion was added to stop. Rejected.
+2. **Count trailing audit receipts as acknowledged:** `AcknowledgePromotionReceiptLoss`
+   and an abandon's terminal row are themselves audit records. Releasing them
+   unheld lets a failover lose an acknowledged administrative record, against
+   REP-006 and ADR-0337. Rejected.
+3. **Stop auditing re-establishment of the same hold:** this weakens the
+   accepted stream-audit amendment, since each establishment is a fresh policy
+   decision. Rejected.
+4. **A separate unary acknowledgement RPC:** audited per call, it recreates
+   the loop. Unaudited, it is an administrative RPC outside ADR-0007's
+   intrinsic audit, and the amendment adds no separate RPC. Rejected.
+5. **Release on the source's in-memory acknowledged point (Raft `matchIndex`)
+   and persist the hold lazily:** this takes the hold write off the release
+   path. It is a latency change, not this defect, and is deferred.
+6. **Acknowledgement messages on the open stream:** this is the Raft reply and
+   the PostgreSQL standby status message, and it keeps one audited
+   establishment. Selected.
+
+## Consequences
+
+- An audit-only, not-found or no-op administrative answer under quorum is
+  released within the quorum timeout. Replication health's administration lag
+  returns to 0 at rest.
+- An acknowledgement costs no audit rows and no stream establishment. Today it
+  costs two audit receipts and an establishment. A quiet stream is
+  re-established about every 30 s at the idle limit. That writes two audit
+  receipts and one hold receipt, which are acknowledged once and end there.
+- The `StreamChangelog` wire shape breaks. A primary and a follower must run
+  the same release, and a mismatched peer refuses at the handshake. There is
+  no compatibility path before 1.0. `ReplicationSourcePort`'s item source
+  gains an acknowledgement call, and the in-process comparison ingress follows
+  it.
+- Deferred: option 5.
+
+## Standing design tests
+
+- **Interface safety:** no application surface changes. The client half of
+  the stream can express only an acknowledgement for the stream's own hold
+  and lineage. It cannot name another hold, skip ADR-0296's proof that the
+  point is on the published history, or acknowledge above its vote. The
+  replication permission stays administrative.
+- **Scale:** acknowledgements are bounded by the 1,024-byte request ceiling,
+  one in flight per stream, coalesced per turn, and at most 32 frames or 20 ms
+  apart. Streams remain at most 16. Audit rows grow with establishments, not
+  with frames or acknowledgements.
+
+## Checks
+
+- A real-daemon test on `tests/replication_control_plane.rs`, written first
+  and run RED on main. It runs `AbandonSaga` for an absent saga under a static
+  quorum of one and under a control plane with policy `quorum:1`. Each answer
+  must be released within the quorum timeout, never `OutcomeUnknown`. Run on
+  main, the same test reproduces the probe above.
+- The same harness shows one establishment's `Started` and `Succeeded` rows
+  over at least 64 acknowledgements on one stream. After the follower
+  acknowledges the tail at rest, the tail sequence does not move before the
+  idle limit, so no loop exists.
+- Server tests: a hold-only and an audit-only frame are each acknowledged
+  within the coalescing bound; an acknowledgement on a `Tail` phase, or one
+  naming another lineage or a stale epoch, closes the stream with its typed
+  refusal; an acknowledgement under a vote above the stream's epoch is not sent.
+- The regenerated proto, operation-registry and wire fixtures for the
+  bidirectional `StreamChangelog`, for human fixture review.
