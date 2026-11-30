@@ -1333,9 +1333,11 @@ message GetClusterStatusResponse {
   }
 }
 
+// A new member; the designated primary mints its node id and registration
+// hold (ADR-0414 decision 1).
 message ClusterLearner {
-  // The node id the joiner's control store minted.
-  uint64 node_id = 1;
+  reserved 1;
+  reserved "node_id";
   string endpoint = 2;
   string tls_identity = 3;
 }

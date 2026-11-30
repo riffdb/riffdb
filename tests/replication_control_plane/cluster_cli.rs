@@ -253,8 +253,6 @@ async fn cluster_init_through_the_cli_forms_a_one_voter_cluster_the_restarted_no
             &[
                 "member",
                 "add",
-                "--node-id",
-                "2",
                 "--member-endpoint",
                 &learner,
                 "--tls-identity",
@@ -263,22 +261,28 @@ async fn cluster_init_through_the_cli_forms_a_one_voter_cluster_the_restarted_no
             deadline,
         )
         .expect("member add");
+    // ADR-0414 decision 1: the primary minted the learner's node id.
+    let learner_id = voters_and_learners(&added)
+        .into_iter()
+        .find(|(id, _)| *id != 1)
+        .expect("the added learner")
+        .0;
+    let learner_text = learner_id.to_string();
     assert_eq!(
         voters_and_learners(&added),
-        [(1, "voter".to_owned()), (2, "learner".to_owned())]
+        [(1, "voter".to_owned()), (learner_id, "learner".to_owned())]
     );
+    // CPC-025: an identity another member records is refused.
     assert_eq!(
         cli.run(&[
             "member",
             "add",
-            "--node-id",
-            "2",
             "--member-endpoint",
             &learner,
             "--tls-identity",
             &identity(2),
         ]),
-        Err("cluster_already_member".to_owned())
+        Err("cluster_invalid_record".to_owned())
     );
     assert_eq!(
         cli.run(&["member", "remove", "--node-id", "1"]),
@@ -291,11 +295,11 @@ async fn cluster_init_through_the_cli_forms_a_one_voter_cluster_the_restarted_no
     let unchanged = cli.run(&["status"]).expect("cluster status");
     assert_eq!(
         voters_and_learners(&unchanged),
-        [(1, "voter".to_owned()), (2, "learner".to_owned())]
+        [(1, "voter".to_owned()), (learner_id, "learner".to_owned())]
     );
     assert_eq!(unchanged["policy"]["mode"], "local");
     let removed = cli
-        .run(&["member", "remove", "--node-id", "2"])
+        .run(&["member", "remove", "--node-id", &learner_text])
         .expect("the learner is removed");
     assert_eq!(voters_and_learners(&removed), [(1, "voter".to_owned())]);
     stop(&mut node);
@@ -305,13 +309,21 @@ async fn cluster_init_through_the_cli_forms_a_one_voter_cluster_the_restarted_no
 /// configuration file alone (`[server.replication.control_plane]`, ADR-0393
 /// decision 12): no fixture daemon and no `RIFFDB_TEST_*` variable.
 fn production_node(fixture: &Fixture) -> ChildProcessController {
-    let spec = ChildProcessSpec::new(env!("CARGO_BIN_EXE_riffdbd"))
+    production(fixture, "primary", None)
+}
+
+/// As [`production_node`] for node `name` in `mode`.
+fn production(fixture: &Fixture, name: &str, mode: Option<&str>) -> ChildProcessController {
+    let mut spec = ChildProcessSpec::new(env!("CARGO_BIN_EXE_riffdbd"))
         .unwrap()
         .clear_environment()
         .arg("--config")
         .unwrap()
-        .arg(fixture.config("primary"))
+        .arg(fixture.config(name))
         .unwrap();
+    if let Some(mode) = mode {
+        spec = spec.arg("--mode").unwrap().arg(mode).unwrap();
+    }
     ChildProcessController::spawn(&spec).unwrap()
 }
 
@@ -319,9 +331,23 @@ fn production_node(fixture: &Fixture) -> ChildProcessController {
 /// listener on `cluster`, the member CA, its own leaf for node 1's identity,
 /// and its replication credential.
 fn configure_control_plane(fixture: &Fixture, certificates: &Certificates, cluster: u16) {
-    let config = fixture.config("primary");
+    configure_member(fixture, certificates, "primary", 1, cluster, "");
+}
+
+/// Adds node `name`'s control plane, presenting node `id`'s leaf on its
+/// cluster listener at `cluster`, to its configuration file, followed by
+/// `extra` lines such as its `join_file`.
+fn configure_member(
+    fixture: &Fixture,
+    certificates: &Certificates,
+    name: &str,
+    id: u64,
+    cluster: u16,
+    extra: &str,
+) {
+    let config = fixture.config(name);
     let mut document = std::fs::read_to_string(&config).unwrap();
-    let leaf = &certificates.nodes[0];
+    let leaf = &certificates.nodes[usize::try_from(id - 1).unwrap()];
     document.push_str(&format!(
         "\n[server.replication.control_plane]\n\
          listen = \"127.0.0.1:{cluster}\"\n\
@@ -330,8 +356,8 @@ fn configure_control_plane(fixture: &Fixture, certificates: &Certificates, clust
          member_ca = {ca:?}\n\
          certificate_chain = {certificate:?}\n\
          private_key = {key:?}\n\
-         credential_file = {credential:?}\n",
-        identity = identity(1),
+         credential_file = {credential:?}\n{extra}",
+        identity = identity(id),
         ca = certificates.ca,
         certificate = leaf.certificate,
         key = leaf.key,
@@ -417,14 +443,11 @@ async fn a_production_configured_primary_is_initialised_and_led_through_the_cli(
         [(node_id, "voter".to_owned())]
     );
     let learner = format!("https://127.0.0.1:{}", fixture.reserve_port().port());
-    let learner_id = if node_id == 2 { 3 } else { 2 };
     let added = cli
         .settled(
             &[
                 "member",
                 "add",
-                "--node-id",
-                &learner_id.to_string(),
                 "--member-endpoint",
                 &learner,
                 "--tls-identity",
@@ -433,6 +456,11 @@ async fn a_production_configured_primary_is_initialised_and_led_through_the_cli(
             deadline,
         )
         .expect("member add");
+    let learner_id = voters_and_learners(&added)
+        .into_iter()
+        .find(|(id, _)| *id != node_id)
+        .expect("the added learner")
+        .0;
     assert_eq!(added["cluster_id"], cluster_id.as_str());
     let mut members = voters_and_learners(&added);
     members.sort();
@@ -515,4 +543,123 @@ fn control_registrations(
             _ => None,
         })
         .collect()
+}
+
+/// The join marker of node `name` (ADR-0414 decision 4).
+fn join_marker(fixture: &Fixture, name: &str) -> PathBuf {
+    fixture
+        .root()
+        .join(format!("{name}-backups"))
+        .join(".maintenance")
+        .join("control-join.v1")
+}
+
+/// ADR-0414 decisions 4 and 5 (CPC-030): a production node refuses start,
+/// creating no control store and writing no join marker, when it names a
+/// join file with a primary store, a join file that does not record it, or
+/// one it cannot read.
+// req: CPC-030
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_joiner_refuses_a_primary_store_a_join_file_without_it_and_an_unreadable_one() {
+    let deadline = Instant::now() + GROUP_TIMEOUT;
+    let fixture = Fixture::with_peers(&["peer"]);
+    let certificates = issue(&fixture);
+    let port = fixture.reserve_port();
+    let port = port.port();
+    let mut primary = fixture.start("primary", None);
+    stop(&mut primary);
+    let (lineage, admin, _) = seed_primary(&fixture.database("primary"));
+    let mut primary = fixture.start("primary", None);
+    let mut client = fixture.client("primary").await;
+    let replication = create_replication_capability(&mut client, &admin).await;
+    fixture.write_protected("replication.token", replication.as_bytes());
+    drop(client);
+    stop(&mut primary);
+    let endpoint = format!("https://127.0.0.1:{port}");
+    let write_join = |file: &str, cluster: [u8; 16], node_endpoint: &str| {
+        let join = riffdb_types::ClusterJoinFileV1::new(
+            cluster,
+            vec![
+                riffdb_types::ClusterJoinMemberV1 {
+                    node_id: 11,
+                    endpoint: "https://127.0.0.1:1".to_owned(),
+                    tls_identity: identity(1),
+                    registration_hold: [0x11; 16],
+                    voter: true,
+                },
+                riffdb_types::ClusterJoinMemberV1 {
+                    node_id: 12,
+                    endpoint: node_endpoint.to_owned(),
+                    tls_identity: identity(2),
+                    registration_hold: [0x12; 16],
+                    voter: false,
+                },
+            ],
+        )
+        .unwrap();
+        let path = fixture.root().join(file);
+        std::fs::write(&path, join.encode()).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let refused = |name: &str, mode: Option<&str>, reason: &str| {
+        let process = fixture.spawn(name, mode);
+        assert_eq!(
+            expect_refused_start(&process, deadline),
+            format!("riffdbd-test-failure-v1\tkind=config reason={reason}")
+        );
+    };
+    let ours = write_join("join-ours.json", [0x21; 16], &endpoint);
+    let join_line = |path: &str| format!("join_file = {path:?}\n");
+
+    // A primary store with a join file.
+    let primary_config = std::fs::read_to_string(fixture.config("primary")).unwrap();
+    configure_member(
+        &fixture,
+        &certificates,
+        "primary",
+        2,
+        port,
+        &join_line(&ours),
+    );
+    refused("primary", None, "control_plane_join_with_primary_store");
+    let store = riffdb_storage_redb::control_store_path(&fixture.database("primary"));
+    assert!(!store.exists(), "a refused join creates no control store");
+    assert!(!join_marker(&fixture, "primary").exists());
+    std::fs::write(fixture.config("primary"), &primary_config).unwrap();
+
+    // A follower whose join file does not record it, then one it cannot read.
+    fixture.configure_source_with_hold(
+        "follower",
+        lineage,
+        &replication,
+        &fixture.endpoint("primary"),
+        &hex(&[0x12; 16]),
+    );
+    let follower_config = std::fs::read_to_string(fixture.config("follower")).unwrap();
+    let other = write_join("join-other.json", [0x21; 16], "https://127.0.0.1:2");
+    let missing = fixture.root().join("join-missing.json");
+    for (path, reason) in [
+        (other, "control_plane_join_file_without_this_node"),
+        (
+            missing.to_str().unwrap().to_owned(),
+            "control_plane_join_file_unreadable",
+        ),
+    ] {
+        std::fs::write(fixture.config("follower"), &follower_config).unwrap();
+        configure_member(
+            &fixture,
+            &certificates,
+            "follower",
+            2,
+            port,
+            &join_line(&path),
+        );
+        refused("follower", Some("follower"), reason);
+    }
+    let follower_store = riffdb_storage_redb::control_store_path(&fixture.database("follower"));
+    assert!(!follower_store.exists(), "a refused join creates no store");
+    assert!(
+        !join_marker(&fixture, "follower").exists(),
+        "a refused join writes no marker"
+    );
 }

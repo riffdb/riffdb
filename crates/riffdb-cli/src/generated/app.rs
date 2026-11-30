@@ -17987,7 +17987,7 @@ fn render_follower_promotion(
 const fn cluster_identity(command: &ClusterCommand) -> CommandIdentity {
     match command {
         ClusterCommand::Init { .. } => CommandIdentity::ClusterInit,
-        ClusterCommand::Status => CommandIdentity::ClusterStatus,
+        ClusterCommand::Status { .. } => CommandIdentity::ClusterStatus,
         ClusterCommand::Policy { .. } => CommandIdentity::ClusterPolicy,
         ClusterCommand::Member { command } => match command {
             ClusterMemberCommand::Add { .. } => CommandIdentity::ClusterMemberAdd,
@@ -18015,6 +18015,15 @@ async fn cluster_command(
         Ok(id) => id,
         Err(error) => return client_error(identity, &error),
     };
+    // `member add` and `cluster status` may also write the membership as
+    // the join file a joining node starts from (ADR-0414 decision 3).
+    let join_file = match &command {
+        ClusterCommand::Status { join_file }
+        | ClusterCommand::Member {
+            command: ClusterMemberCommand::Add { join_file, .. },
+        } => join_file.clone(),
+        _ => None,
+    };
     let change = match command {
         ClusterCommand::Init {
             mode,
@@ -18029,7 +18038,7 @@ async fn cluster_command(
                 auto_failover: false,
             }),
         })),
-        ClusterCommand::Status => None,
+        ClusterCommand::Status { .. } => None,
         ClusterCommand::Policy {
             mode,
             acknowledgement_count,
@@ -18044,11 +18053,10 @@ async fn cluster_command(
         })),
         ClusterCommand::Member { command } => Some(match command {
             ClusterMemberCommand::Add {
-                node_id,
                 member_endpoint,
                 tls_identity,
+                ..
             } => Change::AddLearner(v1::ClusterLearner {
-                node_id: node_id.get(),
                 endpoint: member_endpoint,
                 tls_identity,
             }),
@@ -18091,10 +18099,57 @@ async fn cluster_command(
             }),
     };
     match answer {
-        Ok(Ok(status)) => render_cluster_status(identity, &status),
+        Ok(Ok(status)) => {
+            if let Some(path) = join_file
+                && let Err(terminal) = write_join_file(identity, &status, &path)
+            {
+                return terminal;
+            }
+            render_cluster_status(identity, &status)
+        }
         Ok(Err(refusal)) => render_cluster_refusal(identity, refusal),
         Err(error) => client_error(identity, &error),
     }
+}
+
+/// Writes `status`'s membership as a `riffdb.cluster-join/v1` join file at
+/// `path` (ADR-0414 decision 3): public data, no secret, replaced
+/// atomically through a sibling temporary file.
+fn write_join_file(
+    identity: CommandIdentity,
+    status: &v1::ClusterStatus,
+    path: &std::path::Path,
+) -> Result<(), Terminal> {
+    let invalid = || local_error(identity, "output_render_failed", "output rendering failed");
+    let cluster_id = <[u8; 16]>::try_from(status.cluster_id.as_slice()).map_err(|_| invalid())?;
+    let members = status
+        .members
+        .iter()
+        .map(|member| {
+            Ok(riffdb_types::ClusterJoinMemberV1 {
+                node_id: member.node_id,
+                endpoint: member.endpoint.clone(),
+                tls_identity: member.tls_identity.clone(),
+                registration_hold: <[u8; 16]>::try_from(member.registration_hold.as_slice())
+                    .map_err(|_| invalid())?,
+                voter: member.voter,
+            })
+        })
+        .collect::<Result<Vec<_>, Terminal>>()?;
+    let file = riffdb_types::ClusterJoinFileV1::new(cluster_id, members).map_err(|_| invalid())?;
+    let mut temporary = path.as_os_str().to_os_string();
+    temporary.push(".tmp");
+    let temporary = std::path::PathBuf::from(temporary);
+    let written = fs::write(&temporary, file.encode()).and_then(|()| fs::rename(&temporary, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
+        return Err(local_error(
+            identity,
+            "join_file_unwritable",
+            "the join file could not be written",
+        ));
+    }
+    Ok(())
 }
 
 fn render_cluster_refusal(identity: CommandIdentity, refusal: i32) -> Terminal {

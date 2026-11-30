@@ -284,6 +284,25 @@ pub struct ControlInitialMembershipV1 {
     pub membership: ControlMembershipV1,
 }
 
+/// What a new control store holds from its first transaction (ADR-0414
+/// decision 4(c) and 5): a store never becomes visible without its identity
+/// and either the cluster's seed or the joiner's initial membership.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ControlStoreGenesisV1 {
+    /// `cluster init`'s own single-voter entries, committed, with the vote
+    /// that names this node.
+    Seed {
+        /// The seed entries, from index 0.
+        entries: Vec<ControlLogEntryV1>,
+        /// The last seed entry, committed.
+        committed: ControlLogIdV1,
+        /// The node's own vote.
+        vote: ControlVoteV1,
+    },
+    /// A joiner's initial membership, from its join file.
+    Initial(ControlInitialMembershipV1),
+}
+
 /// `Fork` mints a new incarnation; `Continue` keeps it (decision 4).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ControlDesignationKindV1 {

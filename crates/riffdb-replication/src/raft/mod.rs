@@ -24,8 +24,8 @@ use riffdb_commit::{AdmissionAuthorityCell, ControlLeaseClock, ControlVoteCell};
 use riffdb_storage_api::control_store::{
     ControlApplyOutcomeV1, ControlClusterIdV1, ControlClusterInitV1, ControlDesignatePrimaryV1,
     ControlEntryPayloadV1, ControlInitialMembershipV1, ControlLogEntryV1, ControlLogIdV1,
-    ControlMemberV1, ControlMembershipV1, ControlNodeIdV1, ControlStateMachineV1, ControlStorePort,
-    ControlVoteV1,
+    ControlMemberV1, ControlMembershipV1, ControlNodeIdV1, ControlStateMachineV1,
+    ControlStoreGenesisV1, ControlStoreIdentityV1, ControlStorePort, ControlVoteV1,
 };
 use riffdb_types::LeadershipEpochV1;
 use tokio::sync::Semaphore;
@@ -141,15 +141,36 @@ impl Binding {
         init: ControlClusterInitV1,
         member: ControlMemberV1,
     ) -> Result<(), ControlPlaneError> {
-        let identity = store.identity();
-        if init.cluster_id != identity.cluster_id {
-            return Err(ControlPlaneError::ForeignCluster);
-        }
         if store.read_vote().map_err(storage)?.is_some()
             || store.log_state().map_err(storage)?.last.is_some()
             || store.read_state_machine().map_err(storage)? != ControlStateMachineV1::default()
         {
             return Err(ControlPlaneError::AlreadyInitialised);
+        }
+        let ControlStoreGenesisV1::Seed {
+            entries,
+            committed,
+            vote,
+        } = Self::seed_genesis(store.identity(), init, member)?
+        else {
+            return Err(ControlPlaneError::InvalidConfig);
+        };
+        store.append(&entries).map_err(storage)?;
+        store.save_committed(Some(committed)).map_err(storage)?;
+        store.save_vote(&vote).map_err(storage)
+    }
+
+    /// The seed a one-voter cluster of `identity`'s node is created with:
+    /// its membership and `ClusterInit` entries, committed, and its vote
+    /// (`cluster init` commits its own single-voter entries, ADR-0393
+    /// decision 5), for the store's first transaction (ADR-0414 decision 5).
+    pub(crate) fn seed_genesis(
+        identity: ControlStoreIdentityV1,
+        init: ControlClusterInitV1,
+        member: ControlMemberV1,
+    ) -> Result<ControlStoreGenesisV1, ControlPlaneError> {
+        if init.cluster_id != identity.cluster_id {
+            return Err(ControlPlaneError::ForeignCluster);
         }
         let me = identity.node_id;
         let membership =
@@ -158,43 +179,44 @@ impl Binding {
         if !members_use_tls(&membership) {
             return Err(ControlPlaneError::InvalidMembership);
         }
-        store
-            .append(&[
+        let committed = ControlLogIdV1 { term: 0, index: 1 };
+        Ok(ControlStoreGenesisV1::Seed {
+            entries: vec![
                 ControlLogEntryV1 {
                     log_id: ControlLogIdV1 { term: 0, index: 0 },
                     payload: ControlEntryPayloadV1::Membership(membership),
                 },
                 ControlLogEntryV1 {
-                    log_id: ControlLogIdV1 { term: 0, index: 1 },
+                    log_id: committed,
                     payload: ControlEntryPayloadV1::ClusterInit(init),
                 },
-            ])
-            .map_err(storage)?;
-        // A one-voter cluster's own entries are committed: `cluster init`
-        // commits its own single-voter entries (ADR-0393 decision 5).
-        store
-            .save_committed(Some(ControlLogIdV1 { term: 0, index: 1 }))
-            .map_err(storage)?;
-        store
-            .save_vote(&ControlVoteV1 {
+            ],
+            committed,
+            vote: ControlVoteV1 {
                 term: 0,
                 node_id: me,
                 committed: true,
-            })
-            .map_err(storage)
+            },
+        })
     }
 
-    /// Stores the initial membership a joining node is started with
-    /// (ADR-0393 decision 5, ADR-0387 annex 4.5's join step), only when its
-    /// cluster id is this store's and it records this node at the endpoint
-    /// and TLS identity of `own_record`, the node's configuration. Replaces a stored one; once
-    /// the node has applied a membership that records it, stores nothing.
-    pub(crate) fn store_initial_membership(
-        store: &dyn ControlStorePort,
+    /// The initial membership a joiner of `identity` is created with, from
+    /// its join file (ADR-0414 decision 4(c)), checked as the join step
+    /// checks it against `own_record`, the node's configuration.
+    pub(crate) fn initial_genesis(
+        identity: ControlStoreIdentityV1,
         initial: ControlInitialMembershipV1,
         own_record: &ControlMemberV1,
+    ) -> Result<ControlStoreGenesisV1, ControlPlaneError> {
+        Self::check_initial(identity, &initial, own_record)?;
+        Ok(ControlStoreGenesisV1::Initial(initial))
+    }
+
+    fn check_initial(
+        identity: ControlStoreIdentityV1,
+        initial: &ControlInitialMembershipV1,
+        own_record: &ControlMemberV1,
     ) -> Result<(), ControlPlaneError> {
-        let identity = store.identity();
         if initial.cluster_id != identity.cluster_id {
             return Err(ControlPlaneError::ForeignCluster);
         }
@@ -214,6 +236,20 @@ impl Binding {
         {
             return Err(ControlPlaneError::InvalidMembership);
         }
+        Ok(())
+    }
+
+    /// Stores the initial membership a joining node is started with
+    /// (ADR-0393 decision 5, ADR-0387 annex 4.5's join step), only when its
+    /// cluster id is this store's and it records this node at the endpoint
+    /// and TLS identity of `own_record`, the node's configuration. Replaces a stored one; once
+    /// the node has applied a membership that records it, stores nothing.
+    pub(crate) fn store_initial_membership(
+        store: &dyn ControlStorePort,
+        initial: ControlInitialMembershipV1,
+        own_record: &ControlMemberV1,
+    ) -> Result<(), ControlPlaneError> {
+        Self::check_initial(store.identity(), &initial, own_record)?;
         store
             .save_initial_membership(&initial)
             .map(|_| ())

@@ -74,6 +74,26 @@ grep -Fq 'key: replication-source.credential' <<<"$follower_manifest" || {
     echo "follower render omitted Secret key mount for replication-source.credential" >&2
     exit 1
 }
+# req: CPC-030
+join_manifest="$(
+    render \
+        --set server.mode=follower \
+        --set server.replicationSource.endpoint=https://riffdb-primary.riffdb-alpha.svc:7443 \
+        --set server.replicationSource.serverName=riffdb-primary.riffdb-alpha.svc \
+        --set server.replicationSource.databaseId=018f0f8b-7c6d-7e31-8a4f-2c2d37a52b10 \
+        --set server.replicationSource.holdId=0102030405060708090a0b0c0d0e0f10 \
+        --set server.replication.controlPlane.enabled=true \
+        --set server.replication.controlPlane.joinFile=cluster-join.json
+)"
+for expected in \
+    '[server.replication.control_plane]' \
+    'join_file = "/run/riffdb-protected/cluster-join.json"' \
+    'key: cluster-join.json'; do
+    grep -Fq -- "$expected" <<<"$join_manifest" || {
+        echo "joining render omitted: $expected" >&2
+        exit 1
+    }
+done
 if render --set server.mode=follower >/dev/null 2>&1; then
     echo "follower render unexpectedly succeeded without required replicationSource fields" >&2
     exit 1
@@ -124,13 +144,16 @@ if grep -Fq 'riffdb.dev/config-checksum' <<<"$ha_manifest"; then
 fi
 # Automatic failover without a control plane and quorum acknowledgement, a
 # clock-rate bound out of range, a cluster port shared with the application
-# listener, and a control plane on a follower release each fail to render.
+# listener, a join file on a primary release, and a join file sharing a
+# protected input each fail to render.
 for refused in \
     'server.replication.autoFailover=true' \
     'server.replication.autoFailover=true,server.replication.controlPlane.enabled=true' \
     'server.replication.controlPlane.enabled=true,server.replication.controlPlane.maxClockRateErrorPpm=999' \
     'server.replication.controlPlane.enabled=true,server.replication.controlPlane.port=7443' \
-    'server.replication.controlPlane.enabled=true,server.replication.controlPlane.memberCaFile=riffdb-ca.pem'; do
+    'server.replication.controlPlane.enabled=true,server.replication.controlPlane.memberCaFile=riffdb-ca.pem' \
+    'server.replication.controlPlane.enabled=true,server.replication.controlPlane.joinFile=cluster-join.json' \
+    'server.replication.controlPlane.enabled=true,server.replication.controlPlane.joinFile=member-ca.pem'; do
     if render --set "$refused" >/dev/null 2>&1; then
         echo "render unexpectedly succeeded with $refused" >&2
         exit 1

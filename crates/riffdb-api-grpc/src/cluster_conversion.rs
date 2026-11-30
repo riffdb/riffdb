@@ -53,7 +53,6 @@ pub fn change_cluster_request_from_proto(
     let request_id = request_id_from_bytes(&request.request_id)?;
     let change = match request.change.ok_or_else(invalid_request)? {
         Change::AddLearner(learner) => ClusterChange::AddLearner {
-            node_id: node(learner.node_id)?,
             endpoint: learner.endpoint,
             tls_identity: learner.tls_identity,
         },

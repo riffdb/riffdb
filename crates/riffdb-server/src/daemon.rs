@@ -937,7 +937,7 @@ async fn run_server(
         .first()
         .map(|database| database.replication().clone())
         .unwrap_or_default();
-    crate::control_plane_host::open_store(&maintenance_storage, &replication)
+    crate::control_plane_host::open_store(&maintenance_storage, &replication, false)
         .map_err(control_plane_start_error)?;
     online_migration::resolve_activating_cutover_at_startup(
         &maintenance_storage,
@@ -1714,9 +1714,11 @@ async fn run_multi_database_server(
                 shutdown_multi_before_ready(&mut transport, graphs).await?;
                 return Err(DaemonError::MaintenanceDriver);
             }
-            if let Err(error) =
-                crate::control_plane_host::open_store(&maintenance_storage, database.replication())
-            {
+            if let Err(error) = crate::control_plane_host::open_store(
+                &maintenance_storage,
+                database.replication(),
+                true,
+            ) {
                 shutdown_multi_before_ready(&mut transport, graphs).await?;
                 return Err(control_plane_start_error(error));
             }
@@ -1818,9 +1820,11 @@ async fn run_multi_database_server(
         pending.maintenance_lifecycle.set_online_execution_enabled(
             !recovery.is_armed() && !maintenance_storage.has_test_controller(),
         );
-        if let Err(error) =
-            crate::control_plane_host::open_store(&maintenance_storage, database.replication())
-        {
+        if let Err(error) = crate::control_plane_host::open_store(
+            &maintenance_storage,
+            database.replication(),
+            false,
+        ) {
             shutdown_multi_before_ready(&mut transport, graphs).await?;
             return Err(control_plane_start_error(error));
         }

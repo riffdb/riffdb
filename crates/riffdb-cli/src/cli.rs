@@ -1609,7 +1609,12 @@ pub(crate) enum ClusterCommand {
     },
     /// Prints the applied membership: the cluster id and every member's node
     /// id, endpoint, identity and role.
-    Status,
+    Status {
+        /// Also writes the membership as a `riffdb.cluster-join/v1` join
+        /// file, which a joining node names as its `join_file`.
+        #[arg(long, value_name = "PATH")]
+        join_file: Option<std::path::PathBuf>,
+    },
     /// Appends a replicated policy, which governs from the next designation.
     /// Refused while a membership change is in flight, for a quorum count of
     /// 0, and unless the count is in range for the voters.
@@ -1632,11 +1637,10 @@ pub(crate) enum ClusterCommand {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum ClusterMemberCommand {
-    /// Records a new member as a learner, under the node id its control store
-    /// minted, and prints the membership to start it with.
+    /// Records a new member as a learner under a node id and registration
+    /// hold the designated primary mints, registers the hold, and prints the
+    /// membership to start the new member with.
     Add {
-        #[arg(long, value_name = "NONZERO_U64")]
-        node_id: std::num::NonZeroU64,
         /// The member's cluster listener, an https URL. Not `--endpoint`,
         /// which names the daemon the CLI calls.
         #[arg(long, value_name = "URL")]
@@ -1644,6 +1648,10 @@ pub(crate) enum ClusterMemberCommand {
         /// The canonical DNS name or IP literal its member leaf is valid for.
         #[arg(long, value_name = "NAME")]
         tls_identity: String,
+        /// Also writes the membership as the `riffdb.cluster-join/v1` join
+        /// file the new member starts from (its `join_file`).
+        #[arg(long, value_name = "PATH")]
+        join_file: Option<std::path::PathBuf>,
     },
     /// Makes a caught-up learner a voter.
     Promote {
@@ -2094,8 +2102,6 @@ mod tests {
             "cluster",
             "member",
             "add",
-            "--node-id",
-            "2",
             "--member-endpoint",
             "https://node-2.example.com:7443",
             "--tls-identity",

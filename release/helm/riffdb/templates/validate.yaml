@@ -15,8 +15,11 @@
 {{- fail "server.replication.autoFailover needs server.replication.controlPlane.enabled and commitAcknowledgement quorum" -}}
 {{- end -}}
 {{- if $plane.enabled -}}
-{{- if ne .Values.server.mode "primary" -}}
-{{- fail "server.replication.controlPlane needs server.mode primary: the cluster is formed from it with riffdb cluster init" -}}
+{{- if and (ne .Values.server.mode "primary") (not $plane.joinFile) -}}
+{{- fail "server.replication.controlPlane on a follower needs controlPlane.joinFile, the join file riffdb cluster member add --join-file wrote" -}}
+{{- end -}}
+{{- if and (eq .Values.server.mode "primary") $plane.joinFile -}}
+{{- fail "server.replication.controlPlane.joinFile needs server.mode follower: a joining node starts as a follower" -}}
 {{- end -}}
 {{- if eq (int $plane.port) (int .Values.server.listener.port) -}}
 {{- fail "server.replication.controlPlane.port must not equal server.listener.port" -}}
@@ -25,7 +28,10 @@
 {{- fail "server.replication.controlPlane.port must not equal server.telemetry.metrics.port" -}}
 {{- end -}}
 {{- $files := list $plane.memberCaFile $plane.certificateChainFile $plane.privateKeyFile $plane.credentialFile -}}
-{{- if ne (len (uniq $files)) 4 -}}
+{{- if $plane.joinFile -}}
+{{- $files = append $files $plane.joinFile -}}
+{{- end -}}
+{{- if ne (len (uniq $files)) (len $files) -}}
 {{- fail "server.replication.controlPlane files must be distinct" -}}
 {{- end -}}
 {{- range $files -}}

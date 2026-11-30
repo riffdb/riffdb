@@ -37,6 +37,11 @@ pub(crate) struct ConfiguredControlPlane {
     pub(crate) credential_file: ProtectedFilePath,
     /// The control-plane timing, validated against decision 7.
     pub(crate) timing: ControlPlaneConfig,
+    /// The join file `riffdb cluster member add --join-file` or `cluster
+    /// status --join-file` wrote, which a joining node starts from (ADR-0414
+    /// decision 3). Read at start until the node applies a membership that
+    /// records it.
+    pub(crate) join_file: Option<PathBuf>,
 }
 
 impl fmt::Debug for ConfiguredControlPlane {
@@ -108,6 +113,68 @@ impl fmt::Display for ControlPlaneMaterialRefusal {
     }
 }
 
+/// Why a joining node refused to start (ADR-0414 decisions 4 and 5,
+/// annex 4.5). Nothing was changed; no refusal names a path, id or value.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ControlPlaneJoinRefusal {
+    /// The join file is missing, unreadable, over its bounds or malformed,
+    /// and the node holds no control store that governs it.
+    JoinFileUnreadable,
+    /// The join file records no member, or more than one, with this node's
+    /// `endpoint` and `tls_identity`.
+    JoinFileWithoutThisNode,
+    /// The data directory holds a primary store, which may hold writes
+    /// outside the cluster.
+    JoinWithPrimaryStore,
+    /// The control store or join marker records another node or cluster id
+    /// than the join file or each other.
+    JoinOfAnotherIdentity,
+    /// A join marker exists but the control store is missing.
+    JoinMarkerWithoutStore,
+    /// The control store holds no seed, initial or applied membership.
+    ControlStoreWithoutMembership,
+}
+
+impl ControlPlaneJoinRefusal {
+    /// The closed reason test fixtures report.
+    #[cfg(feature = "test-fixtures")]
+    pub(crate) const fn reason(self) -> &'static str {
+        match self {
+            Self::JoinFileUnreadable => "control_plane_join_file_unreadable",
+            Self::JoinFileWithoutThisNode => "control_plane_join_file_without_this_node",
+            Self::JoinWithPrimaryStore => "control_plane_join_with_primary_store",
+            Self::JoinOfAnotherIdentity => "control_plane_join_of_another_identity",
+            Self::JoinMarkerWithoutStore => "control_plane_join_marker_without_store",
+            Self::ControlStoreWithoutMembership => "control_store_without_membership",
+        }
+    }
+}
+
+impl fmt::Display for ControlPlaneJoinRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::JoinFileUnreadable => {
+                "the control plane's join_file cannot be read as a riffdb.cluster-join/v1 document; set join_file to the file `riffdb cluster member add --join-file` or `riffdb cluster status --join-file` wrote"
+            }
+            Self::JoinFileWithoutThisNode => {
+                "the join file records no single member with this node's endpoint and tls_identity; add the node with `riffdb cluster member add` using exactly these values and start it with the join file that wrote"
+            }
+            Self::JoinWithPrimaryStore => {
+                "the data directory holds a primary store, which may hold writes outside the cluster; start a joining node with an empty data directory or a follower store"
+            }
+            Self::JoinOfAnotherIdentity => {
+                "the control store or join marker belongs to another node or cluster than the join file; start this data directory with its own join file, or remove the node with `riffdb cluster member remove` and join it again with an empty data directory"
+            }
+            Self::JoinMarkerWithoutStore => {
+                "the join marker exists but the control store is missing; this member's control state was lost: remove it with `riffdb cluster member remove` and join it again with an empty data directory"
+            }
+            Self::ControlStoreWithoutMembership => {
+                "the control store holds no seed, initial or applied membership, which only an earlier build writes; remove the node from the cluster and join it again with an empty data directory"
+            }
+        })
+    }
+}
+
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ControlPlaneDocument {
@@ -120,6 +187,7 @@ pub(super) struct ControlPlaneDocument {
     credential_file: Option<String>,
     lease_duration_ms: Option<u64>,
     max_clock_rate_error_ppm: Option<i64>,
+    join_file: Option<String>,
 }
 
 impl fmt::Debug for ControlPlaneDocument {
@@ -188,6 +256,10 @@ impl ControlPlaneDocument {
             private_key: protected(private_key)?,
             credential_file: protected(self.credential_file.ok_or_else(invalid)?)?,
             timing,
+            join_file: self
+                .join_file
+                .map(|path| bounded_absolute_directory(path.into()).map_err(|_| invalid()))
+                .transpose()?,
         })
     }
 }

@@ -18,13 +18,13 @@ use redb::{
 use riffdb_storage_api::control_store::{
     ControlClusterIdV1, ControlCodecError, ControlInitialMembershipV1, ControlLogEntryV1,
     ControlLogIdV1, ControlLogStateV1, ControlNodeEntropyV1, ControlSnapshotV1,
-    ControlStateMachineV1, ControlStoreIdentityV1, ControlStorePort, ControlVoteV1,
-    MAX_CONTROL_BATCH_ENTRIES_V1, MAX_CONTROL_RETAINED_ENTRIES_V1, decode_control_identity,
-    decode_control_initial_membership, decode_control_log_entry, decode_control_log_id,
-    decode_control_snapshot, decode_control_state_machine, decode_control_vote,
-    encode_control_identity, encode_control_initial_membership, encode_control_log_entry,
-    encode_control_log_id, encode_control_snapshot, encode_control_state_machine,
-    encode_control_vote,
+    ControlStateMachineV1, ControlStoreGenesisV1, ControlStoreIdentityV1, ControlStorePort,
+    ControlVoteV1, MAX_CONTROL_BATCH_ENTRIES_V1, MAX_CONTROL_RETAINED_ENTRIES_V1,
+    decode_control_identity, decode_control_initial_membership, decode_control_log_entry,
+    decode_control_log_id, decode_control_snapshot, decode_control_state_machine,
+    decode_control_vote, encode_control_identity, encode_control_initial_membership,
+    encode_control_log_entry, encode_control_log_id, encode_control_snapshot,
+    encode_control_state_machine, encode_control_vote,
 };
 use riffdb_storage_api::{StorageError, StorageErrorKind};
 
@@ -256,23 +256,96 @@ fn get_meta<T>(
         .transpose()
 }
 
+/// A checked, encoded [`ControlStoreGenesisV1`].
+enum Genesis {
+    Seed {
+        entries: Vec<(u64, Vec<u8>)>,
+        committed: Vec<u8>,
+        vote: Vec<u8>,
+    },
+    Initial(Vec<u8>),
+}
+
+impl Genesis {
+    /// Checks `genesis` against the new store's identity: a seed's entries
+    /// run from index 0 without a hole, are all committed and name this
+    /// node's vote; an initial membership is this cluster's and records this
+    /// node.
+    fn encode(
+        genesis: &ControlStoreGenesisV1,
+        node_id: riffdb_storage_api::control_store::ControlNodeIdV1,
+        cluster_id: ControlClusterIdV1,
+    ) -> Result<Self, StorageError> {
+        match genesis {
+            ControlStoreGenesisV1::Seed {
+                entries,
+                committed,
+                vote,
+            } => {
+                let contiguous = entries.iter().enumerate().all(|(position, entry)| {
+                    u64::try_from(position).is_ok_and(|position| entry.log_id.index == position)
+                });
+                if entries.is_empty()
+                    || entries.len() > MAX_CONTROL_BATCH_ENTRIES_V1
+                    || !contiguous
+                    || entries.last().map(|entry| entry.log_id) != Some(*committed)
+                    || vote.node_id != node_id
+                    || !vote.committed
+                {
+                    return Err(invariant());
+                }
+                Ok(Self::Seed {
+                    entries: entries
+                        .iter()
+                        .map(|entry| {
+                            Ok((
+                                entry.log_id.index,
+                                encode_control_log_entry(entry).map_err(codec)?,
+                            ))
+                        })
+                        .collect::<Result<_, StorageError>>()?,
+                    committed: encode_control_log_id(*committed).map_err(codec)?,
+                    vote: encode_control_vote(vote).map_err(codec)?,
+                })
+            }
+            ControlStoreGenesisV1::Initial(initial) => {
+                if initial.cluster_id != cluster_id
+                    || !initial.membership.members().contains_key(&node_id)
+                {
+                    return Err(storage_error(StorageErrorKind::RequestConflict));
+                }
+                Ok(Self::Initial(
+                    encode_control_initial_membership(initial).map_err(codec)?,
+                ))
+            }
+        }
+    }
+}
+
 impl RedbControlStore {
     /// Creates the store at `path` with the node id `node_entropy` denotes,
     /// durably and atomically: the store is built and committed under a
     /// staging name in the same directory, then hard-linked into place, which
     /// never replaces an existing store. A crash leaves either no store, and
     /// creation may run again, or the complete store. The caller holds the
-    /// owner's creation lock.
+    /// owner's creation lock. `genesis` is written in the store's first
+    /// transaction (ADR-0414 decision 4(c) and 5), so a published store
+    /// always holds its seed or initial membership; only tests create one
+    /// without.
     pub(crate) fn create(
         path: &Path,
         node_entropy: ControlNodeEntropyV1,
         cluster_id: ControlClusterIdV1,
+        genesis: Option<&ControlStoreGenesisV1>,
         custody: &ControlStoreCustody,
     ) -> Result<Self, StorageError> {
         // The caller supplies the entropy (ADR-0018: this crate holds no
         // entropy source); bytes that denote no node id are refused before
         // any file is written.
         let node_id = node_entropy.node_id().ok_or_else(invariant)?;
+        let genesis = genesis
+            .map(|genesis| Genesis::encode(genesis, node_id, cluster_id))
+            .transpose()?;
         match fs::symlink_metadata(path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Ok(_) => return Err(storage_error(StorageErrorKind::RequestConflict)),
@@ -285,7 +358,7 @@ impl RedbControlStore {
                 .unwrap_or_else(|poison| poison.into_inner())
                 .take();
             if let Some(rival) = rival {
-                drop(Self::create(path, rival, cluster_id, custody)?);
+                drop(Self::create(path, rival, cluster_id, None, custody)?);
             }
         }
         let staging = staging_path(path);
@@ -319,7 +392,28 @@ impl RedbControlStore {
                     .map_err(precommit_storage_error)?;
                 meta.insert(KEY_IDENTITY, encoded.as_slice())
                     .map_err(precommit_storage_error)?;
-                write.open_table(LOG).map_err(table_error)?;
+                let mut log = write.open_table(LOG).map_err(table_error)?;
+                match &genesis {
+                    None => {}
+                    Some(Genesis::Seed {
+                        entries,
+                        committed,
+                        vote,
+                    }) => {
+                        for (index, bytes) in entries {
+                            log.insert(*index, bytes.as_slice())
+                                .map_err(precommit_storage_error)?;
+                        }
+                        meta.insert(KEY_COMMITTED, committed.as_slice())
+                            .map_err(precommit_storage_error)?;
+                        meta.insert(KEY_VOTE, vote.as_slice())
+                            .map_err(precommit_storage_error)?;
+                    }
+                    Some(Genesis::Initial(initial)) => {
+                        meta.insert(KEY_INITIAL_MEMBERSHIP, initial.as_slice())
+                            .map_err(precommit_storage_error)?;
+                    }
+                }
             }
             cross_create(ControlKillPhase::BeforeCommit);
             write.commit().map_err(commit_error)?;

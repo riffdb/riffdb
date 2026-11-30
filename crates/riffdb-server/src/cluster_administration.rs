@@ -431,15 +431,16 @@ async fn change(
             };
         }
         ClusterChange::AddLearner {
-            node_id,
             endpoint,
             tls_identity,
         } => {
-            let hold = control_plane_host::sample_registration_hold()
+            // ADR-0414 decision 1: the designated primary mints the new
+            // member's node id and hold; no operator or joiner names them.
+            let (node, hold) = control_plane_host::mint_member(&plane.applied().membership)
                 .ok_or(ClusterAdministrationPortError::Unavailable)?;
             added_hold = riffdb_storage_api::ReplicationSourceHoldIdV1::new(hold);
             ControlMembershipChange::AddLearner {
-                node: unknown(node(node_id))?,
+                node,
                 record: ControlMemberV1 {
                     endpoint,
                     tls_identity,
@@ -463,8 +464,13 @@ async fn change(
             // The primary registers the added learner before the change
             // answers, bounded by the quorum timeout; one still pending then
             // completes on the registrar's next round.
-            if let Some(hold) = added_hold {
-                let _registered = control_plane_host::registered(hold, barrier.timeout).await;
+            // ADR-0414 decision 2: `member add` answers only once the hold
+            // is registered; otherwise the outcome is unknown and the next
+            // designation registers it (ADR-0410 decision 4).
+            if let Some(hold) = added_hold
+                && !control_plane_host::registered(hold, barrier.timeout).await
+            {
+                return Err(ClusterAdministrationPortError::OutcomeUnknown);
             }
             status_of(&plane)
                 .map(ClusterResult::Status)

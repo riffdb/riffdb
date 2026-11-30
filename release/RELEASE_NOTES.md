@@ -856,9 +856,7 @@ are not part of the `v0.2.5` artifacts.
   and `member add`, and `auto_failover = true` needs a control plane and
   quorum acknowledgement. The Helm chart adds
   `server.replication.controlPlane` with a cluster Service and a
-  NetworkPolicy admitting only the listed members to the cluster port. A
-  joining node cannot yet be started from `member add`, so a production
-  cluster has one voter. See
+  NetworkPolicy admitting only the listed members to the cluster port. See
   `docs/operations/CONTROL-PLANE-CONFIGURATION.md`.
 - **Control-plane registrations (`ADR-0410` decision 4, `CPC-012`).**
   `cluster init` and `member add` give each member a random registration
@@ -875,6 +873,25 @@ are not part of the `v0.2.5` artifacts.
   administration record gains a `control_plane` origin, which changes its
   schema hash: stores written by an earlier build are refused at open, as
   for every durable format change before 1.0. See
+  `docs/operations/CLUSTER-ADMINISTRATION.md`.
+- **Registrations are not acknowledgements (`ADR-0410` Amendment 2).** A
+  control-plane registration pins retention but counts toward no write
+  release, voter-drop barrier, or cutover count until its member
+  acknowledges under the primary's epoch, so a retried command at a new
+  primary's anchor is not released by registrations alone.
+- **Joining a node (`ADR-0414`, `CPC-030`).** `member add` no longer takes
+  `--node-id`: the designated primary mints the learner's node id and
+  registration hold, and answers that the outcome is unknown when it cannot
+  register the hold. `ClusterLearner.node_id` (field 1) is removed and
+  reserved. `member add --join-file` and `cluster status --join-file` write
+  a `riffdb.cluster-join/v1` file, which a new node names as `join_file` in
+  `[server.replication.control_plane]`; it creates its control store with
+  that membership in the store's first transaction and writes a join marker,
+  and refuses start, changing nothing, for an unreadable file, a file that
+  does not record it, a primary store, another cluster's file, or a marker
+  without its store. `cluster init` now writes its seed in the control
+  store's first transaction. The joiner must still be configured as a
+  follower of the designated primary. See
   `docs/operations/CLUSTER-ADMINISTRATION.md`.
 
 ## Product Binaries

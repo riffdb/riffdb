@@ -5,8 +5,12 @@ one; see [Control-Plane Configuration](CONTROL-PLANE-CONFIGURATION.md).
 Without one, every `riffdb cluster` command answers
 `cluster_not_configured` and changes nothing.
 
-> **Release limit.** A joining node cannot yet be started from the output
-> of `riffdb cluster member add`, so a production cluster has one voter.
+> **Release limit.** A joining node starts from the join file `member add`
+> writes, but it does not yet find the primary's changelog by itself: it
+> must also be configured as a follower of the designated primary
+> (`[server.replication_source]`, with the `hold_id` its join file records).
+> After a failover, followers are not yet re-attached to the new primary, so
+> a quorum policy releases no write until they are reconfigured.
 
 A control plane's voters, learners and replication policy change only
 through `riffdb cluster`. The commands call two administration RPCs,
@@ -59,7 +63,7 @@ policy (`mode`, `acknowledgement_count`, `auto_failover`).
 ## Changing the membership
 
 ```bash
-riffdb cluster member add --node-id <id> --member-endpoint <url> --tls-identity <name>
+riffdb cluster member add --member-endpoint <url> --tls-identity <name> [--join-file <path>]
 riffdb cluster member promote --node-id <id>
 riffdb cluster member remove --node-id <id>
 riffdb cluster member replace --voter <id> --learner <id>
@@ -67,10 +71,46 @@ riffdb cluster member replace --voter <id> --learner <id>
 
 A new node always joins as a learner. A learner becomes a voter only when
 it has caught up. Each change answers with the membership it produced, or a
-typed refusal that changed nothing. `member add` gives the learner a random
-registration hold, and the primary registers the learner under it, awaiting
-its bootstrap, before the command answers (see
-[Registrations](#registrations)).
+typed refusal that changed nothing. `member add` takes no node id: the
+designated primary draws the learner's node id and registration hold from
+its operating system, never one a member records, and registers the learner
+under the hold, awaiting its bootstrap, before the command answers (see
+[Registrations](#registrations)). If the registration cannot be written in
+time, the command answers that its outcome is unknown; the learner may be
+recorded, and the next designation registers it. Read `cluster status`
+before retrying.
+
+### Joining a node
+
+`member add --join-file <path>` also writes the membership it produced as a
+`riffdb.cluster-join/v1` file; `cluster status --join-file <path>` writes
+the current one. The file is public data: the cluster id and each member's
+node id, endpoint, TLS identity, registration hold and role. It grants
+nothing; a join is authorized by `member add` and the joiner's member
+certificate.
+
+Copy the file to the new node and name it as `join_file` in its control
+plane (see [Control-Plane Configuration](CONTROL-PLANE-CONFIGURATION.md)).
+On its first start, the node finds the one record whose endpoint and TLS
+identity are its own, creates its control store under that node id with
+the file's membership in the store's first transaction, and then writes a
+join marker beside its database. A start killed at any step either finds
+nothing and starts again, or finds the store and marker and continues;
+`join_file` is ignored once the store governs. The node refuses to start,
+changing nothing, when:
+
+| Condition | Refusal reason |
+| --- | --- |
+| The file is missing, over 64 KiB, or not a `riffdb.cluster-join/v1` document | `control_plane_join_file_unreadable` |
+| No record, or more than one, has this node's endpoint and TLS identity | `control_plane_join_file_without_this_node` |
+| The node is not started as a follower, or its database is a primary's | `control_plane_join_with_primary_store` |
+| The file names another cluster or node than this node's control store or join marker | `control_plane_join_of_another_identity` |
+| A join marker exists without its control store | `control_plane_join_marker_without_store` |
+| A control store records no membership | `control_store_without_membership` |
+
+`cluster init` writes the control store with its seed in the store's
+first transaction and then the join marker, so an init killed before it
+answers leaves either nothing or a complete one-voter cluster.
 
 Before a change appends a configuration that changes the voters, the
 primary settles any open contract cutover. A proposed cutover is withdrawn

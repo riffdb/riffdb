@@ -53,7 +53,8 @@ use riffdb_service::CurrentPolicyPort;
 use riffdb_storage_api::ChangelogHistoryStateV3;
 use riffdb_storage_api::control_store::{
     ControlClusterIdV1, ControlClusterInitV1, ControlInitialMembershipV1, ControlMemberV1,
-    ControlNodeEntropyV1, ControlNodeIdV1, ControlStorePort, MAX_CONTROL_MEMBERS_V1,
+    ControlMembershipV1, ControlNodeEntropyV1, ControlNodeIdV1, ControlStoreGenesisV1,
+    ControlStoreIdentityV1, ControlStorePort, MAX_CONTROL_MEMBERS_V1,
 };
 use tokio::sync::Semaphore;
 use tonic::metadata::{Ascii, MetadataValue};
@@ -63,6 +64,7 @@ use crate::lifecycle::ProductionLifecycleRoute;
 
 #[path = "control_plane_graph.rs"]
 mod graph;
+mod join;
 
 mod material;
 mod member_tls;
@@ -114,6 +116,11 @@ pub(crate) struct ControlPlaneSettings {
     /// plane configured by the public configuration.
     #[cfg(feature = "test-fixtures")]
     pub(crate) driver: Option<fixture::Driver>,
+    /// The node joins from a configured `join_file` (ADR-0414 decision 3).
+    pub(crate) joins_from_file: bool,
+    /// Why that join file could not be read for this node, if it could
+    /// not; refused at start unless the store already governs.
+    pub(crate) join_refusal: Option<crate::config::ControlPlaneJoinRefusal>,
 }
 
 static SETTINGS: OnceLock<ControlPlaneSettings> = OnceLock::new();
@@ -230,17 +237,29 @@ fn sample_node_entropy(
 }
 
 /// Creates this node's control store for `cluster_id`, with `entropy` when
-/// configured and otherwise a sampled node id.
+/// configured and otherwise a sampled node id, holding from its first
+/// transaction the genesis `genesis` builds for its identity (ADR-0414
+/// decisions 4(c) and 5).
 fn create_control_store(
     owner: &riffdb_storage_redb::RedbMaintenanceStorage,
     entropy: Option<ControlNodeEntropyV1>,
     cluster_id: ControlClusterIdV1,
+    genesis: impl FnOnce(
+        ControlStoreIdentityV1,
+    ) -> Result<ControlStoreGenesisV1, riffdb_replication::ControlPlaneError>,
 ) -> Result<riffdb_storage_redb::RedbControlStore, ControlPlaneStartError> {
+    use riffdb_storage_api::{StorageError, StorageErrorKind};
     let entropy = match entropy {
         Some(entropy) => entropy,
         None => sample_node_entropy(|bytes| getrandom::fill(bytes))?,
     };
-    Ok(owner.create_control_store(entropy, cluster_id)?)
+    let node_id = entropy.node_id().ok_or(ControlPlaneStartError::Entropy)?;
+    let genesis = genesis(ControlStoreIdentityV1 {
+        node_id,
+        cluster_id,
+    })
+    .map_err(|_| StorageError::new(StorageErrorKind::InvariantViolation, None))?;
+    Ok(owner.create_control_store_with_genesis(entropy, cluster_id, &genesis)?)
 }
 
 /// Most draws `sample_cluster_id` takes; an all-zero draw names no cluster.
@@ -333,7 +352,19 @@ pub(crate) fn initialise(
         registration_hold: Some(sample_registration_hold().ok_or(ControlPlaneStartError::Entropy)?),
         ..settings.own.clone()
     };
-    let store = match create_control_store(owner, settings.node_entropy, cluster_id) {
+    let lineage = history.lineage();
+    let init = ControlClusterInitV1 {
+        database_id: lineage.database_id(),
+        cluster_id,
+        epoch_base: lineage.leadership_epoch().get(),
+        policy,
+    };
+    // The identity, membership and `ClusterInit` are written in the store's
+    // first transaction, so no unseeded store can exist (ADR-0414 decision
+    // 5).
+    let store = match create_control_store(owner, settings.node_entropy, cluster_id, |identity| {
+        ControlPlane::seed_genesis(identity, init, member.clone())
+    }) {
         Ok(store) => store,
         Err(ControlPlaneStartError::Store(error))
             if error.kind() == riffdb_storage_api::StorageErrorKind::RequestConflict =>
@@ -342,19 +373,7 @@ pub(crate) fn initialise(
         }
         Err(error) => return Err(error),
     };
-    let lineage = history.lineage();
-    let init = ControlClusterInitV1 {
-        database_id: lineage.database_id(),
-        cluster_id,
-        epoch_base: lineage.leadership_epoch().get(),
-        policy,
-    };
-    ControlPlane::seed_cluster(&store, init, member.clone()).map_err(|_| {
-        riffdb_storage_api::StorageError::new(
-            riffdb_storage_api::StorageErrorKind::InvariantViolation,
-            None,
-        )
-    })?;
+    owner.write_control_join_marker(store.identity())?;
     *initialised = true;
     Ok(Ok(Initialised {
         cluster_id,
@@ -422,14 +441,39 @@ const MAX_HOLD_DRAWS: usize = 8;
 /// Samples a new member's registration hold (ADR-0387 decision 3, ADR-0410
 /// decision 4) through riffdb-server's ADR-0018 getrandom ownership.
 pub(crate) fn sample_registration_hold() -> Option<[u8; 16]> {
+    sample_hold_avoiding(&ControlMembershipV1::default())
+}
+
+fn sample_hold_avoiding(membership: &ControlMembershipV1) -> Option<[u8; 16]> {
     for _ in 0..MAX_HOLD_DRAWS {
         let mut bytes = [0; 16];
         getrandom::fill(&mut bytes).ok()?;
-        if riffdb_storage_api::ReplicationSourceHoldIdV1::new(bytes).is_some() {
+        if riffdb_storage_api::ReplicationSourceHoldIdV1::new(bytes).is_some()
+            && !membership
+                .members()
+                .values()
+                .any(|member| member.registration_hold == Some(bytes))
+        {
             return Some(bytes);
         }
     }
     None
+}
+
+/// Mints a member `member add` records (ADR-0414 decision 1): its node id
+/// and registration hold, drawn on the designated primary from the
+/// operating system through riffdb-server's ADR-0018 getrandom ownership,
+/// drawn again (bounded) on zero or on a value a member of `membership`
+/// records. `None` when the source fails or keeps colliding.
+pub(crate) fn mint_member(membership: &ControlMembershipV1) -> Option<(ControlNodeIdV1, [u8; 16])> {
+    let node = (0..MAX_NODE_ENTROPY_DRAWS).find_map(|_| {
+        let mut bytes = [0; 8];
+        getrandom::fill(&mut bytes).ok()?;
+        ControlNodeEntropyV1::from_bytes(bytes)
+            .node_id()
+            .filter(|id| !membership.members().contains_key(id))
+    })?;
+    Some((node, sample_hold_avoiding(membership)?))
 }
 
 /// The running plane's read-index confirmation: a node with no running plane
@@ -936,17 +980,31 @@ pub(crate) fn configure(
         &application_tls(config),
     )
     .map_err(ServerConfigError::ControlPlaneMaterial)?;
+    // ADR-0414 decision 4(a): a joiner finds itself in its join file, which
+    // gives its node id, cluster and hold. A file that cannot be read is
+    // refused at start unless the node's store already governs.
+    let endpoint = plane.endpoint.as_str().to_owned();
+    let tls_identity = plane.tls_identity.as_str();
+    let (join, join_refusal) = match &plane.join_file {
+        None => (None, None),
+        Some(path) => match join::read(path, &endpoint, &tls_identity) {
+            Ok(join) => (Some(join), None),
+            Err(refusal) => (None, Some(refusal)),
+        },
+    };
     let settings = ControlPlaneSettings {
-        node_entropy: None,
-        cluster_id: None,
+        node_entropy: join
+            .as_ref()
+            .map(|join| ControlNodeEntropyV1::from_bytes(join.node_id.get().to_le_bytes())),
+        cluster_id: join.as_ref().map(|join| join.initial.cluster_id),
         seed: None,
-        initial: None,
+        initial: join.as_ref().map(|join| join.initial.clone()),
         trust_root: plane.member_ca.as_path().to_path_buf(),
         listen: plane.listen,
         own: ControlMemberV1 {
-            endpoint: plane.endpoint.as_str().to_owned(),
-            tls_identity: plane.tls_identity.as_str(),
-            registration_hold: None,
+            endpoint,
+            tls_identity,
+            registration_hold: join.as_ref().map(|join| join.hold),
         },
         credential_file: plane.credential_file.as_path().to_path_buf(),
         certificate_chain: plane.certificate_chain.as_path().to_path_buf(),
@@ -955,11 +1013,80 @@ pub(crate) fn configure(
         config: plane.timing,
         #[cfg(feature = "test-fixtures")]
         driver: None,
+        joins_from_file: plane.join_file.is_some(),
+        join_refusal,
     };
     // A plane the fixture environment configured is not configured twice.
     SETTINGS
         .set(settings)
         .map_err(|_| ServerConfigError::InvalidControlPlaneConfiguration)
+}
+
+/// The joiner's and every member's start checks (ADR-0414 decisions 4 and
+/// 5, annex 4.5), before anything is created: a join marker without a
+/// store, or of another identity than the store; a store holding no seed,
+/// initial or applied membership; and, for a node joining from its
+/// `join_file` that has not yet applied a membership recording it, a file
+/// that could not be read for it, a store of another identity than the
+/// file, and a first start that is not a follower's.
+fn check_join(
+    owner: &riffdb_storage_redb::RedbMaintenanceStorage,
+    settings: &ControlPlaneSettings,
+    existing: Option<&riffdb_storage_redb::RedbControlStore>,
+    follower: bool,
+) -> Result<(), ControlPlaneStartError> {
+    use crate::config::{ControlPlaneJoinRefusal as Refusal, ServerConfigError};
+    let refuse = |refusal| {
+        Err(ControlPlaneStartError::Config(
+            ServerConfigError::ControlPlaneJoin(refusal),
+        ))
+    };
+    let marker = owner.read_control_join_marker()?;
+    let Some(store) = existing else {
+        if marker.is_some() {
+            return refuse(Refusal::JoinMarkerWithoutStore);
+        }
+        if settings.joins_from_file {
+            if let Some(refusal) = settings.join_refusal {
+                return refuse(refusal);
+            }
+            // Decision 4(b): a primary store may hold writes outside the
+            // cluster; a joiner starts as a follower.
+            if !follower {
+                return refuse(Refusal::JoinWithPrimaryStore);
+            }
+        }
+        return Ok(());
+    };
+    let identity = store.identity();
+    if marker.is_some_and(|marker| marker != identity) {
+        return refuse(Refusal::JoinOfAnotherIdentity);
+    }
+    let state = store.read_state_machine()?;
+    let initial = store.read_initial_membership()?;
+    if store.log_state()?.last.is_none() && state.membership_log_id.is_none() && initial.is_none() {
+        return refuse(Refusal::ControlStoreWithoutMembership);
+    }
+    let governs = state.membership_log_id.is_some()
+        && state.membership.members().contains_key(&identity.node_id);
+    if settings.joins_from_file && !governs {
+        if let Some(refusal) = settings.join_refusal {
+            return refuse(refusal);
+        }
+        let from_file = settings
+            .initial
+            .as_ref()
+            .map(|initial| initial.cluster_id)
+            .zip(
+                settings
+                    .node_entropy
+                    .and_then(ControlNodeEntropyV1::node_id),
+            );
+        if from_file != Some((identity.cluster_id, identity.node_id)) {
+            return refuse(Refusal::JoinOfAnotherIdentity);
+        }
+    }
+    Ok(())
 }
 
 /// Configures this process's control plane; only the first call takes effect.
@@ -978,6 +1105,7 @@ static OPENED: OnceLock<()> = OnceLock::new();
 pub(crate) fn open_store(
     owner: &riffdb_storage_redb::RedbMaintenanceStorage,
     replication: &crate::config::ReplicationQuorumConfig,
+    follower: bool,
 ) -> Result<(), ControlPlaneStartError> {
     use riffdb_storage_api::{StorageError, StorageErrorKind};
     let Some(settings) = SETTINGS.get() else {
@@ -1013,6 +1141,7 @@ pub(crate) fn open_store(
         Err(error) if error.kind() == StorageErrorKind::InvariantViolation => None,
         Err(error) => return Err(error.into()),
     };
+    check_join(owner, settings, existing.as_ref(), follower)?;
     // A node with no store that neither seeds a cluster nor joins one awaits
     // `cluster init`: it builds no cells, so it admits as the standalone
     // primary it was and runs no plane until it restarts after the init.
@@ -1036,14 +1165,23 @@ pub(crate) fn open_store(
                 .cluster_id
                 .or_else(|| settings.initial.as_ref().map(|initial| initial.cluster_id))
                 .ok_or_else(|| StorageError::new(StorageErrorKind::InvariantViolation, None))?;
-            let store = create_control_store(owner, settings.node_entropy, cluster_id)?;
-            if let Some((init, member)) = &settings.seed {
-                ControlPlane::seed_cluster(&store, *init, member.clone())
-                    .map_err(|_| StorageError::new(StorageErrorKind::InvariantViolation, None))?;
-            }
-            store
+            create_control_store(owner, settings.node_entropy, cluster_id, |identity| match (
+                &settings.seed,
+                &settings.initial,
+            ) {
+                (Some((init, member)), _) => {
+                    ControlPlane::seed_genesis(identity, *init, member.clone())
+                }
+                (None, Some(initial)) => {
+                    ControlPlane::initial_genesis(identity, initial.clone(), &settings.own)
+                }
+                (None, None) => Err(riffdb_replication::ControlPlaneError::InvalidConfig),
+            })?
         }
     };
+    // ADR-0414 decision 4(d): the marker follows the durable store; a store
+    // without one gains it from its identity.
+    owner.write_control_join_marker(store.identity())?;
     let _ = ACTIVE.set(store.identity().cluster_id);
     // The persisted vote fences this member's received frames from now on,
     // before any follower receiver starts and whether or not the plane ever
@@ -1733,6 +1871,8 @@ pub(crate) mod fixture {
                 entries_kept_after_snapshot: 64,
             },
             driver: Some(Driver { members, observe }),
+            joins_from_file: false,
+            join_refusal: None,
         })
     }
 
@@ -2141,7 +2281,31 @@ mod tests {
                     root.join("backups"),
                 )
                 .unwrap();
-                let store = super::create_control_store(&owner, None, cluster).unwrap();
+                let store = super::create_control_store(&owner, None, cluster, |identity| {
+                    riffdb_replication::ControlPlane::seed_genesis(
+                        identity,
+                        riffdb_storage_api::control_store::ControlClusterInitV1 {
+                            database_id: riffdb_types::DatabaseId::from_bytes([
+                                0x01, 0x8f, 0, 0, 0, 0, 0x70, 1, 0x80, 2, 0, 0, 0, 0, 0, 1,
+                            ]).unwrap(),
+                            cluster_id: cluster,
+                            epoch_base: 1,
+                            policy: riffdb_storage_api::control_store::ControlReplicationPolicyV1 {
+                                mode: riffdb_storage_api::control_store::ControlAcknowledgementModeV1::Local,
+                                acknowledgement_count: 0,
+                                auto_failover: false,
+                            },
+                        },
+                        riffdb_storage_api::control_store::ControlMemberV1 {
+                            endpoint: "https://node-1.example.com:7444".to_owned(),
+                            tls_identity: "node-1.example.com".to_owned(),
+                            registration_hold: None,
+                        },
+                    )
+                })
+                .unwrap();
+                // The store holds its seed from its first transaction.
+                assert!(store.log_state().unwrap().last.is_some());
                 store.identity().node_id
             })
             .collect::<Vec<_>>();

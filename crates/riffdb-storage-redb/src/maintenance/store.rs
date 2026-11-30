@@ -91,6 +91,12 @@ pub use receipt_reader::{
 };
 
 const MAINTENANCE_DIRECTORY_NAME: &str = ".maintenance";
+/// The join marker beside the maintenance receipts (ADR-0387 annex 4.5).
+const CONTROL_JOIN_MARKER_FILE_NAME: &str = "control-join.v1";
+const CONTROL_JOIN_MARKER_TEMP_FILE_NAME: &str = "control-join.v1.tmp";
+const CONTROL_JOIN_MARKER_MAGIC: &[u8] = b"RDBJOIN1";
+/// Magic, node id, cluster id and CRC-32C.
+const CONTROL_JOIN_MARKER_BYTES: usize = 8 + 8 + 16 + 4;
 const OWNERSHIP_LOCK_FILE_NAME: &str = "owner.lock";
 const RECEIPTS_DIRECTORY_NAME: &str = "receipts";
 const STAGED_DIRECTORY_NAME: &str = "staged";
@@ -595,6 +601,7 @@ impl RedbMaintenanceStorage {
     /// samples the entropy; all-zero entropy and an existing store are
     /// refused. Creations and opens through one owner are serialized, so
     /// concurrent callers cannot interleave their file steps.
+    #[cfg(any(test, feature = "test-fixtures"))]
     pub fn create_control_store(
         &self,
         node_entropy: riffdb_storage_api::control_store::ControlNodeEntropyV1,
@@ -606,8 +613,113 @@ impl RedbMaintenanceStorage {
             &crate::control_store_path(&self.database_file),
             node_entropy,
             cluster_id,
+            None,
             &self.control_custody,
         )
+    }
+
+    /// Creates this database's control store with `genesis` written in its
+    /// first transaction (ADR-0414 decisions 4(c) and 5): the store becomes
+    /// visible only with its identity and its seed or initial membership.
+    pub fn create_control_store_with_genesis(
+        &self,
+        node_entropy: riffdb_storage_api::control_store::ControlNodeEntropyV1,
+        cluster_id: riffdb_storage_api::control_store::ControlClusterIdV1,
+        genesis: &riffdb_storage_api::control_store::ControlStoreGenesisV1,
+    ) -> Result<crate::RedbControlStore, StorageError> {
+        self.verify_path_ownership()?;
+        let _files = self.control_custody.lock_files();
+        crate::RedbControlStore::create(
+            &crate::control_store_path(&self.database_file),
+            node_entropy,
+            cluster_id,
+            Some(genesis),
+            &self.control_custody,
+        )
+    }
+
+    /// The join marker's path, `<backup_root>/.maintenance/control-join.v1`
+    /// (ADR-0387 annex 4.5).
+    fn control_join_marker_path(&self) -> PathBuf {
+        self.backup_root
+            .join(MAINTENANCE_DIRECTORY_NAME)
+            .join(CONTROL_JOIN_MARKER_FILE_NAME)
+    }
+
+    /// Writes the join marker naming `identity`, fsynced, once the control
+    /// store is durable (ADR-0414 decision 4(d)). A marker already naming
+    /// `identity` is left as it is; one naming another is refused as a
+    /// conflict and kept.
+    pub fn write_control_join_marker(
+        &self,
+        identity: riffdb_storage_api::control_store::ControlStoreIdentityV1,
+    ) -> Result<(), StorageError> {
+        self.verify_path_ownership()?;
+        let _files = self.control_custody.lock_files();
+        match self.read_control_join_marker_unlocked()? {
+            Some(existing) if existing == identity => return Ok(()),
+            Some(_) => return Err(storage_error(StorageErrorKind::RequestConflict)),
+            None => {}
+        }
+        let mut bytes = Vec::with_capacity(CONTROL_JOIN_MARKER_BYTES);
+        bytes.extend_from_slice(CONTROL_JOIN_MARKER_MAGIC);
+        bytes.extend_from_slice(&identity.node_id.get().to_le_bytes());
+        bytes.extend_from_slice(identity.cluster_id.as_bytes());
+        let crc = crate::locator_snapshot::crc32c(&bytes);
+        bytes.extend_from_slice(&crc.to_le_bytes());
+        crate::migration_stage::cutover_stage::write_file_durably(
+            &self.control_join_marker_path(),
+            &bytes,
+        )
+    }
+
+    /// The identity the join marker names, or `None` without a marker. A
+    /// marker that fails its check is corrupt.
+    pub fn read_control_join_marker(
+        &self,
+    ) -> Result<Option<riffdb_storage_api::control_store::ControlStoreIdentityV1>, StorageError>
+    {
+        self.verify_path_ownership()?;
+        let _files = self.control_custody.lock_files();
+        self.read_control_join_marker_unlocked()
+    }
+
+    fn read_control_join_marker_unlocked(
+        &self,
+    ) -> Result<Option<riffdb_storage_api::control_store::ControlStoreIdentityV1>, StorageError>
+    {
+        use riffdb_storage_api::control_store::{
+            ControlClusterIdV1, ControlNodeIdV1, ControlStoreIdentityV1,
+        };
+        let path = self.control_join_marker_path();
+        let mut bytes = Vec::new();
+        match std::fs::File::open(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(storage_error(StorageErrorKind::Unavailable)),
+            Ok(file) => {
+                use std::io::Read as _;
+                file.take(CONTROL_JOIN_MARKER_BYTES as u64 + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+            }
+        }
+        let corrupt = || storage_error(StorageErrorKind::CorruptData);
+        if bytes.len() != CONTROL_JOIN_MARKER_BYTES {
+            return Err(corrupt());
+        }
+        let (body, crc) = bytes.split_at(CONTROL_JOIN_MARKER_BYTES - 4);
+        if crate::locator_snapshot::crc32c(body).to_le_bytes() != crc
+            || !body.starts_with(CONTROL_JOIN_MARKER_MAGIC)
+        {
+            return Err(corrupt());
+        }
+        let rest = &body[CONTROL_JOIN_MARKER_MAGIC.len()..];
+        let node_id = <[u8; 8]>::try_from(&rest[..8]).map_err(|_| corrupt())?;
+        let cluster_id = <[u8; 16]>::try_from(&rest[8..24]).map_err(|_| corrupt())?;
+        Ok(Some(ControlStoreIdentityV1 {
+            node_id: ControlNodeIdV1::new(u64::from_le_bytes(node_id)).ok_or_else(corrupt)?,
+            cluster_id: ControlClusterIdV1::new(cluster_id).ok_or_else(corrupt)?,
+        }))
     }
 
     /// Opens this database's existing control store under the exclusive
@@ -3326,6 +3438,8 @@ fn validate_reserved_inventory(maintenance_directory: &Path) -> Result<(), Stora
         let file_type = entry.file_type().map_err(io_unavailable)?;
         let expected_type = if name == OsStr::new(OWNERSHIP_LOCK_FILE_NAME)
             || name == OsStr::new(promotion_receipts::RECEIPT_LOSS_ACKNOWLEDGEMENT_FILE)
+            || name == OsStr::new(CONTROL_JOIN_MARKER_FILE_NAME)
+            || name == OsStr::new(CONTROL_JOIN_MARKER_TEMP_FILE_NAME)
         {
             file_type.is_file() && !file_type.is_symlink()
         } else if matches!(
@@ -3362,6 +3476,11 @@ fn validate_reserved_inventory(maintenance_directory: &Path) -> Result<(), Stora
     names.remove(OsStr::new(
         promotion_receipts::RECEIPT_LOSS_ACKNOWLEDGEMENT_FILE,
     ));
+    // A control-plane member's join marker (ADR-0387 annex 4.5), and the
+    // temporary file a write of it killed before its rename leaves, which
+    // the next write replaces.
+    names.remove(OsStr::new(CONTROL_JOIN_MARKER_FILE_NAME));
+    names.remove(OsStr::new(CONTROL_JOIN_MARKER_TEMP_FILE_NAME));
     if names != expected {
         return Err(corrupt());
     }

@@ -3992,16 +3992,29 @@ Usage: riffdb cluster status [OPTIONS]
 
 Options:
       --config <PATH>
+
+      --join-file <PATH>
+          Also writes the membership as a `riffdb.cluster-join/v1` join file, which a joining node names as its `join_file`
       --endpoint <HTTP_OR_HTTPS_ENDPOINT>
+
       --database <DATABASE>
-      --output <human|json|json-v2>        [possible values: human, json, json-v2]
+
+      --output <human|json|json-v2>
+          [possible values: human, json, json-v2]
       --max-attempts <1..10>
+
       --credential-file <PATH>
+
       --tls-trust-root <PATH>
+
       --tls-server-name <SERVER_NAME>
+
       --tls-client-cert <PATH>
+
       --tls-client-key <PATH>
-  -h, --help                               Print help
+
+  -h, --help
+          Print help
 ```
 
 #### `riffdb cluster policy`
@@ -4050,7 +4063,7 @@ Changes the membership by one explicit phase sequence
 Usage: riffdb cluster member [OPTIONS] <COMMAND>
 
 Commands:
-  add      Records a new member as a learner, under the node id its control store minted, and prints the membership to start it with
+  add      Records a new member as a learner under a node id and registration hold the designated primary mints, registers the hold, and prints the membership to start the new member with
   promote  Makes a caught-up learner a voter
   remove   Removes a learner, or a voter behind the voter-drop barrier. The designated primary leaves only after a switchover
   replace  Replaces a voter by a caught-up learner behind the voter-drop barrier
@@ -4727,23 +4740,23 @@ Options:
 ##### `riffdb cluster member add`
 
 ```text
-Records a new member as a learner, under the node id its control store minted, and prints the membership to start it with
+Records a new member as a learner under a node id and registration hold the designated primary mints, registers the hold, and prints the membership to start the new member with
 
-Usage: riffdb cluster member add [OPTIONS] --node-id <NONZERO_U64> --member-endpoint <URL> --tls-identity <NAME>
+Usage: riffdb cluster member add [OPTIONS] --member-endpoint <URL> --tls-identity <NAME>
 
 Options:
       --config <PATH>
 
-      --node-id <NONZERO_U64>
-
-      --endpoint <HTTP_OR_HTTPS_ENDPOINT>
-
       --member-endpoint <URL>
           The member's cluster listener, an https URL. Not `--endpoint`, which names the daemon the CLI calls
-      --database <DATABASE>
+      --endpoint <HTTP_OR_HTTPS_ENDPOINT>
 
       --tls-identity <NAME>
           The canonical DNS name or IP literal its member leaf is valid for
+      --database <DATABASE>
+
+      --join-file <PATH>
+          Also writes the membership as the `riffdb.cluster-join/v1` join file the new member starts from (its `join_file`)
       --output <human|json|json-v2>
           [possible values: human, json, json-v2]
       --max-attempts <1..10>

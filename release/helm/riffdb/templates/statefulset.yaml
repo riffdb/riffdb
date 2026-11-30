@@ -156,6 +156,10 @@ spec:
                 path: {{ .Values.server.replication.controlPlane.privateKeyFile }}
               - key: {{ .Values.server.replication.controlPlane.credentialFile }}
                 path: {{ .Values.server.replication.controlPlane.credentialFile }}
+              {{- with .Values.server.replication.controlPlane.joinFile }}
+              - key: {{ . }}
+                path: {{ . }}
+              {{- end }}
               {{- end }}
               {{- if or (eq .Values.server.mode "follower") .Values.server.replication.controlPlane.enabled }}
               - key: {{ .Values.server.replicationSource.credentialSecretKey }}

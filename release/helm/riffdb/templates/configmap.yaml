@@ -50,6 +50,9 @@ data:
     credential_file = "/run/riffdb-protected/{{ $plane.credentialFile }}"
     lease_duration_ms = {{ $plane.leaseDurationMilliseconds }}
     max_clock_rate_error_ppm = {{ $plane.maxClockRateErrorPpm }}
+    {{- if $plane.joinFile }}
+    join_file = "/run/riffdb-protected/{{ $plane.joinFile }}"
+    {{- end }}
     {{- end }}
     {{- end }}
     {{- if eq .Values.server.mode "follower" }}

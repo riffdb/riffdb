@@ -11,7 +11,8 @@ use riffdb_storage_api::StorageErrorKind;
 use riffdb_storage_api::control_store::{
     ControlClusterInitV1, ControlDesignationAnchorV1, ControlDesignationKindV1,
     ControlInitialMembershipV1, ControlMemberV1, ControlMembershipV1, ControlNodeIdV1,
-    ControlRefusalV1, ControlStateMachineV1, ControlStorePort,
+    ControlRefusalV1, ControlStateMachineV1, ControlStoreGenesisV1, ControlStoreIdentityV1,
+    ControlStorePort,
 };
 use riffdb_types::LeadershipEpochV1;
 
@@ -299,6 +300,27 @@ impl ControlPlane {
         member: ControlMemberV1,
     ) -> Result<(), ControlPlaneError> {
         Binding::seed(store, init, member)
+    }
+
+    /// The seed `cluster init` creates its node's store with, written in
+    /// the store's first transaction (ADR-0414 decision 5).
+    pub fn seed_genesis(
+        identity: ControlStoreIdentityV1,
+        init: ControlClusterInitV1,
+        member: ControlMemberV1,
+    ) -> Result<ControlStoreGenesisV1, ControlPlaneError> {
+        Binding::seed_genesis(identity, init, member)
+    }
+
+    /// The initial membership a joiner creates its store with from its join
+    /// file, checked against `own_record`, its configuration (ADR-0414
+    /// decision 4(c)).
+    pub fn initial_genesis(
+        identity: ControlStoreIdentityV1,
+        initial: ControlInitialMembershipV1,
+        own_record: &ControlMemberV1,
+    ) -> Result<ControlStoreGenesisV1, ControlPlaneError> {
+        Binding::initial_genesis(identity, initial, own_record)
     }
 
     /// Publishes the vote `store` persisted into `cell` (ADR-0387 decision

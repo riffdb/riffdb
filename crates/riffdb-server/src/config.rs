@@ -31,7 +31,9 @@ pub(crate) use follower::{
 use follower::{FollowerSourceDocument, ReplicationQuorumDocument};
 #[path = "config_control_plane.rs"]
 mod control_plane;
-pub(crate) use control_plane::{ConfiguredControlPlane, ControlPlaneMaterialRefusal};
+pub(crate) use control_plane::{
+    ConfiguredControlPlane, ControlPlaneJoinRefusal, ControlPlaneMaterialRefusal,
+};
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
@@ -2161,6 +2163,8 @@ pub(crate) enum ServerConfigError {
     /// The control plane's certificate material breaks ADR-0393 decision 1
     /// or 2.
     ControlPlaneMaterial(ControlPlaneMaterialRefusal),
+    /// A joining node's start was refused (ADR-0414 decisions 4 and 5).
+    ControlPlaneJoin(ControlPlaneJoinRefusal),
     UnknownOption,
     MissingValue,
     DuplicateOption,
@@ -2225,6 +2229,7 @@ impl ServerConfigError {
             Self::RoleStateWithoutStore { .. } => Some("role_state_without_store"),
             Self::ControlPlanePolicyDisagrees => Some("control_plane_policy_disagrees"),
             Self::ControlPlaneDatabase => Some("control_plane_database"),
+            Self::ControlPlaneJoin(refusal) => Some(refusal.reason()),
             Self::ControlStoreWithoutControlPlane { .. } => {
                 Some("control_store_without_control_plane")
             }
@@ -2275,6 +2280,7 @@ impl fmt::Display for ServerConfigError {
                 "[server.replication.control_plane] is invalid: listen must be a socket address with a port, endpoint an https URL, tls_identity a canonical DNS name or IP literal, member_ca, certificate_chain, private_key and credential_file absolute paths, and lease_duration_ms in 500..=30000"
             }
             Self::ControlPlaneMaterial(refusal) => return refusal.fmt(formatter),
+            Self::ControlPlaneJoin(refusal) => return refusal.fmt(formatter),
             Self::UnknownOption => "unknown riffdbd option",
             Self::MissingValue => "riffdbd option is missing its value",
             Self::DuplicateOption => "riffdbd option was supplied more than once",

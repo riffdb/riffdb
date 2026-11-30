@@ -5,10 +5,10 @@ only when its `riffdbd` configuration names one. This page describes that
 configuration: the `[server.replication.control_plane]` section, the member
 certificates it needs, and the settings `riffdbd` refuses.
 
-> **Release limit.** This release configures the control plane on the node
-> that `riffdb cluster init` runs on. `riffdb cluster member add` records a
-> learner, but a joining node cannot yet be started from its output through
-> this configuration, so a production cluster has one voter.
+> **Release limit.** A joining node is started from the join file
+> `riffdb cluster member add --join-file` writes, named as `join_file`, and
+> must also be configured as a follower of the designated primary; see
+> [Joining a node](CLUSTER-ADMINISTRATION.md#joining-a-node).
 
 ## The section
 
@@ -38,6 +38,7 @@ control plane and any other database refuses to start.
 | `certificate_chain`, `private_key` | Absolute paths to this node's member certificate chain and its key. |
 | `credential_file` | Absolute path to the administrative replication credential this node presents to the other members. |
 | `lease_duration_ms` | The control-plane lease L, 500 to 30,000 ms (default 2,000). Heartbeats are sent every L/8. |
+| `join_file` | Absolute path to the `riffdb.cluster-join/v1` file this node joins from, on its first start as a follower. Ignored once its control store governs. |
 | `max_clock_rate_error_ppm` | The bound ρ on any member's clock-rate error, 1,000 to 100,000 parts per million (default 50,000). |
 
 The cluster id is not configured. `riffdb cluster init` samples it, and the

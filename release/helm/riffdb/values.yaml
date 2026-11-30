@@ -68,6 +68,11 @@ server:
       certificateChainFile: member-chain.pem
       privateKeyFile: member-key.pem
       credentialFile: member-replication.credential
+      # A follower release joining the cluster: the key within
+      # server.secretName holding the riffdb.cluster-join/v1 file that
+      # `riffdb cluster member add --join-file` wrote. Empty on the release
+      # `riffdb cluster init` runs on, which must be a primary.
+      joinFile: ""
       leaseDurationMilliseconds: 2000
       maxClockRateErrorPpm: 50000
       # Other members' releases, by release name and namespace: only their

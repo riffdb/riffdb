@@ -128,10 +128,9 @@ pub enum ClusterRefusal {
 /// One explicit membership or policy change.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ClusterChange {
-    /// `member add`: a learner with the node id its control store minted.
+    /// `member add`: a learner, whose node id and registration hold the
+    /// designated primary mints (ADR-0414 decision 1).
     AddLearner {
-        /// The joiner's node id.
-        node_id: NonZeroU64,
         /// Its cluster listener, an https URL.
         endpoint: String,
         /// The identity its member leaf is valid for.

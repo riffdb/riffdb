@@ -1378,8 +1378,6 @@ pub mod get_cluster_status_response {
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ClusterLearner {
-    #[prost(uint64, tag = "1")]
-    pub node_id: u64,
     #[prost(string, tag = "2")]
     pub endpoint: ::prost::alloc::string::String,
     #[prost(string, tag = "3")]

@@ -12631,7 +12631,6 @@ fn validate_change_cluster(message: &v1::ChangeClusterRequest) -> Result<(), Pub
     request_id(&message.request_id)?;
     match message.change.as_ref().ok_or(PublicWireError::MissingRequiredField)? {
         v1::change_cluster_request::Change::AddLearner(learner) => {
-            cluster_node(learner.node_id)?;
             cluster_text(&learner.endpoint)?;
             cluster_text(&learner.tls_identity)
         }
