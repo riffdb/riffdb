@@ -1,11 +1,11 @@
 ---
 adr: "0413"
 title: Followers Acknowledge Every Durable Frame On The Open Stream
-status: proposed
+status: accepted
 tier: guarantee
 date: 2026-11-30
-accepted: null
-acceptance: null
+accepted: 2026-11-30
+acceptance: 'maintainer, in session, 2026-11-30: exact text accepted as it stands at 86847d780'
 requires: [ADR-0337, ADR-0387, ADR-0296]
 amends:
   - ADR-0337 decision 1, by carrying the follower acknowledgement it names as a message on the open replication stream rather than a separate RPC.

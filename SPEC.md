@@ -1450,21 +1450,22 @@ amend Stage B so the asynchronous tier precedes and does not require consensus.
   command, administration, migration, maintenance, and export surface on a
   follower MUST return one typed follower-mode refusal and MUST NOT mutate
   authoritative state.
-- `REP-003`: Replication MUST be one capability-guarded server-streaming RPC
-  whose handshake binds database identity, history incarnation, leadership
-  epoch, and resume sequence. Frames MUST be the existing checksummed,
-  sequence-addressed changelog frames; resume MUST be possible from any
-  acknowledged sequence the primary retains and MUST answer a pruned resume
-  with the typed `history_pruned` outcome. A stream or acknowledgement carrying
-  a stale epoch or foreign incarnation MUST be refused with a typed outcome.
-  Under an ADR-0387 control plane the leadership epoch is the epoch base plus
-  the Raft term of the designation entry's own log id, and a member MUST NOT
-  apply a frame of an epoch lower than its persisted vote that it received
-  after that vote, nor acknowledge any frame of such an epoch; frames durably
-  received before the vote MAY be drained (ADR-0387 decision 6a).
-  The replication permission MUST be administrative and MUST NOT be bindable to
-  an application role. The emitter MUST read only published durable snapshots
-  and MUST NOT hold the exclusive write gate.
+- `REP-003`: Replication MUST be one capability-guarded bidirectional streaming
+  RPC whose responses carry frames, whose later requests carry only the
+  follower's acknowledgements, and whose handshake, its first request, binds
+  database identity, history incarnation, leadership epoch, and resume sequence.
+  Frames MUST be the existing checksummed, sequence-addressed changelog frames;
+  resume MUST be possible from any acknowledged sequence the primary retains and
+  MUST answer a pruned resume with the typed `history_pruned` outcome. A stream
+  or acknowledgement carrying a stale epoch or foreign incarnation MUST be
+  refused with a typed outcome. Under an ADR-0387 control plane the leadership
+  epoch is the epoch base plus the Raft term of the designation entry's own log
+  id, and a member MUST NOT apply a frame of an epoch lower than its persisted
+  vote that it received after that vote, nor acknowledge any frame of such an
+  epoch; frames durably received before the vote MAY be drained (ADR-0387
+  decision 6a). The replication permission MUST be administrative and MUST NOT
+  be bindable to an application role. The emitter MUST read only published
+  durable snapshots and MUST NOT hold the exclusive write gate.
 - `REP-004`: A follower MUST serve compiled, projected, and discovery reads
   under the existing `Causal`, `Bounded`, and `Available` policies with its
   applied frontier in the local-frontier role, waiting for a `Causal` token
@@ -1510,21 +1511,25 @@ amend Stage B so the asynchronous tier precedes and does not require consensus.
   accepted loss, and the promotion receipt, audit record and log MUST then
   record the dropped cutover.
 - `REP-006`: A registered follower's acknowledged frontier MUST join the
-  retention fencing set as an additive input so offline prune never passes it.
-  Each registration MUST carry a hold budget in sequences; exhausting it MUST
-  degrade typed health first and MUST release the fence only through the audited
-  retire operation or configured expiry. When `commit_acknowledgement =
-  "quorum"` is configured on a primary, external command outcome release MUST
-  wait until the configured count of distinct registered followers durably
-  acknowledges the committed sequence, or fail closed with `OutcomeUnknown`
-  (`ADR-0337`); under an ADR-0387 control plane those followers MUST be voter
-  members acknowledging under the primary's epoch, in each configuration of a
-  joint membership and, from the start of a voter-removal barrier, in both the
-  current and the new configuration, and the acknowledgement mode and count MUST
-  be the cluster's replicated policy. Under quorum acknowledgement a contract
-  cutover MUST NOT be activated until it is held under `MIG-023`; prepared
-  markers count toward that threshold and are not acknowledgements under this
-  rule.
+  retention fencing set as an additive input so offline prune never passes it. A
+  follower MUST acknowledge every changelog frame it makes durable, whatever the
+  attribution of its receipts, on its open replication stream within 32 frames
+  or 20 ms of quiet; an acknowledgement MUST NOT re-establish the stream, and
+  MUST NOT append an audit record or any changelog receipt other than the
+  persisted advance of its hold. Each registration MUST carry a hold budget in
+  sequences; exhausting it MUST degrade typed health first and MUST release the
+  fence only through the audited retire operation or configured expiry. When
+  `commit_acknowledgement = "quorum"` is configured on a primary, external
+  command outcome release MUST wait until the configured count of distinct
+  registered followers durably acknowledges the committed sequence, or fail
+  closed with `OutcomeUnknown` (`ADR-0337`); under an ADR-0387 control plane
+  those followers MUST be voter members acknowledging under the primary's epoch,
+  in each configuration of a joint membership and, from the start of a voter-
+  removal barrier, in both the current and the new configuration, and the
+  acknowledgement mode and count MUST be the cluster's replicated policy. Under
+  quorum acknowledgement a contract cutover MUST NOT be activated until it is
+  held under `MIG-023`; prepared markers count toward that threshold and are not
+  acknowledgements under this rule.
 - `REP-007`: A first-party archive consumer MUST persist every validated
   changelog frame with checksum and sequence range to a configured archive sink
   beside periodic offline full backups, without changing acknowledgement, the
