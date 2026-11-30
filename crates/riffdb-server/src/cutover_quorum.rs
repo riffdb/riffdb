@@ -30,7 +30,7 @@ use riffdb_types::ContractMigrationOperationId;
 /// `release/evidence/wp-958/cutover-write-park.json` by the rule recorded
 /// there; `scripts/check-cutover-write-park-evidence` fails when they differ
 /// (`CQA-009`).
-pub(crate) const READINESS_LAG_BOUND_SEQUENCES: u64 = 256;
+pub(crate) const READINESS_LAG_BOUND_SEQUENCES: u64 = 400;
 
 /// The readiness lag bound in changelog frame bytes: the frames, one receipt
 /// each as the source emits them, a ready follower still has to receive from

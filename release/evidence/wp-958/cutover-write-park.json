@@ -2,10 +2,7 @@
   "schema": "riffdb.cutover-write-park-evidence.v1",
   "requirement": "CQA-009",
   "record": "ADR-0380 decisions 2 and 11",
-  "pending_profiles": [
-    "bench N1",
-    "bench E2"
-  ],
+  "pending_profiles": [],
   "profiles": [
     {
       "profile": "workstation",
@@ -322,19 +319,339 @@
         },
         "park_ceiling_ms": 3000
       }
+    },
+    {
+      "profile": "bench C3D",
+      "machine": {
+        "cpu_model": "AMD EPYC 9B14",
+        "logical_cpus": 8,
+        "memory_gib": 31,
+        "storage": "GCP pd-balanced"
+      },
+      "durability": "Group",
+      "acknowledgement": "local",
+      "build": "release profile, primary and follower daemons on one host",
+      "runs": [
+        {
+          "run": 0,
+          "writers": 1,
+          "writes": 238,
+          "failed_writes": 0,
+          "hold_windows": 1,
+          "swap_us": 118603,
+          "hold_to_proposal_us": 56123,
+          "proposal_to_activating_us": 2940,
+          "activating_to_commit_us": 11821,
+          "commit_to_rename_us": 13737,
+          "rename_to_release_us": 33982,
+          "readiness_lag_sequences": 185,
+          "readiness_lag_bytes": 664848,
+          "parked_write_us": [
+            193703
+          ]
+        },
+        {
+          "run": 1,
+          "writers": 1,
+          "writes": 241,
+          "failed_writes": 0,
+          "hold_windows": 1,
+          "swap_us": 117863,
+          "hold_to_proposal_us": 59734,
+          "proposal_to_activating_us": 3139,
+          "activating_to_commit_us": 11821,
+          "commit_to_rename_us": 14265,
+          "rename_to_release_us": 28904,
+          "readiness_lag_sequences": 188,
+          "readiness_lag_bytes": 675771,
+          "parked_write_us": [
+            194095
+          ]
+        },
+        {
+          "run": 2,
+          "writers": 1,
+          "writes": 240,
+          "failed_writes": 0,
+          "hold_windows": 1,
+          "swap_us": 113655,
+          "hold_to_proposal_us": 55591,
+          "proposal_to_activating_us": 3003,
+          "activating_to_commit_us": 12903,
+          "commit_to_rename_us": 13162,
+          "rename_to_release_us": 28996,
+          "readiness_lag_sequences": 187,
+          "readiness_lag_bytes": 672028,
+          "parked_write_us": [
+            194636
+          ]
+        },
+        {
+          "run": 3,
+          "writers": 1,
+          "writes": 246,
+          "failed_writes": 0,
+          "hold_windows": 1,
+          "swap_us": 117354,
+          "hold_to_proposal_us": 55974,
+          "proposal_to_activating_us": 3172,
+          "activating_to_commit_us": 11397,
+          "commit_to_rename_us": 15640,
+          "rename_to_release_us": 31171,
+          "readiness_lag_sequences": 193,
+          "readiness_lag_bytes": 694045,
+          "parked_write_us": [
+            192980
+          ]
+        },
+        {
+          "run": 4,
+          "writers": 1,
+          "writes": 230,
+          "failed_writes": 0,
+          "hold_windows": 1,
+          "swap_us": 116296,
+          "hold_to_proposal_us": 50019,
+          "proposal_to_activating_us": 3117,
+          "activating_to_commit_us": 14060,
+          "commit_to_rename_us": 14156,
+          "rename_to_release_us": 34944,
+          "readiness_lag_sequences": 178,
+          "readiness_lag_bytes": 639096,
+          "parked_write_us": [
+            188443
+          ]
+        },
+        {
+          "run": 5,
+          "writers": 1,
+          "writes": 242,
+          "failed_writes": 0,
+          "hold_windows": 1,
+          "swap_us": 113250,
+          "hold_to_proposal_us": 53200,
+          "proposal_to_activating_us": 2619,
+          "activating_to_commit_us": 12628,
+          "commit_to_rename_us": 15316,
+          "rename_to_release_us": 29487,
+          "readiness_lag_sequences": 191,
+          "readiness_lag_bytes": 686763,
+          "parked_write_us": [
+            189660
+          ]
+        },
+        {
+          "run": 6,
+          "writers": 1,
+          "writes": 241,
+          "failed_writes": 0,
+          "hold_windows": 1,
+          "swap_us": 123362,
+          "hold_to_proposal_us": 58731,
+          "proposal_to_activating_us": 2857,
+          "activating_to_commit_us": 11605,
+          "commit_to_rename_us": 13805,
+          "rename_to_release_us": 36364,
+          "readiness_lag_sequences": 188,
+          "readiness_lag_bytes": 675395,
+          "parked_write_us": [
+            200415
+          ]
+        },
+        {
+          "run": 7,
+          "writers": 1,
+          "writes": 237,
+          "failed_writes": 0,
+          "hold_windows": 1,
+          "swap_us": 116433,
+          "hold_to_proposal_us": 54739,
+          "proposal_to_activating_us": 3103,
+          "activating_to_commit_us": 13071,
+          "commit_to_rename_us": 13741,
+          "rename_to_release_us": 31779,
+          "readiness_lag_sequences": 184,
+          "readiness_lag_bytes": 661276,
+          "parked_write_us": [
+            191195
+          ]
+        },
+        {
+          "run": 8,
+          "writers": 1,
+          "writes": 242,
+          "failed_writes": 0,
+          "hold_windows": 1,
+          "swap_us": 122228,
+          "hold_to_proposal_us": 62348,
+          "proposal_to_activating_us": 3007,
+          "activating_to_commit_us": 11276,
+          "commit_to_rename_us": 13572,
+          "rename_to_release_us": 32025,
+          "readiness_lag_sequences": 188,
+          "readiness_lag_bytes": 675390,
+          "parked_write_us": [
+            201420
+          ]
+        },
+        {
+          "run": 9,
+          "writers": 1,
+          "writes": 243,
+          "failed_writes": 0,
+          "hold_windows": 1,
+          "swap_us": 117992,
+          "hold_to_proposal_us": 57787,
+          "proposal_to_activating_us": 2782,
+          "activating_to_commit_us": 11943,
+          "commit_to_rename_us": 15775,
+          "rename_to_release_us": 29705,
+          "readiness_lag_sequences": 190,
+          "readiness_lag_bytes": 683122,
+          "parked_write_us": [
+            196681
+          ]
+        },
+        {
+          "run": 10,
+          "writers": 1,
+          "writes": 237,
+          "failed_writes": 0,
+          "hold_windows": 1,
+          "swap_us": 113308,
+          "hold_to_proposal_us": 54962,
+          "proposal_to_activating_us": 3495,
+          "activating_to_commit_us": 11207,
+          "commit_to_rename_us": 14932,
+          "rename_to_release_us": 28712,
+          "readiness_lag_sequences": 186,
+          "readiness_lag_bytes": 668211,
+          "parked_write_us": [
+            189479
+          ]
+        },
+        {
+          "run": 11,
+          "writers": 1,
+          "writes": 237,
+          "failed_writes": 0,
+          "hold_windows": 1,
+          "swap_us": 125608,
+          "hold_to_proposal_us": 68673,
+          "proposal_to_activating_us": 2812,
+          "activating_to_commit_us": 11025,
+          "commit_to_rename_us": 14944,
+          "rename_to_release_us": 28154,
+          "readiness_lag_sequences": 184,
+          "readiness_lag_bytes": 661276,
+          "parked_write_us": [
+            206908
+          ]
+        },
+        {
+          "run": 12,
+          "writers": 1,
+          "writes": 235,
+          "failed_writes": 0,
+          "hold_windows": 1,
+          "swap_us": 120466,
+          "hold_to_proposal_us": 57024,
+          "proposal_to_activating_us": 3244,
+          "activating_to_commit_us": 11056,
+          "commit_to_rename_us": 13551,
+          "rename_to_release_us": 35591,
+          "readiness_lag_sequences": 183,
+          "readiness_lag_bytes": 657449,
+          "parked_write_us": [
+            194743
+          ]
+        },
+        {
+          "run": 13,
+          "writers": 1,
+          "writes": 239,
+          "failed_writes": 0,
+          "hold_windows": 1,
+          "swap_us": 116879,
+          "hold_to_proposal_us": 56703,
+          "proposal_to_activating_us": 3147,
+          "activating_to_commit_us": 11283,
+          "commit_to_rename_us": 14111,
+          "rename_to_release_us": 31635,
+          "readiness_lag_sequences": 186,
+          "readiness_lag_bytes": 668558,
+          "parked_write_us": [
+            198803
+          ]
+        },
+        {
+          "run": 14,
+          "writers": 1,
+          "writes": 243,
+          "failed_writes": 0,
+          "hold_windows": 1,
+          "swap_us": 122970,
+          "hold_to_proposal_us": 56129,
+          "proposal_to_activating_us": 2993,
+          "activating_to_commit_us": 11492,
+          "commit_to_rename_us": 14623,
+          "rename_to_release_us": 37733,
+          "readiness_lag_sequences": 190,
+          "readiness_lag_bytes": 683049,
+          "parked_write_us": [
+            199802
+          ]
+        },
+        {
+          "run": 15,
+          "writers": 1,
+          "writes": 248,
+          "failed_writes": 0,
+          "hold_windows": 1,
+          "swap_us": 112262,
+          "hold_to_proposal_us": 54122,
+          "proposal_to_activating_us": 2906,
+          "activating_to_commit_us": 11339,
+          "commit_to_rename_us": 13659,
+          "rename_to_release_us": 30236,
+          "readiness_lag_sequences": 195,
+          "readiness_lag_bytes": 701240,
+          "parked_write_us": [
+            191647
+          ]
+        }
+      ],
+      "summary": {
+        "parked_writes": {
+          "count": 16,
+          "failed": 0,
+          "p50_us": 194095,
+          "p99_us": 206908,
+          "max_us": 206908
+        },
+        "swap_us": {
+          "p50": 117354,
+          "max": 125608
+        },
+        "readiness_lag": {
+          "sequences_max": 195,
+          "bytes_max": 701240
+        },
+        "park_ceiling_ms": 3000
+      }
     }
   ],
   "bounds": {
     "rule": "largest measured value on any profile times 2, rounded up to 16 sequences, 1048576 bytes or 50 ms, at least 32 sequences and 8388608 bytes; the swap budget adds the 250 ms held-notice delivery budget",
     "held_notice_delivery_ms": 250,
     "margin": 2,
-    "readiness_lag_sequences": 256,
+    "readiness_lag_sequences": 400,
     "readiness_lag_bytes": 8388608,
     "swap_budget_ms": 1550,
     "park_ceiling_ms": 3000,
     "proposal_deadline_ms": 1450
   },
-  "note": "Measured locally only. CQA-009 asks for both bench profiles; they are pending. Load is one continuous writer: with two or more in the test profile the stage did not converge after its third deferred cutover pass in some runs (see the WP-958 closure).",
+  "note": "Measured on a development workstation (test profile, debug) and on the C3D bench profile (release profile), the profiles the maintainer accepted for CQA-009 on 2026-11-30; N1 is retired and E2 is not needed. The C3D store directories are on the root network block device, not tmpfs. Load is one continuous writer: with two or more in the test profile the stage did not converge after its third deferred cutover pass in some runs (see the WP-958 closure). The release build writes faster, so its readiness lag in sequences is larger (C3D max 195 against 126) and sets the sequence bound; the workstation's debug swap (max 626.6 ms against 125.6 ms on C3D) still sets the swap budget. The workstation runs predate the Proposed backstops (ADR-0380 Amendment 1); the C3D runs include them.",
   "audit_intent_drain": [
     {
       "profile": "workstation",
@@ -345,6 +662,24 @@
       "intents": 4096,
       "grouped_us": 386561,
       "single_transaction_us": 15063920,
+      "swap_budget_ms": 1550
+    },
+    {
+      "profile": "bench C3D",
+      "measurement": "online_migration audit_drain_tests measure_audit_intent_drain",
+      "build": "release profile, one store on one host",
+      "machine": "AMD EPYC 9B14, 8 logical CPUs, 31 GiB, GCP pd-balanced",
+      "durability": "Group",
+      "intents": 4096,
+      "grouped_us": 126904,
+      "grouped_us_runs": [
+        87720,
+        88346,
+        126904,
+        86655,
+        87072
+      ],
+      "single_transaction_us": 6897699,
       "swap_budget_ms": 1550
     }
   ]
