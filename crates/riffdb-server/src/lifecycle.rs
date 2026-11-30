@@ -803,6 +803,8 @@ impl LifecycleModel {
                     | ServiceOperationV1::RegisterFollower
                     | ServiceOperationV1::RetireFollower
                     | ServiceOperationV1::FenceReplicationPrimary
+                    | ServiceOperationV1::GetClusterStatus
+                    | ServiceOperationV1::ChangeCluster
                     | ServiceOperationV1::DiscoverCommandTools
                     | ServiceOperationV1::DiscoverResources
             ),
@@ -1518,6 +1520,8 @@ mod tests {
                         | ServiceOperationV1::RegisterFollower
                         | ServiceOperationV1::RetireFollower
                         | ServiceOperationV1::FenceReplicationPrimary
+                        | ServiceOperationV1::GetClusterStatus
+                        | ServiceOperationV1::ChangeCluster
                         | ServiceOperationV1::DiscoverCommandTools
                         | ServiceOperationV1::DiscoverResources
                 )
@@ -2251,6 +2255,8 @@ mod tests {
                     | ServiceOperationV1::RegisterFollower
                     | ServiceOperationV1::RetireFollower
                     | ServiceOperationV1::FenceReplicationPrimary
+                    | ServiceOperationV1::GetClusterStatus
+                    | ServiceOperationV1::ChangeCluster
                     | ServiceOperationV1::DiscoverCommandTools
                     | ServiceOperationV1::DiscoverResources
             );

@@ -1672,6 +1672,11 @@ fn expected_enum_values() -> BTreeSet<String> {
             "CLUSTER_REFUSAL_INVALID_POLICY",
         ),
         (
+            "riffdb.v1.ClusterRefusal",
+            16,
+            "CLUSTER_REFUSAL_ALREADY_INITIALISED",
+        ),
+        (
             "riffdb.v1.PromotionReceiptLossAcknowledgement",
             0,
             "PROMOTION_RECEIPT_LOSS_ACKNOWLEDGEMENT_UNSPECIFIED",

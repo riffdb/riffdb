@@ -832,9 +832,15 @@ are not part of the `v0.2.5` artifacts.
   audit. They add no MCP tool. Removing a voter runs the voter-drop barrier:
   the change is refused with `cluster_barrier_not_covered`, and the
   membership is unchanged, unless the remaining voters alone hold every write
-  that was quorum-acknowledged before the barrier started. This release still
-  cannot configure a control plane, so every command answers
-  `cluster_not_configured`. See `docs/operations/CLUSTER-ADMINISTRATION.md`.
+  that was quorum-acknowledged before the barrier started. `riffdb cluster
+  init` creates a one-voter cluster of a primary configured for a control
+  plane that holds no control store, under a random cluster id, refuses a
+  quorum policy (no follower can count in one voter) with
+  `cluster_invalid_policy` or `cluster_acknowledgement_out_of_range`, and
+  answers `cluster_already_initialised` on a node that holds one; the plane
+  starts at the next daemon start. This release still cannot configure a
+  control plane, so every command answers `cluster_not_configured`. See
+  `docs/operations/CLUSTER-ADMINISTRATION.md`.
 
 ## Product Binaries
 

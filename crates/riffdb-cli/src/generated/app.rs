@@ -17986,6 +17986,7 @@ fn render_follower_promotion(
 /// `already_acknowledged` change what health reports.
 const fn cluster_identity(command: &ClusterCommand) -> CommandIdentity {
     match command {
+        ClusterCommand::Init { .. } => CommandIdentity::ClusterInit,
         ClusterCommand::Status => CommandIdentity::ClusterStatus,
         ClusterCommand::Policy { .. } => CommandIdentity::ClusterPolicy,
         ClusterCommand::Member { command } => match command {
@@ -18015,6 +18016,19 @@ async fn cluster_command(
         Err(error) => return client_error(identity, &error),
     };
     let change = match command {
+        ClusterCommand::Init {
+            mode,
+            acknowledgement_count,
+        } => Some(Change::Initialize(v1::ClusterInitialization {
+            policy: Some(v1::ClusterPolicy {
+                mode: match mode {
+                    ClusterAcknowledgementArg::Local => v1::ClusterAcknowledgementMode::Local,
+                    ClusterAcknowledgementArg::Quorum => v1::ClusterAcknowledgementMode::Quorum,
+                } as i32,
+                acknowledgement_count,
+                auto_failover: false,
+            }),
+        })),
         ClusterCommand::Status => None,
         ClusterCommand::Policy {
             mode,
@@ -18031,11 +18045,11 @@ async fn cluster_command(
         ClusterCommand::Member { command } => Some(match command {
             ClusterMemberCommand::Add {
                 node_id,
-                endpoint,
+                member_endpoint,
                 tls_identity,
             } => Change::AddLearner(v1::ClusterLearner {
                 node_id: node_id.get(),
-                endpoint,
+                endpoint: member_endpoint,
                 tls_identity,
             }),
             ClusterMemberCommand::Promote { node_id } => Change::PromoteLearner(node_id.get()),
@@ -18101,6 +18115,7 @@ fn render_cluster_refusal(identity: CommandIdentity, refusal: i32) -> Terminal {
         Ok(Refusal::CutoverUnsettled) => ("cluster_cutover_unsettled", "an open contract cutover was not settled; retry"),
         Ok(Refusal::BarrierNotCovered) => ("cluster_barrier_not_covered", "the new configuration did not acknowledge what was quorum-acknowledged; membership is unchanged"),
         Ok(Refusal::InvalidPolicy) => ("cluster_invalid_policy", "the policy is invalid"),
+        Ok(Refusal::AlreadyInitialised) => ("cluster_already_initialised", "this node already holds a control store or belongs to a cluster"),
         Ok(Refusal::Unspecified) | Err(_) => ("output_render_failed", "output rendering failed"),
     };
     local_error(identity, code, message)

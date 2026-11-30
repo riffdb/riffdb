@@ -238,17 +238,77 @@ impl ControlMembershipBarrier for ReleaseBarrier {
     }
 }
 
-/// The running control plane's operator surface.
+/// Runs `cluster init` on the node's maintenance owner: `None` when it
+/// could not be run to an answer, so whether a store was created is unknown.
+pub(crate) type ControlInitialiser = Arc<
+    dyn Fn(
+            ControlReplicationPolicyV1,
+        )
+            -> Option<Result<control_plane_host::Initialised, control_plane_host::InitRefusal>>
+        + Send
+        + Sync,
+>;
+
+/// The control plane's operator surface: the running plane's, or `cluster
+/// init` on a node that awaits it.
 pub(crate) struct ClusterAdministration {
     barrier: Arc<ReleaseBarrier>,
+    initialiser: ControlInitialiser,
 }
 
 impl ClusterAdministration {
-    pub(crate) fn new(barrier: ReleaseBarrier) -> Self {
+    pub(crate) fn new(barrier: ReleaseBarrier, initialiser: ControlInitialiser) -> Self {
         Self {
             barrier: Arc::new(barrier),
+            initialiser,
         }
     }
+}
+
+/// The one-voter cluster `cluster init` created, as `cluster status` prints
+/// it; no designation is applied until the plane starts.
+fn initialised_status(initialised: &control_plane_host::Initialised) -> Option<ClusterStatus> {
+    let node_id = NonZeroU64::new(initialised.node_id.get())?;
+    Some(ClusterStatus {
+        cluster_id: *initialised.cluster_id.as_bytes(),
+        node_id,
+        members: vec![ClusterMember {
+            node_id,
+            endpoint: initialised.member.endpoint.clone(),
+            tls_identity: initialised.member.tls_identity.clone(),
+            registration_hold: initialised.member.registration_hold,
+            voter: true,
+        }],
+        membership_changing: false,
+        designated_node_id: None,
+        policy: Some(policy_from(initialised.policy)),
+    })
+}
+
+/// Runs `cluster init` to completion off the async runtime.
+async fn initialise(
+    initialiser: ControlInitialiser,
+    policy: ClusterPolicy,
+) -> Result<ClusterResult, ClusterAdministrationPortError> {
+    use control_plane_host::InitRefusal;
+    let answer = tokio::task::spawn_blocking(move || initialiser(policy_to(policy)))
+        .await
+        .map_err(|_| ClusterAdministrationPortError::OutcomeUnknown)?
+        .ok_or(ClusterAdministrationPortError::OutcomeUnknown)?;
+    Ok(match answer {
+        Ok(initialised) => ClusterResult::Status(
+            initialised_status(&initialised)
+                .ok_or(ClusterAdministrationPortError::OutcomeUnknown)?,
+        ),
+        Err(InitRefusal::NotConfigured) => ClusterResult::Refused(ClusterRefusal::NotConfigured),
+        Err(InitRefusal::AlreadyInitialised) => {
+            ClusterResult::Refused(ClusterRefusal::AlreadyInitialised)
+        }
+        Err(InitRefusal::InvalidPolicy) => ClusterResult::Refused(ClusterRefusal::InvalidPolicy),
+        Err(InitRefusal::AcknowledgementOutOfRange) => {
+            ClusterResult::Refused(ClusterRefusal::AcknowledgementOutOfRange)
+        }
+    })
 }
 
 fn policy_from(policy: ControlReplicationPolicyV1) -> ClusterPolicy {
@@ -354,6 +414,10 @@ async fn change(
     let unknown =
         |node: Option<ControlNodeIdV1>| node.ok_or(ClusterAdministrationPortError::Unavailable);
     let membership = match change {
+        // Served before a plane is looked up; never reaches a running one.
+        ClusterChange::Initialize(_) => {
+            return Ok(ClusterResult::Refused(ClusterRefusal::AlreadyInitialised));
+        }
         ClusterChange::SetPolicy(policy) => {
             return match plane.change_policy(policy_to(policy)).await {
                 Ok(()) => status_of(&plane)
@@ -414,6 +478,20 @@ impl ClusterAdministrationPort for ClusterAdministration {
         &self,
         request: ClusterChange,
     ) -> PortFuture<'_, ClusterResult, ClusterAdministrationPortError> {
+        // `cluster init` acts on a node that awaits it, which runs no plane;
+        // on a node running one it is refused as already initialised.
+        if let ClusterChange::Initialize(policy) = request {
+            if control_plane_host::running().is_some() {
+                return Box::pin(async {
+                    Ok(ClusterResult::Refused(ClusterRefusal::AlreadyInitialised))
+                });
+            }
+            let task = tokio::spawn(initialise(Arc::clone(&self.initialiser), policy));
+            return Box::pin(async move {
+                task.await
+                    .map_err(|_| ClusterAdministrationPortError::OutcomeUnknown)?
+            });
+        }
         let Some(plane) = control_plane_host::running() else {
             return Box::pin(async { Ok(ClusterResult::Refused(ClusterRefusal::NotConfigured)) });
         };

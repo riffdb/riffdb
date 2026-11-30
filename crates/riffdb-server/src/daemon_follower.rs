@@ -300,7 +300,7 @@ pub(super) async fn connect(
     // Under a control plane the source is whichever primary the plane last
     // designated, and may be down while this node restarts: the peer then
     // connects on first use, so the local store reopens and the plane runs.
-    let peer = if crate::control_plane_host::configured() {
+    let peer = if crate::control_plane_host::hosted() {
         replication_peer::VerifiedReplicationPeer::connect_lazily(
             source.tls,
             credential,

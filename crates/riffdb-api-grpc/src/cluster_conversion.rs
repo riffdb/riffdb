@@ -64,6 +64,9 @@ pub fn change_cluster_request_from_proto(
             learner: node(replacement.learner_node_id)?,
         },
         Change::SetPolicy(policy) => ClusterChange::SetPolicy(policy_from_proto(&policy)?),
+        Change::Initialize(initialization) => ClusterChange::Initialize(policy_from_proto(
+            initialization.policy.as_ref().ok_or_else(invalid_request)?,
+        )?),
     };
     let request = ChangeClusterRequest::new(change).map_err(|_| invalid_request())?;
     Ok((request_id, request))
@@ -130,6 +133,7 @@ fn refusal_to_proto(refusal: ClusterRefusal) -> i32 {
         ClusterRefusal::CutoverUnsettled => Wire::CutoverUnsettled,
         ClusterRefusal::BarrierNotCovered => Wire::BarrierNotCovered,
         ClusterRefusal::InvalidPolicy => Wire::InvalidPolicy,
+        ClusterRefusal::AlreadyInitialised => Wire::AlreadyInitialised,
     }) as i32
 }
 

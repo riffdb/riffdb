@@ -190,7 +190,7 @@ pub(super) async fn await_retry(
         // is never taken offline for it. The receiver this retry opened is
         // released, as after any failed retry; the loop opens the next one.
         if super::promotion::operator_promotion_admitted(
-            crate::control_plane_host::configured(),
+            crate::control_plane_host::hosted(),
             pending.request.lossless_switchover(),
         )
         .is_err()

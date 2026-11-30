@@ -873,6 +873,7 @@ Operator only: the control plane's membership and replicated policy (ADR-0387 de
 Usage: riffdb cluster [OPTIONS] <COMMAND>
 
 Commands:
+  init    Creates a one-voter cluster of the answering node under a new random cluster id, with a policy that fits one voter (local acknowledgement), and prints it. The node must be configured for a control plane and hold no control store; its control plane starts when the daemon restarts
   status  Prints the applied membership: the cluster id and every member's node id, endpoint, identity and role
   policy  Appends a replicated policy, which governs from the next designation. Refused while a membership change is in flight, for a quorum count of 0, and unless the count is in range for the voters
   member  Changes the membership by one explicit phase sequence
@@ -3946,6 +3947,42 @@ Options:
   -h, --help                                   Print help
 ```
 
+#### `riffdb cluster init`
+
+```text
+Creates a one-voter cluster of the answering node under a new random cluster id, with a policy that fits one voter (local acknowledgement), and prints it. The node must be configured for a control plane and hold no control store; its control plane starts when the daemon restarts
+
+Usage: riffdb cluster init [OPTIONS]
+
+Options:
+      --config <PATH>
+
+      --mode <MODE>
+          [default: local] [possible values: local, quorum]
+      --acknowledgement-count <COUNT>
+          K, the follower acknowledgements a quorum release needs [default: 0]
+      --endpoint <HTTP_OR_HTTPS_ENDPOINT>
+
+      --database <DATABASE>
+
+      --output <human|json|json-v2>
+          [possible values: human, json, json-v2]
+      --max-attempts <1..10>
+
+      --credential-file <PATH>
+
+      --tls-trust-root <PATH>
+
+      --tls-server-name <SERVER_NAME>
+
+      --tls-client-cert <PATH>
+
+      --tls-client-key <PATH>
+
+  -h, --help
+          Print help
+```
+
 #### `riffdb cluster status`
 
 ```text
@@ -4692,22 +4729,37 @@ Options:
 ```text
 Records a new member as a learner, under the node id its control store minted, and prints the membership to start it with
 
-Usage: riffdb cluster member add [OPTIONS] --node-id <NONZERO_U64> --endpoint <URL> --tls-identity <NAME>
+Usage: riffdb cluster member add [OPTIONS] --node-id <NONZERO_U64> --member-endpoint <URL> --tls-identity <NAME>
 
 Options:
       --config <PATH>
+
       --node-id <NONZERO_U64>
-      --endpoint <URL>                 The member's cluster listener, an https URL
+
+      --endpoint <HTTP_OR_HTTPS_ENDPOINT>
+
+      --member-endpoint <URL>
+          The member's cluster listener, an https URL. Not `--endpoint`, which names the daemon the CLI calls
       --database <DATABASE>
-      --tls-identity <NAME>            The canonical DNS name or IP literal its member leaf is valid for
-      --output <human|json|json-v2>    [possible values: human, json, json-v2]
+
+      --tls-identity <NAME>
+          The canonical DNS name or IP literal its member leaf is valid for
+      --output <human|json|json-v2>
+          [possible values: human, json, json-v2]
       --max-attempts <1..10>
+
       --credential-file <PATH>
+
       --tls-trust-root <PATH>
+
       --tls-server-name <SERVER_NAME>
+
       --tls-client-cert <PATH>
+
       --tls-client-key <PATH>
-  -h, --help                           Print help
+
+  -h, --help
+          Print help
 ```
 
 ##### `riffdb cluster member promote`

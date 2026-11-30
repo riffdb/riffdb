@@ -742,6 +742,27 @@ impl MaintenanceController {
         Arc::new(move || controller.settle_membership_cutover(&storage))
     }
 
+    /// Runs `cluster init` on this node's exclusive maintenance owner over
+    /// the durable history `storage` reports (ADR-0387 decision 12). `None`
+    /// when the owner or the history cannot be read, or the store could not
+    /// be created or seeded.
+    pub(crate) fn control_store_initialiser(
+        &self,
+        storage: SharedRedbOperationalPorts,
+    ) -> crate::cluster_administration::ControlInitialiser {
+        let controller = self.clone();
+        Arc::new(move |policy| {
+            let history = storage
+                .shared_read_ports()
+                .observe_replication_source_progress_v3()
+                .ok()?
+                .history();
+            let slot = controller.storage.try_read().ok()?;
+            let owner = slot.ordinary_ref().ok()?;
+            crate::control_plane_host::initialise(owner, history, policy).ok()
+        })
+    }
+
     fn settle_membership_cutover(
         &self,
         storage: &SharedRedbOperationalPorts,

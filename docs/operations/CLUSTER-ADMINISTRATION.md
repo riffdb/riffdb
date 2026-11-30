@@ -14,6 +14,33 @@ service audit like other administration. No MCP tool and no application SDK
 call reaches them, and no request names an epoch, term, vote or
 designation.
 
+## Creating the cluster
+
+```bash
+riffdb cluster init
+```
+
+`cluster init` runs on a primary that is configured for a control plane and
+holds no control store yet. It samples a new random cluster id from the
+operating system, creates the node's control store, and commits a cluster
+of one voter, this node, with the policy given (local acknowledgement by
+default). It names the database and takes the store's current leadership
+epoch as the cluster's epoch base. It answers with the new cluster in the
+`cluster status` form, with no designated primary yet.
+
+Restart `riffdbd` after `cluster init`. The control plane starts on the
+next start, designates this node, and continues its history: the
+incarnation and every cursor stay valid. Until the restart the node keeps
+serving as the standalone primary it was, and every other `riffdb cluster`
+command answers `cluster_not_configured`.
+
+A one-voter cluster has no follower to count, so `cluster init` refuses a
+quorum policy: one whose count is 0 with `cluster_invalid_policy`, and any
+other with `cluster_acknowledgement_out_of_range`. Add voters first, then
+set a quorum policy with `cluster policy`. A node that already holds a
+control store, or was initialised since it started, answers
+`cluster_already_initialised`. A refused init creates nothing.
+
 ## Reading the cluster
 
 ```bash
@@ -28,7 +55,7 @@ policy (`mode`, `acknowledgement_count`, `auto_failover`).
 ## Changing the membership
 
 ```bash
-riffdb cluster member add --node-id <id> --endpoint <url> --tls-identity <name>
+riffdb cluster member add --node-id <id> --member-endpoint <url> --tls-identity <name>
 riffdb cluster member promote --node-id <id>
 riffdb cluster member remove --node-id <id>
 riffdb cluster member replace --voter <id> --learner <id>
@@ -86,6 +113,7 @@ The policy cannot change while a membership change is in progress.
 | `cluster_cutover_unsettled` | An open contract cutover could not be settled. |
 | `cluster_barrier_not_covered` | The proposed voters did not cover the barrier target in time. |
 | `cluster_invalid_policy` | The policy is malformed, such as quorum mode with a count of 0. |
+| `cluster_already_initialised` | `cluster init` on a node that already holds a control store. |
 
 A change that runs out of time or loses its connection has an unknown
 outcome. Read `riffdb cluster status` before you retry it.

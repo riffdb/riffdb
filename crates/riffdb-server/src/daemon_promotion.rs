@@ -179,7 +179,7 @@ pub(super) async fn run(
                 Ok(false)
                     if failure == Failure::AuthorizationDenied
                         && operator_promotion_admitted(
-                            crate::control_plane_host::configured(),
+                            crate::control_plane_host::hosted(),
                             attempt.request().lossless_switchover(),
                         )
                         .is_err() =>
@@ -228,7 +228,7 @@ async fn execute(
     let mut before = before_history.tail();
     let request = attempt.request();
     operator_promotion_admitted(
-        crate::control_plane_host::configured(),
+        crate::control_plane_host::hosted(),
         request.lossless_switchover(),
     )?;
     let maintenance = generation

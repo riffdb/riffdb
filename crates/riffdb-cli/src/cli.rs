@@ -1596,6 +1596,17 @@ pub(crate) enum ClusterAcknowledgementArg {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum ClusterCommand {
+    /// Creates a one-voter cluster of the answering node under a new random
+    /// cluster id, with a policy that fits one voter (local acknowledgement),
+    /// and prints it. The node must be configured for a control plane and hold
+    /// no control store; its control plane starts when the daemon restarts.
+    Init {
+        #[arg(long, value_enum, default_value_t = ClusterAcknowledgementArg::Local)]
+        mode: ClusterAcknowledgementArg,
+        /// K, the follower acknowledgements a quorum release needs.
+        #[arg(long, value_name = "COUNT", default_value_t = 0)]
+        acknowledgement_count: u32,
+    },
     /// Prints the applied membership: the cluster id and every member's node
     /// id, endpoint, identity and role.
     Status,
@@ -1626,9 +1637,10 @@ pub(crate) enum ClusterMemberCommand {
     Add {
         #[arg(long, value_name = "NONZERO_U64")]
         node_id: std::num::NonZeroU64,
-        /// The member's cluster listener, an https URL.
+        /// The member's cluster listener, an https URL. Not `--endpoint`,
+        /// which names the daemon the CLI calls.
         #[arg(long, value_name = "URL")]
-        endpoint: String,
+        member_endpoint: String,
         /// The canonical DNS name or IP literal its member leaf is valid for.
         #[arg(long, value_name = "NAME")]
         tls_identity: String,
@@ -2069,6 +2081,42 @@ mod tests {
             TopLevel::Follower { command: FollowerCommand::FencePrimary { registration_generation, .. } } if registration_generation.get() == u64::MAX));
         args[12] = "0";
         assert!(Cli::try_parse_from(&args).is_err());
+    }
+
+    /// `cluster member add`'s member endpoint never replaces the global
+    /// `--endpoint`, the daemon the CLI calls: a shared argument id would.
+    #[test]
+    fn member_add_keeps_the_daemon_endpoint_apart_from_the_member_endpoint() {
+        let parsed = Cli::try_parse_from([
+            "riffdb",
+            "--endpoint",
+            "https://db.example.com:8443",
+            "cluster",
+            "member",
+            "add",
+            "--node-id",
+            "2",
+            "--member-endpoint",
+            "https://node-2.example.com:7443",
+            "--tls-identity",
+            "node-2.example.com",
+        ])
+        .expect("valid member add CLI");
+        assert_eq!(
+            parsed.endpoint.as_deref(),
+            Some("https://db.example.com:8443")
+        );
+        assert!(matches!(
+            parsed.command,
+            TopLevel::Cluster {
+                command: ClusterCommand::Member {
+                    command: ClusterMemberCommand::Add {
+                        ref member_endpoint,
+                        ..
+                    }
+                }
+            } if member_endpoint == "https://node-2.example.com:7443"
+        ));
     }
 
     #[test]

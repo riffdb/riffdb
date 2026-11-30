@@ -1317,6 +1317,9 @@ enum ClusterRefusal {
   CLUSTER_REFUSAL_BARRIER_NOT_COVERED = 14;
   // A quorum policy whose count is 0, or a local one naming a count.
   CLUSTER_REFUSAL_INVALID_POLICY = 15;
+  // `cluster init` on a node that already holds a control store, seeds or
+  // joins a cluster, or was initialised since it started.
+  CLUSTER_REFUSAL_ALREADY_INITIALISED = 16;
 }
 
 message GetClusterStatusRequest {
@@ -1342,6 +1345,14 @@ message ClusterVoterReplacement {
   uint64 learner_node_id = 2;
 }
 
+// `cluster init` (ADR-0387 decisions 11 and 12): a one-voter cluster of the
+// answering node under a cluster id it samples, with this policy, which must
+// fit one voter. Served by a node configured for a control plane that holds
+// no control store; its plane starts when the daemon next starts.
+message ClusterInitialization {
+  ClusterPolicy policy = 1;
+}
+
 // One explicit membership or policy change (ADR-0387 decision 8, annex 4.4
 // and 4.8), served by the leader.
 message ChangeClusterRequest {
@@ -1352,6 +1363,7 @@ message ChangeClusterRequest {
     uint64 remove_member = 4;
     ClusterVoterReplacement replace_voter = 5;
     ClusterPolicy set_policy = 6;
+    ClusterInitialization initialize = 7;
   }
 }
 

@@ -120,6 +120,9 @@ pub enum ClusterRefusal {
     BarrierNotCovered,
     /// The policy is malformed.
     InvalidPolicy,
+    /// `cluster init` on a node that already holds a control store, seeds or
+    /// joins a cluster, or was initialised since it started.
+    AlreadyInitialised,
 }
 
 /// One explicit membership or policy change.
@@ -147,6 +150,9 @@ pub enum ClusterChange {
     },
     /// `cluster policy`.
     SetPolicy(ClusterPolicy),
+    /// `cluster init`: a one-voter cluster of the answering node under a new
+    /// cluster id, with this policy, which must fit one voter.
+    Initialize(ClusterPolicy),
 }
 
 /// A checked `ChangeCluster` request.

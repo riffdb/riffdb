@@ -1392,11 +1392,16 @@ pub struct ClusterVoterReplacement {
     #[prost(uint64, tag = "2")]
     pub learner_node_id: u64,
 }
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ClusterInitialization {
+    #[prost(message, optional, tag = "1")]
+    pub policy: ::core::option::Option<ClusterPolicy>,
+}
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ChangeClusterRequest {
     #[prost(bytes = "vec", tag = "1")]
     pub request_id: ::prost::alloc::vec::Vec<u8>,
-    #[prost(oneof = "change_cluster_request::Change", tags = "2, 3, 4, 5, 6")]
+    #[prost(oneof = "change_cluster_request::Change", tags = "2, 3, 4, 5, 6, 7")]
     pub change: ::core::option::Option<change_cluster_request::Change>,
 }
 /// Nested message and enum types in `ChangeClusterRequest`.
@@ -1413,6 +1418,8 @@ pub mod change_cluster_request {
         ReplaceVoter(super::ClusterVoterReplacement),
         #[prost(message, tag = "6")]
         SetPolicy(super::ClusterPolicy),
+        #[prost(message, tag = "7")]
+        Initialize(super::ClusterInitialization),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -3384,6 +3391,7 @@ pub enum ClusterRefusal {
     CutoverUnsettled = 13,
     BarrierNotCovered = 14,
     InvalidPolicy = 15,
+    AlreadyInitialised = 16,
 }
 impl ClusterRefusal {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -3412,6 +3420,7 @@ impl ClusterRefusal {
             Self::CutoverUnsettled => "CLUSTER_REFUSAL_CUTOVER_UNSETTLED",
             Self::BarrierNotCovered => "CLUSTER_REFUSAL_BARRIER_NOT_COVERED",
             Self::InvalidPolicy => "CLUSTER_REFUSAL_INVALID_POLICY",
+            Self::AlreadyInitialised => "CLUSTER_REFUSAL_ALREADY_INITIALISED",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -3437,6 +3446,7 @@ impl ClusterRefusal {
             "CLUSTER_REFUSAL_CUTOVER_UNSETTLED" => Some(Self::CutoverUnsettled),
             "CLUSTER_REFUSAL_BARRIER_NOT_COVERED" => Some(Self::BarrierNotCovered),
             "CLUSTER_REFUSAL_INVALID_POLICY" => Some(Self::InvalidPolicy),
+            "CLUSTER_REFUSAL_ALREADY_INITIALISED" => Some(Self::AlreadyInitialised),
             _ => None,
         }
     }

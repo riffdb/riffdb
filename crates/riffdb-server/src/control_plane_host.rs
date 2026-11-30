@@ -79,8 +79,9 @@ pub(crate) struct ControlPlaneSettings {
     /// `None` samples one from the operating system (ADR-0018), which
     /// `member add` then takes from the joiner's store.
     pub(crate) node_entropy: Option<ControlNodeEntropyV1>,
-    /// The cluster the store is created for.
-    pub(crate) cluster_id: ControlClusterIdV1,
+    /// The cluster the store is created for, when it does not exist yet;
+    /// `None` on a node that awaits `cluster init`, which samples one.
+    pub(crate) cluster_id: Option<ControlClusterIdV1>,
     /// Seeds a created store as a one-voter cluster of this node.
     pub(crate) seed: Option<(ControlClusterInitV1, ControlMemberV1)>,
     /// On a joining node, the initial membership it is started with: the
@@ -111,6 +112,20 @@ pub(crate) struct ControlPlaneSettings {
 }
 
 static SETTINGS: OnceLock<ControlPlaneSettings> = OnceLock::new();
+
+/// The cluster id of the control store this process opened or created at
+/// startup. Set only then: a node configured for a control plane whose store
+/// does not exist yet awaits `cluster init` and, until it restarts after it,
+/// runs no control plane and is gated like a node without one (ADR-0387
+/// decision 13), so it serves as the standalone primary it was.
+static ACTIVE: OnceLock<ControlClusterIdV1> = OnceLock::new();
+
+/// The settings of a control plane this process runs: configured, with its
+/// store opened at startup.
+fn active() -> Option<&'static ControlPlaneSettings> {
+    ACTIVE.get()?;
+    SETTINGS.get()
+}
 
 /// The cluster listener of the configured control plane: direct TLS on the
 /// configured address, presenting the node's member leaf and requiring a
@@ -223,6 +238,121 @@ fn create_control_store(
     Ok(owner.create_control_store(entropy, cluster_id)?)
 }
 
+/// Most draws `sample_cluster_id` takes; an all-zero draw names no cluster.
+const MAX_CLUSTER_ID_DRAWS: usize = 8;
+
+/// Samples a new cluster id for `cluster init` (ADR-0387 decision 11)
+/// through riffdb-server's ADR-0018 getrandom ownership, drawing again
+/// (bounded) on the one value that names no cluster.
+fn sample_cluster_id(
+    fill: impl Fn(&mut [u8; 16]) -> Result<(), getrandom::Error>,
+) -> Result<ControlClusterIdV1, ControlPlaneStartError> {
+    for _ in 0..MAX_CLUSTER_ID_DRAWS {
+        let mut bytes = [0; 16];
+        fill(&mut bytes).map_err(|_| ControlPlaneStartError::Entropy)?;
+        if let Some(cluster_id) = ControlClusterIdV1::new(bytes) {
+            return Ok(cluster_id);
+        }
+    }
+    Err(ControlPlaneStartError::Entropy)
+}
+
+/// Why `cluster init` was refused; nothing was created.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum InitRefusal {
+    /// No control plane is configured for this process.
+    NotConfigured,
+    /// This node already holds a control store, seeds or joins a cluster,
+    /// or was initialised since it started.
+    AlreadyInitialised,
+    /// The policy is malformed: a quorum count of 0, or a local policy
+    /// naming a count or automatic failover.
+    InvalidPolicy,
+    /// The count is out of range for one voter: every quorum count is.
+    AcknowledgementOutOfRange,
+}
+
+/// What `cluster init` created: the one-voter cluster of this node.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Initialised {
+    pub(crate) cluster_id: ControlClusterIdV1,
+    pub(crate) node_id: ControlNodeIdV1,
+    pub(crate) member: ControlMemberV1,
+    pub(crate) policy: riffdb_storage_api::control_store::ControlReplicationPolicyV1,
+}
+
+/// Set once `cluster init` created this node's store in this process.
+static INITIALISED: Mutex<bool> = Mutex::new(false);
+
+/// `cluster init` (ADR-0387 decisions 11, 12 and 14, ADR-0393 decision 5):
+/// on a node configured for a control plane that holds no control store,
+/// creates one under a cluster id sampled from the operating system and
+/// commits the cluster's own single-voter entries: its membership of this
+/// node and `ClusterInit` naming the database, the store's epoch as the
+/// epoch base, and `policy`. The plane starts when the daemon next starts,
+/// and its first designation continues the store's lineage (`Continue`).
+///
+/// # Errors
+///
+/// The store could not be created or seeded, or no entropy was available;
+/// a store already created stays and is refused at the next init.
+pub(crate) fn initialise(
+    owner: &riffdb_storage_redb::RedbMaintenanceStorage,
+    history: ChangelogHistoryStateV3,
+    policy: riffdb_storage_api::control_store::ControlReplicationPolicyV1,
+) -> Result<Result<Initialised, InitRefusal>, ControlPlaneStartError> {
+    let Some(settings) = SETTINGS.get() else {
+        return Ok(Err(InitRefusal::NotConfigured));
+    };
+    if !riffdb_replication::policy_well_formed(&policy) {
+        return Ok(Err(InitRefusal::InvalidPolicy));
+    }
+    if !riffdb_replication::acknowledgement_in_range(&policy, 1) {
+        return Ok(Err(InitRefusal::AcknowledgementOutOfRange));
+    }
+    let mut initialised = INITIALISED.lock().unwrap_or_else(PoisonError::into_inner);
+    if *initialised
+        || ACTIVE.get().is_some()
+        || settings.seed.is_some()
+        || settings.initial.is_some()
+    {
+        return Ok(Err(InitRefusal::AlreadyInitialised));
+    }
+    // The plane this init prepares never runs without a suspension-counting
+    // clock, so a platform without one is refused before anything exists.
+    lease_clock(boottime_source())?;
+    let cluster_id = sample_cluster_id(|bytes| getrandom::fill(bytes))?;
+    let store = match create_control_store(owner, settings.node_entropy, cluster_id) {
+        Ok(store) => store,
+        Err(ControlPlaneStartError::Store(error))
+            if error.kind() == riffdb_storage_api::StorageErrorKind::RequestConflict =>
+        {
+            return Ok(Err(InitRefusal::AlreadyInitialised));
+        }
+        Err(error) => return Err(error),
+    };
+    let lineage = history.lineage();
+    let init = ControlClusterInitV1 {
+        database_id: lineage.database_id(),
+        cluster_id,
+        epoch_base: lineage.leadership_epoch().get(),
+        policy,
+    };
+    ControlPlane::seed_cluster(&store, init, settings.own.clone()).map_err(|_| {
+        riffdb_storage_api::StorageError::new(
+            riffdb_storage_api::StorageErrorKind::InvariantViolation,
+            None,
+        )
+    })?;
+    *initialised = true;
+    Ok(Ok(Initialised {
+        cluster_id,
+        node_id: store.identity().node_id,
+        member: settings.own.clone(),
+        policy,
+    }))
+}
+
 /// The production lease clock over `source`, refusing a platform without a
 /// suspension-counting clock.
 fn lease_clock(
@@ -325,7 +455,7 @@ pub(crate) type VoterPopulation =
 /// voter whose record carries no hold, the primary itself, acknowledges
 /// nothing.
 pub(crate) fn voter_population() -> Option<VoterPopulation> {
-    SETTINGS.get()?;
+    active()?;
     Some(Arc::new(|| {
         let plane = RUNNING
             .lock()
@@ -365,7 +495,7 @@ pub(crate) type QuorumConfigurations = Arc<dyn Fn() -> Vec<VoterConfiguration> +
 /// every registration counts toward one population that includes the
 /// primary.
 pub(crate) fn quorum_configurations() -> Option<QuorumConfigurations> {
-    SETTINGS.get()?;
+    active()?;
     Some(Arc::new(|| {
         let Some(plane) = running() else {
             return Vec::new();
@@ -433,7 +563,7 @@ pub(crate) type DesignationPolicy = Arc<
 /// the applied designation of the primary's epoch carries, never the
 /// configuration's; none until the plane runs.
 pub(crate) fn designation_policy() -> Option<DesignationPolicy> {
-    SETTINGS.get()?;
+    active()?;
     Some(Arc::new(|epoch| {
         let plane = RUNNING
             .lock()
@@ -480,8 +610,9 @@ pub(crate) fn check_startup(
     Ok(())
 }
 
-/// Whether this process hosts a control plane for its database.
-pub(crate) fn configured() -> bool {
+/// Whether a control plane is configured for this process, running or
+/// awaiting `cluster init`: the cluster operator surface is served.
+pub(crate) fn hosted() -> bool {
     SETTINGS.get().is_some()
 }
 
@@ -504,6 +635,8 @@ pub(crate) enum PromotionEpochRefusal {
 pub(crate) fn promotion_epoch(
     source: riffdb_types::LeadershipEpochV1,
 ) -> Result<riffdb_types::LeadershipEpochV1, PromotionEpochRefusal> {
+    // Any configured plane, running or not, makes the designation the only
+    // authority: a node awaiting init or not yet opened fails closed.
     let target = if SETTINGS.get().is_some() {
         let plane = RUNNING
             .lock()
@@ -531,7 +664,7 @@ pub(crate) fn promotion_epoch(
 /// The durable history of the graph the plane is bound to: the head this
 /// node reports, and so the anchor its designation recorded.
 pub(crate) fn bound_history() -> Option<ChangelogHistoryStateV3> {
-    SETTINGS.get()?;
+    active()?;
     GRAPH.history()
 }
 
@@ -555,7 +688,7 @@ pub(crate) fn verify_designation(
     evidence: &riffdb_storage_api::DesignationFenceEvidenceV1,
     database_id: riffdb_types::DatabaseId,
 ) -> Result<(), DesignationRefusal> {
-    let settings = SETTINGS.get().ok_or(DesignationRefusal::NotDesignated)?;
+    let cluster_id = *ACTIVE.get().ok_or(DesignationRefusal::NotDesignated)?;
     let plane = RUNNING
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -572,10 +705,10 @@ pub(crate) fn verify_designation(
             && designation.anchor == evidence.anchor()
             && designation.reports_digest == evidence.reports_digest()
     });
-    let initialised = applied.cluster_init.is_some_and(|init| {
-        init.database_id == database_id && init.cluster_id == settings.cluster_id
-    });
-    if designated && initialised && evidence.cluster_id() == settings.cluster_id {
+    let initialised = applied
+        .cluster_init
+        .is_some_and(|init| init.database_id == database_id && init.cluster_id == cluster_id);
+    if designated && initialised && evidence.cluster_id() == cluster_id {
         Ok(())
     } else {
         Err(DesignationRefusal::NotDesignated)
@@ -722,32 +855,47 @@ pub(crate) fn open_store(
             Ok(())
         }
     };
+    if OPENED.set(()).is_err() {
+        return Err(StorageError::new(StorageErrorKind::InvariantViolation, None).into());
+    }
+    let existing = match owner.open_control_store() {
+        Ok(store) => Some(store),
+        // No store yet: this node's first start.
+        Err(error) if error.kind() == StorageErrorKind::InvariantViolation => None,
+        Err(error) => return Err(error.into()),
+    };
+    // A node with no store that neither seeds a cluster nor joins one awaits
+    // `cluster init`: it builds no cells, so it admits as the standalone
+    // primary it was and runs no plane until it restarts after the init.
+    if existing.is_none() && settings.seed.is_none() && settings.initial.is_none() {
+        return Ok(());
+    }
     // Off Linux there is no CLOCK_BOOTTIME: the configured control plane
     // refuses to start, and never falls back to CLOCK_MONOTONIC.
     let clock = lease_clock(boottime_source())?;
     let cells = cells_over(Arc::new(clock));
     let vote = Arc::clone(&cells.vote);
     *CELLS.lock().unwrap_or_else(PoisonError::into_inner) = Some(cells);
-    if OPENED.set(()).is_err() {
-        return Err(StorageError::new(StorageErrorKind::InvariantViolation, None).into());
-    }
-    let store = match owner.open_control_store() {
-        Ok(store) => {
+    let store = match existing {
+        Some(store) => {
             check(applied_policy(Some(&store as &dyn ControlStorePort))?)?;
             store
         }
-        Err(error) if error.kind() == StorageErrorKind::InvariantViolation => {
-            // No store yet: this node's first start.
+        None => {
             check(applied_policy(None)?)?;
-            let store = create_control_store(owner, settings.node_entropy, settings.cluster_id)?;
+            let cluster_id = settings
+                .cluster_id
+                .or_else(|| settings.initial.as_ref().map(|initial| initial.cluster_id))
+                .ok_or_else(|| StorageError::new(StorageErrorKind::InvariantViolation, None))?;
+            let store = create_control_store(owner, settings.node_entropy, cluster_id)?;
             if let Some((init, member)) = &settings.seed {
                 ControlPlane::seed_cluster(&store, *init, member.clone())
                     .map_err(|_| StorageError::new(StorageErrorKind::InvariantViolation, None))?;
             }
             store
         }
-        Err(error) => return Err(error.into()),
     };
+    let _ = ACTIVE.set(store.identity().cluster_id);
     // The persisted vote fences this member's received frames from now on,
     // before any follower receiver starts and whether or not the plane ever
     // starts (decision 6a, CPC-006); the plane publishes later votes.
@@ -831,7 +979,7 @@ pub(crate) fn attach(
     stepper: Option<EpochStepper>,
     promoter: Option<Arc<crate::promotion_admission::PromotionController>>,
 ) -> Option<ControlGraphBinding> {
-    let settings = SETTINGS.get()?;
+    let settings = active()?;
     let binding = ControlGraphBinding {
         binding: GRAPH.bind(history, stepper, promoter),
         lifecycle: Arc::downgrade(lifecycle),
@@ -1334,7 +1482,9 @@ pub(crate) mod fixture {
     /// Reads the fixture's control-plane settings from the environment:
     ///
     /// - `RIFFDB_TEST_CONTROL_NODE`: this node's id;
-    /// - `RIFFDB_TEST_CONTROL_CLUSTER`: 32 hex digits;
+    /// - `RIFFDB_TEST_CONTROL_CLUSTER`: 32 hex digits; required on a seed
+    ///   node, and absent on a node that awaits `cluster init`, which neither
+    ///   seeds nor joins;
     /// - `RIFFDB_TEST_CONTROL_TRUST_ROOT`: the member CA;
     /// - `RIFFDB_TEST_CONTROL_CREDENTIAL`: the replication credential;
     /// - `RIFFDB_TEST_CONTROL_CERTIFICATE`, `RIFFDB_TEST_CONTROL_KEY`: the
@@ -1358,7 +1508,10 @@ pub(crate) mod fixture {
         let node = var("RIFFDB_TEST_CONTROL_NODE")?.parse::<u64>().ok()?;
         let node_entropy = ControlNodeEntropyV1::from_bytes(node.to_le_bytes());
         let me = node_entropy.node_id()?;
-        let cluster_id = ControlClusterIdV1::new(hex(&var("RIFFDB_TEST_CONTROL_CLUSTER")?)?)?;
+        let cluster_id = match var("RIFFDB_TEST_CONTROL_CLUSTER") {
+            Some(text) => Some(ControlClusterIdV1::new(hex(&text)?)?),
+            None => None,
+        };
         let mut members = Vec::new();
         let mut seed = None;
         if let Some(database) = var("RIFFDB_TEST_CONTROL_SEED") {
@@ -1371,7 +1524,7 @@ pub(crate) mod fixture {
             }
             let init = ControlClusterInitV1 {
                 database_id: DatabaseId::from_bytes(hex(&database)?).ok()?,
-                cluster_id,
+                cluster_id: cluster_id?,
                 epoch_base: 1,
                 policy: match var("RIFFDB_TEST_CONTROL_POLICY") {
                     Some(text) => policy(&text)?,
@@ -1384,7 +1537,8 @@ pub(crate) mod fixture {
             Some(output) => Some(initial_membership(&output)?),
             None => None,
         };
-        if seed.is_some() == initial.is_some() {
+        // A node that neither seeds nor joins awaits `cluster init`.
+        if seed.is_some() && initial.is_some() {
             return None;
         }
         let listen: std::net::SocketAddr = var("RIFFDB_TEST_CONTROL_LISTEN")?.parse().ok()?;
@@ -1835,6 +1989,26 @@ mod tests {
             }),
             Err(super::ControlPlaneStartError::Entropy)
         ));
+    }
+
+    /// WP-984: `cluster init` samples its cluster id from operating-system
+    /// entropy, so two samplings differ, and a source that only returns the
+    /// all-zero value, which names no cluster, is refused after its bounded
+    /// redraws.
+    #[test]
+    fn two_cluster_inits_sample_distinct_cluster_ids() {
+        let sample = || super::sample_cluster_id(|bytes| getrandom::fill(bytes)).unwrap();
+        assert_ne!(sample(), sample());
+        let draws = std::cell::Cell::new(0);
+        assert!(matches!(
+            super::sample_cluster_id(|bytes| {
+                draws.set(draws.get() + 1);
+                *bytes = [0; 16];
+                Ok(())
+            }),
+            Err(super::ControlPlaneStartError::Entropy)
+        ));
+        assert_eq!(draws.get(), super::MAX_CLUSTER_ID_DRAWS);
     }
 
     #[test]
