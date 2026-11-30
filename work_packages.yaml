@@ -37520,8 +37520,8 @@ work_packages:
     - CTX-007
 - id: WP-958
   closure:
-    status: complete
-    completed_at: '2026-11-29'
+    status: partial
+    completed_at: '2026-11-30'
     requirements_satisfied: [CQA-004, CQA-005, CQA-006, CQA-007, CQA-008]
     requirements_partial:
     - id: CQA-003
@@ -37559,7 +37559,9 @@ work_packages:
         accepted guarantee text that needs human acceptance (the proposed amendment text is in
         the WP-958 report). When the bench profiles are added, the rule re-derives the bounds
         across all profiles and the check forces the constants to follow.
-      owner: the ADR-0380 bench work
+      owner: >-
+        WP-958, which stays partial until the coordinator runs the bench N1 and E2
+        measurements and a human accepts the ADR-0380 record
     - id: MIG-022
       proven: >-
         Every live online cutover on a primary runs through Proposed and Activating with the
@@ -37598,7 +37600,10 @@ work_packages:
       open: >-
         The bench-profile measurement of the bound (CQA-009); the workstation value is 256
         sequences and 8 MiB.
-      owner: the ADR-0380 bench work
+      owner: >-
+        WP-958. Its readiness clause, a sequence and byte lag bound and never
+        wall-clock time, is this package's own and proven here; only the
+        bench-measured value is open, and that is CQA-009's open part
     - id: REP-005
       proven: >-
         A promoted primary restarted in Proposed withdraws and completes, and one restarted in
@@ -37653,6 +37658,11 @@ work_packages:
       renewal for store.rs in source_usage_architecture_tests.rs (no table recipe changed),
       and fixtures commit 27dc31a8e, subject to check-generated staying current.
     decisions_taken:
+      - A withdrawal refused on a predecessor whose primary admission a fence has durably
+        closed ends the attempt as KeepV1(Fenced), on the quorum path as on the local one;
+        the daemon keeps serving and the fenced predecessor answers parked callers. Any
+        other refused withdrawal fails parked callers with a typed retryable answer and
+        exits, leaving held workers and the audit freeze for the start-up withdrawal.
       - A withdrawal superseded by a membership change is recorded with reason MembershipChange
         (CutoverWithdrawalCause::Superseded).
       - An audited read counts as a Write for the gate, and so does ExecuteCommand, so both park
@@ -37688,6 +37698,25 @@ work_packages:
         locator index) is retried off the start-up path with the Activating completion's backoff
         and shutdown cancel, then resumes catch-up through the driver's apply trigger.
     hazards:
+      - Review findings open at this head (review of f8663d2d2), each to be fixed RED then
+        GREEN before the package closes. Decision 5 and 12 conformance - the store flag and
+        coordinator seal are set only at Activating, not when the receipt becomes Proposed,
+        and an unheld writer reaching them while Proposed is not yet a request-scoped
+        refusal; Superseded caused by something other than a membership change is still
+        labelled membership_change. The store flag is not checked at
+        Barrier::try_from_continuation_observed. Decision 4 - maintenance operations that
+        bypass admission are not refused while a proposal is open, a database with an
+        active migration can be hibernated, and the archive, exact, projection and scrub
+        workers' verify-first result is not recorded. Ordering and scale -
+        commit_proposal_audit_intents commits one transaction per intent under the receipt
+        lock, RedbProposalAuditLog::append clones the sidecar per append, and on restart
+        the withdrawal and intents commit only after transport serves. No test kills
+        mutant (c), a withdrawal after the gate releases. A matrix run once got
+        GetActiveContract StorageUnavailable in
+        promotion_mid_backfill::a_renewing_voter_behind_a_pending_cutover_keeps_its_primary_leased_and_unchallenged;
+        not yet diagnosed.
+      - A sealed coordinator refuses the ADR-0403 epoch step retryably (storage
+        unavailable) while a cutover is Activating; the control plane retries after the swap.
       - Release limit. Until WP-959 lands, followers never report a stage ready or prepared, so a
         quorum-acknowledgement primary with registered followers never proposes. Its online
         migration waits in CatchingUp while v1 serves. This fails closed, and MIGRATIONS.md and
