@@ -3992,7 +3992,6 @@ async fn execute_vector_projection_with_freshness(
     freshness: &ProjectedVectorFreshnessV1,
     admission_head_fenced: bool,
 ) -> ServiceResult<crate::VectorProjectionResult> {
-    const MAX_OBSERVATIONS: usize = 64;
     let max_wait = if admission_head_fenced {
         EXACT_PROVIDER_READINESS_WAIT
     } else if let ProjectedVectorFreshnessV1::Causal { max_wait_ms, .. } = freshness {
@@ -4013,7 +4012,13 @@ async fn execute_vector_projection_with_freshness(
     let wait_deadline = (Instant::now() + max_wait).min(context.control().deadline());
     let cancellation = columnar.notifier().cancellation();
 
-    for _ in 0..MAX_OBSERVATIONS {
+    // The read waits only for its own class's condition, bounded by the
+    // declared wait and the request deadline (ADR-0412 decision 3). Each
+    // publish re-checks it; a publish that does not satisfy it, such as
+    // another organization's write, does not shorten the wait. Every pass
+    // parks on the notifier until the next publish, the deadline, or
+    // cancellation, so the loop ends by `wait_deadline` at the latest.
+    loop {
         if context.control().is_cancelled() {
             return Err(ServiceFailure::Cancelled);
         }
@@ -4073,11 +4078,6 @@ async fn execute_vector_projection_with_freshness(
             }
         }
     }
-    Err(vector_projection_failure(
-        service,
-        ServiceOperationV1::ExecuteQuery,
-        VectorProjectionPortError::FreshnessUnsatisfied,
-    ))
 }
 
 fn vector_projection_failure(

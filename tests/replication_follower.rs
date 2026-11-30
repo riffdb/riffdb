@@ -13,6 +13,8 @@ mod stream_audit;
 mod administration;
 #[path = "replication_follower/causal_query_wait.rs"]
 mod causal_query_wait;
+#[path = "replication_follower/causal_vector_reads.rs"]
+mod causal_vector_reads;
 #[path = "replication_follower/columnar_reads.rs"]
 mod columnar_reads;
 #[path = "replication_follower/data_directory.rs"]

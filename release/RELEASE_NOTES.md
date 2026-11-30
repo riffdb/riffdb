@@ -399,6 +399,21 @@ are not part of the `v0.2.5` artifacts.
     refuses a mismatch as an invalid response on every transport; the Rust
     and Go facades did not check it, and the TypeScript facade compared the
     request with itself on the driver transport.
+- **Causal vector reads at the primary wait for the token, not the head
+  (`ADR-0412`, `WP-1004`).** The primary used to serve a nearest read only
+  when the published projection frontier equalled the storage head, so under
+  any concurrent write, even in another organization, a causal read of the
+  caller's own write was refused `RDB-PROJECTION-0103` after its full wait.
+  Each freshness class now waits only for its own condition: causal for its
+  token, admission-head for the captured head, bounded for its lag, and
+  available not at all. The wait is bounded by the declared `max_wait_ms`
+  (250 ms for admission-head) and the request deadline, and publishes that do
+  not reach the token no longer end it early. A row whose embedding was
+  rewritten after the reported frontier is left out of that answer until the
+  projection reaches the rewrite. A partition over the nearest candidate
+  ceiling is refused at once as `RDB-QUERY-0102` instead of
+  `RDB-PROJECTION-0103`. No wire message, stored record, or SDK changes. See
+  `docs/getting-started/VECTOR-SEARCH.md`.
 
 ## Product Binaries
 

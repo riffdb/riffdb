@@ -108,6 +108,21 @@ policy-denied row cannot shape graph statistics or results.
 currently published frontier, while duration-bounded freshness uses trusted
 commit timestamps. Every successful projected response reports its frontier.
 
+Each freshness class waits only for its own condition, on the primary as on a
+follower. A causal read is served once the published frontier reaches the
+supplied commit token, even while other writes, including other
+organizations', keep the storage head ahead of it. An admission-head read
+waits for the head captured when the read began, and `available` reports the
+published frontier with no lag refusal. A causal read waits at most its
+declared `max_wait_ms` (an admission-head read at most 250 ms), never past the
+request deadline, and then returns `RDB-PROJECTION-0103`.
+
+A response ranks every row with its vector at the reported frontier. A row
+whose embedding was rewritten after that frontier is left out of that one
+answer until the projection reaches the rewrite, because its vector at the
+frontier is not the one whose model was checked. To see a re-embedded row,
+pass the token of the commit that wrote it.
+
 ## Correct typed failures
 
 - `RDB-QP002` means the query lacks a provable single partition. Add the
@@ -115,9 +130,12 @@ commit timestamps. Every successful projected response reports its frontier.
 - `RDB-PROJECTION-0104` means the named query lacks the exact compiler-owned
   `source projected Entity.vector_field` identity. Refresh and deploy the
   query module rather than selecting a storage index manually.
-- `RDB-PROJECTION-0103` means no published generation satisfies the declared
-  freshness floor. Retry according to the typed outcome; do not silently
-  weaken freshness.
+- `RDB-PROJECTION-0103` means no published generation satisfied the declared
+  freshness floor within the declared wait. Retry according to the typed
+  outcome; do not silently weaken freshness.
+- `RDB-QUERY-0102` on a nearest read means the organization holds more
+  candidate rows than the nearest scan ceiling admits. It is returned at once
+  and is not a freshness condition, so waiting or retrying does not help.
 - A vector dimension or model/version mismatch is an input error naming the
   symbolic field or input path. Regenerate or use the field-specific generated
   constructor; do not encode vectors as bytes.

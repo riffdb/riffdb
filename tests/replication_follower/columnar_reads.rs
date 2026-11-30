@@ -242,28 +242,12 @@ pub(super) async fn nearest(
             .at_least_admission_head(),
     )
     .unwrap();
-    tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            match client.execute_named_query(query.clone(), caller).await {
-                Ok(result) => break result,
-                Err(error) => {
-                    assert!(
-                        matches!(
-                            error.semantic_error().map(|e| e.code()),
-                            Some(
-                                riffdb_errors::ApplicationErrorCode::QueryUnavailable
-                                    | riffdb_errors::ApplicationErrorCode::FreshnessUnsatisfied
-                            )
-                        ),
-                        "{error:?}"
-                    );
-                    tokio::task::yield_now().await;
-                }
-            }
-        }
-    })
-    .await
-    .expect("nearest view reaches applied head")
+    // The server waits for the token within the query's declared bound
+    // (ADR-0412); the test does not retry a freshness refusal.
+    client
+        .execute_named_query(query, caller)
+        .await
+        .unwrap_or_else(|error| panic!("nearest read at {head} refused: {error:?}"))
 }
 
 pub(super) async fn scalar(

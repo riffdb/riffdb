@@ -115,9 +115,16 @@ pub(super) fn execute(
             let key = candidate.entity_key().clone();
             page_keys.insert(key.clone());
             all_candidates.insert(key.clone());
+            // One frontier (ADR-0412 decision 2): the candidate is ranked with
+            // its vector at the published epoch, so it is admitted only when
+            // the current embedding write checked here at the head is the one
+            // that epoch reflects. A write after the epoch leaves it out of
+            // this answer rather than ranking an unchecked vector.
             if candidate
                 .embedding_write()
-                .is_some_and(|(_, metadata)| metadata == request.current_model())
+                .is_some_and(|(written, metadata)| {
+                    *written <= epoch && metadata == request.current_model()
+                })
             {
                 current.insert(key);
             }
@@ -134,8 +141,10 @@ pub(super) fn execute(
         if saw_policy_admission {
             retained_evidences.push(evidence);
         }
+        // A size bound, not a freshness condition (ADR-0412 decision 4): it is
+        // refused at once and never retried by the freshness wait.
         if all_candidates.len() > candidate_ceiling {
-            return Err(VectorProjectionPortError::FreshnessUnsatisfied);
+            return Err(VectorProjectionPortError::Unavailable);
         }
         if exact_end {
             reached_exact_end = true;
@@ -158,20 +167,25 @@ pub(super) fn execute(
     } else {
         0
     };
-    let allows_lag = request.max_lag_commits().is_some() || request.max_lag_ms().is_some();
     let staleness = riffdb_columnar::VectorStalenessThresholdsV1 {
         stale_entity_threshold: request.stale_entity_threshold(),
         max_lag_commits: request.max_lag_commits(),
         max_lag_ms: request.max_lag_ms(),
     };
-    if !reached_exact_end
-        || (!allows_lag && evidence_head != epoch)
-        || !staleness.is_satisfied(
-            total_stale_entities,
-            effective_lag_commits,
-            effective_lag_ms,
-        )
-    {
+    // The evidence stopped at its page bound before the partition ended: the
+    // partition exceeds what one read may admit (ADR-0412 decision 4).
+    if !reached_exact_end {
+        return Err(VectorProjectionPortError::Unavailable);
+    }
+    // Each class serves on its own condition (ADR-0412 decision 1): the token or
+    // captured admission head was checked against the epoch above, a bounded
+    // read checks its lag here, and no class requires the epoch to equal the
+    // head at which the evidence was read.
+    if !staleness.is_satisfied(
+        total_stale_entities,
+        effective_lag_commits,
+        effective_lag_ms,
+    ) {
         return Err(VectorProjectionPortError::FreshnessUnsatisfied);
     }
     let policy_pages = retained_evidences
@@ -406,6 +420,274 @@ contract AnnDocs version 1 {
         assert_eq!(
             production_vector_candidate_ceiling(&registered, field),
             UNDECLARED_VECTOR_CANDIDATE_CEILING
+        );
+    }
+}
+
+/// ADR-0412: the projection serves at its published epoch E while the
+/// admission evidence is read at a later storage head H.
+#[cfg(test)]
+mod frontier_admission_tests {
+    use super::*;
+    use riffdb_columnar::{ColumnarSnapshot, LiveRow, OrgKey, PrimaryKeyBytes};
+    use riffdb_query_executor::{
+        QueryExecutionError, QueryExecutionPort, VectorInspectionCandidateV1,
+        VectorInspectionSnapshotV1, VectorInspectionTargetV1,
+    };
+    use riffdb_types::{
+        AggregateTypeId, CanonicalValue, CanonicalVector, ContractLineage, DistanceMetric,
+        EmbeddingMetadata, EntityKeyBuilder, EntityTypeId, EntityVersion, PartitionKeyBuilder,
+    };
+
+    /// Published projection epoch E.
+    const EPOCH: u64 = 5;
+    /// Storage head H at which the admission evidence is read.
+    const HEAD: u64 = 7;
+    const ORGANIZATION: [u8; 16] = [0x41; 16];
+
+    fn sequence(value: u64) -> CommitSequence {
+        CommitSequence::new(value).expect("nonzero sequence")
+    }
+
+    fn model() -> EmbeddingMetadata {
+        EmbeddingMetadata::new("embed-v1", "2026-08-21").expect("model")
+    }
+
+    fn document_key(entity: EntityTypeId, document: [u8; 16]) -> EntityKey {
+        let mut key = EntityKeyBuilder::new(entity);
+        key.push_uuid(&ORGANIZATION).expect("organization");
+        key.push_uuid(&document).expect("document");
+        key.finish().expect("entity key")
+    }
+
+    fn candidate(entity: EntityTypeId, document: u8, embedded: u64) -> VectorInspectionCandidateV1 {
+        VectorInspectionCandidateV1::new(
+            document_key(entity, [document; 16]),
+            Some(sequence(embedded)),
+            Some((sequence(embedded), model())),
+        )
+    }
+
+    /// Hands the view one exact evidence page read at `HEAD`.
+    struct EvidenceAtHead {
+        candidates: Vec<VectorInspectionCandidateV1>,
+    }
+
+    impl QueryExecutionPort for EvidenceAtHead {
+        fn execute_query_page(
+            &self,
+            _program: &riffdb_query_ir::QueryAccessProgramV1,
+            _parameters: &riffdb_query_executor::QueryParameters,
+            _prior: Option<&riffdb_query_executor::QueryContinuation>,
+        ) -> Result<riffdb_query_executor::QueryOwnedSnapshot, QueryExecutionError> {
+            Err(QueryExecutionError::InvalidProgram)
+        }
+
+        fn execute_query_group(
+            &self,
+            _requests: &[riffdb_query_executor::QueryExecutionRequest<'_>],
+        ) -> Result<Vec<riffdb_query_executor::QueryOwnedSnapshot>, QueryExecutionError> {
+            Err(QueryExecutionError::InvalidProgram)
+        }
+
+        fn inspect_vector_evidence(
+            &self,
+            _target: &VectorInspectionTargetV1,
+            _policy: Option<&riffdb_policy::AuthorizedQueryRowPolicyContextV1>,
+        ) -> Result<VectorInspectionSnapshotV1, QueryExecutionError> {
+            Ok(VectorInspectionSnapshotV1::new(
+                self.candidates.len() as u64,
+                0,
+                BTreeMap::new(),
+                Some(sequence(HEAD)),
+                Some(sequence(HEAD)),
+                self.candidates.clone(),
+                None,
+                true,
+                None,
+            ))
+        }
+    }
+
+    fn vector_field(definition: &RegisteredDefinition) -> FieldId {
+        definition
+            .projected_fields()
+            .iter()
+            .zip(definition.projected_types())
+            .find_map(|(field, value_type)| {
+                (value_type.tag() == ValueTypeTag::Vector).then_some(*field)
+            })
+            .expect("vector field")
+    }
+
+    /// One observation at epoch `EPOCH`, behind the head `HEAD`, holding
+    /// `documents` with their vectors at that epoch, and a request against it.
+    fn observation_and_request(
+        definition: &RegisteredDefinition,
+        documents: &[(u8, [f32; 4])],
+        minimum_epoch: Option<u64>,
+    ) -> (ColumnarObservation, VectorProjectionRequest) {
+        let entity = definition.entity_type_id();
+        let mut snapshot = ColumnarSnapshot::empty();
+        let delta = snapshot
+            .delta
+            .entry(OrgKey::from_value(&CanonicalValue::Uuid(ORGANIZATION)).expect("org key"))
+            .or_default();
+        for (document, components) in documents {
+            let cells = definition
+                .projected_types()
+                .iter()
+                .map(|value_type| {
+                    if value_type.tag() == ValueTypeTag::Vector {
+                        CanonicalValue::Vector(
+                            CanonicalVector::new(components.to_vec()).expect("vector"),
+                        )
+                    } else {
+                        CanonicalValue::string("title").expect("title")
+                    }
+                })
+                .collect();
+            delta.insert(
+                PrimaryKeyBytes::from_entity_key_bytes(
+                    document_key(entity, [*document; 16]).as_bytes().to_vec(),
+                ),
+                LiveRow {
+                    entity_version: EntityVersion::new(1).expect("version"),
+                    cells,
+                },
+            );
+        }
+        snapshot.visible_frontier = FrontierPosition::AppliedThrough(sequence(EPOCH));
+        let observation = ColumnarObservation::new(
+            definition.clone(),
+            Arc::new(snapshot),
+            ProjectionFrontier::new(1, FrontierPosition::AppliedThrough(sequence(EPOCH))),
+            ProjectionFrontier::new(1, FrontierPosition::AppliedThrough(sequence(HEAD))),
+            true,
+            Some(ColumnarLifecycle::Ready),
+        );
+        let mut partition = PartitionKeyBuilder::new(AggregateTypeId::first());
+        partition.push_uuid(&ORGANIZATION).expect("partition");
+        let request = VectorProjectionRequest::new(
+            "Document.embedding".to_owned(),
+            ContractLineage::new("VectorBoard").expect("lineage"),
+            partition.finish().expect("partition"),
+            CanonicalValue::Uuid(ORGANIZATION),
+            entity,
+            vector_field(definition),
+            model(),
+            0,
+            CanonicalVector::new(vec![1.0, 0.0, 0.0, 0.0]).expect("query vector"),
+            10,
+            DistanceMetric::Cosine,
+            Vec::new(),
+            None,
+            minimum_epoch.map(sequence),
+            None,
+        );
+        (observation, request)
+    }
+
+    fn vector_definition(
+        label: &str,
+    ) -> (
+        Arc<ColumnarRuntime>,
+        tempfile::TempDir,
+        RegisteredDefinition,
+    ) {
+        let (runtime, scope) = super::super::tests::production_vector_runtime(label);
+        let definition = runtime
+            .control_binding("Document.embedding")
+            .expect("vector binding")
+            .definition()
+            .clone();
+        (runtime, scope, definition)
+    }
+
+    /// Decision 2: a candidate re-embedded after E is left out, because its
+    /// vector at E is not the one whose model was checked at H; candidates
+    /// embedded before E and exactly at E are ranked with their vectors at E.
+    /// Decision 1: an available read and a causal token at E are served
+    /// although E is behind H; a token above E is not.
+    // req: VEC-005, VEC-010, VEC-011
+    #[test]
+    fn a_candidate_reembedded_after_the_epoch_is_excluded_and_one_at_or_before_it_is_ranked() {
+        let (runtime, _scope, definition) = vector_definition("frontier-admission");
+        let entity = definition.entity_type_id();
+        // Document 2 is the closest at E, so leaving it out is admission, not rank.
+        let documents = [
+            (1, [0.9, 0.1, 0.0, 0.0]),
+            (2, [1.0, 0.0, 0.0, 0.0]),
+            (3, [0.8, 0.2, 0.0, 0.0]),
+        ];
+        let evidence = EvidenceAtHead {
+            candidates: vec![
+                candidate(entity, 1, EPOCH - 1),
+                candidate(entity, 2, EPOCH + 1),
+                candidate(entity, 3, EPOCH),
+            ],
+        };
+        for minimum_epoch in [None, Some(EPOCH)] {
+            let (observation, request) =
+                observation_and_request(&definition, &documents, minimum_epoch);
+            let result = execute(request, observation, runtime.storage(), &evidence, None)
+                .expect("served at E although the evidence head is ahead of it");
+            let ranked = result
+                .nearest()
+                .rows
+                .iter()
+                .map(|row| match row.primary_key.get(1) {
+                    Some(CanonicalValue::Uuid(document)) => document[0],
+                    other => panic!("unexpected document id {other:?}"),
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                ranked,
+                vec![1, 3],
+                "the candidate re-embedded after E is excluded; those at or before E are ranked"
+            );
+            let (_, frontier, _) = result.into_parts();
+            assert_eq!(
+                frontier.position(),
+                FrontierPosition::AppliedThrough(sequence(EPOCH)),
+                "the response reports the epoch it ranked at"
+            );
+        }
+
+        let (observation, request) =
+            observation_and_request(&definition, &documents, Some(EPOCH + 1));
+        assert_eq!(
+            execute(request, observation, runtime.storage(), &evidence, None).err(),
+            Some(VectorProjectionPortError::FreshnessUnsatisfied),
+            "a token above E is not served from E"
+        );
+    }
+
+    /// Decision 4: candidates over the ceiling are a size bound, refused as
+    /// unavailable at once, never as a freshness condition the wait retries.
+    // req: VEC-005
+    #[test]
+    fn candidates_over_the_ceiling_are_unavailable_not_unfresh() {
+        let (runtime, _scope, definition) = vector_definition("frontier-ceiling");
+        let entity = definition.entity_type_id();
+        let ceiling = production_vector_candidate_ceiling(&definition, vector_field(&definition));
+        let evidence = EvidenceAtHead {
+            candidates: (0..=ceiling as u64)
+                .map(|ordinal| {
+                    let mut document = [0u8; 16];
+                    document[..8].copy_from_slice(&ordinal.to_be_bytes());
+                    VectorInspectionCandidateV1::new(
+                        document_key(entity, document),
+                        Some(sequence(1)),
+                        Some((sequence(1), model())),
+                    )
+                })
+                .collect(),
+        };
+        let (observation, request) = observation_and_request(&definition, &[], None);
+        assert_eq!(
+            execute(request, observation, runtime.storage(), &evidence, None).err(),
+            Some(VectorProjectionPortError::Unavailable)
         );
     }
 }
