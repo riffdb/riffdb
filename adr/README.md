@@ -446,6 +446,7 @@ record with no front matter.
 | [0411](0411-generated-bindings-emit-every-helper-they-use-and-share-one-uuid-rule.md) | Generated Bindings Emit Every Helper They Use and Share One UUID Rule | Accepted | surface |
 | [0412](0412-causal-vector-reads-wait-for-the-token-not-the-head.md) | Causal Vector Reads Wait for the Token, Not the Head | Accepted | guarantee |
 | [0413](0413-followers-acknowledge-every-durable-frame-on-the-open-stream.md) | Followers Acknowledge Every Durable Frame On The Open Stream | Accepted | guarantee |
+| [0414](0414-joining-a-node-to-a-control-plane-cluster.md) | Joining A Node To A Control-Plane Cluster | Proposed | guarantee |
 <!-- adr-index:end -->
 
 The human architecture review on 2026-07-12 approved the direction represented

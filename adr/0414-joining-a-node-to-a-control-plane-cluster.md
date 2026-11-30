@@ -1,0 +1,227 @@
+---
+adr: "0414"
+title: Joining A Node To A Control-Plane Cluster
+status: proposed
+tier: guarantee
+date: 2026-11-30
+accepted: null
+acceptance: null
+requires: [ADR-0387, ADR-0393, ADR-0410]
+amends:
+  - ADR-0387 decision 11 and annex 4.5, by decisions 1, 4 and 5 here.
+  - ADR-0393 decisions 5 and 12, by decisions 1 to 3 here.
+  - ADR-0410 decision 4, by decision 2 here.
+  - SPEC CPC-025, and new CPC-030 (decision 8).
+supersedes: []
+requirements: [CPC-018, CPC-023, CPC-024, CPC-025]
+packages: [WP-984]
+# The planned proof is registered at acceptance as pending requirement CPC-030,
+# owned by WP-984 and worded in decision 8, until it lands.
+obligations: []
+review_triggers:
+  - A node id or registration hold is chosen by an operator, by the joiner, or from anything but operating-system entropy on the designated primary at `member add` (or the initialising node at `cluster init`).
+  - A control store becomes visible at its final path without its identity and its seed or initial membership, or a node opens a store holding neither an applied nor an initial membership nor a seed.
+  - A join file, token or any other secret grants membership, or a node is served as a member without a member leaf valid for the identity `member add` recorded.
+  - A node with a primary store, or a store of another node or cluster id, starts with a join file, or a joining node admits an application write or serves a read before it is designated.
+  - The member add command answers success before the learner's hold is registered by the control-plane registration intent, or that hold is registered through a capability-checked request.
+  - A cluster join command, a membership-pull RPC or a join address list is added.
+---
+# ADR-0414: Joining A Node To A Control-Plane Cluster
+
+## Context
+
+`riffdb cluster init` forms a one-voter cluster, but no production node can
+join it. Read at 66ebae46f (`wp984-cont`, after b54a00ca5), paths under
+`crates/riffdb-server/src/` unless named:
+
+- `init` samples the cluster id (`control_plane_host.rs:326`); `cluster
+  member add` requires `--node-id` (`crates/riffdb-cli/src/cli.rs:1633-1637`),
+  which the joiner mints when it creates its control store
+  (`control_plane_host.rs:231-241`, `:1006`); creating the store needs the
+  cluster id (`crates/riffdb-storage-redb/src/maintenance/store.rs:594-598`,
+  `control_plane_host.rs:1002-1005`), which only `member add` output carries.
+- ADR-0393 decision 5 (`adr/0393-…md:99-100`) and SPEC `CPC-025`
+  (`SPEC.md:1794`) fix that order. ADR-0393 decision 12 (`:176`) names an
+  initial-membership configuration, but the public section has no such key
+  (`config_control_plane.rs:113-123`) and production settings set
+  `node_entropy`, `cluster_id` and `initial` to `None`
+  (`control_plane_host.rs:906-910`). Only the fixture joins, presetting both
+  from `RIFFDB_TEST_CONTROL_*` (`:1618-1628`, `:1654`); the handbook says "a
+  production cluster has one voter" (`docs/operations/CONTROL-PLANE-CONFIGURATION.md:8-11`).
+- The annex 4.5 join marker
+  (`docs/architecture/CONTROL-PLANE-CONSENSUS-PENDING-REQUIREMENTS.md:479-481`)
+  appears nowhere under `crates/`, `tests/`, `scripts/` or `clients/`, on
+  `main` or `wp984-cont`.
+- **No hold.** `member add` and `init` record no registration hold
+  (`cluster_administration.rs:440`, `control_plane_host.rs:916`), and the
+  quorum and registration paths skip holdless members (`:517`, `:792`), so
+  ADR-0410 decision 4 and `CPC-024` have nothing to register or bind.
+- **Empty-store hazard.** Store creation is atomic through a staging file
+  (`crates/riffdb-storage-redb/src/control_store.rs:260-266`), but `init`
+  seeds after publishing (`control_plane_host.rs:327`, `:343`). A crash
+  between leaves an unseeded store that `init` refuses as
+  `cluster_already_initialised` (`:299-300`, `:329-333`) and the next start
+  opens as it stands (`:995-998`).
+
+The maintainer asked for industry practice kept simple. In etcd, `member add`
+assigns the member's id and prints the membership; the new member starts from
+its configuration with an empty data directory and peer TLS, and no token.
+
+## Decision
+
+1. **The cluster mints the identity.** `member add` takes only
+   `--member-endpoint` and `--tls-identity`, no `--node-id`. The designated
+   primary draws the new member's node id (nonzero 64 bits) and registration
+   hold (nonzero 16 bytes) from OS entropy through riffdb-server's ADR-0018
+   `getrandom` ownership, redrawing (bounded) on zero or on a value a current
+   member records, and writes both into the learner's `AddLearner` record.
+   The joiner never mints an id. `cluster init` mints its node id, the
+   cluster id and now its own hold.
+2. **The learner's hold is registered before `member add` answers.** After
+   applying the `AddLearner` entry, the designated primary registers the hold
+   through ADR-0410 Amendment 1's control-plane registration intent, under
+   that amendment's authorization, then answers. A refusal means it lost its
+   designation or store: `member add` answers `OutcomeUnknown` and the next
+   designation registers the hold under ADR-0410 decision 4. Operator
+   `RegisterFollower` is not used.
+3. **The join file.** `member add --join-file <path>` writes it, and
+   `cluster status --join-file <path>` writes the same document for the
+   current membership: versioned JSON `riffdb.cluster-join/v1` with the
+   cluster id and every member's node id, endpoint, TLS identity, hold and
+   role, at most 64 KiB and `MAX_CONTROL_MEMBERS_V1` records, no secret. The
+   joiner names it as `join_file = "<absolute path>"` in
+   `[server.replication.control_plane]`, ADR-0393 decision 12's initial
+   membership; Helm mounts it from a values-named Secret or ConfigMap.
+4. **Start order on a joiner.** Any failure refuses start as
+   `RDB-CONFIG-0001` with a remedy and changes nothing.
+   - (a) **Find this node in the file.** The file must parse and must record
+     exactly one member whose TLS identity equals `tls_identity` and whose
+     endpoint equals `endpoint`. That record gives this node's id and hold.
+   - (b) **Check the data directory.** It must hold no database store, or a
+     follower store. A primary store is refused: it may hold writes outside
+     the cluster.
+   - (c) **Create the control store.** If none exists, it is created with the
+     file's node id and cluster id. Its first transaction also writes the file
+     as `ControlInitialMembershipV1`. Both are written under the existing
+     staging name and then published by a hard link, so a store never appears
+     without its initial membership.
+   - (d) **Write the join marker** `<backup_root>/.maintenance/control-join.v1`
+     (node id, cluster id, CRC), fsynced, only after the store is durable.
+   - (e) **Start the plane.** It binds under ADR-0393 decision 5. When the
+     node first applies a membership that records it, that transaction deletes
+     the initial membership.
+   - (f) **Catch up.** The learner reads the designee from its applied state.
+     Under its hold it bootstraps an empty directory from the designee, or
+     re-attaches or rebuilds by ADR-0387 decision 10 and ADR-0410 decisions 1
+     to 3, streaming as a member under ADR-0393 decisions 7 and 8. A learner
+     never admits a write or serves a read, because it holds no designation
+     (ADR-0387 decision 5).
+   - (g) **Promote.** The operator runs `cluster member promote` after the
+     learner catches up; until then promotion is refused as
+     `cluster_learner_behind`.
+5. **A crash at any step is safe or resumable.**
+   - **Before (c) publishes:** only a staging file exists. The next start
+     removes it and repeats (c) with the same ids from the same file, so a
+     retry is deterministic.
+   - **After (c), before (d):** a store with a valid identity and no marker.
+     The next start writes the marker from the store's identity and continues.
+   - **After (d), before the node applies membership:** a restart re-reads the
+     file. If the file's cluster id and own node id equal the store's, the
+     stored initial membership is replaced (ADR-0393 decision 5). Otherwise
+     start is refused.
+   - **After the node applies membership:** the store governs; `join_file`
+     is not read and may be removed. A marker without a store, or a store of
+     another identity, refuses start as annex 4.5 states.
+   - **`cluster init`:** it writes its identity, membership and `ClusterInit`
+     in the store's first transaction, through the same staging, then the
+     marker. An unseeded store can therefore no longer exist, and the second
+     seeding step is removed.
+   - A store with no seed, initial or applied membership (only an earlier
+     build makes one) is refused at start as corrupt; no conversion, pre-1.0.
+6. **Membership authority.** The operator authorizes a join by running the
+   audited `member add` under the operator capability. That command records
+   the joiner's identity. The joiner proves it is that member only by peer
+   mTLS: a leaf from the member CA that is valid for the recorded identity
+   (ADR-0393 decisions 3 to 5), together with the replication credential
+   (NET-004). The join file is public data. A node holding the file without
+   that leaf is refused as `NOT_MEMBER`. A file for another cluster fails at
+   (a) or (c). No join token exists.
+7. **Text.** The acceptance commit changes SPEC `CPC-025` from "`member add`
+   MUST take the node id the joiner's control store minted and MUST output"
+   to "`member add` MUST mint the new member's node id and registration hold
+   on the designated primary and MUST output". It adds `CPC-030` (decision
+   8). It also rewrites the first sentence of annex 4.5 to: "`cluster init`,
+   and a joiner's first start from its join file, write a join marker …
+   after the control store, created with its seed or initial membership in
+   its first transaction, is durable; a store without a marker gains one
+   from its identity".
+8. **`CPC-030`:** "A node MUST join a control-plane cluster only by starting
+   with the join file that `member add` or `cluster status` wrote. `member
+   add` MUST mint the joiner's node id and registration hold on the designated
+   primary from operating-system entropy, and MUST register that hold through
+   the control-plane registration intent before it answers. A control store
+   MUST become visible only with its identity and its seed or initial
+   membership. A joiner MUST complete or resume after a kill at any start
+   step with the same identity, and MUST refuse start with a primary store or
+   with a store or marker of another identity. A join MUST be authorized only
+   by `member add` and the member leaf, never by the join file."
+9. **Package.** WP-984 owns this record. Its acceptance commit adds
+   `CPC-030` and these deliverables to WP-984 by a plan scope edit.
+
+## Options considered
+
+1. **Primary mints, joiner starts from a join file (chosen).** This is
+   etcd's `member add` followed by `--initial-cluster-state existing`. It
+   reuses the start-time initial-membership path the fixture already
+   exercises. There is one operator step per side, and a retry is
+   deterministic.
+2. **The joiner mints its id first.** A store without a cluster, or a
+   pending-identity file, plus a third step to read the id back. This adds a
+   new crash state for no gain. Rejected.
+3. **`riffdb cluster join <bundle>` sent to a running joiner.** The joiner
+   would first run unjoined, as a standalone primary that admits writes
+   (`control_plane_host.rs:983-988`), and need a restart afterwards. Rejected.
+4. **A join token.** It is a copyable bearer secret (ADR-0393 option 5)
+   that adds issuance, expiry and revocation. The member leaf already proves
+   membership, so it adds no authority. Rejected.
+5. **Join by address (Consul, CockroachDB).** This needs a membership-pull
+   RPC, which ADR-0393 option 3 rejected. Rejected.
+
+## Consequences
+
+- A production cluster can grow past one voter. Every member added by
+  command carries a hold that a new primary registers.
+- `member add` loses `--node-id`, which changes the CLI and the
+  `ChangeCluster` request. Nothing is converted, pre-1.0.
+- Two nodes started from one join file with copies of one leaf share an
+  identity, like a cloned data directory; the handbook forbids it, and
+  ADR-0393's binding confines it to holders of that leaf.
+- Deferred: starting the plane at `init` without a restart; automatic
+  promotion.
+
+## Standing design tests
+
+- **Interface safety:** No application surface changes. No operator command
+  or configuration names a node id, hold, epoch, term, vote or designation
+  for a new member. No secret or token is introduced, and no path grants
+  membership without the audited `member add` and a member leaf. Neither a
+  join file nor a crash can produce an unseeded store, a second identity for
+  one store, or a joiner that admits writes.
+- **Scale:** The join file is bounded by 64 KiB and `MAX_CONTROL_MEMBERS_V1`.
+  A join performs one store creation, one marker and one registration row
+  per member.
+
+## Checks
+
+Real-daemon tests through the public configuration and CLI, with no
+`RIFFDB_TEST_CONTROL_*` variable, each RED on the unpatched build first:
+
+- `init`, then two `member add --join-file`, two joiners started from their
+  files, then promote. The result is three voters that survive the loss of
+  the primary.
+- A kill at each joiner start step, and between `init`'s staging and
+  publication, recovers to the same identity with no unseeded store.
+- A joiner with a primary store, a foreign file or a foreign leaf is
+  refused.
+- Before the first write, every learner added by command has an audited
+  control-plane registration.
