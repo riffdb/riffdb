@@ -140,6 +140,38 @@ through client authorization.
    A compile-fail or architecture test shows the intent is unreachable from
    `riffdb-service`'s request handlers and from configuration.
 
+### Amendment 2: a registration at the anchor is not an acknowledgement (proposed)
+
+WP-984 found that the source progress computation
+(`changelog_v3_progress.rs`) counts every live hold's position as that
+follower's acknowledgement. A hold registered at the anchor under decision 4
+therefore counts each member as holding everything through the anchor. A
+`Fork` designee's anchor is its own tail, which can include commits no other
+member holds: ADR-0408 guarantees only that it holds every released commit.
+Retrying such a commit on the new primary releases it on a count of members
+that never received it, and losing the designee before they catch up loses an
+answered commit. Raft resets every follower's `matchIndex` on election and
+counts only replies received in the new term.
+
+1. **Retention, not acknowledgement.** A control-plane registration places its
+   hold at the anchor so retention keeps every frame the member may need. Until
+   that member acknowledges a position under the primary's epoch, through its
+   stream (ADR-0413) or an acknowledging open, the hold counts toward no
+   release, no barrier target and no prepared or applied cutover count.
+2. **What counts.** A release, the voter-removal barrier and Held(C) count a
+   member only at a position it acknowledged under the primary's epoch. The
+   primary counts itself as ADR-0408 decision 4 states.
+3. **Effect.** A retry after failover of a commit the deposed primary released
+   is released once K members of each configuration acknowledge it under the
+   new epoch, which they do as soon as they stream; until then it answers as
+   any unreleased commit does. A commit only the designee holds is never
+   released by registration.
+4. **Proof.** WP-984: on real daemons, after a `Fork` designation whose anchor
+   is beyond every other member, a retried command at the anchor is not
+   released until K members acknowledge it under the new epoch, and is
+   released once they do; the failover tests' retried commands are released
+   only after those acknowledgements.
+
 ## Options considered
 
 1. **Rebuild every member, even one at the predecessor tail:** simpler, but a
