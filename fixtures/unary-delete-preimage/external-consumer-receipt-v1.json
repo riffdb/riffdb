@@ -30,7 +30,7 @@
       "go": "f3f945a111501dab3314c5eac186825a27b480d9e73c5b43ed879e9a76ceb234",
       "python": "598a20f3a5e1f2d7eeb63d27118054df1923d3b515b6e5d126ed7e5d0ed7e723",
       "rust": "fe8387e564db9d5ad61eeed99e502cf8909966a6a7b03679c7c3983cd04bdad7",
-      "typescript": "da36bd64d84497468ba6b4b6845467974874915fd749ddacb8029d39a4e65721"
+      "typescript": "a0a2f3b4a398fc5ee778d081e53b5d2f98fd8fa344f035ed98b662cb5941b1a7"
     },
     "workspace": "temporary_directory_outside_repository"
   },
@@ -38,7 +38,7 @@
     {
       "kind": "go",
       "path": "fixtures/driver/conformance-app/generated/go/client.go",
-      "sha256": "794cd281d3bf46fe889025a8233830ec499a3afb8ab8aec990f009a621383383"
+      "sha256": "47b25d695c69447c0f1ab16a71e1caacd168047115cad0cd33d0d239b58cfdfb"
     },
     {
       "kind": "mcp",
@@ -48,17 +48,17 @@
     {
       "kind": "python",
       "path": "fixtures/driver/conformance-app/generated/python/client.py",
-      "sha256": "21ad7cd6d86467eb9aabb5ee526314045572f298561e279293540a557a05a1f6"
+      "sha256": "3af2da7c60d7eeabd6661e367a1b21c654580076607d2cbddfaa36b21858aba2"
     },
     {
       "kind": "rust",
       "path": "fixtures/driver/conformance-app/generated/rust/client.rs",
-      "sha256": "a4b2a268a29b0e197da5ea9a138bf357a8ed97dfb9586238c43fca1d33a5a363"
+      "sha256": "4d458b40061ad83e20ac0915368dcf16b74aecff784dbaa4ccc98375dd3d9d58"
     },
     {
       "kind": "typescript",
       "path": "fixtures/driver/conformance-app/generated/typescript/client.ts",
-      "sha256": "1463e67d476b193b577ad57d93b81b7343c804b9c8ee71a36d6623fc4a410dcd"
+      "sha256": "c180a776605cae6f0cded5f88bbb1b51cbdd49e909919a5e668de3f1150ab76e"
     }
   ],
   "observation": {
@@ -81,7 +81,7 @@
   "schema": "riffdb.unary-delete-preimage-external-acceptance/v1",
   "source_lock": {
     "path": "fixtures/driver/conformance-app/riffdb.application.lock.json",
-    "sha256": "2905c1b8e72813e9f9cdff27d50f78fe985c035f4eb1ff88da044205585d8d94"
+    "sha256": "ae390983d4063100754973a2545602e402d4522cf7fbe5a64d9773ba8f8ad848"
   },
   "status": "passed",
   "verified_semantics": {

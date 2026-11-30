@@ -2665,7 +2665,9 @@ impl DriverConformanceClient {
         let ApplicationValue::Record(fields) = riffdb_client_rust::raise_value(record).map_err(|_| ApplicationClientError::InvalidInput)? else {
             return Err(ApplicationClientError::InvalidInput);
         };
-        self.client.start_saga("BookSlot", Some(CONTRACT_VERSION), None, fields, wait, self.command_attempts, &self.metadata).await
+        let result = self.client.start_saga("BookSlot", Some(CONTRACT_VERSION), None, fields, wait, self.command_attempts, &self.metadata).await?;
+        result.ensure_identity(CONTRACT_VERSION, &BOOK_SLOT_SAGA_PLAN_HASH)?;
+        Ok(result)
     }
 
     /// Reads one `BookSlot` saga; `None` means no visible instance has this identity.

@@ -1206,8 +1206,7 @@ export class DriverConformanceClient {
 
   public async startBookSlot(input: BookSlotInput, waitMillis?: bigint): Promise<SagaStartResult> {
     const result = await this.transport.executeCommand(startBookSlotRequest(input, waitMillis), this.commandAttemptBudget);
-    if (result.contractVersion !== CONTRACT_VERSION || result.planHash !== BOOK_SLOT_SAGA_PLAN_HASH) throw new Error("RiffDB application identity mismatch");
-    return decodeSagaStart(result.outcome);
+    return decodeSagaStart(result.outcome, CONTRACT_VERSION, BOOK_SLOT_SAGA_PLAN_HASH);
   }
 
   public async getBookSlot(sagaId: string): Promise<SagaInstanceView | null> {
@@ -1307,9 +1306,9 @@ export function decodeSagaView(outcome: unknown): SagaInstanceView | null {
   if (typeof wire.contract_version !== "bigint" || wire.contract_version < 1n || wire.contract_version > BigInt(Number.MAX_SAFE_INTEGER) || typeof wire.plan_hash !== "string" || !/^[0-9a-f]{64}$/.test(wire.plan_hash)) throw invalidSagaView();
   return { sagaId: wire.saga_id, sagaName: wire.saga_name, executionRole: wire.execution_role, status: wire.status as SagaStatus, disposition: wire.disposition as SagaDisposition, revision: wire.revision, fencingToken: wire.fencing_token, currentStepIndex: Number(wire.current_step_index), cancelRequested: wire.cancel_requested, retryCount: Number(wire.retry_count), stepCount: wire.step_count, terminalOutcomeName: wire.terminal_outcome_name, diagnosticReason: wire.diagnostic_reason, stepLedger, stepLedgerJson: wire.step_ledger_json, terminalOutcomeJson: wire.terminal_outcome_json, contractVersion: Number(wire.contract_version), planHash: wire.plan_hash };
 }
-export function decodeSagaStart(outcome: unknown): SagaStartResult {
+export function decodeSagaStart(outcome: unknown, contractVersion: number, planHash: string): SagaStartResult {
   const instance = decodeSagaView(outcome);
-  if (instance === null) throw invalidSagaView();
+  if (instance === null || instance.contractVersion !== contractVersion || instance.planHash !== planHash) throw invalidSagaView();
   return { disposition: instance.disposition, instance };
 }
 

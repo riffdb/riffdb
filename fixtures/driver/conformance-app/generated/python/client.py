@@ -1225,7 +1225,10 @@ class DriverConformanceClient:
             command_name="BookSlot", plan_hash=BOOK_SLOT_SAGA_PLAN_HASH,
             input=encoded, attempts=self._command_attempts,
         )
-        return decode_saga_start(result.outcome)
+        return decode_saga_start(
+            result.outcome, contract_version=CONTRACT_VERSION,
+            plan_hash=BOOK_SLOT_SAGA_PLAN_HASH,
+        )
 
     def get_book_slot(self, saga_id: str) -> SagaInstanceView | None:
         """Reads one saga; None means no visible instance has this identity."""
@@ -1772,7 +1775,10 @@ class AsyncDriverConformanceClient:
             command_name="BookSlot", plan_hash=BOOK_SLOT_SAGA_PLAN_HASH,
             input=encoded, attempts=self._command_attempts,
         )
-        return decode_saga_start(result.outcome)
+        return decode_saga_start(
+            result.outcome, contract_version=CONTRACT_VERSION,
+            plan_hash=BOOK_SLOT_SAGA_PLAN_HASH,
+        )
 
     async def get_book_slot(self, saga_id: str) -> SagaInstanceView | None:
         """Reads one saga; None means no visible instance has this identity."""
