@@ -5,7 +5,7 @@ status: accepted
 tier: surface
 date: 2026-11-29
 accepted: 2026-11-29
-acceptance: 'maintainer, in session, 2026-11-29: exact text accepted as it stands at 57fb80aed'
+acceptance: 'maintainer, in session, 2026-11-29: exact text accepted as it stands at 57fb80aed; Amendment 1 accepted in session, 2026-11-30, exact text as it stands at 4060071fa'
 requires: [ADR-0334, ADR-0106, ADR-0148, ADR-0399]
 amends: []
 supersedes: []
@@ -85,7 +85,7 @@ surface. ADR-0399 lets these signatures break before 1.0.
    needs no migration path. No durable format, Protobuf field or MCP tool
    changes.
 
-### Amendment 1: by-identity operations answer with the instance's identity (proposed 2026-11-29)
+### Amendment 1: by-identity operations answer with the instance's identity (accepted 2026-11-30)
 
 WP-1002's review found that every binding pins all five operations to its
 generated contract version, but the service answers `get`, `await`, `cancel`
