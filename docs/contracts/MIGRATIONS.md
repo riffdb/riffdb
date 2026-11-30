@@ -125,7 +125,13 @@ then:
   stream-terminal audits are written ahead into the proposal sidecar and
   synced before the stream is answered. They commit after the proposal ends.
   If the sidecar is full (4,096 intents or 4 MiB), a new stream is refused
-  retryably.
+  retryably. Offline maintenance starts (backup, restore, scrub and the other
+  offline operations) and `DemotePrimaryToFollower`, which the CLI switchover
+  uses, are refused retryably with storage unavailable until the attempt
+  withdraws or activates; retry them then. A primary fence commits with its own
+  audit rows and ends the attempt: the node neither withdraws nor activates and
+  keeps serving the predecessor. A database with an active online migration is
+  never hibernated.
 - **`Activating`** — once the activation threshold `min(K + 1, |S|)` of
   followers has prepared the attempt, the primary records `Activating`, tells
   each open replication stream the attempt is held, swaps and serves the
@@ -145,7 +151,8 @@ or that is interrupted by a pause, abort or restart, is withdrawn. The
 withdrawal is a replicated record committed before the operation returns to
 `CatchingUp`. The stage is kept, the predecessor keeps serving, and the
 primary proposes again once followers are ready, after a backoff from 1 s to
-60 s.
+60 s. A primary restarted while `Proposed` commits the withdrawal and the
+written-ahead audits before it serves any request.
 
 `GetContractMigrationOperation` and `riffdb migrate status` report the
 `proposed` and `activating` phases with `followers_stage_ready`,

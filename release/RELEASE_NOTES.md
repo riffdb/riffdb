@@ -478,7 +478,12 @@ are not part of the `v0.2.5` artifacts.
   receive the unrecognised phase values 9 and 10 for a proposed or activating
   cutover. While a proposal is open, stream-open and stream-terminal audits are
   written ahead into the proposal sidecar and committed after it ends, once
-  each. A new stream is refused retryably when the sidecar is full. Release
+  each. A new stream is refused retryably when the sidecar is full. While a
+  proposal is open, offline maintenance starts and `DemotePrimaryToFollower`
+  are refused retryably with storage unavailable, a primary fence ends the
+  attempt and the predecessor keeps serving, and a database with an active
+  online migration is not hibernated. A primary restarted while `Proposed`
+  withdraws before it serves. Release
   limit: followers do not yet prepare a proposed cutover. Until they do, an
   online migration on a quorum-acknowledgement primary with registered
   followers stays in `CatchingUp`, and the predecessor keeps serving. See
