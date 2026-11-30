@@ -1199,32 +1199,39 @@ struct WorkspaceBinaries {
 }
 
 impl WorkspaceBinaries {
+    /// Uses each daemon the test run already built, and builds a missing one
+    /// into an isolated target directory. Building into the shared profile
+    /// directory would replace the shared `riffdbd`, which other packages'
+    /// tests in the same run spawn as `CARGO_BIN_EXE_riffdbd`, with a build
+    /// lacking their features (such as `test-fixtures` failpoints).
     fn resolve() -> TestResult<Self> {
         let riffdb = PathBuf::from(env!("CARGO_BIN_EXE_riffdb"));
         let profile_dir = riffdb
             .parent()
             .ok_or_else(|| err("CARGO_BIN_EXE_riffdb has no parent"))?;
-        let riffdbd = profile_dir.join("riffdbd");
-        let driverd = profile_dir.join("riffdb-driverd");
-        if !riffdbd.is_file() || !driverd.is_file() {
+        let isolated_target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("provisioning-binaries");
+        let mut build = Vec::new();
+        let mut locate = |package: &'static str, name: &'static str| {
+            let shared = profile_dir.join(name);
+            if shared.is_file() {
+                shared
+            } else {
+                build.extend(["-p", package, "--bin", name]);
+                isolated_target.join("debug").join(name)
+            }
+        };
+        let riffdbd = locate("riffdb-server", "riffdbd");
+        let driverd = locate("riffdb-driver-host", "riffdb-driverd");
+        if !build.is_empty() {
             let status = Command::new(env!("CARGO"))
                 .current_dir(workspace_root())
-                .args([
-                    "build",
-                    "--locked",
-                    "--quiet",
-                    "-p",
-                    "riffdb-server",
-                    "--bin",
-                    "riffdbd",
-                    "-p",
-                    "riffdb-driver-host",
-                    "--bin",
-                    "riffdb-driverd",
-                ])
+                .args(["build", "--locked", "--quiet"])
+                .args(&build)
+                .arg("--target-dir")
+                .arg(&isolated_target)
                 .status()?;
             if !status.success() {
-                return Err(err("failed to build riffdbd and riffdb-driverd"));
+                return Err(err("failed to build riffdbd or riffdb-driverd"));
             }
         }
         Ok(Self {

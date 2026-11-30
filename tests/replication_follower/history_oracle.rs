@@ -12,7 +12,8 @@
 //! outcome lookup is recorded, then a one-primary probe round writes to both
 //! nodes. The final quiescent checkpoint pages every log from both nodes at
 //! one token, stops both, and takes each node's applied frontier and content
-//! digest from its own store, independently of the paged logs. The clean
+//! digest from its own store, independently of the paged logs, comparing
+//! content at the primary's head (see [`checkpoint_nodes`]). The clean
 //! history passes; the same history with a planted lost write, stale read,
 //! dirty read, duplicate, diverged replica, or disagreeing lookup fails with
 //! that class.
@@ -25,7 +26,8 @@ use riffdb_client_rust::{
     app_v1, v1,
 };
 use riffdb_errors::ApplicationErrorCode;
-use riffdb_storage_api::{AuthoritativeStateCursorV3, AuthoritativeStateStepV3};
+use riffdb_storage_api::ChangelogHistoryPointV3;
+use riffdb_testkit::model::AuthoritativeNamespaceModel;
 use riffdb_testkit::scratch::ScratchDir;
 use riffdb_testkit_server::history::record::{
     Checkpoint, CheckpointNode, DatabaseProfile, Fault, FaultClass, HISTORY_CLOCK, HISTORY_SCHEMA,
@@ -708,33 +710,94 @@ async fn full_log(
     (head.unwrap_or(token), elements)
 }
 
-/// One node's applied application frontier and a digest of every replicated
-/// authoritative row, read from its stopped store: independent of the paged
-/// logs, which come through the query path.
-fn state_digest(cursor: &mut dyn AuthoritativeStateCursorV3) -> (u64, String) {
-    let applied = cursor
-        .history()
-        .tail()
+/// The applied application sequence at a store position.
+fn applied_application(position: ChangelogHistoryPointV3) -> u64 {
+    position
         .frontier()
         .application()
-        .map_or(0, |sequence| sequence.get());
+        .map_or(0, |sequence| sequence.get())
+}
+
+/// A digest of every replicated authoritative row of one captured store.
+fn content_digest(model: &AuthoritativeNamespaceModel) -> String {
     let mut digest = Sha256::new();
-    while let Some(step) = cursor.next_item().unwrap() {
-        match step {
-            AuthoritativeStateStepV3::Row(row) => {
-                digest.update(row.namespace().tag().to_be_bytes());
-                for part in [row.key(), row.value()] {
-                    digest.update((part.len() as u64).to_be_bytes());
-                    digest.update(part);
-                }
+    for (namespace, rows) in model.namespaces() {
+        for (key, value) in rows {
+            digest.update(namespace.tag().to_be_bytes());
+            for part in [key, value] {
+                digest.update((part.len() as u64).to_be_bytes());
+                digest.update(part);
             }
-            AuthoritativeStateStepV3::EndNamespace(namespace) => {
-                digest.update(b"end");
-                digest.update(namespace.tag().to_be_bytes());
+        }
+        digest.update(b"end");
+        digest.update(namespace.tag().to_be_bytes());
+    }
+    hex(&digest.finalize())
+}
+
+/// Each stopped node's applied application sequence and content digest at
+/// one store position: independent of the paged logs, which come through the
+/// query path.
+///
+/// Stopping the follower cannot wait for the primary to go quiet: every
+/// stream the follower opens, including the reopen that reports its
+/// acknowledgement after a commit, appends audit receipts to the primary's
+/// administration history, and every statistics read of the primary appends
+/// more. So the follower's store can stop on an administration prefix of the
+/// primary's. Content is compared at one position by applying to the
+/// follower's captured rows only the primary's receipts after the follower's
+/// exact pin, with predecessor-checked application, and comparing at the
+/// primary's head. A follower pin off the primary's history, a receipt whose
+/// prior state disagrees with the follower's rows, or different rows at the
+/// head all leave the digests different. Application lag is not hidden: each
+/// node records its own store's application sequence, which the oracle
+/// requires to agree.
+fn checkpoint_nodes(primary: &Path, follower: &Path) -> [(&'static str, u64, String); 2] {
+    let applier = super::oracle::follower(follower);
+    let mut cursor = applier.authoritative_state_v3().unwrap();
+    let mut replica = AuthoritativeNamespaceModel::capture(cursor.as_mut()).unwrap();
+    drop(cursor);
+    applier.close().unwrap();
+    let follower_applied = applied_application(replica.position());
+
+    let ports = open_primary(primary);
+    let source = ports.published_changelog_snapshot_v3().unwrap();
+    let head =
+        AuthoritativeNamespaceModel::capture(source.authoritative_state_v3().unwrap().as_mut())
+            .unwrap();
+    let mut replica_digest = content_digest(&replica);
+    if replica.lineage() == head.lineage() {
+        // A follower pin off the primary's history has no receipts after it.
+        let mut receipts = source.changelog_receipts_v3(replica.lineage(), replica.position());
+        // Bounded: the suffix is the follower's own stream audits.
+        for _ in 0..4096 {
+            let Ok(receipts) = receipts.as_mut() else {
+                break;
+            };
+            match receipts.next_receipt() {
+                Ok(Some(receipt)) => {
+                    if replica.apply(&receipt).is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => {
+                    if replica.position() == head.position() {
+                        replica_digest = content_digest(&replica);
+                    }
+                    break;
+                }
+                Err(_) => break,
             }
         }
     }
-    (applied, hex(&digest.finalize()))
+    let primary_applied = applied_application(head.position());
+    let primary_digest = content_digest(&head);
+    drop(source);
+    drop(ports);
+    [
+        ("primary", primary_applied, primary_digest),
+        ("follower", follower_applied, replica_digest),
+    ]
 }
 
 /// Looks up every appended idempotency key's stored outcome on the primary
@@ -803,29 +866,15 @@ async fn checkpoint(
     let [primary, follower] = nodes;
     stop(follower);
     stop(primary);
-    let ports = open_primary(&fixture.database("primary"));
-    let snapshot = ports.published_changelog_snapshot_v3().unwrap();
-    let (primary_applied, primary_digest) =
-        state_digest(snapshot.authoritative_state_v3().unwrap().as_mut());
-    drop(snapshot);
-    drop(ports);
-    let applier = super::oracle::follower(&fixture.database("follower"));
-    let mut cursor = applier.authoritative_state_v3().unwrap();
-    let (follower_applied, follower_digest) = state_digest(cursor.as_mut());
-    drop(cursor);
-    applier.close().unwrap();
-    let nodes = [
-        ("primary", primary_applied, primary_digest),
-        ("follower", follower_applied, follower_digest),
-    ]
-    .into_iter()
-    .map(|(node, applied_sequence, content_digest)| CheckpointNode {
-        node: node.into(),
-        applied_sequence,
-        content_digest,
-        projections: Vec::new(),
-    })
-    .collect();
+    let nodes = checkpoint_nodes(&fixture.database("primary"), &fixture.database("follower"))
+        .into_iter()
+        .map(|(node, applied_sequence, content_digest)| CheckpointNode {
+            node: node.into(),
+            applied_sequence,
+            content_digest,
+            projections: Vec::new(),
+        })
+        .collect();
     recorder
         .finish(|reached| {
             Record::Checkpoint(Checkpoint {

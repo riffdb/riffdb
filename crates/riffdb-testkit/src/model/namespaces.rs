@@ -170,6 +170,26 @@ impl AuthoritativeNamespaceModel {
         self.position
     }
 
+    /// Every replicated namespace in tag order, each with its rows in key
+    /// order, including explicitly empty namespaces. Two models digested by
+    /// one function through this view are compared byte for byte.
+    pub fn namespaces(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            AuthoritativeNamespaceV3,
+            impl Iterator<Item = (&[u8], &[u8])> + '_,
+        ),
+    > + '_ {
+        self.namespaces.iter().map(|(namespace, rows)| {
+            (
+                *namespace,
+                rows.iter()
+                    .map(|(key, value)| (key.as_ref(), value.as_ref())),
+            )
+        })
+    }
+
     /// Checks every predecessor and the whole budget before changing any map.
     /// A duplicate or gap is an error, so a test cannot hide duplicate application
     /// by replaying a receipt into an idempotent assignment-only oracle.
