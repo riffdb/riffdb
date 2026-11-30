@@ -28,6 +28,10 @@ const OTHER_ORGANIZATION: u8 = 0x22;
 const READS: usize = 20;
 /// `max_wait_ms` declared by `fixtures/vector-exit/similar_documents.riffq`.
 const DECLARED_WAIT: Duration = Duration::from_millis(5000);
+/// Concurrent background writers in the other organization.
+const WRITERS: usize = 4;
+/// Publishes after which the vector freshness wait gave up before ADR-0412.
+const PUBLISH_CAP_BEFORE_ADR_0412: u64 = 64;
 /// Far below the 30 s client deadline, so a refusal inside it was ended by
 /// the declared wait and not by the request deadline.
 const DECLARED_WAIT_CEILING: Duration = Duration::from_secs(15);
@@ -169,20 +173,21 @@ async fn causal_nearest_reads_wait_for_the_token_not_the_moving_head() {
 
     let stopping = Arc::new(AtomicBool::new(false));
     let background_writes = Arc::new(AtomicU64::new(0));
-    let writer = {
+    let mut writers = Vec::with_capacity(WRITERS);
+    for writer in 0..WRITERS as u64 {
         let mut background = fixture.client("primary").await;
         let caller = caller.clone();
         let stopping = Arc::clone(&stopping);
         let background_writes = Arc::clone(&background_writes);
-        tokio::spawn(async move {
-            let mut ordinal = 1_000_000;
+        writers.push(tokio::spawn(async move {
+            let mut ordinal = 1_000_000 * (writer + 1);
             while !stopping.load(Ordering::Relaxed) {
                 ordinal += 1;
                 put(&mut background, &caller, OTHER_ORGANIZATION, ordinal).await;
                 background_writes.fetch_add(1, Ordering::Relaxed);
             }
-        })
-    };
+        }));
+    }
 
     let writes_before = background_writes.load(Ordering::Relaxed);
     let mut last_token = warm;
@@ -222,9 +227,11 @@ async fn causal_nearest_reads_wait_for_the_token_not_the_moving_head() {
     // result only once the declared wait has run, even though the other
     // organization's publishes keep arriving the whole time.
     let unreached = last_token + 1_000_000;
+    let writes_before_wait = background_writes.load(Ordering::Relaxed);
     let started = Instant::now();
     let refused = causal_nearest(&mut queries, &caller, module, unreached).await;
     let waited = started.elapsed();
+    let writes_during_wait = background_writes.load(Ordering::Relaxed) - writes_before_wait;
     assert_eq!(
         refused.err(),
         Some(Some(ApplicationErrorCode::FreshnessUnsatisfied)),
@@ -238,8 +245,16 @@ async fn causal_nearest_reads_wait_for_the_token_not_the_moving_head() {
         waited < DECLARED_WAIT_CEILING,
         "refused after {waited:?}: the wait is bounded by the declared wait"
     );
+    // More publishes than the 64-observation cap the wait used to have arrived
+    // inside it, so a wait that counted publishes would have ended early.
+    assert!(
+        writes_during_wait > PUBLISH_CAP_BEFORE_ADR_0412,
+        "only {writes_during_wait} commits from the other organization landed during the wait"
+    );
 
     stopping.store(true, Ordering::Relaxed);
-    writer.await.unwrap();
+    for writer in writers {
+        writer.await.unwrap();
+    }
     stop(&mut primary);
 }

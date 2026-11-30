@@ -471,6 +471,9 @@ mod frontier_admission_tests {
     /// Hands the view one exact evidence page read at `HEAD`.
     struct EvidenceAtHead {
         candidates: Vec<VectorInspectionCandidateV1>,
+        /// Whether the page reaches the partition's exact end; otherwise it
+        /// continues after its last candidate.
+        exact_end: bool,
     }
 
     impl QueryExecutionPort for EvidenceAtHead {
@@ -502,8 +505,10 @@ mod frontier_admission_tests {
                 Some(sequence(HEAD)),
                 Some(sequence(HEAD)),
                 self.candidates.clone(),
-                None,
-                true,
+                (!self.exact_end)
+                    .then(|| self.candidates.last().map(|last| last.entity_key().clone()))
+                    .flatten(),
+                self.exact_end,
                 None,
             ))
         }
@@ -626,6 +631,7 @@ mod frontier_admission_tests {
                 candidate(entity, 2, EPOCH + 1),
                 candidate(entity, 3, EPOCH),
             ],
+            exact_end: true,
         };
         for minimum_epoch in [None, Some(EPOCH)] {
             let (observation, request) =
@@ -683,8 +689,29 @@ mod frontier_admission_tests {
                     )
                 })
                 .collect(),
+            exact_end: true,
         };
         let (observation, request) = observation_and_request(&definition, &[], None);
+        assert_eq!(
+            execute(request, observation, runtime.storage(), &evidence, None).err(),
+            Some(VectorProjectionPortError::Unavailable)
+        );
+    }
+
+    /// Decision 4: evidence that stops at its page bound before the partition's
+    /// exact end is the same size bound as an over-ceiling count. It is refused
+    /// as unavailable at once, not as a freshness condition the wait retries.
+    // req: VEC-005
+    #[test]
+    fn evidence_that_stops_at_its_page_bound_is_unavailable_not_unfresh() {
+        let (runtime, _scope, definition) = vector_definition("frontier-page-bound");
+        let entity = definition.entity_type_id();
+        let documents = [(1, [1.0, 0.0, 0.0, 0.0]), (2, [0.9, 0.1, 0.0, 0.0])];
+        let evidence = EvidenceAtHead {
+            candidates: vec![candidate(entity, 1, EPOCH), candidate(entity, 2, EPOCH)],
+            exact_end: false,
+        };
+        let (observation, request) = observation_and_request(&definition, &documents, None);
         assert_eq!(
             execute(request, observation, runtime.storage(), &evidence, None).err(),
             Some(VectorProjectionPortError::Unavailable)
