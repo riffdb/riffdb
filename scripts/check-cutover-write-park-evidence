@@ -270,6 +270,35 @@ def validate(evidence: Any) -> None:
         refuse("pending_profiles is not a list")
     for index, value in enumerate(pending):
         safe_text(value, f"pending_profiles[{index}]")
+    validate_audit_intent_drain(evidence.get("audit_intent_drain"), bounds["swap_budget_ms"])
+
+
+def max_proposal_audit_intents() -> int:
+    source = (STORAGE_API / "online_migration_cutover.rs").read_text()
+    match = re.search(r"pub const MAX_PROPOSAL_AUDIT_INTENTS: usize = ([0-9_]+);", source)
+    if not match:
+        refuse("MAX_PROPOSAL_AUDIT_INTENTS not found")
+    return int(match.group(1).replace("_", ""))
+
+
+def validate_audit_intent_drain(drain: Any, swap_budget_ms: int) -> None:
+    """ADR-0380 decision 6: the largest write-ahead audit log, drained in
+    grouped transactions, fits inside the swap budget."""
+    if not isinstance(drain, dict):
+        refuse("audit_intent_drain is not an object")
+    safe_text(drain.get("measurement"), "audit_intent_drain.measurement")
+    safe_text(drain.get("build"), "audit_intent_drain.build")
+    if drain.get("durability") != "Group":
+        refuse("audit_intent_drain is not measured under production-default Group durability")
+    intents = integer(drain.get("intents"), "audit_intent_drain.intents")
+    if intents != max_proposal_audit_intents():
+        refuse(f"audit_intent_drain measures {intents} intents, not the full log")
+    grouped_us = integer(drain.get("grouped_us"), "audit_intent_drain.grouped_us")
+    integer(drain.get("single_transaction_us"), "audit_intent_drain.single_transaction_us")
+    if drain.get("swap_budget_ms") != swap_budget_ms:
+        refuse("audit_intent_drain compares against another swap budget")
+    if grouped_us > swap_budget_ms * 1000:
+        refuse(f"the grouped drain of {intents} intents takes {grouped_us} us, over the swap budget")
 
 
 def machine_spec() -> dict[str, Any]:

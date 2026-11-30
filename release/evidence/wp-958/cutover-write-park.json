@@ -334,5 +334,15 @@
     "park_ceiling_ms": 3000,
     "proposal_deadline_ms": 1450
   },
-  "note": "Measured locally only. CQA-009 asks for both bench profiles; they are pending. Load is one continuous writer: with two or more in the test profile the stage did not converge after its third deferred cutover pass in some runs (see the WP-958 closure)."
+  "note": "Measured locally only. CQA-009 asks for both bench profiles; they are pending. Load is one continuous writer: with two or more in the test profile the stage did not converge after its third deferred cutover pass in some runs (see the WP-958 closure).",
+  "audit_intent_drain": {
+    "measurement": "online_migration audit_drain_tests measure_audit_intent_drain",
+    "build": "test profile (debug), one store on one host",
+    "machine": "AMD Ryzen 9 7950X 16-Core Processor, 32 logical CPUs, 125 GiB, consumer NVMe",
+    "durability": "Group",
+    "intents": 4096,
+    "grouped_us": 386561,
+    "single_transaction_us": 15063920,
+    "swap_budget_ms": 1550
+  }
 }
