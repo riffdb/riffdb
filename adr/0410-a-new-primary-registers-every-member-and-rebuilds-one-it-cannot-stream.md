@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-11-29
 accepted: 2026-11-30
-acceptance: 'maintainer, in session, 2026-11-30: exact text, with its annex text, accepted as it stands at 0281d6d80'
+acceptance: 'maintainer, in session, 2026-11-30: exact text, with its annex text, accepted as it stands at 0281d6d80; Amendment 1 accepted in session, 2026-11-30, exact text as it stands at f5dd582c8'
 requires: [ADR-0387, ADR-0326, ADR-0403, ADR-0405, ADR-0408]
 amends:
   - ADR-0387 decision 8, by meeting its registration rule with fresh audited registrations at the new primary's lineage; decision 10, by replacing premise U6 with decisions 1 to 3 here; decision 11 and annex 4.5, by admitting decision 3's rebuild beside truncation; and annex 4.6 and section 6, by the annex text decision 5 names.
@@ -99,7 +99,7 @@ value's hash), which selects the sibling store decision 10 already names.
    suffix truncation after its receipt." The annex changes as its separate
    commit states; ADR-0387's body is unchanged.
 
-### Amendment 1: a control-plane registration is authorized by the designation, not a capability (proposed 2026-11-30)
+### Amendment 1: a control-plane registration is authorized by the designation, not a capability (accepted 2026-11-30)
 
 Decision 4 registers members through `RegisterFollower` under the
 `riffdb-control-plane` principal. That operation is authorized twice against
