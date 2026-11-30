@@ -1789,15 +1789,15 @@ amend Stage B so the asynchronous tier precedes and does not require consensus.
   does not verify the node's own leaf MUST be refused and the last snapshot
   kept; otherwise reload of certificates, the member CA and the optional member
   CA revocation list MUST follow `NET-007` for inbound and outbound connections.
-  When a revocation list is configured, the cluster listener and the
-  control-plane and follower clients MUST refuse a member leaf it revokes.
-  `member add` MUST take the node id the joiner's control store minted and MUST
-  output the current membership (cluster id and every member's node id, endpoint
-  and identity), and `cluster status` MUST output it in the same form, and
-  `member add` MUST refuse an identity that is not a canonical DNS name or IP
-  literal or that another member records; `member replace` MUST refuse the
-  replaced member's identity. `riffdb tls issue` MUST issue a member CA and
-  member leaves through `CPC-023`'s issuance.
+  When a revocation list is configured, the cluster listener and the control-
+  plane and follower clients MUST refuse a member leaf it revokes. `member add`
+  MUST mint the new member's node id and registration hold on the designated
+  primary and MUST output the current membership (cluster id and every member's
+  node id, endpoint and identity), and `cluster status` MUST output it in the
+  same form, and `member add` MUST refuse an identity that is not a canonical
+  DNS name or IP literal or that another member records; `member replace` MUST
+  refuse the replaced member's identity. `riffdb tls issue` MUST issue a member
+  CA and member leaves through `CPC-023`'s issuance.
 - `CPC-026`: In real daemons with three voters and a learner, two rotations MUST
   each keep a primary admitting writes throughout, with no acknowledged write
   lost: renewing every member's leaf for its own identity one member at a time,
@@ -1832,6 +1832,16 @@ amend Stage B so the asynchronous tier precedes and does not require consensus.
   any step with the old store intact until the swap; a node holding a frame past
   its fork point MUST NOT be rebuilt except by suffix truncation after its
   receipt.
+- `CPC-030`: A node MUST join a control-plane cluster only by starting with the
+  join file that `member add` or `cluster status` wrote. `member add` MUST mint
+  the joiner's node id and registration hold on the designated primary from
+  operating-system entropy, and MUST register that hold through the control-
+  plane registration intent before it answers. A control store MUST become
+  visible only with its identity and its seed or initial membership. A joiner
+  MUST complete or resume after a kill at any start step with the same identity,
+  and MUST refuse start with a primary store or with a store or marker of
+  another identity. A join MUST be authorized only by `member add` and the
+  member leaf, never by the join file.
 
 ### Follower columnar views (ADR-0178 amendment accepted 2026-09-15)
 

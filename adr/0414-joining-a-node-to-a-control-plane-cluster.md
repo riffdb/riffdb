@@ -1,11 +1,11 @@
 ---
 adr: "0414"
 title: Joining A Node To A Control-Plane Cluster
-status: proposed
+status: accepted
 tier: guarantee
 date: 2026-11-30
-accepted: null
-acceptance: null
+accepted: 2026-11-30
+acceptance: 'maintainer, in session, 2026-11-30: exact text accepted as it stands at bab144c02'
 requires: [ADR-0387, ADR-0393, ADR-0410]
 amends:
   - ADR-0387 decision 11 and annex 4.5, by decisions 1, 4 and 5 here.
@@ -13,7 +13,7 @@ amends:
   - ADR-0410 decision 4, by decision 2 here.
   - SPEC CPC-025, and new CPC-030 (decision 8).
 supersedes: []
-requirements: [CPC-018, CPC-023, CPC-024, CPC-025]
+requirements: [CPC-018, CPC-023, CPC-024, CPC-025, CPC-030]
 packages: [WP-984]
 # The planned proof is registered at acceptance as pending requirement CPC-030,
 # owned by WP-984 and worded in decision 8, until it lands.
