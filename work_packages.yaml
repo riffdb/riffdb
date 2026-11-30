@@ -42602,6 +42602,44 @@ work_packages:
   standing_design_tests:
     interface_safety: No caller can opt out of the token wait, row policy at the current head, or organization scope, and no candidate is ranked with a vector whose model was not checked.
     scale: The wait is bounded by the declared wait and the deadline; admission evidence keeps ADR-0372's 500-row pages and candidate ceiling.
+  closure:
+    status: complete
+    completed_at: '2026-11-30'
+    requirements_satisfied: [VEC-005, VEC-010, VEC-011]
+    evidence: >-
+      RED: tests/replication_follower/causal_vector_reads.rs
+      causal_nearest_reads_wait_for_the_token_not_the_moving_head, run on main 8d0be81f1 against a
+      TLS primary while a writer in another organization committed back to back, refused causal
+      read 0 of the caller's own write FreshnessUnsatisfied. GREEN after the fix: all 20 causal
+      reads are served with application_head (the reported frontier) at or after their token and
+      include the caller's document, and a token 1 000 000 above the head is refused
+      FreshnessUnsatisfied only after the declared 5 s max_wait_ms and well inside the 30 s
+      deadline, with publishes arriving throughout. Server tests in columnar_vector_view.rs:
+      a_candidate_reembedded_after_the_epoch_is_excluded_and_one_at_or_before_it_is_ranked
+      (evidence read at H=7, projection at E=5; the closest candidate, re-embedded at 6, is left
+      out, the ones embedded at 4 and 5 are ranked, for Available and for a token at E; a token
+      at 6 is FreshnessUnsatisfied) and candidates_over_the_ceiling_are_unavailable_not_unfresh.
+      columnar_reads nearest() makes one call with no retry, and
+      follower_scalar_and_vector_views_match_primary_after_advance_and_restart passes.
+      ./scripts/acceptance --wp WP-1004 ran 11 steps: check-allowed-paths, fmt, clippy -D
+      warnings over the 7 touched and dependent crates, version topology, file-size, panic and
+      print guards pass; nextest ran 2448 tests with 3 failures, zero_downtime_evolution (tsc
+      not installed), history_oracle_accepts_a_clean_two_node_history and
+      writer_thread_panic_stops_the_coordinator_and_exits_the_daemon_nonzero, the last two
+      passing 3 of 3 reruns alone; check-generated and handbook check fail only on their
+      TypeScript steps (node cannot parse the generated .ts, tsc missing). ./scripts/ci-all was
+      not run.
+    decisions_taken:
+    - Evidence that reaches its page bound without the partition's exact end is the same size
+      bound as an over-ceiling count, so it is also Unavailable (QueryUnavailable) rather than
+      FreshnessUnsatisfied (decision 4, review trigger 3).
+    - The vector freshness wait has no observation counter. Each pass parks on the publish
+      notifier, so the loop is bounded by the declared wait clamped by the deadline, and
+      publishes that do not satisfy the class do not shorten it (decision 3).
+    known_limitations: A candidate re-embedded after the reported frontier is missing from that
+      one answer until the projection reaches its write, as ADR-0412 states; callers pass that
+      commit's token to see it.
+    follow_ups: []
   human_review_triggers: *id001
 - id: WP-1005
   name: Followers acknowledge every durable frame on the open replication stream
