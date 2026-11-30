@@ -38,7 +38,9 @@
 //! - ADR-0403's epoch step for `Continue` and ADR-0405's `Fork` promotion
 //!   with its frozen check, its evidence refused when a ranked report is
 //!   above the anchor (decision 1), and crash completion;
-//! - annex 4.4's membership phases and barrier, 4.8's policy governing its
+//! - annex 4.4's membership phases and barrier, whose target is the highest
+//!   sequence quorum-acknowledged before it starts, after 4.10's wait for an
+//!   activated cutover to be quorum-acknowledged, 4.8's policy governing its
 //!   designation's epoch, and 4.6's suffix truncation past the fork point
 //!   only when every suffix epoch was designated under quorum.
 //!
@@ -133,6 +135,10 @@ enum Variant {
     IgnoresPreparedRank,
     /// A voter is dropped without the barrier.
     NoBarrier,
+    /// A voter configuration is appended, or a barrier started, without
+    /// first waiting for an activated cutover to be quorum-acknowledged
+    /// (annex 4.10's wait omitted).
+    NoCutoverWait,
     /// A membership change checks only the latest policy's K.
     MembershipIgnoresEpochK,
     /// A policy change is accepted while a membership change is in flight.
@@ -628,8 +634,16 @@ enum OpKind {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum OpStep {
     Learner(Option<usize>),
-    CatchUp { head: u64 },
-    Barrier { target: u64, waited: bool },
+    CatchUp {
+        head: u64,
+    },
+    /// Annex 4.10: waiting for an activated cutover to be
+    /// quorum-acknowledged before a voter configuration or a barrier.
+    Settle,
+    Barrier {
+        target: u64,
+        waited: bool,
+    },
     Joint(Option<usize>),
     Final(Option<usize>),
 }
@@ -897,7 +911,7 @@ enum Event {
     Cutover { node: Id },
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum How {
     Quorum,
     Local,
@@ -937,6 +951,9 @@ struct Reached {
     truncation_refused: bool,
     /// A barrier waited for the new configuration to reach its target.
     barrier_waited: bool,
+    /// A membership change waited for an activated cutover to be
+    /// quorum-acknowledged before its voter configuration (annex 4.10).
+    cutover_settled: bool,
     /// A commit was released under a joint configuration or a barrier.
     joint_release: bool,
     /// A voter was removed, replaced or added.
@@ -3201,12 +3218,39 @@ impl World {
         self.nodes[id].leader.as_mut().expect("leader").op = Some(op);
     }
 
-    /// Annex 4.4: before a configuration excluding a current voter, fix the
-    /// target T and wait until K voters of the new configuration alone
-    /// reach it. T covers the anchor of the current designation too, since
-    /// a predecessor may have quorum-acknowledged anything up to it, and
-    /// every release on this history, an activated cutover included.
+    /// Annex 4.10: whether an activated cutover on this primary's history
+    /// is not yet quorum-acknowledged as data. Its frame is acknowledged
+    /// as data only after it activates, so until then the marker's holders
+    /// alone hold it, and a configuration that drops one could leave it
+    /// held by too few voters.
+    fn cutover_unsettled(&self, id: Id) -> bool {
+        if self.variant == Variant::NoCutoverWait {
+            return false;
+        }
+        let node = &self.nodes[id];
+        let k = node.latest().policy.k;
+        let configs = node.membership().configs.clone();
+        let history = self.history(node.tail().hash);
+        self.released.iter().any(|((seq, hash), (_, how))| {
+            *how == How::Cutover
+                && history.contains(hash)
+                && !self.quorum_acknowledged(id, *seq, &configs, k)
+        })
+    }
+
+    /// Annex 4.4 and 4.10: before a voter configuration, wait for any
+    /// activated cutover to be quorum-acknowledged (a proposed one never
+    /// overlaps a change here: none is proposed while a change is open, and
+    /// a change starts only with none open). Then, before a configuration
+    /// excluding a current voter, fix the target T, the highest sequence
+    /// quorum-acknowledged before the barrier, and wait until K voters of
+    /// the new configuration alone reach it. T covers the anchor of the
+    /// current designation too, since a predecessor may have
+    /// quorum-acknowledged anything up to it.
     fn barrier_or_joint(&self, id: Id, old: &BTreeSet<Id>, new: &BTreeSet<Id>) -> OpStep {
+        if self.cutover_unsettled(id) {
+            return OpStep::Settle;
+        }
         if self.variant == Variant::NoBarrier || old.is_subset(new) {
             return OpStep::Joint(None);
         }
@@ -3218,19 +3262,7 @@ impl World {
             .rev()
             .find(|seq| self.quorum_acknowledged(id, *seq, &configs, k))
             .unwrap_or(0);
-        // Every release counts, a cutover activated by the prepared
-        // marker's holders among them: its frame is acknowledged as data
-        // only after it activates, so the data acknowledgements alone can
-        // leave it held by a voter the change drops.
-        let history = self.history(node.tail().hash);
-        let released = self
-            .released
-            .keys()
-            .filter(|(_, hash)| history.contains(hash))
-            .map(|(seq, _)| *seq)
-            .max()
-            .unwrap_or(0);
-        let target = acknowledged.max(node.latest().anchor.seq).max(released);
+        let target = acknowledged.max(node.latest().anchor.seq);
         OpStep::Barrier {
             target,
             waited: false,
@@ -3286,6 +3318,12 @@ impl World {
                     && leader.matched.get(&joining).copied() == Some(node.log.len());
                 if caught_up {
                     op.step = self.barrier_or_joint(id, &op.old, &op.new);
+                }
+            }
+            OpStep::Settle => {
+                op.step = self.barrier_or_joint(id, &op.old, &op.new);
+                if op.step != OpStep::Settle {
+                    self.reached.cutover_settled = true;
                 }
             }
             OpStep::Barrier { target, waited } => {
@@ -3348,7 +3386,7 @@ impl World {
         }
         let abortable = matches!(
             op.step,
-            OpStep::Learner(_) | OpStep::CatchUp { .. } | OpStep::Barrier { .. }
+            OpStep::Learner(_) | OpStep::CatchUp { .. } | OpStep::Settle | OpStep::Barrier { .. }
         );
         let leader = self.nodes[id].leader.as_mut().expect("leader");
         // A refused change appended no voter configuration.
@@ -3598,6 +3636,7 @@ fn reconfiguration_schedules_keep_every_released_commit() {
         ("local release", count(&runs, |r| r.local_release)),
         ("operator stop", count(&runs, |r| r.operator_stop)),
         ("cutover activated", count(&runs, |r| r.cutover_activated)),
+        ("cutover settled", count(&runs, |r| r.cutover_settled)),
         ("prepared tie", count(&runs, |r| r.prepared_tie)),
         ("prepared below", count(&runs, |r| r.prepared_below)),
         (
@@ -3834,6 +3873,17 @@ fn a_ranking_without_the_prepared_rank_is_caught() {
 #[test]
 fn a_voter_dropped_without_the_barrier_is_caught() {
     assert_caught_by(Variant::NoBarrier, RECONFIGURATION, "lacks released");
+}
+
+// req: CPC-017
+#[test]
+fn a_membership_change_without_the_cutover_wait_is_caught() {
+    assert_caught_after(
+        Variant::NoCutoverWait,
+        RECONFIGURATION,
+        &RECONFIGURATION_PINNED,
+        "lacks released",
+    );
 }
 
 #[test]
