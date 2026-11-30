@@ -42618,17 +42618,31 @@ work_packages:
       a_candidate_reembedded_after_the_epoch_is_excluded_and_one_at_or_before_it_is_ranked
       (evidence read at H=7, projection at E=5; the closest candidate, re-embedded at 6, is left
       out, the ones embedded at 4 and 5 are ranked, for Available and for a token at E; a token
-      at 6 is FreshnessUnsatisfied) and candidates_over_the_ceiling_are_unavailable_not_unfresh.
+      at 6 is FreshnessUnsatisfied), candidates_over_the_ceiling_are_unavailable_not_unfresh and
+      evidence_that_stops_at_its_page_bound_is_unavailable_not_unfresh. The wait loop is
+      wait_for_vector_freshness in symbolic_query.rs; symbolic_query_vector_wait_tests.rs drives
+      it with a real ColumnarNotifier. In
+      publishes_that_do_not_satisfy_the_read_do_not_shorten_the_wait every pass publishes once,
+      and the read is served only after the 65th publish, with authority rechecked on each one.
+      The other two tests there cover a refusal at the wait deadline and Unavailable returned
+      after one attempt. Mutants, review round: restoring the 64-observation cap fails
+      publishes_that_do_not_satisfy_the_read_do_not_shorten_the_wait (Refused(FreshnessUnsatisfied)
+      against Served(66)); returning FreshnessUnsatisfied for !reached_exact_end fails
+      evidence_that_stops_at_its_page_bound_is_unavailable_not_unfresh. A boundary assertion that
+      more than 64 commits from four writers landed during the refused wait was tried and dropped:
+      the cap mutant still passed it, because the worker coalesces commits into fewer publishes.
       columnar_reads nearest() makes one call with no retry, and
       follower_scalar_and_vector_views_match_primary_after_advance_and_restart passes.
-      ./scripts/acceptance --wp WP-1004 ran 11 steps: check-allowed-paths, fmt, clippy -D
-      warnings over the 7 touched and dependent crates, version topology, file-size, panic and
-      print guards pass; nextest ran 2448 tests with 3 failures, zero_downtime_evolution (tsc
-      not installed), history_oracle_accepts_a_clean_two_node_history and
-      writer_thread_panic_stops_the_coordinator_and_exits_the_daemon_nonzero, the last two
-      passing 3 of 3 reruns alone; check-generated and handbook check fail only on their
-      TypeScript steps (node cannot parse the generated .ts, tsc missing). ./scripts/ci-all was
-      not run.
+      ./scripts/acceptance --wp WP-1004 at the review-round head, rebased on 7e953c0b3, ran 17
+      steps; 14 pass, including check-allowed-paths, fmt, clippy -D warnings over the 7 touched
+      and dependent crates, check-requirement-coverage, check-adr-obligations,
+      check-acceptance-commits, version topology, and the file-size, panic and print guards.
+      nextest ran 2454 tests with 3 failures: zero_downtime_evolution (tsc not installed), and
+      history_oracle_accepts_a_clean_two_node_history and
+      writer_thread_panic_stops_the_coordinator_and_exits_the_daemon_nonzero, which fail under
+      the full parallel suite in both acceptance runs but pass 3 of 3 reruns alone.
+      check-generated and handbook check fail only on their TypeScript steps (node cannot parse
+      the generated .ts, tsc missing). ./scripts/ci-all was not run.
     decisions_taken:
     - Evidence that reaches its page bound without the partition's exact end is the same size
       bound as an over-ceiling count, so it is also Unavailable (QueryUnavailable) rather than
