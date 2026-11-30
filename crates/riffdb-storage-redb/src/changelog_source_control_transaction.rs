@@ -85,8 +85,27 @@ impl Barrier {
         )))
     }
     pub(super) fn acquire(shared: Arc<SharedRedb>) -> Result<Self, StorageError> {
+        Self::acquire_admitting(shared, false)
+    }
+
+    /// The barrier of a primary fence: admitted while a cutover is
+    /// `Proposed`, since a fence ends the attempt by design, and refused once
+    /// it is `Activating` (`ADR-0380` decisions 5 and 10).
+    pub(super) fn acquire_for_primary_fence(shared: Arc<SharedRedb>) -> Result<Self, StorageError> {
+        Self::acquire_admitting(shared, true)
+    }
+
+    fn acquire_admitting(
+        shared: Arc<SharedRedb>,
+        admits_proposed: bool,
+    ) -> Result<Self, StorageError> {
         let lease = shared.mutation_gate.acquire()?;
-        if shared.write_fenced.load(Ordering::Acquire) || shared.cutover_sealed() {
+        let sealed = if admits_proposed {
+            shared.cutover_activating()
+        } else {
+            shared.cutover_sealed()
+        };
+        if shared.write_fenced.load(Ordering::Acquire) || sealed {
             return Err(storage_error(StorageErrorKind::Unavailable));
         }
         // No drain or write may follow final CLEAN, even through a retained handle.
@@ -161,6 +180,12 @@ impl Barrier {
         };
         if shared.write_fenced.load(Ordering::Acquire) || shared.is_follower_mode() {
             return Err(storage_error(StorageErrorKind::Unavailable));
+        }
+        // `ADR-0380` decision 5: a continuation that meets the cutover store
+        // flag yields like a busy writer, so neither a follower
+        // acknowledgement nor history reclamation is stopped by it.
+        if shared.cutover_sealed() {
+            return Ok(AdmissionAttempt::Yielded(AdmissionYield::BusyWriter));
         }
         let epoch = shared.source_continuation_epoch.load(Ordering::Acquire);
         if !walk.is_complete() || !walk.qualifies(epoch) {
@@ -1004,5 +1029,39 @@ mod tests {
                 .value(),
             bootstrap
         );
+    }
+
+    // `ADR-0380` decision 5: a continued source-control admission (a
+    // follower acknowledgement or online history reclamation) that meets the
+    // cutover store flag yields like a busy writer: nothing commits, the
+    // lease is released, and the lane is not stopped.
+    #[test]
+    fn continued_admission_yields_to_the_cutover_store_flag() {
+        let (_scope, ports, _states) = crate::changelog_v3_control_tests::fixture();
+        let (root, epoch) = Barrier::try_validation_capture(&ports.shared)
+            .unwrap()
+            .unwrap();
+        let mut walk =
+            crate::changelog_v3_retained_validation::RetainedHistoryValidation::new(root)
+                .unwrap()
+                .unwrap();
+        walk.bind_qualification(epoch);
+        while !walk
+            .advance(riffdb_storage_api::EvidencePageLimit::new(64).unwrap())
+            .unwrap()
+        {}
+        ports.shared_ports().seal_for_cutover_proposal();
+        let before = ports.shared.durable_commit_epoch();
+        assert!(matches!(
+            Barrier::try_from_continuation_observed(Arc::clone(&ports.shared), &mut walk).unwrap(),
+            AdmissionAttempt::Yielded(AdmissionYield::BusyWriter)
+        ));
+        assert_eq!(ports.shared.durable_commit_epoch(), before);
+        assert!(!ports.shared.mutation_gate.is_held());
+        ports.shared_ports().release_cutover_seal();
+        assert!(matches!(
+            Barrier::try_from_continuation_observed(Arc::clone(&ports.shared), &mut walk).unwrap(),
+            AdmissionAttempt::Admitted(_)
+        ));
     }
 }

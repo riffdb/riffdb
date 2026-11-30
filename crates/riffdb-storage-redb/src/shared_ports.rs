@@ -686,26 +686,43 @@ impl RedbSharedPorts {
         if self.changelog_history_tail_v3()? != expected {
             return Ok(CutoverSealOutcome::TailMoved);
         }
-        self.0
-            .cutover_sealed
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.0.cutover_seal.store(
+            crate::store::CUTOVER_SEAL_ACTIVATING,
+            std::sync::atomic::Ordering::SeqCst,
+        );
         Ok(CutoverSealOutcome::Sealed(under_seal()))
     }
 
-    /// Whether the `Activating` store flag is set (`ADR-0380` decision 5).
+    /// Sets the store flag for a cutover that becomes `Proposed` (`ADR-0380`
+    /// decision 5): from now every authoritative write site refuses
+    /// retryably, except a primary fence, which ends the attempt by design,
+    /// and the proposal's own withdrawal, which clears the flag as it
+    /// commits. The daemon does not set it yet: a fence's own service audits
+    /// would meet it, and whether they pass is an open ADR question.
+    pub fn seal_for_cutover_proposal(&self) {
+        self.0.cutover_seal.store(
+            crate::store::CUTOVER_SEAL_PROPOSED,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    }
+
+    /// Whether the store flag is set, for a `Proposed` or an `Activating`
+    /// cutover (`ADR-0380` decision 5).
     #[must_use]
     pub fn is_cutover_sealed(&self) -> bool {
         self.0.cutover_sealed()
     }
 
-    /// Clears the `Activating` store flag. The swap calls it only once every
-    /// writer of this predecessor has stopped, so that closing the store can
-    /// record its clean close, which the rename then discards (`ADR-0380`
-    /// decision 10).
+    /// Clears the store flag. The swap calls it only once every writer of
+    /// this predecessor has stopped, so that closing the store can record its
+    /// clean close, which the rename then discards (`ADR-0380` decision 10);
+    /// a proposal that ends without a withdrawal (a fenced predecessor)
+    /// clears it too.
     pub fn release_cutover_seal(&self) {
-        self.0
-            .cutover_sealed
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.0.cutover_seal.store(
+            crate::store::CUTOVER_SEAL_OPEN,
+            std::sync::atomic::Ordering::SeqCst,
+        );
     }
 
     /// Commits the withdrawal of cutover attempt `attempt` (`ADR-0380`
@@ -720,9 +737,7 @@ impl RedbSharedPorts {
         attempt: std::num::NonZeroU64,
     ) -> Result<bool, StorageError> {
         let sync_key = crate::keys::encode_online_migration_sync_key(operation_id);
-        let access = self.operational().begin_attributed_write(
-            riffdb_storage_api::ChangelogAttributionV3::ContractMigrationBatch,
-        )?;
+        let access = self.operational().begin_proposal_withdrawal_write()?;
         let transaction = access.transaction()?;
         let prepare = {
             let table = transaction
@@ -753,6 +768,8 @@ impl RedbSharedPorts {
             .withdrawn_attempt()
             .is_some_and(|withdrawn| withdrawn >= attempt)
         {
+            access.abort()?;
+            self.clear_proposed_cutover_seal();
             return Ok(false);
         }
         let encoded = riffdb_storage_api::OnlineMigrationReplicationEventV1::Prepare(
@@ -768,10 +785,25 @@ impl RedbSharedPorts {
             .insert(sync_key.as_slice(), encoded.as_slice())
             .map_err(crate::error::precommit_storage_error)?;
         access.commit()?;
+        // The withdrawal is the transaction after `P`: the flag that held
+        // every other writer back is cleared as it commits (`ADR-0380`
+        // decisions 5 and 12).
+        self.clear_proposed_cutover_seal();
         crate::migration_stage::cutover_stage::cutover_edge(
             crate::migration_stage::cutover_stage::CutoverEdge::WithdrawalCommitted,
         );
         Ok(true)
+    }
+
+    /// Clears a `Proposed` store flag once the withdrawal committed; an
+    /// `Activating` flag is never cleared here.
+    fn clear_proposed_cutover_seal(&self) {
+        let _ = self.0.cutover_seal.compare_exchange(
+            crate::store::CUTOVER_SEAL_PROPOSED,
+            crate::store::CUTOVER_SEAL_OPEN,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        );
     }
 
     pub(crate) fn shared_redb(&self) -> &Arc<SharedRedb> {

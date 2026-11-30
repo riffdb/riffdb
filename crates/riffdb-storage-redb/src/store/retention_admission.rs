@@ -47,6 +47,7 @@ impl RedbOperationalPorts {
             true,
             Some(timing),
             Some(&mut pending),
+            false,
         )?;
         Ok(match access {
             Some(access) => RetentionWriteBegin::Ready(access),

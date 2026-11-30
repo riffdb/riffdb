@@ -482,5 +482,26 @@ fn a_sealed_coordinator_refuses_authoritative_units_retryably_and_admits_them_af
     )
     .unwrap();
     assert_eq!(probe.calls.load(Ordering::Acquire), 1);
+    // A `Proposed` cutover's seal refuses the audit the same way.
+    seal.seal_proposal();
+    assert!(seal.is_sealed());
+    let refused = block_on(
+        block_on(audit.reserve_capacity())
+            .unwrap()
+            .submit(input(0xc3))
+            .unwrap()
+            .completion(),
+    );
+    assert!(matches!(
+        &refused,
+        Err(AdministrationAuditExecutionError::Storage(error))
+            if error.kind() == StorageErrorKind::Unavailable
+    ));
+    assert_eq!(
+        probe.calls.load(Ordering::Acquire),
+        1,
+        "nothing reached storage"
+    );
+    seal.unseal();
     running.shutdown().unwrap();
 }

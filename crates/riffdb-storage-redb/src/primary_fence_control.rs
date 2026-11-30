@@ -72,7 +72,7 @@ impl RedbOperationalPorts {
         if self.shared.is_follower_mode() {
             return Err(storage_error(StorageErrorKind::Unavailable));
         }
-        let write = Barrier::acquire(Arc::clone(&self.shared))?.begin()?;
+        let write = Barrier::acquire_for_primary_fence(Arc::clone(&self.shared))?.begin()?;
         PrimaryFenceCandidate::from_drained(write, request, principal)
     }
 

@@ -611,6 +611,94 @@ const KILL_EDGES: [(&str, &str); 7] = [
     ("follower-committed", "follower"),
 ];
 
+// The store flag of a `Proposed` cutover (`ADR-0380` decisions 5 and 12): an
+// unheld writer is refused retryably and moves nothing, the attempt's
+// withdrawal still commits as the transaction after `P` and clears the flag,
+// and once a held attempt is `Activating` its withdrawal is refused too.
+// req: CQA-004, CQA-005
+#[test]
+fn a_proposed_store_flag_refuses_unheld_writes_and_the_withdrawal_clears_it() {
+    let root = TestRoot::new("cutover-proposed-flag");
+    let layout = Layout::under(&root.0);
+    let (built, ports) = build_harness(&layout, true);
+    let ports = ports.expect("ports kept");
+    let shared = ports.shared_ports();
+    let maintenance = layout.maintenance();
+    let cutover = migration_cutover(built.digest);
+    let stage = layout.source_stage(&maintenance);
+
+    let (_, composed) = RedbOnlineMigrationController::propose_cutover(
+        &maintenance,
+        &stage,
+        harness_operation(),
+        &cutover,
+    )
+    .expect("propose");
+    shared.seal_for_cutover_proposal();
+    let p = shared.changelog_history_tail_v3().expect("tail");
+    assert_eq!(p, composed.predecessor());
+    let refused = shared
+        .record_application_commit_sequence_for_test(riffdb_types::CommitSequence::new(1).unwrap())
+        .expect_err("an unheld writer meets the Proposed store flag");
+    assert_eq!(
+        refused.kind(),
+        riffdb_storage_api::StorageErrorKind::Unavailable
+    );
+    assert_eq!(shared.changelog_history_tail_v3().expect("tail"), p);
+
+    RedbOnlineMigrationController::withdraw_cutover(
+        &maintenance,
+        &shared,
+        harness_operation(),
+        OnlineMigrationWithdrawalReasonV1::Deadline,
+    )
+    .expect("the withdrawal commits past the Proposed flag");
+    assert!(
+        !shared.is_cutover_sealed(),
+        "the withdrawal cleared the flag"
+    );
+    let after = shared.changelog_history_tail_v3().expect("tail");
+    assert_eq!(
+        after.sequence(),
+        p.sequence().checked_next().unwrap(),
+        "the withdrawal is the transaction after P"
+    );
+    // The same writer is no longer refused by the flag (this fixture write
+    // is past the store's allocator, so storage rejects it on its merits).
+    let readmitted = shared
+        .record_application_commit_sequence_for_test(riffdb_types::CommitSequence::new(1).unwrap());
+    assert!(
+        !matches!(&readmitted, Err(error) if error.kind() == riffdb_storage_api::StorageErrorKind::Unavailable),
+        "the cleared flag still refused a write: {readmitted:?}"
+    );
+
+    // A held attempt is Activating: its withdrawal is refused.
+    let _second = RedbOnlineMigrationController::propose_cutover(
+        &maintenance,
+        &stage,
+        harness_operation(),
+        &cutover,
+    )
+    .expect("propose again");
+
+    shared.seal_for_cutover_proposal();
+    let p2 = shared.changelog_history_tail_v3().expect("tail");
+    assert!(matches!(
+        shared
+            .seal_for_held_cutover(p2, || -> Result<(), ()> { Ok(()) })
+            .expect("seal"),
+        riffdb_storage_redb::CutoverSealOutcome::Sealed(Ok(()))
+    ));
+    assert!(
+        shared
+            .emit_online_migration_withdrawal_v3(harness_operation(), NonZeroU64::new(2).unwrap())
+            .is_err(),
+        "an Activating store refuses the withdrawal"
+    );
+    assert_eq!(shared.changelog_history_tail_v3().expect("tail"), p2);
+    shared.release_cutover_seal();
+}
+
 #[test]
 fn online_cutover_kill_child() {
     let Some(root) = std::env::var_os(KILL_ROOT_ENV) else {

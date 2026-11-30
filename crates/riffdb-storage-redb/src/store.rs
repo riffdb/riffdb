@@ -432,6 +432,14 @@ pub(crate) struct JournalSealer {
     finished: Arc<CheckpointCompletion>,
 }
 
+/// The cutover store flag is clear (`ADR-0380` decision 5).
+pub(crate) const CUTOVER_SEAL_OPEN: u8 = 0;
+/// A contract cutover is `Proposed`: every authoritative write site refuses
+/// except a primary fence and the proposal's own withdrawal.
+pub(crate) const CUTOVER_SEAL_PROPOSED: u8 = 1;
+/// A held cutover is `Activating`: every authoritative write site refuses.
+pub(crate) const CUTOVER_SEAL_ACTIVATING: u8 = 2;
+
 pub(crate) struct SharedRedb {
     /// Charged tracking headroom survives dead weak pins, and its final release
     /// retires at most one weak allocation per queued cleanup item.
@@ -487,10 +495,11 @@ pub(crate) struct SharedRedb {
     pub(crate) extent_profile: crate::journal::JournalExtentProfile,
     pub(crate) mutation_gate: ExclusiveGate,
     pub(crate) write_fenced: AtomicBool,
-    /// `ADR-0380` decision 5: set while a held contract cutover is
-    /// `Activating` on this predecessor. Reversible; refuses authoritative
-    /// write sites only, never a read site.
-    pub(crate) cutover_sealed: AtomicBool,
+    /// `ADR-0380` decision 5: the cutover store flag, one of the
+    /// `CUTOVER_SEAL_*` states. Set while a contract cutover is `Proposed`
+    /// or `Activating` on this predecessor. Reversible; refuses
+    /// authoritative write sites only, never a read site.
+    pub(crate) cutover_seal: std::sync::atomic::AtomicU8,
     /// True when redb invoked repair while opening this handle. Engine repair
     /// always disqualifies carried clean-close evidence for this generation.
     engine_repaired_at_open: bool,
@@ -825,10 +834,17 @@ impl SharedRedb {
         self.write_fenced.store(true, Ordering::Release);
     }
 
-    /// Whether an authoritative write site must refuse because a held
-    /// cutover is `Activating` (`ADR-0380` decision 5).
+    /// Whether an authoritative write site must refuse because a cutover is
+    /// `Proposed` or `Activating` (`ADR-0380` decision 5).
     pub(crate) fn cutover_sealed(&self) -> bool {
-        self.cutover_sealed.load(Ordering::SeqCst)
+        self.cutover_seal.load(Ordering::SeqCst) != CUTOVER_SEAL_OPEN
+    }
+
+    /// Whether a held cutover is `Activating`: then even the writes a
+    /// proposal admits (a primary fence, the proposal's own withdrawal) are
+    /// refused (`ADR-0380` decisions 5 and 10).
+    pub(crate) fn cutover_activating(&self) -> bool {
+        self.cutover_seal.load(Ordering::SeqCst) == CUTOVER_SEAL_ACTIVATING
     }
 
     /// Hands one published durable-frontier advancement to the ADR-0100
@@ -3583,10 +3599,34 @@ impl RedbOperationalPorts {
         &self,
         source: riffdb_storage_api::ChangelogAttributionV3,
     ) -> Result<RedbWriteAccess, StorageError> {
+        self.begin_attributed_write_admitting(source, false)
+    }
+
+    /// The write of a `Proposed` cutover's withdrawal (`ADR-0380` decision
+    /// 12): admitted past the `Proposed` store flag, which refuses every other
+    /// write, and refused once the cutover is `Activating` or the store is
+    /// fenced. The caller clears the flag when it commits.
+    pub(crate) fn begin_proposal_withdrawal_write(&self) -> Result<RedbWriteAccess, StorageError> {
+        self.begin_attributed_write_admitting(
+            riffdb_storage_api::ChangelogAttributionV3::ContractMigrationBatch,
+            true,
+        )
+    }
+
+    fn begin_attributed_write_admitting(
+        &self,
+        source: riffdb_storage_api::ChangelogAttributionV3,
+        admits_proposed: bool,
+    ) -> Result<RedbWriteAccess, StorageError> {
         loop {
-            if let Some(access) =
-                self.begin_attributed_write_inner(source, false, false, None, None)?
-            {
+            if let Some(access) = self.begin_attributed_write_inner(
+                source,
+                false,
+                false,
+                None,
+                None,
+                admits_proposed,
+            )? {
                 return Ok(access);
             }
             // Clone only the completion capability, never the checkpoint state
@@ -3638,7 +3678,7 @@ impl RedbOperationalPorts {
         checkpoint_first: bool,
         timing: &mut WriteBeginTiming,
     ) -> Result<Option<RedbWriteAccess>, StorageError> {
-        self.begin_attributed_write_inner(source, checkpoint_first, true, Some(timing), None)
+        self.begin_attributed_write_inner(source, checkpoint_first, true, Some(timing), None, false)
     }
 
     fn begin_attributed_write_inner(
@@ -3648,6 +3688,7 @@ impl RedbOperationalPorts {
         yield_to_checkpoint: bool,
         mut timing: Option<&mut WriteBeginTiming>,
         pending_retention: Option<&mut bool>,
+        admits_proposed: bool,
     ) -> Result<Option<RedbWriteAccess>, StorageError> {
         crate::changelog_v3_write::require_direct_attribution(source)?;
         use crate::outbox_stage_census::Stage;
@@ -3661,7 +3702,12 @@ impl RedbOperationalPorts {
         if let Some(timing) = timing.as_deref_mut() {
             timing.gate_wait_us = elapsed_us(began, gate_acquired);
         }
-        if self.shared.write_fenced.load(Ordering::Acquire) || self.shared.cutover_sealed() {
+        let sealed = if admits_proposed {
+            self.shared.cutover_activating()
+        } else {
+            self.shared.cutover_sealed()
+        };
+        if self.shared.write_fenced.load(Ordering::Acquire) || sealed {
             return Err(storage_error(StorageErrorKind::Unavailable));
         }
         let publish_span = stage(Stage::PrefixPublish);

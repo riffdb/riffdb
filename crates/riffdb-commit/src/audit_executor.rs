@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::num::NonZeroU16;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use std::time::Instant;
@@ -1882,8 +1882,11 @@ impl CoordinatorFenceHandle {
 /// While sealed, the sole writer refuses every unit that could commit an
 /// authoritative transaction with a request-scoped, retryable
 /// storage-unavailable refusal, between units and without storage access.
-/// Read-only commands and idempotency inspection still run. Sealing never
-/// changes the coordinator's lifecycle, never fences it, and is reversed by
+/// Read-only commands and idempotency inspection still run. A seal for a
+/// `Proposed` cutover ([`Self::seal_proposal`]) still admits a primary fence,
+/// which ends the attempt by design; the seal for an `Activating` one
+/// ([`Self::seal`]) admits nothing that commits. Sealing never changes the
+/// coordinator's lifecycle, never fences it, and is reversed by
 /// [`Self::unseal`].
 #[derive(Clone)]
 pub struct CoordinatorCutoverSealHandle {
@@ -1891,18 +1894,29 @@ pub struct CoordinatorCutoverSealHandle {
 }
 
 impl CoordinatorCutoverSealHandle {
-    /// Refuses every later authoritative unit until [`Self::unseal`].
+    /// For a `Proposed` cutover: refuses every later authoritative unit but a
+    /// primary fence until [`Self::seal`] or [`Self::unseal`]. The fence's
+    /// own service audits are refused too, so the daemon does not call this
+    /// yet (an open `ADR-0380` question).
+    pub fn seal_proposal(&self) {
+        self.submission_gate
+            .cutover_sealed
+            .store(CUTOVER_SEAL_PROPOSED, Ordering::SeqCst);
+    }
+
+    /// For an `Activating` cutover: refuses every later authoritative unit,
+    /// a primary fence included, until [`Self::unseal`].
     pub fn seal(&self) {
         self.submission_gate
             .cutover_sealed
-            .store(true, Ordering::SeqCst);
+            .store(CUTOVER_SEAL_ACTIVATING, Ordering::SeqCst);
     }
 
     /// Admits authoritative units again.
     pub fn unseal(&self) {
         self.submission_gate
             .cutover_sealed
-            .store(false, Ordering::SeqCst);
+            .store(CUTOVER_SEAL_OPEN, Ordering::SeqCst);
     }
 
     /// Whether the backstop is set.
@@ -4158,9 +4172,7 @@ impl CommandWriter {
                 reject_work_unit(unit, &self.lifecycle);
             } else if !self.admits(&unit) {
                 reject_work_unit_not_admitted(unit);
-            } else if self.lifecycle.submission_gate.is_cutover_sealed()
-                && work_unit_may_commit(&unit)
-            {
+            } else if self.lifecycle.submission_gate.refuses_for_cutover(&unit) {
                 // `ADR-0380` decision 5: a request-scoped refusal that neither
                 // fences nor stops the coordinator.
                 reject_work_unit_cutover_sealed(unit);
@@ -5190,6 +5202,15 @@ fn reject_work_unit_not_admitted(unit: WorkUnit) {
 
 /// Whether a unit could commit an authoritative transaction: everything but
 /// a read-only command and an idempotency inspection.
+/// Whether a unit is a primary fence, the one authoritative unit a
+/// `Proposed` cutover admits (`ADR-0380` decision 5).
+const fn work_unit_is_primary_fence(unit: &WorkUnit) -> bool {
+    matches!(
+        unit,
+        WorkUnit::Single(CoordinatorMessage::PrimaryFence { .. })
+    )
+}
+
 fn work_unit_may_commit(unit: &WorkUnit) -> bool {
     !matches!(
         unit,
@@ -5513,13 +5534,21 @@ impl Drop for ActorMessagePanicGuard {
     }
 }
 
+/// The coordinator's cutover backstop is clear.
+const CUTOVER_SEAL_OPEN: u8 = 0;
+/// A contract cutover is `Proposed`: only a primary fence may commit.
+const CUTOVER_SEAL_PROPOSED: u8 = 1;
+/// A held cutover is `Activating`: nothing may commit.
+const CUTOVER_SEAL_ACTIVATING: u8 = 2;
+
 struct SubmissionGate {
     state: AtomicUsize,
     primary: Arc<PrimaryAdmissionGate>,
-    /// `ADR-0380` decision 5: while a held contract cutover is `Activating`,
-    /// the writer refuses every authoritative unit. Reversible, and never a
-    /// lifecycle transition.
-    cutover_sealed: AtomicBool,
+    /// `ADR-0380` decision 5: one of the `CUTOVER_SEAL_*` states. While a
+    /// contract cutover is `Proposed` the writer refuses every authoritative
+    /// unit but a primary fence, and while it is `Activating` every one.
+    /// Reversible, and never a lifecycle transition.
+    cutover_sealed: AtomicU8,
 }
 
 impl SubmissionGate {
@@ -5527,12 +5556,23 @@ impl SubmissionGate {
         Self {
             state: AtomicUsize::new(0),
             primary: Arc::new(primary),
-            cutover_sealed: AtomicBool::new(false),
+            cutover_sealed: AtomicU8::new(CUTOVER_SEAL_OPEN),
         }
     }
 
     fn is_cutover_sealed(&self) -> bool {
-        self.cutover_sealed.load(Ordering::SeqCst)
+        self.cutover_sealed.load(Ordering::SeqCst) != CUTOVER_SEAL_OPEN
+    }
+
+    /// Whether the cutover backstop refuses `unit` (`ADR-0380` decision 5).
+    fn refuses_for_cutover(&self, unit: &WorkUnit) -> bool {
+        match self.cutover_sealed.load(Ordering::SeqCst) {
+            CUTOVER_SEAL_OPEN => false,
+            CUTOVER_SEAL_PROPOSED => {
+                work_unit_may_commit(unit) && !work_unit_is_primary_fence(unit)
+            }
+            _ => work_unit_may_commit(unit),
+        }
     }
 
     fn begin(self: &Arc<Self>) -> Option<ActiveSubmission> {
