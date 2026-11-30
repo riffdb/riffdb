@@ -943,7 +943,7 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         ..declaration_with_types_and_bounds!(
             StreamChangelog,
             "riffdb.v1",
-            "StreamChangelogRequest",
+            "ReplicationStreamRequest",
             "StreamChangelogResponse",
             "riffdb_service::ReplicationRequest",
             "riffdb_service::ReplicationSubscription",
@@ -1242,7 +1242,7 @@ mod tests {
     fn replication_stream_has_its_own_auditable_service_operation() {
         let entry = OPERATIONS
             .iter()
-            .find(|entry| entry.proto_request == "riffdb.v1.StreamChangelogRequest")
+            .find(|entry| entry.proto_request == "riffdb.v1.ReplicationStreamRequest")
             .expect(
                 "authenticated administrative replication needs its own service-audit identity",
             );

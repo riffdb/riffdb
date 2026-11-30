@@ -10440,6 +10440,33 @@ fn validate_replication_fence_evidence(evidence: &v1::ReplicationFenceEvidence) 
 }
 
 impl_public_message!(v1::StreamChangelogRequest, 1024, 14, &[], &[&[7, 10, 11, 13]], preflight_replication_request, validate_stream_changelog_request);
+
+// ADR-0413: the bidirectional stream's request is an open or, later, one
+// acknowledgement, within the same 1,024-byte request ceiling.
+fn preflight_replication_acknowledgement(input: &[u8]) -> Result<(), PublicWireError> {
+    preflight_nested_message(input, 1, &[], &[], &[
+        NestedRule { field: 1, preflight: preflight_replication_position },
+    ], &[])
+}
+fn preflight_replication_open(input: &[u8]) -> Result<(), PublicWireError> {
+    preflight_root(input, 1024, 14, &[], &[&[7, 10, 11, 13]])?;
+    preflight_replication_request(input)
+}
+fn preflight_replication_stream_request(input: &[u8]) -> Result<(), PublicWireError> {
+    preflight_nested_message(input, 2, &[], &[&[1, 2]], &[
+        NestedRule { field: 1, preflight: preflight_replication_open },
+        NestedRule { field: 2, preflight: preflight_replication_acknowledgement },
+    ], &[])
+}
+fn validate_replication_stream_request(message: &v1::ReplicationStreamRequest) -> Result<(), PublicWireError> {
+    match message.request.as_ref().ok_or(PublicWireError::MissingRequiredField)? {
+        v1::replication_stream_request::Request::Open(open) => validate_stream_changelog_request(open),
+        v1::replication_stream_request::Request::Acknowledgement(acknowledgement) => validate_replication_position(
+            acknowledgement.acknowledged.as_ref().ok_or(PublicWireError::MissingRequiredField)?,
+        ),
+    }
+}
+impl_public_message!(v1::ReplicationStreamRequest, 1024, 2, &[], &[&[1, 2]], preflight_replication_stream_request, validate_replication_stream_request);
 impl_public_message!(v1::StreamChangelogResponse, MAX_REPLICATION_FRAME_WIRE_BYTES + 1024, 7, &[], &[&[1, 2, 3, 4, 6]], preflight_replication_response, validate_stream_changelog_response);
 
 impl_public_message!(
@@ -12788,7 +12815,7 @@ pub const GENERATED_PUBLIC_VALIDATION_MESSAGES: &[GeneratedPublicValidationMessa
     GeneratedPublicValidationMessage { tag: 58, operation: "RegisterFollower", request: "riffdb.v1.RegisterFollowerRequest", request_fields: 4, response: "riffdb.v1.RegisterFollowerResponse", response_fields: 2, request_bytes: 1048576, response_bytes: 4194304 },
     GeneratedPublicValidationMessage { tag: 59, operation: "RetireFollower", request: "riffdb.v1.RetireFollowerRequest", request_fields: 3, response: "riffdb.v1.RetireFollowerResponse", response_fields: 2, request_bytes: 1048576, response_bytes: 4194304 },
     GeneratedPublicValidationMessage { tag: 60, operation: "FenceReplicationPrimary", request: "riffdb.v1.FenceReplicationPrimaryRequest", request_fields: 4, response: "riffdb.v1.FenceReplicationPrimaryResponse", response_fields: 2, request_bytes: 1048576, response_bytes: 4194304 },
-    GeneratedPublicValidationMessage { tag: 61, operation: "StreamChangelog", request: "riffdb.v1.StreamChangelogRequest", request_fields: 13, response: "riffdb.v1.StreamChangelogResponse", response_fields: 6, request_bytes: 1024, response_bytes: 33555456 },
+    GeneratedPublicValidationMessage { tag: 61, operation: "StreamChangelog", request: "riffdb.v1.ReplicationStreamRequest", request_fields: 2, response: "riffdb.v1.StreamChangelogResponse", response_fields: 6, request_bytes: 1024, response_bytes: 33555456 },
     GeneratedPublicValidationMessage { tag: 62, operation: "PromoteFollower", request: "riffdb.v1.PromoteFollowerRequest", request_fields: 6, response: "riffdb.v1.PromoteFollowerResponse", response_fields: 1, request_bytes: 1048576, response_bytes: 4194304 },
     GeneratedPublicValidationMessage { tag: 63, operation: "RecoverCommandOutcome", request: "riffdb.v1.ExecuteCommandRequest", request_fields: 4, response: "riffdb.v1.GetOutcomeResponse", response_fields: 2, request_bytes: 8388608, response_bytes: 4194304 },
     GeneratedPublicValidationMessage { tag: 64, operation: "AbandonSaga", request: "riffdb.v1.AbandonSagaRequest", request_fields: 3, response: "riffdb.v1.AbandonSagaResponse", response_fields: 2, request_bytes: 1048576, response_bytes: 4194304 },

@@ -3471,6 +3471,8 @@ messages
     5 observed_history_incarnation optional uint64
   riffdb.v1.ReplayEventsResponse fields=1
     1 page optional .riffdb.v1.EventPage
+  riffdb.v1.ReplicationAcknowledgement fields=1
+    1 acknowledged optional .riffdb.v1.ReplicationPosition
   riffdb.v1.ReplicationBootstrapAttachment fields=2
     1 manifest optional bytes
     2 acknowledged optional .riffdb.v1.ReplicationPosition
@@ -3514,6 +3516,9 @@ messages
     5 registered_followers optional uint32 proto3-optional oneof=_registered_followers
     6 application_lag_sequences optional uint64 proto3-optional oneof=_application_lag_sequences
     7 administration_lag_sequences optional uint64 proto3-optional oneof=_administration_lag_sequences
+  riffdb.v1.ReplicationStreamRequest fields=2
+    1 open optional .riffdb.v1.StreamChangelogRequest oneof=request
+    2 acknowledgement optional .riffdb.v1.ReplicationAcknowledgement oneof=request
   riffdb.v1.ResourceDescriptor fields=11
     1 active_contract optional .riffdb.v1.Unit oneof=resource
     2 contract_version optional .riffdb.v1.ContractVersionResource oneof=resource
@@ -4833,4 +4838,4 @@ services
     GetProjectionStatus .riffdb.v1.GetProjectionStatusRequest -> .riffdb.v1.GetProjectionStatusResponse (unary)
     WatchNamedQuery .riffdb.v1.WatchNamedQueryRequest -> .riffdb.v1.LiveQueryUpdate (server-streaming)
   riffdb.v1.ReplicationService
-    StreamChangelog .riffdb.v1.StreamChangelogRequest -> .riffdb.v1.StreamChangelogResponse (server-streaming)
+    StreamChangelog .riffdb.v1.ReplicationStreamRequest -> .riffdb.v1.StreamChangelogResponse (bidirectional-streaming)

@@ -6378,6 +6378,26 @@ pub struct StreamChangelogRequest {
     #[prost(message, optional, tag = "13")]
     pub fence_evidence: ::core::option::Option<ReplicationFenceEvidenceRequest>,
 }
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ReplicationAcknowledgement {
+    #[prost(message, optional, tag = "1")]
+    pub acknowledged: ::core::option::Option<ReplicationPosition>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ReplicationStreamRequest {
+    #[prost(oneof = "replication_stream_request::Request", tags = "1, 2")]
+    pub request: ::core::option::Option<replication_stream_request::Request>,
+}
+/// Nested message and enum types in `ReplicationStreamRequest`.
+pub mod replication_stream_request {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Request {
+        #[prost(message, tag = "1")]
+        Open(super::StreamChangelogRequest),
+        #[prost(message, tag = "2")]
+        Acknowledgement(super::ReplicationAcknowledgement),
+    }
+}
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ReplicationSourceHead {
     #[prost(uint64, tag = "1")]

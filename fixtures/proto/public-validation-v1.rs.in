@@ -10440,6 +10440,33 @@ fn validate_replication_fence_evidence(evidence: &v1::ReplicationFenceEvidence) 
 }
 
 impl_public_message!(v1::StreamChangelogRequest, 1024, 14, &[], &[&[7, 10, 11, 13]], preflight_replication_request, validate_stream_changelog_request);
+
+// ADR-0413: the bidirectional stream's request is an open or, later, one
+// acknowledgement, within the same 1,024-byte request ceiling.
+fn preflight_replication_acknowledgement(input: &[u8]) -> Result<(), PublicWireError> {
+    preflight_nested_message(input, 1, &[], &[], &[
+        NestedRule { field: 1, preflight: preflight_replication_position },
+    ], &[])
+}
+fn preflight_replication_open(input: &[u8]) -> Result<(), PublicWireError> {
+    preflight_root(input, 1024, 14, &[], &[&[7, 10, 11, 13]])?;
+    preflight_replication_request(input)
+}
+fn preflight_replication_stream_request(input: &[u8]) -> Result<(), PublicWireError> {
+    preflight_nested_message(input, 2, &[], &[&[1, 2]], &[
+        NestedRule { field: 1, preflight: preflight_replication_open },
+        NestedRule { field: 2, preflight: preflight_replication_acknowledgement },
+    ], &[])
+}
+fn validate_replication_stream_request(message: &v1::ReplicationStreamRequest) -> Result<(), PublicWireError> {
+    match message.request.as_ref().ok_or(PublicWireError::MissingRequiredField)? {
+        v1::replication_stream_request::Request::Open(open) => validate_stream_changelog_request(open),
+        v1::replication_stream_request::Request::Acknowledgement(acknowledgement) => validate_replication_position(
+            acknowledgement.acknowledged.as_ref().ok_or(PublicWireError::MissingRequiredField)?,
+        ),
+    }
+}
+impl_public_message!(v1::ReplicationStreamRequest, 1024, 2, &[], &[&[1, 2]], preflight_replication_stream_request, validate_replication_stream_request);
 impl_public_message!(v1::StreamChangelogResponse, MAX_REPLICATION_FRAME_WIRE_BYTES + 1024, 7, &[], &[&[1, 2, 3, 4, 6]], preflight_replication_response, validate_stream_changelog_response);
 
 impl_public_message!(
