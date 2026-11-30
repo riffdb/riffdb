@@ -42514,6 +42514,7 @@ work_packages:
     follow_ups: []
 - id: WP-1003
   name: Generated bindings emit every helper they use, build across a feature matrix, and share one UUID rule
+  status: done
   tier: surface
   depends_on: []
   objective: After acceptance of ADR-0411, move helpers used under more than one feature
@@ -42566,6 +42567,64 @@ work_packages:
     interface_safety: No generated binding fails to build for any feature combination, and no binding refuses or accepts an application uuid value another binding treats differently.
     scale: A few prelude functions per binding; nine small matrix applications compiled once per language.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-11-30'
+    requirements_satisfied: [GEN-004, GEN-005, DRV-007, DRV-008]
+    evidence: >-
+      RED on main: ./scripts/check-generated-binding-matrix over the nine
+      fixtures/generated-binding-matrix applications failed with Go "undefined: requiredU64"
+      and "undefined: requiredString" in vector_inspection/generated/go/client.go, 340 Rust
+      dead_code and unused-import errors under #![deny(warnings)] (prelude fns in every row,
+      entity codecs, reactive imports), and a Python mypy --strict error where every outcome of
+      a command is field-less. ./scripts/driver-conformance --all-languages --remote with the new
+      uuid corpus showed TypeScript refusing the nil, all-ones and variant-0 UUIDs on input and
+      query, Rust accepting uppercase command input, and Go reporting RDB-UNCERTAIN-0101 for
+      uppercase, braced and unhyphenated text. GREEN: the matrix check builds the Go, TypeScript
+      (tsc --strict), Python (mypy --strict) and Rust (cargo check, deny(warnings)) bindings of
+      all nine rows; its --self-test refuses an extra model flag, a missing sagas key, a missing
+      row and a planted non-building probe in each language; check-sdk-runtimes runs both.
+      driver-conformance --all-languages --remote passes, with the Rust, Go, TypeScript, Python
+      and Python-socket uuid cells equal to fixtures/driver/conformance-app/uuid-corpus-v1.json.
+      The TypeScript runtime suite (47 tests, including the variant-0 decode test) and the Go
+      runtime suite pass. ./scripts/check-generated passes (33 generators). ./scripts/acceptance
+      --wp WP-1003 passed 15 of 19 steps on its first run: nextest over riffdb-cli, riffdb-server
+      and riffdb-testkit-server ran 1518 tests with one failure,
+      history_oracle_accepts_a_clean_two_node_history, which passed alone on rerun;
+      check-shipped-binary-features and downstream-adapter-check failed and were fixed in later
+      commits (the matrix script's CLI build classified as not shipped; the announcement-readiness
+      todos application re-locked), and both now pass; check-named-artifacts fails only on
+      adr/0384 naming scripts/build-previous-binaries, which this package does not touch.
+      nextest over riffdb-query-module, riffdb-client-rust and riffdb-driver-host passes (396
+      tests) after regenerating fixtures/vector-exit/generated-client.rs. check-adr-obligations
+      passes (337 of 337 proven). Type checkers that ran: tsc 7.0.2 from a temporarily copied
+      clients/typescript/runtime/node_modules, and mypy 2.4.1 as a standalone executable
+      (python3 -m mypy is not installed).
+    decisions_taken:
+    - TypeScript compactPayload is emitted when any compact decoder that calls it (payload,
+      string, integer or timestamp) is emitted, rather than unconditionally, so generated clients
+      keep the documented noUnusedLocals guarantee in TYPESCRIPT-APPLICATIONS.md.
+    - Python _all checks the Found variant with isinstance instead of calling unwrap_found, and
+      command and reaction outcome maps carry a dict[str, type[...]] annotation; the second fixes
+      the mypy --strict error the matrix exposed.
+    - Rust entity codecs and reactive imports carry the same reasoned allowance as the prelude,
+      since the matrix showed them unused in some rows.
+    - Rust wire_uuid accepts only lowercase 8-4-4-4-12 text, and the Go runtime refuses
+      non-canonical uuid text before sending as invalid operation input, so all four languages
+      give the uuid corpus one invalid-input class. Go previously sent the text and the driver
+      host's frame validation produced an uncertain outcome.
+    - The conformance runners classify a local pre-send refusal (Go invalid operation input,
+      Python TypeError or InvalidInput, TypeScript invalid UUID input) and a server
+      RDB-INPUT-0101 alike as invalid_input.
+    - The binding-matrix application sources are committed with the check, not in the fixture
+      commit, because the check cannot run without them.
+    follow_ups:
+    - Generated TypeScript for reactive applications fails tsc --noUnusedLocals (createLiveStore,
+      applicationSseRelay imports); the matrix runs tsc --strict only. Not fixed here.
+    - riffdb-driverd closes the connection on a request frame that fails value validation (socket.rs read loop), so a client
+      without local validation sees an uncertain outcome rather than RDB-INPUT-0101.
+    - fixtures/vector-exit/generated-client.rs has no scripts/generate-* wrapper, so
+      check-generated does not regenerate or check it.
 - id: WP-1004
   name: Causal vector reads at the primary wait for the token, not the storage head
   tier: guarantee
