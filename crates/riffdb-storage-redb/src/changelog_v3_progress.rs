@@ -31,6 +31,30 @@ fn insert_top_acknowledged(
     }
 }
 
+/// Whether `hold`'s position is an acknowledgement a release, the
+/// voter-removal barrier or a cutover count may rank (ADR-0410 Amendment 2).
+/// A registration places its hold for retention: awaiting bootstrap it sits
+/// at the tail it found, and a control-plane registration of a `Fork`
+/// designee sits at the anchor, where the member has acknowledged nothing to
+/// this primary. Neither counts until the member acknowledges a position past
+/// the anchor under the lineage's current epoch, as Raft resets `matchIndex`
+/// on election and counts only replies of the new term. The hold still pins
+/// retention and its follower is still counted as registered.
+fn acknowledges(
+    state: riffdb_storage_api::ReplicationSourceHoldStateV1,
+    hold: riffdb_storage_api::ReplicationSourceHoldV1,
+    history: ChangelogHistoryStateV3,
+) -> bool {
+    let awaiting = matches!(
+        state,
+        riffdb_storage_api::ReplicationSourceHoldStateV1::Registered(policy)
+            if policy.phase() == riffdb_storage_api::FollowerRegistrationPhaseV1::AwaitingBootstrap
+    );
+    !awaiting
+        && hold.fence() != history.anchor()
+        && hold.lineage().leadership_epoch() == history.lineage().leadership_epoch()
+}
+
 /// One acknowledgement a primary process counted in memory: the hold, the
 /// source lineage (and so the leadership epoch) it was received under, and
 /// the point (`ADR-0413` Amendment 1 decision 1).
@@ -222,14 +246,20 @@ pub(crate) fn observe_counting(
         }
         if counted {
             count = count.checked_add(1).ok_or_else(limit)?;
+            // An in-memory point was received under the current lineage and
+            // epoch; it ranks once past the anchor (ADR-0410 Amendment 2). A
+            // persisted hold ranks only under `acknowledges`.
+            let memory = memory.filter(|point| *point != history.anchor());
             if let Some(point) = memory {
                 insert_top_acknowledged(&mut counted_in_memory, point);
             }
-            let acknowledged = match counting {
-                Counting::InMemoryElsePersisted(_) => memory.unwrap_or(hold.fence()),
-                Counting::Persisted | Counting::InMemory(_) => hold.fence(),
+            let (acknowledged, ranks) = match (counting, memory) {
+                (Counting::InMemoryElsePersisted(_), Some(point)) => (point, true),
+                _ => (hold.fence(), acknowledges(state, hold, history)),
             };
-            insert_top_acknowledged(&mut top_acknowledged, acknowledged);
+            if ranks {
+                insert_top_acknowledged(&mut top_acknowledged, acknowledged);
+            }
             if oldest.is_none_or(|point| acknowledged.sequence() < point.sequence()) {
                 oldest = Some(acknowledged);
             } else if oldest.is_some_and(|point| {

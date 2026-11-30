@@ -797,6 +797,76 @@ fn control_registration_is_authorized_atomic_and_idempotent_by_hold_id() {
     .unwrap();
 }
 
+/// ADR-0410 Amendment 2: a control-plane registration places its hold at the
+/// anchor, or at the tail awaiting bootstrap, for retention only. Neither
+/// counts as an acknowledgement in the source progress a release, the
+/// voter-removal barrier or a cutover count reads, until the member
+/// acknowledges a position past the anchor under the store's epoch.
+// req: CPC-012, REP-006
+#[test]
+fn a_control_registration_counts_as_no_acknowledgement_until_the_member_acknowledges() {
+    use riffdb_storage_api::{
+        ControlRegistrationOutcomeV1 as Outcome, ControlRegistrationPlacementV1 as Placement,
+        ControlRegistrationPort as _,
+    };
+    let (_scope, ports, _) = fixture();
+    let at = Timestamp::new(40, 0).unwrap();
+    let mut registered = Vec::new();
+    for (hold, placement) in [(0x51, Placement::Anchor), (0x52, Placement::Bootstrap)] {
+        let Outcome::Registered(record) = ports
+            .register_control_member(control_request(hold, placement), at, &mut |_| true)
+            .unwrap()
+        else {
+            panic!("registered");
+        };
+        registered.push(record.after().hold());
+    }
+    let progress = |ports: &RedbOperationalPorts| {
+        ports
+            .published_changelog_snapshot_v3()
+            .unwrap()
+            .replication_source_progress_v3()
+            .unwrap()
+    };
+    let observed = progress(&ports);
+    // Both pin retention ...
+    assert_eq!(observed.follower_count(), 2);
+    assert_eq!(observed.oldest_acknowledged(), Some(history(&ports).anchor()));
+    // ... and neither is an acknowledgement.
+    assert_eq!(
+        observed.kth_follower_acknowledged(std::num::NonZeroU32::MIN),
+        None,
+        "a registration at the anchor or awaiting bootstrap acknowledges nothing"
+    );
+
+    // The anchored member acknowledges the tail under the store's epoch: it
+    // counts there, and only it does.
+    let tail = history(&ports).tail();
+    let anchored = registered[0];
+    let acknowledged = riffdb_storage_api::ReplicationSourceHoldV1::new(
+        anchored.id(),
+        anchored.kind(),
+        anchored.lineage(),
+        tail,
+    );
+    assert!(
+        ports
+            .replication_source_control()
+            .advance_acknowledgement(acknowledged)
+            .unwrap()
+    );
+    let observed = progress(&ports);
+    assert_eq!(observed.follower_count(), 2);
+    assert_eq!(
+        observed.kth_follower_acknowledged(std::num::NonZeroU32::MIN),
+        Some(tail)
+    );
+    assert_eq!(
+        observed.kth_follower_acknowledged(std::num::NonZeroU32::new(2).unwrap()),
+        None
+    );
+}
+
 /// A control-plane registration never revives a retired registration of
 /// the same hold id: it is refused as a conflict and writes nothing.
 // req: CPC-012

@@ -397,24 +397,6 @@ pub(super) async fn released_on(
     }
 }
 
-/// The retry on node `id` of `probe`, which `acknowledged` released under
-/// the deposed primary: the designee registered every member with its hold
-/// at the anchor, which holds the quorum-acknowledged write (ADR-0410
-/// decision 4), so the retry replays that outcome, released.
-pub(super) async fn replayed_on(
-    voters: &Voters,
-    id: u64,
-    probe: u8,
-    acknowledged: &riffdb_client_rust::TypedCommandResult<
-        riffdb_ticketdesk::CreateOrganizationOutcome,
-    >,
-    deadline: Instant,
-) {
-    let replayed = released_on(voters, id, probe, deadline).await;
-    assert!(replayed.replayed, "probe {probe:02x} replays its outcome");
-    assert_eq!(replayed.commit_sequence, acknowledged.commit_sequence);
-}
-
 /// One write of `probe` on node `id`, admitted but never released: the
 /// designation's policy counts K follower acknowledgements at its epoch
 /// (ADR-0387 annex 4.8, ADR-0408 decision 4), and no survivor re-attaches to
@@ -691,11 +673,12 @@ async fn a_fork_designee_promotes_after_its_primary_dies() {
 
     let (designee, _) = await_designee(&voters, None, deadline);
     let other = 5 - designee;
-    // The earlier write's retry replays its released outcome; a new write
-    // is admitted at the designated epoch but not released: the
-    // designation's quorum:1 policy needs a follower acknowledgement, and
-    // re-attachment is WP-984's.
-    replayed_on(&voters, designee, 0x72, &acknowledged, deadline).await;
+    // The earlier write's retry and a new write are admitted at the
+    // designated epoch but not released: the designation's quorum:1 policy
+    // needs a follower acknowledgement under the new epoch, and a member
+    // registered at the anchor has acknowledged nothing (ADR-0410
+    // Amendment 2) until it re-attaches.
+    unreleased_on(&voters, designee, 0x72, deadline).await;
     unreleased_on(&voters, designee, 0x73, deadline).await;
 
     // An operator promotion on the other survivor is refused before drain.
@@ -800,8 +783,9 @@ async fn a_designee_killed_at(edge: &str) {
     voters.start(designee, &[]);
     let (completed, _) = await_designee(&voters, None, deadline);
     assert_eq!(completed, designee, "the same survivor completes");
-    // The retry replays the quorum-acknowledged outcome.
-    replayed_on(&voters, designee, 0x74, &acknowledged, deadline).await;
+    // The retry is admitted but not released: no member has acknowledged
+    // it under the new epoch (ADR-0410 Amendment 2).
+    unreleased_on(&voters, designee, 0x74, deadline).await;
     voters.stop(5 - designee);
     voters.stop(designee);
     assert_promoted_once(&voters, designee);
@@ -853,7 +837,7 @@ async fn two_of_three_voters_designate_a_new_primary_after_the_primary_dies() {
     assert!(!acknowledged.replayed);
     voters.kill(1);
     let (designee, _) = await_designee(&voters, None, deadline);
-    replayed_on(&voters, designee, 0x72, &acknowledged, deadline).await;
+    unreleased_on(&voters, designee, 0x72, deadline).await;
 
     // The deposed primary restarts over its store at its old epoch.
     let deposed = voters.fixture.database(name(1));

@@ -9,7 +9,7 @@
 
 use super::failover::{
     Seen, Voters, application_head, assert_promoted_once, await_designee, name, released_on,
-    replayed_on, retained_receipts, seen, unreleased_on,
+    retained_receipts, seen, unreleased_on,
 };
 use super::*;
 
@@ -431,7 +431,7 @@ async fn a_designee_completed_by_restart_recovery_restarts_as_the_primary() {
     voters.start(designee, &[]);
     let (completed, _) = await_designee(&voters, None, deadline);
     assert_eq!(completed, designee);
-    replayed_on(&voters, designee, 0x74, &acknowledged, deadline).await;
+    unreleased_on(&voters, designee, 0x74, deadline).await;
     voters.stop(designee);
 
     let recorded = records_primary(&role_state).expect("restart recovery records the role");
@@ -447,7 +447,7 @@ async fn a_designee_completed_by_restart_recovery_restarts_as_the_primary() {
     // the primary of the promoted store.
     voters.start(designee, &[]);
     expect_line(voters.node(designee), "riffdbd-ready-v1\t", deadline);
-    replayed_on(&voters, designee, 0x74, &acknowledged, deadline).await;
+    unreleased_on(&voters, designee, 0x74, deadline).await;
     // The restarted primary admits a write.
     unreleased_on(&voters, designee, 0x75, deadline).await;
     voters.stop(5 - designee);

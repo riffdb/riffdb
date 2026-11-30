@@ -64,16 +64,22 @@ impl ReplicationSourceProgressV3 {
     }
     /// Records the highest acknowledged active follower frontiers in descending
     /// sequence order (`top_acknowledged[0]` is the highest follower frontier).
+    /// Only acknowledgements are ranked: a registered follower that has not
+    /// acknowledged under the current epoch (ADR-0410 Amendment 2) has no
+    /// entry, so the present entries are a prefix of at most the follower
+    /// count.
     pub fn with_top_acknowledged(
         mut self,
         top_acknowledged: [Option<ChangelogHistoryPointV3>; MAX_QUORUM_ACK_FOLLOWERS_V1],
     ) -> Result<Self, ChangelogV3Error> {
         let expected_present = (self.follower_count as usize).min(MAX_QUORUM_ACK_FOLLOWERS_V1);
         let mut prev_seq = None;
+        let mut ended = false;
         for (idx, item) in top_acknowledged.iter().enumerate() {
-            if idx < expected_present {
+            if idx < expected_present && !ended {
                 let Some(point) = *item else {
-                    return Err(ChangelogV3Error::InvalidEncoding);
+                    ended = true;
+                    continue;
                 };
                 if point.sequence() < self.history.minimum_resume().sequence() {
                     return Err(ChangelogV3Error::PredecessorMismatch);
