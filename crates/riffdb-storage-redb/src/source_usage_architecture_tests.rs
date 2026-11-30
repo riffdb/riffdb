@@ -765,9 +765,12 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // a direct write may seal its receipt and abort, restoring the
         // journal checkpoint; it opens no table and commits nothing.
         // Renewed for WP-983: store.rs re-exports
-        // the retained epoch-step reader; no table recipe changed.
+        // the retained epoch-step reader; no table recipe changed. Renewed
+        // for WP-958 (ADR-0380 decision 5): the reversible cutover seal flag
+        // refuses the existing write sites beside `write_fenced`; no table
+        // recipe changed.
         "store.rs",
-        "f78df35750eb53e1f4af6e46b1178476b1318b28afad91c512f3d52d1cce3a5e",
+        "4a2077f405be0953a2ea1d082c69ba1f6301e6fefec1ad668e78f5271b5e6a1b",
     ),
     (
         // Renewed for WP-978 (ADR-0399): `SourceCreation::LegacyFixture`,
