@@ -1,11 +1,11 @@
 ---
 adr: "0411"
 title: Generated Bindings Emit Every Helper They Use and Share One UUID Rule
-status: proposed
+status: accepted
 tier: surface
 date: 2026-11-30
-accepted: null
-acceptance: null
+accepted: 2026-11-30
+acceptance: 'maintainer, in session, 2026-11-30: exact text accepted as it stands at 985a42dfd'
 requires: [ADR-0409, ADR-0018, ADR-0022]
 amends: []
 supersedes: []
