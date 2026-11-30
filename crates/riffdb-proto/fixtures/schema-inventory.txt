@@ -2586,8 +2586,7 @@ messages
     2 operation optional .riffdb.v1.ContractMigrationOperation
   riffdb.v1.ClusterInitialization fields=1
     1 policy optional .riffdb.v1.ClusterPolicy
-  riffdb.v1.ClusterLearner fields=3
-    1 node_id optional uint64
+  riffdb.v1.ClusterLearner fields=2
     2 endpoint optional string
     3 tls_identity optional string
   riffdb.v1.ClusterMember fields=5
