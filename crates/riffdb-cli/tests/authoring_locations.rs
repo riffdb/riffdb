@@ -616,3 +616,49 @@ fn unsupported_invariant_function_call_explains_construct_at_span_and_offers_val
         );
     }
 }
+
+// A bare default source path (`riffdb.application.json`, no `./`) has an empty
+// parent directory. Syncing the manifest must still publish the manifest, the
+// lock and the generated bindings, exactly as `./riffdb.application.json` does.
+// req: DX-005
+#[test]
+fn lock_write_sync_manifest_with_the_default_bare_source_path_publishes_everything() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let app = dir.path().join("app");
+    let created = run(dir.path(), &["new", "checkout", "--directory", "app"]);
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let query = std::fs::read_to_string(app.join("riffdb/queries/item_page.riffq"))
+        .unwrap()
+        .replace("ItemPage", "ItemLookup");
+    std::fs::write(app.join("riffdb/queries/item_lookup.riffq"), query).unwrap();
+    let lock_before = std::fs::read(app.join("riffdb.application.lock.json")).unwrap();
+
+    let locked = run(&app, &["application", "lock", "--write", "--sync-manifest"]);
+    assert!(
+        locked.status.success(),
+        "lock --write --sync-manifest with the default source must succeed: {}",
+        String::from_utf8_lossy(&locked.stderr)
+    );
+
+    let manifest = std::fs::read_to_string(app.join("riffdb.application.json")).unwrap();
+    assert!(
+        manifest.contains("riffdb/queries/item_lookup.riffq"),
+        "the discovered query must be added to the manifest: {manifest}"
+    );
+    let lock_after = std::fs::read(app.join("riffdb.application.lock.json")).unwrap();
+    assert_ne!(lock_before, lock_after, "the lock must be republished");
+    assert!(
+        String::from_utf8_lossy(&lock_after).contains("ItemLookup"),
+        "the republished lock must contain the discovered query"
+    );
+    let exact_check = run(&app, &["application", "check"]);
+    assert!(
+        exact_check.status.success(),
+        "manifest, lock and generated bindings must be exact after the sync: {}",
+        String::from_utf8_lossy(&exact_check.stderr)
+    );
+}

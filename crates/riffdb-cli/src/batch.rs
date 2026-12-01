@@ -678,9 +678,15 @@ fn persist_checkpoint(path: Option<&Path>, checkpoint: &mut Checkpoint) -> Resul
     };
     checkpoint.checksum_sha256 = checkpoint_checksum(checkpoint)?;
     let bytes = serde_json::to_vec(checkpoint).map_err(|_| BatchError::CheckpointWriteFailed)?;
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty());
+    // A bare file name has an empty parent: the current directory, which must
+    // still be synced after the rename.
+    let parent = path.parent().map(|parent| {
+        if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        }
+    });
     if let Some(parent) = parent {
         fs::create_dir_all(parent).map_err(|_| BatchError::CheckpointWriteFailed)?;
     }

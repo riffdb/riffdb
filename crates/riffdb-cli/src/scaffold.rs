@@ -4635,8 +4635,22 @@ fn atomic_write_workspace(root: &Path, relative: &str, bytes: &[u8]) -> Result<(
 }
 
 fn atomic_write_absolute(path: &Path, bytes: &[u8]) -> Result<(), ScaffoldError> {
-    let parent = path.parent().ok_or(ScaffoldError::UnsafePath)?;
+    // A bare file name (the default `riffdb.application.json`) has an empty
+    // parent, which names the current directory but cannot be opened.
+    let parent = path
+        .parent()
+        .ok_or(ScaffoldError::UnsafePath)
+        .map(|parent| {
+            if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            }
+        })?;
     fs::create_dir_all(parent)?;
+    // Open the directory before anything changes, so a directory that cannot
+    // be synced refuses the write instead of failing after the rename.
+    let directory = fs::File::open(parent)?;
     if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
         return Err(filesystem_diagnostic(
             path,
@@ -4678,7 +4692,7 @@ fn atomic_write_absolute(path: &Path, bytes: &[u8]) -> Result<(), ScaffoldError>
         file.sync_all()?;
         drop(file);
         fs::rename(&temporary_path, path)?;
-        fs::File::open(parent)?.sync_all()?;
+        directory.sync_all()?;
         Ok::<(), io::Error>(())
     })();
     if result.is_err() {
