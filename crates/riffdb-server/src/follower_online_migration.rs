@@ -814,7 +814,10 @@ impl FollowerOnlineMigrationTracker {
             let tail_bytes = tail_frame.encode().map_err(|_| corrupt())?;
             covered = new_applier.apply_frame(&tail_bytes)?;
         }
-        if new_applier.acknowledge_durable_position()? != covered {
+        // ADR-0415 decision 3: the stage's cutover commit, or the tail
+        // frame's apply, recorded the acknowledged point with the applied
+        // one; the swap writes no further transaction.
+        if new_applier.recorded_acknowledgement()? != Some(covered) {
             return Err(corrupt());
         }
         Ok(FollowerMigrationApplyOutcome::Applied {

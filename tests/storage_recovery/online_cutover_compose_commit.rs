@@ -1114,6 +1114,9 @@ fn a_committed_follower_marker_survives_publication_and_the_startup_sweeps() {
         .expect("discard the stage");
     let reopened = open_follower_applier(&layout.follower);
     assert_eq!(reopened.durable_history().unwrap().tail(), reached);
+    // The cutover commit recorded the acknowledged point with the applied
+    // one, so the swap needs no second transaction (ADR-0415 decision 3).
+    assert_eq!(reopened.recorded_acknowledgement().unwrap(), Some(reached));
     drop(reopened);
     assert_eq!(
         read_follower_prepared_marker(&layout.follower, harness_operation()).unwrap(),

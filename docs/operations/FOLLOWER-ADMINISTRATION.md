@@ -174,15 +174,18 @@ quorum is back.
 - **How followers apply:** A follower makes the frames it receives durable
   in batches. After it receives a frame, it also takes the frames its
   connection has already delivered, never waiting for more, up to 32 frames
-  whose total size and transitions fit the limits of one frame. It checks
+  whose total size and transitions fit the limits of one frame, and never
+  more than bring the frames awaiting acknowledgement to 32. It checks
   every frame in order and makes the batch durable in one storage
   transaction, which also records the follower's local acknowledged
   position, so a batch costs one flush. If any frame fails a check, nothing
   of the batch is applied, and the follower resumes from its durable
   position on a new stream. A frame that carries an online-migration
   prepare, abort or cutover, a leadership-epoch step, the first frame after
-  a new attachment, and a frame of a different leadership epoch are each
-  applied on their own. A frame that the follower's persisted vote refuses
+  a new attachment, and the first frame of a different leadership epoch are
+  each applied on their own; a frame repeating the durable position is
+  refused. An online-migration cutover records the acknowledged position in
+  its own commit. A frame that the follower's persisted vote refuses
   ends the batch: the frames before it are made durable first. Readers,
   causal reads and acknowledgements see a batch only once all of it is
   durable. With no backlog every frame is a batch of one; under backlog the
@@ -191,7 +194,8 @@ quorum is back.
 - **How followers acknowledge:** A follower acknowledges on the
   replication stream it already has open. After it makes a frame durable, it
   acknowledges the latest durable point once 32 frames are waiting (a batch
-  counts as its frames) or the stream has been quiet for 20 ms, whatever the
+  counts as its frames, so no acknowledgement covers more than 32) or the
+  stream has been quiet for 20 ms, whatever the
   frame holds: application
   writes, administrative audit only, or the primary's own hold receipts. It
   does not reopen the stream to acknowledge, so one stream establishment (one

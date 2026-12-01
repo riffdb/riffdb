@@ -357,6 +357,7 @@ impl ReplicationSourcePort for PublishedReplicationSource {
             Ok(Box::new(PublishedFrames {
                 publications,
                 cursor: Some(cursor),
+                read: None,
                 pending: FrameBatch::default(),
                 expires,
                 idle_limit: IDLE_LIMIT,
@@ -411,7 +412,12 @@ impl ReplicationItemSource for FenceItems {
 
 struct PublishedFrames {
     publications: ReplicationPublishedSnapshots,
+    /// The cursor, absent only while `read` holds it.
     cursor: Option<ChangelogFrameCursorV3>,
+    /// A bounded storage read in flight, holding the cursor. It is kept
+    /// across a dropped `next_item` poll, so the next poll resumes it and no
+    /// frame is lost or reordered (the trait's cancel-safety contract).
+    read: Option<tokio::task::JoinHandle<(ChangelogFrameCursorV3, CursorRead)>>,
     pending: FrameBatch,
     expires: tokio::time::Instant,
     idle_limit: Duration,
@@ -496,6 +502,54 @@ impl riffdb_service::ReplicationAcknowledgementSink for PublishedAcknowledgement
     }
 }
 
+/// The outcome of one bounded read on a stream's cursor.
+enum CursorRead {
+    /// The cursor moved to a newer published snapshot.
+    Advanced(Result<(), riffdb_errors::ReplicationStreamErrorV3>),
+    /// The next prefetched frames after the cursor.
+    Frames(Result<FrameBatch, riffdb_errors::ReplicationStreamErrorV3>),
+}
+
+impl PublishedFrames {
+    /// Starts one bounded read that takes the cursor and returns it with the
+    /// outcome. The read is not awaited here.
+    fn start_read(
+        &mut self,
+        read: impl FnOnce(&mut ChangelogFrameCursorV3) -> CursorRead + Send + 'static,
+    ) -> Result<(), ReplicationFailure> {
+        let mut cursor = self.cursor.take().ok_or(ReplicationFailure::Unavailable)?;
+        let permit = Arc::clone(&self.permit);
+        self.read = Some(tokio::task::spawn_blocking(move || {
+            let outcome = read(&mut cursor);
+            // Cancellation of the async waiter cannot free capacity while this
+            // non-cancellable bounded storage read still runs.
+            drop(permit);
+            (cursor, outcome)
+        }));
+        Ok(())
+    }
+
+    /// Awaits the read in flight, if any, and puts its cursor back.
+    /// Cancel-safe: dropped while waiting, the read stays in place.
+    async fn finish_read(&mut self) -> Result<Option<CursorRead>, ReplicationFailure> {
+        let Some(read) = self.read.as_mut() else {
+            return Ok(None);
+        };
+        let joined = read.await;
+        self.read = None;
+        let (cursor, outcome) = joined.map_err(|_| ReplicationFailure::Unavailable)?;
+        self.cursor = Some(cursor);
+        Ok(Some(outcome))
+    }
+
+    fn advance(
+        &mut self,
+        pin: Arc<dyn riffdb_storage_api::PublishedDurableSnapshot>,
+    ) -> Result<(), ReplicationFailure> {
+        self.start_read(move |cursor| CursorRead::Advanced(cursor.advance_snapshot(pin.as_ref())))
+    }
+}
+
 impl ReplicationItemSource for PublishedFrames {
     fn take_acknowledgements(
         &mut self,
@@ -506,12 +560,61 @@ impl ReplicationItemSource for PublishedFrames {
     }
 
     fn next_item(&mut self) -> ReplicationFuture<'_, Option<riffdb_service::ReplicationItem>> {
+        // Cancel-safe: every await is either the stored read, which a
+        // dropped poll leaves in place for the next, or a publication wait
+        // that consumes nothing.
         Box::pin(async move {
             loop {
                 if let Some(held) = self.held_notice() {
                     return Ok(Some(riffdb_service::ReplicationItem::CutoverHeld(held)));
                 }
-                if self.held_sent || tokio::time::Instant::now() >= self.expires {
+                if self.held_sent {
+                    return Ok(None);
+                }
+                match self.finish_read().await? {
+                    Some(CursorRead::Advanced(result)) => {
+                        result.map_err(ReplicationFailure::Source)?;
+                    }
+                    Some(CursorRead::Frames(batch)) => {
+                        self.pending = batch.map_err(ReplicationFailure::Source)?;
+                        if let Some(frame) = self.pending.frames.pop_front() {
+                            return Ok(Some(riffdb_service::ReplicationItem::Frame(frame)));
+                        }
+                        if let Some(error) = self.pending.failure {
+                            return Err(ReplicationFailure::Source(error));
+                        }
+                        let deadline = self
+                            .expires
+                            .min(tokio::time::Instant::now() + self.idle_limit);
+                        let held = self.held.as_mut();
+                        let publications = &mut self.publications;
+                        let changed = async move {
+                            match held {
+                                Some(held) => tokio::select! {
+                                    pin = publications.changed() => Ok(pin),
+                                    notice = held.changed() => Err(notice.is_err()),
+                                },
+                                None => Ok(publications.changed().await),
+                            }
+                        };
+                        let pin = match tokio::time::timeout_at(deadline, changed).await {
+                            // The held notice changed: the loop sends it.
+                            Ok(Err(false)) => continue,
+                            // The notice channel closed with its graph: stop
+                            // watching.
+                            Ok(Err(true)) => {
+                                self.held = None;
+                                continue;
+                            }
+                            Ok(Ok(result)) => result.map_err(ReplicationFailure::Source)?,
+                            Err(_) => return Ok(None),
+                        };
+                        self.advance(pin)?;
+                        continue;
+                    }
+                    None => {}
+                }
+                if tokio::time::Instant::now() >= self.expires {
                     return Ok(None);
                 }
                 let newer = self
@@ -522,16 +625,8 @@ impl ReplicationItemSource for PublishedFrames {
                     // Revalidate changed publication authority before releasing
                     // buffered bytes; an unavailable/changed lineage cannot be
                     // hidden behind the prefetch queue.
-                    let mut cursor = self.cursor.take().ok_or(ReplicationFailure::Unavailable)?;
-                    self.cursor = Some(
-                        bounded_read(Arc::clone(&self.permit), move || {
-                            cursor.advance_snapshot(pin.as_ref())?;
-                            Ok(cursor)
-                        })
-                        .await
-                        .map_err(|_| ReplicationFailure::Unavailable)?
-                        .map_err(ReplicationFailure::Source)?,
-                    );
+                    self.advance(pin)?;
+                    continue;
                 }
                 if let Some(frame) = self.pending.frames.pop_front() {
                     return Ok(Some(riffdb_service::ReplicationItem::Frame(frame)));
@@ -539,9 +634,8 @@ impl ReplicationItemSource for PublishedFrames {
                 if let Some(error) = self.pending.failure {
                     return Err(ReplicationFailure::Source(error));
                 }
-                let mut cursor = self.cursor.take().ok_or(ReplicationFailure::Unavailable)?;
-                let (returned, batch) = bounded_read(Arc::clone(&self.permit), move || {
-                    let result = (|| {
+                self.start_read(|cursor| {
+                    CursorRead::Frames((|| {
                         let head = cursor.published_head()?;
                         let observation = riffdb_service::ReplicationSourceHead::new(
                             head.sequence().get(),
@@ -558,54 +652,8 @@ impl ReplicationItemSource for PublishedFrames {
                                 })
                             })
                         }))
-                    })();
-                    (cursor, result)
-                })
-                .await
-                .map_err(|_| ReplicationFailure::Unavailable)?;
-                self.cursor = Some(returned);
-                self.pending = batch.map_err(ReplicationFailure::Source)?;
-                if let Some(frame) = self.pending.frames.pop_front() {
-                    return Ok(Some(riffdb_service::ReplicationItem::Frame(frame)));
-                }
-                if let Some(error) = self.pending.failure {
-                    return Err(ReplicationFailure::Source(error));
-                }
-                let deadline = self
-                    .expires
-                    .min(tokio::time::Instant::now() + self.idle_limit);
-                let held = self.held.as_mut();
-                let publications = &mut self.publications;
-                let changed = async move {
-                    match held {
-                        Some(held) => tokio::select! {
-                            pin = publications.changed() => Ok(pin),
-                            notice = held.changed() => Err(notice.is_err()),
-                        },
-                        None => Ok(publications.changed().await),
-                    }
-                };
-                let pin = match tokio::time::timeout_at(deadline, changed).await {
-                    // The held notice changed: the loop sends it.
-                    Ok(Err(false)) => continue,
-                    // The notice channel closed with its graph: stop watching.
-                    Ok(Err(true)) => {
-                        self.held = None;
-                        continue;
-                    }
-                    Ok(Ok(result)) => result.map_err(ReplicationFailure::Source)?,
-                    Err(_) => return Ok(None),
-                };
-                let mut cursor = self.cursor.take().ok_or(ReplicationFailure::Unavailable)?;
-                self.cursor = Some(
-                    bounded_read(Arc::clone(&self.permit), move || {
-                        cursor.advance_snapshot(pin.as_ref())?;
-                        Ok(cursor)
-                    })
-                    .await
-                    .map_err(|_| ReplicationFailure::Unavailable)?
-                    .map_err(ReplicationFailure::Source)?,
-                );
+                    })())
+                })?;
             }
         })
     }

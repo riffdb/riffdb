@@ -155,9 +155,21 @@ async fn production_source_bootstrap_resumes_exact_pages_and_attaches_to_retaine
         .history()
         .tail();
     publisher.observe_published_snapshot_v3(Arc::clone(&source_pin));
-    for _ in 0..2 {
+    for round in 0..2 {
         let mut stream = source.open(attachment.clone()).await.unwrap();
-        let Some(ReplicationItem::Frame(bytes)) = stream.next_item().await.unwrap() else {
+        // The second round drops its first poll while the bounded read is in
+        // flight: the stream is cancel-safe, so the next poll returns the
+        // same next frame (ADR-0415 decision 1).
+        let dropped = if round == 1 {
+            futures_util::FutureExt::now_or_never(stream.next_item())
+        } else {
+            None
+        };
+        let item = match dropped {
+            Some(item) => item,
+            None => stream.next_item().await,
+        };
+        let Some(ReplicationItem::Frame(bytes)) = item.unwrap() else {
             panic!("retained successor")
         };
         let reported = bytes

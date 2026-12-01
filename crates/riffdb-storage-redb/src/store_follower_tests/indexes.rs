@@ -239,14 +239,36 @@ fn pending_frame(history: ChangelogHistoryStateV3) -> Vec<u8> {
     )
 }
 
+/// Two chained frames, the first adding a pending outbox intent.
+fn pending_batch(history: ChangelogHistoryStateV3) -> (Vec<u8>, Vec<u8>) {
+    let intent =
+        crate::codec::encode_outbox_intent_v1(&StoredOutboxIntentV1::new(event())).unwrap();
+    let mut chain = super::batch::Chain::new(history);
+    let first = chain.frame(vec![vec![
+        Mutation::put(
+            N::Outbox,
+            &crate::keys::encode_event_key(event().event_id()),
+            None,
+            intent.as_bytes(),
+        )
+        .unwrap(),
+    ]]);
+    (first, chain.frame(vec![vec![]]))
+}
+
 #[test]
 fn follower_index_process_child() {
     let Ok(path) = std::env::var("RIFFDB_FOLLOWER_INDEX_DATABASE") else {
         return;
     };
     let mut applier = indexed_applier(Path::new(&path));
-    let bytes = pending_frame(applier.durable_history().unwrap());
-    applier.apply_frame(&bytes).unwrap();
+    if std::env::var_os("RIFFDB_FOLLOWER_INDEX_BATCH").is_some() {
+        let (first, second) = pending_batch(applier.durable_history().unwrap());
+        applier.apply_batch(&[&first, &second]).unwrap();
+    } else {
+        let bytes = pending_frame(applier.durable_history().unwrap());
+        applier.apply_frame(&bytes).unwrap();
+    }
     panic!("requested follower index crash edge was not reached");
 }
 
@@ -278,5 +300,55 @@ fn follower_index_crashes_rebuild_only_the_durable_prefix_before_retry() {
             u64::from(!committed),
             "exact retry after {edge}"
         );
+    }
+}
+
+/// A batch that changes an index reaches every crash edge, including the
+/// index publication after its one commit, and reopens at the pre-batch
+/// point or with the whole batch durable (ADR-0415).
+// req: REP-002, REC-001
+#[test]
+fn follower_index_batch_crashes_reopen_before_or_after_the_whole_batch() {
+    for edge in [
+        "receipt",
+        "frame",
+        "roots",
+        "committed",
+        "indexes-published",
+    ] {
+        let scope = crate::test_path::ScopedDirectory::new("follower-index-batch-crash");
+        let path = scope.join("db.redb");
+        let history = fixture(&path);
+        let (first, second) = pending_batch(history);
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "store::follower_tests::indexes::follower_index_process_child",
+                "--nocapture",
+            ])
+            .env("RIFFDB_FOLLOWER_INDEX_DATABASE", &path)
+            .env("RIFFDB_FOLLOWER_INDEX_BATCH", "1")
+            .env("RIFFDB_FOLLOWER_APPLY_EDGE", edge)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(93), "edge {edge}");
+        let mut applier = indexed_applier(&path);
+        let committed = matches!(edge, "committed" | "indexes-published");
+        assert_membership(&applier, committed, committed, false);
+        if committed {
+            assert_eq!(
+                applier.durable_position().unwrap().sequence().get(),
+                history.tail().sequence().get() + 2,
+                "edge {edge}: the whole batch is durable"
+            );
+        } else {
+            assert_eq!(
+                applier.durable_position().unwrap(),
+                history.tail(),
+                "edge {edge}"
+            );
+            applier.apply_batch(&[&first, &second]).unwrap();
+            assert_membership(&applier, true, true, false);
+        }
     }
 }

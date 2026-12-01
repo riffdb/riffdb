@@ -118,10 +118,10 @@ async fn a_vote_refused_frame_ends_the_batch_with_the_frames_before_it_durable()
 }
 
 /// A frame whose header epoch differs from the batch's ends the batch and
-/// starts the next one.
+/// is applied alone; batching resumes after it (ADR-0415 decision 2).
 // req: REP-002
 #[tokio::test]
-async fn a_frame_of_another_header_epoch_ends_the_batch() {
+async fn a_frame_of_another_header_epoch_is_applied_alone() {
     let (fixture, build) = fixture().await;
     let mut peer = receipts(fixture.manifest, 6);
     peer.header_step_from = Some(3);
@@ -129,7 +129,7 @@ async fn a_frame_of_another_header_epoch_ends_the_batch() {
         .publish_and_follow(fixture.path.clone())
         .await
         .unwrap();
-    for through in [0, 2, 5] {
+    for through in [0, 2, 3, 5] {
         assert_eq!(
             receiver.advance(&peer).await.unwrap(),
             Some(Point::from_receipt(&peer.receipts[through]).unwrap()),
@@ -137,6 +137,127 @@ async fn a_frame_of_another_header_epoch_ends_the_batch() {
         );
     }
     receiver.close().await.unwrap();
+}
+
+/// Frames a batch split leaves behind keep their order: a receive that
+/// took five frames of 100 receipts each applies two (a third would pass
+/// one frame's receipt ceiling of 256) and leaves three, which the next
+/// receives apply in sequence on the same stream (ADR-0415 decision 2).
+// req: REP-002
+#[tokio::test]
+async fn frames_a_split_leaves_behind_are_applied_in_order_on_the_same_stream() {
+    let (fixture, build) = fixture().await;
+    let mut peer = receipts(fixture.manifest, 600);
+    peer.receipts_per_frame = 100;
+    let mut receiver = build
+        .publish_and_follow(fixture.path.clone())
+        .await
+        .unwrap();
+    // The claim frame alone, then frames 1 and 2 with 3 to 5 left behind,
+    // then 3 and 4 with 5 left behind, then 5.
+    for through in [99, 299, 499, 599] {
+        assert_eq!(
+            receiver.advance(&peer).await.unwrap(),
+            Some(Point::from_receipt(&peer.receipts[through]).unwrap()),
+            "the batch through receipt {through}"
+        );
+    }
+    assert_eq!(
+        peer.requests.lock().unwrap().len(),
+        1,
+        "one stream carried all"
+    );
+    receiver.close().await.unwrap();
+    let reopened = crate::startup::open_redb_follower_startup(&fixture.path, inputs()).unwrap();
+    assert_eq!(
+        reopened.applier.durable_position().unwrap(),
+        Point::from_receipt(&peer.receipts[599]).unwrap()
+    );
+}
+
+/// A stream that delivers the frame at `repeat` twice in a row.
+struct RepeatingPeer<'a> {
+    peer: &'a ReceiptPeer,
+    repeat: usize,
+}
+struct RepeatingStream {
+    inner: Box<dyn ReplicationItemSource>,
+    taken: usize,
+    repeat: usize,
+    again: Option<ReplicationItem>,
+}
+impl ReplicationItemSource for RepeatingStream {
+    fn take_acknowledgements(
+        &mut self,
+    ) -> Option<Box<dyn riffdb_service::ReplicationAcknowledgementSink>> {
+        self.inner.take_acknowledgements()
+    }
+
+    fn next_item(&mut self) -> ReplicationFuture<'_, Option<ReplicationItem>> {
+        Box::pin(async move {
+            if let Some(item) = self.again.take() {
+                return Ok(Some(item));
+            }
+            let item = self.inner.next_item().await?;
+            if self.taken == self.repeat {
+                self.again.clone_from(&item);
+            }
+            self.taken += 1;
+            Ok(item)
+        })
+    }
+}
+impl ReplicationSourcePort for RepeatingPeer<'_> {
+    fn open(
+        &self,
+        request: ReplicationRequest,
+    ) -> ReplicationFuture<'_, Box<dyn ReplicationItemSource>> {
+        Box::pin(async move {
+            Ok(Box::new(RepeatingStream {
+                inner: self.peer.open(request).await?,
+                taken: 0,
+                repeat: self.repeat,
+                again: None,
+            }) as Box<dyn ReplicationItemSource>)
+        })
+    }
+}
+
+/// A frame that repeats the applied point never joins a batch or advances
+/// the follower: received first it is refused before apply, and received
+/// inside a batch it fails the whole batch, with nothing of it durable.
+// req: REP-002
+#[tokio::test]
+async fn a_repeated_frame_is_never_applied_with_a_batch() {
+    for repeat in [0, 1] {
+        let (fixture, build) = fixture().await;
+        let peer = receipts(fixture.manifest, 4);
+        let repeating = RepeatingPeer {
+            peer: &peer,
+            repeat,
+        };
+        let mut receiver = build
+            .publish_and_follow(fixture.path.clone())
+            .await
+            .unwrap();
+        // The claim frame alone.
+        let first = Point::from_receipt(&peer.receipts[0]).unwrap();
+        assert_eq!(receiver.advance(&repeating).await.unwrap(), Some(first));
+        // Repeat 0: the claim frame again, first in the next receive.
+        // Repeat 1: frames 1, 1 again, 2 and 3 taken as one batch.
+        assert!(
+            receiver.advance(&repeating).await.is_err(),
+            "repeat {repeat}"
+        );
+        // The refusal released the applier; the store reopens untouched.
+        drop(receiver);
+        let reopened = crate::startup::open_redb_follower_startup(&fixture.path, inputs()).unwrap();
+        assert_eq!(
+            reopened.applier.durable_position().unwrap(),
+            first,
+            "repeat {repeat}"
+        );
+    }
 }
 
 /// Builds one frame of one receipt after a frontier of `(10, 10)`, advanced

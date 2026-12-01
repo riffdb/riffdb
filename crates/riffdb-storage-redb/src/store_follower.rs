@@ -801,6 +801,31 @@ impl RedbFollowerApplier {
         }
     }
 
+    /// The acknowledged point the follower state records, read without
+    /// writing. After every apply it is the applied point (ADR-0415
+    /// decision 3).
+    pub fn recorded_acknowledgement(
+        &self,
+    ) -> Result<Option<ChangelogHistoryPointV3>, StorageError> {
+        self.ensure_live()?;
+        let corrupt = || storage_error(StorageErrorKind::CorruptData);
+        let read = self
+            .shared
+            .database
+            .begin_read()
+            .map_err(transaction_error)?;
+        let meta = read.open_table(META).map_err(table_error)?;
+        let row = meta
+            .get(key(N::ReplicationFollowerState)?)
+            .map_err(precommit_storage_error)?
+            .ok_or_else(corrupt)?;
+        let state = *decode_replication_follower_state_v3(row.value())
+            .map_err(crate::error::codec_error)?
+            .value();
+        let (_, _, acknowledged) = state.attached_state().ok_or_else(corrupt)?;
+        Ok(acknowledged)
+    }
+
     /// Durably records the exact applied position before it may be offered as
     /// an acknowledgement. This is follower-local metadata only; it neither
     /// allocates a source receipt nor claims the source received the message.

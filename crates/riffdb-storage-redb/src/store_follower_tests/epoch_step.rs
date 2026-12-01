@@ -222,3 +222,68 @@ fn a_follower_refuses_a_promotion_or_restore_anchor_inside_a_frame() {
         );
     }
 }
+
+/// A frame chained after `prior` frame bytes.
+fn chained_after(
+    prior: &[u8],
+    before: ChangelogHistoryStateV3,
+    header_epoch: u64,
+    receipts: Vec<AuthoritativeTransactionV3>,
+) -> Vec<u8> {
+    ChangelogFrameV3::new(
+        ChangelogFrameBindingV3::new(
+            before.lineage().database_id(),
+            before.lineage().history_incarnation(),
+            header_epoch,
+            before.lineage().catalog_digest(),
+            *prior.last_chunk::<32>().unwrap(),
+        )
+        .unwrap(),
+        receipts,
+    )
+    .unwrap()
+    .encode()
+    .unwrap()
+}
+
+/// ADR-0415 decision 2: a frame with an epoch step is applied only as a
+/// batch of one. Inside a batch the applier refuses it with nothing
+/// written; alone it moves the lineage, and later frames batch again.
+// req: REP-002, CPC-027
+#[test]
+fn an_epoch_step_is_applied_only_as_a_batch_of_one() {
+    let scope = crate::test_path::ScopedDirectory::new("follower-epoch-step-batch");
+    let path = scope.join("db.redb");
+    let history = fixture(&path);
+    let base = history.lineage().leadership_epoch().get();
+    let (before_step, lagging) = ordinary(history);
+    let first = frame_at(history, base + 1, vec![before_step]);
+    let (stepped_receipt, stepped) = step(lagging, base + 1);
+    let stepping = chained_after(&first, lagging, base + 1, vec![stepped_receipt]);
+
+    let mut applier = isolated_applier(RedbFollowerStore::open(&path).unwrap());
+    assert_eq!(
+        applier
+            .apply_batch(&[&first, &stepping])
+            .unwrap_err()
+            .kind(),
+        StorageErrorKind::InvariantViolation
+    );
+    drop(applier);
+    let mut applier = isolated_applier(RedbFollowerStore::open(&path).unwrap());
+    assert_eq!(applier.durable_position().unwrap(), history.tail());
+    assert_eq!(applied_epoch(&applier), base);
+
+    applier.apply_batch(&[&first]).unwrap();
+    applier.apply_batch(&[&stepping]).unwrap();
+    assert_eq!(applied_epoch(&applier), base + 1);
+    let (one, after_one) = ordinary(stepped);
+    let (two, after_two) = ordinary(after_one);
+    let third = chained_after(&stepping, stepped, base + 1, vec![one]);
+    let fourth = chained_after(&third, after_one, base + 1, vec![two]);
+    assert_eq!(
+        applier.apply_batch(&[&third, &fourth]).unwrap(),
+        after_two.tail()
+    );
+    assert!(applier.durable_history().unwrap() == after_two);
+}

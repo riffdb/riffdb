@@ -182,8 +182,13 @@ pub trait ReplicationSourcePort: Send + Sync {
 /// blocking work retains its capacity until completion.
 pub trait ReplicationItemSource: Send {
     /// Returns one whole item, or the end of this bounded connection lifetime.
-    /// Dropping a pending call while it waits for the next item keeps the
-    /// stream; dropping it during a bounded read may end it as unavailable.
+    ///
+    /// A changelog frame stream (the `Tail`, `Follower` and `Attach`
+    /// phases) MUST be cancel-safe: dropping a pending call, at any await,
+    /// loses no item and reorders none, and the next call returns the next
+    /// item. A follower relies on it to take frames already delivered
+    /// without waiting (ADR-0415 decision 1). A bootstrap or fence-evidence
+    /// stream may instead end at a dropped call.
     fn next_item(&mut self) -> ReplicationFuture<'_, Option<ReplicationItem>>;
 
     /// Takes this stream's acknowledgement half (ADR-0413 decision 2). Only a

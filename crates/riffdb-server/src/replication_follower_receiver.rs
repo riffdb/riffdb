@@ -157,6 +157,9 @@ pub struct FollowerReceiver {
     /// stream since: a repeat is paced, so a source with no acknowledgement
     /// half cannot make the worker spin.
     reopened_promptly: bool,
+    /// The header epoch of the last frame applied: the first frame of
+    /// another header epoch is applied alone (ADR-0415 decision 2).
+    applied_header_epoch: Option<u64>,
     projection: Option<FollowerProjectionTail>,
     reads: reads::Publication,
     startup: Option<crate::startup::FollowerStartupEvidence>,
@@ -276,6 +279,7 @@ impl FollowerReceiver {
             attachment,
             reopen_to_acknowledge: false,
             reopened_promptly: false,
+            applied_header_epoch: None,
             projection: Some(FollowerProjectionTail::default()),
             reads: reads::Publication::new(),
         }
@@ -746,13 +750,26 @@ impl FollowerReceiver {
             release.await.map_err(|_| busy())?;
         }
         // ADR-0415 decision 1: frames the transport has already delivered
-        // join this one, never waiting for one. The first frame after an
-        // attachment claim is applied alone.
+        // join this one, never waiting for one, up to the frames one
+        // acknowledgement may still cover (REP-006). The first frame after
+        // an attachment claim, and the first of another header epoch, are
+        // applied alone (decision 2).
         let mut batch = vec![bytes];
-        let refused_epoch = if stream.claim_pending && self.attachment.is_some() {
+        let limit = RedbFollowerApplier::MAX_BATCH_FRAMES
+            .min(usize::from(REPORT_FRAMES.saturating_sub(stream.frames)));
+        let refused_epoch = if (stream.claim_pending && self.attachment.is_some())
+            || self.applied_header_epoch != frame_epoch
+        {
             None
         } else {
-            Self::gather_received(self.vote.clone(), &mut stream, &mut batch, frame_epoch).await
+            Self::gather_received(
+                self.vote.clone(),
+                &mut stream,
+                &mut batch,
+                frame_epoch,
+                limit,
+            )
+            .await
         };
         // A received batch gets its own bounded storage step, without
         // extending that connection's network lifetime.
@@ -893,6 +910,7 @@ impl FollowerReceiver {
             stream.claim_pending = false;
         }
         stream.applied(applied, frames);
+        self.applied_header_epoch = frame_epoch;
         if refused_epoch.is_none() && !swapped_generation && Instant::now() < stream.deadline {
             self.stream = Some(stream);
         }
@@ -912,8 +930,9 @@ impl FollowerReceiver {
 
     /// Takes, after `batch`'s first frame, the further frames `stream`'s
     /// transport has already delivered, never waiting for one: at most
-    /// [`RedbFollowerApplier::MAX_BATCH_FRAMES`] frames within one frame's
-    /// byte ceiling, all of the first frame's header `epoch`. An item that
+    /// `limit` frames in all (never above
+    /// [`RedbFollowerApplier::MAX_BATCH_FRAMES`]) within one frame's byte
+    /// ceiling, all of the first frame's header `epoch`. An item that
     /// cannot join, a frame of another epoch among them, waits in the
     /// stream's lookahead. Returns the epoch of a frame the vote refuses: it
     /// is dropped, and it ends the batch (ADR-0415 decisions 1 and 2).
@@ -922,9 +941,10 @@ impl FollowerReceiver {
         stream: &mut TailStream,
         batch: &mut Vec<riffdb_service::ReplicationFrame>,
         epoch: Option<u64>,
+        limit: usize,
     ) -> Option<Option<u64>> {
         let mut bytes = batch.iter().map(|frame| frame.len()).sum::<usize>();
-        while batch.len() < RedbFollowerApplier::MAX_BATCH_FRAMES {
+        while batch.len() < limit.min(RedbFollowerApplier::MAX_BATCH_FRAMES) {
             let item = match stream.lookahead.pop_front() {
                 Some(item) => item,
                 None => stream.source.next_item().now_or_never()?,

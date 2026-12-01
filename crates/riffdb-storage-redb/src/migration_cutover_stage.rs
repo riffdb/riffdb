@@ -403,15 +403,18 @@ impl RedbContractMigrationStage {
                     .map_err(stage_error)?;
                 successor
             }
-            (None, Some((lineage, _, acknowledged))) => {
+            (None, Some((lineage, _, _))) => {
                 let successor = history
                     .advance(cutover_receipt)
                     .map_err(|_| MigrationStageError::Integrity)?;
+                // ADR-0415 decision 3: the follower's acknowledged point is
+                // its applied point after the cutover commit, so the swap
+                // that publishes this stage writes no second transaction.
                 stage_follower_roots_in_write(
                     transaction.raw_write(),
                     successor,
                     lineage,
-                    acknowledged,
+                    Some(successor.tail()),
                 )?;
                 successor
             }
