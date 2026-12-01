@@ -88,10 +88,14 @@ before retrying.
 
 `member add --join-file <path>` also writes the membership it produced as a
 `riffdb.cluster-join/v1` file; `cluster status --join-file <path>` writes
-the current one. The file is public data: the cluster id and each member's
-node id, endpoint, TLS identity, registration hold and role. It grants
-nothing; a join is authorized by `member add` and the joiner's member
-certificate.
+the current one. The file is public data: the cluster id, each member's
+node id, endpoint, TLS identity, registration hold and role, and
+`designated_node_id`, the member designated when the file was written.
+`member add` runs on the designated primary, so its file names that node;
+`cluster status --join-file` names the applied designee, and is refused
+with `cluster_no_designee`, writing nothing, while no designation is
+applied. The file grants nothing; a join is authorized by `member add` and
+the joiner's member certificate.
 
 Copy the file to the new node and name it as `join_file` in its control
 plane (see [Control-Plane Configuration](CONTROL-PLANE-CONFIGURATION.md)).
@@ -200,6 +204,7 @@ The policy cannot change while a membership change is in progress.
 | `cluster_barrier_not_covered` | The proposed voters did not cover the barrier target in time. |
 | `cluster_invalid_policy` | The policy is malformed, such as quorum mode with a count of 0. |
 | `cluster_already_initialised` | `cluster init` on a node that already holds a control store. |
+| `cluster_no_designee` | `cluster status --join-file` while no primary is designated; retry once one is. |
 
 A change that runs out of time or loses its connection has an unknown
 outcome. Read `riffdb cluster status` before you retry it.

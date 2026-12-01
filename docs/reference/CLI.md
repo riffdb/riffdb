@@ -3994,7 +3994,7 @@ Options:
       --config <PATH>
 
       --join-file <PATH>
-          Also writes the membership as a `riffdb.cluster-join/v1` join file, which a joining node names as its `join_file`
+          Also writes the membership as a `riffdb.cluster-join/v1` join file, which a joining node names as its `join_file`, naming the designated primary; refused with `cluster_no_designee` when no designation is applied
       --endpoint <HTTP_OR_HTTPS_ENDPOINT>
 
       --database <DATABASE>
@@ -4756,7 +4756,7 @@ Options:
       --database <DATABASE>
 
       --join-file <PATH>
-          Also writes the membership as the `riffdb.cluster-join/v1` join file the new member starts from (its `join_file`)
+          Also writes the membership as the `riffdb.cluster-join/v1` join file the new member starts from (its `join_file`), naming this node as the designated primary
       --output <human|json|json-v2>
           [possible values: human, json, json-v2]
       --max-attempts <1..10>

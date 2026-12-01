@@ -248,6 +248,7 @@ async fn cluster_init_through_the_cli_forms_a_one_voter_cluster_the_restarted_no
 
     // Membership changes through the CLI, each refusal changing nothing.
     let learner = format!("https://127.0.0.1:{}", fixture.reserve_port().port());
+    let added_file = fixture.root().join("join-added.json");
     let added = cli
         .settled(
             &[
@@ -257,10 +258,25 @@ async fn cluster_init_through_the_cli_forms_a_one_voter_cluster_the_restarted_no
                 &learner,
                 "--tls-identity",
                 &identity(2),
+                "--join-file",
+                added_file.to_str().unwrap(),
             ],
             deadline,
         )
         .expect("member add");
+    // ADR-0414 Amendment 1: `member add` runs on the designated primary and
+    // its join file names it; `cluster status --join-file` names the
+    // applied designee.
+    let status_file = fixture.root().join("join-status.json");
+    cli.run(&["status", "--join-file", status_file.to_str().unwrap()])
+        .expect("cluster status --join-file");
+    for file in [&added_file, &status_file] {
+        let document: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        assert_eq!(
+            document["designated_node_id"], 1,
+            "the join file names the designated primary: {document}"
+        );
+    }
     // ADR-0414 decision 1: the primary minted the learner's node id.
     let learner_id = voters_and_learners(&added)
         .into_iter()
@@ -443,6 +459,7 @@ async fn a_production_configured_primary_is_initialised_and_led_through_the_cli(
         [(node_id, "voter".to_owned())]
     );
     let learner = format!("https://127.0.0.1:{}", fixture.reserve_port().port());
+    let added_file = fixture.root().join("join-added.json");
     let added = cli
         .settled(
             &[
@@ -452,10 +469,25 @@ async fn a_production_configured_primary_is_initialised_and_led_through_the_cli(
                 &learner,
                 "--tls-identity",
                 &identity(2),
+                "--join-file",
+                added_file.to_str().unwrap(),
             ],
             deadline,
         )
         .expect("member add");
+    // ADR-0414 Amendment 1: `member add` runs on the designated primary and
+    // its join file names it; `cluster status --join-file` names the
+    // applied designee.
+    let status_file = fixture.root().join("join-status.json");
+    cli.run(&["status", "--join-file", status_file.to_str().unwrap()])
+        .expect("cluster status --join-file");
+    for file in [&added_file, &status_file] {
+        let document: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        assert_eq!(
+            document["designated_node_id"], node_id,
+            "the join file names the designated primary: {document}"
+        );
+    }
     let learner_id = voters_and_learners(&added)
         .into_iter()
         .find(|(id, _)| *id != node_id)
@@ -595,6 +627,7 @@ async fn a_joiner_refuses_a_primary_store_a_join_file_without_it_and_an_unreadab
                     voter: false,
                 },
             ],
+            11,
         )
         .unwrap();
         let path = fixture.root().join(file);

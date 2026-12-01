@@ -2,6 +2,8 @@
 //! membership `riffdb cluster member add` or `cluster status` wrote, which a
 //! joining node names as its `join_file`. Public data, never a secret or an
 //! authority: a join is authorized only by `member add` and the member leaf.
+//! It names the node designated when it was written (ADR-0414 Amendment 1),
+//! which an empty directory first bootstraps from.
 use serde::{Deserialize, Serialize};
 
 use crate::MAX_REPLICATION_VOTERS_V1;
@@ -36,6 +38,9 @@ pub struct ClusterJoinFileV1 {
     pub cluster_id: [u8; 16],
     /// Every member, in node id order, each id once.
     pub members: Vec<ClusterJoinMemberV1>,
+    /// The member designated when the file was written (ADR-0414
+    /// Amendment 1): the source of an empty directory's first bootstrap.
+    pub designated_node_id: u64,
 }
 
 /// Why a join file was refused. Names no value.
@@ -63,6 +68,7 @@ impl std::error::Error for ClusterJoinFileError {}
 struct Document {
     format: String,
     cluster_id: String,
+    designated_node_id: u64,
     members: Vec<Member>,
 }
 
@@ -102,7 +108,8 @@ fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
 impl ClusterJoinFileV1 {
     /// The checked file: a nonzero cluster id, 1 to the member limit
     /// records, each with a nonzero node id and hold, ids and holds unique,
-    /// at least one voter; records are put in node id order.
+    /// at least one voter, and a designee that is one of the records;
+    /// records are put in node id order.
     ///
     /// # Errors
     ///
@@ -110,6 +117,7 @@ impl ClusterJoinFileV1 {
     pub fn new(
         cluster_id: [u8; 16],
         mut members: Vec<ClusterJoinMemberV1>,
+        designated_node_id: u64,
     ) -> Result<Self, ClusterJoinFileError> {
         if members.len() > MAX_CLUSTER_JOIN_MEMBERS_V1 {
             return Err(ClusterJoinFileError::TooLarge);
@@ -130,12 +138,16 @@ impl ClusterJoinFileV1 {
                 .windows(2)
                 .any(|pair| pair[0].node_id == pair[1].node_id)
             || holds.windows(2).any(|pair| pair[0] == pair[1])
+            || !members
+                .iter()
+                .any(|member| member.node_id == designated_node_id)
         {
             return Err(ClusterJoinFileError::Malformed);
         }
         Ok(Self {
             cluster_id,
             members,
+            designated_node_id,
         })
     }
 
@@ -145,6 +157,7 @@ impl ClusterJoinFileV1 {
         let document = Document {
             format: CLUSTER_JOIN_FORMAT_V1.to_owned(),
             cluster_id: hex(&self.cluster_id),
+            designated_node_id: self.designated_node_id,
             members: self
                 .members
                 .iter()
@@ -198,7 +211,16 @@ impl ClusterJoinFileV1 {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        Self::new(cluster_id, members)
+        Self::new(cluster_id, members, document.designated_node_id)
+    }
+
+    /// The designated member's record.
+    #[must_use]
+    pub fn designee(&self) -> &ClusterJoinMemberV1 {
+        self.members
+            .iter()
+            .find(|member| member.node_id == self.designated_node_id)
+            .unwrap_or(&self.members[0])
     }
 }
 
@@ -220,17 +242,24 @@ mod tests {
     #[test]
     fn a_join_file_round_trips_and_refuses_every_malformed_shape() {
         let file =
-            ClusterJoinFileV1::new([7; 16], vec![member(9, 2, false), member(3, 1, true)]).unwrap();
+            ClusterJoinFileV1::new([7; 16], vec![member(9, 2, false), member(3, 1, true)], 3)
+                .unwrap();
         assert_eq!(file.members[0].node_id, 3, "records are in node id order");
+        assert_eq!(file.designee().node_id, 3);
         let bytes = file.encode();
         assert!(
             std::str::from_utf8(&bytes)
                 .unwrap()
                 .contains("\"format\": \"riffdb.cluster-join/v1\"")
         );
+        assert!(
+            std::str::from_utf8(&bytes)
+                .unwrap()
+                .contains("\"designated_node_id\": 3")
+        );
         assert_eq!(ClusterJoinFileV1::decode(&bytes).unwrap(), file);
 
-        let malformed = |cluster, members| ClusterJoinFileV1::new(cluster, members).unwrap_err();
+        let malformed = |cluster, members| ClusterJoinFileV1::new(cluster, members, 1).unwrap_err();
         assert_eq!(
             malformed([0; 16], vec![member(1, 1, true)]),
             ClusterJoinFileError::Malformed
@@ -243,6 +272,15 @@ mod tests {
         assert_eq!(
             malformed([7; 16], vec![member(0, 1, true)]),
             ClusterJoinFileError::Malformed
+        );
+        // ADR-0414 Amendment 1: the designee is one of the records.
+        assert_eq!(
+            ClusterJoinFileV1::new([7; 16], vec![member(1, 1, true)], 2),
+            Err(ClusterJoinFileError::Malformed)
+        );
+        assert_eq!(
+            ClusterJoinFileV1::new([7; 16], vec![member(1, 1, true)], 0),
+            Err(ClusterJoinFileError::Malformed)
         );
         assert_eq!(
             malformed([7; 16], vec![member(1, 0, true)]),
@@ -270,6 +308,8 @@ mod tests {
             text.replace("\"voter\"", "\"observer\""),
             text.replace("\"cluster_id\"", "\"cluster\""),
             text.replace("07070707", "0707070G"),
+            text.replace("\"designated_node_id\": 3", "\"designated_node_id\": 4"),
+            text.replace("  \"designated_node_id\": 3,\n", ""),
             "{}".to_owned(),
         ] {
             assert_eq!(

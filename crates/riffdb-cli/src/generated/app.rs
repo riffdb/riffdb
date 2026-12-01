@@ -18017,11 +18017,18 @@ async fn cluster_command(
     };
     // `member add` and `cluster status` may also write the membership as
     // the join file a joining node starts from (ADR-0414 decision 3).
+    // The file names the designated primary (ADR-0414 Amendment 1): `member
+    // add` runs on it, so names the answering node; `cluster status` names
+    // the applied designee.
     let join_file = match &command {
-        ClusterCommand::Status { join_file }
-        | ClusterCommand::Member {
+        ClusterCommand::Status { join_file } => join_file
+            .clone()
+            .map(|path| (path, JoinFileDesignee::Designated)),
+        ClusterCommand::Member {
             command: ClusterMemberCommand::Add { join_file, .. },
-        } => join_file.clone(),
+        } => join_file
+            .clone()
+            .map(|path| (path, JoinFileDesignee::AnsweringNode)),
         _ => None,
     };
     let change = match command {
@@ -18100,8 +18107,8 @@ async fn cluster_command(
     };
     match answer {
         Ok(Ok(status)) => {
-            if let Some(path) = join_file
-                && let Err(terminal) = write_join_file(identity, &status, &path)
+            if let Some((path, designee)) = join_file
+                && let Err(terminal) = write_join_file(identity, &status, designee, &path)
             {
                 return terminal;
             }
@@ -18112,16 +18119,31 @@ async fn cluster_command(
     }
 }
 
-/// Writes `status`'s membership as a `riffdb.cluster-join/v1` join file at
-/// `path` (ADR-0414 decision 3): public data, no secret, replaced
-/// atomically through a sibling temporary file.
-fn write_join_file(
-    identity: CommandIdentity,
+/// Which member a join file names as designated (ADR-0414 Amendment 1).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum JoinFileDesignee {
+    /// The node that answered: `member add` runs on the designated primary.
+    AnsweringNode,
+    /// The applied designee `cluster status` reports, if any.
+    Designated,
+}
+
+/// `status`'s membership as a `riffdb.cluster-join/v1` document naming
+/// `designee`, or the refusal code: `cluster_no_designee` when no
+/// designation is applied.
+fn join_document(
     status: &v1::ClusterStatus,
-    path: &std::path::Path,
-) -> Result<(), Terminal> {
-    let invalid = || local_error(identity, "output_render_failed", "output rendering failed");
-    let cluster_id = <[u8; 16]>::try_from(status.cluster_id.as_slice()).map_err(|_| invalid())?;
+    designee: JoinFileDesignee,
+) -> Result<riffdb_types::ClusterJoinFileV1, &'static str> {
+    let designated_node_id = match designee {
+        JoinFileDesignee::AnsweringNode => status.node_id,
+        JoinFileDesignee::Designated => status.designated_node_id,
+    };
+    if designated_node_id == 0 {
+        return Err("cluster_no_designee");
+    }
+    let invalid = "output_render_failed";
+    let cluster_id = <[u8; 16]>::try_from(status.cluster_id.as_slice()).map_err(|_| invalid)?;
     let members = status
         .members
         .iter()
@@ -18131,12 +18153,32 @@ fn write_join_file(
                 endpoint: member.endpoint.clone(),
                 tls_identity: member.tls_identity.clone(),
                 registration_hold: <[u8; 16]>::try_from(member.registration_hold.as_slice())
-                    .map_err(|_| invalid())?,
+                    .map_err(|_| invalid)?,
                 voter: member.voter,
             })
         })
-        .collect::<Result<Vec<_>, Terminal>>()?;
-    let file = riffdb_types::ClusterJoinFileV1::new(cluster_id, members).map_err(|_| invalid())?;
+        .collect::<Result<Vec<_>, &'static str>>()?;
+    riffdb_types::ClusterJoinFileV1::new(cluster_id, members, designated_node_id)
+        .map_err(|_| invalid)
+}
+
+/// Writes `status`'s membership as a `riffdb.cluster-join/v1` join file at
+/// `path` (ADR-0414 decision 3 and Amendment 1): public data, no secret,
+/// naming `designee`, replaced atomically through a sibling temporary file.
+fn write_join_file(
+    identity: CommandIdentity,
+    status: &v1::ClusterStatus,
+    designee: JoinFileDesignee,
+    path: &std::path::Path,
+) -> Result<(), Terminal> {
+    let file = join_document(status, designee).map_err(|code| match code {
+        "cluster_no_designee" => local_error(
+            identity,
+            code,
+            "no primary is designated; retry once one is, then start the joiner",
+        ),
+        _ => local_error(identity, "output_render_failed", "output rendering failed"),
+    })?;
     let mut temporary = path.as_os_str().to_os_string();
     temporary.push(".tmp");
     let temporary = std::path::PathBuf::from(temporary);
@@ -18338,6 +18380,46 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+
+    // ADR-0414 Amendment 1: `member add` names the answering node, `cluster
+    // status` names the applied designee, and no designee is a refusal.
+    // req: CPC-030
+    #[test]
+    fn a_join_file_names_the_designated_primary_or_is_refused_without_one() {
+        let member = |node_id: u64, voter: bool| v1::ClusterMember {
+            node_id,
+            endpoint: format!("https://node-{node_id}.example.com:7444"),
+            tls_identity: format!("node-{node_id}.example.com"),
+            registration_hold: vec![u8::try_from(node_id).unwrap(); 16],
+            voter,
+        };
+        let mut status = v1::ClusterStatus {
+            cluster_id: vec![7; 16],
+            node_id: 1,
+            members: vec![member(1, true), member(2, false)],
+            designated_node_id: 1,
+            ..Default::default()
+        };
+        for designee in [JoinFileDesignee::AnsweringNode, JoinFileDesignee::Designated] {
+            let file = join_document(&status, designee).unwrap();
+            assert_eq!(file.designated_node_id, 1);
+            assert_eq!(
+                riffdb_types::ClusterJoinFileV1::decode(&file.encode()).unwrap(),
+                file
+            );
+        }
+        status.designated_node_id = 0;
+        assert_eq!(
+            join_document(&status, JoinFileDesignee::Designated),
+            Err("cluster_no_designee")
+        );
+        assert_eq!(
+            join_document(&status, JoinFileDesignee::AnsweringNode)
+                .unwrap()
+                .designated_node_id,
+            1
+        );
+    }
 
     #[test]
     // req: REP-005

@@ -885,7 +885,10 @@ are not part of the `v0.2.5` artifacts.
   register the hold. `ClusterLearner.node_id` (field 1) is removed and
   reserved. `member add --join-file` and `cluster status --join-file` write
   a `riffdb.cluster-join/v1` file, which a new node names as `join_file` in
-  `[server.replication.control_plane]`; it creates its control store with
+  `[server.replication.control_plane]`. The file's `designated_node_id`
+  names the designated primary (`ADR-0414` Amendment 1): `member add` names
+  the answering node, and `cluster status --join-file` names the applied
+  designee or is refused with `cluster_no_designee`. The joiner creates its control store with
   that membership in the store's first transaction and writes a join marker,
   and refuses start, changing nothing, for an unreadable file, a file that
   does not record it, a primary store, another cluster's file, or a marker

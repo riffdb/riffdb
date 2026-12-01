@@ -1611,7 +1611,9 @@ pub(crate) enum ClusterCommand {
     /// id, endpoint, identity and role.
     Status {
         /// Also writes the membership as a `riffdb.cluster-join/v1` join
-        /// file, which a joining node names as its `join_file`.
+        /// file, which a joining node names as its `join_file`, naming the
+        /// designated primary; refused with `cluster_no_designee` when no
+        /// designation is applied.
         #[arg(long, value_name = "PATH")]
         join_file: Option<std::path::PathBuf>,
     },
@@ -1649,7 +1651,8 @@ pub(crate) enum ClusterMemberCommand {
         #[arg(long, value_name = "NAME")]
         tls_identity: String,
         /// Also writes the membership as the `riffdb.cluster-join/v1` join
-        /// file the new member starts from (its `join_file`).
+        /// file the new member starts from (its `join_file`), naming this
+        /// node as the designated primary.
         #[arg(long, value_name = "PATH")]
         join_file: Option<std::path::PathBuf>,
     },
