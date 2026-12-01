@@ -1515,8 +1515,11 @@ amend Stage B so the asynchronous tier precedes and does not require consensus.
   `HELD_CUTOVER_LOSS_NOT_ACCEPTED` unless the request names that operation as
   accepted loss, and the promotion receipt, audit record and log MUST then
   record the dropped cutover.
-- `REP-006`: A registered follower's acknowledged frontier MUST join the
-  retention fencing set as an additive input so offline prune never passes it. A
+- `REP-006`: A registered follower's persisted hold MUST join the
+  retention fencing set as an additive input so offline prune never passes it;
+  the hold MUST NOT pass a point the follower acknowledged, and the source MUST
+  advance it at most once per second and never by a checkpoint of its own or in
+  the path of an acknowledgement. A
   follower MUST acknowledge every changelog frame it makes durable, whatever the
   attribution of its receipts, on its open replication stream within 32 frames
   or 20 ms of quiet; an acknowledgement MUST NOT re-establish the stream, and
@@ -1526,7 +1529,9 @@ amend Stage B so the asynchronous tier precedes and does not require consensus.
   fence only through the audited retire operation or configured expiry. When
   `commit_acknowledgement = "quorum"` is configured on a primary, external
   command outcome release MUST wait until the configured count of distinct
-  registered followers durably acknowledges the committed sequence, or fail
+  registered followers durably acknowledges the committed sequence, counting only
+  acknowledgements this primary process received and validated under its
+  current epoch and never a persisted hold, or fail
   closed with `OutcomeUnknown` (`ADR-0337`); under an ADR-0387 control plane
   those followers MUST be voter members acknowledging under the primary's epoch,
   in each configuration of a joint membership and, from the start of a voter-

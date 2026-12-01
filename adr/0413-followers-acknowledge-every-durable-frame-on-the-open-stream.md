@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-11-30
 accepted: 2026-11-30
-acceptance: 'maintainer, in session, 2026-11-30: exact text accepted as it stands at 86847d780'
+acceptance: 'maintainer, in session, 2026-11-30: exact text accepted as it stands at 86847d780; Amendment 1 accepted in session, 2026-12-01, exact text as it stands at 471b1d255'
 requires: [ADR-0337, ADR-0387, ADR-0296]
 amends:
   - ADR-0337 decision 1, by carrying the follower acknowledgement it names as a message on the open replication stream rather than a separate RPC.
@@ -136,7 +136,7 @@ reason to withhold the reply.
    "via `AcknowledgeReplicationFollower`" names that message. No separate RPC
    is added, as the stream-audit amendment requires.
 
-### Amendment 1: release counts acknowledgements in memory and the hold persists lazily (proposed)
+### Amendment 1: release counts acknowledgements in memory and the hold persists lazily (accepted 2026-12-01)
 
 On main at 8cd470b37, eight concurrent writers with one attached follower reach
 33% of the follower-free rate, against 85% at 257f12cb4, and p95 rises from 5
