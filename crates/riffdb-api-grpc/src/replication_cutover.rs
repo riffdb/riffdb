@@ -94,6 +94,7 @@ pub(crate) fn decode_reports(
 }
 
 /// Writes `reports` into a follower's open.
+#[cfg(feature = "client")]
 pub(crate) fn encode_reports(
     reports: &CutoverStreamReportsV1,
     message: &mut v1::StreamChangelogRequest,

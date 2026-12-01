@@ -36,6 +36,9 @@ cargo nextest run --locked --workspace --all-features --profile ci
 ./scripts/check-catalog-v3-leg --self-test
 ./scripts/check-catalog-v3-leg
 cargo test --locked --workspace --all-features --doc
+# --all-features unifies every feature; prove the client-only feature sets
+# (and the app-baseline workspace that consumes them) build without warnings.
+./scripts/check-client-builds
 ./scripts/check-archive-cli
 cargo test --locked --manifest-path xtask/Cargo.toml
 cargo riffdb --help >/dev/null 2>&1

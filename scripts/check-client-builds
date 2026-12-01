@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Prove that the client-only feature sets build, without warnings.
+#
+# The workspace-wide `--all-features` builds in ci-all unify every feature, so
+# a module that needs `server` but is not gated on it still compiles there.
+# An application that depends on `riffdb-api-grpc` with only `client` (the
+# app-baseline example does) then fails to build. This check builds:
+#
+#   1. `riffdb-api-grpc` with no features, with `client` only and with
+#      `server` only;
+#   2. the separate `examples/app-baseline` workspace, against its lockfile,
+#      which consumes `riffdb-api-grpc` with `client` only.
+#
+# Any compiler warning in first-party code fails the check: these feature
+# sets are otherwise never built, so a warning here would go unseen.
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
+
+if [[ $# -ne 0 ]]; then
+    printf 'usage: scripts/check-client-builds\n' >&2
+    exit 2
+fi
+
+failures=0
+
+run_check() {
+    local label="$1"
+    shift
+    local output
+    printf 'check-client-builds: %s\n' "$label"
+    if ! output="$("$@" 2>&1)"; then
+        printf '%s\n' "$output" >&2
+        printf 'check-client-builds: %s failed to build\n' "$label" >&2
+        failures=$((failures + 1))
+        return
+    fi
+    if grep -qE '^warning' <<<"$output"; then
+        printf '%s\n' "$output" >&2
+        printf 'check-client-builds: %s built with warnings\n' "$label" >&2
+        failures=$((failures + 1))
+    fi
+}
+
+for features in "" client server; do
+    label="riffdb-api-grpc --no-default-features${features:+ --features $features}"
+    run_check "$label" cargo check --locked -p riffdb-api-grpc --no-default-features \
+        ${features:+--features "$features"}
+done
+
+run_check "examples/app-baseline (client-only riffdb-api-grpc)" \
+    cargo check --locked --manifest-path examples/app-baseline/Cargo.toml \
+    --workspace --all-targets
+
+if [[ $failures -ne 0 ]]; then
+    printf 'check-client-builds: %d build(s) failed\n' "$failures" >&2
+    exit 1
+fi
+printf 'check-client-builds: ok\n'

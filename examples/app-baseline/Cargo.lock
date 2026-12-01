@@ -1214,6 +1214,9 @@ dependencies = [
 [[package]]
 name = "riffdb-config"
 version = "0.2.5"
+dependencies = [
+ "ring",
+]
 
 [[package]]
 name = "riffdb-contract-compiler"
@@ -1280,6 +1283,7 @@ version = "0.2.5"
 dependencies = [
  "riffdb-auth",
  "riffdb-contract-ir",
+ "riffdb-invariant",
  "riffdb-observability",
  "riffdb-types",
 ]
