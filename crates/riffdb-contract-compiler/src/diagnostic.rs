@@ -144,6 +144,15 @@ pub enum CompilerDiagnosticCause {
     MigrationVersionMismatch,
     /// A migration does not move strictly forward in contract version.
     MigrationVersionNotIncreasing,
+    /// A successor removed, renamed, or retyped an input of an existing
+    /// command without a migration step that carries the change.
+    MigrationCommandInputChanged,
+    /// A successor removed, renamed, or retyped a field of an existing
+    /// command outcome without a migration step that carries the change.
+    MigrationCommandOutcomeChanged,
+    /// A successor changed an existing command's idempotency, routing, or
+    /// plan in a way no migration step carries.
+    MigrationCommandPlanChanged,
     /// A tokenized text index declares no source fields.
     TextIndexEmptySources,
     /// A tokenized text-index source is not a bounded string field.
@@ -244,6 +253,15 @@ impl CompilerDiagnosticCause {
             }
             Self::MigrationVersionNotIncreasing => {
                 "the candidate contract version must be greater than the parent's"
+            }
+            Self::MigrationCommandInputChanged => {
+                "an existing command input was removed, renamed, or changed"
+            }
+            Self::MigrationCommandOutcomeChanged => {
+                "an existing command outcome's fields were removed, renamed, or changed"
+            }
+            Self::MigrationCommandPlanChanged => {
+                "an existing command's idempotency, routing, or plan changed"
             }
             Self::TextIndexEmptySources => "the text index declares no source fields",
             Self::TextIndexSourceNotString => "a text-index source is not a bounded string field",
@@ -687,6 +705,9 @@ impl CompilerDiagnosticCode {
             Self::MissingDeclaration => {
                 Some("add the required declaration documented in docs/contracts/LANGUAGE.md")
             }
+            Self::UnsupportedMigrationStep => Some(
+                "keep each existing command's inputs and outcome fields, adding only optional ones; to rename one declare `rename field <Command>.<input> to <new>` or `rename field <Command>.<Outcome>.<field> to <new>` in the migration, and for any other signature change `retire command <Name>` in the migration and declare the new signature under a new command name; remove any migration clause docs/contracts/MIGRATIONS.md does not list",
+            ),
             _ => self.help(),
         }
     }

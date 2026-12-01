@@ -127,6 +127,137 @@ fn source_only_check_and_generation_inherit_field_ids_through_retained_migration
     }
 }
 
+/// A v2 command whose inputs or outcome fields changed incompatibly is
+/// reported at that command in `riffdb/contract.riff`, with its cause and the
+/// remedy, not at line 1 of the (empty) migration file.
+// req: DX-005, DX-012
+#[test]
+fn incompatible_successor_command_points_at_the_command_in_the_contract() {
+    use std::fs;
+
+    type SourceEdit = fn(&str) -> String;
+    let edits: [(&str, SourceEdit, &str); 2] = [
+        (
+            "renamed input",
+            |source| {
+                source
+                    .replace("input title: string<128>", "input name: string<128>")
+                    .replace("set item.title = title", "set item.title = name")
+            },
+            "an existing command input was removed, renamed, or changed",
+        ),
+        (
+            "changed outcome fields",
+            |source| {
+                source.replace(
+                    "else ItemExists { item_id: item_id }",
+                    "else ItemExists { item_id: item_id, title: title }",
+                )
+            },
+            "an existing command outcome's fields were removed, renamed, or changed",
+        ),
+    ];
+    for (label, edit, cause) in edits {
+        let root = tempfile::TempDir::new().unwrap();
+        let created = run(
+            root.path(),
+            &["new", "signature-demo", "--directory", "app"],
+        );
+        assert!(
+            created.status.success(),
+            "{}",
+            String::from_utf8_lossy(&created.stderr)
+        );
+        let app = root.path().join("app");
+        fs::remove_file(app.join("riffdb.application.lock.json")).unwrap();
+        let contract = app.join("riffdb/contract.riff");
+        let genesis_source = fs::read_to_string(&contract).unwrap();
+        let genesis = riffdb_contract_compiler::compile_contract_source(&genesis_source).unwrap();
+        fs::create_dir_all(app.join("retained")).unwrap();
+        fs::write(app.join("retained/v1.bundle"), genesis.canonical_bytes()).unwrap();
+        fs::write(
+            app.join("riffdb/v1-to-v2.riffm"),
+            format!("migration {} from 1 to 2 {{}}\n", genesis.lineage()),
+        )
+        .unwrap();
+        let successor = edit(&genesis_source.replacen("version 1", "version 2", 1));
+        assert_ne!(
+            successor,
+            genesis_source.replacen("version 1", "version 2", 1)
+        );
+        fs::write(&contract, &successor).unwrap();
+        let manifest = app.join("riffdb.application.json");
+        let mut source: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+        source["contract"]["version"] = serde_json::json!(2);
+        source["migrations"] = serde_json::json!([{ "source": "riffdb/v1-to-v2.riffm", "parent_bundle": "retained/v1.bundle" }]);
+        fs::write(&manifest, serde_json::to_vec_pretty(&source).unwrap()).unwrap();
+
+        let output = run(
+            &app,
+            &[
+                "--output",
+                "json-v2",
+                "application",
+                "check",
+                "--source-only",
+            ],
+        );
+        assert!(!output.status.success(), "{label}: check accepted");
+        let diagnostics: serde_json::Value =
+            serde_json::from_slice(&output.stderr).unwrap_or_else(|error| {
+                panic!(
+                    "{label}: {error}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                )
+            });
+        let entry = &diagnostics["diagnostics"][0];
+        assert_eq!(entry["code"], "RDB-C031", "{label}: {entry}");
+        assert_eq!(entry["path"], "riffdb/contract.riff", "{label}: {entry}");
+        let start = successor.find("command CreateItem").unwrap() + "command ".len();
+        assert_eq!(
+            entry["span"],
+            serde_json::json!({"start": start, "end": start + "CreateItem".len()}),
+            "{label}: {entry}"
+        );
+        let summary = entry["summary"].as_str().unwrap();
+        assert!(summary.contains(cause), "{label}: {entry}");
+        let help = entry["help"].as_str().unwrap();
+        assert!(
+            help.contains("rename field <Command>.<input> to <new>")
+                && help.contains("retire command <Name>")
+                && !help.contains("implementation gate"),
+            "{label}: {entry}"
+        );
+        if label == "renamed input" {
+            // The remedy the help names makes the same successor valid.
+            fs::write(
+                app.join("riffdb/v1-to-v2.riffm"),
+                format!(
+                    "migration {} from 1 to 2 {{\n  rename field CreateItem.title to name\n}}\n",
+                    genesis.lineage()
+                ),
+            )
+            .unwrap();
+            let remedied = run(
+                &app,
+                &[
+                    "--output",
+                    "json-v2",
+                    "application",
+                    "check",
+                    "--source-only",
+                ],
+            );
+            assert!(
+                remedied.status.success(),
+                "{label}: the documented remedy was refused: {}",
+                String::from_utf8_lossy(&remedied.stderr)
+            );
+        }
+    }
+}
+
 #[test]
 fn project_commands_share_source_locations_v1_compatibility_and_v2_selection() {
     let root = tempfile::TempDir::new().unwrap();

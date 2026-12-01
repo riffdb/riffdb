@@ -447,6 +447,16 @@ rule an existing edge is held to.
 Missing, duplicate, stale, or unnecessary proofs fail with bounded source-span
 diagnostics.
 
+An existing command keeps its inputs and outcome fields; a successor may add
+only optional ones. Removing, renaming, or retyping an input or outcome field
+with no migration clause that carries the change fails as `RDB-C031` at the
+command's name in the successor contract, and the diagnostic's cause says
+whether the inputs, the outcome fields, or the command's plan changed. A rename
+is declared as `rename field CreateItem.title to name` (input) or
+`rename field CreateItem.Created.item to record` (outcome field); any other
+signature change retires the command (`retire command CreateItem`) and declares
+the new signature under a new command name.
+
 ### Structural Gate B
 
 A semantic rename keeps the original numeric stable ID only when the exact type

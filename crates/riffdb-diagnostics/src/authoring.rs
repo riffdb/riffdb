@@ -579,7 +579,7 @@ impl AuthoringDiagnostics {
                     .map(|mut value| {
                         value.help = contract_semantic_help(code).map(str::to_owned);
                         value.current_help = match code {
-                            riffdb_contract_compiler::CompilerDiagnosticCode::InvalidType | riffdb_contract_compiler::CompilerDiagnosticCode::MissingDeclaration => code.current_help().map(str::to_owned),
+                            riffdb_contract_compiler::CompilerDiagnosticCode::InvalidType | riffdb_contract_compiler::CompilerDiagnosticCode::MissingDeclaration | riffdb_contract_compiler::CompilerDiagnosticCode::UnsupportedMigrationStep => code.current_help().map(str::to_owned),
                             _ => value.help.clone(),
                         };
                         value

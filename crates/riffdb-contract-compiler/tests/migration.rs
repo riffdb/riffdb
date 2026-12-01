@@ -803,3 +803,114 @@ fn an_added_role_or_row_policy_on_an_existing_entity_requires_acknowledgement() 
         );
     }
 }
+
+const SIGNATURE_GENESIS: &str = r#"contract Signatures version 1 {
+  entity Item {
+    key (item_id: uuid)
+    field title: string<64>
+  }
+  aggregate Items { root Item partition_by item_id conflict_key (item_id) }
+  command CreateItem {
+    input idempotency_key: string<128>
+    input item_id: uuid
+    input title: string<64>
+    idempotency_key idempotency_key
+    create Item(item_id) as item
+      else ItemExists { item_id: item_id }
+    set item.title = title
+    return Created { item: item }
+  }
+}
+"#;
+
+/// Renders the line holding `span` with a caret underline, so a changed
+/// location shows as a readable snapshot diff.
+fn span_snapshot(source: &str, start: usize, end: usize) -> String {
+    let line_start = source[..start].rfind('\n').map_or(0, |index| index + 1);
+    let line_end = source[start..]
+        .find('\n')
+        .map_or(source.len(), |index| start + index);
+    let line_number = source[..start].matches('\n').count() + 1;
+    format!(
+        "{line_number} | {}\n{} | {}{}",
+        &source[line_start..line_end],
+        " ".repeat(line_number.to_string().len()),
+        " ".repeat(start - line_start),
+        "^".repeat(end - start)
+    )
+}
+
+/// An incompatible change to an existing command's inputs or outcome fields
+/// is reported at that command's declaration in the successor contract, with
+/// its cause, not at the migration header.
+// req: DX-005
+#[test]
+fn incompatible_command_signature_points_at_the_command_declaration() {
+    use riffdb_contract_compiler::{
+        CompilerDiagnosticCause, MigrationSuccessorErrorSource,
+        compile_contract_migration_successor_with_source,
+    };
+
+    let parent = compile_contract_source(SIGNATURE_GENESIS).expect("genesis compiles");
+    let migration = "migration Signatures from 1 to 2 {}\n";
+    let successor = SIGNATURE_GENESIS.replace("version 1", "version 2");
+    let cases = [
+        (
+            successor
+                .replace("input title: string<64>", "input name: string<64>")
+                .replace("set item.title = title", "set item.title = name"),
+            CompilerDiagnosticCause::MigrationCommandInputChanged,
+        ),
+        (
+            successor.replace(
+                "ItemExists { item_id: item_id }",
+                "ItemExists { id: item_id }",
+            ),
+            CompilerDiagnosticCause::MigrationCommandOutcomeChanged,
+        ),
+    ];
+    for (contract, cause) in cases {
+        let error = compile_contract_migration_successor_with_source(&contract, migration, &parent)
+            .expect_err("an incompatible command signature needs a migration step");
+        assert_eq!(error.source(), MigrationSuccessorErrorSource::Contract);
+        let diagnostics = error.error().semantic().expect("semantic diagnostic");
+        let [diagnostic] = diagnostics.as_slice() else {
+            panic!("one diagnostic: {diagnostics:?}");
+        };
+        assert_eq!(
+            diagnostic.code(),
+            CompilerDiagnosticCode::UnsupportedMigrationStep
+        );
+        assert_eq!(diagnostic.code().as_str(), "RDB-C031");
+        assert_eq!(diagnostic.cause(), Some(cause));
+        let span = diagnostic.primary_span();
+        assert_eq!(
+            &contract[span.start() as usize..span.end() as usize],
+            "CreateItem"
+        );
+        assert_eq!(
+            span_snapshot(&contract, span.start() as usize, span.end() as usize),
+            "7 |   command CreateItem {\n  |           ^^^^^^^^^^"
+        );
+    }
+
+    // The direct migration compiler keeps the migration-header location for a
+    // caller without the contract source, but still names the cause.
+    let candidate = compile_contract_successor(
+        &successor
+            .replace("input title: string<64>", "input name: string<64>")
+            .replace("set item.title = title", "set item.title = name"),
+        &parent,
+    )
+    .expect("the successor itself compiles");
+    let error = compile_migration_source(migration, &parent, &candidate).unwrap_err();
+    let diagnostic = &error.semantic().expect("semantic").as_slice()[0];
+    assert_eq!(
+        diagnostic.code(),
+        CompilerDiagnosticCode::UnsupportedMigrationStep
+    );
+    assert_eq!(
+        diagnostic.cause(),
+        Some(CompilerDiagnosticCause::MigrationCommandInputChanged)
+    );
+}

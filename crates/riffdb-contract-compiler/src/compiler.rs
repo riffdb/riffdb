@@ -183,6 +183,21 @@ pub fn compile_contract_migration_successor_with_source(
             error,
         }
     })?;
+    if let Some((command, cause)) =
+        crate::migration::incompatible_successor_command(parent, &candidate)
+        && let Some(span) = command_declaration_span(contract_source, command)
+    {
+        return Err(MigrationSuccessorCompilationError {
+            source: MigrationSuccessorErrorSource::Contract,
+            error: CompilationError::Semantic(CompilerDiagnostics::single(
+                crate::diagnostic::CompilerDiagnostic::new(
+                    crate::diagnostic::CompilerDiagnosticCode::UnsupportedMigrationStep,
+                    span,
+                )
+                .with_cause(cause),
+            )),
+        });
+    }
     let migration =
         crate::migration::compile_migration_source(migration_source, parent, &candidate).map_err(
             |error| MigrationSuccessorCompilationError {
@@ -191,6 +206,24 @@ pub fn compile_contract_migration_successor_with_source(
             },
         )?;
     Ok((candidate, migration))
+}
+
+/// The name span of the command declared as `name` in a contract source.
+fn command_declaration_span(source: &str, name: &str) -> Option<riffdb_contract_syntax::Span> {
+    parse_contract(source)
+        .ok()?
+        .contract
+        .value
+        .declarations
+        .iter()
+        .find_map(|declaration| match &declaration.value {
+            riffdb_contract_syntax::ast::Declaration::Command(command)
+                if command.name.value == name =>
+            {
+                Some(command.name.span)
+            }
+            _ => None,
+        })
 }
 
 /// Compiles an exact-parent successor and its migration as one sealed operation.

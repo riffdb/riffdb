@@ -77,19 +77,16 @@ pub fn compile_migration_source(
 ) -> Result<MigrationBundleV1, CompilationError> {
     let document = parse_migration(source).map_err(CompilationError::Syntax)?;
     validate_identity(&document, parent, candidate)?;
-    let direct_compatibility = ContractCandidateV1::new(
-        candidate.schema(),
-        candidate.commands(),
-        candidate.projections(),
-        candidate.mcp_command_names(),
-    )
-    .map(|direct| {
-        direct
-            .with_workflows(candidate.workflows().workflows())
-            .with_row_policies(candidate.row_policies().policies())
-    })
-    .and_then(|direct| compare_successor(parent, direct))
-    .map_err(|_| semantic_error(CompilerDiagnosticCode::InvalidIr, document.migration.span))?;
+    let direct_compatibility = direct_successor_compatibility(parent, candidate)
+        .map_err(|()| semantic_error(CompilerDiagnosticCode::InvalidIr, document.migration.span))?;
+    if let Some((_, cause)) = incompatible_command_change(&direct_compatibility, parent, candidate)
+    {
+        return Err(semantic_error_with_cause(
+            CompilerDiagnosticCode::UnsupportedMigrationStep,
+            document.migration.span,
+            cause,
+        ));
+    }
     if !supported_gate_c_schema_diff(parent, candidate)
         || direct_compatibility
             .entries()
@@ -783,6 +780,67 @@ fn supported_gate_c_schema_diff(parent: &ContractBundle, candidate: &ContractBun
             })
     });
     !relationship_retired && !unique_retired
+}
+
+fn direct_successor_compatibility(
+    parent: &ContractBundle,
+    candidate: &ContractBundle,
+) -> Result<riffdb_contract_ir::CompatibilityReport, ()> {
+    ContractCandidateV1::new(
+        candidate.schema(),
+        candidate.commands(),
+        candidate.projections(),
+        candidate.mcp_command_names(),
+    )
+    .map(|direct| {
+        direct
+            .with_workflows(candidate.workflows().workflows())
+            .with_row_policies(candidate.row_policies().policies())
+    })
+    .and_then(|direct| compare_successor(parent, direct))
+    .map_err(|_| ())
+}
+
+/// The first existing command whose input, outcome, or plan changed in a way
+/// no migration step carries, named as the successor contract declares it,
+/// with the cause of the incompatibility.
+fn incompatible_command_change<'a>(
+    compatibility: &riffdb_contract_ir::CompatibilityReport,
+    parent: &ContractBundle,
+    candidate: &'a ContractBundle,
+) -> Option<(&'a str, CompilerDiagnosticCause)> {
+    compatibility
+        .entries()
+        .iter()
+        .filter(|entry| !migration_compatible_finding(entry, parent, candidate))
+        .find_map(|entry| {
+            let path = entry.affected_path();
+            candidate.commands().iter().find_map(|command| {
+                let prefix = format!("command:{}", command.command_id().get());
+                let detail = path.strip_prefix(prefix.as_str())?;
+                let cause = if detail.is_empty() {
+                    CompilerDiagnosticCause::MigrationCommandPlanChanged
+                } else if detail.starts_with("/outcome:") {
+                    CompilerDiagnosticCause::MigrationCommandOutcomeChanged
+                } else if detail.starts_with("/input") {
+                    CompilerDiagnosticCause::MigrationCommandInputChanged
+                } else {
+                    return None;
+                };
+                Some((command.name(), cause))
+            })
+        })
+}
+
+/// Locates the successor command whose signature change makes a direct
+/// parent migration unexecutable, so the diagnostic points at the command's
+/// declaration in the contract rather than at the migration file.
+pub(crate) fn incompatible_successor_command<'a>(
+    parent: &ContractBundle,
+    candidate: &'a ContractBundle,
+) -> Option<(&'a str, CompilerDiagnosticCause)> {
+    let compatibility = direct_successor_compatibility(parent, candidate).ok()?;
+    incompatible_command_change(&compatibility, parent, candidate)
 }
 
 fn migration_compatible_finding(
