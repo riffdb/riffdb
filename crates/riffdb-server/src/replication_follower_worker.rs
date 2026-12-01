@@ -174,7 +174,14 @@ async fn run(
                     receiver.report_source_stall(true);
                 }
             }
-            Err(error) => break Err(error),
+            // An authorization refusal stays terminal; it is reported once
+            // (RDB-LOG-0309, retry=false) and degrades replication health.
+            Err(error) => {
+                if refusals.refused_terminally(error) {
+                    receiver.report_source_refusal();
+                }
+                break Err(error);
+            }
         }
         // EOF is also paced: an idle or repeatedly closing source cannot cause
         // a reconnect spin or unbounded acknowledgement/attachment churn.

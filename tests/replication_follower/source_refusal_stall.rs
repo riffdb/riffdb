@@ -265,3 +265,70 @@ async fn a_follower_whose_source_stops_answering_reports_it_and_degrades_its_hea
     stop(&mut follower);
     stop(&mut primary);
 }
+
+// A bootstrapped follower whose capability the primary revokes is refused
+// for authorization. The refusal stays terminal and is not retried: the
+// follower reports it at once, exactly once, with `retry=false` and the
+// missing grant as its fix, and it stops serving, health included.
+// req: REP-003
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_follower_whose_capability_is_revoked_reports_one_terminal_refusal() {
+    let fixture = Fixture::new();
+    let mut primary = fixture.start("primary", None);
+    stop(&mut primary);
+    let (lineage, admin, _) = seed_primary(&fixture.database("primary"));
+    let mut primary = fixture.start("primary", None);
+    let mut client = fixture.client("primary").await;
+    let replication = create_replication_capability(&mut client, &admin).await;
+    super::workload::deploy(&mut client, &admin).await;
+    fixture.configure_follower(lineage, &replication);
+    let mut follower = spawn_logged(&fixture, "follower", Some("follower"));
+    assert_ready(&follower);
+    wait_for_health(&fixture, &admin, v1::HealthComponentStatus::Healthy).await;
+
+    client
+        .revoke_capability(
+            v1::RevokeCapabilityRequest {
+                request_id: request_id(0x5a),
+                capability_id: capability_id(2).as_bytes().to_vec(),
+                reason: v1::RevocationReason::Requested as i32,
+            },
+            &admin,
+        )
+        .await
+        .unwrap();
+    let (line, refused) =
+        wait_for_record(&fixture, "follower", "RDB-LOG-0309", "authorization_denied").await;
+    assert_eq!(refused["severity"], "WARN");
+    assert_eq!(refused["attributes"]["retry"], false);
+    assert_eq!(
+        refused["attributes"]["fix"],
+        "grant_the_follower_credential_replicate_changelog_on_the_source"
+    );
+    assert_redacted(&line, &fixture, &replication);
+    // The stopped follower serves no health: it answers unavailable, never a
+    // healthy replication component, while it stays up.
+    let mut follower_client = fixture.client("follower").await;
+    for seed in 0xd0..0xd8 {
+        let health = follower_client
+            .health(
+                v1::HealthRequest {
+                    request_id: Some(request_id(seed)),
+                },
+                &admin,
+            )
+            .await;
+        assert_eq!(
+            health
+                .expect_err("a follower stopped by an authorization refusal serves no health")
+                .public_error()
+                .map(|error| error.kind()),
+            Some(riffdb_errors::PublicErrorKind::StorageUnavailable)
+        );
+    }
+    // Terminal: one record and no recovery.
+    assert_eq!(records(&fixture, "follower", "RDB-LOG-0309").len(), 1);
+    assert!(records(&fixture, "follower", "RDB-LOG-0310").is_empty());
+    stop(&mut follower);
+    stop(&mut primary);
+}

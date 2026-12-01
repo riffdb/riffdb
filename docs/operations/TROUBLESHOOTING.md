@@ -328,8 +328,7 @@ that cannot be reached, or one that answers it cannot serve replication yet)
 at the bounded replication backoff (250 ms doubling to 30 s; 100 ms doubling
 to 2 s before the follower's first bootstrap). Once the refusals have lasted
 20 seconds it reports them: `RDB-LOG-0309` (`replication`, warning, `"the
-replication source keeps refusing this follower; the follower keeps
-retrying"`) with attributes `reason`, `refusing_for_ms`, `retry` (`true`) and
+replication source keeps refusing this follower"`) with attributes `reason`, `refusing_for_ms`, `retry` (`true`) and
 `fix`. The record repeats at most once a minute for each reason while the
 refusals last, and carries no endpoint, address or credential. A bootstrapped
 follower's `replication` health component reads `degraded` meanwhile (a
@@ -343,13 +342,20 @@ interruption, such as a source restart, logs neither.
 | --- | --- | --- |
 | `transport_unavailable` | The source could not be reached or did not answer. | That the source runs and its `[server.replication_source]` endpoint and trust root are reachable from the follower. |
 | `unavailable` | The source answered that it cannot serve replication yet, as before its first contract deploy. | That the source has a deployed contract and is ready. |
+| `authorization_denied` | The source refused the follower's credential, for example because its capability was revoked or lacks `replicate_changelog`. Not retried. | Grant the follower credential `replicate_changelog` on the source, then restart the follower. |
+
+An authorization refusal after the follower's bootstrap is not retried: the
+follower stops replicating, logs one `RDB-LOG-0309` at once with `reason`
+`authorization_denied` and `retry` `false`, and stops serving, health
+included, until it is restarted with a granted credential; no `RDB-LOG-0310`
+follows. At first start the same
+refusal ends the start instead, with `RDB-LOG-0004`.
 
 `reason` takes one value for each typed refusal of the replication protocol
-(`authorization_denied`, `foreign_lineage`, `stale_epoch`, `history_pruned`,
-`unsupported_format`, `unsupported_catalog`, `unsupported_bounds`,
-`invalid_position`, `corrupt_history`) besides the two above. In this release
-only the two above are retried, so only they are reported; the others end the
-follower's stream as described in
+(`foreign_lineage`, `stale_epoch`, `history_pruned`, `unsupported_format`,
+`unsupported_catalog`, `unsupported_bounds`, `invalid_position`,
+`corrupt_history`) besides the three above. In this release only the three
+above are reported; the others end the follower's stream as described in
 [follower administration](FOLLOWER-ADMINISTRATION.md). Being refused as
 behind an epoch step is reported separately, as `RDB-LOG-0308` above.
 

@@ -6,7 +6,9 @@
 //! typed refusal, repeated at most once per [`REPEAT_INTERVAL`] for each
 //! reason while the refusals last, and the caller degrades its replication
 //! health. The first accepted attempt after a reported stall writes one
-//! recovery record. A refusal shorter than the period writes nothing.
+//! recovery record. A refusal shorter than the period writes nothing. An
+//! authorization refusal after bootstrap stays terminal: it is reported at
+//! once with `retry=false` and is not retried.
 //!
 //! The records carry only the closed reason and durations: no endpoint,
 //! address, credential, hold or lineage.
@@ -174,9 +176,32 @@ impl SourceRefusalMonitor {
                 crate::operational_logging::OperationalEvent::FollowerSourceRefusing {
                     reason,
                     refusing_for: lasted,
+                    retry: true,
                 },
             );
         }
+        true
+    }
+
+    /// Records a refusal that ends the follower's stream for good. An
+    /// authorization refusal is reported at once (`RDB-LOG-0309`,
+    /// `retry=false`) and answers `true`, so the caller degrades replication
+    /// health; other terminal refusals keep their own reporting.
+    pub(crate) fn refused_terminally(&mut self, failure: ReplicationFailure) -> bool {
+        let reason = SourceRefusalReason::of(failure);
+        if reason != SourceRefusalReason::AuthorizationDenied {
+            return false;
+        }
+        let now = Instant::now();
+        let since = self.since.take().unwrap_or(now);
+        self.reported = None;
+        crate::operational_logging::emit(
+            crate::operational_logging::OperationalEvent::FollowerSourceRefusing {
+                reason,
+                refusing_for: now.saturating_duration_since(since),
+                retry: false,
+            },
+        );
         true
     }
 

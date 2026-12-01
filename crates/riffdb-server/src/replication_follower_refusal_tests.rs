@@ -146,3 +146,36 @@ fn every_refusal_has_its_own_reason() {
     }
     assert_eq!(indexes.last(), Some(&(REASONS - 1)));
 }
+
+// A terminal authorization refusal is reported at once with `retry=false`;
+// other terminal refusals keep their own reporting.
+// req: REP-003
+#[tokio::test(start_paused = true)]
+async fn a_terminal_authorization_refusal_is_reported_at_once_without_retry() {
+    let records = Records::default();
+    let _events =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(records.clone()));
+    let mut monitor = SourceRefusalMonitor::with_period(PERIOD);
+    assert!(!monitor.refused_terminally(ReplicationFailure::Source(
+        ReplicationStreamErrorV3::ForeignLineage
+    )));
+    assert!(records.take().is_empty());
+    assert!(monitor.refused_terminally(ReplicationFailure::AuthorizationDenied));
+    let reported = records.take();
+    assert_eq!(reported.len(), 1);
+    assert_eq!(reported[0].0, "RDB-LOG-0309");
+    assert_eq!(
+        reported[0].1,
+        serde_json::json!({
+            "reason": "authorization_denied",
+            "refusing_for_ms": 0,
+            "retry": false,
+            "fix": "grant_the_follower_credential_replicate_changelog_on_the_source",
+        })
+    );
+    monitor.accepted();
+    assert!(
+        records.take().is_empty(),
+        "no recovery follows a terminal refusal"
+    );
+}

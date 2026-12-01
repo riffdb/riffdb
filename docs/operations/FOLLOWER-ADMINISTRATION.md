@@ -170,6 +170,11 @@ before its first contract deploy), and its `replication` health component
 reads `degraded` until the source accepts it again, when it logs one
 `RDB-LOG-0310`. A follower started before the primary's first deploy waits
 unready, reports the refusal, and bootstraps once the deploy is published.
+A bootstrapped follower whose credential the source refuses (a revoked
+capability, or one without `replicate_changelog`) is not retried: it logs one
+`RDB-LOG-0309` with `reason` `authorization_denied` and `retry` `false`, and
+stops serving, health included, until it is restarted with a granted
+credential.
 See [troubleshooting](TROUBLESHOOTING.md#a-followers-source-keeps-refusing-it)
 for every reason and its check.
 

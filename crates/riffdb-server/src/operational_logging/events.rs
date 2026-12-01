@@ -139,6 +139,8 @@ pub(crate) enum OperationalEvent<'a> {
     FollowerSourceRefusing {
         reason: crate::replication_follower_refusal::SourceRefusalReason,
         refusing_for: std::time::Duration,
+        /// False for a terminal authorization refusal, reported at once.
+        retry: bool,
     },
     /// The source accepts the follower again after a reported refusal.
     FollowerSourceAccepted {
@@ -303,7 +305,7 @@ impl OperationalEvent<'_> {
             ),
             Self::FollowerSourceRefusing { .. } => (
                 "RDB-LOG-0309",
-                "the replication source keeps refusing this follower; the follower keeps retrying",
+                "the replication source keeps refusing this follower",
                 Component::Replication,
                 Level::WARN,
             ),
@@ -495,10 +497,11 @@ impl OperationalEvent<'_> {
             Self::FollowerSourceRefusing {
                 reason,
                 refusing_for,
+                retry,
             } => json!({
                 "reason": reason.as_str(),
                 "refusing_for_ms": duration_ms(*refusing_for),
-                "retry": true,
+                "retry": retry,
                 "fix": reason.fix(),
             }),
             Self::FollowerSourceAccepted {
