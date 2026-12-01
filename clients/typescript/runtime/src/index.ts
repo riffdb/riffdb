@@ -34,7 +34,7 @@ export type ApplicationValueSchema =
   | { readonly kind: "enum"; readonly typeId?: number; readonly variants?: Readonly<Record<string, number>> }
   | { readonly kind: "optional"; readonly value: ApplicationValueSchema }
   | { readonly kind: "list"; readonly value: ApplicationValueSchema; readonly minimum?: number; readonly maximum?: number; readonly unique?: boolean; readonly aggregateCanonicalElementBytes?: number }
-  | { readonly kind: "record"; readonly fields: ReadonlyArray<{ readonly name: string; readonly schema: ApplicationValueSchema; readonly wireId?: number }> };
+  | { readonly kind: "record"; readonly fields: ReadonlyArray<{ readonly name: string; readonly schema: ApplicationValueSchema; readonly wireId?: number; readonly defaulted?: boolean }> };
 
 export type InputBudgetCause = "collection_count" | "individual_value_bytes" | "aggregate_canonical_element_bytes";
 export interface InputBudgetPath { readonly collection: string; readonly index?: number; readonly leaf?: string }
@@ -1858,12 +1858,15 @@ function encodeDriverValue(value: unknown, schema: ApplicationValueSchema, budge
   }
   if (schema.kind === "record") {
     const input = exactObject(value);
-    const fields = new Map(schema.fields.map((field) => [field.name, field.schema]));
+    const fields = new Map(schema.fields.map((field) => [field.name, field]));
     if (Object.keys(input).some((name) => !fields.has(name))) throw new Error("invalid generated RiffDB record input");
     const output: Record<string, DriverValue> = {};
-    for (const [name, fieldSchema] of fields) {
+    for (const [name, field] of fields) {
+      const fieldSchema = field.schema;
       const fieldValue = input[name];
-      if (fieldValue === undefined && fieldSchema.kind === "optional") continue;
+      // An omitted optional value, or an omitted parameter with a compiled
+      // default, stays off the wire; the server supplies null or the default.
+      if (fieldValue === undefined && (fieldSchema.kind === "optional" || field.defaulted === true)) continue;
       if (fieldValue === undefined) throw new Error("generated RiffDB input is missing a field");
       const childPath = budgetPath === undefined
         ? (fieldSchema.kind === "list" && fieldSchema.aggregateCanonicalElementBytes !== undefined

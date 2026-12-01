@@ -3504,13 +3504,7 @@ pub(crate) fn typescript_generation_model(
                     })).collect::<Vec<_>>(),
                 })
             });
-            let parameter_schema = ts_named_record_schema(
-                schemas
-                    .parameters()
-                    .iter()
-                    .map(|parameter| (parameter.name(), parameter.value_type())),
-                contract,
-            );
+            let parameter_schema = ts_named_parameter_schema(schemas.parameters(), contract);
             let result_schemas = Value::Object(
                 schemas
                     .results()
@@ -3995,7 +3989,7 @@ fn generate_typescript_source_base(module: &QueryModule, contract: &ContractBund
     };
     writeln!(
         output,
-        "export type ApplicationValueSchema =\n  | {{ readonly kind: \"bool\" | \"i64\" | \"u64\" | \"string\" | \"uuid\" | \"enum\" | \"bytes\" | \"date\" | \"timestamp\" | \"cursor\" }}\n  | {{ readonly kind: \"limit\"; readonly maximum?: number }}\n{vector_schema}  | {{ readonly kind: \"decimal\"; readonly precision?: number; readonly scale?: number }}\n  | {{ readonly kind: \"money\"; readonly precision?: number; readonly scale?: number; readonly currency?: string }}\n  | {{ readonly kind: \"optional\"; readonly value: ApplicationValueSchema }}\n  | {{ readonly kind: \"list\"; readonly value: ApplicationValueSchema; readonly minimum?: number; readonly maximum?: number; readonly unique?: boolean; readonly aggregateCanonicalElementBytes?: number }}\n  | {{ readonly kind: \"record\"; readonly fields: ReadonlyArray<{{ readonly name: string; readonly schema: ApplicationValueSchema; readonly wireId?: number }}> }};\n\
+        "export type ApplicationValueSchema =\n  | {{ readonly kind: \"bool\" | \"i64\" | \"u64\" | \"string\" | \"uuid\" | \"enum\" | \"bytes\" | \"date\" | \"timestamp\" | \"cursor\" }}\n  | {{ readonly kind: \"limit\"; readonly maximum?: number }}\n{vector_schema}  | {{ readonly kind: \"decimal\"; readonly precision?: number; readonly scale?: number }}\n  | {{ readonly kind: \"money\"; readonly precision?: number; readonly scale?: number; readonly currency?: string }}\n  | {{ readonly kind: \"optional\"; readonly value: ApplicationValueSchema }}\n  | {{ readonly kind: \"list\"; readonly value: ApplicationValueSchema; readonly minimum?: number; readonly maximum?: number; readonly unique?: boolean; readonly aggregateCanonicalElementBytes?: number }}\n  | {{ readonly kind: \"record\"; readonly fields: ReadonlyArray<{{ readonly name: string; readonly schema: ApplicationValueSchema; readonly wireId?: number; readonly defaulted?: boolean }}> }};\n\
          export interface DriverOperationIdentity {{ readonly name: string; readonly inputSchemaHash: string; }}\n\
          export interface CompactApplicationValue {{ readonly type: string; readonly value?: unknown; }}\n\
          export interface CompactNamedQueryResult {{ readonly outcome: string; readonly resultName: string; readonly entity: string; readonly fields: ReadonlyArray<string>; readonly rows: ReadonlyArray<ReadonlyArray<CompactApplicationValue>>; }}\n\
@@ -4177,13 +4171,7 @@ fn generate_typescript_source_base(module: &QueryModule, contract: &ContractBund
             )
             .infallible();
         }
-        let parameter_schema = ts_named_record_schema(
-            schemas
-                .parameters()
-                .iter()
-                .map(|parameter| (parameter.name(), parameter.value_type())),
-            contract,
-        );
+        let parameter_schema = ts_named_parameter_schema(schemas.parameters(), contract);
         let result_schemas = Value::Object(
             schemas
                 .results()
@@ -5792,6 +5780,30 @@ fn ts_named_record_schema<'a>(
             "name": name,
             "schema": ts_named_value_schema(schema, contract),
         })).collect::<Vec<_>>(),
+    })
+}
+
+/// The query parameter record schema. A parameter with a compiled default is
+/// marked `defaulted`, so an omitted value stays off the wire and the server
+/// applies the default, exactly as the Go and Python facades omit it.
+fn ts_named_parameter_schema(
+    parameters: &[riffdb_query_ir::NamedParameterSchema],
+    contract: &ContractBundle,
+) -> Value {
+    json!({
+        "kind": "record",
+        "fields": parameters.iter().map(|parameter| {
+            let mut field = Map::new();
+            field.insert("name".to_owned(), Value::String(parameter.name().to_owned()));
+            field.insert(
+                "schema".to_owned(),
+                ts_named_value_schema(parameter.value_type(), contract),
+            );
+            if parameter.has_default() {
+                field.insert("defaulted".to_owned(), Value::Bool(true));
+            }
+            Value::Object(field)
+        }).collect::<Vec<_>>(),
     })
 }
 

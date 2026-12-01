@@ -7,16 +7,19 @@ timeouts only bound a hung test and never order events.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import socket
 import struct
+import sys
 import tempfile
 import threading
 import tomllib
 import unittest
 from collections.abc import Callable
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
+from uuid import UUID
 
 from riffdb_application import (
     AsyncApplicationTransport,
@@ -267,6 +270,71 @@ class DriverSocketCommandUncertaintyTests(unittest.TestCase):
         finally:
             transport.close()
             peer.finish()
+
+
+_TICKETDESK_CLIENT = Path(__file__).resolve().parents[2] / "ticketdesk" / "generated.py"
+
+
+def _load_ticketdesk_client() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("ticketdesk_generated", _TICKETDESK_CLIENT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+class DriverSocketDefaultedParameterTests(unittest.TestCase):
+    # req: GEN-004, DRV-008
+    def test_omitted_defaulted_limit_stays_off_the_wire(self) -> None:
+        ticketdesk = _load_ticketdesk_client()
+        inputs: list[object] = []
+
+        def script(peer: _ScriptedDriver) -> None:
+            conn = peer.accept_verified()
+            while (invoke := _read_frame(conn)) is not None:
+                assert invoke["type"] == "invoke"
+                inputs.append(invoke["input"])
+                _write_frame(
+                    conn,
+                    {
+                        "type": "result",
+                        "request_id": invoke["request_id"],
+                        "value": {
+                            "type": "record",
+                            "value": {
+                                "outcome": {"type": "enum", "value": "Found"},
+                                "comments": {"type": "list", "value": []},
+                            },
+                        },
+                        "application_head": 3,
+                        "cursor": None,
+                        "replayed": False,
+                    },
+                )
+            conn.close()
+
+        peer = _ScriptedDriver(script)
+        transport = SyncApplicationTransport.connect_driver_socket(peer.path, _METADATA)
+        organization = UUID("018f0f79-7b5e-7c03-9b12-b16f57a4c998")
+        ticket = UUID("018f0f79-7b5e-7c03-9b12-b16f57a4c999")
+        try:
+            client = ticketdesk.TicketDeskClient.from_transport(transport)
+            client.list_comments(
+                ticketdesk.ListCommentsParams(organization_id=organization, ticket_id=ticket)
+            )
+            client.list_comments(
+                ticketdesk.ListCommentsParams(organization_id=organization, ticket_id=ticket, limit=7)
+            )
+        finally:
+            transport.close()
+            peer.finish()
+        ids = {
+            "organization_id": {"type": "uuid", "value": str(organization)},
+            "ticket_id": {"type": "uuid", "value": str(ticket)},
+        }
+        self.assertEqual(inputs[0], ids)
+        self.assertEqual(inputs[1], {**ids, "limit": {"type": "u64", "value": "7"}})
 
 
 class DriverSocketReactiveTests(unittest.IsolatedAsyncioTestCase):

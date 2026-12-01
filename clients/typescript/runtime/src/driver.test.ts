@@ -1609,4 +1609,60 @@ test("driver error decoder enforces closed authorization_diagnostic enum and RDB
   }
 });
 
+async function compileTicketDeskClient(root: string): Promise<string> {
+  const { execFile } = await import("node:child_process");
+  const { promisify } = await import("node:util");
+  const { pathToFileURL } = await import("node:url");
+  const tscPath = new URL("../node_modules/typescript/bin/tsc", import.meta.url).pathname;
+  const nodeTypesRoot = new URL("../node_modules/@types", import.meta.url).pathname;
+  const clientTs = new URL("../../ticketdesk/client.ts", import.meta.url).pathname;
+  await promisify(execFile)(process.execPath, [
+    tscPath, "--ignoreConfig", "--target", "ES2022", "--module", "NodeNext", "--moduleResolution", "NodeNext",
+    "--typeRoots", nodeTypesRoot, "--types", "node", "--strict", "--outDir", root, clientTs,
+  ]);
+  return pathToFileURL(join(root, "client.js")).href;
+}
+
+// req: GEN-004, DRV-008
+test("an omitted defaulted Limit parameter stays off the wire so the server applies its compiled default", async () => {
+  const root = join(homedir(), "tmp", `riffdb-ts-defaulted-limit-${process.pid}`);
+  await mkdir(root, { recursive: true, mode: 0o700 });
+  const inputs: Array<unknown> = [];
+  const fixture = await DriverFixture.start((request) => {
+    if (request.type !== "invoke") return undefined;
+    assert.equal(request.operation, "ticketdesk_list_comments");
+    inputs.push(request.input);
+    return {
+      type: "result", request_id: request.request_id,
+      value: { type: "record", value: { outcome: { type: "enum", value: "Found" }, comments: { type: "list", value: [] } } },
+      application_head: 3, replayed: false,
+    };
+  });
+  try {
+    const generated = await import(await compileTicketDeskClient(root)) as {
+      readonly TicketDeskClient: {
+        fromTransport(transport: DriverGeneratedApplicationTransport): {
+          listComments(parameters: { readonly organization_id: string; readonly ticket_id: string; readonly limit?: number }): Promise<{ readonly value: { readonly outcome: string } }>;
+        };
+      };
+    };
+    const driver = await DriverApplicationTransport.connect({ socketPath: fixture.path, identity });
+    const client = generated.TicketDeskClient.fromTransport(new DriverGeneratedApplicationTransport(driver));
+    const organization = "018f0f79-7b5e-7c03-9b12-b16f57a4c998";
+    const ticket = "018f0f79-7b5e-7c03-9b12-b16f57a4c999";
+
+    const omitted = await client.listComments({ organization_id: organization, ticket_id: ticket });
+    assert.equal(omitted.value.outcome, "Found");
+    await client.listComments({ organization_id: organization, ticket_id: ticket, limit: 7 });
+
+    assert.deepEqual(inputs, [
+      { organization_id: { type: "uuid", value: organization }, ticket_id: { type: "uuid", value: ticket } },
+      { organization_id: { type: "uuid", value: organization }, ticket_id: { type: "uuid", value: ticket }, limit: { type: "u64", value: "7" } },
+    ]);
+    await driver.shutdown();
+  } finally {
+    await fixture.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
