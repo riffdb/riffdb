@@ -67,6 +67,8 @@ const SERVICE_OPERATION_CUTOVER_HOLD_CLASSES: &[CutoverHoldClassV1] = &[
     CutoverHoldClassV1::Write, // 63: RecoverCommandOutcome
     CutoverHoldClassV1::Write, // 64: AbandonSaga
     CutoverHoldClassV1::Write, // 65: AcknowledgePromotionReceiptLoss
+    CutoverHoldClassV1::Write, // 66: GetClusterStatus
+    CutoverHoldClassV1::Write, // 67: ChangeCluster
 ];
 
 impl ServiceOperationV1 {
