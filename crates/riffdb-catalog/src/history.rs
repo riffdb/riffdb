@@ -536,6 +536,21 @@ pub(crate) fn derive_historical_partition(
         .primary_key()
         .decode_entity(key)
         .map_err(|_| CatalogError::new(CatalogErrorKind::InvalidHistoricalKey))?;
+    derive_partition_from_key_values(schema, entity, &key_values)
+}
+
+/// Derives an entity's partition from its primary-key values, in key order.
+///
+/// The aggregate's partition expression reads the root entity's key fields.
+/// A child entity's key begins with the root key's name and type sequence
+/// (validated by `SchemaIr`), so the leading values are the root key values
+/// whatever field IDs the child gives them. Evaluating the expression against
+/// the child's own field IDs would read unrelated fields.
+pub(crate) fn derive_partition_from_key_values(
+    schema: &SchemaIr,
+    entity: &EntitySchema,
+    key_values: &[CanonicalValue],
+) -> Result<PartitionKey, CatalogError> {
     let aggregate = schema
         .aggregate_for_entity(entity.id())
         .ok_or_else(|| CatalogError::new(CatalogErrorKind::InvalidHistoricalEvidence))?;

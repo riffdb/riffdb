@@ -116,6 +116,10 @@ name = "contract_migration_index_cover"
 path = "../../tests/migrations/contract_migration_index_cover.rs"
 
 [[test]]
+name = "contract_migration_child_partition"
+path = "../../tests/migrations/contract_migration_child_partition.rs"
+
+[[test]]
 name = "durable_event_consumers"
 path = "../../tests/durable_event_consumers.rs"
 

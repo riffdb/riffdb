@@ -2603,24 +2603,7 @@ pub fn derive_entity_partition_key(
     entity: EntityTypeId,
     record: &CanonicalRecord,
 ) -> Option<riffdb_types::PartitionKey> {
-    let aggregate = bundle
-        .bundle()
-        .schema()
-        .aggregates()
-        .iter()
-        .find(|aggregate| aggregate.owns(entity))?;
-    let values = SchemaRowValues { row: record };
-    let value = evaluate_expression(
-        aggregate.keys().expressions(),
-        aggregate.keys().partition_expression(),
-        &values,
-    )
-    .ok()?;
-    aggregate
-        .keys()
-        .partition_schema()
-        .encode_partition(&[value])
-        .ok()
+    record_partition(bundle.bundle().schema(), entity, record)
 }
 
 fn derive_partition(
@@ -2628,26 +2611,26 @@ fn derive_partition(
     entity: EntityTypeId,
     record: &CanonicalRecord,
 ) -> Result<riffdb_types::PartitionKey, MigrationFinding> {
-    let aggregate = plan
-        .candidate
-        .bundle()
-        .schema()
-        .aggregates()
+    record_partition(plan.candidate.bundle().schema(), entity, record)
+        .ok_or_else(|| MigrationFinding::new(migration_finding_code::INVALID_ROW).entity(entity))
+}
+
+/// The partition of one entity record: its aggregate's partition expression
+/// over the root-key prefix of the record's own primary key. A child entity
+/// names the root key fields with its own field IDs, so the expression is
+/// never evaluated against the record's field IDs directly.
+fn record_partition(
+    schema: &riffdb_contract_ir::SchemaIr,
+    entity: EntityTypeId,
+    record: &CanonicalRecord,
+) -> Option<riffdb_types::PartitionKey> {
+    let entity = schema.entity(entity)?;
+    let key_values = entity
+        .primary_key_fields()
         .iter()
-        .find(|aggregate| aggregate.owns(entity))
-        .ok_or_else(|| MigrationFinding::new(migration_finding_code::INVALID_ROW).entity(entity))?;
-    let values = SchemaRowValues { row: record };
-    let value = evaluate_expression(
-        aggregate.keys().expressions(),
-        aggregate.keys().partition_expression(),
-        &values,
-    )
-    .map_err(|_| MigrationFinding::new(migration_finding_code::INVALID_ROW).entity(entity))?;
-    aggregate
-        .keys()
-        .partition_schema()
-        .encode_partition(&[value])
-        .map_err(|_| MigrationFinding::new(migration_finding_code::INVALID_ROW).entity(entity))
+        .map(|field| field_value(record, *field).cloned())
+        .collect::<Option<Vec<_>>>()?;
+    crate::history::derive_partition_from_key_values(schema, entity, &key_values).ok()
 }
 
 fn derive_obsolete_indexes(
