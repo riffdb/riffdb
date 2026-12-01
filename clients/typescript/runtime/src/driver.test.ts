@@ -1666,3 +1666,72 @@ test("an omitted defaulted Limit parameter stays off the wire so the server appl
   }
 });
 
+// req: GEN-004, DRV-008
+test("a directly assigned optional<T> command input is omissible and stays off the wire", async () => {
+  const root = join(homedir(), "tmp", `riffdb-ts-optional-input-${process.pid}`);
+  const sources = join(root, "src");
+  await mkdir(sources, { recursive: true, mode: 0o700 });
+  const inputs: Array<unknown> = [];
+  const fixture = await DriverFixture.start((request) => {
+    if (request.type !== "invoke") return undefined;
+    assert.equal(request.operation, "adapter_row_policy_conformance_change_document_access");
+    inputs.push(request.input);
+    return {
+      type: "result", request_id: request.request_id,
+      value: { type: "record", value: { outcome: { type: "enum", value: "DocumentMissing" } } },
+      commit_sequence: 5, outcome_uri: "riffdb://outcomes/change/0", replayed: false,
+    };
+  });
+  try {
+    const { copyFile, writeFile } = await import("node:fs/promises");
+    const { execFile } = await import("node:child_process");
+    const { promisify } = await import("node:util");
+    const { pathToFileURL } = await import("node:url");
+    await copyFile(
+      new URL("../../../../fixtures/adapters/row-policy-conformance/generated/typescript/client.ts", import.meta.url).pathname,
+      join(sources, "client.ts"),
+    );
+    // `group_id: optional<uuid>` is assigned directly (`overwrite
+    // document.group_id = group_id`); a caller that leaves it out must compile.
+    await writeFile(join(sources, "usage.ts"), [
+      'import { AdapterRowPolicyConformanceClient } from "./client.js";',
+      "type Transport = Parameters<typeof AdapterRowPolicyConformanceClient.fromTransport>[0];",
+      "export async function changeAccessWithoutGroup(transport: Transport, ids: { readonly request: string; readonly organization: string; readonly document: string }): Promise<string> {",
+      "  const client = AdapterRowPolicyConformanceClient.fromTransport(transport);",
+      '  const result = await client.changeDocumentAccess({ request_id: ids.request, organization_id: ids.organization, document_id: ids.document, visibility: "Private" });',
+      "  return result.outcome.outcome;",
+      "}",
+      "",
+    ].join("\n"));
+    const tscPath = new URL("../node_modules/typescript/bin/tsc", import.meta.url).pathname;
+    const nodeTypesRoot = new URL("../node_modules/@types", import.meta.url).pathname;
+    await promisify(execFile)(process.execPath, [
+      tscPath, "--ignoreConfig", "--target", "ES2022", "--module", "NodeNext", "--moduleResolution", "NodeNext",
+      "--typeRoots", nodeTypesRoot, "--types", "node", "--strict", "--exactOptionalPropertyTypes",
+      "--rootDir", sources, "--outDir", join(root, "out"), join(sources, "client.ts"), join(sources, "usage.ts"),
+    ]).catch((error: { readonly stdout?: string }) => {
+      throw new Error(`the generated client rejected an omitted optional<T> input:\n${error.stdout ?? ""}`);
+    });
+    const usage = await import(pathToFileURL(join(root, "out", "usage.js")).href) as {
+      changeAccessWithoutGroup(transport: DriverGeneratedApplicationTransport, ids: { readonly request: string; readonly organization: string; readonly document: string }): Promise<string>;
+    };
+    const driver = await DriverApplicationTransport.connect({ socketPath: fixture.path, identity });
+    const ids = {
+      request: "018f0f79-7b5e-7c03-9b12-b16f57a4c990",
+      organization: "018f0f79-7b5e-7c03-9b12-b16f57a4c998",
+      document: "018f0f79-7b5e-7c03-9b12-b16f57a4c999",
+    };
+    assert.equal(await usage.changeAccessWithoutGroup(new DriverGeneratedApplicationTransport(driver), ids), "DocumentMissing");
+    assert.deepEqual(inputs, [{
+      request_id: { type: "uuid", value: ids.request },
+      organization_id: { type: "uuid", value: ids.organization },
+      document_id: { type: "uuid", value: ids.document },
+      visibility: { type: "enum", value: "Private" },
+    }]);
+    await driver.shutdown();
+  } finally {
+    await fixture.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+

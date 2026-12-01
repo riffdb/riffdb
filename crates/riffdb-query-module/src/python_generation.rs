@@ -13,9 +13,9 @@ use serde_json::{Value, json};
 
 use crate::QueryModule;
 use crate::generation::{
-    command_input_is_coalesced, command_secret_outputs, embedding_command_facades,
-    query_set_chunking_shape, rust_compact_result_shape, vector_inspection_facades,
-    workflow_revision_bindings, workflow_success_outcome_name,
+    command_secret_outputs, embedding_command_facades, query_set_chunking_shape,
+    rust_compact_result_shape, vector_inspection_facades, workflow_revision_bindings,
+    workflow_success_outcome_name,
 };
 use crate::template_generation::{
     generate_canonical_generation_model, go_python_string_literal, render_python_client_header,
@@ -631,8 +631,7 @@ pub(crate) fn python_generation_model(module: &QueryModule, contract: &ContractB
                         "name": python_identifier(field.name()),
                         "type": python_contract_type(field.value_type(), contract),
                         "is_idempotency": idempotency_field == Some(field.name()) && field.value_type().tag() == ValueTypeTag::String,
-                        "is_optional": field.value_type().is_optional()
-                            && command_input_is_coalesced(command, field.id().get()),
+                        "is_optional": field.value_type().is_optional(),
                     }),
                     field.name(),
                 )).collect::<Vec<_>>(),

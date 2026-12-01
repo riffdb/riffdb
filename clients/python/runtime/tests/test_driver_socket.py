@@ -273,10 +273,18 @@ class DriverSocketCommandUncertaintyTests(unittest.TestCase):
 
 
 _TICKETDESK_CLIENT = Path(__file__).resolve().parents[2] / "ticketdesk" / "generated.py"
+_ROW_POLICY_CLIENT = (
+    Path(__file__).resolve().parents[4]
+    / "fixtures/adapters/row-policy-conformance/generated/python/client.py"
+)
 
 
 def _load_ticketdesk_client() -> ModuleType:
-    spec = importlib.util.spec_from_file_location("ticketdesk_generated", _TICKETDESK_CLIENT)
+    return _load_generated_client("ticketdesk_generated", _TICKETDESK_CLIENT)
+
+
+def _load_generated_client(name: str, path: Path) -> ModuleType:
+    spec = importlib.util.spec_from_file_location(name, path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
@@ -335,6 +343,55 @@ class DriverSocketDefaultedParameterTests(unittest.TestCase):
         }
         self.assertEqual(inputs[0], ids)
         self.assertEqual(inputs[1], {**ids, "limit": {"type": "u64", "value": "7"}})
+
+    # req: GEN-004, DRV-008
+    def test_directly_assigned_optional_command_input_is_omissible(self) -> None:
+        # `group_id: optional<uuid>` is assigned directly by `overwrite
+        # document.group_id = group_id`; leaving it out sends null.
+        generated = _load_generated_client("row_policy_generated", _ROW_POLICY_CLIENT)
+        inputs: list[object] = []
+
+        def script(peer: _ScriptedDriver) -> None:
+            conn = peer.accept_verified()
+            while (invoke := _read_frame(conn)) is not None:
+                assert invoke["type"] == "invoke"
+                inputs.append(invoke["input"])
+                _write_frame(
+                    conn,
+                    {
+                        "type": "result",
+                        "request_id": invoke["request_id"],
+                        "value": {
+                            "type": "record",
+                            "value": {"outcome": {"type": "enum", "value": "DocumentMissing"}},
+                        },
+                        "application_head": 5,
+                        "cursor": None,
+                        "replayed": False,
+                    },
+                )
+            conn.close()
+
+        request = UUID("018f0f79-7b5e-7c03-9b12-b16f57a4c990")
+        organization = UUID("018f0f79-7b5e-7c03-9b12-b16f57a4c998")
+        document = UUID("018f0f79-7b5e-7c03-9b12-b16f57a4c999")
+        command_input = generated.ChangeDocumentAccessInput(
+            request_id=request,
+            organization_id=organization,
+            document_id=document,
+            visibility=generated.Visibility("Private"),
+        )
+        peer = _ScriptedDriver(script)
+        transport = SyncApplicationTransport.connect_driver_socket(peer.path, _METADATA)
+        try:
+            client = generated.AdapterRowPolicyConformanceClient.from_transport(transport)
+            result = client.change_document_access(command_input)
+        finally:
+            transport.close()
+            peer.finish()
+        self.assertEqual(result.outcome.outcome, "DocumentMissing")
+        self.assertEqual(len(inputs), 1)
+        self.assertEqual(inputs[0]["group_id"], {"type": "null"})  # type: ignore[index]
 
 
 class DriverSocketReactiveTests(unittest.IsolatedAsyncioTestCase):

@@ -3699,7 +3699,7 @@ pub(crate) fn typescript_generation_model(
                     "name": ts_identifier(field.name()),
                     "type": ts_contract_type(field.value_type(), contract),
                     "optional": (field.name() == idempotency_field_name && field.value_type().tag() == ValueTypeTag::String)
-                        || (field.value_type().is_optional() && command_input_is_coalesced(command, field.id().get())),
+                        || field.value_type().is_optional(),
                 })).collect::<Vec<_>>(),
                 "secret_outputs": secret_outputs.iter().map(|secret| json!({
                     "outcome": format!("{:?}", secret.outcome),
@@ -4241,8 +4241,7 @@ fn generate_typescript_source_base(module: &QueryModule, contract: &ContractBund
         for field in command.input().record().fields() {
             let optional = if (field.name() == idempotency
                 && field.value_type().tag() == ValueTypeTag::String)
-                || (field.value_type().is_optional()
-                    && command_input_is_coalesced(command, field.id().get()))
+                || field.value_type().is_optional()
             {
                 "?"
             } else {
@@ -5406,41 +5405,6 @@ pub(crate) fn go_set_chunk_less_expr(shape: &QuerySetChunkingShape) -> &'static 
             "len(items[j]) > len(items[j-1]) || (len(items[j]) == len(items[j-1]) && items[j] > items[j-1])"
         }
     }
-}
-
-pub(crate) fn command_input_is_coalesced(command: &CommandPlan, field_id: u32) -> bool {
-    let arena = command.expressions();
-    fn expr_references_input(
-        arena: &riffdb_contract_ir::ExpressionArena,
-        expr_id: riffdb_contract_ir::ExprId,
-        field_id: u32,
-    ) -> bool {
-        let Some(node) = arena.get(expr_id) else {
-            return false;
-        };
-        match node.kind() {
-            riffdb_contract_ir::ExpressionKind::InputField(id) => id.get() == field_id,
-            riffdb_contract_ir::ExpressionKind::Binary {
-                operator: riffdb_contract_ir::BinaryOperator::Coalesce,
-                left,
-                right,
-            } => {
-                expr_references_input(arena, *left, field_id)
-                    || expr_references_input(arena, *right, field_id)
-            }
-            _ => false,
-        }
-    }
-    arena.nodes().iter().any(|node| {
-        matches!(
-            node.kind(),
-            riffdb_contract_ir::ExpressionKind::Binary {
-                operator: riffdb_contract_ir::BinaryOperator::Coalesce,
-                left,
-                ..
-            } if expr_references_input(arena, *left, field_id)
-        )
-    })
 }
 
 pub(crate) fn query_set_chunking_shape(
