@@ -83,7 +83,7 @@ use crate::local_diagnostics::{
 use crate::output::{
     CommandIdentity, NormalCreateDisposition, Terminal, authoring_error, client_error,
     domain_failure, follower_failover_uncertain, local_error, local_error_with,
-    local_error_with_hint,
+    local_error_with_detail, local_error_with_hint,
     maintenance_uncertain, render_archive_restore_maintenance_start, render_bootstrap,
     render_commit, render_compilation_diagnostics, render_contract_deploy,
     render_contract_migration_control, render_contract_migration_lookup,
@@ -3031,6 +3031,28 @@ async fn application_command(
             .with_local_diagnostic(refusal.diagnostic);
         }
     };
+    // A requested driver socket that differs from one an existing driver
+    // configuration already names is refused before any remote mutation, with
+    // both sockets and the remedy, rather than after the install as an
+    // unexplained write failure.
+    if let Some(mismatch) = driver_socket_mismatch(
+        &deployment_root,
+        driver_config_output.as_deref(),
+        driver_socket.as_deref(),
+    ) {
+        let detail = format!(
+            "{} names [driver].socket {}, but --driver-socket is {}; {}",
+            mismatch.driver_config, mismatch.configured_socket, mismatch.requested_socket,
+            mismatch.recovery
+        );
+        return local_error_with_detail(
+            identity,
+            &mismatch,
+            mismatch.code,
+            mismatch.message,
+            &detail,
+        );
+    }
     let state_path = deployment_root.join("deployment-state.json");
     let requested_lock_hash = hex(locked.lock_identity().as_bytes());
     let mut state =
@@ -6182,6 +6204,59 @@ fn persist_driver_outputs(
         persist_private_file(&out_path, driver_env.as_bytes())?;
     }
     Ok(())
+}
+
+/// A `--driver-socket` that an existing driver configuration contradicts.
+#[derive(Debug, Serialize)]
+struct DriverSocketMismatch {
+    code: &'static str,
+    message: &'static str,
+    driver_config: String,
+    configured_socket: String,
+    requested_socket: String,
+    recovery: String,
+}
+
+/// Compares an explicit `--driver-socket` with the `[driver].socket` of the
+/// driver configurations the deploy would merge into: the
+/// `--driver-config-output` file and the deployment's own `driverd.toml`.
+/// One driver serves one socket, so a differing request cannot be merged.
+fn driver_socket_mismatch(
+    deployment_root: &Path,
+    driver_config_output: Option<&OsStr>,
+    driver_socket: Option<&OsStr>,
+) -> Option<DriverSocketMismatch> {
+    let raw = driver_socket?;
+    if validate_path(raw).is_err() || raw.as_encoded_bytes() == b"-" {
+        return None;
+    }
+    let requested = std::path::absolute(Path::new(raw)).ok()?;
+    let requested = requested.to_str()?;
+    let deployment_config = std::path::absolute(deployment_root.join("driverd.toml")).ok()?;
+    let output_config = driver_config_output
+        .filter(|out| validate_path(out).is_ok() && out.as_encoded_bytes() != b"-")
+        .and_then(|out| std::path::absolute(Path::new(out)).ok());
+    output_config
+        .into_iter()
+        .chain(std::iter::once(deployment_config))
+        .find_map(|path| {
+            let doc = load_existing_driver_config_doc(&path).ok()??;
+            let configured = doc.get("driver")?.get("socket")?.as_str()?.to_owned();
+            if configured == requested {
+                return None;
+            }
+            let driver_config = path.to_str()?.to_owned();
+            Some(DriverSocketMismatch {
+                code: "driver_socket_mismatch",
+                message: "the requested driver socket differs from the socket the existing driver configuration names",
+                recovery: format!(
+                    "rerun with --driver-socket {configured} to keep the existing driver, or change [driver].socket in {driver_config} (or remove the file) to move every application it serves to {requested}"
+                ),
+                driver_config,
+                configured_socket: configured,
+                requested_socket: requested.to_owned(),
+            })
+        })
 }
 
 fn load_existing_driver_config_doc(path: &Path) -> Result<Option<toml::Value>, ()> {

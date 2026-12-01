@@ -1174,6 +1174,182 @@ fn deploy_refuses_a_fact_declaring_role_without_minting_a_capability() -> TestRe
     Ok(())
 }
 
+/// A `--driver-socket` that differs from `[driver].socket` in the existing
+/// `--driver-config-output` file is refused with a typed error naming both
+/// sockets, the file, and the remedy, before any remote mutation: the file is
+/// left unchanged and no capability is minted.
+// req: DX-004
+#[test]
+fn deploy_refuses_a_driver_socket_that_differs_from_the_existing_driver_config() -> TestResult<()> {
+    const CONFIGURED: &str = "/tmp/riffdb-configured-driverd.sock";
+    const REQUESTED: &str = "/tmp/riffdb-requested-driverd.sock";
+
+    let bins = WorkspaceBinaries::resolve()?;
+    let work = tempfile::Builder::new()
+        .prefix("riffdb-prov-socket-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let app_src = work.path().join("agent-alpha-src");
+    copy_dir_recursive(&workspace_root().join("examples/agent-alpha"), &app_src)?;
+    let manifest_path = app_src.join("riffdb.application.json");
+    let lock_path = app_src.join("riffdb.application.lock.json");
+
+    let server_port = reserve_loopback_port()?;
+    let certs = TlsMaterial::copy_from_fixtures(work.path())?;
+    let server_config = write_multi_db_server_config(work.path(), server_port, &certs)?;
+    let mut server = DaemonProcess::spawn(&bins.riffdbd, &server_config)?;
+    server.wait_ready()?;
+    let endpoint = format!("https://127.0.0.1:{server_port}");
+    let ca_pem = path_str(&certs.ca_pem)?.to_owned();
+    let connection = [
+        "--output",
+        "json",
+        "--endpoint",
+        endpoint.as_str(),
+        "--tls-trust-root",
+        ca_pem.as_str(),
+        "--database",
+        "default",
+    ];
+    let creds_dir = work.path().join("creds");
+    fs::create_dir_all(&creds_dir)?;
+    fs::set_permissions(&creds_dir, fs::Permissions::from_mode(0o700))?;
+    let op_cred = creds_dir.join("operator.credential");
+    let op_cred_str = path_str(&op_cred)?.to_owned();
+    let boot = run_cli_json(
+        &bins.riffdb,
+        work.path(),
+        &[
+            &connection[..],
+            &[
+                "capability",
+                "bootstrap",
+                "--operator",
+                "--bearer-output",
+                &op_cred_str,
+            ],
+        ]
+        .concat(),
+    )?;
+    assert_eq!(boot["ok"], true, "{boot}");
+
+    let deployments = work.path().join("deployments");
+    fs::create_dir_all(&deployments)?;
+    fs::set_permissions(&deployments, fs::Permissions::from_mode(0o700))?;
+    let driver_toml = work.path().join("driverd.toml");
+    let existing = format!("[driver]\nsocket = \"{CONFIGURED}\"\n");
+    fs::write(&driver_toml, existing.as_bytes())?;
+    fs::set_permissions(&driver_toml, fs::Permissions::from_mode(0o600))?;
+    let driver_toml_str = path_str(&driver_toml)?.to_owned();
+
+    let out = run_cli(
+        &bins.riffdb,
+        work.path(),
+        &[
+            &connection[..],
+            &[
+                "--credential-file",
+                op_cred_str.as_str(),
+                "application",
+                "deploy",
+                path_str(&manifest_path)?,
+                "--lock",
+                path_str(&lock_path)?,
+                "--provision-role",
+                "AgentAlphaApplication",
+                "--deployment-dir",
+                path_str(&deployments)?,
+                "--driver-config-output",
+                driver_toml_str.as_str(),
+                "--driver-socket",
+                REQUESTED,
+            ],
+        ]
+        .concat(),
+    )?;
+    let body: Value = serde_json::from_slice(&out.stdout).map_err(|e| {
+        err(format!(
+            "deploy emitted no JSON ({e}): stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        ))
+    })?;
+    assert!(!out.status.success(), "deploy succeeded: {body}");
+    assert_eq!(body["ok"], false, "{body}");
+    let error = &body["error"];
+    assert_eq!(error["code"], "driver_socket_mismatch", "{body}");
+    assert_eq!(error["driver_config"], driver_toml_str.as_str(), "{body}");
+    assert_eq!(error["configured_socket"], CONFIGURED, "{body}");
+    assert_eq!(error["requested_socket"], REQUESTED, "{body}");
+    let recovery = error["recovery"]
+        .as_str()
+        .ok_or_else(|| err(format!("mismatch names no recovery: {body}")))?;
+    assert!(
+        recovery.contains(&format!("--driver-socket {CONFIGURED}")),
+        "{body}"
+    );
+    assert_eq!(fs::read_to_string(&driver_toml)?, existing);
+
+    // The same refusal in the default human output names both sockets.
+    let human = run_cli(
+        &bins.riffdb,
+        work.path(),
+        &[
+            &connection[2..],
+            &[
+                "--credential-file",
+                op_cred_str.as_str(),
+                "application",
+                "deploy",
+                path_str(&manifest_path)?,
+                "--lock",
+                path_str(&lock_path)?,
+                "--provision-role",
+                "AgentAlphaApplication",
+                "--deployment-dir",
+                path_str(&deployments)?,
+                "--driver-config-output",
+                driver_toml_str.as_str(),
+                "--driver-socket",
+                REQUESTED,
+            ],
+        ]
+        .concat(),
+    )?;
+    let human_text = String::from_utf8_lossy(&human.stderr);
+    assert!(!human.status.success());
+    assert!(
+        human_text.contains("driver_socket_mismatch"),
+        "{human_text}"
+    );
+    assert!(human_text.contains(CONFIGURED), "{human_text}");
+    assert!(human_text.contains(REQUESTED), "{human_text}");
+
+    server.stop()?;
+    // The only capability in the stopped database is the bootstrap operator.
+    let listed = run_cli_json(
+        &bins.riffdb,
+        work.path(),
+        &[
+            "--output",
+            "json",
+            "capability",
+            "list",
+            "--database-path",
+            path_str(&work.path().join("data/default.redb"))?,
+        ],
+    )?;
+    let capabilities = listed["result"]["capabilities"]
+        .as_array()
+        .ok_or_else(|| err(format!("capability list has no capabilities: {listed}")))?;
+    assert_eq!(
+        capabilities.len(),
+        1,
+        "a refused deployment minted: {listed}"
+    );
+    Ok(())
+}
+
 /// Copies the reactive ticketdesk example to `app_src`, appends `declarations`
 /// to its contract, replaces its roles with `roles` under the V6 source (whose
 /// roles name their selected row policies), and writes the lock.

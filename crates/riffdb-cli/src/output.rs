@@ -409,6 +409,25 @@ pub(crate) fn local_error_with<T: Serialize>(
     error_with_exit(command, error, code, message, exit)
 }
 
+/// A structured local error whose human line also carries `detail`, for a
+/// refusal whose remedy depends on caller-supplied values.
+pub(crate) fn local_error_with_detail<T: Serialize>(
+    command: CommandIdentity,
+    error: &T,
+    code: &'static str,
+    message: &'static str,
+    detail: &str,
+) -> Terminal {
+    Terminal::new(
+        command,
+        false,
+        error,
+        format!("{}: {code}: {message} ({detail})", command.as_str()),
+        true,
+        2,
+    )
+}
+
 pub(crate) fn uncertain(
     command: CommandIdentity,
     code: &'static str,

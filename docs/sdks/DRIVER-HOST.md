@@ -100,7 +100,12 @@ defaulting the Unix socket path to a short runtime path (`<= 100` bytes). When
 `[remote]` endpoint, `riffdb application deploy` merges the new database and
 role into `[[applications]]` (up to 64 application targets per daemon) so a
 single `riffdb-driverd` process and Unix socket can serve multiple databases and
-roles simultaneously:
+roles simultaneously. One daemon serves one socket: if `--driver-socket` names a
+different socket from the `[driver].socket` of the existing `--driver-config-output`
+file, or of the deployment directory's own `driverd.toml`, the deploy is refused
+with `driver_socket_mismatch` before it changes anything. The error names the
+file, `configured_socket`, `requested_socket`, and the remedy: rerun with the
+configured socket, or change or remove that file's `[driver].socket`:
 
 The emitted `RIFFDB_ROLE_HASH` pins the symbolic role definition in the exact
 application lock. It differs from the bound authorization identity, which also
