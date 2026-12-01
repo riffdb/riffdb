@@ -661,15 +661,9 @@ impl RedbMaintenanceStorage {
             Some(_) => return Err(storage_error(StorageErrorKind::RequestConflict)),
             None => {}
         }
-        let mut bytes = Vec::with_capacity(CONTROL_JOIN_MARKER_BYTES);
-        bytes.extend_from_slice(CONTROL_JOIN_MARKER_MAGIC);
-        bytes.extend_from_slice(&identity.node_id.get().to_le_bytes());
-        bytes.extend_from_slice(identity.cluster_id.as_bytes());
-        let crc = crate::locator_snapshot::crc32c(&bytes);
-        bytes.extend_from_slice(&crc.to_le_bytes());
         crate::migration_stage::cutover_stage::write_file_durably(
             &self.control_join_marker_path(),
-            &bytes,
+            &encode_control_join_marker(identity),
         )
     }
 
@@ -688,9 +682,6 @@ impl RedbMaintenanceStorage {
         &self,
     ) -> Result<Option<riffdb_storage_api::control_store::ControlStoreIdentityV1>, StorageError>
     {
-        use riffdb_storage_api::control_store::{
-            ControlClusterIdV1, ControlNodeIdV1, ControlStoreIdentityV1,
-        };
         let path = self.control_join_marker_path();
         let mut bytes = Vec::new();
         match std::fs::File::open(&path) {
@@ -703,23 +694,7 @@ impl RedbMaintenanceStorage {
                     .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
             }
         }
-        let corrupt = || storage_error(StorageErrorKind::CorruptData);
-        if bytes.len() != CONTROL_JOIN_MARKER_BYTES {
-            return Err(corrupt());
-        }
-        let (body, crc) = bytes.split_at(CONTROL_JOIN_MARKER_BYTES - 4);
-        if crate::locator_snapshot::crc32c(body).to_le_bytes() != crc
-            || !body.starts_with(CONTROL_JOIN_MARKER_MAGIC)
-        {
-            return Err(corrupt());
-        }
-        let rest = &body[CONTROL_JOIN_MARKER_MAGIC.len()..];
-        let node_id = <[u8; 8]>::try_from(&rest[..8]).map_err(|_| corrupt())?;
-        let cluster_id = <[u8; 16]>::try_from(&rest[8..24]).map_err(|_| corrupt())?;
-        Ok(Some(ControlStoreIdentityV1 {
-            node_id: ControlNodeIdV1::new(u64::from_le_bytes(node_id)).ok_or_else(corrupt)?,
-            cluster_id: ControlClusterIdV1::new(cluster_id).ok_or_else(corrupt)?,
-        }))
+        decode_control_join_marker(&bytes).map(Some)
     }
 
     /// Opens this database's existing control store under the exclusive
@@ -4076,6 +4051,48 @@ fn unknown() -> StorageError {
     storage_error(StorageErrorKind::CommitStatusUnknown)
 }
 
+/// The join marker's bytes (ADR-0387 annex 4.5, ADR-0414 decision 4(d)):
+/// `RDBJOIN1`, the node id (u64 LE), the cluster id, and a CRC-32C of the
+/// preceding bytes (u32 LE); 36 bytes.
+fn encode_control_join_marker(
+    identity: riffdb_storage_api::control_store::ControlStoreIdentityV1,
+) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(CONTROL_JOIN_MARKER_BYTES);
+    bytes.extend_from_slice(CONTROL_JOIN_MARKER_MAGIC);
+    bytes.extend_from_slice(&identity.node_id.get().to_le_bytes());
+    bytes.extend_from_slice(identity.cluster_id.as_bytes());
+    let crc = crate::locator_snapshot::crc32c(&bytes);
+    bytes.extend_from_slice(&crc.to_le_bytes());
+    bytes
+}
+
+/// The identity a join marker names; a marker that fails its length, magic,
+/// checksum or nonzero ids is corrupt.
+fn decode_control_join_marker(
+    bytes: &[u8],
+) -> Result<riffdb_storage_api::control_store::ControlStoreIdentityV1, StorageError> {
+    use riffdb_storage_api::control_store::{
+        ControlClusterIdV1, ControlNodeIdV1, ControlStoreIdentityV1,
+    };
+    let corrupt = || storage_error(StorageErrorKind::CorruptData);
+    if bytes.len() != CONTROL_JOIN_MARKER_BYTES {
+        return Err(corrupt());
+    }
+    let (body, crc) = bytes.split_at(CONTROL_JOIN_MARKER_BYTES - 4);
+    if crate::locator_snapshot::crc32c(body).to_le_bytes() != crc
+        || !body.starts_with(CONTROL_JOIN_MARKER_MAGIC)
+    {
+        return Err(corrupt());
+    }
+    let rest = &body[CONTROL_JOIN_MARKER_MAGIC.len()..];
+    let node_id = <[u8; 8]>::try_from(&rest[..8]).map_err(|_| corrupt())?;
+    let cluster_id = <[u8; 16]>::try_from(&rest[8..24]).map_err(|_| corrupt())?;
+    Ok(ControlStoreIdentityV1 {
+        node_id: ControlNodeIdV1::new(u64::from_le_bytes(node_id)).ok_or_else(corrupt)?,
+        cluster_id: ControlClusterIdV1::new(cluster_id).ok_or_else(corrupt)?,
+    })
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -4083,6 +4100,49 @@ mod tests {
     use super::*;
 
     static NEXT_TEST_PATH: AtomicU64 = AtomicU64::new(1);
+
+    // ADR-0414 decision 4(d): the join marker's encoding is frozen by its
+    // compatibility fixture, and every damaged form is corrupt.
+    // req: CPC-030
+    #[test]
+    fn the_join_marker_encoding_matches_its_compatibility_fixture() {
+        use riffdb_storage_api::control_store::{
+            ControlClusterIdV1, ControlNodeIdV1, ControlStoreIdentityV1,
+        };
+        let identity = ControlStoreIdentityV1 {
+            node_id: ControlNodeIdV1::new(0x0102_0304_0506_0708).unwrap(),
+            cluster_id: ControlClusterIdV1::new([0x5a; 16]).unwrap(),
+        };
+        let encoded = encode_control_join_marker(identity);
+        let hex = encoded
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+            + "\n";
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/compatibility/control-join-marker-v1.hex");
+        if std::env::var_os("RIFFDB_REGENERATE_JOURNAL_FRAME_FIXTURES").is_some() {
+            fs::write(&path, &hex).expect("write the join marker fixture");
+            return;
+        }
+        assert_eq!(
+            hex,
+            fs::read_to_string(&path).expect("the join marker compatibility fixture")
+        );
+        assert_eq!(encoded.len(), CONTROL_JOIN_MARKER_BYTES);
+        assert_eq!(decode_control_join_marker(&encoded).unwrap(), identity);
+        let corrupt = |bytes: &[u8]| {
+            decode_control_join_marker(bytes).map_err(|error| error.kind())
+                == Err(StorageErrorKind::CorruptData)
+        };
+        for index in 0..encoded.len() {
+            let mut damaged = encoded.clone();
+            damaged[index] ^= 1;
+            assert!(corrupt(&damaged), "a flipped byte {index} is corrupt");
+        }
+        assert!(corrupt(&encoded[..encoded.len() - 1]));
+        assert!(corrupt(&[encoded.as_slice(), &[0]].concat()));
+    }
 
     struct TestRoot(PathBuf);
 
