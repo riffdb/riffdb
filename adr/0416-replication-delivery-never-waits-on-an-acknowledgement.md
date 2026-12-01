@@ -1,11 +1,11 @@
 ---
 adr: "0416"
 title: Replication Delivery Never Waits On An Acknowledgement
-status: proposed
+status: accepted
 tier: guarantee
 date: 2026-12-01
-accepted: null
-acceptance: null
+accepted: 2026-12-01
+acceptance: 'maintainer, in session, 2026-12-01: exact text accepted as it stands at fcb545adf'
 requires: [ADR-0413, ADR-0296, ADR-0380, ADR-0387]
 amends:
   - ADR-0413 decisions 2 and 3, by applying an open's acknowledgement as the stream's first on-stream acknowledgement and by bounding only a stream's establishment with the request deadline.

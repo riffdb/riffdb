@@ -1459,7 +1459,11 @@ amend Stage B so the asynchronous tier precedes and does not require consensus.
   resume MUST be possible from any acknowledged sequence the primary retains and
   MUST answer a pruned resume with the typed `history_pruned` outcome. A stream
   or acknowledgement carrying a stale epoch or foreign incarnation MUST be
-  refused with a typed outcome. Under an ADR-0387 control plane the leadership
+  refused with a typed outcome. A request deadline MUST bound only a stream's
+  establishment; an established stream MUST end only at its idle or lifetime
+  limit, a refusal, cancellation or transport liveness failure, and the source
+  MUST NOT withhold a frame while any acknowledgement, including the one its
+  open carries, is being recorded. Under an ADR-0387 control plane the leadership
   epoch is the epoch base plus the Raft term of the designation entry's own log
   id, and a member MUST NOT apply a frame of an epoch lower than its persisted
   vote that it received after that vote, nor acknowledge any frame of such an
