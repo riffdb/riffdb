@@ -293,6 +293,20 @@ Amendment 1 decision 3's Standard mechanism. Its other decisions stand.
    resume. These are ADR-0296 decision 6's rechecks. The transaction is
    decision 7's drained root and replaces decision 8's control transaction.
    A failed check skips that hold and never fails the materialization.
+   The store flag is only a backstop: the proposal reads P before it sets the
+   flag (`online_migration_driver.rs:806`), and a carrying commit between the
+   two would be a hold row after P. So no advance is offered while a proposal
+   is open. The freeze state is the server's (`cutover_quorum.rs:246-249`),
+   which the storage transaction cannot read, so the source-control owner
+   withholds offers instead. An offer is admitted through
+   `admit_acknowledgement` (`cutover_quorum.rs:565-573`) and holds that
+   admission until it is withdrawn or the transaction that took it commits or
+   aborts. Offers are taken and withdrawn under one slot lock. The freeze
+   (`freeze_hold_rows`, `daemon_online_migration.rs:218-229`) begins before P
+   is read (`cutover_quorum.rs:549`), so no new offer is admitted. It then
+   withdraws every untaken offer, and `drain_acknowledgements`
+   (`cutover_quorum.rs:579-582`) waits for each taken one to finish. No offer
+   exists from then until the freeze guard drops at the proposal's end.
 3. **No receipt.** The advance appends no receipt, so it never feeds itself.
    Decision 4's two rules stay for the Hardened control transaction and for
    hold receipts already in history.
@@ -325,8 +339,9 @@ Amendment 1 decision 3's Standard mechanism. Its other decisions stand.
    replays the extent without it; after the commit the new hold stands. Both
    are at or below a point the follower made durable, so retention never
    drops below the follower.
-7. **Unchanged.** A cutover freeze stops the advance through decision 2's flag
-   check, and the advance moves no tail, so P is unaffected. Reclamation and
+7. **Unchanged.** No hold row commits from the freeze's drain until the
+   proposal ends (decision 2), as ADR-0380 decisions 5 and 8 and ADR-0416's
+   trigger require. Reclamation and
    offline prune read persisted holds, which only rise; a cut in the same
    batch was proved against the lower hold. ADR-0335's snapshot is written
    when a materialization advances the frontier (`store.rs:6454`), as today.
@@ -350,7 +365,13 @@ Amendment 1 decision 3's Standard mechanism. Its other decisions stand.
     the old or the new hold bytes, the same both times, and retains history at
     or above it. The same file shows that a direct write's drain and clean
     close carry the advance, that a set cutover flag or an idle store carries
-    none, and that no hold receipt is appended. A storage test per carrying
+    none, and that no hold receipt is appended. A server test beside today's
+    freeze test (`replication_source_tests.rs:450`),
+    `a_carrying_commit_during_an_open_proposal_carries_no_hold_advance`, offers
+    an advance, opens a freeze, forces a background checkpoint and a direct
+    write's drain while the proposal is open, and shows both commit with the
+    hold row unchanged, and that an offer taken before the freeze has
+    committed before the drain returns. A storage test per carrying
     site shows the owner's rebase keeps the validation, and another
     `RetainedHistory` write in the same commit revokes it.
 
