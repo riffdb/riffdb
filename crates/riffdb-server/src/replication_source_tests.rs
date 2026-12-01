@@ -584,6 +584,23 @@ async fn production_source_bootstrap_resumes_exact_pages_and_attaches_to_retaine
         .await
         .unwrap();
     assert!(!ready(), "the changed report replaced the earlier one");
+    // An earlier open whose acknowledgement is applied only after a later
+    // open's: the earlier open is ordered by its open, not by when its
+    // acknowledgement lands, so its reports never replace the later ones.
+    let mut earlier = opened(stage_ready);
+    let mut later = opened(riffdb_service::CutoverStreamReportsV1::NONE);
+    let point = riffdb_service::ReplicationAcknowledgementSink::take_pending(&mut later).unwrap();
+    riffdb_service::ReplicationAcknowledgementSink::acknowledge(&mut later, point)
+        .await
+        .unwrap();
+    let point = riffdb_service::ReplicationAcknowledgementSink::take_pending(&mut earlier).unwrap();
+    riffdb_service::ReplicationAcknowledgementSink::acknowledge(&mut earlier, point)
+        .await
+        .unwrap();
+    assert!(
+        !ready(),
+        "a delayed earlier open's reports never replace a later open's"
+    );
     assert_eq!(
         current_history(),
         at_open,

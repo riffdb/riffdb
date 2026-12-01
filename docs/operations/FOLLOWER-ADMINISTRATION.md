@@ -284,7 +284,12 @@ quorum is back.
   from an earlier open never replaces a later open's. The check before the
   stream refuses an absent or retired registration, a point behind an
   attached follower's acknowledged position, or a registration no
-  acknowledgement could attach, with `InvalidPosition` and no frame. When the
+  acknowledgement could attach (one still awaiting its bootstrap, unless
+  the open is a switchover's re-attaching follower within the primary's
+  retained history), with `InvalidPosition` and no frame. The check judges
+  the open's point on the same published history its acknowledgement is
+  judged on, including writes the primary has journaled but not yet
+  checkpointed. When the
   first acknowledgement itself is refused, the stream has already been
   established: it closes with that typed refusal, possibly after some frames,
   and its `StreamChangelog` audit pair is Started/Succeeded, with the
@@ -302,6 +307,10 @@ quorum is back.
   The follower bounds its own open by 30 seconds and reopens after the
   lifetime, when its own cutover reports change (they ride only on an
   open), or when it owes an acknowledgement across a leadership-epoch step.
+  A stream's acknowledgement runs to its end even when the stream does: an
+  acknowledgement in flight when its follower disconnects keeps that
+  stream's slot, one of the primary's 16, until it is applied or refused,
+  which takes at most the 15-minute stream lifetime.
 
   On the wire, `ReplicationService/StreamChangelog` is bidirectional. The
   first request is the `StreamChangelogRequest` open; each later request is a

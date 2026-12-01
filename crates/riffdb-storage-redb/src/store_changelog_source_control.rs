@@ -152,7 +152,8 @@ impl RedbOperationalPorts {
     /// it precedes is), at or past its stored fence. `false` only for a
     /// registration awaiting bootstrap whose acknowledgement at `acknowledged`
     /// would be a delta switchover attach on the current history, checked
-    /// read-only on the same root: that acknowledgement, applied on the
+    /// read-only on the published history (checkpoint root plus journal
+    /// suffix) as the acknowledgement is: that acknowledgement, applied on the
     /// stream, attaches it. Every other hold is an invalid position: an
     /// absent or retired hold, a registration no acknowledgement attaches, a
     /// lineage the hold's does not continue, or a point behind an attached
@@ -167,8 +168,11 @@ impl RedbOperationalPorts {
         if self.shared.is_follower_mode() {
             return Err(storage_error(StorageErrorKind::Unavailable).into());
         }
-        let root = self.shared.capture_checkpoint_root()?;
-        let table = root.open_table(SOURCE_HOLDS).map_err(table_error)?;
+        // The published history, checkpoint root plus journal suffix, that
+        // the open's acknowledgement is judged on: a point the source has
+        // only journaled is on it.
+        let source = self.shared.capture_source_validation_pin()?;
+        let table = source.open_table(SOURCE_HOLDS).map_err(table_error)?;
         let key = Hold::storage_key_for(id, Kind::FollowerAcknowledgement);
         let Some(row) = table.get(key.as_slice()).map_err(precommit_storage_error)? else {
             return Err(Refusal::InvalidPosition);
@@ -183,7 +187,8 @@ impl RedbOperationalPorts {
             State::Registered(policy) => match policy.phase() {
                 Phase::Attached => policy.hold(),
                 Phase::AwaitingBootstrap => {
-                    let history = crate::changelog_v3_roots::read_checkpoint_roots(&root)?
+                    let history = source
+                        .history()?
                         .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
                     let attaching =
                         Hold::new(id, Kind::FollowerAcknowledgement, lineage, acknowledged);

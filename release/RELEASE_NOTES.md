@@ -496,7 +496,12 @@ are not part of the `v0.2.5` artifacts.
   its cutover reports count once it is applied, never replacing a later
   open's. An absent or retired registration is still refused
   `InvalidPosition` before any frame, and the check takes no bootstrap job
-  permit, so paced acknowledgements never refuse an open. A busy stream
+  permit, so paced acknowledgements never refuse an open. The check judges
+  the open's point on the primary's published history, journal included, so
+  a switchover's re-attaching follower is not refused at a point the primary
+  has not yet checkpointed. An acknowledgement in flight when its follower
+  disconnects keeps that stream's slot, one of 16, until it ends, at most
+  the 15-minute lifetime. A busy stream
   keeps one `StreamChangelog` audit pair for its lifetime. Audit change: an
   open whose first acknowledgement is refused on the stream is audited
   Started/Succeeded, with the refusal in replication telemetry, where it was
