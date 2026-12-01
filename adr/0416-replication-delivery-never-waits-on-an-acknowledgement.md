@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-12-01
 accepted: 2026-12-01
-acceptance: 'maintainer, in session, 2026-12-01: exact text accepted as it stands at fcb545adf'
+acceptance: 'maintainer, in session, 2026-12-01: exact text accepted as it stands at fcb545adf; Amendment 1 accepted in session, 2026-12-01, exact text as it stands at f28fae810'
 requires: [ADR-0413, ADR-0296, ADR-0380, ADR-0387]
 amends:
   - ADR-0413 decisions 2 and 3, by applying an open's acknowledgement as the stream's first on-stream acknowledgement and by bounding only a stream's establishment with the request deadline.
@@ -144,7 +144,7 @@ without waiting to process earlier replies.
    `REP-006` are unchanged. Their waits and release rules hold, and decisions
    2 and 4 shorten them.
 
-### Amendment 1: only a write to retained history revokes a completed validation (proposed)
+### Amendment 1: only a write to retained history revokes a completed validation (accepted 2026-12-01)
 
 Decision 5 counted the yields before decision 4 was built. WP-1008 (67d333dba)
 ran the 180 s endurance campaign (`tests/endurance_campaign.rs`, branch
