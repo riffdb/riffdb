@@ -204,6 +204,30 @@ its first bootstrap. Its first source has to come from somewhere else.
    enters the file, and the file still grants nothing: the member leaf and
    the hold `member add` recorded are what the source checks.
 
+### Amendment 2: the join file names the database lineage (proposed)
+
+An empty-directory joiner's first bootstrap must name the database id,
+history incarnation and leadership epoch: the source refuses incarnation 0
+and epoch 0 as `INVALID_POSITION`, and another database or incarnation as
+`FOREIGN_LINEAGE`. ADR-0403 decision 6 already lets the epoch be low: the
+source serves a request lineage that continues into its manifest's, and the
+follower takes the real epoch from the manifest fence. Nothing on an empty
+joiner holds the database id or the incarnation.
+
+1. **The file carries them.** `riffdb.cluster-join/v1` gains `database_id`
+   and `history_incarnation`, read from the writer's own store when the file
+   is written. Neither is a secret, and neither grants anything.
+2. **First bootstrap only.** An empty-directory joiner names them, with
+   epoch 1, in its first bootstrap request to the designee Amendment 1
+   names, and adopts the manifest fence's lineage (ADR-0403 decision 6). A
+   node that holds a store uses its store's lineage and never reads them.
+3. **A stale file fails closed.** A file whose incarnation the source no
+   longer serves is refused as `FOREIGN_LINEAGE`. The joiner refuses start as
+   `RDB-CONFIG-0001` with Amendment 1's remedy: regenerate the file and start
+   again.
+4. **Unchanged.** `StreamChangelogRequest` and its validation rules do not
+   change; no lineage is configured.
+
 ## Options considered
 
 1. **Primary mints, joiner starts from a join file (chosen).** This is
