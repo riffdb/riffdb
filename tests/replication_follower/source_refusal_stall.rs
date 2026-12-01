@@ -102,6 +102,7 @@ fn assert_redacted(line: &str, fixture: &Fixture, secret: &str) {
         "127.0.0.1",
         "https://",
         &fixture.endpoint("primary"),
+        &fixture.endpoint("follower"),
         fixture.root().to_str().unwrap(),
     ] {
         assert!(
@@ -174,46 +175,141 @@ fn assert_accepted(record: &Value, reason: &str) {
     assert_eq!(record["attributes"]["reason"], reason);
 }
 
-// A follower started before its primary's first contract deploy is refused
-// UNAVAILABLE at every bootstrap attempt. It keeps retrying, reports the
-// refusal once it has lasted the stall period, and reports the recovery
-// once the deploy lets it bootstrap. It serves nothing, health included,
-// before its first bootstrap, so its health is asserted in the next test.
+// A follower pointed at a node that is still a standby, before that node is
+// promoted, is refused UNAVAILABLE at every bootstrap attempt: a standby
+// serves no replication stream. It keeps retrying, reports the refusal once
+// it has lasted the stall period, and reports the recovery once the
+// promotion lets it bootstrap from the new primary. It serves nothing,
+// health included, before its first bootstrap, so its health is asserted in
+// the next test.
 // req: REP-003
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_follower_started_before_the_first_deploy_reports_the_refusal_and_its_recovery() {
-    let fixture = Fixture::new();
+async fn a_follower_of_a_standby_reports_the_refusal_and_its_recovery_once_the_standby_is_promoted()
+{
+    let fixture = Fixture::with_peers(&["third"]);
     let mut primary = fixture.start("primary", None);
     stop(&mut primary);
     let (lineage, admin, _) = seed_primary(&fixture.database("primary"));
     let mut primary = fixture.start("primary", None);
     let mut client = fixture.client("primary").await;
     let replication = create_replication_capability(&mut client, &admin).await;
-    fixture.configure_follower(lineage, &replication);
-    let mut follower = spawn_logged(&fixture, "follower", Some("follower"));
+    super::workload::deploy(&mut client, &admin).await;
+    let fence_token = super::primary_fence::create_fence_capability(&mut client, &admin).await;
+    let target = v1::ReplicationFollowerTarget {
+        database_id: lineage.database_id().as_bytes().to_vec(),
+        history_incarnation: lineage.history_incarnation(),
+        leadership_epoch: lineage.leadership_epoch().get(),
+        hold_id: vec![1; 16],
+    };
+    let Some(v1::register_follower_response::Result::Receipt(registered)) = client
+        .register_follower(
+            v1::RegisterFollowerRequest {
+                request_id: request_id(0x60),
+                target: Some(target.clone()),
+                hold_budget_sequences: 100,
+                expires_at_application_sequence: None,
+            },
+            &admin,
+        )
+        .await
+        .unwrap()
+        .result
+    else {
+        panic!("registered follower")
+    };
+    let relay = super::proxy::Proxy::start(fixture.channel("primary").await).await;
+    let attached = relay.observe_attached_frame();
+    fixture.configure_follower_via(lineage, &replication, relay.endpoint());
+    let mut standby = fixture.start("follower", Some("follower"));
+    tokio::time::timeout(Duration::from_secs(30), attached)
+        .await
+        .unwrap()
+        .unwrap();
 
-    let (line, refusing) =
-        wait_for_record(&fixture, "follower", "RDB-LOG-0309", "unavailable").await;
+    // The third node follows the standby at the lineage its promotion will
+    // publish: the next incarnation at the next leadership epoch.
+    let promoted = riffdb_storage_api::ChangelogLineageV3::new_with_catalog(
+        lineage.database_id(),
+        lineage.history_incarnation() + 1,
+        riffdb_storage_api::LeadershipEpochV1::new(lineage.leadership_epoch().get() + 1).unwrap(),
+        lineage.catalog_digest(),
+    )
+    .unwrap();
+    fixture.configure_source_with_hold(
+        "third",
+        promoted,
+        &replication,
+        &fixture.endpoint("follower"),
+        "02020202020202020202020202020202",
+    );
+    let mut third = spawn_logged(&fixture, "third", Some("follower"));
+    let (line, refusing) = wait_for_record(&fixture, "third", "RDB-LOG-0309", "unavailable").await;
     assert_refusing(&refusing, "unavailable");
     assert_redacted(&line, &fixture, &replication);
     assert!(
-        records(&fixture, "follower", "RDB-LOG-0310").is_empty(),
+        records(&fixture, "third", "RDB-LOG-0310").is_empty(),
         "no recovery while the source still refuses"
     );
 
-    super::workload::deploy(&mut client, &admin).await;
-    assert_ready(&follower);
-    let (line, accepted) =
-        wait_for_record(&fixture, "follower", "RDB-LOG-0310", "unavailable").await;
+    let fence = client
+        .fence_replication_primary(
+            v1::FenceReplicationPrimaryRequest {
+                request_id: request_id(0x61),
+                operation_id: request_id(0x62),
+                target: Some(target.clone()),
+                registration_generation: registered.registration_generation,
+            },
+            &CallMetadata::authenticated(
+                riffdb_client_rust::BearerCredential::new(&fence_token).unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        fence.result,
+        Some(v1::fence_replication_primary_response::Result::Receipt(_))
+    ));
+    let receipt = fixture
+        .client("follower")
+        .await
+        .promote_follower(
+            v1::PromoteFollowerRequest {
+                request_id: request_id(0x63),
+                operation_id: request_id(0x64),
+                fence_operation_id: request_id(0x62),
+                target: Some(target),
+                registration_generation: registered.registration_generation,
+                lossless_switchover: false,
+            },
+            &admin,
+        )
+        .await
+        .expect("the standby is promoted")
+        .receipt
+        .unwrap();
+    assert_eq!(
+        (receipt.history_incarnation, receipt.leadership_epoch),
+        (
+            promoted.history_incarnation(),
+            promoted.leadership_epoch().get()
+        ),
+        "the promotion published the lineage the third node follows"
+    );
+
+    assert_ready(&third);
+    let (line, accepted) = wait_for_record(&fixture, "third", "RDB-LOG-0310", "unavailable").await;
     assert_accepted(&accepted, "unavailable");
     assert_redacted(&line, &fixture, &replication);
     assert_eq!(
-        records(&fixture, "follower", "RDB-LOG-0310").len(),
+        records(&fixture, "third", "RDB-LOG-0310").len(),
         1,
         "one recovery record"
     );
-    stop(&mut follower);
+    stop(&mut third);
+    drop(client);
+    stop(&mut standby);
     stop(&mut primary);
+    relay.shutdown().await;
 }
 
 // A bootstrapped follower whose primary stops answering is refused at the
