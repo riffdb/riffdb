@@ -2599,13 +2599,15 @@ messages
     1 mode optional .riffdb.v1.ClusterAcknowledgementMode
     2 acknowledgement_count optional uint32
     3 auto_failover optional bool
-  riffdb.v1.ClusterStatus fields=6
+  riffdb.v1.ClusterStatus fields=8
     1 cluster_id optional bytes
     2 node_id optional uint64
     3 members repeated .riffdb.v1.ClusterMember
     4 membership_changing optional bool
     5 designated_node_id optional uint64
     6 policy optional .riffdb.v1.ClusterPolicy
+    7 database_id optional bytes
+    8 history_incarnation optional uint64
   riffdb.v1.ClusterVoterReplacement fields=2
     1 voter_node_id optional uint64
     2 learner_node_id optional uint64

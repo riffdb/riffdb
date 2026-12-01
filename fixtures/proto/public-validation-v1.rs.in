@@ -12614,6 +12614,12 @@ fn validate_cluster_status(status: &v1::ClusterStatus) -> Result<(), PublicWireE
             return Err(PublicWireError::InvalidIdentity);
         }
     }
+    // ADR-0414 Amendment 2: the answering store's lineage, both or neither.
+    match (status.database_id.len(), status.history_incarnation) {
+        (0, 0) => {}
+        (16, incarnation) if incarnation != 0 => {}
+        _ => return Err(PublicWireError::InvalidIdentity),
+    }
     validate_cluster_policy(status.policy.as_ref().ok_or(PublicWireError::MissingRequiredField)?)
 }
 fn validate_get_cluster_status(message: &v1::GetClusterStatusRequest) -> Result<(), PublicWireError> {

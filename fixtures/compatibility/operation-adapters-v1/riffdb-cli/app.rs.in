@@ -18158,8 +18158,16 @@ fn join_document(
             })
         })
         .collect::<Result<Vec<_>, &'static str>>()?;
-    riffdb_types::ClusterJoinFileV1::new(cluster_id, members, designated_node_id)
-        .map_err(|_| invalid)
+    // ADR-0414 Amendment 2: the lineage the answering node's store records.
+    let database_id = <[u8; 16]>::try_from(status.database_id.as_slice()).map_err(|_| invalid)?;
+    riffdb_types::ClusterJoinFileV1::new(
+        cluster_id,
+        members,
+        designated_node_id,
+        database_id,
+        status.history_incarnation,
+    )
+    .map_err(|_| invalid)
 }
 
 /// Writes `status`'s membership as a `riffdb.cluster-join/v1` join file at
@@ -18398,11 +18406,16 @@ mod tests {
             node_id: 1,
             members: vec![member(1, true), member(2, false)],
             designated_node_id: 1,
+            database_id: vec![5; 16],
+            history_incarnation: 3,
             ..Default::default()
         };
         for designee in [JoinFileDesignee::AnsweringNode, JoinFileDesignee::Designated] {
             let file = join_document(&status, designee).unwrap();
             assert_eq!(file.designated_node_id, 1);
+            // ADR-0414 Amendment 2: the answering store's lineage.
+            assert_eq!(file.database_id, [5; 16]);
+            assert_eq!(file.history_incarnation, 3);
             assert_eq!(
                 riffdb_types::ClusterJoinFileV1::decode(&file.encode()).unwrap(),
                 file
@@ -18418,6 +18431,12 @@ mod tests {
                 .unwrap()
                 .designated_node_id,
             1
+        );
+        // A status without the answering store's lineage writes no file.
+        status.history_incarnation = 0;
+        assert_eq!(
+            join_document(&status, JoinFileDesignee::AnsweringNode),
+            Err("output_render_failed")
         );
     }
 

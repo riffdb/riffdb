@@ -1355,6 +1355,10 @@ pub struct ClusterStatus {
     pub designated_node_id: u64,
     #[prost(message, optional, tag = "6")]
     pub policy: ::core::option::Option<ClusterPolicy>,
+    #[prost(bytes = "vec", tag = "7")]
+    pub database_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint64, tag = "8")]
+    pub history_incarnation: u64,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GetClusterStatusRequest {
