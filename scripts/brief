@@ -169,7 +169,7 @@ if package_id.nil?
   warn USAGE
   exit 2
 end
-package_id = "WP-#{package_id}" if package_id.match?(/\A\d{3}\z/)
+package_id = "WP-#{package_id}" if package_id.match?(/\A\d{3,}\z/)
 unless package_id.match?(/\AWP-\d{3,}\z/)
   warn "expected WP-NNN, got #{package_id.inspect}"
   exit 2

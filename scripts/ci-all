@@ -109,6 +109,7 @@ trap - EXIT INT TERM
 ./scripts/check-adr-form
 ./scripts/check-adr-form --self-test
 ./scripts/adr-new --self-test
+./scripts/check-governance-id-widths
 ./scripts/adr-index --check
 ./scripts/check-acceptance-commits
 ./scripts/check-performance-freeze

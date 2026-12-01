@@ -66,7 +66,7 @@ LIFT_PREREQUISITES = ("WP-750", "WP-760")
 # enumerated here rather than by weakening the guard: every other record still
 # has to wait for WP-750 and WP-760, and --self-test proves it.
 EARLY_LIFT_EXCEPTION = "ADR-0239"
-PERF = re.compile(r"^PERF-\d{3}$")
+PERF = re.compile(r"^PERF-\d{3,}$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
 ADR_ID = re.compile(r"^ADR-(\d{4})$")

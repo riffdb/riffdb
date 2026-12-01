@@ -126,7 +126,7 @@ def requirement_tags(root)
     body = text[TAG_LINE, 1]
     next unless body
 
-    body.scan(/[A-Z]{2,5}-\d{3}/).uniq.each { |id| tags[id] << "#{path}:#{number}" }
+    body.scan(/[A-Z]{2,5}-\d{3,}/).uniq.each { |id| tags[id] << "#{path}:#{number}" }
   end
   tags
 end
@@ -144,7 +144,7 @@ errors << "manifest source_spec must be SPEC.md" unless manifest["source_spec"] 
 
 prefixes = spec.scan(/`([A-Z]{2,4})-\*`/).flatten.to_set
 errors << "SPEC.md Appendix E defines no requirement prefixes" if prefixes.empty?
-id_pattern = /\b(?:#{prefixes.to_a.sort.join('|')})-\d{3}\b/
+id_pattern = /\b(?:#{prefixes.to_a.sort.join('|')})-\d{3,}\b/
 defined_ids = spec.scan(id_pattern).to_set
 
 packages = manifest.fetch("work_packages", [])

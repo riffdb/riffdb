@@ -184,7 +184,7 @@ options["packages"].each do |value|
   errors << "--packages expects WP-NNN, got #{value.inspect}" unless value.match?(/\AWP-\d{3,}\z/)
 end
 options["requirements"].each do |value|
-  errors << "--requirements expects an identifier like REP-002, got #{value.inspect}" unless value.match?(/\A[A-Z]{2,5}-\d{3}\z/)
+  errors << "--requirements expects an identifier like REP-002, got #{value.inspect}" unless value.match?(/\A[A-Z]{2,5}-\d{3,}\z/)
 end
 unless errors.empty?
   errors.each { |error| warn(error) }

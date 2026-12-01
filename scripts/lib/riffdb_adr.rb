@@ -37,7 +37,7 @@ module RiffdbAdr
   FRONT_MATTER = /\A---\r?\n(.*?)\r?\n---[ \t]*\r?\n/m
   TITLE_LINE = /\A\#[ \t]*ADR-(?:\d{4}|NNNN):[ \t]*(.*)$/
   LEGACY_STATUS = /^-[ \t]+(?:\*\*)?Status:(?:\*\*)?[ \t]*(.+)$/
-  REQUIREMENT_ID = /[A-Z]{2,5}-\d{3}/
+  REQUIREMENT_ID = /[A-Z]{2,5}-\d{3,}/
 
   # One ADR file, parsed. `front` is nil for legacy records.
   Record = Struct.new(

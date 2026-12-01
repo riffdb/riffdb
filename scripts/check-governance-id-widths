@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+# Governance identifiers are "three or more digits", not "exactly three".
+#
+# Work packages passed WP-999 and requirement series may pass 999 too. Each
+# governance script that parses an identifier must accept a four-digit one and
+# keep accepting the three-digit ones already in the tree. Every case below
+# failed while the scripts matched \d{3} exactly.
+set -euo pipefail
+
+repo=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
+cd "$repo"
+
+failures=0
+fail() {
+  echo "FAIL: $*" >&2
+  failures=$((failures + 1))
+}
+
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/riffdb-id-widths.XXXXXX")
+trap 'rm -rf "$scratch"' EXIT INT TERM
+
+# brief: a bare package number of any width expands to WP-NNNN, and the brief of
+# the same package is identical whichever spelling is given.
+four=$(ruby -ryaml -e '
+  ids = YAML.safe_load(File.read("work_packages.yaml"), aliases: true).fetch("work_packages").map { |p| p["id"] }
+  puts ids.find { |id| id.match?(/\AWP-\d{4,}\z/) }.to_s')
+three=$(ruby -ryaml -e '
+  ids = YAML.safe_load(File.read("work_packages.yaml"), aliases: true).fetch("work_packages").map { |p| p["id"] }
+  puts ids.find { |id| id.match?(/\AWP-\d{3}\z/) }.to_s')
+for id in "$four" "$three"; do
+  if [[ -z "$id" ]]; then
+    fail "work_packages.yaml has no package of the width this check needs"
+    continue
+  fi
+  if ! ./scripts/brief "$id" >"$scratch/prefixed.md" 2>"$scratch/prefixed.err"; then
+    fail "brief $id: $(head -1 "$scratch/prefixed.err")"
+    continue
+  fi
+  if ! ./scripts/brief "${id#WP-}" >"$scratch/bare.md" 2>"$scratch/bare.err"; then
+    fail "brief ${id#WP-}: $(head -1 "$scratch/bare.err")"
+    continue
+  fi
+  # The acceptance plan reports its own elapsed time; nothing else may differ.
+  sed -i -E 's/computed in [0-9.]+s/computed in Ns/' "$scratch/prefixed.md" "$scratch/bare.md"
+  cmp -s "$scratch/prefixed.md" "$scratch/bare.md" || fail "brief ${id#WP-} and brief $id differ"
+  head -1 "$scratch/bare.md" | grep -q "^# $id " || fail "brief ${id#WP-} did not render $id"
+done
+
+# adr-new: --requirements and --packages validate a four-digit identifier. The
+# missing --title makes the run stop at validation, so nothing is written.
+set +e
+./scripts/adr-new --tier surface --requirements REP-1000 REP-002 --packages WP-1009 WP-746 \
+  >"$scratch/adr-new.out" 2>"$scratch/adr-new.err"
+set -e
+grep -q -- "--title is required" "$scratch/adr-new.err" || fail "adr-new did not stop at validation"
+if grep -E -- "--(requirements|packages) expects" "$scratch/adr-new.err" >&2; then
+  fail "adr-new rejected a valid identifier"
+fi
+set +e
+./scripts/adr-new --tier surface --requirements REP-02 --packages WP-74 >/dev/null 2>"$scratch/adr-new-short.err"
+set -e
+grep -q -- "--requirements expects" "$scratch/adr-new-short.err" || fail "adr-new accepted REP-02"
+grep -q -- "--packages expects" "$scratch/adr-new-short.err" || fail "adr-new accepted WP-74"
+
+# riffdb_adr: a requirement listed in a record is matched whole, never truncated
+# to its first three digits.
+ruby -I scripts/lib -rriffdb_adr -e '
+  id = RiffdbAdr::REQUIREMENT_ID
+  abort "REQUIREMENT_ID rejects REP-1000" unless "REP-1000".match?(/\A#{id}\z/)
+  abort "REQUIREMENT_ID rejects REP-002" unless "REP-002".match?(/\A#{id}\z/)
+  abort "REQUIREMENT_ID accepts REP-02" if "REP-02".match?(/\A#{id}\z/)
+' 2>"$scratch/adr.err" || fail "riffdb_adr: $(cat "$scratch/adr.err")"
+
+# check-performance-freeze: PERF-1000 is a PERF requirement.
+python3 -I - "$repo/scripts/check-performance-freeze" <<'PY' 2>"$scratch/perf.err" || fail "check-performance-freeze: $(cat "$scratch/perf.err")"
+import importlib.machinery, importlib.util, sys
+loader = importlib.machinery.SourceFileLoader("check_performance_freeze", sys.argv[1])
+spec = importlib.util.spec_from_loader(loader.name, loader)
+module = importlib.util.module_from_spec(spec)
+loader.exec_module(module)
+found = module.perf_ids({"requirements": ["PERF-001", "PERF-1000", "PERF-02", "REP-002"]})
+if found != {"PERF-001", "PERF-1000"}:
+    sys.exit(f"perf_ids returned {sorted(found)}")
+PY
+
+# check-requirement-coverage: a fabricated tree whose SPEC defines a
+# four-digit requirement, claimed by a four-digit package and proven by a tag.
+tree="$scratch/tree"
+mkdir -p "$tree/tests"
+cat >"$tree/SPEC.md" <<'MD'
+# Spec
+
+**Version:** 1.0
+
+- `ABC-001`: The first requirement MUST hold.
+- `ABC-1000`: The thousandth requirement MUST hold.
+
+## Appendix E
+
+`ABC-*`
+MD
+cat >"$tree/work_packages.yaml" <<'YAML'
+spec_version: '1.0'
+source_spec: SPEC.md
+work_packages:
+- id: WP-999
+  requirements: [ABC-001]
+- id: WP-1000
+  depends_on: [WP-999]
+  requirements: [ABC-1000]
+YAML
+cat >"$tree/tests/widths.rs" <<'RS'
+// req: ABC-1000
+#[test]
+fn thousandth() {}
+RS
+git -C "$tree" init -q
+if ! RIFFDB_GOVERNANCE_ROOT="$tree" ./scripts/check-requirement-coverage --json >"$scratch/coverage.json" 2>&1; then
+  fail "check-requirement-coverage rejected four-digit identifiers: $(tr -d '\n' <"$scratch/coverage.json" | head -c 600)"
+else
+  ruby -rjson -e '
+    result = JSON.parse(File.read(ARGV[0]))
+    abort "expected 2 requirements, got #{result["requirements"]}" unless result["requirements"] == 2
+    abort "expected ABC-1000 proven, tags #{result["tags"]}" unless result["tags"].keys == ["ABC-1000"]
+  ' "$scratch/coverage.json" 2>"$scratch/coverage.err" || fail "check-requirement-coverage: $(cat "$scratch/coverage.err")"
+fi
+
+if ((failures > 0)); then
+  echo "governance identifier widths: $failures failure(s)" >&2
+  exit 1
+fi
+echo "governance identifier widths: three- and four-digit identifiers accepted."
