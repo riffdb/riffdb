@@ -101,6 +101,41 @@ impl ReplicationSourceProgressV3 {
         self.top_acknowledged = top_acknowledged;
         Ok(self)
     }
+    /// Replaces the release ranking with the acknowledgements this primary
+    /// process counted in memory under its current epoch (`ADR-0413`
+    /// Amendment 1 decisions 1 and 2), in descending sequence order. A
+    /// registered follower with no counted acknowledgement has no entry, so
+    /// fewer entries than followers is valid; a persisted hold never enters
+    /// this ranking. The slowest persisted acknowledgement is unchanged: it
+    /// is retention and health state, never release authority.
+    pub fn with_counted_acknowledged(
+        mut self,
+        counted: [Option<ChangelogHistoryPointV3>; MAX_QUORUM_ACK_FOLLOWERS_V1],
+    ) -> Result<Self, ChangelogV3Error> {
+        let limit = (self.follower_count as usize).min(MAX_QUORUM_ACK_FOLLOWERS_V1);
+        let mut prev_seq = None;
+        let mut ended = false;
+        for (idx, item) in counted.iter().enumerate() {
+            let Some(point) = *item else {
+                ended = true;
+                continue;
+            };
+            if ended || idx >= limit {
+                return Err(ChangelogV3Error::InvalidEncoding);
+            }
+            if point.sequence() < self.history.minimum_resume().sequence()
+                || !point.precedes_or_equals(self.history.tail())
+            {
+                return Err(ChangelogV3Error::PredecessorMismatch);
+            }
+            if prev_seq.is_some_and(|prev| point.sequence() > prev) {
+                return Err(ChangelogV3Error::InvalidEncoding);
+            }
+            prev_seq = Some(point.sequence());
+        }
+        self.top_acknowledged = counted;
+        Ok(self)
+    }
     /// Returns the `k`-th highest active follower acknowledgement (`1`-indexed).
     #[must_use]
     pub const fn kth_follower_acknowledged(

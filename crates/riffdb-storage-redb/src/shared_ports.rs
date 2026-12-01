@@ -367,6 +367,57 @@ impl RedbSharedPorts {
         crate::changelog_v3_cursor::progress::observe_for_voters(&access, voters)
     }
 
+    /// Observes source progress for release (`ADR-0413` Amendment 1
+    /// decisions 1 and 2): the follower population and history as
+    /// [`Self::observe_replication_source_progress_for_voters_v3`] does, but
+    /// the acknowledgement ranking holds only `acknowledged`, the points this
+    /// primary process counted in memory, each counted only under the exact
+    /// current lineage and epoch it was received under. A persisted hold never
+    /// counts toward a release.
+    pub fn observe_replication_source_release_progress_v3(
+        &self,
+        voters: Option<&[riffdb_storage_api::ReplicationSourceHoldIdV1]>,
+        acknowledged: &[(
+            riffdb_storage_api::ReplicationSourceHoldIdV1,
+            riffdb_storage_api::ChangelogLineageV3,
+            riffdb_storage_api::ChangelogHistoryPointV3,
+        )],
+    ) -> Result<
+        riffdb_storage_api::ReplicationSourceProgressV3,
+        riffdb_storage_api::ChangelogCursorErrorV3,
+    > {
+        let access = self.operational().begin_composite_read()?;
+        crate::changelog_v3_cursor::progress::observe_counting(
+            &access,
+            voters,
+            crate::changelog_v3_cursor::progress::Counting::InMemory(acknowledged),
+        )
+    }
+
+    /// Observes source progress for health and statistics (`ADR-0413`
+    /// Amendment 1 decision 5): each follower's in-memory point once it has
+    /// acknowledged to this process under the current epoch, its persisted
+    /// hold before that.
+    pub fn observe_replication_source_health_progress_v3(
+        &self,
+        voters: Option<&[riffdb_storage_api::ReplicationSourceHoldIdV1]>,
+        acknowledged: &[(
+            riffdb_storage_api::ReplicationSourceHoldIdV1,
+            riffdb_storage_api::ChangelogLineageV3,
+            riffdb_storage_api::ChangelogHistoryPointV3,
+        )],
+    ) -> Result<
+        riffdb_storage_api::ReplicationSourceProgressV3,
+        riffdb_storage_api::ChangelogCursorErrorV3,
+    > {
+        let access = self.operational().begin_composite_read()?;
+        crate::changelog_v3_cursor::progress::observe_counting(
+            &access,
+            voters,
+            crate::changelog_v3_cursor::progress::Counting::InMemoryElsePersisted(acknowledged),
+        )
+    }
+
     /// Observes whether the target follower is registered and how many other
     /// registered followers of `voters` remain, in a single composite read for
     /// retirement gating (`D-09`).

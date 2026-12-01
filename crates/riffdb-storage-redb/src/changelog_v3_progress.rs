@@ -31,6 +31,52 @@ fn insert_top_acknowledged(
     }
 }
 
+/// One acknowledgement a primary process counted in memory: the hold, the
+/// source lineage (and so the leadership epoch) it was received under, and
+/// the point (`ADR-0413` Amendment 1 decision 1).
+pub(crate) type CountedAcknowledgementV3 = (
+    riffdb_storage_api::ReplicationSourceHoldIdV1,
+    riffdb_storage_api::ChangelogLineageV3,
+    ChangelogHistoryPointV3,
+);
+
+/// Which acknowledged point an observation ranks for each counted hold.
+#[derive(Clone, Copy)]
+pub(crate) enum Counting<'a> {
+    /// The persisted hold: retention, reclamation and budget health.
+    Persisted,
+    /// Release (`ADR-0413` Amendment 1 decisions 1 and 2): only a point
+    /// counted in memory under the current lineage ranks; a persisted hold
+    /// never does. The slowest persisted hold stays retention state.
+    InMemory(&'a [CountedAcknowledgementV3]),
+    /// Health (Amendment 1 decision 5): the in-memory point once the
+    /// follower acknowledged to this process, the persisted hold before.
+    InMemoryElsePersisted(&'a [CountedAcknowledgementV3]),
+}
+
+impl Counting<'_> {
+    /// The in-memory point of `hold` that counts on `history`: received
+    /// under exactly its lineage and epoch, and on its retained range.
+    fn counted(
+        self,
+        hold: riffdb_storage_api::ReplicationSourceHoldIdV1,
+        history: riffdb_storage_api::ChangelogHistoryStateV3,
+    ) -> Option<ChangelogHistoryPointV3> {
+        let (Self::InMemory(points) | Self::InMemoryElsePersisted(points)) = self else {
+            return None;
+        };
+        points
+            .iter()
+            .find(|(id, _, _)| *id == hold)
+            .filter(|(_, lineage, point)| {
+                *lineage == history.lineage()
+                    && point.sequence() >= history.minimum_resume().sequence()
+                    && point.precedes_or_equals(history.tail())
+            })
+            .map(|(_, _, point)| *point)
+    }
+}
+
 pub(crate) fn observe(
     access: &RedbReadAccess,
 ) -> Result<ReplicationSourceProgressV3, ChangelogCursorErrorV3> {
@@ -40,6 +86,14 @@ pub(crate) fn observe(
 pub(crate) fn observe_for_voters(
     access: &RedbReadAccess,
     voters: Option<&[riffdb_storage_api::ReplicationSourceHoldIdV1]>,
+) -> Result<ReplicationSourceProgressV3, ChangelogCursorErrorV3> {
+    observe_counting(access, voters, Counting::Persisted)
+}
+
+pub(crate) fn observe_counting(
+    access: &RedbReadAccess,
+    voters: Option<&[riffdb_storage_api::ReplicationSourceHoldIdV1]>,
+    counting: Counting<'_>,
 ) -> Result<ReplicationSourceProgressV3, ChangelogCursorErrorV3> {
     let (root, history) = match access {
         RedbReadAccess::Current(root) | RedbReadAccess::Durable(root) => (
@@ -70,6 +124,7 @@ pub(crate) fn observe_for_voters(
     let mut maintenance_pending = false;
     let mut oldest: Option<ChangelogHistoryPointV3> = None;
     let mut top_acknowledged = [None; MAX_QUORUM_ACK_FOLLOWERS_V1];
+    let mut counted_in_memory = [None; MAX_QUORUM_ACK_FOLLOWERS_V1];
     for (index, row) in table.iter().map_err(precommit_storage_error)?.enumerate() {
         if u64::try_from(index).map_err(|_| limit())? >= MAX_REPLICATION_SOURCE_HOLDS_V1 {
             return Err(limit().into());
@@ -129,11 +184,29 @@ pub(crate) fn observe_for_voters(
         }
         if counted {
             count = count.checked_add(1).ok_or_else(limit)?;
-            insert_top_acknowledged(&mut top_acknowledged, hold.fence());
-            if oldest.is_none_or(|point| hold.fence().sequence() < point.sequence()) {
-                oldest = Some(hold.fence());
+            // Only an attached hold's point counts: a registration awaiting
+            // bootstrap has acknowledged nothing this process can count.
+            let attached = match state {
+                riffdb_storage_api::ReplicationSourceHoldStateV1::Legacy(_) => true,
+                riffdb_storage_api::ReplicationSourceHoldStateV1::Registered(policy) => {
+                    policy.phase() == riffdb_storage_api::FollowerRegistrationPhaseV1::Attached
+                }
+            };
+            let memory = attached
+                .then(|| counting.counted(hold.id(), history))
+                .flatten();
+            if let Some(point) = memory {
+                insert_top_acknowledged(&mut counted_in_memory, point);
+            }
+            let acknowledged = match counting {
+                Counting::InMemoryElsePersisted(_) => memory.unwrap_or(hold.fence()),
+                Counting::Persisted | Counting::InMemory(_) => hold.fence(),
+            };
+            insert_top_acknowledged(&mut top_acknowledged, acknowledged);
+            if oldest.is_none_or(|point| acknowledged.sequence() < point.sequence()) {
+                oldest = Some(acknowledged);
             } else if oldest.is_some_and(|point| {
-                point.sequence() == hold.fence().sequence() && point != hold.fence()
+                point.sequence() == acknowledged.sequence() && point != acknowledged
             }) {
                 return Err(corrupt().into());
             }
@@ -141,6 +214,10 @@ pub(crate) fn observe_for_voters(
     }
     ReplicationSourceProgressV3::new(history, count, oldest)
         .and_then(|progress| progress.with_top_acknowledged(top_acknowledged))
+        .and_then(|progress| match counting {
+            Counting::InMemory(_) => progress.with_counted_acknowledged(counted_in_memory),
+            Counting::Persisted | Counting::InMemoryElsePersisted(_) => Ok(progress),
+        })
         .and_then(|progress| progress.with_degraded_followers(degraded))
         .and_then(|progress| progress.with_registration_maintenance_pending(maintenance_pending))
         .map_err(|e| value_error(e).into())

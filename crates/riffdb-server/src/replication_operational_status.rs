@@ -20,15 +20,33 @@ impl ProductionOperationalStatusPort {
     /// population the quorum waits and the retirement gate use (`ADR-0377`
     /// decision 9); without a control plane it counts every follower
     /// registration. Statistics always count every retained registration.
+    /// Without counted points, lag is read from persisted holds only.
+    #[cfg(test)]
     pub(crate) fn with_replication(
         self,
         publications: Option<ReplicationPublishedSnapshots>,
         voters: Option<crate::control_plane_host::VoterPopulation>,
         driver: &BlockingPortDriver,
     ) -> ReplicationOperationalStatus {
+        self.with_replication_counting(publications, voters, None, driver)
+    }
+
+    /// The replication health and statistics members over `voters` as
+    /// described above, reporting each follower's lag from the
+    /// point this primary process counted in memory once it acknowledged
+    /// here, and from its persisted hold before that (`ADR-0413` Amendment 1
+    /// decision 5).
+    pub(crate) fn with_replication_counting(
+        self,
+        publications: Option<ReplicationPublishedSnapshots>,
+        voters: Option<crate::control_plane_host::VoterPopulation>,
+        counted: Option<CountedPoints>,
+        driver: &BlockingPortDriver,
+    ) -> ReplicationOperationalStatus {
         let base = self.clone();
         let outbox_storage = self.vector_storage.clone();
         let source = publications.clone();
+        let health_counted = counted.clone();
         let health = driver.executor(move |()| {
             let snapshot = required_health_snapshot(
                 base.allocator_capacity,
@@ -64,7 +82,7 @@ impl ProductionOperationalStatusPort {
                 Err(OperationalStatusError::Unavailable)
             } else {
                 let voters = voters.as_ref().map(|population| population());
-                observe(source.as_ref(), voters.as_deref()).and_then(
+                observe(source.as_ref(), voters.as_deref(), health_counted.as_ref()).and_then(
                     |(progress, degraded, lineage)| {
                         ComponentHealth::replication_with_retention_degradation(progress, degraded)
                             .map(|component| (component, lineage))
@@ -118,7 +136,7 @@ impl ProductionOperationalStatusPort {
             self.notifications
                 .latest_sequence()
                 .map_err(map_notification_status_error)?;
-            let (progress, _, _) = observe(publications.as_ref(), None)?;
+            let (progress, _, _) = observe(publications.as_ref(), None, counted.as_ref())?;
             let pending_outbox = outbox_storage
                 .as_ref()
                 .map(|storage| storage.pending_outbox_delivery_count())
@@ -141,9 +159,16 @@ impl ProductionOperationalStatusPort {
     }
 }
 
+/// The shared read handle and the points the source counts in memory.
+pub(crate) type CountedPoints = (
+    riffdb_storage_redb::RedbSharedPorts,
+    std::sync::Arc<crate::replication_source::AcknowledgedPoints>,
+);
+
 fn observe(
     source: Option<&ReplicationPublishedSnapshots>,
     voters: Option<&[ReplicationSourceHoldIdV1]>,
+    counted: Option<&CountedPoints>,
 ) -> Result<(ReplicationStatistics, bool, ChangelogLineageV3), OperationalStatusError> {
     let mut source = source.cloned().ok_or(OperationalStatusError::Unavailable)?;
     let pin = source
@@ -160,10 +185,22 @@ fn observe(
             }
             _ => OperationalStatusError::Integrity,
         })?;
+    // `ADR-0413` Amendment 1 decision 5: lag from the in-memory point once
+    // the follower acknowledged to this process, never past this pin's head.
+    let oldest = match counted {
+        Some((shared, points)) => shared
+            .observe_replication_source_health_progress_v3(voters, &points.counted())
+            .ok()
+            .filter(|health| health.follower_count() == progress.follower_count())
+            .and_then(|health| health.oldest_acknowledged())
+            .filter(|point| point.sequence() <= progress.history().tail().sequence())
+            .or(progress.oldest_acknowledged()),
+        None => progress.oldest_acknowledged(),
+    };
     ReplicationStatistics::primary(
         progress.history().tail().frontier(),
         progress.follower_count(),
-        progress.oldest_acknowledged().map(|point| point.frontier()),
+        oldest.map(|point| point.frontier()),
     )
     .map(|statistics| {
         (

@@ -76,8 +76,297 @@ async fn bounded_read<T: Send + 'static>(
     .await
 }
 
-/// Applies a follower's acknowledgement on its open stream, the open's own
-/// point first (`ADR-0413` decision 2, `ADR-0416` decision 2). During a
+/// The least time between two persisted advances of one hold (`ADR-0413`
+/// Amendment 1 decision 3).
+pub(crate) const HOLD_PERSIST_INTERVAL: Duration = Duration::from_secs(1);
+
+use std::sync::Mutex as PointsMutex;
+
+type HoldId = riffdb_storage_api::ReplicationSourceHoldIdV1;
+type CountedMap = std::collections::BTreeMap<HoldId, (ChangelogLineageV3, ChangelogHistoryPointV3)>;
+
+fn hold_limit() -> usize {
+    usize::try_from(riffdb_storage_api::MAX_REPLICATION_SOURCE_HOLDS_V1).unwrap_or(usize::MAX)
+}
+
+/// The one rule a counted point changes by, under the caller's lock: never
+/// backwards within one lineage, never back to an earlier epoch, and no new
+/// hold past the hold limit. True when the counted point changed.
+fn merge_point(
+    points: &mut CountedMap,
+    hold: HoldId,
+    received_under: ChangelogLineageV3,
+    point: ChangelogHistoryPointV3,
+) -> bool {
+    match points.get(&hold) {
+        Some((lineage, current))
+            if *lineage == received_under && current.sequence() >= point.sequence() =>
+        {
+            return false;
+        }
+        Some((lineage, _)) if lineage.leadership_epoch() > received_under.leadership_epoch() => {
+            return false;
+        }
+        None if points.len() >= hold_limit() => return false,
+        _ => {}
+    }
+    points.insert(hold, (received_under, point));
+    true
+}
+
+/// Each registered follower hold's highest point acknowledged to this
+/// primary process, with the source lineage (and so the leadership epoch) it
+/// was received under (`ADR-0413` Amendment 1 decisions 1 and 2). Release
+/// counts only these points, and only under the lineage they were received
+/// under, so the set is empty at process start and counts nothing received
+/// before an epoch step. A point is recorded only after the stream's
+/// read-only checks; it never moves backwards within one lineage and never
+/// back to an earlier epoch. At most one entry per hold, bounded by the
+/// source's hold limit.
+pub(crate) struct AcknowledgedPoints {
+    points: PointsMutex<
+        std::collections::BTreeMap<HoldId, (ChangelogLineageV3, ChangelogHistoryPointV3)>,
+    >,
+}
+
+impl Default for AcknowledgedPoints {
+    fn default() -> Self {
+        Self {
+            points: PointsMutex::new(std::collections::BTreeMap::new()),
+        }
+    }
+}
+
+impl AcknowledgedPoints {
+    /// Records `point` for `hold`, received under `received_under`. True
+    /// when the counted point changed.
+    pub(crate) fn record(
+        &self,
+        hold: HoldId,
+        received_under: ChangelogLineageV3,
+        point: ChangelogHistoryPointV3,
+    ) -> bool {
+        let mut points = self
+            .points
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        merge_point(&mut points, hold, received_under, point)
+    }
+
+    /// Every counted point, for one release or health observation.
+    pub(crate) fn counted(&self) -> Vec<(HoldId, ChangelogLineageV3, ChangelogHistoryPointV3)> {
+        self.points
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|(hold, (lineage, point))| (*hold, *lineage, *point))
+            .collect()
+    }
+}
+
+/// One hold's latest unpersisted acknowledgement and where to persist it.
+#[derive(Clone)]
+struct PersistRequest {
+    lineage: ChangelogLineageV3,
+    point: ChangelogHistoryPointV3,
+    publications: ReplicationPublishedSnapshots,
+    cutover_quorum: Option<Arc<crate::cutover_quorum::CutoverQuorum>>,
+}
+
+#[derive(Default)]
+struct PersistSlot {
+    pending: Option<PersistRequest>,
+    running: bool,
+    last: Option<tokio::time::Instant>,
+}
+
+/// Persists each hold lazily to its in-memory point, off every
+/// acknowledgement's path (`ADR-0413` Amendment 1 decision 3): at most once
+/// per [`HOLD_PERSIST_INTERVAL`] per hold, and at clean close. One worker per
+/// hold runs while a point is unpersisted; later points coalesce into its
+/// next advance. A cutover freeze stops the persisted advance and the point
+/// waits for the next acknowledgement; the in-memory point still advances. Each
+/// advance is ADR-0296's closed acknowledgement operation through
+/// `acknowledge_follower`, so its validation, the pure-hold-receipt rule
+/// (decision 4) and the freeze admission are unchanged.
+///
+/// The commit route of an advance is the coordinator's control
+/// transaction. Under Hardened that is the Immediate control transaction
+/// decision 3 keeps. Under Standard, that same route still drains the
+/// published journal suffix before it writes; decision 3's Standard route
+/// is replaced by ADR-0413 Amendment 2 (proposed), and WP-1009 does not
+/// close until it lands. This is the only place an advance is committed.
+pub(crate) struct HoldPersistence {
+    slots: std::sync::Mutex<std::collections::BTreeMap<HoldId, PersistSlot>>,
+    interval: Duration,
+    /// Workers running, so a test can wait until every advance settled.
+    workers: tokio::sync::watch::Sender<usize>,
+}
+
+impl Default for HoldPersistence {
+    fn default() -> Self {
+        Self::with_interval(HOLD_PERSIST_INTERVAL)
+    }
+}
+
+impl HoldPersistence {
+    fn with_interval(interval: Duration) -> Self {
+        Self {
+            slots: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            interval,
+            workers: tokio::sync::watch::channel(0).0,
+        }
+    }
+
+    fn slots(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<HoldId, PersistSlot>> {
+        self.slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Asks for `hold` to persist through `point`. Never waits.
+    fn request(
+        self: &Arc<Self>,
+        jobs: &Arc<BootstrapSourceJobs>,
+        hold: HoldId,
+        request: PersistRequest,
+    ) {
+        let mut slots = self.slots();
+        if !slots.contains_key(&hold) && slots.len() >= hold_limit() {
+            let now = tokio::time::Instant::now();
+            let interval = self.interval;
+            slots.retain(|_, slot| {
+                slot.running
+                    || slot.pending.is_some()
+                    || slot.last.is_some_and(|last| now < last + interval)
+            });
+            if slots.len() >= hold_limit() {
+                return;
+            }
+        }
+        let slot = slots.entry(hold).or_default();
+        let replace = slot.pending.as_ref().is_none_or(|pending| {
+            pending.lineage != request.lineage
+                || pending.point.sequence() <= request.point.sequence()
+        });
+        if replace {
+            slot.pending = Some(request);
+        }
+        if slot.running {
+            return;
+        }
+        slot.running = true;
+        drop(slots);
+        self.workers.send_modify(|workers| *workers += 1);
+        let persistence = Arc::clone(self);
+        let jobs = Arc::clone(jobs);
+        tokio::spawn(async move {
+            persistence.run(&jobs, hold).await;
+            persistence
+                .workers
+                .send_modify(|workers| *workers = workers.saturating_sub(1));
+        });
+    }
+
+    /// Waits until no worker runs: every requested advance was attempted.
+    #[cfg(test)]
+    pub(crate) async fn settled(&self) {
+        let mut workers = self.workers.subscribe();
+        let _ = workers.wait_for(|workers| *workers == 0).await;
+    }
+
+    async fn run(&self, jobs: &Arc<BootstrapSourceJobs>, hold: HoldId) {
+        loop {
+            let wait = {
+                let slots = self.slots();
+                slots
+                    .get(&hold)
+                    .and_then(|slot| slot.last)
+                    .map(|last| {
+                        (last + self.interval)
+                            .saturating_duration_since(tokio::time::Instant::now())
+                    })
+                    .unwrap_or_default()
+            };
+            if !wait.is_zero() {
+                tokio::time::sleep(wait).await;
+            }
+            let request = {
+                let mut slots = self.slots();
+                let Some(slot) = slots.get_mut(&hold) else {
+                    return;
+                };
+                match slot.pending.take() {
+                    Some(request) => {
+                        slot.last = Some(tokio::time::Instant::now());
+                        request
+                    }
+                    None => {
+                        slot.running = false;
+                        return;
+                    }
+                }
+            };
+            if !persist(jobs, hold, &request).await {
+                // Frozen: keep the point unless a newer one arrived, and
+                // stop; the next acknowledgement after the freeze asks again.
+                let mut slots = self.slots();
+                if let Some(slot) = slots.get_mut(&hold) {
+                    if slot.pending.is_none() {
+                        slot.pending = Some(request);
+                    }
+                    slot.running = false;
+                }
+                return;
+            }
+        }
+    }
+
+    /// Persists every hold's unpersisted point now, at clean close.
+    pub(crate) async fn flush(&self, jobs: &Arc<BootstrapSourceJobs>) {
+        let pending = {
+            let mut slots = self.slots();
+            let now = tokio::time::Instant::now();
+            slots
+                .iter_mut()
+                .filter_map(|(hold, slot)| {
+                    let request = slot.pending.take()?;
+                    slot.last = Some(now);
+                    Some((*hold, request))
+                })
+                .collect::<Vec<_>>()
+        };
+        for (hold, request) in pending {
+            persist(jobs, hold, &request).await;
+        }
+    }
+}
+
+/// One persisted advance. False only when a cutover freeze stopped it
+/// (`ADR-0380` decisions 5 and 8); a failure is dropped, and the next
+/// acknowledgement asks again.
+async fn persist(jobs: &Arc<BootstrapSourceJobs>, hold: HoldId, request: &PersistRequest) -> bool {
+    let admission = match &request.cutover_quorum {
+        Some(quorum) => match quorum.admit_acknowledgement() {
+            Some(admission) => Some(admission),
+            None => return false,
+        },
+        None => None,
+    };
+    let _ = jobs
+        .acknowledge_follower(
+            hold,
+            request.lineage,
+            request.point,
+            request.publications.clone(),
+        )
+        .await;
+    drop(admission);
+    true
+}
+
+/// Applies the registration write of an acknowledgement that attaches a
+/// registration awaiting bootstrap (a delta switchover attach). During a
 /// cutover proposal hold rows do not advance: the point is validated
 /// read-only against the stored hold (`ADR-0380` decisions 5 and 8). An
 /// acknowledgement admitted before the freeze holds its admission until it
@@ -190,6 +479,29 @@ impl PublishedReplicationSource {
 
     pub(crate) fn subscribe_acknowledgements(&self) -> tokio::sync::watch::Receiver<u64> {
         self.bootstrap.subscribe_acknowledgements()
+    }
+
+    /// The points release and health count (`ADR-0413` Amendment 1).
+    pub(crate) fn acknowledged_points(&self) -> Arc<AcknowledgedPoints> {
+        Arc::clone(self.bootstrap.acknowledged_points())
+    }
+
+    /// Persists every hold's unpersisted point at clean close (`ADR-0413`
+    /// Amendment 1 decision 3). Cloneable before the source is handed to
+    /// the transport.
+    pub(crate) fn hold_flush(&self) -> HoldFlush {
+        HoldFlush(Arc::clone(&self.bootstrap))
+    }
+}
+
+/// The clean-close persisted advance of every hold.
+#[derive(Clone)]
+pub(crate) struct HoldFlush(Arc<BootstrapSourceJobs>);
+
+impl HoldFlush {
+    pub(crate) async fn flush(&self) {
+        let persistence = Arc::clone(self.0.hold_persistence());
+        persistence.flush(&self.0).await;
     }
 }
 
@@ -541,8 +853,14 @@ impl riffdb_service::ReplicationAcknowledgementSink for PublishedAcknowledgement
                 .latest()
                 .map_err(ReplicationFailure::Source)?
                 .ok_or(ReplicationFailure::Unavailable)?;
-            bounded_read(Arc::clone(&permit), move || {
-                ChangelogFrameCursorV3::open(pin.as_ref(), handshake).map(drop)
+            // The open's handshake and exact cursor open on the current
+            // publication prove the point is on the published history; the
+            // lineage it is counted under is the source's, at its epoch.
+            let received_under = bounded_read(Arc::clone(&permit), move || {
+                ChangelogFrameCursorV3::open(pin.as_ref(), handshake)?;
+                pin.changelog_receipts_v3(lineage, point)
+                    .map(|cursor| cursor.history().lineage())
+                    .map_err(riffdb_errors::ReplicationStreamErrorV3::from)
             })
             .await
             .map_err(|_| ReplicationFailure::Unavailable)?
@@ -552,16 +870,66 @@ impl riffdb_service::ReplicationAcknowledgementSink for PublishedAcknowledgement
                 gate.reached.notify_one();
                 gate.release.notified().await;
             }
-            acknowledge_or_validate(
-                cutover_quorum.as_ref(),
-                &jobs,
-                hold,
-                lineage,
-                point,
-                &publications,
-                &permit,
+            // `ADR-0413` Amendment 1 decision 1: an attached hold's point is
+            // counted after these read-only checks alone. No writer turn,
+            // checkpoint or hold write is in this path.
+            let attached = bounded_read(
+                Arc::clone(&permit),
+                jobs.follower_open_check(hold, lineage, point),
             )
-            .await?;
+            .await
+            .map_err(|_| ReplicationFailure::Unavailable)?;
+            let frozen = cutover_quorum
+                .as_ref()
+                .is_some_and(|quorum| quorum.frozen());
+            match attached {
+                Ok(true) => {
+                    if jobs
+                        .acknowledged_points()
+                        .record(hold, received_under, point)
+                    {
+                        jobs.notify_counted_acknowledgement();
+                    }
+                    jobs.hold_persistence().request(
+                        &jobs,
+                        hold,
+                        PersistRequest {
+                            lineage,
+                            point,
+                            publications: publications.clone(),
+                            cutover_quorum: cutover_quorum.clone(),
+                        },
+                    );
+                }
+                // A registration this acknowledgement attaches: attaching is
+                // a registration write, applied as before; then it counts.
+                Ok(false) => {
+                    acknowledge_or_validate(
+                        cutover_quorum.as_ref(),
+                        &jobs,
+                        hold,
+                        lineage,
+                        point,
+                        &publications,
+                        &permit,
+                    )
+                    .await?;
+                    if jobs
+                        .acknowledged_points()
+                        .record(hold, received_under, point)
+                    {
+                        jobs.notify_counted_acknowledgement();
+                    }
+                }
+                // Under the freeze anything but an attached hold stays
+                // retryable, as before the stream served the open first.
+                Err(
+                    riffdb_storage_api::ChangelogCursorErrorV3::InvalidPosition
+                    | riffdb_storage_api::ChangelogCursorErrorV3::StaleEpoch
+                    | riffdb_storage_api::ChangelogCursorErrorV3::ForeignLineage,
+                ) if frozen => return Err(ReplicationFailure::Unavailable),
+                Err(error) => return Err(bootstrap::storage_failure(error)),
+            }
             if let Some(quorum) = &cutover_quorum {
                 let now = std::time::Instant::now();
                 match opening {
@@ -816,6 +1184,85 @@ mod tests {
         assert!(Arc::clone(&capacity).try_acquire_owned().is_err());
         release.send(()).unwrap();
         let _returned_capacity = capacity.acquire_owned().await.unwrap();
+    }
+}
+
+/// Explored schedules of the counted points (`ADR-0413` Amendment 1
+/// decisions 1 and 2): concurrent acknowledgements of one hold, including
+/// one received under a later epoch, each applying `merge_point` under the
+/// lock. Whatever the order, the counted point is the later epoch's, never
+/// moves backwards, and a release reader never sees an earlier epoch's
+/// point after the later one.
+// req: REP-006, REP-008
+#[cfg(all(test, feature = "shuttle"))]
+mod point_schedules {
+    use super::*;
+    use shuttle::sync::{Arc, Mutex};
+    use shuttle::thread;
+
+    fn lineage(epoch: u64) -> ChangelogLineageV3 {
+        ChangelogLineageV3::new_with_catalog(
+            riffdb_types::DatabaseId::from_unix_milliseconds_and_random(10, [7; 10]).unwrap(),
+            1,
+            LeadershipEpochV1::new(epoch).unwrap(),
+            riffdb_storage_api::AuthoritativeStateCatalogV3.digest(),
+        )
+        .unwrap()
+    }
+
+    fn point(sequence: u64) -> ChangelogHistoryPointV3 {
+        ChangelogHistoryPointV3::new(
+            ChangelogTransactionSequence::new(sequence).unwrap(),
+            [sequence as u8; 32],
+            riffdb_types::DualFrontier::new(None, None),
+        )
+    }
+
+    #[test]
+    fn concurrent_acknowledgements_never_move_a_counted_point_back() {
+        shuttle::check_random(
+            || {
+                let hold = HoldId::new([1; 16]).unwrap();
+                let points = Arc::new(Mutex::new(CountedMap::new()));
+                let acknowledgements = [(1, 5), (1, 9), (2, 3), (1, 7), (2, 4)];
+                let writers = acknowledgements
+                    .into_iter()
+                    .map(|(epoch, sequence)| {
+                        let points = Arc::clone(&points);
+                        thread::spawn(move || {
+                            let mut points = points.lock().unwrap();
+                            merge_point(&mut points, hold, lineage(epoch), point(sequence));
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let reader = {
+                    let points = Arc::clone(&points);
+                    thread::spawn(move || {
+                        let mut seen: Option<(u64, u64)> = None;
+                        for _ in 0..4 {
+                            let current = points
+                                .lock()
+                                .unwrap()
+                                .get(&hold)
+                                .map(|(l, p)| (l.leadership_epoch().get(), p.sequence().get()));
+                            if let (Some(before), Some(now)) = (seen, current) {
+                                assert!(now >= before, "a counted point moved back");
+                            }
+                            seen = current.or(seen);
+                            thread::yield_now();
+                        }
+                    })
+                };
+                for writer in writers {
+                    writer.join().unwrap();
+                }
+                reader.join().unwrap();
+                let (lineage, point) = *points.lock().unwrap().get(&hold).unwrap();
+                assert_eq!(lineage.leadership_epoch().get(), 2);
+                assert_eq!(point.sequence().get(), 4);
+            },
+            1_000,
+        );
     }
 }
 

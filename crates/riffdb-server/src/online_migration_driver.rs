@@ -564,7 +564,10 @@ pub(crate) fn drive_online_migration_to_convergence(
                         continue;
                     }
                     #[cfg(feature = "test-fixtures")]
-                    observe_readiness_lag(shared_ports);
+                    observe_readiness_lag(
+                        shared_ports,
+                        cutover_quorum.and_then(|quorum| quorum.acknowledged_points()),
+                    );
                     drop(projections);
                     drop(stage);
                     return Ok(OnlineMigrationBackgroundOutcome::ReadyForCutover(Box::new(
@@ -871,13 +874,21 @@ fn proposal_ready(
 /// Fixture-only: reports how far the slowest registered follower's
 /// acknowledged position trails the head when the stage is ready to
 /// propose, in sequences and frame bytes, for the readiness bound's
-/// measurement (`CQA-009`). Nothing when no follower is registered.
+/// measurement (`CQA-009`). Nothing when no follower is registered. The
+/// position is the health one: the in-memory point once the follower
+/// acknowledged to this process, its persisted hold before (`ADR-0413`
+/// Amendment 1 decision 5).
 #[cfg(feature = "test-fixtures")]
-fn observe_readiness_lag(shared_ports: &RedbSharedPorts) {
+fn observe_readiness_lag(
+    shared_ports: &RedbSharedPorts,
+    points: Option<&std::sync::Arc<crate::replication_source::AcknowledgedPoints>>,
+) {
     let Ok(snapshot) = shared_ports.published_changelog_snapshot_v3() else {
         return;
     };
-    let Ok(progress) = shared_ports.observe_replication_source_progress_for_voters_v3(None) else {
+    let counted = points.map(|points| points.counted()).unwrap_or_default();
+    let Ok(progress) = shared_ports.observe_replication_source_health_progress_v3(None, &counted)
+    else {
         return;
     };
     let Some(oldest) = progress.oldest_acknowledged() else {

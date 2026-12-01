@@ -845,6 +845,17 @@ impl ProductionGraphBuilder {
                 .with_coordinator(coordinator.control_plane_executor())
                 .with_cutover_quorum(cutover_quorum.clone())
         });
+        // Taken after the source's builders: release, health and clean close
+        // share the points the source counts (`ADR-0413` Amendment 1).
+        let acknowledged_points = replication_source
+            .as_ref()
+            .map(crate::replication_source::PublishedReplicationSource::acknowledged_points);
+        let hold_flush = replication_source
+            .as_ref()
+            .map(crate::replication_source::PublishedReplicationSource::hold_flush);
+        if let (Some(quorum), Some(points)) = (&cutover_quorum, &acknowledged_points) {
+            quorum.bind_acknowledged_points(Arc::clone(points));
+        }
         let empty_projection_registry = ProjectionSchemaRegistry::new(Vec::new())
             .expect("the empty checked projection registry is valid");
         let projection_notifier = ProjectionNotifier::from_registry(&empty_projection_registry);
@@ -985,9 +996,12 @@ impl ProductionGraphBuilder {
             .with_storage_scrub(scrub_status.clone())
             .with_archive_status(archive_status.clone())
             .with_promotion_receipt_finding(maintenance.promotion_receipt_finding())
-            .with_replication(
+            .with_replication_counting(
                 replication_observations,
                 configured_voter_ids.clone(),
+                acknowledged_points
+                    .clone()
+                    .map(|points| (storage.shared_read_ports(), points)),
                 &blocking,
             ),
         );
@@ -1177,6 +1191,7 @@ impl ProductionGraphBuilder {
                 replication_quorum.commit_acknowledgement,
                 follower_ack_receiver,
             )
+            .with_acknowledged_points(acknowledged_points)
             .with_designation_policy(
                 crate::control_plane_host::designation_policy(),
                 replication_quorum.quorum_ack_timeout(),
@@ -1508,6 +1523,7 @@ impl ProductionGraphBuilder {
             quiesced_for_cutover: None,
             cutover_quorum,
             proposal_audit,
+            hold_flush,
         })
     }
 }
@@ -1606,6 +1622,9 @@ pub(crate) struct RunningProductionGraph {
     /// The write-ahead routing of stream audits while a proposal is open
     /// (`ADR-0380` decision 6).
     proposal_audit: crate::proposal_audit::ProposalAuditDiversion,
+    /// The clean-close persisted advance of each follower hold (`ADR-0413`
+    /// Amendment 1 decision 3); `None` without a replication source.
+    hold_flush: Option<crate::replication_source::HoldFlush>,
 }
 
 struct QuiescedCutoverState {
@@ -1892,6 +1911,15 @@ impl RunningProductionGraph {
         }
     }
 
+    /// Persists each follower hold to its in-memory point at clean close
+    /// (`ADR-0413` Amendment 1 decision 3), while the coordinator and source
+    /// still run. Bounded: a hold left behind only retains more history.
+    async fn flush_follower_holds(&self) {
+        if let Some(flush) = &self.hold_flush {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), flush.flush()).await;
+        }
+    }
+
     /// Closes admission, drains accepted work, and joins every retained worker.
     ///
     /// The hosted transport must first stop accepting requests and drain every
@@ -1909,6 +1937,7 @@ impl RunningProductionGraph {
     ) -> Result<ProductionGraphShutdownStageEvidence, ProductionGraphShutdownError> {
         let graph_started = Instant::now();
         let mut elapsed_us = [0_u64; PRODUCTION_SHUTDOWN_STAGE_COUNT];
+        self.flush_follower_holds().await;
         drop(self.control_binding.take());
         self.lifecycle.stop();
         self.notify_replication_unavailable();
@@ -2154,6 +2183,7 @@ impl RunningProductionGraph {
     ) -> Result<ProductionGraphShutdownStageEvidence, ProductionGraphShutdownError> {
         let graph_started = Instant::now();
         let mut elapsed_us = [0_u64; PRODUCTION_SHUTDOWN_STAGE_COUNT];
+        self.flush_follower_holds().await;
         drop(self.control_binding.take());
         self.lifecycle.stop();
         self.notify_replication_unavailable();

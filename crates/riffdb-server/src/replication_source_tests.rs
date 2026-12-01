@@ -25,6 +25,9 @@ async fn open_acknowledged(
         .expect("an acknowledgement half");
     let point = half.take_pending().expect("the open's acknowledgement");
     half.acknowledge(point).await?;
+    // The hold persists lazily, off the acknowledgement (`ADR-0413`
+    // Amendment 1 decision 3); these tests read the persisted advance.
+    source.bootstrap.hold_persistence().settled().await;
     Ok(stream)
 }
 
@@ -606,6 +609,98 @@ async fn production_source_bootstrap_resumes_exact_pages_and_attaches_to_retaine
         at_open,
         "a repeated point commits nothing"
     );
+
+    // ADR-0413 Amendment 1 decisions 1 and 3: an acknowledgement is counted
+    // in memory after its read-only checks and commits nothing itself. A
+    // cutover freeze stops the persisted advance, not the in-memory point;
+    // after the freeze the next acknowledgement persists the hold lazily,
+    // one hold receipt, off the acknowledgement's path.
+    let next = at_open
+        .tail()
+        .frontier()
+        .application()
+        .map_or(1, |sequence| sequence.get() + 1);
+    ports
+        .shared_ports()
+        .record_application_commit_sequence_for_test(
+            riffdb_types::CommitSequence::new(next).unwrap(),
+        )
+        .unwrap();
+    let history_now = || {
+        ports
+            .published_changelog_snapshot_v3()
+            .unwrap()
+            .authoritative_state_v3()
+            .unwrap()
+            .history()
+    };
+    let written = history_now();
+    assert!(written.tail().sequence() > at_open.tail().sequence());
+    publisher.observe_published_snapshot_v3(ports.published_changelog_snapshot_v3().unwrap());
+    let counted = || {
+        source
+            .bootstrap
+            .acknowledged_points()
+            .counted()
+            .into_iter()
+            .find(|(id, _, _)| *id == hold)
+            .map(|(_, _, point)| point)
+    };
+    let quorum = crate::cutover_quorum::CutoverQuorum::new(
+        crate::cutover_quorum::CutoverQuorumPolicy {
+            k: std::num::NonZeroU32::new(1).unwrap(),
+            quorum_ack_timeout: Duration::from_secs(5),
+            voters: None,
+        },
+        Duration::from_secs(60),
+        Box::new(crate::cutover_quorum::PendingControlPlaneCountingSets),
+    );
+    let half =
+        |quorum: Option<Arc<crate::cutover_quorum::CutoverQuorum>>| PublishedAcknowledgements {
+            jobs: source.bootstrap.clone(),
+            hold,
+            lineage: request_lineage(&open).unwrap(),
+            request: open.clone(),
+            publications: source.publications.clone(),
+            cutover_quorum: quorum,
+            permit: Arc::new(
+                Arc::new(tokio::sync::Semaphore::new(1))
+                    .try_acquire_owned()
+                    .unwrap(),
+            ),
+            pending: None,
+            opening: None,
+            gate: None,
+        };
+    let freeze = quorum.begin_freeze();
+    riffdb_service::ReplicationAcknowledgementSink::acknowledge(
+        &mut half(Some(Arc::clone(&quorum))),
+        written.tail(),
+    )
+    .await
+    .unwrap();
+    source.bootstrap.hold_persistence().settled().await;
+    assert_eq!(counted(), Some(written.tail()), "counted while frozen");
+    assert_eq!(
+        history_now(),
+        written,
+        "a frozen persisted advance commits nothing"
+    );
+    drop(freeze);
+    riffdb_service::ReplicationAcknowledgementSink::acknowledge(
+        &mut half(Some(Arc::clone(&quorum))),
+        written.tail(),
+    )
+    .await
+    .unwrap();
+    source.bootstrap.hold_persistence().settled().await;
+    let persisted = history_now();
+    assert_eq!(
+        persisted.tail().sequence(),
+        written.tail().sequence().checked_next().unwrap(),
+        "one lazily persisted hold receipt"
+    );
+    assert_eq!(counted(), Some(written.tail()));
 }
 
 #[tokio::test]

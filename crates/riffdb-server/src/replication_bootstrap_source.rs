@@ -30,6 +30,10 @@ pub struct BootstrapSourceJobs {
     ack_notifier: watch::Sender<u64>,
     /// Coalesced acknowledgement turns (ADR-0296 Amendment 1 decision 1).
     turns: Arc<AcknowledgementTurns>,
+    /// The points release counts (`ADR-0413` Amendment 1 decision 1).
+    points: Arc<crate::replication_source::AcknowledgedPoints>,
+    /// The lazy persisted advance of each hold (Amendment 1 decision 3).
+    persistence: Arc<crate::replication_source::HoldPersistence>,
 }
 
 type AcknowledgementTurns = super::acknowledgement_turns::AcknowledgementTurns<
@@ -60,6 +64,8 @@ impl BootstrapSourceJobs {
             coordinator: None,
             ack_notifier,
             turns: acknowledgement_turns(),
+            points: Arc::default(),
+            persistence: Arc::default(),
         }
     }
 
@@ -73,7 +79,27 @@ impl BootstrapSourceJobs {
             coordinator: None,
             ack_notifier,
             turns: acknowledgement_turns(),
+            points: Arc::default(),
+            persistence: Arc::default(),
         }
+    }
+
+    /// The points this primary process counts toward release and health
+    /// (`ADR-0413` Amendment 1 decisions 1 and 5), shared by every clone.
+    pub(crate) fn acknowledged_points(
+        &self,
+    ) -> &Arc<crate::replication_source::AcknowledgedPoints> {
+        &self.points
+    }
+
+    /// The lazy persisted advance of each hold (Amendment 1 decision 3).
+    pub(crate) fn hold_persistence(&self) -> &Arc<crate::replication_source::HoldPersistence> {
+        &self.persistence
+    }
+
+    /// Wakes release waiters after a counted point advanced.
+    pub(crate) fn notify_counted_acknowledgement(&self) {
+        self.notify_acknowledgement();
     }
 
     /// Returns a watch receiver notified whenever a follower acknowledgement or

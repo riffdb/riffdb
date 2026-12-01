@@ -1138,6 +1138,11 @@ pub(crate) struct ProductionApplicationService {
     /// for quorum acknowledgement.
     quorum_timeout: std::time::Duration,
     follower_ack_receiver: Option<tokio::sync::watch::Receiver<u64>>,
+    /// The follower points this primary process counted in memory, the only
+    /// acknowledgements a quorum release counts (`ADR-0413` Amendment 1
+    /// decisions 1 and 2); `None` without a replication source, when no
+    /// quorum release is possible.
+    acknowledged_points: Option<Arc<crate::replication_source::AcknowledgedPoints>>,
     /// The voter configurations acknowledgements count over: the control
     /// plane's applied configurations, read at each check, each counted on
     /// its own (ADR-0408 decision 4); `None` without a control plane, when
@@ -1171,6 +1176,7 @@ impl ProductionApplicationService {
             designation_policy: None,
             quorum_timeout: std::time::Duration::from_millis(5_000),
             follower_ack_receiver: None,
+            acknowledged_points: None,
             quorum_voters: None,
             control: None,
             gate: None,
@@ -1202,6 +1208,15 @@ impl ProductionApplicationService {
     ) -> Self {
         self.commit_acknowledgement = commit_acknowledgement;
         self.follower_ack_receiver = follower_ack_receiver;
+        self
+    }
+
+    /// Binds the points release counts (`ADR-0413` Amendment 1 decision 1).
+    pub(crate) fn with_acknowledged_points(
+        mut self,
+        acknowledged_points: Option<Arc<crate::replication_source::AcknowledgedPoints>>,
+    ) -> Self {
+        self.acknowledged_points = acknowledged_points;
         self
     }
 
@@ -1267,6 +1282,9 @@ impl ProductionApplicationService {
     /// configuration's voters, the primary counting only where it is one
     /// (ADR-0408 decision 4); with no configuration known it fails closed.
     /// Without a control plane one population counts, the primary included.
+    /// Only the points this primary process counted in memory under its
+    /// current epoch rank; a persisted hold never counts (`ADR-0413`
+    /// Amendment 1 decisions 1 and 2). With no points source nothing holds.
     fn quorum_holds(
         &self,
         k: std::num::NonZeroU32,
@@ -1276,9 +1294,13 @@ impl ProductionApplicationService {
         ) -> Result<bool, PublicError>,
     ) -> Result<bool, PublicError> {
         let shared = self.storage.shared_read_ports();
+        let Some(points) = self.acknowledged_points.as_ref() else {
+            return Ok(false);
+        };
+        let counted = points.counted();
         let Some(configurations) = self.quorum_voters.as_ref() else {
             let progress = shared
-                .observe_replication_source_progress_for_voters_v3(None)
+                .observe_replication_source_release_progress_v3(None, &counted)
                 .map_err(|_| PublicError::outcome_unknown())?;
             return holds(&progress, k);
         };
@@ -1288,7 +1310,10 @@ impl ProductionApplicationService {
         }
         for configuration in configurations {
             let progress = shared
-                .observe_replication_source_progress_for_voters_v3(Some(&configuration.holds))
+                .observe_replication_source_release_progress_v3(
+                    Some(&configuration.holds),
+                    &counted,
+                )
                 .map_err(|_| PublicError::outcome_unknown())?;
             if !holds(&progress, configuration.required_acknowledgements(k))? {
                 return Ok(false);
@@ -3285,6 +3310,35 @@ mod tests {
 
     use super::*;
 
+    thread_local! {
+        /// The counted points of the test on this thread: a current-thread
+        /// runtime runs every task of one test here.
+        static POINTS: Arc<crate::replication_source::AcknowledgedPoints> = Arc::default();
+    }
+
+    fn test_points() -> Arc<crate::replication_source::AcknowledgedPoints> {
+        POINTS.with(Arc::clone)
+    }
+
+    /// A follower acknowledgement as the source applies it (`ADR-0413`
+    /// Amendment 1): counted in memory, and here persisted at once too.
+    trait AcknowledgeCounted {
+        fn acknowledge_counted(
+            &self,
+            hold: riffdb_storage_api::ReplicationSourceHoldV1,
+        ) -> Result<bool, riffdb_storage_api::ChangelogCursorErrorV3>;
+    }
+
+    impl AcknowledgeCounted for riffdb_storage_redb::RedbSharedPorts {
+        fn acknowledge_counted(
+            &self,
+            hold: riffdb_storage_api::ReplicationSourceHoldV1,
+        ) -> Result<bool, riffdb_storage_api::ChangelogCursorErrorV3> {
+            test_points().record(hold.id(), hold.lineage(), hold.fence());
+            self.advance_replication_source_hold_v3(hold)
+        }
+    }
+
     #[derive(Default)]
     struct RecordingRoute {
         deployments: Mutex<Vec<GrpcDeploymentCompletion>>,
@@ -3662,7 +3716,7 @@ mod tests {
         // Advance only follower A; with required_followers = 2, quorum is not yet met.
         assert!(
             shared
-                .advance_replication_source_hold_v3(ReplicationSourceHoldV1::new(
+                .acknowledge_counted(ReplicationSourceHoldV1::new(
                     follower_a_id,
                     ReplicationSourceHoldKindV1::FollowerAcknowledgement,
                     lineage,
@@ -3682,6 +3736,7 @@ mod tests {
             real.database_id,
             Environment::new("production").expect("environment"),
         )
+        .with_acknowledged_points(Some(test_points()))
         .with_commit_quorum(
             crate::config::CommitAcknowledgementMode::Quorum {
                 required_followers: NonZeroU32::new(2).expect("2 followers"),
@@ -3704,6 +3759,7 @@ mod tests {
             real.database_id,
             Environment::new("production").expect("environment"),
         )
+        .with_acknowledged_points(Some(test_points()))
         .with_commit_quorum(
             crate::config::CommitAcknowledgementMode::Quorum {
                 required_followers: NonZeroU32::new(2).expect("2 followers"),
@@ -3717,7 +3773,7 @@ mod tests {
             tokio::task::yield_now().await;
             assert!(
                 shared_for_ack
-                    .advance_replication_source_hold_v3(ReplicationSourceHoldV1::new(
+                    .acknowledge_counted(ReplicationSourceHoldV1::new(
                         follower_b_id,
                         ReplicationSourceHoldKindV1::FollowerAcknowledgement,
                         lineage,
@@ -3733,6 +3789,109 @@ mod tests {
             .await
             .expect("quorum commit succeeds once both followers acknowledge commit 1");
         ack_task.await.expect("follower B ack task");
+    }
+
+    /// `ADR-0413` Amendment 1 decisions 1 and 2: a release counts only the
+    /// points this primary process counted in memory under its current
+    /// epoch. A persisted hold, as after a restart, and a point received
+    /// under an earlier epoch never count; the same point counted under the
+    /// current epoch releases.
+    // req: REP-006, REP-008
+    #[tokio::test]
+    async fn a_release_counts_only_points_acknowledged_to_this_process_under_its_epoch() {
+        use riffdb_errors::PublicErrorKind;
+        use riffdb_storage_api::{
+            ReplicationSourceHoldIdV1, ReplicationSourceHoldKindV1, ReplicationSourceHoldV1,
+        };
+        use riffdb_types::CommitSequence;
+        use std::num::NonZeroU32;
+
+        let real = crate::real_storage_support::RealStorage::open("quorum-counted-points");
+        let shared = real.storage.shared_read_ports();
+        let initial = shared
+            .observe_replication_source_progress_v3()
+            .expect("observe")
+            .history();
+        let lineage = initial.lineage();
+        let follower = ReplicationSourceHoldIdV1::new([0xA1; 16]).expect("hold id");
+        let hold = |point| {
+            ReplicationSourceHoldV1::new(
+                follower,
+                ReplicationSourceHoldKindV1::FollowerAcknowledgement,
+                lineage,
+                point,
+            )
+        };
+        assert!(
+            shared
+                .register_replication_source_hold_v3(hold(initial.tail()))
+                .expect("register")
+        );
+        let commit = CommitSequence::new(1).expect("sequence");
+        let committed = shared
+            .record_application_commit_sequence_for_test(commit)
+            .expect("commit")
+            .tail();
+        // The persisted hold reaches the commit; nothing was acknowledged to
+        // this process.
+        assert!(
+            shared
+                .advance_replication_source_hold_v3(hold(committed))
+                .expect("persist")
+        );
+        let points = Arc::new(crate::replication_source::AcknowledgedPoints::default());
+        let (_ack_tx, ack_rx) = tokio::sync::watch::channel(0_u64);
+        let service = ProductionApplicationService::new(
+            Arc::new(LifecycleApplicationService::new(Arc::new(
+                RecordingRoute::default(),
+            ))),
+            real.storage.clone(),
+            Arc::new(DeterministicDigestProvider),
+            real.database_id,
+            Environment::new("production").expect("environment"),
+        )
+        .with_acknowledged_points(Some(Arc::clone(&points)))
+        .with_commit_quorum(
+            crate::config::CommitAcknowledgementMode::Quorum {
+                required_followers: NonZeroU32::new(1).expect("1"),
+                timeout: Duration::from_millis(50),
+            },
+            Some(ack_rx),
+        );
+        let unknown = |result: Result<(), PublicError>| {
+            assert_eq!(
+                result.expect_err("not released").kind(),
+                PublicErrorKind::OutcomeUnknown
+            );
+        };
+        unknown(service.wait_for_commit_quorum(None, commit).await);
+        unknown(service.wait_for_current_changelog_quorum(None).await);
+        // A point received under another epoch than the store's current one
+        // never counts.
+        let other_epoch = riffdb_storage_api::ChangelogLineageV3::new_with_catalog(
+            lineage.database_id(),
+            lineage.history_incarnation(),
+            riffdb_types::LeadershipEpochV1::new(lineage.leadership_epoch().get() + 1)
+                .expect("epoch"),
+            lineage.catalog_digest(),
+        )
+        .expect("lineage");
+        assert!(points.record(follower, other_epoch, committed));
+        unknown(service.wait_for_commit_quorum(None, commit).await);
+        // A recorded epoch never moves back; the current epoch's point counts
+        // once this process receives one, as after a re-acknowledgement.
+        assert!(!points.record(follower, lineage, committed));
+        let fresh = Arc::new(crate::replication_source::AcknowledgedPoints::default());
+        assert!(fresh.record(follower, lineage, committed));
+        let service = service.with_acknowledged_points(Some(fresh));
+        service
+            .wait_for_commit_quorum(None, commit)
+            .await
+            .expect("a counted point releases");
+        service
+            .wait_for_current_changelog_quorum(None)
+            .await
+            .expect("a counted point releases the tail");
     }
 
     #[tokio::test]
@@ -3785,7 +3944,7 @@ mod tests {
         // Advance only the non-voter follower to commit 1; voter still lags at initial_history.
         assert!(
             shared
-                .advance_replication_source_hold_v3(ReplicationSourceHoldV1::new(
+                .acknowledge_counted(ReplicationSourceHoldV1::new(
                     non_voter_id,
                     ReplicationSourceHoldKindV1::FollowerAcknowledgement,
                     lineage,
@@ -3805,6 +3964,7 @@ mod tests {
             real.database_id,
             Environment::new("production").expect("environment"),
         )
+        .with_acknowledged_points(Some(test_points()))
         .with_commit_quorum(
             crate::config::CommitAcknowledgementMode::Quorum {
                 required_followers: NonZeroU32::new(1).expect("1 voter"),
@@ -3828,7 +3988,7 @@ mod tests {
         // Once the configured voter acknowledges commit 1, quorum succeeds.
         assert!(
             shared
-                .advance_replication_source_hold_v3(ReplicationSourceHoldV1::new(
+                .acknowledge_counted(ReplicationSourceHoldV1::new(
                     voter_id,
                     ReplicationSourceHoldKindV1::FollowerAcknowledgement,
                     lineage,
@@ -3903,6 +4063,7 @@ mod tests {
             real.database_id,
             Environment::new("production").expect("environment"),
         )
+        .with_acknowledged_points(Some(test_points()))
         .with_commit_quorum(
             crate::config::CommitAcknowledgementMode::Quorum {
                 required_followers: NonZeroU32::new(1).expect("K = 1"),
@@ -3925,7 +4086,7 @@ mod tests {
 
         assert!(
             shared
-                .advance_replication_source_hold_v3(hold(a, committed))
+                .acknowledge_counted(hold(a, committed))
                 .expect("advance A")
         );
         let _ = ack_tx.send(2);
@@ -3942,7 +4103,7 @@ mod tests {
 
         assert!(
             shared
-                .advance_replication_source_hold_v3(hold(b, committed))
+                .acknowledge_counted(hold(b, committed))
                 .expect("advance B")
         );
         let _ = ack_tx.send(3);
@@ -4041,6 +4202,7 @@ mod tests {
                 real.database_id,
                 Environment::new("production").expect("environment"),
             )
+            .with_acknowledged_points(Some(test_points()))
             .with_commit_quorum(configured, Some(ack_rx.clone()))
             .with_designation_policy(
                 Some(Arc::new(move |at| replicated.filter(|_| at == epoch))),
@@ -4077,7 +4239,7 @@ mod tests {
         // Configured K = 1, replicated K = 2: one holder is not enough.
         assert!(
             shared
-                .advance_replication_source_hold_v3(hold(holds[0], committed))
+                .acknowledge_counted(hold(holds[0], committed))
                 .expect("advance the first voter")
         );
         let _ = ack_tx.send(2);
@@ -4100,7 +4262,7 @@ mod tests {
 
         assert!(
             shared
-                .advance_replication_source_hold_v3(hold(holds[1], committed))
+                .acknowledge_counted(hold(holds[1], committed))
                 .expect("advance the second voter")
         );
         let _ = ack_tx.send(3);
@@ -4474,6 +4636,7 @@ mod tests {
             Arc::clone(&control),
             riffdb_commit::ControlReleaseGate::new(Arc::new(ConfirmingRound)),
         )))
+        .with_acknowledged_points(Some(test_points()))
         .with_commit_quorum(
             crate::config::CommitAcknowledgementMode::Quorum {
                 required_followers: NonZeroU32::new(1).expect("one follower"),
@@ -4500,7 +4663,7 @@ mod tests {
         );
         assert!(
             shared
-                .advance_replication_source_hold_v3(ReplicationSourceHoldV1::new(
+                .acknowledge_counted(ReplicationSourceHoldV1::new(
                     follower,
                     ReplicationSourceHoldKindV1::FollowerAcknowledgement,
                     lineage,

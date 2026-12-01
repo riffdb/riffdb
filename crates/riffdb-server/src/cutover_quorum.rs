@@ -256,6 +256,10 @@ pub(crate) struct CutoverQuorum {
     /// Streams watching for the held notice that have not ended yet; a
     /// stream ends right after it hands the notice to its transport.
     held_streams: Arc<tokio::sync::watch::Sender<usize>>,
+    /// The follower points the source counts in memory, bound once at
+    /// composition, for the readiness lag fixture's health read (`ADR-0413`
+    /// Amendment 1 decision 5).
+    acknowledged_points: std::sync::OnceLock<Arc<crate::replication_source::AcknowledgedPoints>>,
 }
 
 impl std::fmt::Debug for CutoverQuorum {
@@ -288,6 +292,7 @@ impl CutoverQuorum {
             changed: tokio::sync::watch::channel(0).0,
             held: tokio::sync::watch::channel(None).0,
             held_streams: Arc::new(tokio::sync::watch::channel(0).0),
+            acknowledged_points: std::sync::OnceLock::new(),
         })
     }
 
@@ -552,8 +557,22 @@ impl CutoverQuorum {
         CutoverFreeze(Arc::clone(self))
     }
 
+    /// Binds the source's counted points once, at composition.
+    pub(crate) fn bind_acknowledged_points(
+        &self,
+        points: Arc<crate::replication_source::AcknowledgedPoints>,
+    ) {
+        let _ = self.acknowledged_points.set(points);
+    }
+
+    /// The source's counted points, when bound.
+    pub(crate) fn acknowledged_points(
+        &self,
+    ) -> Option<&Arc<crate::replication_source::AcknowledgedPoints>> {
+        self.acknowledged_points.get()
+    }
+
     /// Whether a proposal freeze is open.
-    #[cfg(test)]
     pub(crate) fn frozen(&self) -> bool {
         *self.freezes.lock().unwrap_or_else(PoisonError::into_inner) > 0
     }
