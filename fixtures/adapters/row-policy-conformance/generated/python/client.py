@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as _replace_options
 from decimal import Decimal
 from enum import StrEnum
 from typing import Annotated, Final, Literal, TypeAlias
@@ -696,7 +696,7 @@ class AdapterRowPolicyConformanceClient:
 
     def document_summary(self, parameters: DocumentSummaryParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[DocumentSummaryResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -709,11 +709,11 @@ class AdapterRowPolicyConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def document_summary_after_commit(self, parameters: DocumentSummaryParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[DocumentSummaryResult]:
-        return self.document_summary(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.document_summary(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def get_document(self, parameters: GetDocumentParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[GetDocumentResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -727,11 +727,11 @@ class AdapterRowPolicyConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def get_document_after_commit(self, parameters: GetDocumentParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[GetDocumentResult]:
-        return self.get_document(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.get_document(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def list_documents(self, parameters: ListDocumentsParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ListDocumentsResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -744,11 +744,11 @@ class AdapterRowPolicyConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def list_documents_after_commit(self, parameters: ListDocumentsParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ListDocumentsResult]:
-        return self.list_documents(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.list_documents(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def list_draft_documents(self, parameters: ListDraftDocumentsParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ListDraftDocumentsResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -761,11 +761,11 @@ class AdapterRowPolicyConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def list_draft_documents_after_commit(self, parameters: ListDraftDocumentsParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ListDraftDocumentsResult]:
-        return self.list_draft_documents(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.list_draft_documents(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def list_experiments(self, parameters: ListExperimentsParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ListExperimentsResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -778,11 +778,11 @@ class AdapterRowPolicyConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def list_experiments_after_commit(self, parameters: ListExperimentsParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ListExperimentsResult]:
-        return self.list_experiments(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.list_experiments(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def metric_dashboard(self, parameters: MetricDashboardParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[MetricDashboardResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -795,11 +795,11 @@ class AdapterRowPolicyConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def metric_dashboard_after_commit(self, parameters: MetricDashboardParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[MetricDashboardResult]:
-        return self.metric_dashboard(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.metric_dashboard(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def run_page(self, parameters: RunPageParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[RunPageResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -813,11 +813,11 @@ class AdapterRowPolicyConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def run_page_after_commit(self, parameters: RunPageParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[RunPageResult]:
-        return self.run_page(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.run_page(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def search_documents(self, parameters: SearchDocumentsParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[SearchDocumentsResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -830,7 +830,7 @@ class AdapterRowPolicyConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def search_documents_after_commit(self, parameters: SearchDocumentsParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[SearchDocumentsResult]:
-        return self.search_documents(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.search_documents(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def attempt_document_transfer(self, input: AttemptDocumentTransferInput) -> TypedCommandResult[AttemptDocumentTransferOutcome]:
         raw = self._transport._execute_command(
@@ -1025,7 +1025,7 @@ class AsyncAdapterRowPolicyConformanceClient:
 
     async def document_summary(self, parameters: DocumentSummaryParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[DocumentSummaryResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1038,11 +1038,11 @@ class AsyncAdapterRowPolicyConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def document_summary_after_commit(self, parameters: DocumentSummaryParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[DocumentSummaryResult]:
-        return await self.document_summary(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.document_summary(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def get_document(self, parameters: GetDocumentParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[GetDocumentResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1056,11 +1056,11 @@ class AsyncAdapterRowPolicyConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def get_document_after_commit(self, parameters: GetDocumentParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[GetDocumentResult]:
-        return await self.get_document(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.get_document(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def list_documents(self, parameters: ListDocumentsParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ListDocumentsResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1073,11 +1073,11 @@ class AsyncAdapterRowPolicyConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def list_documents_after_commit(self, parameters: ListDocumentsParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ListDocumentsResult]:
-        return await self.list_documents(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.list_documents(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def list_draft_documents(self, parameters: ListDraftDocumentsParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ListDraftDocumentsResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1090,11 +1090,11 @@ class AsyncAdapterRowPolicyConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def list_draft_documents_after_commit(self, parameters: ListDraftDocumentsParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ListDraftDocumentsResult]:
-        return await self.list_draft_documents(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.list_draft_documents(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def list_experiments(self, parameters: ListExperimentsParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ListExperimentsResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1107,11 +1107,11 @@ class AsyncAdapterRowPolicyConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def list_experiments_after_commit(self, parameters: ListExperimentsParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ListExperimentsResult]:
-        return await self.list_experiments(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.list_experiments(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def metric_dashboard(self, parameters: MetricDashboardParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[MetricDashboardResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1124,11 +1124,11 @@ class AsyncAdapterRowPolicyConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def metric_dashboard_after_commit(self, parameters: MetricDashboardParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[MetricDashboardResult]:
-        return await self.metric_dashboard(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.metric_dashboard(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def run_page(self, parameters: RunPageParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[RunPageResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1142,11 +1142,11 @@ class AsyncAdapterRowPolicyConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def run_page_after_commit(self, parameters: RunPageParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[RunPageResult]:
-        return await self.run_page(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.run_page(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def search_documents(self, parameters: SearchDocumentsParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[SearchDocumentsResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1159,7 +1159,7 @@ class AsyncAdapterRowPolicyConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def search_documents_after_commit(self, parameters: SearchDocumentsParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[SearchDocumentsResult]:
-        return await self.search_documents(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.search_documents(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def attempt_document_transfer(self, input: AttemptDocumentTransferInput) -> TypedCommandResult[AttemptDocumentTransferOutcome]:
         raw = await self._transport._execute_command(

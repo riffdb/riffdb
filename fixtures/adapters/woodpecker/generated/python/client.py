@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as _replace_options
 from decimal import Decimal
 from enum import StrEnum
 from typing import Annotated, Final, Literal, TypeAlias
@@ -520,7 +520,7 @@ class WoodpeckerSchedulerClient:
 
     def get_pipeline(self, parameters: GetPipelineParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[GetPipelineResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -534,7 +534,7 @@ class WoodpeckerSchedulerClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def get_pipeline_after_commit(self, parameters: GetPipelineParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[GetPipelineResult]:
-        return self.get_pipeline(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.get_pipeline(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def claim_pipeline(self, input: ClaimPipelineInput) -> TypedCommandResult[ClaimPipelineOutcome]:
         raw = self._transport._execute_command(
@@ -651,7 +651,7 @@ class AsyncWoodpeckerSchedulerClient:
 
     async def get_pipeline(self, parameters: GetPipelineParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[GetPipelineResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -665,7 +665,7 @@ class AsyncWoodpeckerSchedulerClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def get_pipeline_after_commit(self, parameters: GetPipelineParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[GetPipelineResult]:
-        return await self.get_pipeline(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.get_pipeline(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def claim_pipeline(self, input: ClaimPipelineInput) -> TypedCommandResult[ClaimPipelineOutcome]:
         raw = await self._transport._execute_command(

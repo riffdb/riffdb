@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as _replace_options
 from decimal import Decimal
 from enum import StrEnum
 from typing import Annotated, Final, Literal, TypeAlias
@@ -189,7 +189,7 @@ class OneTimeTokenAcceptanceClient:
 
     def get_token(self, parameters: GetTokenParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[GetTokenResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -203,7 +203,7 @@ class OneTimeTokenAcceptanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def get_token_after_commit(self, parameters: GetTokenParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[GetTokenResult]:
-        return self.get_token(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.get_token(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def consume_token(self, input: ConsumeTokenInput) -> TypedCommandResult[ConsumeTokenOutcome]:
         raw = self._transport._execute_command(
@@ -271,7 +271,7 @@ class AsyncOneTimeTokenAcceptanceClient:
 
     async def get_token(self, parameters: GetTokenParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[GetTokenResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -285,7 +285,7 @@ class AsyncOneTimeTokenAcceptanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def get_token_after_commit(self, parameters: GetTokenParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[GetTokenResult]:
-        return await self.get_token(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.get_token(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def consume_token(self, input: ConsumeTokenInput) -> TypedCommandResult[ConsumeTokenOutcome]:
         raw = await self._transport._execute_command(

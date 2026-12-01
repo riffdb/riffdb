@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as _replace_options
 from decimal import Decimal
 from enum import StrEnum
 from typing import Annotated, Final, Literal, TypeAlias
@@ -1257,7 +1257,7 @@ class AdapterOperationalConformanceClient:
         if parameters.limit is not None and (isinstance(parameters.limit, bool) or not isinstance(parameters.limit, int) or parameters.limit < 1 or parameters.limit > 499):
             raise ValueError("limit must be an integer from 1 through 499")
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1270,13 +1270,13 @@ class AdapterOperationalConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def exact_documents_contains_asc_after_commit(self, parameters: ExactDocumentsContainsAscParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ExactDocumentsContainsAscResult]:
-        return self.exact_documents_contains_asc(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.exact_documents_contains_asc(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def exact_documents_ends_with_desc(self, parameters: ExactDocumentsEndsWithDescParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ExactDocumentsEndsWithDescResult]:
         if parameters.limit is not None and (isinstance(parameters.limit, bool) or not isinstance(parameters.limit, int) or parameters.limit < 1 or parameters.limit > 499):
             raise ValueError("limit must be an integer from 1 through 499")
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1289,13 +1289,13 @@ class AdapterOperationalConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def exact_documents_ends_with_desc_after_commit(self, parameters: ExactDocumentsEndsWithDescParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ExactDocumentsEndsWithDescResult]:
-        return self.exact_documents_ends_with_desc(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.exact_documents_ends_with_desc(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def exact_documents_starts_with_asc(self, parameters: ExactDocumentsStartsWithAscParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ExactDocumentsStartsWithAscResult]:
         if parameters.limit is not None and (isinstance(parameters.limit, bool) or not isinstance(parameters.limit, int) or parameters.limit < 1 or parameters.limit > 499):
             raise ValueError("limit must be an integer from 1 through 499")
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1308,11 +1308,11 @@ class AdapterOperationalConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def exact_documents_starts_with_asc_after_commit(self, parameters: ExactDocumentsStartsWithAscParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ExactDocumentsStartsWithAscResult]:
-        return self.exact_documents_starts_with_asc(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.exact_documents_starts_with_asc(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def fga_objects_with_relations(self, parameters: FgaObjectsWithRelationsParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[FgaObjectsWithRelationsResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1325,11 +1325,11 @@ class AdapterOperationalConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def fga_objects_with_relations_after_commit(self, parameters: FgaObjectsWithRelationsParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[FgaObjectsWithRelationsResult]:
-        return self.fga_objects_with_relations(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.fga_objects_with_relations(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def get_auth_session(self, parameters: GetAuthSessionParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[GetAuthSessionResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1343,13 +1343,13 @@ class AdapterOperationalConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def get_auth_session_after_commit(self, parameters: GetAuthSessionParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[GetAuthSessionResult]:
-        return self.get_auth_session(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.get_auth_session(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def inventory_by_observed_asc_nulls_last(self, parameters: InventoryByObservedAscNullsLastParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[InventoryByObservedAscNullsLastResult]:
         if parameters.limit is not None and (isinstance(parameters.limit, bool) or not isinstance(parameters.limit, int) or parameters.limit < 1 or parameters.limit > 499):
             raise ValueError("limit must be an integer from 1 through 499")
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1362,13 +1362,13 @@ class AdapterOperationalConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def inventory_by_observed_asc_nulls_last_after_commit(self, parameters: InventoryByObservedAscNullsLastParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[InventoryByObservedAscNullsLastResult]:
-        return self.inventory_by_observed_asc_nulls_last(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.inventory_by_observed_asc_nulls_last(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def inventory_by_observed_desc_nulls_first(self, parameters: InventoryByObservedDescNullsFirstParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[InventoryByObservedDescNullsFirstResult]:
         if parameters.limit is not None and (isinstance(parameters.limit, bool) or not isinstance(parameters.limit, int) or parameters.limit < 1 or parameters.limit > 499):
             raise ValueError("limit must be an integer from 1 through 499")
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1381,13 +1381,13 @@ class AdapterOperationalConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def inventory_by_observed_desc_nulls_first_after_commit(self, parameters: InventoryByObservedDescNullsFirstParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[InventoryByObservedDescNullsFirstResult]:
-        return self.inventory_by_observed_desc_nulls_first(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.inventory_by_observed_desc_nulls_first(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def inventory_by_subtitle_asc_nulls_first(self, parameters: InventoryBySubtitleAscNullsFirstParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[InventoryBySubtitleAscNullsFirstResult]:
         if parameters.limit is not None and (isinstance(parameters.limit, bool) or not isinstance(parameters.limit, int) or parameters.limit < 1 or parameters.limit > 499):
             raise ValueError("limit must be an integer from 1 through 499")
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1400,13 +1400,13 @@ class AdapterOperationalConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def inventory_by_subtitle_asc_nulls_first_after_commit(self, parameters: InventoryBySubtitleAscNullsFirstParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[InventoryBySubtitleAscNullsFirstResult]:
-        return self.inventory_by_subtitle_asc_nulls_first(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.inventory_by_subtitle_asc_nulls_first(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def inventory_by_subtitle_desc_nulls_last(self, parameters: InventoryBySubtitleDescNullsLastParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[InventoryBySubtitleDescNullsLastResult]:
         if parameters.limit is not None and (isinstance(parameters.limit, bool) or not isinstance(parameters.limit, int) or parameters.limit < 1 or parameters.limit > 499):
             raise ValueError("limit must be an integer from 1 through 499")
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1419,11 +1419,11 @@ class AdapterOperationalConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def inventory_by_subtitle_desc_nulls_last_after_commit(self, parameters: InventoryBySubtitleDescNullsLastParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[InventoryBySubtitleDescNullsLastResult]:
-        return self.inventory_by_subtitle_desc_nulls_last(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.inventory_by_subtitle_desc_nulls_last(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def list_draft_documents(self, parameters: ListDraftDocumentsParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ListDraftDocumentsResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1436,7 +1436,7 @@ class AdapterOperationalConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def list_draft_documents_after_commit(self, parameters: ListDraftDocumentsParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ListDraftDocumentsResult]:
-        return self.list_draft_documents(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.list_draft_documents(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def list_fga_tuples(self, parameters: ListFgaTuplesParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ListFgaTuplesResult]:
         encoded_parameters = encode_record(parameters)
@@ -1444,10 +1444,10 @@ class AdapterOperationalConformanceClient:
         if generated_cursor is not None:
             if options.cursor is not None:
                 raise ValueError("generated cursor conflicts with query options")
-            options = QueryOptions(cursor=generated_cursor, read_after_commit=options.read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, cursor=generated_cursor)
         encoded_parameters.pop("after", None)
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1460,7 +1460,7 @@ class AdapterOperationalConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def list_fga_tuples_after_commit(self, parameters: ListFgaTuplesParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ListFgaTuplesResult]:
-        return self.list_fga_tuples(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.list_fga_tuples(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def list_fga_tuples_pages(self, parameters: ListFgaTuplesParams, max_pages: int = 64, options: QueryOptions = QueryOptions()) -> list[TypedQueryResult[ListFgaTuplesResult]]:
         if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1 or max_pages > 1024:
@@ -1471,7 +1471,7 @@ class AdapterOperationalConformanceClient:
         pages: list[TypedQueryResult[ListFgaTuplesResult]] = []
         for _ in range(max_pages):
             page_parameters = ListFgaTuplesParams(store_id=parameters.store_id, relation=parameters.relation, after=None)
-            page = self.list_fga_tuples(page_parameters, QueryOptions(cursor=cursor, read_after_commit=options.read_after_commit, consistency=options.consistency))
+            page = self.list_fga_tuples(page_parameters, _replace_options(options, cursor=cursor))
             pages.append(page)
             if not page.next_cursor:
                 break
@@ -1484,10 +1484,10 @@ class AdapterOperationalConformanceClient:
         if generated_cursor is not None:
             if options.cursor is not None:
                 raise ValueError("generated cursor conflicts with query options")
-            options = QueryOptions(cursor=generated_cursor, read_after_commit=options.read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, cursor=generated_cursor)
         encoded_parameters.pop("after", None)
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1500,7 +1500,7 @@ class AdapterOperationalConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def list_pipelines_after_commit(self, parameters: ListPipelinesParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ListPipelinesResult]:
-        return self.list_pipelines(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.list_pipelines(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def list_pipelines_pages(self, parameters: ListPipelinesParams, max_pages: int = 64, options: QueryOptions = QueryOptions()) -> list[TypedQueryResult[ListPipelinesResult]]:
         if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1 or max_pages > 1024:
@@ -1511,7 +1511,7 @@ class AdapterOperationalConformanceClient:
         pages: list[TypedQueryResult[ListPipelinesResult]] = []
         for _ in range(max_pages):
             page_parameters = ListPipelinesParams(organization_id=parameters.organization_id, state=parameters.state, after=None)
-            page = self.list_pipelines(page_parameters, QueryOptions(cursor=cursor, read_after_commit=options.read_after_commit, consistency=options.consistency))
+            page = self.list_pipelines(page_parameters, _replace_options(options, cursor=cursor))
             pages.append(page)
             if not page.next_cursor:
                 break
@@ -1520,7 +1520,7 @@ class AdapterOperationalConformanceClient:
 
     def metric_dashboard(self, parameters: MetricDashboardParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[MetricDashboardResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1533,11 +1533,11 @@ class AdapterOperationalConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def metric_dashboard_after_commit(self, parameters: MetricDashboardParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[MetricDashboardResult]:
-        return self.metric_dashboard(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.metric_dashboard(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def mlflow_runs_with_tags(self, parameters: MlflowRunsWithTagsParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[MlflowRunsWithTagsResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1550,13 +1550,13 @@ class AdapterOperationalConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def mlflow_runs_with_tags_after_commit(self, parameters: MlflowRunsWithTagsParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[MlflowRunsWithTagsResult]:
-        return self.mlflow_runs_with_tags(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.mlflow_runs_with_tags(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def reviewed_directory_users(self, parameters: ReviewedDirectoryUsersParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ReviewedDirectoryUsersResult]:
         if parameters.limit is not None and (isinstance(parameters.limit, bool) or not isinstance(parameters.limit, int) or parameters.limit < 1 or parameters.limit > 499):
             raise ValueError("limit must be an integer from 1 through 499")
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1569,13 +1569,13 @@ class AdapterOperationalConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def reviewed_directory_users_after_commit(self, parameters: ReviewedDirectoryUsersParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ReviewedDirectoryUsersResult]:
-        return self.reviewed_directory_users(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.reviewed_directory_users(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def search_directory_users(self, parameters: SearchDirectoryUsersParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[SearchDirectoryUsersResult]:
         if parameters.limit is not None and (isinstance(parameters.limit, bool) or not isinstance(parameters.limit, int) or parameters.limit < 1 or parameters.limit > 499):
             raise ValueError("limit must be an integer from 1 through 499")
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1588,7 +1588,7 @@ class AdapterOperationalConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def search_directory_users_after_commit(self, parameters: SearchDirectoryUsersParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[SearchDirectoryUsersResult]:
-        return self.search_directory_users(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.search_directory_users(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def search_documents(self, parameters: SearchDocumentsParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[SearchDocumentsResult]:
         encoded_parameters = encode_record(parameters)
@@ -1596,10 +1596,10 @@ class AdapterOperationalConformanceClient:
         if generated_cursor is not None:
             if options.cursor is not None:
                 raise ValueError("generated cursor conflicts with query options")
-            options = QueryOptions(cursor=generated_cursor, read_after_commit=options.read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, cursor=generated_cursor)
         encoded_parameters.pop("after", None)
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1612,7 +1612,7 @@ class AdapterOperationalConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def search_documents_after_commit(self, parameters: SearchDocumentsParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[SearchDocumentsResult]:
-        return self.search_documents(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.search_documents(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def search_documents_pages(self, parameters: SearchDocumentsParams, max_pages: int = 64, options: QueryOptions = QueryOptions()) -> list[TypedQueryResult[SearchDocumentsResult]]:
         if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1 or max_pages > 1024:
@@ -1623,7 +1623,7 @@ class AdapterOperationalConformanceClient:
         pages: list[TypedQueryResult[SearchDocumentsResult]] = []
         for _ in range(max_pages):
             page_parameters = SearchDocumentsParams(site_id=parameters.site_id, title_prefix=parameters.title_prefix, after=None)
-            page = self.search_documents(page_parameters, QueryOptions(cursor=cursor, read_after_commit=options.read_after_commit, consistency=options.consistency))
+            page = self.search_documents(page_parameters, _replace_options(options, cursor=cursor))
             pages.append(page)
             if not page.next_cursor:
                 break
@@ -1632,7 +1632,7 @@ class AdapterOperationalConformanceClient:
 
     def ticket_page_with_comments(self, parameters: TicketPageWithCommentsParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[TicketPageWithCommentsResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1645,7 +1645,7 @@ class AdapterOperationalConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def ticket_page_with_comments_after_commit(self, parameters: TicketPageWithCommentsParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[TicketPageWithCommentsResult]:
-        return self.ticket_page_with_comments(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.ticket_page_with_comments(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def change_inventory_record_state(self, input: ChangeInventoryRecordStateInput) -> TypedCommandResult[ChangeInventoryRecordStateOutcome]:
         raw = self._transport._execute_command(
@@ -2056,7 +2056,7 @@ class AsyncAdapterOperationalConformanceClient:
         if parameters.limit is not None and (isinstance(parameters.limit, bool) or not isinstance(parameters.limit, int) or parameters.limit < 1 or parameters.limit > 499):
             raise ValueError("limit must be an integer from 1 through 499")
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -2069,13 +2069,13 @@ class AsyncAdapterOperationalConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def exact_documents_contains_asc_after_commit(self, parameters: ExactDocumentsContainsAscParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ExactDocumentsContainsAscResult]:
-        return await self.exact_documents_contains_asc(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.exact_documents_contains_asc(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def exact_documents_ends_with_desc(self, parameters: ExactDocumentsEndsWithDescParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ExactDocumentsEndsWithDescResult]:
         if parameters.limit is not None and (isinstance(parameters.limit, bool) or not isinstance(parameters.limit, int) or parameters.limit < 1 or parameters.limit > 499):
             raise ValueError("limit must be an integer from 1 through 499")
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -2088,13 +2088,13 @@ class AsyncAdapterOperationalConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def exact_documents_ends_with_desc_after_commit(self, parameters: ExactDocumentsEndsWithDescParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ExactDocumentsEndsWithDescResult]:
-        return await self.exact_documents_ends_with_desc(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.exact_documents_ends_with_desc(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def exact_documents_starts_with_asc(self, parameters: ExactDocumentsStartsWithAscParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ExactDocumentsStartsWithAscResult]:
         if parameters.limit is not None and (isinstance(parameters.limit, bool) or not isinstance(parameters.limit, int) or parameters.limit < 1 or parameters.limit > 499):
             raise ValueError("limit must be an integer from 1 through 499")
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -2107,11 +2107,11 @@ class AsyncAdapterOperationalConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def exact_documents_starts_with_asc_after_commit(self, parameters: ExactDocumentsStartsWithAscParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ExactDocumentsStartsWithAscResult]:
-        return await self.exact_documents_starts_with_asc(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.exact_documents_starts_with_asc(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def fga_objects_with_relations(self, parameters: FgaObjectsWithRelationsParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[FgaObjectsWithRelationsResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -2124,11 +2124,11 @@ class AsyncAdapterOperationalConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def fga_objects_with_relations_after_commit(self, parameters: FgaObjectsWithRelationsParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[FgaObjectsWithRelationsResult]:
-        return await self.fga_objects_with_relations(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.fga_objects_with_relations(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def get_auth_session(self, parameters: GetAuthSessionParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[GetAuthSessionResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -2142,13 +2142,13 @@ class AsyncAdapterOperationalConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def get_auth_session_after_commit(self, parameters: GetAuthSessionParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[GetAuthSessionResult]:
-        return await self.get_auth_session(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.get_auth_session(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def inventory_by_observed_asc_nulls_last(self, parameters: InventoryByObservedAscNullsLastParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[InventoryByObservedAscNullsLastResult]:
         if parameters.limit is not None and (isinstance(parameters.limit, bool) or not isinstance(parameters.limit, int) or parameters.limit < 1 or parameters.limit > 499):
             raise ValueError("limit must be an integer from 1 through 499")
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -2161,13 +2161,13 @@ class AsyncAdapterOperationalConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def inventory_by_observed_asc_nulls_last_after_commit(self, parameters: InventoryByObservedAscNullsLastParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[InventoryByObservedAscNullsLastResult]:
-        return await self.inventory_by_observed_asc_nulls_last(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.inventory_by_observed_asc_nulls_last(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def inventory_by_observed_desc_nulls_first(self, parameters: InventoryByObservedDescNullsFirstParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[InventoryByObservedDescNullsFirstResult]:
         if parameters.limit is not None and (isinstance(parameters.limit, bool) or not isinstance(parameters.limit, int) or parameters.limit < 1 or parameters.limit > 499):
             raise ValueError("limit must be an integer from 1 through 499")
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -2180,13 +2180,13 @@ class AsyncAdapterOperationalConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def inventory_by_observed_desc_nulls_first_after_commit(self, parameters: InventoryByObservedDescNullsFirstParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[InventoryByObservedDescNullsFirstResult]:
-        return await self.inventory_by_observed_desc_nulls_first(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.inventory_by_observed_desc_nulls_first(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def inventory_by_subtitle_asc_nulls_first(self, parameters: InventoryBySubtitleAscNullsFirstParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[InventoryBySubtitleAscNullsFirstResult]:
         if parameters.limit is not None and (isinstance(parameters.limit, bool) or not isinstance(parameters.limit, int) or parameters.limit < 1 or parameters.limit > 499):
             raise ValueError("limit must be an integer from 1 through 499")
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -2199,13 +2199,13 @@ class AsyncAdapterOperationalConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def inventory_by_subtitle_asc_nulls_first_after_commit(self, parameters: InventoryBySubtitleAscNullsFirstParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[InventoryBySubtitleAscNullsFirstResult]:
-        return await self.inventory_by_subtitle_asc_nulls_first(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.inventory_by_subtitle_asc_nulls_first(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def inventory_by_subtitle_desc_nulls_last(self, parameters: InventoryBySubtitleDescNullsLastParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[InventoryBySubtitleDescNullsLastResult]:
         if parameters.limit is not None and (isinstance(parameters.limit, bool) or not isinstance(parameters.limit, int) or parameters.limit < 1 or parameters.limit > 499):
             raise ValueError("limit must be an integer from 1 through 499")
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -2218,11 +2218,11 @@ class AsyncAdapterOperationalConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def inventory_by_subtitle_desc_nulls_last_after_commit(self, parameters: InventoryBySubtitleDescNullsLastParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[InventoryBySubtitleDescNullsLastResult]:
-        return await self.inventory_by_subtitle_desc_nulls_last(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.inventory_by_subtitle_desc_nulls_last(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def list_draft_documents(self, parameters: ListDraftDocumentsParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ListDraftDocumentsResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -2235,7 +2235,7 @@ class AsyncAdapterOperationalConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def list_draft_documents_after_commit(self, parameters: ListDraftDocumentsParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ListDraftDocumentsResult]:
-        return await self.list_draft_documents(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.list_draft_documents(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def list_fga_tuples(self, parameters: ListFgaTuplesParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ListFgaTuplesResult]:
         encoded_parameters = encode_record(parameters)
@@ -2243,10 +2243,10 @@ class AsyncAdapterOperationalConformanceClient:
         if generated_cursor is not None:
             if options.cursor is not None:
                 raise ValueError("generated cursor conflicts with query options")
-            options = QueryOptions(cursor=generated_cursor, read_after_commit=options.read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, cursor=generated_cursor)
         encoded_parameters.pop("after", None)
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -2259,7 +2259,7 @@ class AsyncAdapterOperationalConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def list_fga_tuples_after_commit(self, parameters: ListFgaTuplesParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ListFgaTuplesResult]:
-        return await self.list_fga_tuples(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.list_fga_tuples(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def list_fga_tuples_pages(self, parameters: ListFgaTuplesParams, max_pages: int = 64, options: QueryOptions = QueryOptions()) -> list[TypedQueryResult[ListFgaTuplesResult]]:
         if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1 or max_pages > 1024:
@@ -2270,7 +2270,7 @@ class AsyncAdapterOperationalConformanceClient:
         pages: list[TypedQueryResult[ListFgaTuplesResult]] = []
         for _ in range(max_pages):
             page_parameters = ListFgaTuplesParams(store_id=parameters.store_id, relation=parameters.relation, after=None)
-            page = await self.list_fga_tuples(page_parameters, QueryOptions(cursor=cursor, read_after_commit=options.read_after_commit, consistency=options.consistency))
+            page = await self.list_fga_tuples(page_parameters, _replace_options(options, cursor=cursor))
             pages.append(page)
             if not page.next_cursor:
                 break
@@ -2283,10 +2283,10 @@ class AsyncAdapterOperationalConformanceClient:
         if generated_cursor is not None:
             if options.cursor is not None:
                 raise ValueError("generated cursor conflicts with query options")
-            options = QueryOptions(cursor=generated_cursor, read_after_commit=options.read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, cursor=generated_cursor)
         encoded_parameters.pop("after", None)
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -2299,7 +2299,7 @@ class AsyncAdapterOperationalConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def list_pipelines_after_commit(self, parameters: ListPipelinesParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ListPipelinesResult]:
-        return await self.list_pipelines(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.list_pipelines(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def list_pipelines_pages(self, parameters: ListPipelinesParams, max_pages: int = 64, options: QueryOptions = QueryOptions()) -> list[TypedQueryResult[ListPipelinesResult]]:
         if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1 or max_pages > 1024:
@@ -2310,7 +2310,7 @@ class AsyncAdapterOperationalConformanceClient:
         pages: list[TypedQueryResult[ListPipelinesResult]] = []
         for _ in range(max_pages):
             page_parameters = ListPipelinesParams(organization_id=parameters.organization_id, state=parameters.state, after=None)
-            page = await self.list_pipelines(page_parameters, QueryOptions(cursor=cursor, read_after_commit=options.read_after_commit, consistency=options.consistency))
+            page = await self.list_pipelines(page_parameters, _replace_options(options, cursor=cursor))
             pages.append(page)
             if not page.next_cursor:
                 break
@@ -2319,7 +2319,7 @@ class AsyncAdapterOperationalConformanceClient:
 
     async def metric_dashboard(self, parameters: MetricDashboardParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[MetricDashboardResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -2332,11 +2332,11 @@ class AsyncAdapterOperationalConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def metric_dashboard_after_commit(self, parameters: MetricDashboardParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[MetricDashboardResult]:
-        return await self.metric_dashboard(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.metric_dashboard(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def mlflow_runs_with_tags(self, parameters: MlflowRunsWithTagsParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[MlflowRunsWithTagsResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -2349,13 +2349,13 @@ class AsyncAdapterOperationalConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def mlflow_runs_with_tags_after_commit(self, parameters: MlflowRunsWithTagsParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[MlflowRunsWithTagsResult]:
-        return await self.mlflow_runs_with_tags(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.mlflow_runs_with_tags(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def reviewed_directory_users(self, parameters: ReviewedDirectoryUsersParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ReviewedDirectoryUsersResult]:
         if parameters.limit is not None and (isinstance(parameters.limit, bool) or not isinstance(parameters.limit, int) or parameters.limit < 1 or parameters.limit > 499):
             raise ValueError("limit must be an integer from 1 through 499")
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -2368,13 +2368,13 @@ class AsyncAdapterOperationalConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def reviewed_directory_users_after_commit(self, parameters: ReviewedDirectoryUsersParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ReviewedDirectoryUsersResult]:
-        return await self.reviewed_directory_users(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.reviewed_directory_users(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def search_directory_users(self, parameters: SearchDirectoryUsersParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[SearchDirectoryUsersResult]:
         if parameters.limit is not None and (isinstance(parameters.limit, bool) or not isinstance(parameters.limit, int) or parameters.limit < 1 or parameters.limit > 499):
             raise ValueError("limit must be an integer from 1 through 499")
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -2387,7 +2387,7 @@ class AsyncAdapterOperationalConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def search_directory_users_after_commit(self, parameters: SearchDirectoryUsersParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[SearchDirectoryUsersResult]:
-        return await self.search_directory_users(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.search_directory_users(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def search_documents(self, parameters: SearchDocumentsParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[SearchDocumentsResult]:
         encoded_parameters = encode_record(parameters)
@@ -2395,10 +2395,10 @@ class AsyncAdapterOperationalConformanceClient:
         if generated_cursor is not None:
             if options.cursor is not None:
                 raise ValueError("generated cursor conflicts with query options")
-            options = QueryOptions(cursor=generated_cursor, read_after_commit=options.read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, cursor=generated_cursor)
         encoded_parameters.pop("after", None)
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -2411,7 +2411,7 @@ class AsyncAdapterOperationalConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def search_documents_after_commit(self, parameters: SearchDocumentsParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[SearchDocumentsResult]:
-        return await self.search_documents(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.search_documents(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def search_documents_pages(self, parameters: SearchDocumentsParams, max_pages: int = 64, options: QueryOptions = QueryOptions()) -> list[TypedQueryResult[SearchDocumentsResult]]:
         if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1 or max_pages > 1024:
@@ -2422,7 +2422,7 @@ class AsyncAdapterOperationalConformanceClient:
         pages: list[TypedQueryResult[SearchDocumentsResult]] = []
         for _ in range(max_pages):
             page_parameters = SearchDocumentsParams(site_id=parameters.site_id, title_prefix=parameters.title_prefix, after=None)
-            page = await self.search_documents(page_parameters, QueryOptions(cursor=cursor, read_after_commit=options.read_after_commit, consistency=options.consistency))
+            page = await self.search_documents(page_parameters, _replace_options(options, cursor=cursor))
             pages.append(page)
             if not page.next_cursor:
                 break
@@ -2431,7 +2431,7 @@ class AsyncAdapterOperationalConformanceClient:
 
     async def ticket_page_with_comments(self, parameters: TicketPageWithCommentsParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[TicketPageWithCommentsResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -2444,7 +2444,7 @@ class AsyncAdapterOperationalConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def ticket_page_with_comments_after_commit(self, parameters: TicketPageWithCommentsParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[TicketPageWithCommentsResult]:
-        return await self.ticket_page_with_comments(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.ticket_page_with_comments(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def change_inventory_record_state(self, input: ChangeInventoryRecordStateInput) -> TypedCommandResult[ChangeInventoryRecordStateOutcome]:
         raw = await self._transport._execute_command(

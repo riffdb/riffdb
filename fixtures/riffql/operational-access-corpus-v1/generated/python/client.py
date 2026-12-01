@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as _replace_options
 from decimal import Decimal
 from enum import StrEnum
 from typing import Annotated, Final, Literal, TypeAlias
@@ -391,10 +391,10 @@ class OperationalAccessCorpusClient:
         if generated_cursor is not None:
             if options.cursor is not None:
                 raise ValueError("generated cursor conflicts with query options")
-            options = QueryOptions(cursor=generated_cursor, read_after_commit=options.read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, cursor=generated_cursor)
         encoded_parameters.pop("after", None)
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -407,7 +407,7 @@ class OperationalAccessCorpusClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def items_by_code_after_commit(self, parameters: ItemsByCodeParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ItemsByCodeResult]:
-        return self.items_by_code(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.items_by_code(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def items_by_code_pages(self, parameters: ItemsByCodeParams, max_pages: int = 64, options: QueryOptions = QueryOptions()) -> list[TypedQueryResult[ItemsByCodeResult]]:
         if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1 or max_pages > 1024:
@@ -418,7 +418,7 @@ class OperationalAccessCorpusClient:
         pages: list[TypedQueryResult[ItemsByCodeResult]] = []
         for _ in range(max_pages):
             page_parameters = ItemsByCodeParams(workspace_id=parameters.workspace_id, code=parameters.code, after=None)
-            page = self.items_by_code(page_parameters, QueryOptions(cursor=cursor, read_after_commit=options.read_after_commit, consistency=options.consistency))
+            page = self.items_by_code(page_parameters, _replace_options(options, cursor=cursor))
             pages.append(page)
             if not page.next_cursor:
                 break
@@ -431,10 +431,10 @@ class OperationalAccessCorpusClient:
         if generated_cursor is not None:
             if options.cursor is not None:
                 raise ValueError("generated cursor conflicts with query options")
-            options = QueryOptions(cursor=generated_cursor, read_after_commit=options.read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, cursor=generated_cursor)
         encoded_parameters.pop("after", None)
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -447,7 +447,7 @@ class OperationalAccessCorpusClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def items_by_code_prefix_after_commit(self, parameters: ItemsByCodePrefixParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ItemsByCodePrefixResult]:
-        return self.items_by_code_prefix(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.items_by_code_prefix(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def items_by_code_prefix_pages(self, parameters: ItemsByCodePrefixParams, max_pages: int = 64, options: QueryOptions = QueryOptions()) -> list[TypedQueryResult[ItemsByCodePrefixResult]]:
         if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1 or max_pages > 1024:
@@ -458,7 +458,7 @@ class OperationalAccessCorpusClient:
         pages: list[TypedQueryResult[ItemsByCodePrefixResult]] = []
         for _ in range(max_pages):
             page_parameters = ItemsByCodePrefixParams(workspace_id=parameters.workspace_id, prefix=parameters.prefix, after=None)
-            page = self.items_by_code_prefix(page_parameters, QueryOptions(cursor=cursor, read_after_commit=options.read_after_commit, consistency=options.consistency))
+            page = self.items_by_code_prefix(page_parameters, _replace_options(options, cursor=cursor))
             pages.append(page)
             if not page.next_cursor:
                 break
@@ -471,10 +471,10 @@ class OperationalAccessCorpusClient:
         if generated_cursor is not None:
             if options.cursor is not None:
                 raise ValueError("generated cursor conflicts with query options")
-            options = QueryOptions(cursor=generated_cursor, read_after_commit=options.read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, cursor=generated_cursor)
         encoded_parameters.pop("after", None)
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -487,7 +487,7 @@ class OperationalAccessCorpusClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def items_by_codes_after_commit(self, parameters: ItemsByCodesParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ItemsByCodesResult]:
-        return self.items_by_codes(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.items_by_codes(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def items_by_codes_pages(self, parameters: ItemsByCodesParams, max_pages: int = 64, options: QueryOptions = QueryOptions()) -> list[TypedQueryResult[ItemsByCodesResult]]:
         if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1 or max_pages > 1024:
@@ -498,7 +498,7 @@ class OperationalAccessCorpusClient:
         pages: list[TypedQueryResult[ItemsByCodesResult]] = []
         for _ in range(max_pages):
             page_parameters = ItemsByCodesParams(workspace_id=parameters.workspace_id, codes=parameters.codes, after=None)
-            page = self.items_by_codes(page_parameters, QueryOptions(cursor=cursor, read_after_commit=options.read_after_commit, consistency=options.consistency))
+            page = self.items_by_codes(page_parameters, _replace_options(options, cursor=cursor))
             pages.append(page)
             if not page.next_cursor:
                 break
@@ -529,7 +529,7 @@ class OperationalAccessCorpusClient:
                     raise ValueError("items_by_codes_all exceeded max_pages (1..=1024)")
                 pages_remaining -= 1
                 chunk_parameters = ItemsByCodesParams(workspace_id=parameters.workspace_id, codes=chunk, after=None)
-                page = self.items_by_codes(chunk_parameters, QueryOptions(cursor=chunk_cursor, read_after_commit=pinned_head, consistency=options.consistency))
+                page = self.items_by_codes(chunk_parameters, _replace_options(options, cursor=chunk_cursor, read_after_commit=pinned_head))
                 found = page.value
                 if not isinstance(found, ItemsByCodesFound):
                     raise ValueError("expected ItemsByCodes outcome found")
@@ -551,10 +551,10 @@ class OperationalAccessCorpusClient:
         if generated_cursor is not None:
             if options.cursor is not None:
                 raise ValueError("generated cursor conflicts with query options")
-            options = QueryOptions(cursor=generated_cursor, read_after_commit=options.read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, cursor=generated_cursor)
         encoded_parameters.pop("after", None)
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -567,7 +567,7 @@ class OperationalAccessCorpusClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def items_by_codes_reverse_after_commit(self, parameters: ItemsByCodesReverseParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ItemsByCodesReverseResult]:
-        return self.items_by_codes_reverse(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.items_by_codes_reverse(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def items_by_codes_reverse_pages(self, parameters: ItemsByCodesReverseParams, max_pages: int = 64, options: QueryOptions = QueryOptions()) -> list[TypedQueryResult[ItemsByCodesReverseResult]]:
         if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1 or max_pages > 1024:
@@ -578,7 +578,7 @@ class OperationalAccessCorpusClient:
         pages: list[TypedQueryResult[ItemsByCodesReverseResult]] = []
         for _ in range(max_pages):
             page_parameters = ItemsByCodesReverseParams(workspace_id=parameters.workspace_id, codes=parameters.codes, after=None)
-            page = self.items_by_codes_reverse(page_parameters, QueryOptions(cursor=cursor, read_after_commit=options.read_after_commit, consistency=options.consistency))
+            page = self.items_by_codes_reverse(page_parameters, _replace_options(options, cursor=cursor))
             pages.append(page)
             if not page.next_cursor:
                 break
@@ -609,7 +609,7 @@ class OperationalAccessCorpusClient:
                     raise ValueError("items_by_codes_reverse_all exceeded max_pages (1..=1024)")
                 pages_remaining -= 1
                 chunk_parameters = ItemsByCodesReverseParams(workspace_id=parameters.workspace_id, codes=chunk, after=None)
-                page = self.items_by_codes_reverse(chunk_parameters, QueryOptions(cursor=chunk_cursor, read_after_commit=pinned_head, consistency=options.consistency))
+                page = self.items_by_codes_reverse(chunk_parameters, _replace_options(options, cursor=chunk_cursor, read_after_commit=pinned_head))
                 found = page.value
                 if not isinstance(found, ItemsByCodesReverseFound):
                     raise ValueError("expected ItemsByCodesReverse outcome found")
@@ -631,10 +631,10 @@ class OperationalAccessCorpusClient:
         if generated_cursor is not None:
             if options.cursor is not None:
                 raise ValueError("generated cursor conflicts with query options")
-            options = QueryOptions(cursor=generated_cursor, read_after_commit=options.read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, cursor=generated_cursor)
         encoded_parameters.pop("after", None)
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -647,7 +647,7 @@ class OperationalAccessCorpusClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def items_by_kinds_after_commit(self, parameters: ItemsByKindsParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ItemsByKindsResult]:
-        return self.items_by_kinds(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.items_by_kinds(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def items_by_kinds_pages(self, parameters: ItemsByKindsParams, max_pages: int = 64, options: QueryOptions = QueryOptions()) -> list[TypedQueryResult[ItemsByKindsResult]]:
         if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1 or max_pages > 1024:
@@ -658,7 +658,7 @@ class OperationalAccessCorpusClient:
         pages: list[TypedQueryResult[ItemsByKindsResult]] = []
         for _ in range(max_pages):
             page_parameters = ItemsByKindsParams(workspace_id=parameters.workspace_id, kinds=parameters.kinds, after=None)
-            page = self.items_by_kinds(page_parameters, QueryOptions(cursor=cursor, read_after_commit=options.read_after_commit, consistency=options.consistency))
+            page = self.items_by_kinds(page_parameters, _replace_options(options, cursor=cursor))
             pages.append(page)
             if not page.next_cursor:
                 break
@@ -689,7 +689,7 @@ class OperationalAccessCorpusClient:
                     raise ValueError("items_by_kinds_all exceeded max_pages (1..=1024)")
                 pages_remaining -= 1
                 chunk_parameters = ItemsByKindsParams(workspace_id=parameters.workspace_id, kinds=chunk, after=None)
-                page = self.items_by_kinds(chunk_parameters, QueryOptions(cursor=chunk_cursor, read_after_commit=pinned_head, consistency=options.consistency))
+                page = self.items_by_kinds(chunk_parameters, _replace_options(options, cursor=chunk_cursor, read_after_commit=pinned_head))
                 found = page.value
                 if not isinstance(found, ItemsByKindsFound):
                     raise ValueError("expected ItemsByKinds outcome found")
@@ -711,10 +711,10 @@ class OperationalAccessCorpusClient:
         if generated_cursor is not None:
             if options.cursor is not None:
                 raise ValueError("generated cursor conflicts with query options")
-            options = QueryOptions(cursor=generated_cursor, read_after_commit=options.read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, cursor=generated_cursor)
         encoded_parameters.pop("after", None)
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -727,7 +727,7 @@ class OperationalAccessCorpusClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def items_in_code_window_after_commit(self, parameters: ItemsInCodeWindowParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ItemsInCodeWindowResult]:
-        return self.items_in_code_window(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.items_in_code_window(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def items_in_code_window_pages(self, parameters: ItemsInCodeWindowParams, max_pages: int = 64, options: QueryOptions = QueryOptions()) -> list[TypedQueryResult[ItemsInCodeWindowResult]]:
         if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1 or max_pages > 1024:
@@ -738,7 +738,7 @@ class OperationalAccessCorpusClient:
         pages: list[TypedQueryResult[ItemsInCodeWindowResult]] = []
         for _ in range(max_pages):
             page_parameters = ItemsInCodeWindowParams(workspace_id=parameters.workspace_id, after_code=parameters.after_code, horizon_code=parameters.horizon_code, after=None)
-            page = self.items_in_code_window(page_parameters, QueryOptions(cursor=cursor, read_after_commit=options.read_after_commit, consistency=options.consistency))
+            page = self.items_in_code_window(page_parameters, _replace_options(options, cursor=cursor))
             pages.append(page)
             if not page.next_cursor:
                 break
@@ -751,10 +751,10 @@ class OperationalAccessCorpusClient:
         if generated_cursor is not None:
             if options.cursor is not None:
                 raise ValueError("generated cursor conflicts with query options")
-            options = QueryOptions(cursor=generated_cursor, read_after_commit=options.read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, cursor=generated_cursor)
         encoded_parameters.pop("after", None)
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -767,7 +767,7 @@ class OperationalAccessCorpusClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def items_in_score_window_after_commit(self, parameters: ItemsInScoreWindowParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ItemsInScoreWindowResult]:
-        return self.items_in_score_window(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.items_in_score_window(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def items_in_score_window_pages(self, parameters: ItemsInScoreWindowParams, max_pages: int = 64, options: QueryOptions = QueryOptions()) -> list[TypedQueryResult[ItemsInScoreWindowResult]]:
         if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1 or max_pages > 1024:
@@ -778,7 +778,7 @@ class OperationalAccessCorpusClient:
         pages: list[TypedQueryResult[ItemsInScoreWindowResult]] = []
         for _ in range(max_pages):
             page_parameters = ItemsInScoreWindowParams(workspace_id=parameters.workspace_id, minimum=parameters.minimum, maximum=parameters.maximum, after=None)
-            page = self.items_in_score_window(page_parameters, QueryOptions(cursor=cursor, read_after_commit=options.read_after_commit, consistency=options.consistency))
+            page = self.items_in_score_window(page_parameters, _replace_options(options, cursor=cursor))
             pages.append(page)
             if not page.next_cursor:
                 break
@@ -791,10 +791,10 @@ class OperationalAccessCorpusClient:
         if generated_cursor is not None:
             if options.cursor is not None:
                 raise ValueError("generated cursor conflicts with query options")
-            options = QueryOptions(cursor=generated_cursor, read_after_commit=options.read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, cursor=generated_cursor)
         encoded_parameters.pop("after", None)
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -807,7 +807,7 @@ class OperationalAccessCorpusClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def items_outside_code_after_commit(self, parameters: ItemsOutsideCodeParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ItemsOutsideCodeResult]:
-        return self.items_outside_code(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.items_outside_code(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def items_outside_code_pages(self, parameters: ItemsOutsideCodeParams, max_pages: int = 64, options: QueryOptions = QueryOptions()) -> list[TypedQueryResult[ItemsOutsideCodeResult]]:
         if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1 or max_pages > 1024:
@@ -818,7 +818,7 @@ class OperationalAccessCorpusClient:
         pages: list[TypedQueryResult[ItemsOutsideCodeResult]] = []
         for _ in range(max_pages):
             page_parameters = ItemsOutsideCodeParams(workspace_id=parameters.workspace_id, excluded_code=parameters.excluded_code, after=None)
-            page = self.items_outside_code(page_parameters, QueryOptions(cursor=cursor, read_after_commit=options.read_after_commit, consistency=options.consistency))
+            page = self.items_outside_code(page_parameters, _replace_options(options, cursor=cursor))
             pages.append(page)
             if not page.next_cursor:
                 break
@@ -831,10 +831,10 @@ class OperationalAccessCorpusClient:
         if generated_cursor is not None:
             if options.cursor is not None:
                 raise ValueError("generated cursor conflicts with query options")
-            options = QueryOptions(cursor=generated_cursor, read_after_commit=options.read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, cursor=generated_cursor)
         encoded_parameters.pop("after", None)
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -847,7 +847,7 @@ class OperationalAccessCorpusClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def items_outside_score_after_commit(self, parameters: ItemsOutsideScoreParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ItemsOutsideScoreResult]:
-        return self.items_outside_score(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.items_outside_score(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def items_outside_score_pages(self, parameters: ItemsOutsideScoreParams, max_pages: int = 64, options: QueryOptions = QueryOptions()) -> list[TypedQueryResult[ItemsOutsideScoreResult]]:
         if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1 or max_pages > 1024:
@@ -858,7 +858,7 @@ class OperationalAccessCorpusClient:
         pages: list[TypedQueryResult[ItemsOutsideScoreResult]] = []
         for _ in range(max_pages):
             page_parameters = ItemsOutsideScoreParams(workspace_id=parameters.workspace_id, excluded=parameters.excluded, after=None)
-            page = self.items_outside_score(page_parameters, QueryOptions(cursor=cursor, read_after_commit=options.read_after_commit, consistency=options.consistency))
+            page = self.items_outside_score(page_parameters, _replace_options(options, cursor=cursor))
             pages.append(page)
             if not page.next_cursor:
                 break
@@ -867,7 +867,7 @@ class OperationalAccessCorpusClient:
 
     def items_with_labels(self, parameters: ItemsWithLabelsParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ItemsWithLabelsResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -881,7 +881,7 @@ class OperationalAccessCorpusClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def items_with_labels_after_commit(self, parameters: ItemsWithLabelsParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ItemsWithLabelsResult]:
-        return self.items_with_labels(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.items_with_labels(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
 class AsyncOperationalAccessCorpusClient:
     def __init__(self, transport: AsyncApplicationTransport, command_attempts: AttemptBudget = AttemptBudget(3), *, read_after_commit: int | None = None, track_causal_writes: bool = True) -> None:
@@ -910,10 +910,10 @@ class AsyncOperationalAccessCorpusClient:
         if generated_cursor is not None:
             if options.cursor is not None:
                 raise ValueError("generated cursor conflicts with query options")
-            options = QueryOptions(cursor=generated_cursor, read_after_commit=options.read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, cursor=generated_cursor)
         encoded_parameters.pop("after", None)
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -926,7 +926,7 @@ class AsyncOperationalAccessCorpusClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def items_by_code_after_commit(self, parameters: ItemsByCodeParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ItemsByCodeResult]:
-        return await self.items_by_code(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.items_by_code(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def items_by_code_pages(self, parameters: ItemsByCodeParams, max_pages: int = 64, options: QueryOptions = QueryOptions()) -> list[TypedQueryResult[ItemsByCodeResult]]:
         if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1 or max_pages > 1024:
@@ -937,7 +937,7 @@ class AsyncOperationalAccessCorpusClient:
         pages: list[TypedQueryResult[ItemsByCodeResult]] = []
         for _ in range(max_pages):
             page_parameters = ItemsByCodeParams(workspace_id=parameters.workspace_id, code=parameters.code, after=None)
-            page = await self.items_by_code(page_parameters, QueryOptions(cursor=cursor, read_after_commit=options.read_after_commit, consistency=options.consistency))
+            page = await self.items_by_code(page_parameters, _replace_options(options, cursor=cursor))
             pages.append(page)
             if not page.next_cursor:
                 break
@@ -950,10 +950,10 @@ class AsyncOperationalAccessCorpusClient:
         if generated_cursor is not None:
             if options.cursor is not None:
                 raise ValueError("generated cursor conflicts with query options")
-            options = QueryOptions(cursor=generated_cursor, read_after_commit=options.read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, cursor=generated_cursor)
         encoded_parameters.pop("after", None)
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -966,7 +966,7 @@ class AsyncOperationalAccessCorpusClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def items_by_code_prefix_after_commit(self, parameters: ItemsByCodePrefixParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ItemsByCodePrefixResult]:
-        return await self.items_by_code_prefix(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.items_by_code_prefix(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def items_by_code_prefix_pages(self, parameters: ItemsByCodePrefixParams, max_pages: int = 64, options: QueryOptions = QueryOptions()) -> list[TypedQueryResult[ItemsByCodePrefixResult]]:
         if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1 or max_pages > 1024:
@@ -977,7 +977,7 @@ class AsyncOperationalAccessCorpusClient:
         pages: list[TypedQueryResult[ItemsByCodePrefixResult]] = []
         for _ in range(max_pages):
             page_parameters = ItemsByCodePrefixParams(workspace_id=parameters.workspace_id, prefix=parameters.prefix, after=None)
-            page = await self.items_by_code_prefix(page_parameters, QueryOptions(cursor=cursor, read_after_commit=options.read_after_commit, consistency=options.consistency))
+            page = await self.items_by_code_prefix(page_parameters, _replace_options(options, cursor=cursor))
             pages.append(page)
             if not page.next_cursor:
                 break
@@ -990,10 +990,10 @@ class AsyncOperationalAccessCorpusClient:
         if generated_cursor is not None:
             if options.cursor is not None:
                 raise ValueError("generated cursor conflicts with query options")
-            options = QueryOptions(cursor=generated_cursor, read_after_commit=options.read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, cursor=generated_cursor)
         encoded_parameters.pop("after", None)
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1006,7 +1006,7 @@ class AsyncOperationalAccessCorpusClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def items_by_codes_after_commit(self, parameters: ItemsByCodesParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ItemsByCodesResult]:
-        return await self.items_by_codes(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.items_by_codes(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def items_by_codes_pages(self, parameters: ItemsByCodesParams, max_pages: int = 64, options: QueryOptions = QueryOptions()) -> list[TypedQueryResult[ItemsByCodesResult]]:
         if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1 or max_pages > 1024:
@@ -1017,7 +1017,7 @@ class AsyncOperationalAccessCorpusClient:
         pages: list[TypedQueryResult[ItemsByCodesResult]] = []
         for _ in range(max_pages):
             page_parameters = ItemsByCodesParams(workspace_id=parameters.workspace_id, codes=parameters.codes, after=None)
-            page = await self.items_by_codes(page_parameters, QueryOptions(cursor=cursor, read_after_commit=options.read_after_commit, consistency=options.consistency))
+            page = await self.items_by_codes(page_parameters, _replace_options(options, cursor=cursor))
             pages.append(page)
             if not page.next_cursor:
                 break
@@ -1048,7 +1048,7 @@ class AsyncOperationalAccessCorpusClient:
                     raise ValueError("items_by_codes_all exceeded max_pages (1..=1024)")
                 pages_remaining -= 1
                 chunk_parameters = ItemsByCodesParams(workspace_id=parameters.workspace_id, codes=chunk, after=None)
-                page = await self.items_by_codes(chunk_parameters, QueryOptions(cursor=chunk_cursor, read_after_commit=pinned_head, consistency=options.consistency))
+                page = await self.items_by_codes(chunk_parameters, _replace_options(options, cursor=chunk_cursor, read_after_commit=pinned_head))
                 found = page.value
                 if not isinstance(found, ItemsByCodesFound):
                     raise ValueError("expected ItemsByCodes outcome found")
@@ -1070,10 +1070,10 @@ class AsyncOperationalAccessCorpusClient:
         if generated_cursor is not None:
             if options.cursor is not None:
                 raise ValueError("generated cursor conflicts with query options")
-            options = QueryOptions(cursor=generated_cursor, read_after_commit=options.read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, cursor=generated_cursor)
         encoded_parameters.pop("after", None)
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1086,7 +1086,7 @@ class AsyncOperationalAccessCorpusClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def items_by_codes_reverse_after_commit(self, parameters: ItemsByCodesReverseParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ItemsByCodesReverseResult]:
-        return await self.items_by_codes_reverse(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.items_by_codes_reverse(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def items_by_codes_reverse_pages(self, parameters: ItemsByCodesReverseParams, max_pages: int = 64, options: QueryOptions = QueryOptions()) -> list[TypedQueryResult[ItemsByCodesReverseResult]]:
         if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1 or max_pages > 1024:
@@ -1097,7 +1097,7 @@ class AsyncOperationalAccessCorpusClient:
         pages: list[TypedQueryResult[ItemsByCodesReverseResult]] = []
         for _ in range(max_pages):
             page_parameters = ItemsByCodesReverseParams(workspace_id=parameters.workspace_id, codes=parameters.codes, after=None)
-            page = await self.items_by_codes_reverse(page_parameters, QueryOptions(cursor=cursor, read_after_commit=options.read_after_commit, consistency=options.consistency))
+            page = await self.items_by_codes_reverse(page_parameters, _replace_options(options, cursor=cursor))
             pages.append(page)
             if not page.next_cursor:
                 break
@@ -1128,7 +1128,7 @@ class AsyncOperationalAccessCorpusClient:
                     raise ValueError("items_by_codes_reverse_all exceeded max_pages (1..=1024)")
                 pages_remaining -= 1
                 chunk_parameters = ItemsByCodesReverseParams(workspace_id=parameters.workspace_id, codes=chunk, after=None)
-                page = await self.items_by_codes_reverse(chunk_parameters, QueryOptions(cursor=chunk_cursor, read_after_commit=pinned_head, consistency=options.consistency))
+                page = await self.items_by_codes_reverse(chunk_parameters, _replace_options(options, cursor=chunk_cursor, read_after_commit=pinned_head))
                 found = page.value
                 if not isinstance(found, ItemsByCodesReverseFound):
                     raise ValueError("expected ItemsByCodesReverse outcome found")
@@ -1150,10 +1150,10 @@ class AsyncOperationalAccessCorpusClient:
         if generated_cursor is not None:
             if options.cursor is not None:
                 raise ValueError("generated cursor conflicts with query options")
-            options = QueryOptions(cursor=generated_cursor, read_after_commit=options.read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, cursor=generated_cursor)
         encoded_parameters.pop("after", None)
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1166,7 +1166,7 @@ class AsyncOperationalAccessCorpusClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def items_by_kinds_after_commit(self, parameters: ItemsByKindsParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ItemsByKindsResult]:
-        return await self.items_by_kinds(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.items_by_kinds(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def items_by_kinds_pages(self, parameters: ItemsByKindsParams, max_pages: int = 64, options: QueryOptions = QueryOptions()) -> list[TypedQueryResult[ItemsByKindsResult]]:
         if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1 or max_pages > 1024:
@@ -1177,7 +1177,7 @@ class AsyncOperationalAccessCorpusClient:
         pages: list[TypedQueryResult[ItemsByKindsResult]] = []
         for _ in range(max_pages):
             page_parameters = ItemsByKindsParams(workspace_id=parameters.workspace_id, kinds=parameters.kinds, after=None)
-            page = await self.items_by_kinds(page_parameters, QueryOptions(cursor=cursor, read_after_commit=options.read_after_commit, consistency=options.consistency))
+            page = await self.items_by_kinds(page_parameters, _replace_options(options, cursor=cursor))
             pages.append(page)
             if not page.next_cursor:
                 break
@@ -1208,7 +1208,7 @@ class AsyncOperationalAccessCorpusClient:
                     raise ValueError("items_by_kinds_all exceeded max_pages (1..=1024)")
                 pages_remaining -= 1
                 chunk_parameters = ItemsByKindsParams(workspace_id=parameters.workspace_id, kinds=chunk, after=None)
-                page = await self.items_by_kinds(chunk_parameters, QueryOptions(cursor=chunk_cursor, read_after_commit=pinned_head, consistency=options.consistency))
+                page = await self.items_by_kinds(chunk_parameters, _replace_options(options, cursor=chunk_cursor, read_after_commit=pinned_head))
                 found = page.value
                 if not isinstance(found, ItemsByKindsFound):
                     raise ValueError("expected ItemsByKinds outcome found")
@@ -1230,10 +1230,10 @@ class AsyncOperationalAccessCorpusClient:
         if generated_cursor is not None:
             if options.cursor is not None:
                 raise ValueError("generated cursor conflicts with query options")
-            options = QueryOptions(cursor=generated_cursor, read_after_commit=options.read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, cursor=generated_cursor)
         encoded_parameters.pop("after", None)
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1246,7 +1246,7 @@ class AsyncOperationalAccessCorpusClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def items_in_code_window_after_commit(self, parameters: ItemsInCodeWindowParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ItemsInCodeWindowResult]:
-        return await self.items_in_code_window(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.items_in_code_window(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def items_in_code_window_pages(self, parameters: ItemsInCodeWindowParams, max_pages: int = 64, options: QueryOptions = QueryOptions()) -> list[TypedQueryResult[ItemsInCodeWindowResult]]:
         if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1 or max_pages > 1024:
@@ -1257,7 +1257,7 @@ class AsyncOperationalAccessCorpusClient:
         pages: list[TypedQueryResult[ItemsInCodeWindowResult]] = []
         for _ in range(max_pages):
             page_parameters = ItemsInCodeWindowParams(workspace_id=parameters.workspace_id, after_code=parameters.after_code, horizon_code=parameters.horizon_code, after=None)
-            page = await self.items_in_code_window(page_parameters, QueryOptions(cursor=cursor, read_after_commit=options.read_after_commit, consistency=options.consistency))
+            page = await self.items_in_code_window(page_parameters, _replace_options(options, cursor=cursor))
             pages.append(page)
             if not page.next_cursor:
                 break
@@ -1270,10 +1270,10 @@ class AsyncOperationalAccessCorpusClient:
         if generated_cursor is not None:
             if options.cursor is not None:
                 raise ValueError("generated cursor conflicts with query options")
-            options = QueryOptions(cursor=generated_cursor, read_after_commit=options.read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, cursor=generated_cursor)
         encoded_parameters.pop("after", None)
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1286,7 +1286,7 @@ class AsyncOperationalAccessCorpusClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def items_in_score_window_after_commit(self, parameters: ItemsInScoreWindowParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ItemsInScoreWindowResult]:
-        return await self.items_in_score_window(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.items_in_score_window(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def items_in_score_window_pages(self, parameters: ItemsInScoreWindowParams, max_pages: int = 64, options: QueryOptions = QueryOptions()) -> list[TypedQueryResult[ItemsInScoreWindowResult]]:
         if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1 or max_pages > 1024:
@@ -1297,7 +1297,7 @@ class AsyncOperationalAccessCorpusClient:
         pages: list[TypedQueryResult[ItemsInScoreWindowResult]] = []
         for _ in range(max_pages):
             page_parameters = ItemsInScoreWindowParams(workspace_id=parameters.workspace_id, minimum=parameters.minimum, maximum=parameters.maximum, after=None)
-            page = await self.items_in_score_window(page_parameters, QueryOptions(cursor=cursor, read_after_commit=options.read_after_commit, consistency=options.consistency))
+            page = await self.items_in_score_window(page_parameters, _replace_options(options, cursor=cursor))
             pages.append(page)
             if not page.next_cursor:
                 break
@@ -1310,10 +1310,10 @@ class AsyncOperationalAccessCorpusClient:
         if generated_cursor is not None:
             if options.cursor is not None:
                 raise ValueError("generated cursor conflicts with query options")
-            options = QueryOptions(cursor=generated_cursor, read_after_commit=options.read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, cursor=generated_cursor)
         encoded_parameters.pop("after", None)
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1326,7 +1326,7 @@ class AsyncOperationalAccessCorpusClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def items_outside_code_after_commit(self, parameters: ItemsOutsideCodeParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ItemsOutsideCodeResult]:
-        return await self.items_outside_code(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.items_outside_code(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def items_outside_code_pages(self, parameters: ItemsOutsideCodeParams, max_pages: int = 64, options: QueryOptions = QueryOptions()) -> list[TypedQueryResult[ItemsOutsideCodeResult]]:
         if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1 or max_pages > 1024:
@@ -1337,7 +1337,7 @@ class AsyncOperationalAccessCorpusClient:
         pages: list[TypedQueryResult[ItemsOutsideCodeResult]] = []
         for _ in range(max_pages):
             page_parameters = ItemsOutsideCodeParams(workspace_id=parameters.workspace_id, excluded_code=parameters.excluded_code, after=None)
-            page = await self.items_outside_code(page_parameters, QueryOptions(cursor=cursor, read_after_commit=options.read_after_commit, consistency=options.consistency))
+            page = await self.items_outside_code(page_parameters, _replace_options(options, cursor=cursor))
             pages.append(page)
             if not page.next_cursor:
                 break
@@ -1350,10 +1350,10 @@ class AsyncOperationalAccessCorpusClient:
         if generated_cursor is not None:
             if options.cursor is not None:
                 raise ValueError("generated cursor conflicts with query options")
-            options = QueryOptions(cursor=generated_cursor, read_after_commit=options.read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, cursor=generated_cursor)
         encoded_parameters.pop("after", None)
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1366,7 +1366,7 @@ class AsyncOperationalAccessCorpusClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def items_outside_score_after_commit(self, parameters: ItemsOutsideScoreParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ItemsOutsideScoreResult]:
-        return await self.items_outside_score(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.items_outside_score(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def items_outside_score_pages(self, parameters: ItemsOutsideScoreParams, max_pages: int = 64, options: QueryOptions = QueryOptions()) -> list[TypedQueryResult[ItemsOutsideScoreResult]]:
         if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1 or max_pages > 1024:
@@ -1377,7 +1377,7 @@ class AsyncOperationalAccessCorpusClient:
         pages: list[TypedQueryResult[ItemsOutsideScoreResult]] = []
         for _ in range(max_pages):
             page_parameters = ItemsOutsideScoreParams(workspace_id=parameters.workspace_id, excluded=parameters.excluded, after=None)
-            page = await self.items_outside_score(page_parameters, QueryOptions(cursor=cursor, read_after_commit=options.read_after_commit, consistency=options.consistency))
+            page = await self.items_outside_score(page_parameters, _replace_options(options, cursor=cursor))
             pages.append(page)
             if not page.next_cursor:
                 break
@@ -1386,7 +1386,7 @@ class AsyncOperationalAccessCorpusClient:
 
     async def items_with_labels(self, parameters: ItemsWithLabelsParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ItemsWithLabelsResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1400,4 +1400,4 @@ class AsyncOperationalAccessCorpusClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def items_with_labels_after_commit(self, parameters: ItemsWithLabelsParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ItemsWithLabelsResult]:
-        return await self.items_with_labels(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.items_with_labels(parameters, _replace_options(options, read_after_commit=commit_sequence))

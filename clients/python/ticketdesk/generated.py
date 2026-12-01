@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as _replace_options
 from decimal import Decimal
 from enum import StrEnum
 from typing import Annotated, Final, Literal, TypeAlias
@@ -1680,7 +1680,7 @@ class TicketDeskClient:
 
     def board_page200(self, parameters: BoardPage200Params, options: QueryOptions = QueryOptions()) -> TypedQueryResult[BoardPage200Result]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1694,11 +1694,11 @@ class TicketDeskClient:
         return raw._map_value(lambda value: _decode_board_page200_compact(value) if isinstance(value, dict) and "$riffdb_compact" in value else decode_variant(outcomes, value))
 
     def board_page200_after_commit(self, parameters: BoardPage200Params, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[BoardPage200Result]:
-        return self.board_page200(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.board_page200(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def board_page450(self, parameters: BoardPage450Params, options: QueryOptions = QueryOptions()) -> TypedQueryResult[BoardPage450Result]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1712,11 +1712,11 @@ class TicketDeskClient:
         return raw._map_value(lambda value: _decode_board_page450_compact(value) if isinstance(value, dict) and "$riffdb_compact" in value else decode_variant(outcomes, value))
 
     def board_page450_after_commit(self, parameters: BoardPage450Params, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[BoardPage450Result]:
-        return self.board_page450(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.board_page450(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def board_page50(self, parameters: BoardPage50Params, options: QueryOptions = QueryOptions()) -> TypedQueryResult[BoardPage50Result]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1730,11 +1730,11 @@ class TicketDeskClient:
         return raw._map_value(lambda value: _decode_board_page50_compact(value) if isinstance(value, dict) and "$riffdb_compact" in value else decode_variant(outcomes, value))
 
     def board_page50_after_commit(self, parameters: BoardPage50Params, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[BoardPage50Result]:
-        return self.board_page50(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.board_page50(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def get_ticket(self, parameters: GetTicketParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[GetTicketResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1748,11 +1748,11 @@ class TicketDeskClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def get_ticket_after_commit(self, parameters: GetTicketParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[GetTicketResult]:
-        return self.get_ticket(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.get_ticket(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def get_user(self, parameters: GetUserParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[GetUserResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1766,7 +1766,7 @@ class TicketDeskClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def get_user_after_commit(self, parameters: GetUserParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[GetUserResult]:
-        return self.get_user(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.get_user(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def list_comments(self, parameters: ListCommentsParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ListCommentsResult]:
         if parameters.limit is not None and (isinstance(parameters.limit, bool) or not isinstance(parameters.limit, int) or parameters.limit < 1 or parameters.limit > 499):
@@ -1776,10 +1776,10 @@ class TicketDeskClient:
         if generated_cursor is not None:
             if options.cursor is not None:
                 raise ValueError("generated cursor conflicts with query options")
-            options = QueryOptions(cursor=generated_cursor, read_after_commit=options.read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, cursor=generated_cursor)
         encoded_parameters.pop("after", None)
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1792,7 +1792,7 @@ class TicketDeskClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def list_comments_after_commit(self, parameters: ListCommentsParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ListCommentsResult]:
-        return self.list_comments(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.list_comments(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def list_comments_pages(self, parameters: ListCommentsParams, max_pages: int = 64, options: QueryOptions = QueryOptions()) -> list[TypedQueryResult[ListCommentsResult]]:
         if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1 or max_pages > 1024:
@@ -1803,7 +1803,7 @@ class TicketDeskClient:
         pages: list[TypedQueryResult[ListCommentsResult]] = []
         for _ in range(max_pages):
             page_parameters = ListCommentsParams(organization_id=parameters.organization_id, ticket_id=parameters.ticket_id, after=None, limit=parameters.limit)
-            page = self.list_comments(page_parameters, QueryOptions(cursor=cursor, read_after_commit=options.read_after_commit, consistency=options.consistency))
+            page = self.list_comments(page_parameters, _replace_options(options, cursor=cursor))
             pages.append(page)
             if not page.next_cursor:
                 break
@@ -1818,10 +1818,10 @@ class TicketDeskClient:
         if generated_cursor is not None:
             if options.cursor is not None:
                 raise ValueError("generated cursor conflicts with query options")
-            options = QueryOptions(cursor=generated_cursor, read_after_commit=options.read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, cursor=generated_cursor)
         encoded_parameters.pop("after", None)
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1834,7 +1834,7 @@ class TicketDeskClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def list_tickets_after_commit(self, parameters: ListTicketsParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ListTicketsResult]:
-        return self.list_tickets(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.list_tickets(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def list_tickets_pages(self, parameters: ListTicketsParams, max_pages: int = 64, options: QueryOptions = QueryOptions()) -> list[TypedQueryResult[ListTicketsResult]]:
         if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1 or max_pages > 1024:
@@ -1845,7 +1845,7 @@ class TicketDeskClient:
         pages: list[TypedQueryResult[ListTicketsResult]] = []
         for _ in range(max_pages):
             page_parameters = ListTicketsParams(organization_id=parameters.organization_id, project_id=parameters.project_id, statuses=parameters.statuses, after=None, limit=parameters.limit)
-            page = self.list_tickets(page_parameters, QueryOptions(cursor=cursor, read_after_commit=options.read_after_commit, consistency=options.consistency))
+            page = self.list_tickets(page_parameters, _replace_options(options, cursor=cursor))
             pages.append(page)
             if not page.next_cursor:
                 break
@@ -1860,10 +1860,10 @@ class TicketDeskClient:
         if generated_cursor is not None:
             if options.cursor is not None:
                 raise ValueError("generated cursor conflicts with query options")
-            options = QueryOptions(cursor=generated_cursor, read_after_commit=options.read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, cursor=generated_cursor)
         encoded_parameters.pop("after", None)
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1876,7 +1876,7 @@ class TicketDeskClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def list_tickets_by_assignee_after_commit(self, parameters: ListTicketsByAssigneeParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ListTicketsByAssigneeResult]:
-        return self.list_tickets_by_assignee(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.list_tickets_by_assignee(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def list_tickets_by_assignee_pages(self, parameters: ListTicketsByAssigneeParams, max_pages: int = 64, options: QueryOptions = QueryOptions()) -> list[TypedQueryResult[ListTicketsByAssigneeResult]]:
         if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1 or max_pages > 1024:
@@ -1887,7 +1887,7 @@ class TicketDeskClient:
         pages: list[TypedQueryResult[ListTicketsByAssigneeResult]] = []
         for _ in range(max_pages):
             page_parameters = ListTicketsByAssigneeParams(organization_id=parameters.organization_id, assignee_id=parameters.assignee_id, statuses=parameters.statuses, after=None, limit=parameters.limit)
-            page = self.list_tickets_by_assignee(page_parameters, QueryOptions(cursor=cursor, read_after_commit=options.read_after_commit, consistency=options.consistency))
+            page = self.list_tickets_by_assignee(page_parameters, _replace_options(options, cursor=cursor))
             pages.append(page)
             if not page.next_cursor:
                 break
@@ -1900,10 +1900,10 @@ class TicketDeskClient:
         if generated_cursor is not None:
             if options.cursor is not None:
                 raise ValueError("generated cursor conflicts with query options")
-            options = QueryOptions(cursor=generated_cursor, read_after_commit=options.read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, cursor=generated_cursor)
         encoded_parameters.pop("after", None)
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1916,7 +1916,7 @@ class TicketDeskClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def project_members_after_commit(self, parameters: ProjectMembersParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ProjectMembersResult]:
-        return self.project_members(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.project_members(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def project_members_pages(self, parameters: ProjectMembersParams, max_pages: int = 64, options: QueryOptions = QueryOptions()) -> list[TypedQueryResult[ProjectMembersResult]]:
         if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1 or max_pages > 1024:
@@ -1927,7 +1927,7 @@ class TicketDeskClient:
         pages: list[TypedQueryResult[ProjectMembersResult]] = []
         for _ in range(max_pages):
             page_parameters = ProjectMembersParams(organization_id=parameters.organization_id, project_id=parameters.project_id, after=None)
-            page = self.project_members(page_parameters, QueryOptions(cursor=cursor, read_after_commit=options.read_after_commit, consistency=options.consistency))
+            page = self.project_members(page_parameters, _replace_options(options, cursor=cursor))
             pages.append(page)
             if not page.next_cursor:
                 break
@@ -1936,7 +1936,7 @@ class TicketDeskClient:
 
     def project_summary(self, parameters: ProjectSummaryParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ProjectSummaryResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1950,11 +1950,11 @@ class TicketDeskClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def project_summary_after_commit(self, parameters: ProjectSummaryParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ProjectSummaryResult]:
-        return self.project_summary(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.project_summary(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def ticket_page(self, parameters: TicketPageParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[TicketPageResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1969,7 +1969,7 @@ class TicketDeskClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def ticket_page_after_commit(self, parameters: TicketPageParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[TicketPageResult]:
-        return self.ticket_page(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.ticket_page(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def ticket_page_paged(self, parameters: TicketPagePagedParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[TicketPagePagedResult]:
         encoded_parameters = encode_record(parameters)
@@ -1977,10 +1977,10 @@ class TicketDeskClient:
         if generated_cursor is not None:
             if options.cursor is not None:
                 raise ValueError("generated cursor conflicts with query options")
-            options = QueryOptions(cursor=generated_cursor, read_after_commit=options.read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, cursor=generated_cursor)
         encoded_parameters.pop("comments_after", None)
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1995,7 +1995,7 @@ class TicketDeskClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def ticket_page_paged_after_commit(self, parameters: TicketPagePagedParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[TicketPagePagedResult]:
-        return self.ticket_page_paged(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.ticket_page_paged(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def ticket_page_paged_pages(self, parameters: TicketPagePagedParams, max_pages: int = 64, options: QueryOptions = QueryOptions()) -> list[TypedQueryResult[TicketPagePagedResult]]:
         if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1 or max_pages > 1024:
@@ -2006,7 +2006,7 @@ class TicketDeskClient:
         pages: list[TypedQueryResult[TicketPagePagedResult]] = []
         for _ in range(max_pages):
             page_parameters = TicketPagePagedParams(organization_id=parameters.organization_id, ticket_id=parameters.ticket_id, comments_after=None)
-            page = self.ticket_page_paged(page_parameters, QueryOptions(cursor=cursor, read_after_commit=options.read_after_commit, consistency=options.consistency))
+            page = self.ticket_page_paged(page_parameters, _replace_options(options, cursor=cursor))
             pages.append(page)
             if not page.next_cursor:
                 break
@@ -2015,7 +2015,7 @@ class TicketDeskClient:
 
     def ticket_queue(self, parameters: TicketQueueParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[TicketQueueResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -2028,7 +2028,7 @@ class TicketDeskClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def ticket_queue_after_commit(self, parameters: TicketQueueParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[TicketQueueResult]:
-        return self.ticket_queue(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.ticket_queue(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def add_project_member(self, input: AddProjectMemberInput) -> TypedCommandResult[AddProjectMemberOutcome]:
         raw = self._transport._execute_command(
@@ -2305,7 +2305,7 @@ class AsyncTicketDeskClient:
 
     async def board_page200(self, parameters: BoardPage200Params, options: QueryOptions = QueryOptions()) -> TypedQueryResult[BoardPage200Result]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -2319,11 +2319,11 @@ class AsyncTicketDeskClient:
         return raw._map_value(lambda value: _decode_board_page200_compact(value) if isinstance(value, dict) and "$riffdb_compact" in value else decode_variant(outcomes, value))
 
     async def board_page200_after_commit(self, parameters: BoardPage200Params, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[BoardPage200Result]:
-        return await self.board_page200(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.board_page200(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def board_page450(self, parameters: BoardPage450Params, options: QueryOptions = QueryOptions()) -> TypedQueryResult[BoardPage450Result]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -2337,11 +2337,11 @@ class AsyncTicketDeskClient:
         return raw._map_value(lambda value: _decode_board_page450_compact(value) if isinstance(value, dict) and "$riffdb_compact" in value else decode_variant(outcomes, value))
 
     async def board_page450_after_commit(self, parameters: BoardPage450Params, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[BoardPage450Result]:
-        return await self.board_page450(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.board_page450(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def board_page50(self, parameters: BoardPage50Params, options: QueryOptions = QueryOptions()) -> TypedQueryResult[BoardPage50Result]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -2355,11 +2355,11 @@ class AsyncTicketDeskClient:
         return raw._map_value(lambda value: _decode_board_page50_compact(value) if isinstance(value, dict) and "$riffdb_compact" in value else decode_variant(outcomes, value))
 
     async def board_page50_after_commit(self, parameters: BoardPage50Params, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[BoardPage50Result]:
-        return await self.board_page50(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.board_page50(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def get_ticket(self, parameters: GetTicketParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[GetTicketResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -2373,11 +2373,11 @@ class AsyncTicketDeskClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def get_ticket_after_commit(self, parameters: GetTicketParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[GetTicketResult]:
-        return await self.get_ticket(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.get_ticket(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def get_user(self, parameters: GetUserParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[GetUserResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -2391,7 +2391,7 @@ class AsyncTicketDeskClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def get_user_after_commit(self, parameters: GetUserParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[GetUserResult]:
-        return await self.get_user(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.get_user(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def list_comments(self, parameters: ListCommentsParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ListCommentsResult]:
         if parameters.limit is not None and (isinstance(parameters.limit, bool) or not isinstance(parameters.limit, int) or parameters.limit < 1 or parameters.limit > 499):
@@ -2401,10 +2401,10 @@ class AsyncTicketDeskClient:
         if generated_cursor is not None:
             if options.cursor is not None:
                 raise ValueError("generated cursor conflicts with query options")
-            options = QueryOptions(cursor=generated_cursor, read_after_commit=options.read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, cursor=generated_cursor)
         encoded_parameters.pop("after", None)
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -2417,7 +2417,7 @@ class AsyncTicketDeskClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def list_comments_after_commit(self, parameters: ListCommentsParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ListCommentsResult]:
-        return await self.list_comments(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.list_comments(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def list_comments_pages(self, parameters: ListCommentsParams, max_pages: int = 64, options: QueryOptions = QueryOptions()) -> list[TypedQueryResult[ListCommentsResult]]:
         if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1 or max_pages > 1024:
@@ -2428,7 +2428,7 @@ class AsyncTicketDeskClient:
         pages: list[TypedQueryResult[ListCommentsResult]] = []
         for _ in range(max_pages):
             page_parameters = ListCommentsParams(organization_id=parameters.organization_id, ticket_id=parameters.ticket_id, after=None, limit=parameters.limit)
-            page = await self.list_comments(page_parameters, QueryOptions(cursor=cursor, read_after_commit=options.read_after_commit, consistency=options.consistency))
+            page = await self.list_comments(page_parameters, _replace_options(options, cursor=cursor))
             pages.append(page)
             if not page.next_cursor:
                 break
@@ -2443,10 +2443,10 @@ class AsyncTicketDeskClient:
         if generated_cursor is not None:
             if options.cursor is not None:
                 raise ValueError("generated cursor conflicts with query options")
-            options = QueryOptions(cursor=generated_cursor, read_after_commit=options.read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, cursor=generated_cursor)
         encoded_parameters.pop("after", None)
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -2459,7 +2459,7 @@ class AsyncTicketDeskClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def list_tickets_after_commit(self, parameters: ListTicketsParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ListTicketsResult]:
-        return await self.list_tickets(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.list_tickets(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def list_tickets_pages(self, parameters: ListTicketsParams, max_pages: int = 64, options: QueryOptions = QueryOptions()) -> list[TypedQueryResult[ListTicketsResult]]:
         if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1 or max_pages > 1024:
@@ -2470,7 +2470,7 @@ class AsyncTicketDeskClient:
         pages: list[TypedQueryResult[ListTicketsResult]] = []
         for _ in range(max_pages):
             page_parameters = ListTicketsParams(organization_id=parameters.organization_id, project_id=parameters.project_id, statuses=parameters.statuses, after=None, limit=parameters.limit)
-            page = await self.list_tickets(page_parameters, QueryOptions(cursor=cursor, read_after_commit=options.read_after_commit, consistency=options.consistency))
+            page = await self.list_tickets(page_parameters, _replace_options(options, cursor=cursor))
             pages.append(page)
             if not page.next_cursor:
                 break
@@ -2485,10 +2485,10 @@ class AsyncTicketDeskClient:
         if generated_cursor is not None:
             if options.cursor is not None:
                 raise ValueError("generated cursor conflicts with query options")
-            options = QueryOptions(cursor=generated_cursor, read_after_commit=options.read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, cursor=generated_cursor)
         encoded_parameters.pop("after", None)
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -2501,7 +2501,7 @@ class AsyncTicketDeskClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def list_tickets_by_assignee_after_commit(self, parameters: ListTicketsByAssigneeParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ListTicketsByAssigneeResult]:
-        return await self.list_tickets_by_assignee(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.list_tickets_by_assignee(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def list_tickets_by_assignee_pages(self, parameters: ListTicketsByAssigneeParams, max_pages: int = 64, options: QueryOptions = QueryOptions()) -> list[TypedQueryResult[ListTicketsByAssigneeResult]]:
         if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1 or max_pages > 1024:
@@ -2512,7 +2512,7 @@ class AsyncTicketDeskClient:
         pages: list[TypedQueryResult[ListTicketsByAssigneeResult]] = []
         for _ in range(max_pages):
             page_parameters = ListTicketsByAssigneeParams(organization_id=parameters.organization_id, assignee_id=parameters.assignee_id, statuses=parameters.statuses, after=None, limit=parameters.limit)
-            page = await self.list_tickets_by_assignee(page_parameters, QueryOptions(cursor=cursor, read_after_commit=options.read_after_commit, consistency=options.consistency))
+            page = await self.list_tickets_by_assignee(page_parameters, _replace_options(options, cursor=cursor))
             pages.append(page)
             if not page.next_cursor:
                 break
@@ -2525,10 +2525,10 @@ class AsyncTicketDeskClient:
         if generated_cursor is not None:
             if options.cursor is not None:
                 raise ValueError("generated cursor conflicts with query options")
-            options = QueryOptions(cursor=generated_cursor, read_after_commit=options.read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, cursor=generated_cursor)
         encoded_parameters.pop("after", None)
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -2541,7 +2541,7 @@ class AsyncTicketDeskClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def project_members_after_commit(self, parameters: ProjectMembersParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ProjectMembersResult]:
-        return await self.project_members(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.project_members(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def project_members_pages(self, parameters: ProjectMembersParams, max_pages: int = 64, options: QueryOptions = QueryOptions()) -> list[TypedQueryResult[ProjectMembersResult]]:
         if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1 or max_pages > 1024:
@@ -2552,7 +2552,7 @@ class AsyncTicketDeskClient:
         pages: list[TypedQueryResult[ProjectMembersResult]] = []
         for _ in range(max_pages):
             page_parameters = ProjectMembersParams(organization_id=parameters.organization_id, project_id=parameters.project_id, after=None)
-            page = await self.project_members(page_parameters, QueryOptions(cursor=cursor, read_after_commit=options.read_after_commit, consistency=options.consistency))
+            page = await self.project_members(page_parameters, _replace_options(options, cursor=cursor))
             pages.append(page)
             if not page.next_cursor:
                 break
@@ -2561,7 +2561,7 @@ class AsyncTicketDeskClient:
 
     async def project_summary(self, parameters: ProjectSummaryParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ProjectSummaryResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -2575,11 +2575,11 @@ class AsyncTicketDeskClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def project_summary_after_commit(self, parameters: ProjectSummaryParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ProjectSummaryResult]:
-        return await self.project_summary(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.project_summary(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def ticket_page(self, parameters: TicketPageParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[TicketPageResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -2594,7 +2594,7 @@ class AsyncTicketDeskClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def ticket_page_after_commit(self, parameters: TicketPageParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[TicketPageResult]:
-        return await self.ticket_page(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.ticket_page(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def ticket_page_paged(self, parameters: TicketPagePagedParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[TicketPagePagedResult]:
         encoded_parameters = encode_record(parameters)
@@ -2602,10 +2602,10 @@ class AsyncTicketDeskClient:
         if generated_cursor is not None:
             if options.cursor is not None:
                 raise ValueError("generated cursor conflicts with query options")
-            options = QueryOptions(cursor=generated_cursor, read_after_commit=options.read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, cursor=generated_cursor)
         encoded_parameters.pop("comments_after", None)
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -2620,7 +2620,7 @@ class AsyncTicketDeskClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def ticket_page_paged_after_commit(self, parameters: TicketPagePagedParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[TicketPagePagedResult]:
-        return await self.ticket_page_paged(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.ticket_page_paged(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def ticket_page_paged_pages(self, parameters: TicketPagePagedParams, max_pages: int = 64, options: QueryOptions = QueryOptions()) -> list[TypedQueryResult[TicketPagePagedResult]]:
         if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1 or max_pages > 1024:
@@ -2631,7 +2631,7 @@ class AsyncTicketDeskClient:
         pages: list[TypedQueryResult[TicketPagePagedResult]] = []
         for _ in range(max_pages):
             page_parameters = TicketPagePagedParams(organization_id=parameters.organization_id, ticket_id=parameters.ticket_id, comments_after=None)
-            page = await self.ticket_page_paged(page_parameters, QueryOptions(cursor=cursor, read_after_commit=options.read_after_commit, consistency=options.consistency))
+            page = await self.ticket_page_paged(page_parameters, _replace_options(options, cursor=cursor))
             pages.append(page)
             if not page.next_cursor:
                 break
@@ -2640,7 +2640,7 @@ class AsyncTicketDeskClient:
 
     async def ticket_queue(self, parameters: TicketQueueParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[TicketQueueResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -2653,7 +2653,7 @@ class AsyncTicketDeskClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def ticket_queue_after_commit(self, parameters: TicketQueueParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[TicketQueueResult]:
-        return await self.ticket_queue(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.ticket_queue(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def add_project_member(self, input: AddProjectMemberInput) -> TypedCommandResult[AddProjectMemberOutcome]:
         raw = await self._transport._execute_command(

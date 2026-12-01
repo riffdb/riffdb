@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as _replace_options
 from decimal import Decimal
 from enum import StrEnum
 from typing import Annotated, Final, Literal, TypeAlias
@@ -1187,7 +1187,7 @@ class TicketDeskLifecycleClient:
 
     def get_ticket(self, parameters: GetTicketParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[GetTicketResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1201,11 +1201,11 @@ class TicketDeskLifecycleClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def get_ticket_after_commit(self, parameters: GetTicketParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[GetTicketResult]:
-        return self.get_ticket(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.get_ticket(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def ticket_queue(self, parameters: TicketQueueParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[TicketQueueResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1218,7 +1218,7 @@ class TicketDeskLifecycleClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def ticket_queue_after_commit(self, parameters: TicketQueueParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[TicketQueueResult]:
-        return self.ticket_queue(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.ticket_queue(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def add_project_member(self, input: AddProjectMemberInput) -> TypedCommandResult[AddProjectMemberOutcome]:
         raw = self._transport._execute_command(
@@ -1538,7 +1538,7 @@ class AsyncTicketDeskLifecycleClient:
 
     async def get_ticket(self, parameters: GetTicketParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[GetTicketResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1552,11 +1552,11 @@ class AsyncTicketDeskLifecycleClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def get_ticket_after_commit(self, parameters: GetTicketParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[GetTicketResult]:
-        return await self.get_ticket(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.get_ticket(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def ticket_queue(self, parameters: TicketQueueParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[TicketQueueResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1569,7 +1569,7 @@ class AsyncTicketDeskLifecycleClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def ticket_queue_after_commit(self, parameters: TicketQueueParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[TicketQueueResult]:
-        return await self.ticket_queue(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.ticket_queue(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def add_project_member(self, input: AddProjectMemberInput) -> TypedCommandResult[AddProjectMemberOutcome]:
         raw = await self._transport._execute_command(

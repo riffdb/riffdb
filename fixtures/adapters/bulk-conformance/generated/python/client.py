@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as _replace_options
 from decimal import Decimal
 from enum import StrEnum
 from typing import Annotated, Final, Literal, TypeAlias
@@ -482,7 +482,7 @@ class AdapterBulkConformanceClient:
 
     def get_fga_tuple(self, parameters: GetFgaTupleParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[GetFgaTupleResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -496,7 +496,7 @@ class AdapterBulkConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def get_fga_tuple_after_commit(self, parameters: GetFgaTupleParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[GetFgaTupleResult]:
-        return self.get_fga_tuple(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.get_fga_tuple(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def create_document_graphs(self, input: CreateDocumentGraphsInput) -> TypedCommandResult[CreateDocumentGraphsOutcome]:
         if not 1 <= len(input.documents) <= 64:
@@ -763,7 +763,7 @@ class AsyncAdapterBulkConformanceClient:
 
     async def get_fga_tuple(self, parameters: GetFgaTupleParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[GetFgaTupleResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -777,7 +777,7 @@ class AsyncAdapterBulkConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def get_fga_tuple_after_commit(self, parameters: GetFgaTupleParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[GetFgaTupleResult]:
-        return await self.get_fga_tuple(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.get_fga_tuple(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def create_document_graphs(self, input: CreateDocumentGraphsInput) -> TypedCommandResult[CreateDocumentGraphsOutcome]:
         if not 1 <= len(input.documents) <= 64:

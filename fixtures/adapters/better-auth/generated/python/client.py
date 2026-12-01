@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as _replace_options
 from decimal import Decimal
 from enum import StrEnum
 from typing import Annotated, Final, Literal, TypeAlias
@@ -637,7 +637,7 @@ class BetterAuthAcceptanceClient:
 
     def get_session(self, parameters: GetSessionParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[GetSessionResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -651,11 +651,11 @@ class BetterAuthAcceptanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def get_session_after_commit(self, parameters: GetSessionParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[GetSessionResult]:
-        return self.get_session(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.get_session(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def get_user(self, parameters: GetUserParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[GetUserResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -669,7 +669,7 @@ class BetterAuthAcceptanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def get_user_after_commit(self, parameters: GetUserParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[GetUserResult]:
-        return self.get_user(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.get_user(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def consume_verification_token(self, input: ConsumeVerificationTokenInput) -> TypedCommandResult[ConsumeVerificationTokenOutcome]:
         raw = self._transport._execute_command(
@@ -853,7 +853,7 @@ class AsyncBetterAuthAcceptanceClient:
 
     async def get_session(self, parameters: GetSessionParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[GetSessionResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -867,11 +867,11 @@ class AsyncBetterAuthAcceptanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def get_session_after_commit(self, parameters: GetSessionParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[GetSessionResult]:
-        return await self.get_session(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.get_session(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def get_user(self, parameters: GetUserParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[GetUserResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -885,7 +885,7 @@ class AsyncBetterAuthAcceptanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def get_user_after_commit(self, parameters: GetUserParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[GetUserResult]:
-        return await self.get_user(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.get_user(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def consume_verification_token(self, input: ConsumeVerificationTokenInput) -> TypedCommandResult[ConsumeVerificationTokenOutcome]:
         raw = await self._transport._execute_command(

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as _replace_options
 from datetime import timedelta
 from decimal import Decimal
 from enum import StrEnum
@@ -743,7 +743,7 @@ class DriverConformanceClient:
 
     def item_page(self, parameters: ItemPageParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ItemPageResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -757,11 +757,11 @@ class DriverConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def item_page_after_commit(self, parameters: ItemPageParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ItemPageResult]:
-        return self.item_page(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.item_page(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def item_secret(self, parameters: ItemSecretParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ItemSecretResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -775,11 +775,11 @@ class DriverConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def item_secret_after_commit(self, parameters: ItemSecretParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ItemSecretResult]:
-        return self.item_secret(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.item_secret(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def items_by_ids(self, parameters: ItemsByIdsParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ItemsByIdsResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -792,7 +792,7 @@ class DriverConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def items_by_ids_after_commit(self, parameters: ItemsByIdsParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ItemsByIdsResult]:
-        return self.items_by_ids(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.items_by_ids(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def items_by_ids_all(self, parameters: ItemsByIdsParams, max_pages: int = 64, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ItemsByIdsFound]:
         if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1 or max_pages > 1024:
@@ -818,7 +818,7 @@ class DriverConformanceClient:
                     raise ValueError("items_by_ids_all exceeded max_pages (1..=1024)")
                 pages_remaining -= 1
                 chunk_parameters = ItemsByIdsParams(organization_id=parameters.organization_id, item_ids=chunk)
-                page = self.items_by_ids(chunk_parameters, QueryOptions(cursor=chunk_cursor, read_after_commit=pinned_head, consistency=options.consistency))
+                page = self.items_by_ids(chunk_parameters, _replace_options(options, cursor=chunk_cursor, read_after_commit=pinned_head))
                 found = page.value
                 if not isinstance(found, ItemsByIdsFound):
                     raise ValueError("expected ItemsByIds outcome found")
@@ -840,10 +840,10 @@ class DriverConformanceClient:
         if generated_cursor is not None:
             if options.cursor is not None:
                 raise ValueError("generated cursor conflicts with query options")
-            options = QueryOptions(cursor=generated_cursor, read_after_commit=options.read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, cursor=generated_cursor)
         encoded_parameters.pop("after", None)
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -856,7 +856,7 @@ class DriverConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def items_by_titles_after_commit(self, parameters: ItemsByTitlesParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ItemsByTitlesResult]:
-        return self.items_by_titles(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.items_by_titles(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def items_by_titles_pages(self, parameters: ItemsByTitlesParams, max_pages: int = 64, options: QueryOptions = QueryOptions()) -> list[TypedQueryResult[ItemsByTitlesResult]]:
         if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1 or max_pages > 1024:
@@ -867,7 +867,7 @@ class DriverConformanceClient:
         pages: list[TypedQueryResult[ItemsByTitlesResult]] = []
         for _ in range(max_pages):
             page_parameters = ItemsByTitlesParams(organization_id=parameters.organization_id, titles=parameters.titles, after=None)
-            page = self.items_by_titles(page_parameters, QueryOptions(cursor=cursor, read_after_commit=options.read_after_commit, consistency=options.consistency))
+            page = self.items_by_titles(page_parameters, _replace_options(options, cursor=cursor))
             pages.append(page)
             if not page.next_cursor:
                 break
@@ -898,7 +898,7 @@ class DriverConformanceClient:
                     raise ValueError("items_by_titles_all exceeded max_pages (1..=1024)")
                 pages_remaining -= 1
                 chunk_parameters = ItemsByTitlesParams(organization_id=parameters.organization_id, titles=chunk, after=None)
-                page = self.items_by_titles(chunk_parameters, QueryOptions(cursor=chunk_cursor, read_after_commit=pinned_head, consistency=options.consistency))
+                page = self.items_by_titles(chunk_parameters, _replace_options(options, cursor=chunk_cursor, read_after_commit=pinned_head))
                 found = page.value
                 if not isinstance(found, ItemsByTitlesFound):
                     raise ValueError("expected ItemsByTitles outcome found")
@@ -918,7 +918,7 @@ class DriverConformanceClient:
         if parameters.limit is not None and (isinstance(parameters.limit, bool) or not isinstance(parameters.limit, int) or parameters.limit < 1 or parameters.limit > 499):
             raise ValueError("limit must be an integer from 1 through 499")
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -931,7 +931,7 @@ class DriverConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def search_items_after_commit(self, parameters: SearchItemsParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[SearchItemsResult]:
-        return self.search_items(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.search_items(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def wide_notes_page(self, parameters: WideNotesPageParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[WideNotesPageResult]:
         if parameters.limit is not None and (isinstance(parameters.limit, bool) or not isinstance(parameters.limit, int) or parameters.limit < 1 or parameters.limit > 10):
@@ -941,10 +941,10 @@ class DriverConformanceClient:
         if generated_cursor is not None:
             if options.cursor is not None:
                 raise ValueError("generated cursor conflicts with query options")
-            options = QueryOptions(cursor=generated_cursor, read_after_commit=options.read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, cursor=generated_cursor)
         encoded_parameters.pop("after", None)
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -958,7 +958,7 @@ class DriverConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def wide_notes_page_after_commit(self, parameters: WideNotesPageParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[WideNotesPageResult]:
-        return self.wide_notes_page(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.wide_notes_page(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def wide_notes_page_pages(self, parameters: WideNotesPageParams, max_pages: int = 64, options: QueryOptions = QueryOptions()) -> list[TypedQueryResult[WideNotesPageResult]]:
         if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1 or max_pages > 1024:
@@ -969,7 +969,7 @@ class DriverConformanceClient:
         pages: list[TypedQueryResult[WideNotesPageResult]] = []
         for _ in range(max_pages):
             page_parameters = WideNotesPageParams(organization_id=parameters.organization_id, anchor_item_id=parameters.anchor_item_id, limit=parameters.limit, after=None)
-            page = self.wide_notes_page(page_parameters, QueryOptions(cursor=cursor, read_after_commit=options.read_after_commit, consistency=options.consistency))
+            page = self.wide_notes_page(page_parameters, _replace_options(options, cursor=cursor))
             pages.append(page)
             if not page.next_cursor:
                 break
@@ -1297,7 +1297,7 @@ class AsyncDriverConformanceClient:
 
     async def item_page(self, parameters: ItemPageParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ItemPageResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1311,11 +1311,11 @@ class AsyncDriverConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def item_page_after_commit(self, parameters: ItemPageParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ItemPageResult]:
-        return await self.item_page(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.item_page(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def item_secret(self, parameters: ItemSecretParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ItemSecretResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1329,11 +1329,11 @@ class AsyncDriverConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def item_secret_after_commit(self, parameters: ItemSecretParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ItemSecretResult]:
-        return await self.item_secret(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.item_secret(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def items_by_ids(self, parameters: ItemsByIdsParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ItemsByIdsResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1346,7 +1346,7 @@ class AsyncDriverConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def items_by_ids_after_commit(self, parameters: ItemsByIdsParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ItemsByIdsResult]:
-        return await self.items_by_ids(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.items_by_ids(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def items_by_ids_all(self, parameters: ItemsByIdsParams, max_pages: int = 64, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ItemsByIdsFound]:
         if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1 or max_pages > 1024:
@@ -1372,7 +1372,7 @@ class AsyncDriverConformanceClient:
                     raise ValueError("items_by_ids_all exceeded max_pages (1..=1024)")
                 pages_remaining -= 1
                 chunk_parameters = ItemsByIdsParams(organization_id=parameters.organization_id, item_ids=chunk)
-                page = await self.items_by_ids(chunk_parameters, QueryOptions(cursor=chunk_cursor, read_after_commit=pinned_head, consistency=options.consistency))
+                page = await self.items_by_ids(chunk_parameters, _replace_options(options, cursor=chunk_cursor, read_after_commit=pinned_head))
                 found = page.value
                 if not isinstance(found, ItemsByIdsFound):
                     raise ValueError("expected ItemsByIds outcome found")
@@ -1394,10 +1394,10 @@ class AsyncDriverConformanceClient:
         if generated_cursor is not None:
             if options.cursor is not None:
                 raise ValueError("generated cursor conflicts with query options")
-            options = QueryOptions(cursor=generated_cursor, read_after_commit=options.read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, cursor=generated_cursor)
         encoded_parameters.pop("after", None)
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1410,7 +1410,7 @@ class AsyncDriverConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def items_by_titles_after_commit(self, parameters: ItemsByTitlesParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[ItemsByTitlesResult]:
-        return await self.items_by_titles(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.items_by_titles(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def items_by_titles_pages(self, parameters: ItemsByTitlesParams, max_pages: int = 64, options: QueryOptions = QueryOptions()) -> list[TypedQueryResult[ItemsByTitlesResult]]:
         if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1 or max_pages > 1024:
@@ -1421,7 +1421,7 @@ class AsyncDriverConformanceClient:
         pages: list[TypedQueryResult[ItemsByTitlesResult]] = []
         for _ in range(max_pages):
             page_parameters = ItemsByTitlesParams(organization_id=parameters.organization_id, titles=parameters.titles, after=None)
-            page = await self.items_by_titles(page_parameters, QueryOptions(cursor=cursor, read_after_commit=options.read_after_commit, consistency=options.consistency))
+            page = await self.items_by_titles(page_parameters, _replace_options(options, cursor=cursor))
             pages.append(page)
             if not page.next_cursor:
                 break
@@ -1452,7 +1452,7 @@ class AsyncDriverConformanceClient:
                     raise ValueError("items_by_titles_all exceeded max_pages (1..=1024)")
                 pages_remaining -= 1
                 chunk_parameters = ItemsByTitlesParams(organization_id=parameters.organization_id, titles=chunk, after=None)
-                page = await self.items_by_titles(chunk_parameters, QueryOptions(cursor=chunk_cursor, read_after_commit=pinned_head, consistency=options.consistency))
+                page = await self.items_by_titles(chunk_parameters, _replace_options(options, cursor=chunk_cursor, read_after_commit=pinned_head))
                 found = page.value
                 if not isinstance(found, ItemsByTitlesFound):
                     raise ValueError("expected ItemsByTitles outcome found")
@@ -1472,7 +1472,7 @@ class AsyncDriverConformanceClient:
         if parameters.limit is not None and (isinstance(parameters.limit, bool) or not isinstance(parameters.limit, int) or parameters.limit < 1 or parameters.limit > 499):
             raise ValueError("limit must be an integer from 1 through 499")
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1485,7 +1485,7 @@ class AsyncDriverConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def search_items_after_commit(self, parameters: SearchItemsParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[SearchItemsResult]:
-        return await self.search_items(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.search_items(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def wide_notes_page(self, parameters: WideNotesPageParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[WideNotesPageResult]:
         if parameters.limit is not None and (isinstance(parameters.limit, bool) or not isinstance(parameters.limit, int) or parameters.limit < 1 or parameters.limit > 10):
@@ -1495,10 +1495,10 @@ class AsyncDriverConformanceClient:
         if generated_cursor is not None:
             if options.cursor is not None:
                 raise ValueError("generated cursor conflicts with query options")
-            options = QueryOptions(cursor=generated_cursor, read_after_commit=options.read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, cursor=generated_cursor)
         encoded_parameters.pop("after", None)
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -1512,7 +1512,7 @@ class AsyncDriverConformanceClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def wide_notes_page_after_commit(self, parameters: WideNotesPageParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[WideNotesPageResult]:
-        return await self.wide_notes_page(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.wide_notes_page(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def wide_notes_page_pages(self, parameters: WideNotesPageParams, max_pages: int = 64, options: QueryOptions = QueryOptions()) -> list[TypedQueryResult[WideNotesPageResult]]:
         if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1 or max_pages > 1024:
@@ -1523,7 +1523,7 @@ class AsyncDriverConformanceClient:
         pages: list[TypedQueryResult[WideNotesPageResult]] = []
         for _ in range(max_pages):
             page_parameters = WideNotesPageParams(organization_id=parameters.organization_id, anchor_item_id=parameters.anchor_item_id, limit=parameters.limit, after=None)
-            page = await self.wide_notes_page(page_parameters, QueryOptions(cursor=cursor, read_after_commit=options.read_after_commit, consistency=options.consistency))
+            page = await self.wide_notes_page(page_parameters, _replace_options(options, cursor=cursor))
             pages.append(page)
             if not page.next_cursor:
                 break

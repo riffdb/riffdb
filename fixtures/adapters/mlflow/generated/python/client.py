@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as _replace_options
 from decimal import Decimal
 from enum import StrEnum
 from typing import Annotated, Final, Literal, TypeAlias
@@ -520,7 +520,7 @@ class MlflowSchedulerClient:
 
     def due_run(self, parameters: DueRunParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[DueRunResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -534,7 +534,7 @@ class MlflowSchedulerClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     def due_run_after_commit(self, parameters: DueRunParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[DueRunResult]:
-        return self.due_run(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return self.due_run(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     def claim_run(self, input: ClaimRunInput) -> TypedCommandResult[ClaimRunOutcome]:
         raw = self._transport._execute_command(
@@ -651,7 +651,7 @@ class AsyncMlflowSchedulerClient:
 
     async def due_run(self, parameters: DueRunParams, options: QueryOptions = QueryOptions()) -> TypedQueryResult[DueRunResult]:
         if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = await self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -665,7 +665,7 @@ class AsyncMlflowSchedulerClient:
         return raw._map_value(lambda value: decode_variant(outcomes, value))
 
     async def due_run_after_commit(self, parameters: DueRunParams, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[DueRunResult]:
-        return await self.due_run(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return await self.due_run(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
     async def claim_run(self, input: ClaimRunInput) -> TypedCommandResult[ClaimRunOutcome]:
         raw = await self._transport._execute_command(
