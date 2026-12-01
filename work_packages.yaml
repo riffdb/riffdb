@@ -43532,9 +43532,11 @@ work_packages:
   objective: After exact acceptance of ADR-0413 Amendment 1, count each registered follower's
     acknowledged point in memory after read-only validation for quorum release and every
     other count of acknowledged points (decisions 1 and 2), persist the hold at most once per
-    second through the group-commit journal and never by a checkpoint of its own (decision 3),
+    second and never by a checkpoint of its own (decision 3), under the Standard profile inside
+    a transaction that already materializes the journal suffix or closes the store, with no
+    receipt and rebased by the source-control owner (Amendment 2, after its exact acceptance),
     keep retention on persisted holds (decision 4), report health from memory (decision 5),
-    and apply decision 8's SPEC REP-006 text.
+    and apply decision 8's and Amendment 2 decision 8's SPEC REP-006 text.
   requirements: [REP-006, REP-008]
   required_adrs: [ADR-0413, ADR-0296, ADR-0278, ADR-0337, ADR-0380, ADR-0387, ADR-0410, ADR-0416]
   allowed_paths:
@@ -43587,11 +43589,13 @@ work_packages:
   - release/RELEASE_NOTES.md
   deliverables:
   - measure_follower_write_throughput in tests/storage_recovery/follower_write_throughput.rs, run first in the release profile with RIFFDB_FOLLOWER_WRITE_MIN_PERCENT=75 and RED on main (33% on 8cd470b37), passing at 75% or more, with the four arms' JSON lines recorded in the closure.
-  - A real-daemon test under quorum acknowledgement that a released result takes no checkpoint and commits no hold receipt on its acknowledgement path, and that the hold's persisted advance commits at most once per second through the group-commit journal.
+  - A real-daemon test under quorum acknowledgement that a released result takes no checkpoint and commits no hold receipt on its acknowledgement path, and that under the Standard profile the hold's persisted advance commits at most once per second, appends no receipt, and commits only inside a transaction that materializes the journal suffix or closes the store (ADR-0413 Amendment 2).
+  - a_checkpoint_carrying_a_hold_advance_recovers_the_old_or_the_new_hold in tests/storage_recovery/checkpoint_hold_advance.rs, a process-crash test killed at the background checkpoint's BeforeCheckpointCommit and Materialized points; each of two reopens reads exactly the old or the new hold bytes, the same both times, and retains history at or above that hold. The same file shows that a direct write's drain and clean close carry the advance, that a set cutover flag or an idle store with an empty suffix carries none, and that no hold receipt is appended.
+  - A storage test per carrying site (background checkpoint, barrier drain, direct write drain, clean close) that the carrying commit moves the qualification epoch once and the source-control owner's rebase keeps its validation, license, eligible-bytes and accounting evidence, and that another RetainedHistory write in the same commit revokes the validation (ADR-0413 Amendment 2 decision 4, ADR-0416 Amendment 1 decision 5).
   - A real-daemon test that after a primary restart no release counts a follower before it re-acknowledges under the current epoch, and that history at or above each persisted hold is retained.
   - A real-daemon test that after a Fork designation a registration at the anchor counts toward no release until the member acknowledges under the new epoch (ADR-0410 Amendment 2).
   - Server tests that an acknowledgement off the published history, above the vote, or for an unattached hold is not counted; that a cutover freeze stops the persisted advance and not the in-memory point; and that replication health reports lag from the in-memory point.
-  - SPEC REP-006 text of Amendment 1 decision 8, handbook text in docs/operations/FOLLOWER-ADMINISTRATION.md, and a release-notes entry.
+  - SPEC REP-006 text of Amendment 1 decision 8 and Amendment 2 decision 8, handbook text in docs/operations/FOLLOWER-ADMINISTRATION.md, and a release-notes entry.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-1009
   - ./scripts/ci-all
@@ -43600,5 +43604,5 @@ work_packages:
     turn, a checkpoint or a hold write.
   standing_design_tests:
     interface_safety: No application, CLI, MCP or SDK surface changes; no caller or follower can choose when a hold persists, have a persisted hold counted toward a release, or have a point counted that is off the published history, above its vote, or for another hold.
-    scale: One in-memory point per registered hold (at most 16) and at most one persisted hold advance per hold per second; acknowledgement cost does not grow with history or write rate.
+    scale: One in-memory point per registered hold (at most 16) and at most one persisted hold advance per hold per second, one row in a transaction that already commits and one qualification-epoch move per carrying commit; acknowledgement cost does not grow with history or write rate.
   human_review_triggers: *id001

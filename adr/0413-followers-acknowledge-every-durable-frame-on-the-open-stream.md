@@ -6,12 +6,14 @@ tier: guarantee
 date: 2026-11-30
 accepted: 2026-11-30
 acceptance: 'maintainer, in session, 2026-11-30: exact text accepted as it stands at 86847d780; Amendment 1 accepted in session, 2026-12-01, exact text as it stands at 471b1d255'
-requires: [ADR-0337, ADR-0387, ADR-0296]
+requires: [ADR-0337, ADR-0387, ADR-0296, ADR-0416]
 amends:
   - ADR-0337 decision 1, by carrying the follower acknowledgement it names as a message on the open replication stream rather than a separate RPC.
   - SPEC REP-003 and REP-006 (decision 6).
   - ADR-0296 decisions 7 and 8, by Amendment 1 decision 3, and ADR-0337 decision 1, by counting the acknowledgement in memory (Amendment 1 decision 1).
   - SPEC REP-006 (Amendment 1 decision 8).
+  - ADR-0296 decisions 6 to 8 under the Standard profile, and Amendment 1 decision 3, by persisting the hold inside a transaction that materializes the journal (Amendment 2, proposed).
+  - SPEC REP-006 (Amendment 2 decision 8, proposed).
 supersedes: []
 requirements: [REP-003, REP-006, REP-008]
 packages: [WP-1005, WP-1009]
@@ -25,6 +27,7 @@ review_triggers:
   - A message after the handshake is applied on a phase that does not acknowledge, or for a hold, lineage or epoch other than the stream's own.
   - An administrative result is released while a receipt at or below its release target is counted acknowledged without a quorum acknowledging it, other than a pure hold receipt under decision 4.
   - Under Amendment 1, an acknowledgement takes a writer turn, a checkpoint or a hold write; a persisted hold, or a point acknowledged before this process or epoch, counts toward a release; or a hold persists more than once per second, by a checkpoint of its own, or above a point its follower acknowledged.
+  - Under Amendment 2, a Standard-profile hold advance appends a receipt or runs in a transaction of its own; a materialization or clean close fails because of a carried advance; or a validation is kept across one other than by its owner's rebase.
 ---
 # ADR-0413: Followers Acknowledge Every Durable Frame On The Open Stream
 
@@ -243,6 +246,113 @@ cut, 57 times.
     no release counts before the follower re-acknowledges, and that history
     at or above the persisted hold is retained. A third shows that after a
     `Fork` designation the anchor registration counts toward nothing.
+
+### Amendment 2: the hold persists inside a transaction that materializes the journal (proposed)
+
+Amendment 1 decision 3 publishes the Standard advance "through the ordinary
+group-commit journal ... as ADR-0278 publishes a journaled cut". No journal
+path exists for it: `JournalTable` has no source-hold table
+(`journal.rs:458`), no `JournalFrameKind` maps to `ReplicationSourceHold`
+(`journal.rs:605`, `changelog_v3.rs:694`), and ADR-0278 added a frame kind
+for its cut. A receipt cannot be added to a checkpoint's transaction either.
+The batch's receipt chain is fixed before it commits: the next extent's
+frames already name its last receipt as predecessor
+(`store_journal_runtime.rs:562`, checked at `store_journal_checkpoint.rs:100-139`),
+and recovery replays the extent without anything the transaction added. A
+hold row needs no receipt of its own. Validation requires only that its fence
+names a receipt between minimum resume and the tail
+(`changelog_v3_roots.rs:622-634`), and a hold receipt carries no mutation
+(`store_changelog_source_control.rs:1135-1148`). PostgreSQL saves replication
+slots during a checkpoint (`CheckPointReplicationSlots`) and logs no WAL for
+them.
+
+Three transactions materialize the published suffix: the background
+checkpoint (`store_journal_checkpoint.rs:44-336`), the barrier drain
+(`store.rs:5375-5451`), and a direct write's drain (`store.rs:3813-3850`).
+An outbox, consumer or retention write drains any suffix within 256
+transitions and 1 MiB into its own transaction (`store.rs:3741-3774`), so
+under that load the background checkpoint may seldom run. This replaces
+Amendment 1 decision 3's Standard mechanism. Its other decisions stand.
+
+1. **Where.** Under the Standard profile the persisted advance is staged in a
+   transaction that already materializes the published suffix, after its last
+   frame, and in the final clean-close transaction before its state binding
+   (`store_graceful_close.rs:259`). It adds no frame kind, transaction, fsync
+   or checkpoint, and nothing to an acknowledgement's path. Under Hardened,
+   which has no journal suffix, Amendment 1 decision 3's Immediate control
+   transaction stays.
+2. **What.** For each attached hold whose in-memory point is above its
+   persisted hold, and whose last persisted advance is at least a second old,
+   the transaction writes the hold at the lower of that point and the last
+   receipt it holds before any receipt of its own, encoded by
+   `registered_ack::advance` against that receipt. It checks, in
+   the transaction: the store is not write-fenced, the cutover flag is clear
+   (ADR-0380 decisions 5 and 8), the prior hold bytes equal those offered, the
+   generation and `Attached` phase, lineage continuation, a strictly advancing
+   fence, and a receipt at the fence with that point at or above minimum
+   resume. These are ADR-0296 decision 6's rechecks. The transaction is
+   decision 7's drained root and replaces decision 8's control transaction.
+   A failed check skips that hold and never fails the materialization.
+3. **No receipt.** The advance appends no receipt, so it never feeds itself.
+   Decision 4's two rules stay for the Hardened control transaction and for
+   hold receipts already in history.
+4. **Owner and rebase.** The source-control owner
+   (`store_changelog_source_control.rs:334`) owns the advance. It offers one
+   slot per hold and receives the outcome: hold, exact before and after bytes,
+   published root and epoch. A hold write is `RetainedHistory` and not an
+   append (ADR-0416 Amendment 1 decision 1), so the commit moves the
+   qualification epoch once. The owner rebases its validation, license,
+   eligible-bytes and accounting evidence across it only when that commit is
+   the sole move since the walk's bound epoch, its other mutations alone would
+   have kept the epoch, the hold set differs from the walk's evidence only by
+   the outcome's bytes, and ordinary continuation validates the appended
+   receipts. Otherwise the validation is revoked. This is ADR-0416
+   Amendment 1 decision 5's "only its own owner rebases it". Persisting needs
+   no completed walk: the point is checked against its receipt in the same
+   transaction, as open-time validation checks every hold.
+5. **Cadence.** At most once per second per hold still applies. While writes
+   arrive, a direct write, a barrier or the background checkpoint materializes
+   the suffix; the background checkpoint starts by half the suffix ceilings
+   (32,768 transitions, or 128 MiB encoded or of overlay) or near the extent's
+   physical end (`store_journal_runtime.rs:346-430`). An idle store with an
+   empty suffix materializes nothing, so its hold waits for the next write or
+   clean close. The hold is retention state only; what it keeps is history at
+   or below the store's tail that the follower acknowledged after the last
+   carrying commit. No timer or checkpoint is added. PostgreSQL also skips a
+   checkpoint, and its slot save, when nothing was written.
+6. **Crash.** The advance commits with its materialization in one Immediate
+   commit or not at all. Before the commit the old hold stands and recovery
+   replays the extent without it; after the commit the new hold stands. Both
+   are at or below a point the follower made durable, so retention never
+   drops below the follower.
+7. **Unchanged.** A cutover freeze stops the advance through decision 2's flag
+   check, and the advance moves no tail, so P is unaffected. Reclamation and
+   offline prune read persisted holds, which only rise; a cut in the same
+   batch was proved against the lower hold. ADR-0335's snapshot is written
+   when a materialization advances the frontier (`store.rs:6454`), as today.
+8. **Text.** The acceptance commit changes SPEC `REP-006`'s "the source MUST
+   advance it at most once per second and never by a checkpoint of its own or
+   in the path of an acknowledgement." to "the source MUST advance it at most
+   once per second, only within a transaction that already materializes its
+   journal or closes the store or, where it keeps no journal, its own control
+   transaction, and never by a checkpoint of its own or in the path of an
+   acknowledgement."
+9. **Design tests.** Interface safety: no application, CLI, MCP or SDK
+   surface changes. No caller or follower can choose which transaction carries
+   an advance, when, or at what point, or fail a write through it. Scale: at
+   most 16 offers, one row each, one epoch move per carrying commit, and one
+   advance per hold per second.
+10. **Checks.** WP-1009 tags these `REP-006`. A process-crash test,
+    `a_checkpoint_carrying_a_hold_advance_recovers_the_old_or_the_new_hold`
+    (`tests/storage_recovery/checkpoint_hold_advance.rs`), kills the process at
+    the checkpoint's `BeforeCheckpointCommit` and `Materialized` points, as
+    `checkpoint_pipeline.rs:361-425` does. Each of two reopens reads exactly
+    the old or the new hold bytes, the same both times, and retains history at
+    or above it. The same file shows that a direct write's drain and clean
+    close carry the advance, that a set cutover flag or an idle store carries
+    none, and that no hold receipt is appended. A storage test per carrying
+    site shows the owner's rebase keeps the validation, and another
+    `RetainedHistory` write in the same commit revokes it.
 
 ## Options considered
 
