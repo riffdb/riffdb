@@ -1,3 +1,4 @@
+30da6807347fa4362dc1109c982dca72bbeb3ae8f61734056408d300e495f6cd  fixtures/compatibility/control-join-marker-v1.hex
 f4ed2889f30fe7adc03948375d50b240e15b11ae94c0bac2be90087b412ffc3b  fixtures/compatibility/history-stub-v1.hex
 b0e052bbe836c73a8a50626f0f7d8957fbf656719c841a0bf1231e2ba7bb48c3  fixtures/compatibility/journal-extent-header-v3.hex
 489b97caca8cf0825265783ca5f9e3e2998c7987aff85543e6a1ed00d54cfa63  fixtures/compatibility/journal-extent-header-v4.hex
