@@ -65,6 +65,10 @@ mod retire_gate;
 #[cfg(feature = "test-fixtures")]
 #[path = "replication_follower/source_refusal_stall.rs"]
 mod source_refusal_stall;
+// Bootstrap custody evidence, spawned with the stall module's logged daemons.
+#[cfg(feature = "test-fixtures")]
+#[path = "replication_follower/bootstrap_custody_evidence.rs"]
+mod bootstrap_custody_evidence;
 #[path = "replication_follower/support.rs"]
 mod support;
 // Catalog V3 promotion layouts (ADR-0395).

@@ -62,12 +62,19 @@ impl ReplicationSourceControl {
             .online_validation
             .as_ref()
             .map_or([0; 2], |walk| walk.step_rows());
-        let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         let result_class = match result {
             Ok(true) => 0,
             Ok(false) => 1,
             Err(_) => 2,
         };
+        // A release the current source pin proves ready without walking a
+        // native row is no proof work: every manifest and page release of a
+        // held artifact makes one, so sampling them would fill the bounded
+        // evidence outlet with empty samples and drop real ones.
+        if result_class == 0 && initial_rows == 0 && continued_rows == 0 {
+            return;
+        }
+        let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         self.shared
             .evidence
             .record(crate::StorageEvidence::BootstrapCustodyWork([

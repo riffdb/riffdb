@@ -609,7 +609,10 @@ write, reclamation license or extra maintenance budget. Receiver startup and
 publication continue to use their complete validators.
 The internal `riffdb-bootstrap-custody-work-v1` diagnostic reports numeric
 `result` (0 ready, 1 yielded, 2 refused), `elapsed_us`, `initial_rows` and
-`continued_rows` for actual native proof work. It contains no hold identity,
+`continued_rows` for actual native proof work: a release that the current
+source pin proves ready without walking a native row writes no sample, so a
+bootstrap reports its proof pages, yields and refusals, not one sample per
+manifest or page it releases. It contains no hold identity,
 payload or endpoint. Elapsed observations are not CPU measurements; the maximum
 unsigned value means unknown.
 
