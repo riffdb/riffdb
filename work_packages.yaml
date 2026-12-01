@@ -37785,6 +37785,12 @@ work_packages:
         writer clears the set when it sees a new generation, so no admitted fence carries into
         a later seal. The reviewed actor surface is unchanged (no std::sync::Mutex);
         coordinator_actor_uses_only_the_reviewed_current_thread_channel_surface passes.
+      - The drained proposal sidecar is removed before the receipt is written Complete, so a
+        Complete receipt never sits beside a sidecar. A crash in between leaves Activating with
+        nothing to drain, and the next start completes it. The earlier order (Complete first)
+        failed
+        quorum_proposal::a_primary_killed_while_activating_commits_its_written_ahead_audits_after_c
+        once after the rebase onto 296e6afe9.
     hazards:
       - Review findings, fixed RED then GREEN at this head. Mutant (c), a withdrawal after
         the gate releases, is killed by
