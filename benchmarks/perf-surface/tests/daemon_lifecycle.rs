@@ -30,6 +30,19 @@ fn the_daemon_starts_becomes_ready_and_shuts_down_cleanly() {
         "the daemon must report the port it actually bound, got {endpoint}"
     );
 
+    // The timed-phase writer figure is the difference of two mid-run reads of
+    // this counter; if the endpoint stops serving it the run must fail here.
+    let first = daemon
+        .writer_busy_us()
+        .expect("writer busy counter is readable while the daemon runs");
+    let second = daemon
+        .writer_busy_us()
+        .expect("writer busy counter is readable twice");
+    assert!(
+        second >= first,
+        "writer busy counter must not go backwards: {first} then {second}"
+    );
+
     let stdout = daemon.shutdown().expect("daemon shuts down cleanly");
 
     // The shutdown census is what the measurement reads; if it stops being

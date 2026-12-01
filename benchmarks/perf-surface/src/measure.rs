@@ -51,7 +51,10 @@ pub struct VariantMeasurement {
     pub frame_bytes: u64,
     /// Total command segment bytes the writer staged.
     pub segment_bytes: u64,
-    /// Microseconds the writer thread was busy, from the writer evidence.
+    /// Microseconds the writer thread was busy during the publish phase only:
+    /// the difference of two reads of its busy counter taken at the start and
+    /// end of the timed window. Deploy, seeding, and journal preparation at
+    /// open are excluded, so dividing by `documents` is a per-document cost.
     pub writer_busy_us: u64,
     /// Total group-commit microseconds.
     pub commit_us: u64,
@@ -212,6 +215,9 @@ pub async fn measure_variant(
 
     // Timed phase: publishes only. Setup above and shutdown below are excluded
     // so the figure is the cost of the writes rather than of the harness.
+    let busy_before = daemon
+        .writer_busy_us()
+        .map_err(|error| SessionError::Rpc(format!("writer busy before: {error}")))?;
     let started = Instant::now();
     let mut tasks = Vec::with_capacity(concurrency);
     for (slot, mut publisher) in publishers.into_iter().enumerate() {
@@ -252,6 +258,17 @@ pub async fn measure_variant(
             .map_err(|error| SessionError::Rpc(format!("publisher panicked: {error}")))??;
     }
     let elapsed = started.elapsed();
+    // A unit's busy time is counted when the unit completes, which can trail
+    // its last acknowledgement slightly; at most one group lands outside the
+    // window, against the thousands of documents a run publishes.
+    let busy_after = daemon
+        .writer_busy_us()
+        .map_err(|error| SessionError::Rpc(format!("writer busy after: {error}")))?;
+    let writer_busy_us = busy_after.checked_sub(busy_before).ok_or_else(|| {
+        SessionError::Rpc(format!(
+            "writer busy counter went backwards: {busy_before} then {busy_after}"
+        ))
+    })?;
 
     // Wait for the projection to consume what was just written, and charge that
     // wait separately rather than folding it into `elapsed`.
@@ -300,9 +317,9 @@ pub async fn measure_variant(
         committed_commands: census.0,
         frame_bytes: census.1,
         segment_bytes: census.2,
-        writer_busy_us: evidence.0,
-        commit_us: evidence.1,
-        final_apply_us: evidence.2,
+        writer_busy_us,
+        commit_us: evidence.0,
+        final_apply_us: evidence.1,
         stdout_tail: stdout
             .iter()
             .filter(|line| line.starts_with("riffdb-"))
@@ -333,12 +350,15 @@ fn parse_frame_census(stdout: &[String]) -> Option<(u64, u64, u64)> {
     Some((values[0], values[2], values[4]))
 }
 
-/// Reads (writer busy us, commit us, final apply us) from the writer evidence.
+/// Reads (commit us, final apply us) from the writer evidence.
 ///
 /// The line is `name\tkey=value;...\tname:count:sum:buckets;...`. Only the
 /// sums are read; a missing field fails the run rather than reporting zero,
-/// because a zero here would look like a mechanism that costs nothing.
-fn parse_writer_evidence(stdout: &[String]) -> Option<(u64, u64, u64)> {
+/// because a zero here would look like a mechanism that costs nothing. Its
+/// `busy_us` is the writer's lifetime total, setup included, so writer busy is
+/// read from the metrics endpoint around the timed phase instead; the field is
+/// still required here, so a census format change fails the run.
+fn parse_writer_evidence(stdout: &[String]) -> Option<(u64, u64)> {
     let line = stdout
         .iter()
         .find(|line| line.starts_with("riffdb-writer-evidence-v1"))?;
@@ -346,10 +366,10 @@ fn parse_writer_evidence(stdout: &[String]) -> Option<(u64, u64, u64)> {
     let counters = fields.next()?;
     let histograms = fields.next()?;
 
-    let busy = counters
+    counters
         .split(';')
         .find_map(|entry| entry.strip_prefix("busy_us="))
-        .and_then(|value| value.parse().ok())?;
+        .and_then(|value| value.parse::<u64>().ok())?;
 
     let sum_of = |name: &str| -> Option<u64> {
         histograms
@@ -359,5 +379,5 @@ fn parse_writer_evidence(stdout: &[String]) -> Option<(u64, u64, u64)> {
             .and_then(|value| value.parse().ok())
     };
 
-    Some((busy, sum_of("commit_us")?, sum_of("final_apply_us")?))
+    Some((sum_of("commit_us")?, sum_of("final_apply_us")?))
 }

@@ -4,7 +4,8 @@
 //! reaching into the crates behind it, so a per-mechanism cost measured here is
 //! a cost a deployment would actually pay.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -23,6 +24,13 @@ const ENVIRONMENT: &str = "perf-surface";
 const READY_PREFIX: &str = "riffdbd-ready-v1\t";
 const READY_TIMEOUT: Duration = Duration::from_secs(120);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(120);
+const METRICS_TIMEOUT: Duration = Duration::from_secs(10);
+/// Upper bound on one `/metrics` response. The exposition has a fixed set of
+/// families, so a body past this is not the endpoint the harness expects.
+const MAX_METRICS_BYTES: u64 = 4 * 1024 * 1024;
+/// The writer thread's lifetime busy counter, the same counter the shutdown
+/// `riffdb-writer-evidence-v1` line reports as `busy_us`.
+const WRITER_BUSY_METRIC: &str = "riffdb_writer_busy_microseconds_total";
 
 /// Failures starting or stopping the daemon.
 #[derive(Debug)]
@@ -35,6 +43,8 @@ pub enum DaemonError {
     Shutdown(String),
     /// A filesystem operation for the run directory failed.
     Io(String),
+    /// The loopback metrics endpoint could not be read or parsed.
+    Metrics(String),
 }
 
 impl std::fmt::Display for DaemonError {
@@ -44,6 +54,7 @@ impl std::fmt::Display for DaemonError {
             Self::NotReady(detail) => write!(formatter, "riffdbd never became ready: {detail}"),
             Self::Shutdown(detail) => write!(formatter, "riffdbd shutdown failed: {detail}"),
             Self::Io(detail) => write!(formatter, "run directory: {detail}"),
+            Self::Metrics(detail) => write!(formatter, "metrics endpoint: {detail}"),
         }
     }
 }
@@ -54,6 +65,7 @@ impl std::error::Error for DaemonError {}
 pub struct Daemon {
     child: Child,
     address: String,
+    metrics: SocketAddr,
     stdout_lines: Arc<Mutex<Vec<String>>>,
     stderr_lines: Arc<Mutex<Vec<String>>>,
 }
@@ -72,6 +84,13 @@ impl Daemon {
         let idempotency_keys = run_dir.join("idempotency.keys");
         write_protected(&capability_keys, CAPABILITY_KEY_DOCUMENT).map_err(io)?;
         write_protected(&idempotency_keys, IDEMPOTENCY_KEY_DOCUMENT).map_err(io)?;
+        // The daemon refuses port 0 for its metrics listener, so reserve a free
+        // loopback port and hand it over. The window between releasing it and
+        // the daemon binding it is a harness-only race; a lost race fails the
+        // start rather than measuring anything wrong.
+        let metrics = TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .map_err(io)?;
 
         let mut child = Command::new(binary)
             .arg("--database")
@@ -93,6 +112,9 @@ impl Daemon {
             .arg(&capability_keys)
             .arg("--idempotency-keys")
             .arg(&idempotency_keys)
+            // Read mid-run so a figure can cover only the timed phase.
+            .arg("--metrics-listen")
+            .arg(metrics.to_string())
             .env("RUST_BACKTRACE", "1")
             // Stage attribution is opt-in and off by default: it is a
             // thread-local charge on a hot path, so leaving it on would make
@@ -173,6 +195,7 @@ impl Daemon {
         Ok(Self {
             child,
             address,
+            metrics,
             stdout_lines,
             stderr_lines,
         })
@@ -182,6 +205,15 @@ impl Daemon {
     #[must_use]
     pub fn endpoint(&self) -> String {
         format!("http://{}", self.address)
+    }
+
+    /// The writer thread's busy microseconds so far, read from the loopback
+    /// metrics endpoint. The difference of two reads is the writer time spent
+    /// between them, which is what lets a measurement exclude setup.
+    pub fn writer_busy_us(&self) -> Result<u64, DaemonError> {
+        let body = scrape(self.metrics)?;
+        parse_counter(&body, WRITER_BUSY_METRIC)
+            .ok_or_else(|| DaemonError::Metrics(format!("no {WRITER_BUSY_METRIC} sample")))
     }
 
     /// Every stdout line so far, including the shutdown census.
@@ -273,6 +305,58 @@ fn wait_for_ready(
             tail(stderr_lines)
         ))),
     }
+}
+
+/// One plain HTTP/1.1 GET of `/metrics`. The listener is loopback-only and
+/// unauthenticated, so the harness needs no HTTP client dependency for it.
+fn scrape(address: SocketAddr) -> Result<String, DaemonError> {
+    let error = |detail: std::io::Error| DaemonError::Metrics(detail.to_string());
+    let mut stream = TcpStream::connect_timeout(&address, METRICS_TIMEOUT).map_err(error)?;
+    stream
+        .set_read_timeout(Some(METRICS_TIMEOUT))
+        .map_err(error)?;
+    stream
+        .set_write_timeout(Some(METRICS_TIMEOUT))
+        .map_err(error)?;
+    write!(
+        stream,
+        "GET /metrics HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+    )
+    .map_err(error)?;
+    let mut response = String::new();
+    stream
+        .take(MAX_METRICS_BYTES)
+        .read_to_string(&mut response)
+        .map_err(error)?;
+    let (head, body) = response
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| DaemonError::Metrics("response has no header terminator".to_owned()))?;
+    if !head.starts_with("HTTP/1.1 200") {
+        let status = head.lines().next().unwrap_or_default();
+        return Err(DaemonError::Metrics(format!("status {status}")));
+    }
+    if head.lines().any(|line| {
+        line.to_ascii_lowercase()
+            .starts_with("transfer-encoding: chunked")
+    }) {
+        return Err(DaemonError::Metrics(
+            "chunked response; expected a plain body".to_owned(),
+        ));
+    }
+    Ok(body.to_owned())
+}
+
+/// Reads one unlabeled counter sample from a Prometheus text exposition.
+fn parse_counter(body: &str, name: &str) -> Option<u64> {
+    body.lines()
+        .filter(|line| !line.starts_with('#'))
+        .find_map(|line| {
+            line.strip_prefix(name)?
+                .strip_prefix(' ')?
+                .trim()
+                .parse()
+                .ok()
+        })
 }
 
 fn tail(lines: &Arc<Mutex<Vec<String>>>) -> String {
