@@ -138,9 +138,21 @@ sufficient generation. Current authority is revalidated after every wait.
 Callers cannot select the worker, cadence, ceiling, provider, or fallback, and
 the request path never performs the rebuild itself.
 
+The worker serves partitions that a request is waiting on first: a newly
+registered partition, or one whose reader needs a frontier the provider has not
+reached yet. It serves them before, and again between, the rebuilds of
+partitions that nobody is waiting on. The wait for a partition's first query is
+therefore bounded by that partition's own build, plus at most one rebuild
+already in progress. It does not grow with the number of registered partitions
+or with writes to other partitions. The same scheduling applies to the
+exact-text, exact-predicate, and tokenized-text (`text_index`) providers, which
+share the worker.
+
 If building, rebuilding, or freshness work does not finish inside that bound,
 or if capacity exhaustion, corruption, stale state, or generation retirement
-is observed, the query returns the corresponding typed refusal. It never
+is observed, the query returns the corresponding typed refusal. A build that
+outlasts the readiness window returns `RDB-QUERY-0102`, as the other exact
+providers do. It never
 reports provider activation as generic storage unavailability and never serves
 a lower frontier or partial candidate population.
 

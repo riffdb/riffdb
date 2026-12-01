@@ -10,6 +10,7 @@ use std::error::Error;
 use std::fmt;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -570,6 +571,8 @@ struct ExactTextSlot {
     checkpoint: PathBuf,
     state: Mutex<ExactTextSlotState>,
     owner: ProviderOwner,
+    /// A request is waiting on this slot's first or next publication.
+    demanded: AtomicBool,
 }
 
 enum TokenizedTextSlotState {
@@ -691,6 +694,8 @@ struct TokenizedTextSlot {
     checkpoint: PathBuf,
     state: Mutex<TokenizedTextSlotState>,
     owner: ProviderOwner,
+    /// A request is waiting on this slot's first or next publication.
+    demanded: AtomicBool,
 }
 
 type AdmittedPredicateProviderV4 =
@@ -733,6 +738,8 @@ struct ExactPredicateSlot {
     checkpoint: PathBuf,
     state: Mutex<ExactPredicateSlotState>,
     owner: ProviderOwner,
+    /// A request is waiting on this slot's first or next publication.
+    demanded: AtomicBool,
 }
 
 struct NullableExactPredicateSlot {
@@ -740,6 +747,8 @@ struct NullableExactPredicateSlot {
     checkpoint: PathBuf,
     state: Mutex<NullableExactPredicateSlotState>,
     owner: ProviderOwner,
+    /// A request is waiting on this slot's first or next publication.
+    demanded: AtomicBool,
 }
 
 struct LongPatternProviderState {
@@ -843,6 +852,8 @@ struct LongPatternSlot {
     checkpoint: PathBuf,
     state: Mutex<LongPatternSlotState>,
     owner: ProviderOwner,
+    /// A request is waiting on this slot's first or next publication.
+    demanded: AtomicBool,
 }
 
 impl OwnedProviderSlot for LongPatternSlot {
@@ -862,6 +873,8 @@ impl LongPatternSlot {
             owner,
             checkpoint,
             state: Mutex::new(LongPatternSlotState::Building),
+            // Registration happens only on behalf of a waiting request.
+            demanded: AtomicBool::new(true),
         }
     }
 }
@@ -879,6 +892,8 @@ impl ExactTextSlot {
             owner,
             checkpoint,
             state: Mutex::new(ExactTextSlotState::Building),
+            // Registration happens only on behalf of a waiting request.
+            demanded: AtomicBool::new(true),
         }
     }
 }
@@ -900,6 +915,8 @@ impl TokenizedTextSlot {
             owner,
             checkpoint,
             state: Mutex::new(TokenizedTextSlotState::Building),
+            // Registration happens only on behalf of a waiting request.
+            demanded: AtomicBool::new(true),
         }
     }
 }
@@ -921,6 +938,8 @@ impl ExactPredicateSlot {
             owner,
             checkpoint,
             state: Mutex::new(ExactPredicateSlotState::Building),
+            // Registration happens only on behalf of a waiting request.
+            demanded: AtomicBool::new(true),
         }
     }
 }
@@ -942,6 +961,8 @@ impl NullableExactPredicateSlot {
             owner,
             checkpoint,
             state: Mutex::new(NullableExactPredicateSlotState::Building),
+            // Registration happens only on behalf of a waiting request.
+            demanded: AtomicBool::new(true),
         }
     }
 }
@@ -964,6 +985,8 @@ pub(crate) struct ExactTextRuntime {
         crate::exact_provider_checkpoint_custody::CheckpointDirectoryIdentity,
     cleanup_work: Mutex<riffdb_types::exact_provider_budget_v1::Reservation>,
     ownership_graph: ProviderOwnershipGraph,
+    /// At least one slot carries request demand the worker has not yet served.
+    demand_pending: AtomicBool,
 }
 
 impl ExactTextRuntime {
@@ -1021,6 +1044,7 @@ impl ExactTextRuntime {
             long_pattern_root_identity,
             cleanup_work: Mutex::new(_custody_work),
             ownership_graph,
+            demand_pending: AtomicBool::new(false),
         }))
     }
 
@@ -1032,6 +1056,13 @@ impl ExactTextRuntime {
             .lock()
             .map_err(|_| ExactTextProjectionPortError::Integrity)?
             .registered_keys(family, &self.ownership_graph.budget)
+    }
+
+    /// Records that a request is waiting for `demanded`'s next publication so
+    /// the worker builds it before refreshing slots nobody is waiting on.
+    fn note_demand(&self, demanded: &AtomicBool) {
+        demanded.store(true, Ordering::Release);
+        self.demand_pending.store(true, Ordering::Release);
     }
 
     fn retire_one(
@@ -1245,6 +1276,7 @@ impl ExactTextRuntime {
                     cleanup_in_progress: false,
                 },
             );
+            self.demand_pending.store(true, Ordering::Release);
             return CapturedProviderSlot::capture(&slot)
                 .map_err(|_| ExactTextProjectionPortError::Unavailable);
         }
@@ -1379,6 +1411,7 @@ impl ExactTextRuntime {
                     cleanup_in_progress: false,
                 },
             );
+            self.demand_pending.store(true, Ordering::Release);
             return CapturedProviderSlot::capture(&slot)
                 .map_err(|_| ExactTextProjectionPortError::Unavailable);
         }
@@ -1516,6 +1549,7 @@ impl ExactTextRuntime {
                     cleanup_in_progress: false,
                 },
             );
+            self.demand_pending.store(true, Ordering::Release);
             return CapturedProviderSlot::capture(&slot)
                 .map_err(|_| ExactTextProjectionPortError::Unavailable);
         }
@@ -1689,6 +1723,7 @@ impl ExactTextRuntime {
                     cleanup_in_progress: false,
                 },
             );
+            self.demand_pending.store(true, Ordering::Release);
             return CapturedProviderSlot::capture(&slot)
                 .map_err(|_| ExactTextProjectionPortError::Unavailable);
         }
@@ -1798,6 +1833,7 @@ impl ExactTextRuntime {
                     cleanup_in_progress: false,
                 },
             );
+            self.demand_pending.store(true, Ordering::Release);
             return CapturedProviderSlot::capture(&slot)
                 .map_err(|_| ExactTextProjectionPortError::Unavailable);
         }
@@ -1840,8 +1876,12 @@ impl ExactTextProjectionPort for ExactTextRuntime {
                 .lock()
                 .map_err(|_| ExactTextProjectionPortError::Integrity)?;
             match &*state {
-                ExactTextSlotState::Building => return Err(ExactTextProjectionPortError::Building),
+                ExactTextSlotState::Building => {
+                    self.note_demand(&slot.demanded);
+                    return Err(ExactTextProjectionPortError::Building);
+                }
                 ExactTextSlotState::Rebuilding(_) => {
+                    self.note_demand(&slot.demanded);
                     return Err(ExactTextProjectionPortError::Rebuilding);
                 }
                 ExactTextSlotState::IntegrityFailure => {
@@ -1857,6 +1897,7 @@ impl ExactTextProjectionPort for ExactTextRuntime {
             }
         };
         if provider.frontier() != Some(head) {
+            self.note_demand(&slot.demanded);
             return Err(ExactTextProjectionPortError::FreshnessUnsatisfied);
         }
         let descriptor = request.query().binding().plan().provider();
@@ -2016,6 +2057,7 @@ impl LongPatternProjectionPort for ExactTextRuntime {
             .transpose()?;
         let provider = match &*state {
             LongPatternSlotState::Building => {
+                self.note_demand(&slot.demanded);
                 return Err(ExactTextProjectionPortError::Building);
             }
             LongPatternSlotState::Rebuilding(epochs) => match request.pinned_epoch() {
@@ -2023,7 +2065,10 @@ impl LongPatternProjectionPort for ExactTextRuntime {
                     .map(|retained| retained.state.capture())
                     .or_else(|| epochs.select_shared(Some(pinned)))
                     .ok_or(ExactTextProjectionPortError::SnapshotRetired)?,
-                None => return Err(ExactTextProjectionPortError::Rebuilding),
+                None => {
+                    self.note_demand(&slot.demanded);
+                    return Err(ExactTextProjectionPortError::Rebuilding);
+                }
             },
             LongPatternSlotState::Ready(epochs) => retained
                 .map(|retained| retained.state.capture())
@@ -2045,6 +2090,7 @@ impl LongPatternProjectionPort for ExactTextRuntime {
                 .minimum_epoch()
                 .is_some_and(|minimum| provider.frontier < minimum)
         {
+            self.note_demand(&slot.demanded);
             return Err(ExactTextProjectionPortError::FreshnessUnsatisfied);
         }
         let observed = provider
@@ -2151,6 +2197,7 @@ impl TokenizedTextProjectionPort for ExactTextRuntime {
             .transpose()?;
         let (provider, fresh_at_head) = match &*state {
             TokenizedTextSlotState::Building => {
+                self.note_demand(&slot.demanded);
                 return Err(ExactTextProjectionPortError::Building);
             }
             TokenizedTextSlotState::Rebuilding(epochs) => match request.pinned_snapshot() {
@@ -2161,7 +2208,10 @@ impl TokenizedTextProjectionPort for ExactTextRuntime {
                         .ok_or(ExactTextProjectionPortError::SnapshotRetired)?,
                     false,
                 ),
-                None => return Err(ExactTextProjectionPortError::Rebuilding),
+                None => {
+                    self.note_demand(&slot.demanded);
+                    return Err(ExactTextProjectionPortError::Rebuilding);
+                }
             },
             TokenizedTextSlotState::BoundExceeded { .. } => {
                 return Err(ExactTextProjectionPortError::ResponseTooLarge);
@@ -2182,6 +2232,7 @@ impl TokenizedTextProjectionPort for ExactTextRuntime {
         };
         drop(state);
         if request.pinned_snapshot().is_none() && !fresh_at_head {
+            self.note_demand(&slot.demanded);
             return Err(ExactTextProjectionPortError::FreshnessUnsatisfied);
         }
         let descriptor = plan.descriptor();
@@ -2325,9 +2376,11 @@ impl ExactPredicateProjectionPort for ExactTextRuntime {
                 .map_err(|_| ExactTextProjectionPortError::Integrity)?;
             match &*state {
                 ExactPredicateSlotState::Building => {
+                    self.note_demand(&slot.demanded);
                     return Err(ExactTextProjectionPortError::Building);
                 }
                 ExactPredicateSlotState::Rebuilding(_) => {
+                    self.note_demand(&slot.demanded);
                     return Err(ExactTextProjectionPortError::Rebuilding);
                 }
                 ExactPredicateSlotState::IntegrityFailure => {
@@ -2343,6 +2396,7 @@ impl ExactPredicateProjectionPort for ExactTextRuntime {
             }
         };
         if provider.binding().frontier() != head {
+            self.note_demand(&slot.demanded);
             return Err(ExactTextProjectionPortError::FreshnessUnsatisfied);
         }
         let descriptor = request
@@ -2424,9 +2478,11 @@ impl ExactPredicateProjectionPort for ExactTextRuntime {
                 .map_err(|_| ExactTextProjectionPortError::Integrity)?;
             match &*state {
                 NullableExactPredicateSlotState::Building => {
+                    self.note_demand(&slot.demanded);
                     return Err(ExactTextProjectionPortError::Building);
                 }
                 NullableExactPredicateSlotState::Rebuilding(_) => {
+                    self.note_demand(&slot.demanded);
                     return Err(ExactTextProjectionPortError::Rebuilding);
                 }
                 NullableExactPredicateSlotState::IntegrityFailure => {
@@ -2442,6 +2498,7 @@ impl ExactPredicateProjectionPort for ExactTextRuntime {
             }
         };
         if provider.binding().frontier() != head {
+            self.note_demand(&slot.demanded);
             return Err(ExactTextProjectionPortError::FreshnessUnsatisfied);
         }
         let participant = ProviderEpochObservationV1::new(
@@ -2589,14 +2646,65 @@ impl RunningExactTextWorker {
     }
 }
 
+/// Whether one family refresh visits every registered slot or only slots a
+/// request is currently waiting on.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RefreshScope {
+    All,
+    Demanded,
+}
+
+/// One bounded worker pass. Request-demanded slots (a first registration, or a
+/// slot a read is waiting to see catch up) are served before, and again between,
+/// refreshes of slots nobody is waiting on, so one cold activation never queues
+/// behind a full sweep of every other registered partition.
 fn refresh_registered_slots(runtime: &ExactTextRuntime) -> Result<(), ()> {
+    service_demanded_slots(runtime);
+    refresh_registered_text_slots(runtime, RefreshScope::All)?;
+    refresh_registered_long_pattern_slots(runtime, RefreshScope::All)?;
+    refresh_registered_predicate_slots(runtime, RefreshScope::All)?;
+    refresh_registered_nullable_predicate_slots(runtime, RefreshScope::All)?;
+    refresh_registered_tokenized_slots(runtime, RefreshScope::All)?;
+    Ok(())
+}
+
+/// Serves every currently demanded slot across all five families. Never
+/// re-entered from a demanded refresh, so one call does at most one bounded
+/// visit of each registered slot.
+fn service_demanded_slots(runtime: &ExactTextRuntime) {
+    if !runtime.demand_pending.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let served = refresh_registered_text_slots(runtime, RefreshScope::Demanded)
+        .and_then(|()| refresh_registered_long_pattern_slots(runtime, RefreshScope::Demanded))
+        .and_then(|()| refresh_registered_predicate_slots(runtime, RefreshScope::Demanded))
+        .and_then(|()| refresh_registered_nullable_predicate_slots(runtime, RefreshScope::Demanded))
+        .and_then(|()| refresh_registered_tokenized_slots(runtime, RefreshScope::Demanded));
+    if served.is_err() {
+        // Unserved demand stays visible to the next scheduling point.
+        runtime.demand_pending.store(true, Ordering::Release);
+    }
+}
+
+fn refresh_registered_text_slots(
+    runtime: &ExactTextRuntime,
+    scope: RefreshScope,
+) -> Result<(), ()> {
     let keys = runtime
         .registered_keys(ProviderFamily::Text)
         .map_err(|_| ())?;
     for key in keys.iter().copied() {
+        if scope == RefreshScope::All {
+            service_demanded_slots(runtime);
+        }
         let Some(slot) = runtime.registered_slots(key).map_err(|_| ())? else {
             continue;
         };
+        // Taking the demand marks it served by this refresh; a request
+        // that still waits afterwards marks it again.
+        if !slot.demanded.swap(false, Ordering::AcqRel) && scope == RefreshScope::Demanded {
+            continue;
+        }
         let head = read_application_head(&runtime.storage, &runtime.ownership_graph.budget)
             .map_err(|_| ())?;
         let FrontierPosition::AppliedThrough(head) = head else {
@@ -2699,10 +2807,6 @@ fn refresh_registered_slots(runtime: &ExactTextRuntime) -> Result<(), ()> {
             }
         }
     }
-    refresh_registered_long_pattern_slots(runtime)?;
-    refresh_registered_predicate_slots(runtime)?;
-    refresh_registered_nullable_predicate_slots(runtime)?;
-    refresh_registered_tokenized_slots(runtime)?;
     Ok(())
 }
 
@@ -2804,14 +2908,25 @@ fn partition_unchanged_since_pin(
     }
 }
 
-fn refresh_registered_long_pattern_slots(runtime: &ExactTextRuntime) -> Result<(), ()> {
+fn refresh_registered_long_pattern_slots(
+    runtime: &ExactTextRuntime,
+    scope: RefreshScope,
+) -> Result<(), ()> {
     let keys = runtime
         .registered_keys(ProviderFamily::LongPattern)
         .map_err(|_| ())?;
     for key in keys.iter().copied() {
+        if scope == RefreshScope::All {
+            service_demanded_slots(runtime);
+        }
         let Some(slot) = runtime.registered_long_pattern_slots(key).map_err(|_| ())? else {
             continue;
         };
+        // Taking the demand marks it served by this refresh; a request
+        // that still waits afterwards marks it again.
+        if !slot.demanded.swap(false, Ordering::AcqRel) && scope == RefreshScope::Demanded {
+            continue;
+        }
         let head = read_application_head(&runtime.storage, &runtime.ownership_graph.budget)
             .map_err(|_| ())?;
         let FrontierPosition::AppliedThrough(head) = head else {
@@ -3203,14 +3318,25 @@ fn rebuild_long_pattern_partition(
     })
 }
 
-fn refresh_registered_tokenized_slots(runtime: &ExactTextRuntime) -> Result<(), ()> {
+fn refresh_registered_tokenized_slots(
+    runtime: &ExactTextRuntime,
+    scope: RefreshScope,
+) -> Result<(), ()> {
     let keys = runtime
         .registered_keys(ProviderFamily::Tokenized)
         .map_err(|_| ())?;
     for key in keys.iter().copied() {
+        if scope == RefreshScope::All {
+            service_demanded_slots(runtime);
+        }
         let Some(slot) = runtime.registered_tokenized_slots(key).map_err(|_| ())? else {
             continue;
         };
+        // Taking the demand marks it served by this refresh; a request
+        // that still waits afterwards marks it again.
+        if !slot.demanded.swap(false, Ordering::AcqRel) && scope == RefreshScope::Demanded {
+            continue;
+        }
         let head = read_application_head(&runtime.storage, &runtime.ownership_graph.budget)
             .map_err(|_| ())?;
         let FrontierPosition::AppliedThrough(head) = head else {
@@ -3348,14 +3474,25 @@ fn refresh_registered_tokenized_slots(runtime: &ExactTextRuntime) -> Result<(), 
     Ok(())
 }
 
-fn refresh_registered_predicate_slots(runtime: &ExactTextRuntime) -> Result<(), ()> {
+fn refresh_registered_predicate_slots(
+    runtime: &ExactTextRuntime,
+    scope: RefreshScope,
+) -> Result<(), ()> {
     let keys = runtime
         .registered_keys(ProviderFamily::Predicate)
         .map_err(|_| ())?;
     for key in keys.iter().copied() {
+        if scope == RefreshScope::All {
+            service_demanded_slots(runtime);
+        }
         let Some(slot) = runtime.registered_predicate_slots(key).map_err(|_| ())? else {
             continue;
         };
+        // Taking the demand marks it served by this refresh; a request
+        // that still waits afterwards marks it again.
+        if !slot.demanded.swap(false, Ordering::AcqRel) && scope == RefreshScope::Demanded {
+            continue;
+        }
         let head = read_application_head(&runtime.storage, &runtime.ownership_graph.budget)
             .map_err(|_| ())?;
         let FrontierPosition::AppliedThrough(head) = head else {
@@ -3466,17 +3603,28 @@ fn refresh_registered_predicate_slots(runtime: &ExactTextRuntime) -> Result<(), 
     Ok(())
 }
 
-fn refresh_registered_nullable_predicate_slots(runtime: &ExactTextRuntime) -> Result<(), ()> {
+fn refresh_registered_nullable_predicate_slots(
+    runtime: &ExactTextRuntime,
+    scope: RefreshScope,
+) -> Result<(), ()> {
     let keys = runtime
         .registered_keys(ProviderFamily::NullablePredicate)
         .map_err(|_| ())?;
     for key in keys.iter().copied() {
+        if scope == RefreshScope::All {
+            service_demanded_slots(runtime);
+        }
         let Some(slot) = runtime
             .registered_nullable_predicate_slots(key)
             .map_err(|_| ())?
         else {
             continue;
         };
+        // Taking the demand marks it served by this refresh; a request
+        // that still waits afterwards marks it again.
+        if !slot.demanded.swap(false, Ordering::AcqRel) && scope == RefreshScope::Demanded {
+            continue;
+        }
         let head = read_application_head(&runtime.storage, &runtime.ownership_graph.budget)
             .map_err(|_| ())?;
         let FrontierPosition::AppliedThrough(head) = head else {
@@ -5656,6 +5804,7 @@ query SearchDocuments($org_id: Document.org_id, $query: Document.title,
             checkpoint: PathBuf::new(),
             state: Mutex::new(TokenizedTextSlotState::Building),
             owner: owner.clone(),
+            demanded: AtomicBool::new(false),
         });
         let config = TokenizedTextConfigV1::new(
             [1; 32],
@@ -5698,6 +5847,7 @@ query SearchDocuments($org_id: Document.org_id, $query: Document.title,
             checkpoint: PathBuf::new(),
             state: Mutex::new(TokenizedTextSlotState::Building),
             owner: other_owner,
+            demanded: AtomicBool::new(false),
         };
         assert!(
             !retained.matches(&other_slot, &exact),
@@ -5879,6 +6029,7 @@ query SearchDocuments($org_id: Document.org_id, $query: Document.title,
             checkpoint: PathBuf::new(),
             state: Mutex::new(LongPatternSlotState::Building),
             owner: owner.clone(),
+            demanded: AtomicBool::new(false),
         });
         let provider =
             AdmittedLongPatternBuilderV1::new(pattern.profile(), pattern.bounds(), &budget)
@@ -5911,6 +6062,7 @@ query SearchDocuments($org_id: Document.org_id, $query: Document.title,
             checkpoint: PathBuf::new(),
             state: Mutex::new(LongPatternSlotState::Building),
             owner: foreign_owner,
+            demanded: AtomicBool::new(false),
         };
         assert!(!retained.matches(&foreign_slot, &exact));
         drop(foreign_slot);
