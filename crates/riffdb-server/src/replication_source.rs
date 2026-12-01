@@ -194,8 +194,9 @@ struct PersistSlot {
 /// transaction. Under Hardened that is the Immediate control transaction
 /// decision 3 keeps. Under Standard, that same route still drains the
 /// published journal suffix before it writes; decision 3's Standard route
-/// is replaced by ADR-0413 Amendment 2 (proposed), and WP-1009 does not
-/// close until it lands. This is the only place an advance is committed.
+/// is replaced by ADR-0413 Amendment 2 (a hold advance carried by a
+/// transaction that already materializes the journal), not yet built here.
+/// This is the only place an advance is committed.
 pub(crate) struct HoldPersistence {
     slots: std::sync::Mutex<std::collections::BTreeMap<HoldId, PersistSlot>>,
     interval: Duration,
