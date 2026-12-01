@@ -44,7 +44,7 @@ use riffdb_types::{
     hash_generated_artifact,
 };
 
-use crate::orchestration::{AuditScope, BegunInvocation};
+use crate::orchestration::{AuditFailureCause, AuditScope, BegunInvocation};
 use crate::wait::{
     AdmissionWaitError, ControlledWaitError, wait_for_admission_capacity, wait_with_control,
 };
@@ -3213,6 +3213,17 @@ async fn finish_failure_with_link(
         // coordinator stop is never rewritten into a retryable loop.
         if terminal.audit_failure_is_outcome_unknown() {
             return PublicError::outcome_unknown().into();
+        }
+        // ADR-0374 decision 4: a reused `request_id` names another request's
+        // durable audit lifecycle, so the fused `Started` + terminal pair of a
+        // start that never became durable conflicts exactly as the command's
+        // own commit did. Nothing was written and no retry under the same
+        // request can succeed: keep the command's own typed refusal instead
+        // of rewriting it into a retryable `StorageUnavailable`.
+        if audit_failure.cause() == AuditFailureCause::RequestConflict
+            && begun.is_deferred_start_pending()
+        {
+            return failure;
         }
         if is_capacity_overload(&failure)
             || failure

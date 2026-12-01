@@ -57,6 +57,8 @@ mod proxy;
 mod refused_cutover;
 #[path = "replication_follower/refused_start.rs"]
 mod refused_start;
+#[path = "replication_follower/request_id_reuse.rs"]
+mod request_id_reuse;
 #[path = "replication_follower/retire_gate.rs"]
 mod retire_gate;
 #[path = "replication_follower/support.rs"]
