@@ -150,6 +150,10 @@ enum ReplicationRefusal {
   // listener names no member's hold, or a member stream's leaf left its
   // validity period or its binding under applied membership.
   REPLICATION_REFUSAL_NOT_MEMBER = 11;
+  // Under a control plane (ADR-0414 Amendment 3): the member answering a
+  // bound stream on its cluster listener is not the designated primary its
+  // plane applied. It names no other node and no endpoint.
+  REPLICATION_REFUSAL_NOT_DESIGNEE = 12;
 }
 
 // Non-durable source progress in the frame's immutable publication pin.
