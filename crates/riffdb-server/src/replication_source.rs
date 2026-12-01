@@ -455,6 +455,13 @@ async fn persist(jobs: &Arc<BootstrapSourceJobs>, hold: HoldId, request: &Persis
     if admission.is_none() && !fixture_hold_write_ignores_freeze() {
         return false;
     }
+    #[cfg(feature = "test-fixtures")]
+    if admission.is_some() {
+        crate::online_cutover_probe::observe(
+            crate::online_cutover_probe::OnlineCutoverTestPoint::AcknowledgementAdmitted,
+            None,
+        );
+    }
     let _ = jobs
         .acknowledge_follower(
             hold,

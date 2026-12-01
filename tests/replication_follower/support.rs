@@ -198,6 +198,20 @@ impl Fixture {
     pub(super) fn config(&self, name: &str) -> PathBuf {
         self.root.path().join(format!("{name}.toml"))
     }
+    /// Runs `name` under `profile` (`"standard"` or `"hardened"`), for a
+    /// test that targets one commit profile explicitly.
+    #[allow(dead_code, reason = "used by the replication follower tests only")]
+    pub(super) fn set_commit_profile(&self, name: &str, profile: &str) {
+        let path = self.config(name);
+        let document = std::fs::read_to_string(&path).unwrap();
+        assert!(!document.contains("redb_commit_profile"));
+        let document = document.replacen(
+            "[server]\n",
+            &format!("[server]\nredb_commit_profile = {profile:?}\n"),
+            1,
+        );
+        std::fs::write(path, document).unwrap();
+    }
     fn port(&self, name: &str) -> u16 {
         match name {
             "primary" => self.primary.port,

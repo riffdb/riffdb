@@ -254,7 +254,26 @@ struct QuorumProposal {
 
 impl QuorumProposal {
     async fn start(label: &str, seed: u8, park_at: &[&str]) -> Self {
+        Self::start_profile(label, seed, park_at, false).await
+    }
+
+    /// As [`Self::start`], with the primary under the Hardened commit
+    /// profile when `hardened`.
+    async fn start_profile(label: &str, seed: u8, park_at: &[&str], hardened: bool) -> Self {
         let fixture = ClusterFixture::new(label);
+        if hardened {
+            let document = fs::read_to_string(fixture.config("primary")).expect("read config");
+            assert!(document.starts_with("[server]\n"));
+            fs::write(
+                fixture.config("primary"),
+                document.replacen(
+                    "[server]\n",
+                    "[server]\nredb_commit_profile = \"hardened\"\n",
+                    1,
+                ),
+            )
+            .expect("write config");
+        }
         let barrier_dir = fixture.root.path().join("cutover-barriers");
         fs::create_dir_all(&barrier_dir).expect("create barrier dir");
         let mut boot = fixture.start("primary", None);
@@ -1030,14 +1049,24 @@ async fn a_primary_killed_while_activating_commits_its_written_ahead_audits_afte
 // follower can never stand at `P` to prepare it (`ADR-0380` decisions 1, 5
 // and 8). The second open's acknowledgement is parked between its admission
 // and its commit until the primary has begun the proposal.
+//
+// The primary runs Hardened, where an acknowledged point persists through
+// the lazy hold write, ADR-0296's closed acknowledgement operation with its
+// own hold receipt (`ADR-0413` Amendment 1 decision 3): that write is the
+// admitted acknowledgement parked here. Under Standard the hold persists
+// only in a transaction that materializes the journal, and an offer taken
+// before the freeze is shown to commit before the drain returns by
+// `a_carrying_commit_during_an_open_proposal_carries_no_hold_advance`
+// (Amendment 2 decision 2).
 // req: CQA-005, MIG-023
 #[cfg(feature = "test-fixtures")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_acknowledgement_admitted_before_the_freeze_commits_before_p() {
-    let mut cluster = QuorumProposal::start(
+    let mut cluster = QuorumProposal::start_profile(
         "quorum-ack-freeze",
         0xd1,
         &["AcknowledgementAdmitted@2", "ProposalDurable@1"],
+        true,
     )
     .await;
     let ready = Reports {

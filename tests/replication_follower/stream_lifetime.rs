@@ -216,7 +216,11 @@ async fn refused_without_frames(retire: bool) {
 }
 
 /// A primary whose follower has one acknowledgement turn resting at the
-/// source for the rest of the test.
+/// source for the rest of the test. The primary runs Hardened: only there
+/// does an acknowledged point persist through an acknowledgement turn, its
+/// lazy hold write (`ADR-0413` Amendment 1 decision 3); under Standard the
+/// hold is carried by a transaction that materializes the journal and no
+/// acknowledgement takes a turn (Amendment 2).
 #[cfg(feature = "test-fixtures")]
 struct HeldTurn {
     fixture: Fixture,
@@ -231,6 +235,7 @@ struct HeldTurn {
 impl HeldTurn {
     async fn start() -> Self {
         let fixture = Fixture::new();
+        fixture.set_commit_profile("primary", "hardened");
         let mut initial = fixture.start("primary", None);
         stop(&mut initial);
         let (lineage, admin, _) = seed_primary(&fixture.database("primary"));

@@ -286,6 +286,11 @@ async fn bootstrap_to_tail_fence_is_gap_free_across_crash() {
 // the resting ack is refused at once and the service drain completes, instead
 // of waiting out the rest. The fixture hook makes every paced ack rest for its
 // whole lifetime and announces the first rest, so no timing is assumed.
+// The primary runs Hardened: only there does an acknowledged point persist
+// through an acknowledgement turn, its lazy hold write (`ADR-0413`
+// Amendment 1 decision 3). Under Standard no acknowledgement takes a turn;
+// the hold is carried by a transaction that materializes the journal
+// (Amendment 2).
 // req: REP-003, PERF-007, CVT-003
 #[cfg(feature = "test-fixtures")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -293,6 +298,7 @@ async fn source_quiesce_refuses_a_resting_paced_acknowledgement_without_holding_
     use riffdb_testkit_server::process::{ChildProcessController, ChildProcessSpec};
 
     let fixture = Fixture::new();
+    fixture.set_commit_profile("primary", "hardened");
     let mut initial = fixture.start("primary", None);
     stop(&mut initial);
     let (lineage, metadata, _) = seed_primary(&fixture.database("primary"));
