@@ -74,6 +74,15 @@ Only these bound streams can count toward quorum acknowledgement. Streams that
 name no member's hold, such as backup, export and tails, keep their existing
 rules on the application listener.
 
+A member that is not the designated primary its control plane has applied
+answers a bound stream on its cluster listener with the replication refusal
+`NOT_DESIGNEE`, naming no other node. A member still starting, or one whose
+plane has applied no designation yet, answers `UNAVAILABLE`. A follower that
+holds a store and receives `NOT_DESIGNEE` reads its applied designation again
+and streams from the member it names; a node joining into an empty directory
+refuses to start with `control_plane_join_file_stale` (see
+[Cluster Administration](CLUSTER-ADMINISTRATION.md)).
+
 ## Member certificates
 
 A member certificate must:

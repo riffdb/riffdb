@@ -826,11 +826,12 @@ async fn initialised_production_cluster(
     (cli, node, first)
 }
 
-/// ADR-0414 Amendment 2: a joiner whose join file names an incarnation the
-/// designee does not serve is refused `FOREIGN_LINEAGE` and refuses start as
-/// `RDB-CONFIG-0001` with the remedy to regenerate the file; a retry with the
-/// file `member add` wrote reuses the control store and marker the refused
-/// start created, and becomes ready.
+/// ADR-0414 Amendments 2 and 3: a joiner whose join file names an incarnation
+/// the designee does not serve is refused `FOREIGN_LINEAGE`, and one whose
+/// file names a member that is no longer the designee is refused
+/// `NOT_DESIGNEE`; each refuses start as `RDB-CONFIG-0001` with the remedy to
+/// regenerate the file, and a retry with the file `member add` wrote reuses
+/// the control store and marker the refused start created, and becomes ready.
 // req: CPC-030
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_joiner_refuses_a_stale_join_file_and_rejoins_from_a_regenerated_one() {
@@ -900,6 +901,58 @@ async fn a_joiner_refuses_a_stale_join_file_and_rejoins_from_a_regenerated_one()
     expect_line(&joiner, "riffdbd-ready-v1\t", deadline);
     let status = cli.settled(&["status"], deadline).expect("cluster status");
     assert_eq!(status["designated_node_id"], first, "{status}");
+
+    // ADR-0414 Amendment 3: a file naming a member that is not the designee
+    // (here the running learner, node 2) is refused `NOT_DESIGNEE` by that
+    // member, and the joiner refuses start with the regenerate remedy
+    // instead of retrying forever.
+    let learner: Value = serde_json::from_slice(&std::fs::read(&join_2).unwrap()).unwrap();
+    let learner_id = learner["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|member| member["tls_identity"] == identity(2))
+        .and_then(|member| member["node_id"].as_u64())
+        .expect("node 2's record");
+    assert_ne!(learner_id, first);
+    let ports_3 = fixture.reserve_port();
+    let join_3 = fixture.root().join("join-3.json");
+    add(3, ports_3.port(), &join_3);
+    let old_designee = rewrite(&join_3, "join-3-old-designee.json", &|document| {
+        document["designated_node_id"] = Value::from(learner_id);
+    });
+    let peer_config = std::fs::read_to_string(fixture.config("peer")).unwrap();
+    configure_member(
+        &fixture,
+        &certificates,
+        "peer",
+        3,
+        ports_3.port(),
+        &format!("join_file = {old_designee:?}\n"),
+    );
+    let refused = fixture.spawn("peer", Some("follower"));
+    // Before Amendment 3 the old designee answered `UNAVAILABLE`, retried
+    // without end: the refusal must come well inside one group timeout.
+    assert_eq!(
+        expect_refused_start(&refused, (Instant::now() + GROUP_TIMEOUT).min(deadline)),
+        stale
+    );
+    assert!(
+        join_marker(&fixture, "peer").exists(),
+        "steps (c) and (d) ran before the refusal"
+    );
+    std::fs::write(fixture.config("peer"), &peer_config).unwrap();
+    configure_member(
+        &fixture,
+        &certificates,
+        "peer",
+        3,
+        ports_3.port(),
+        &format!("join_file = {:?}\n", join_3.to_str().unwrap()),
+    );
+    let mut third = production(&fixture, "peer", Some("follower"));
+    expect_line(&third, "riffdbd-ready-v1\t", deadline);
+    stop(&mut third);
     stop(&mut joiner);
     stop(&mut node);
 }

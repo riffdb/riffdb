@@ -50,9 +50,16 @@ impl ReplicationService for GrpcApplication {
         // limit, or the end of the caller's own `grpc-timeout`.
         let lifetime = requested_stream_lifetime(&metadata)?.map(tokio::time::Instant::from_std);
         let lifecycle = self.select_lifecycle(&metadata)?;
-        let service = lifecycle
-            .admit_replication()
-            .ok_or_else(service_not_ready)?;
+        // ADR-0414 Amendment 3: on the cluster listener, a member whose plane
+        // applied another member's designation answers `NOT_DESIGNEE` once
+        // the stream is bound to the member, whatever its own lifecycle
+        // admits. One still starting, or with no applied designation, stays
+        // unavailable.
+        let not_designee = self.answers_not_designee(lifecycle.as_ref());
+        let service = lifecycle.admit_replication();
+        if service.is_none() && !not_designee {
+            return Err(service_not_ready());
+        }
         let security = lifecycle.security_context().ok_or_else(service_not_ready)?;
         // ADR-0391 decisions 1 and 4: authenticate and admit first, then
         // reject a structurally invalid request with the one fixed error.
@@ -88,6 +95,10 @@ impl ReplicationService for GrpcApplication {
             Ok(member) => member,
             Err(error) => return Ok(Response::new(terminal(error))),
         };
+        if not_designee {
+            return Ok(Response::new(terminal(ReplicationFailure::NotDesignee)));
+        }
+        let service = service.ok_or_else(service_not_ready)?;
         let (context, cancellation) =
             Self::finish_normal_invocation(request_id, principal, deadline);
         // The request deadline: it bounds the open, through to the item
@@ -235,6 +246,16 @@ impl MemberStreamGuard for UnboundHold {
 }
 
 impl GrpcApplication {
+    /// Whether this is the cluster listener of a member whose plane applied
+    /// another member's designation (ADR-0414 Amendment 3): it answers a
+    /// bound member stream `NOT_DESIGNEE`, whatever its lifecycle admits.
+    pub(crate) fn answers_not_designee(&self, lifecycle: &dyn GrpcLifecycleRoute) -> bool {
+        self.member_streams == MemberStreams::ClusterListener
+            && lifecycle
+                .admit_control_plane()
+                .is_some_and(|handler| handler.designee_standing() == DesigneeStanding::NotDesignee)
+    }
+
     /// Binds a stream to the member whose hold it names (ADR-0393 decisions
     /// 4 and 8, CPC-024). Without a control plane nothing is bound. On an
     /// application listener a stream naming a member's hold is refused as
@@ -598,6 +619,7 @@ fn refusal(error: ReplicationFailure) -> v1::StreamChangelogResponse {
         ReplicationFailure::AuthorizationDenied => R::AuthorizationDenied,
         ReplicationFailure::Unavailable => R::Unavailable,
         ReplicationFailure::NotMember => R::NotMember,
+        ReplicationFailure::NotDesignee => R::NotDesignee,
         ReplicationFailure::Source(source) => match source {
             S::ForeignLineage => R::ForeignLineage,
             S::StaleEpoch => R::StaleEpoch,

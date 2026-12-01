@@ -76,6 +76,23 @@ pub trait ControlPlaneRpcHandler: Send + Sync {
         hold: Option<[u8; 16]>,
         peer: Option<&VerifiedPeerCertificate>,
     ) -> MemberStreamBinding;
+
+    /// Whether this node is the designated primary its plane applied
+    /// (ADR-0414 Amendment 3). A member that is not answers a bound stream
+    /// on its cluster listener as `NOT_DESIGNEE`.
+    fn designee_standing(&self) -> DesigneeStanding;
+}
+
+/// Where this node stands against its plane's applied designation (ADR-0414
+/// Amendment 3).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DesigneeStanding {
+    /// The plane has applied no designation yet.
+    NoDesignation,
+    /// The applied designation names this node.
+    Designee,
+    /// The applied designation names another member.
+    NotDesignee,
 }
 
 /// How a replication stream that names a hold stands against the applied

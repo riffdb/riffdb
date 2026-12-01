@@ -7809,6 +7809,9 @@ impl DaemonError {
             Self::Replication(riffdb_service::ReplicationFailure::NotMember) => {
                 "replication_not_member"
             }
+            Self::Replication(riffdb_service::ReplicationFailure::NotDesignee) => {
+                "replication_not_designee"
+            }
             Self::Config(_) => "config",
             Self::Runtime(_) => "runtime",
             Self::ProcessClock(_) => "process_clock",

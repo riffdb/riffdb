@@ -8,10 +8,7 @@ Without one, every `riffdb cluster` command answers
 > **Release limit.** A follower that holds a store and must cross a `Fork`
 > designation is not yet re-attached across it automatically, so after a
 > failover a quorum policy may release no write until such a follower is
-> rebuilt. A join file that names a member which is no longer the designated
-> primary is not yet refused: the joiner retries until that member serves,
-> so regenerate the file with `cluster status --join-file` after a
-> failover or switchover.
+> rebuilt.
 
 A control plane's voters, learners and replication policy change only
 through `riffdb cluster`. The commands call two administration RPCs,
@@ -122,6 +119,7 @@ the store governs. The node refuses to start, changing nothing, when:
 | A join marker exists without its control store | `control_plane_join_marker_without_store` |
 | A control store records no membership | `control_store_without_membership` |
 | The designated member refuses the file's history incarnation as `FOREIGN_LINEAGE` on the first bootstrap | `control_plane_join_file_stale` |
+| The member the file designates answers `NOT_DESIGNEE` on the first bootstrap: it is no longer the designated primary | `control_plane_join_file_stale` |
 
 A stale file's refusal keeps the control store and join marker its start
 wrote; regenerate the file with `cluster status --join-file`, set

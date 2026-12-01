@@ -151,6 +151,11 @@ pub enum ReplicationFailure {
     /// is on the cluster listener and names no member's hold (ADR-0393
     /// decision 8, CPC-024).
     NotMember,
+    /// Under a control plane, the member answering a bound stream on its
+    /// cluster listener is not the designated primary its plane applied
+    /// (ADR-0414 Amendment 3). A member with a store re-reads its applied
+    /// designation; a joiner's first bootstrap refuses start.
+    NotDesignee,
     /// Exact source negotiation or history refusal.
     Source(ReplicationStreamErrorV3),
 }

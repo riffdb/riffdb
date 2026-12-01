@@ -1356,12 +1356,15 @@ fn storage(error: StorageError) -> Failure {
 /// Whether a stream failure is retried. `NotMember` is: a learner's hold is
 /// a member's only once the primary applies the entry recording it (CPC-024),
 /// and a source whose applied membership no longer records this node keeps
-/// refusing it, which a retry cannot change.
+/// refusing it, which a retry cannot change. `NotDesignee` is: the next open
+/// re-reads the applied designation and streams from the member it names
+/// (ADR-0414 Amendment 3 decision 3).
 fn transient(error: Failure) -> bool {
     matches!(
         error,
         Failure::Unavailable
             | Failure::NotMember
+            | Failure::NotDesignee
             | Failure::Source(riffdb_service::ReplicationStreamErrorV3::Unavailable)
     )
 }

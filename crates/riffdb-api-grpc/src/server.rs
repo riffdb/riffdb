@@ -80,8 +80,8 @@ pub use replication::ReplicationResponseStream;
 #[path = "control_plane.rs"]
 mod control_plane;
 pub use control_plane::{
-    ControlPlaneRpcHandler, ControlPlaneServiceServer, MemberStreamBinding, MemberStreamGuard,
-    VerifiedPeerCertificate,
+    ControlPlaneRpcHandler, ControlPlaneServiceServer, DesigneeStanding, MemberStreamBinding,
+    MemberStreamGuard, VerifiedPeerCertificate,
 };
 #[cfg(feature = "client")]
 pub use control_plane::{ControlPlaneWireClient, ControlPlaneWireError};
@@ -2428,7 +2428,12 @@ impl GrpcApplication {
                 // Admit, then authenticate, before the strict decoder reads the
                 // body. Admission is a pure check; the handler admits again.
                 let lifecycle = self.select_lifecycle(&metadata)?;
-                if lifecycle.admit_replication().is_none() {
+                // A member that is not the designee is admitted only to
+                // answer `NOT_DESIGNEE` once the stream binds (ADR-0414
+                // Amendment 3).
+                if lifecycle.admit_replication().is_none()
+                    && !self.answers_not_designee(lifecycle.as_ref())
+                {
                     return Err(service_not_ready());
                 }
                 let security = lifecycle.security_context().ok_or_else(service_not_ready)?;

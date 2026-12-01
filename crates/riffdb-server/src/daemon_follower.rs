@@ -212,22 +212,31 @@ async fn start_inner(
                 jobs.drain()
                     .await
                     .map_err(|error| DaemonError::Replication(storage(error)))?;
-                if !matches!(
-                    error,
+                // A member with a store that is told its source is not the
+                // designee re-reads its applied designation at the next open
+                // (ADR-0414 Amendment 3 decision 3); a first bootstrap from
+                // the join file's designee is refused as stale (decision 2).
+                let retried = match &error {
                     DaemonError::Replication(
                         ReplicationFailure::Unavailable
-                            | ReplicationFailure::NotMember
-                            | ReplicationFailure::Source(
-                                riffdb_service::ReplicationStreamErrorV3::Unavailable
-                            )
-                    )
-                ) {
+                        | ReplicationFailure::NotMember
+                        | ReplicationFailure::Source(
+                            riffdb_service::ReplicationStreamErrorV3::Unavailable,
+                        ),
+                    ) => true,
+                    DaemonError::Replication(ReplicationFailure::NotDesignee) => !first_bootstrap,
+                    _ => false,
+                };
+                if !retried {
                     if first_bootstrap
                         && matches!(
                             error,
-                            DaemonError::Replication(ReplicationFailure::Source(
-                                riffdb_service::ReplicationStreamErrorV3::ForeignLineage
-                            ))
+                            DaemonError::Replication(
+                                ReplicationFailure::NotDesignee
+                                    | ReplicationFailure::Source(
+                                        riffdb_service::ReplicationStreamErrorV3::ForeignLineage
+                                    )
+                            )
                         )
                     {
                         return Err(DaemonError::Config(ServerConfigError::ControlPlaneJoin(

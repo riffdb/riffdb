@@ -35,8 +35,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use riffdb_api_grpc::{
-    ControlPlaneRpcHandler, ControlPlaneWireClient, ControlPlaneWireError, MemberStreamBinding,
-    MemberStreamGuard, VerifiedPeerCertificate,
+    ControlPlaneRpcHandler, ControlPlaneWireClient, ControlPlaneWireError, DesigneeStanding,
+    MemberStreamBinding, MemberStreamGuard, VerifiedPeerCertificate,
 };
 use riffdb_auth::AuthenticatedPrincipal;
 use riffdb_commit::{
@@ -1785,6 +1785,16 @@ impl ControlPlaneRpcHandler for ControlPlaneEndpoint {
             MemberStreamBinding::Bound(Arc::new(stream))
         } else {
             MemberStreamBinding::NotMember
+        }
+    }
+
+    fn designee_standing(&self) -> DesigneeStanding {
+        match self.plane.applied().designation {
+            None => DesigneeStanding::NoDesignation,
+            Some(designation) if designation.node_id == self.plane.node_id() => {
+                DesigneeStanding::Designee
+            }
+            Some(_) => DesigneeStanding::NotDesignee,
         }
     }
 

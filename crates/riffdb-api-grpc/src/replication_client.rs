@@ -299,6 +299,7 @@ fn refusal(code: i32) -> Failure {
     let error = match R::try_from(code) {
         Ok(R::AuthorizationDenied) => return Failure::AuthorizationDenied,
         Ok(R::NotMember) => return Failure::NotMember,
+        Ok(R::NotDesignee) => return Failure::NotDesignee,
         Ok(R::ForeignLineage) => E::ForeignLineage,
         Ok(R::StaleEpoch) => E::StaleEpoch,
         Ok(R::HistoryPruned) => E::HistoryPruned,

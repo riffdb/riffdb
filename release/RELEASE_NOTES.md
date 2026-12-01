@@ -907,6 +907,17 @@ are not part of the `v0.2.5` artifacts.
   primary the plane applies. A file whose incarnation the designee refuses
   as `FOREIGN_LINEAGE` refuses start as `RDB-CONFIG-0001`
   (`control_plane_join_file_stale`) with the remedy to regenerate it.
+- **A member that is not the designee says so (`ADR-0414` Amendment 3).**
+  A control-plane member that is not the applied designated primary answers
+  a member `ReplicationService/StreamChangelog` on its cluster listener, after
+  binding the stream to the member, with the new
+  `REPLICATION_REFUSAL_NOT_DESIGNEE` (12); a node still starting, or one whose
+  plane has applied no designation, still answers `UNAVAILABLE`. A joiner
+  whose file names a former designee now refuses start as
+  `control_plane_join_file_stale` instead of retrying forever, and a member
+  with a store re-reads its applied designation and streams from the member
+  it names. Clients that do not know the value treat it as an unknown
+  refusal, which fails closed.
 - **Replication before the first deployment.** A primary that awaits its
   first contract deployment now serves `ReplicationService/StreamChangelog`,
   as it already served follower registration. It used to refuse every stream
