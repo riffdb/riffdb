@@ -1,0 +1,220 @@
+//! A follower's report of a replication source that keeps refusing it
+//! (`RDB-LOG-0309`, its recovery `RDB-LOG-0310`).
+//!
+//! Every retried refusal starts, or continues, one refusal period. Once it
+//! has lasted [`STALL_PERIOD`] the follower writes one warning naming the
+//! typed refusal, repeated at most once per [`REPEAT_INTERVAL`] for each
+//! reason while the refusals last, and the caller degrades its replication
+//! health. The first accepted attempt after a reported stall writes one
+//! recovery record. A refusal shorter than the period writes nothing.
+//!
+//! The records carry only the closed reason and durations: no endpoint,
+//! address, credential, hold or lineage.
+
+use riffdb_service::{ReplicationFailure, ReplicationStreamErrorV3};
+use tokio::time::{Duration, Instant};
+
+/// How long a refusal lasts before it is reported. Twenty seconds outlasts
+/// the planned interruptions a healthy follower rides through without an
+/// operator (a source restart's reopen, a promotion or switchover, the
+/// 3 s cutover park ceiling), so they stay silent, while a source that
+/// cannot serve the follower at all is named well inside a minute. The
+/// worker's doubling backoff reaches 16 s at its seventh retry, so the
+/// warning follows the first refused attempt at or past 20 s: at most about
+/// 32 s after the refusals began.
+pub(crate) const STALL_PERIOD: Duration = Duration::from_secs(20);
+
+/// The least interval between two warnings for the same reason.
+pub(crate) const REPEAT_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Why the source refused the follower: one value per typed refusal of the
+/// replication protocol (`ReplicationRefusal`) and one for the transport.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SourceRefusalReason {
+    /// No typed refusal: the connection failed, timed out or the transport
+    /// answered without serving the stream.
+    TransportUnavailable,
+    AuthorizationDenied,
+    Unavailable,
+    ForeignLineage,
+    StaleEpoch,
+    HistoryPruned,
+    UnsupportedFormat,
+    UnsupportedCatalog,
+    UnsupportedBounds,
+    InvalidPosition,
+    CorruptHistory,
+}
+
+/// Distinct reasons, the size of the per-reason repeat table.
+const REASONS: usize = 11;
+
+impl SourceRefusalReason {
+    /// The reason of `failure`. Exhaustive over both closed enums, so a new
+    /// refusal must be given a reason before it compiles.
+    pub(crate) const fn of(failure: ReplicationFailure) -> Self {
+        match failure {
+            ReplicationFailure::AuthorizationDenied => Self::AuthorizationDenied,
+            ReplicationFailure::Unavailable => Self::TransportUnavailable,
+            ReplicationFailure::Source(source) => match source {
+                ReplicationStreamErrorV3::ForeignLineage => Self::ForeignLineage,
+                ReplicationStreamErrorV3::StaleEpoch => Self::StaleEpoch,
+                ReplicationStreamErrorV3::HistoryPruned => Self::HistoryPruned,
+                ReplicationStreamErrorV3::UnsupportedFormat => Self::UnsupportedFormat,
+                ReplicationStreamErrorV3::UnsupportedCatalog => Self::UnsupportedCatalog,
+                ReplicationStreamErrorV3::UnsupportedBounds => Self::UnsupportedBounds,
+                ReplicationStreamErrorV3::InvalidPosition => Self::InvalidPosition,
+                ReplicationStreamErrorV3::CorruptHistory => Self::CorruptHistory,
+                ReplicationStreamErrorV3::Unavailable => Self::Unavailable,
+            },
+        }
+    }
+
+    /// The record's `reason`: the refusal's protocol name in snake case.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::TransportUnavailable => "transport_unavailable",
+            Self::AuthorizationDenied => "authorization_denied",
+            Self::Unavailable => "unavailable",
+            Self::ForeignLineage => "foreign_lineage",
+            Self::StaleEpoch => "stale_epoch",
+            Self::HistoryPruned => "history_pruned",
+            Self::UnsupportedFormat => "unsupported_format",
+            Self::UnsupportedCatalog => "unsupported_catalog",
+            Self::UnsupportedBounds => "unsupported_bounds",
+            Self::InvalidPosition => "invalid_position",
+            Self::CorruptHistory => "corrupt_history",
+        }
+    }
+
+    /// The record's `fix`: the operator's next check, by reason.
+    pub(crate) const fn fix(self) -> &'static str {
+        match self {
+            Self::TransportUnavailable => {
+                "check_that_the_source_runs_and_its_endpoint_and_trust_root_are_reachable"
+            }
+            Self::AuthorizationDenied => {
+                "grant_the_follower_credential_replicate_changelog_on_the_source"
+            }
+            Self::Unavailable => {
+                "check_that_the_source_has_a_deployed_contract_and_serves_replication"
+            }
+            Self::StaleEpoch => {
+                "check_that_the_source_is_the_current_designated_primary_and_reachable"
+            }
+            Self::ForeignLineage | Self::HistoryPruned | Self::InvalidPosition => {
+                "check_the_follower_source_configuration_or_bootstrap_the_follower_again"
+            }
+            Self::UnsupportedFormat | Self::UnsupportedCatalog | Self::UnsupportedBounds => {
+                "run_the_same_release_on_the_follower_and_its_source"
+            }
+            Self::CorruptHistory => "inspect_the_source_and_bootstrap_the_follower_again",
+        }
+    }
+
+    const fn index(self) -> usize {
+        match self {
+            Self::TransportUnavailable => 0,
+            Self::AuthorizationDenied => 1,
+            Self::Unavailable => 2,
+            Self::ForeignLineage => 3,
+            Self::StaleEpoch => 4,
+            Self::HistoryPruned => 5,
+            Self::UnsupportedFormat => 6,
+            Self::UnsupportedCatalog => 7,
+            Self::UnsupportedBounds => 8,
+            Self::InvalidPosition => 9,
+            Self::CorruptHistory => 10,
+        }
+    }
+}
+
+/// One follower's refusal period and its rate-limited reports.
+#[derive(Debug)]
+pub(crate) struct SourceRefusalMonitor {
+    period: Duration,
+    /// The start of the current refusal period, if one is open.
+    since: Option<Instant>,
+    /// The reason last reported in this period, once one was.
+    reported: Option<SourceRefusalReason>,
+    /// When each reason was last reported, across periods.
+    warned: [Option<Instant>; REASONS],
+}
+
+impl SourceRefusalMonitor {
+    pub(crate) fn new() -> Self {
+        Self::with_period(configured_period())
+    }
+
+    pub(crate) const fn with_period(period: Duration) -> Self {
+        Self {
+            period,
+            since: None,
+            reported: None,
+            warned: [None; REASONS],
+        }
+    }
+
+    /// Records a refused attempt that will be retried. Answers whether the
+    /// refusal has lasted the stall period, so the follower's replication
+    /// health is degraded; writes `RDB-LOG-0309` when it is due.
+    pub(crate) fn refused(&mut self, failure: ReplicationFailure) -> bool {
+        let now = Instant::now();
+        let since = *self.since.get_or_insert(now);
+        let lasted = now.saturating_duration_since(since);
+        if lasted < self.period {
+            return false;
+        }
+        let reason = SourceRefusalReason::of(failure);
+        let slot = &mut self.warned[reason.index()];
+        if slot.is_none_or(|last| now.saturating_duration_since(last) >= REPEAT_INTERVAL) {
+            *slot = Some(now);
+            self.reported = Some(reason);
+            crate::operational_logging::emit(
+                crate::operational_logging::OperationalEvent::FollowerSourceRefusing {
+                    reason,
+                    refusing_for: lasted,
+                },
+            );
+        }
+        true
+    }
+
+    /// Records an accepted attempt: ends the refusal period, and writes
+    /// `RDB-LOG-0310` once if its refusal was reported.
+    pub(crate) fn accepted(&mut self) {
+        let Some(since) = self.since.take() else {
+            return;
+        };
+        if let Some(reason) = self.reported.take() {
+            crate::operational_logging::emit(
+                crate::operational_logging::OperationalEvent::FollowerSourceAccepted {
+                    reason,
+                    refused_for: Instant::now().saturating_duration_since(since),
+                },
+            );
+        }
+    }
+
+    /// Whether a refusal period is open and has been reported.
+    #[cfg(test)]
+    pub(crate) const fn stall_reported(&self) -> bool {
+        self.reported.is_some()
+    }
+}
+
+/// [`STALL_PERIOD`], or a test daemon's `RIFFDB_TEST_FOLLOWER_REFUSAL_STALL_MS`.
+fn configured_period() -> Duration {
+    #[cfg(feature = "test-fixtures")]
+    if let Some(milliseconds) = std::env::var("RIFFDB_TEST_FOLLOWER_REFUSAL_STALL_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        return Duration::from_millis(milliseconds);
+    }
+    STALL_PERIOD
+}
+
+#[cfg(test)]
+#[path = "replication_follower_refusal_tests.rs"]
+mod tests;

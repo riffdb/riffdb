@@ -321,6 +321,38 @@ is not the current designated primary or cannot be reached; check the
 cluster's control-plane status and the follower's `[server.replication_source]`
 source.
 
+## A follower's source keeps refusing it
+
+A follower retries a source that refuses it for a passing reason (a source
+that cannot be reached, or one that answers it cannot serve replication yet)
+at the bounded replication backoff (250 ms doubling to 30 s; 100 ms doubling
+to 2 s before the follower's first bootstrap). Once the refusals have lasted
+20 seconds it reports them: `RDB-LOG-0309` (`replication`, warning, `"the
+replication source keeps refusing this follower; the follower keeps
+retrying"`) with attributes `reason`, `refusing_for_ms`, `retry` (`true`) and
+`fix`. The record repeats at most once a minute for each reason while the
+refusals last, and carries no endpoint, address or credential. A bootstrapped
+follower's `replication` health component reads `degraded` meanwhile (a
+follower serves nothing, health included, before its first bootstrap). The
+first attempt the source accepts logs one `RDB-LOG-0310` (`replication`,
+information, `"the replication source accepts this follower again"`, with
+`reason` and `refused_for_ms`) and clears the degradation. A shorter
+interruption, such as a source restart, logs neither.
+
+| `reason` | Meaning | Check |
+| --- | --- | --- |
+| `transport_unavailable` | The source could not be reached or did not answer. | That the source runs and its `[server.replication_source]` endpoint and trust root are reachable from the follower. |
+| `unavailable` | The source answered that it cannot serve replication yet, as before its first contract deploy. | That the source has a deployed contract and is ready. |
+
+`reason` takes one value for each typed refusal of the replication protocol
+(`authorization_denied`, `foreign_lineage`, `stale_epoch`, `history_pruned`,
+`unsupported_format`, `unsupported_catalog`, `unsupported_bounds`,
+`invalid_position`, `corrupt_history`) besides the two above. In this release
+only the two above are retried, so only they are reported; the others end the
+follower's stream as described in
+[follower administration](FOLLOWER-ADMINISTRATION.md). Being refused as
+behind an epoch step is reported separately, as `RDB-LOG-0308` above.
+
 ## A promoted primary reports a missing promotion receipt
 
 `RDB-LOG-0307` (`replication`, warning, `"the external receipt of this

@@ -301,7 +301,9 @@ fn refusal(code: i32) -> Failure {
         Ok(R::UnsupportedBounds) => E::UnsupportedBounds,
         Ok(R::InvalidPosition) => E::InvalidPosition,
         Ok(R::Unavailable) => E::Unavailable,
-        _ => E::CorruptHistory,
+        // Exhaustive: a new refusal must be decoded before this compiles.
+        // An unspecified or unknown one fails closed as corrupt history.
+        Ok(R::CorruptHistory | R::Unspecified) | Err(_) => E::CorruptHistory,
     };
     Failure::Source(error)
 }
@@ -314,6 +316,20 @@ fn transport_failure(status: tonic::Status) -> Failure {
         tonic::Code::Unauthenticated | tonic::Code::PermissionDenied => {
             Failure::AuthorizationDenied
         }
+        // The source itself answered that it cannot serve replication yet
+        // (its checked public error, as before its first deploy): the same
+        // retried refusal as an in-band UNAVAILABLE, so the follower can
+        // name it apart from a source it cannot reach.
+        tonic::Code::Unavailable if source_not_ready(&status) => {
+            Failure::Source(riffdb_errors::ReplicationStreamErrorV3::Unavailable)
+        }
         _ => unavailable(),
     }
+}
+
+/// Whether `status` carries the source's checked storage-unavailable
+/// public error rather than a transport failure.
+fn source_not_ready(status: &tonic::Status) -> bool {
+    riffdb_proto::decode_public_error(status.details())
+        .is_ok_and(|error| error.kind() == riffdb_errors::PublicErrorKind::StorageUnavailable)
 }

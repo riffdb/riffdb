@@ -150,6 +150,8 @@ async fn start_inner(
     // the stream's own audit, is retried at a bounded backoff until it serves
     // or the process is told to stop. Every other refusal ends the start.
     let mut retry = OPEN_RETRY_INITIAL;
+    // A refusal that lasts the stall period is reported (RDB-LOG-0309).
+    let mut refusals = crate::replication_follower_refusal::SourceRefusalMonitor::new();
     let mut receiver = loop {
         let root = database.replication_receiver_root();
         let repository =
@@ -178,7 +180,10 @@ async fn start_inner(
             opening.await.map(Some).map_err(DaemonError::Replication)
         };
         match opened {
-            Ok(Some(receiver)) => break receiver,
+            Ok(Some(receiver)) => {
+                refusals.accepted();
+                break receiver;
+            }
             Ok(None) => {
                 jobs.drain()
                     .await
@@ -199,6 +204,9 @@ async fn start_inner(
                     )
                 ) {
                     return Err(error);
+                }
+                if let DaemonError::Replication(failure) = error {
+                    refusals.refused(failure);
                 }
             }
         }

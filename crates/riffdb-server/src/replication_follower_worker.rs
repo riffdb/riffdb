@@ -118,6 +118,7 @@ async fn run(
     let initial_retry = INITIAL_RETRY;
     let mut retry = initial_retry;
     let mut refused_behind_a_step = 0_u32;
+    let mut refusals = crate::replication_follower_refusal::SourceRefusalMonitor::new();
     let outcome = loop {
         if stopped.requested() {
             break Ok(());
@@ -132,6 +133,7 @@ async fn run(
                 retry = initial_retry;
                 refused_behind_a_step = 0;
                 receiver.report_source_stall(false);
+                refusals.accepted();
                 continue;
             }
             Ok(None) => {
@@ -140,13 +142,20 @@ async fn run(
                 retry = initial_retry;
                 refused_behind_a_step = 0;
                 receiver.report_source_stall(false);
+                refusals.accepted();
                 // An end that owes an acknowledging reopen reopens now: the
                 // acknowledgement is bounded by 20 ms, not by retry pacing.
                 if receiver.has_pending_cutover() || receiver.take_prompt_reopen() {
                     continue;
                 }
             }
-            Err(error) if transient(error) && receiver.owner.is_some() => {}
+            // A refusal that lasts the stall period is reported (RDB-LOG-0309)
+            // and degrades replication health until the source accepts again.
+            Err(error) if transient(error) && receiver.owner.is_some() => {
+                if refusals.refused(error) {
+                    receiver.report_source_refusal();
+                }
+            }
             // Fenced by the control plane's vote: paused, not failed. The
             // store and its reads stay, so the member still reports its
             // durable frontier; it retries at the bounded backoff.

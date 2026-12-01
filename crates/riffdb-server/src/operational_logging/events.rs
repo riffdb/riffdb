@@ -132,6 +132,19 @@ pub(crate) enum OperationalEvent<'a> {
     FollowerBehindEpochStep {
         attempts: u32,
     },
+    /// A follower's source has refused it, for `reason`, for at least the
+    /// stall period. Repeated at most once a minute per reason while the
+    /// refusals last; the follower keeps retrying at its bounded backoff and
+    /// its replication health is degraded meanwhile.
+    FollowerSourceRefusing {
+        reason: crate::replication_follower_refusal::SourceRefusalReason,
+        refusing_for: std::time::Duration,
+    },
+    /// The source accepts the follower again after a reported refusal.
+    FollowerSourceAccepted {
+        reason: crate::replication_follower_refusal::SourceRefusalReason,
+        refused_for: std::time::Duration,
+    },
     Lifecycle(Lifecycle),
     ReloadUnavailable,
     ReloadRejected {
@@ -287,6 +300,18 @@ impl OperationalEvent<'_> {
                 "the replication source keeps refusing this follower as behind its epoch step; the follower keeps retrying",
                 Component::Replication,
                 Level::WARN,
+            ),
+            Self::FollowerSourceRefusing { .. } => (
+                "RDB-LOG-0309",
+                "the replication source keeps refusing this follower; the follower keeps retrying",
+                Component::Replication,
+                Level::WARN,
+            ),
+            Self::FollowerSourceAccepted { .. } => (
+                "RDB-LOG-0310",
+                "the replication source accepts this follower again",
+                Component::Replication,
+                Level::INFO,
             ),
             Self::RetentionRefused { .. } => (
                 "RDB-LOG-0302",
@@ -467,6 +492,22 @@ impl OperationalEvent<'_> {
             Self::FollowerBehindEpochStep { attempts } => {
                 json!({"reason": "source_refuses_follower_behind_epoch_step", "attempts": attempts, "retry": true, "fix": "check_that_the_source_is_the_current_designated_primary_and_reachable"})
             }
+            Self::FollowerSourceRefusing {
+                reason,
+                refusing_for,
+            } => json!({
+                "reason": reason.as_str(),
+                "refusing_for_ms": duration_ms(*refusing_for),
+                "retry": true,
+                "fix": reason.fix(),
+            }),
+            Self::FollowerSourceAccepted {
+                reason,
+                refused_for,
+            } => json!({
+                "reason": reason.as_str(),
+                "refused_for_ms": duration_ms(*refused_for),
+            }),
             Self::RetentionRefused { site, kind } => {
                 json!({"diagnostic": crate::retention_worker::format_retention_refusal(*site, *kind)})
             }
@@ -594,6 +635,11 @@ pub(crate) fn emit(event: OperationalEvent<'_>) {
         Level::DEBUG => record!(Level::DEBUG),
         Level::TRACE => record!(Level::TRACE),
     }
+}
+
+/// A bounded duration in whole milliseconds.
+fn duration_ms(duration: std::time::Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// The bounded attributes of a format refusal record: the operator-named

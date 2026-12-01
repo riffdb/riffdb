@@ -61,6 +61,10 @@ mod refused_start;
 mod request_id_reuse;
 #[path = "replication_follower/retire_gate.rs"]
 mod retire_gate;
+// Source refusal stall reporting, under the test-fixtures stall period.
+#[cfg(feature = "test-fixtures")]
+#[path = "replication_follower/source_refusal_stall.rs"]
+mod source_refusal_stall;
 #[path = "replication_follower/support.rs"]
 mod support;
 // Catalog V3 promotion layouts (ADR-0395).

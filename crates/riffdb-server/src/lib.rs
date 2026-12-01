@@ -85,6 +85,7 @@ mod read_adapters;
 mod real_storage_support;
 mod recovery_host;
 pub mod replication_bootstrap;
+mod replication_follower_refusal;
 pub mod replication_publication;
 mod replication_registration_worker;
 mod replication_role_state;

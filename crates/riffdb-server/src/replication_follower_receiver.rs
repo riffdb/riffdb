@@ -312,6 +312,13 @@ impl FollowerReceiver {
         }
     }
 
+    /// Degrades the replication health component for a source that keeps
+    /// refusing this follower for another reason; its event is the worker's
+    /// (RDB-LOG-0309). The next accepted attempt clears it.
+    pub(crate) fn report_source_refusal(&self) {
+        let _ = self.reads.set_source_stalled(true);
+    }
+
     /// Whether this receiver runs under a configured control plane.
     pub(crate) fn under_control_plane(&self) -> bool {
         self.vote.is_some()

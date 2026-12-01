@@ -162,6 +162,17 @@ riffdb --config ./operator.toml --output json follower status
 `acknowledged_frontier`, `registered_followers`, `application_lag_sequences`,
 and `administration_lag_sequences`).
 
+A follower whose source keeps refusing it keeps retrying. Once the refusals
+have lasted 20 seconds it logs `RDB-LOG-0309` (`replication`, warning) naming
+the refusal in `reason` (`transport_unavailable` for a source it cannot
+reach, `unavailable` for a source that cannot serve replication yet, as
+before its first contract deploy), and its `replication` health component
+reads `degraded` until the source accepts it again, when it logs one
+`RDB-LOG-0310`. A follower started before the primary's first deploy waits
+unready, reports the refusal, and bootstraps once the deploy is published.
+See [troubleshooting](TROUBLESHOOTING.md#a-followers-source-keeps-refusing-it)
+for every reason and its check.
+
 Storage scrub is primary-only. A follower runs no background scrub, so its
 `storage_scrub` health member stays `pending` for as long as it is a follower;
 that is not a fault. `riffdb storage scrub` and every other maintenance start
