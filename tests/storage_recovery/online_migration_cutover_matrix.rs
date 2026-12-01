@@ -383,6 +383,9 @@ mod quorum_proposal;
 #[path = "online_cutover_write_park.rs"]
 mod write_park;
 
+#[path = "follower_write_throughput.rs"]
+mod follower_write_throughput;
+
 static NEXT_REQ_SEQ: AtomicU64 = AtomicU64::new(100);
 
 fn next_request_id() -> Vec<u8> {
