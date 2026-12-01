@@ -399,4 +399,307 @@ mod an_independent_write_keeps_the_qualification_epoch {
             "an unknown() footprint moves the epoch"
         );
     }
+
+    /// Applies and commits one direct receipt of `mutations` at the tail.
+    fn prepared(
+        ports: &crate::RedbOperationalPorts,
+        attribution: ChangelogAttributionV3,
+        mutations: Vec<riffdb_storage_api::AuthoritativeMutationV3>,
+    ) {
+        let _lease = ports.shared.mutation_gate.acquire().unwrap();
+        let history = crate::changelog_v3_roots::read_checkpoint_roots(
+            &ports.shared.database.begin_read().unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        let receipt = riffdb_storage_api::AuthoritativeTransactionV3::new(
+            riffdb_storage_api::AuthoritativeTransactionBindingV3 {
+                database_id: history.lineage().database_id(),
+                history_incarnation: history.lineage().history_incarnation(),
+                predecessor: Some(history.tail().sequence()),
+                sequence: history.expected_allocator().allocate_one().unwrap().0,
+                predecessor_frontier: history.tail().frontier(),
+                covered_frontier: history.tail().frontier(),
+                prior_history_hash: history.tail().history_hash(),
+            },
+            attribution,
+            mutations,
+        )
+        .unwrap();
+        crate::changelog_v3_write::PreparedImmediateReceipt::apply(
+            &ports.shared.database,
+            crate::RedbCommitProfile::Hardened,
+            &receipt,
+        )
+        .unwrap()
+        .commit(&ports.shared)
+        .unwrap();
+    }
+
+    // req: REP-006, STO-030
+    #[test]
+    fn on_the_prepared_immediate_receipt() {
+        use riffdb_storage_api::{AuthoritativeMutationV3 as M, AuthoritativeNamespaceV1 as N};
+        let (_scope, ports, _) = crate::changelog_v3_control_tests::fixture();
+        let walk = qualified_walk(&ports);
+        let before = epoch(&ports);
+        let saga = ChangelogAttributionV3::ApplicationInstallationCampaign;
+        prepared(
+            &ports,
+            saga,
+            vec![
+                M::put(
+                    N::ApplicationInstallationCampaigns,
+                    b"saga",
+                    None,
+                    b"started",
+                )
+                .unwrap(),
+            ],
+        );
+        prepared(
+            &ports,
+            saga,
+            vec![
+                M::replace(
+                    N::ApplicationInstallationCampaigns,
+                    b"saga",
+                    b"started",
+                    b"transitioned",
+                )
+                .unwrap(),
+            ],
+        );
+        assert_eq!(epoch(&ports), before, "saga row writes keep the epoch");
+        assert!(walk.qualifies(epoch(&ports)));
+        prepared(
+            &ports,
+            saga,
+            vec![M::put(N::AuditByRequest, b"request", None, b"first").unwrap()],
+        );
+        assert_eq!(epoch(&ports), before, "a new audit-by-request row keeps it");
+        let mut moved = before;
+        // Every RetainedHistory namespace a receipt can carry: its first
+        // existing row is rewritten in place, byte for byte. A replacement is
+        // never one of continuation's appends, so each moves the epoch.
+        let mut carried = Vec::new();
+        for namespace in N::ALL {
+            if crate::source_continuation::source_dependence(namespace.into())
+                != crate::source_continuation::SourceDependence::RetainedHistory
+                || M::put(namespace, b"probe", None, b"row").is_err()
+                    && namespace.metadata_key().is_none()
+            {
+                continue;
+            }
+            let read = ports.shared.database.begin_read().unwrap();
+            let (key, value) = match namespace.metadata_key() {
+                Some(key) => {
+                    let meta = read.open_table(crate::layout::META).unwrap();
+                    let Some(value) = meta.get(key).unwrap() else {
+                        continue;
+                    };
+                    (key.as_bytes().to_vec(), value.value().to_vec())
+                }
+                None => {
+                    let table = redb::TableDefinition::<&[u8], &[u8]>::new(
+                        riffdb_storage_api::AuthoritativeNamespaceV3::from(namespace).table(),
+                    );
+                    let table = read.open_table(table).unwrap();
+                    let Some(row) = redb::ReadableTable::first(&table).unwrap() else {
+                        continue;
+                    };
+                    (row.0.value().to_vec(), row.1.value().to_vec())
+                }
+            };
+            drop(read);
+            let Ok(mutation) = M::replace(namespace, &key, &value, &value) else {
+                continue;
+            };
+            prepared(&ports, saga, vec![mutation]);
+            let now = epoch(&ports);
+            assert!(now > moved, "a {namespace:?} write moves the epoch");
+            moved = now;
+            carried.push(namespace);
+        }
+        assert!(
+            carried.contains(&N::AuditByRequest) && carried.contains(&N::Audit),
+            "{carried:?}"
+        );
+        assert!(!walk.qualifies(moved));
+        let _lease = ports.shared.mutation_gate.acquire().unwrap();
+        let raw = ports.shared.database.begin_write().unwrap();
+        raw.open_table(crate::layout::APPLICATION_INSTALLATION_CAMPAIGNS)
+            .unwrap()
+            .insert(b"saga".as_slice(), b"raw".as_slice())
+            .unwrap();
+        ports.shared.commit_durable(raw).unwrap();
+        assert!(epoch(&ports) > moved, "an unknown() footprint moves it");
+    }
+
+    /// The database the saga store's fixture is initialized as.
+    fn saga_database() -> riffdb_types::DatabaseId {
+        riffdb_types::DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x5a; 10])
+            .unwrap()
+    }
+
+    /// One saga instance of [`saga_database`], in the store's row layout
+    /// (`ADR-0381` decision 1).
+    fn saga_instance(seed: u8) -> riffdb_types::StoredSagaInstanceV2 {
+        use riffdb_types::*;
+        let mut id = [seed; 16];
+        id[6] = 0x70 | (seed & 0x0f);
+        id[8] = 0x80 | (seed & 0x3f);
+        let lineage = ContractLineage::new("OrderDesk").unwrap();
+        let delegated =
+            format_saga_delegated_actor_id(&lineage, "PlaceOrder", "CheckoutService").unwrap();
+        let now = Timestamp::new(1_700_000_000, 0).unwrap();
+        let authority = SagaRetainedAuthorityV1::new(
+            CapabilityId::from_bytes(id).unwrap(),
+            std::num::NonZeroU64::MIN,
+            ActorId::new("user:alice").unwrap(),
+            ActorKind::Human,
+            Audience::new("riffdb:OrderDesk").unwrap(),
+            TenantScope::Global,
+            now,
+        );
+        let row = StoredSagaInstanceV2::new(
+            SagaId::from_bytes(id).unwrap(),
+            saga_database(),
+            Environment::new("prod").unwrap(),
+            TenantScope::Global,
+            lineage,
+            ContractVersion::new(1).unwrap(),
+            ContractBundleHash::from_bytes([0x11; 32]),
+            PlanHash::from_bytes([0x22; 32]),
+            "PlaceOrder",
+            "CheckoutService",
+            delegated,
+            u64::from(seed),
+            IdempotencyKey::new(format!("order-{seed}")).unwrap(),
+            authority,
+            SagaRevision::first(),
+            SagaFencingToken::first(),
+            SagaLifecycleStatusV1::RunningForward,
+            0,
+            false,
+            0,
+            now,
+            None,
+            vec![seed],
+            None,
+            Vec::new(),
+            None,
+            None,
+            now,
+            now,
+        )
+        .unwrap();
+        let mut parts = row.to_parts();
+        parts.row_format = SagaRowFormatV1::V2;
+        parts.build().unwrap()
+    }
+
+    /// Admits a saga and claims it, a transition, through the saga store.
+    fn admit_and_claim(ports: &crate::RedbOperationalPorts, seed: u8) {
+        use riffdb_storage_api::{SagaAdmissionStorageOutcomeV1, SagaCoordinationRepository};
+        let saga = saga_instance(seed);
+        assert!(matches!(
+            ports.admit_or_get_saga(&saga).unwrap(),
+            SagaAdmissionStorageOutcomeV1::Admitted(_)
+        ));
+        let now = riffdb_types::Timestamp::new(1_700_000_005, 0).unwrap();
+        let expires = riffdb_types::Timestamp::new(1_700_000_035, 0).unwrap();
+        let claimed = ports
+            .claim_due_sagas([0xaa; 16], now, expires, 1, u64::from(seed))
+            .unwrap();
+        assert_eq!(claimed.len(), 1);
+    }
+
+    /// The saga store on a production-durability (Standard) store journals
+    /// its rows through the maintenance writer, and the journal checkpoint
+    /// later materializes them: neither moves the epoch for a saga row. The
+    /// writer refuses a replaced audit row before durability, and an
+    /// `unknown()` footprint still moves the epoch.
+    // req: REP-006, STO-030
+    #[test]
+    fn on_the_journaled_maintenance_writer_and_its_checkpoint_materialization() {
+        // The store a daemon's first start creates, as the saga store's own
+        // tests open it.
+        let scope = crate::test_path::ScopedDirectory::new("independent-saga-journal");
+        let mut store = crate::RedbStore::open(scope.join("db.redb")).unwrap();
+        store.initialize_database(saga_database()).unwrap();
+        let ports = crate::store::RedbDormantPorts {
+            shared: store.shared,
+        }
+        .into_operational_after_catalog_validation()
+        .unwrap();
+        assert!(ports.standard_writer_journal_enabled());
+        let walk = qualified_walk(&ports);
+        let before = epoch(&ports);
+        let materialized = ports.shared.capture_checkpoint_root().unwrap().identity();
+        admit_and_claim(&ports, 2);
+        admit_and_claim(&ports, 3);
+        assert!(
+            ports.shared.journal_suffix_activity().unwrap().1 > 0,
+            "the saga rows ride the journal"
+        );
+        assert_eq!(
+            epoch(&ports),
+            before,
+            "journaled saga row writes keep the epoch"
+        );
+        {
+            let _lease = ports.shared.mutation_gate.acquire().unwrap();
+            ports
+                .shared
+                .checkpoint_published_journal_suffix_for_barrier()
+                .unwrap();
+        }
+        assert_ne!(
+            ports.shared.capture_checkpoint_root().unwrap().identity(),
+            materialized,
+            "the checkpoint materialized the journaled saga rows"
+        );
+        assert_eq!(
+            epoch(&ports),
+            before,
+            "materializing saga rows keeps the epoch"
+        );
+        assert!(walk.qualifies(epoch(&ports)));
+
+        // Retained history through the same journaled writer: the store's
+        // first audit row replaced by another canonical audit of its
+        // sequence, below the administration frontier, is never
+        // continuation's append. This closed writer refuses it before it is
+        // durable, so it can neither keep nor move the epoch.
+        let (key, _) = ports
+            .begin_composite_read()
+            .unwrap()
+            .read_range_to(crate::journal::JournalTable::Audit, &[], None, 1)
+            .unwrap()
+            .pop()
+            .expect("the catalog origin's audit row");
+        let sequence = crate::keys::decode_audit_key(&key).unwrap();
+        let access = ports.begin_deferred_service_audit_write().unwrap();
+        access
+            .put_command_value(
+                crate::journal::JournalTable::Audit,
+                key.to_vec(),
+                crate::test_audit::canonical_denied_service_audit(sequence),
+            )
+            .unwrap();
+        assert!(
+            access.commit().is_err(),
+            "the journaled writer refuses a retained-history replacement"
+        );
+        let moved = epoch(&ports);
+        let _lease = ports.shared.mutation_gate.acquire().unwrap();
+        let raw = ports.shared.database.begin_write().unwrap();
+        raw.open_table(crate::layout::APPLICATION_INSTALLATION_CAMPAIGNS)
+            .unwrap()
+            .insert(b"saga".as_slice(), b"raw".as_slice())
+            .unwrap();
+        ports.shared.commit_durable(raw).unwrap();
+        assert!(epoch(&ports) > moved, "an unknown() footprint moves it");
+    }
 }

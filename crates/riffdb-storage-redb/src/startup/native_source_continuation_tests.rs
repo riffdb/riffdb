@@ -470,3 +470,80 @@ fn eligible_native_extent_retries_after_global_barrier_release_without_scanning_
         );
     }
 }
+
+/// `ADR-0416` Amendment 1 on the group-commit journal: journaled application
+/// command groups, sealed from a deferred command epoch, write only
+/// `Independent` namespaces plus the audit appends continuation validates,
+/// so they keep the qualification epoch and a completed validation. Saga
+/// rows never ride this frame; the saga store journals them through the
+/// maintenance writer, whose test is beside the captured paths. An
+/// `unknown()` footprint still moves the epoch.
+// req: REP-006, STO-030
+#[test]
+fn an_independent_write_keeps_the_qualification_epoch_on_the_group_commit_journal() {
+    use std::sync::atomic::Ordering;
+    let directory = crate::test_path::ScopedDirectory::new("independent-group-commit");
+    let mut store = RedbStore::open_with_commit_profile(
+        directory.join("db.redb"),
+        crate::RedbCommitProfile::Standard,
+    )
+    .unwrap();
+    store
+        .initialize_database(
+            riffdb_types::DatabaseId::from_unix_milliseconds_and_random(
+                1_700_000_000_000,
+                [0x6c; 10],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let mut ports = crate::store::RedbDormantPorts {
+        shared: store.shared,
+    }
+    .into_operational_after_catalog_validation()
+    .unwrap();
+    super::native_source_command_fixture::activate(&mut ports).unwrap();
+    let epoch = |ports: &crate::RedbOperationalPorts| {
+        ports
+            .shared
+            .source_continuation_epoch
+            .load(Ordering::Acquire)
+    };
+    let walk = {
+        let _lease = ports.shared.mutation_gate.acquire().unwrap();
+        let mut walk = crate::changelog_v3_retained_validation::RetainedHistoryValidation::new(
+            ports.shared.capture_checkpoint_root().unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        walk.bind_qualification(epoch(&ports));
+        walk
+    };
+    let before = epoch(&ports);
+    let frames = ports.shared.journal_suffix_activity().unwrap().1;
+    for ordinal in 1..=3 {
+        super::native_source_command_fixture::append_journaled(&ports, ordinal).unwrap();
+    }
+    assert!(
+        ports.shared.journal_suffix_activity().unwrap().1 > frames,
+        "the commands rode the group-commit journal"
+    );
+    assert_eq!(
+        epoch(&ports),
+        before,
+        "journaled command groups keep the epoch"
+    );
+    assert!(walk.qualifies(epoch(&ports)));
+    let _lease = ports.shared.mutation_gate.acquire().unwrap();
+    let raw = ports.shared.database.begin_write().unwrap();
+    raw.open_table(crate::layout::APPLICATION_INSTALLATION_CAMPAIGNS)
+        .unwrap()
+        .insert(b"saga".as_slice(), b"raw".as_slice())
+        .unwrap();
+    ports.shared.commit_durable(raw).unwrap();
+    assert!(
+        epoch(&ports) > before,
+        "an unknown() footprint moves the epoch"
+    );
+    assert!(!walk.qualifies(epoch(&ports)));
+}
