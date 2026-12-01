@@ -97,7 +97,7 @@ superseded by `SPEC.md`.
   successor.
 - `CQA-009` (WP-958; `scripts/check-cutover-write-park-evidence`): The
   readiness lag bounds, the swap budget and the resulting proposal deadline
-  MUST be the values measured on both bench profiles and recorded with their
+  MUST be the values measured on the C3D bench profile and recorded with their
   evidence in ADR-0380 before the owning package closes.
 - `CQA-010` (WP-959; `a_follower_killed_at_each_prepare_edge_keeps_its_stage_and_converges`):
   A follower killed before the marker, after the marker, after the held notice
