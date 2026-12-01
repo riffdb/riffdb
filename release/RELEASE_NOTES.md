@@ -507,6 +507,17 @@ are not part of the `v0.2.5` artifacts.
   Started/Succeeded, with the refusal in replication telemetry, where it was
   Started/OutcomeUncertain. No wire, storage-format or
   configuration change. See `docs/operations/FOLLOWER-ADMINISTRATION.md`.
+- **A saga workload no longer makes follower acknowledgements repeat paced
+  validation (ADR-0416 Amendment 1).** Every saga transition on a
+  checkpointed write revoked the primary's completed validation of retained
+  history, so each following acknowledgement walked the history again with
+  paced rests: in a 60-second test with one saga every 500 ms, 95 to 109
+  acknowledgements yielded and the slowest was recorded after 28 to 35 s.
+  Each catalog namespace is now classified once as retained history or
+  independent of it, on every commit path; only a write to retained history
+  revokes the validation. The same test records every acknowledgement
+  within 300 ms with no repeated validation. No wire, storage-format or
+  configuration change. See `docs/operations/FOLLOWER-ADMINISTRATION.md`.
 - **A deployment-provisioned role credential carries the role's full grant.**
   `riffdb application deploy --provision-role`, `riffdb push
   --provision-role` and `application bind-dev-role` minted the role's unbound

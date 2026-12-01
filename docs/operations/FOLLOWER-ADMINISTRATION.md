@@ -279,7 +279,12 @@ quorum is back.
   position without writing, returns the stream, and applies the position as
   the stream's first acknowledgement while frames flow. Delivery never waits
   for an acknowledgement, so a follower keeps applying new writes while the
-  primary paces or retries one. An online-migration cutover report carried by
+  primary paces or retries one. A caught-up follower's acknowledgement stays
+  foreground: the primary keeps its completed validation of retained history
+  across application, saga and deployment writes, and repeats the paced
+  validation only after a write to retained history itself (the changelog,
+  follower holds, audit rows, or the lineage, catalog, registry or format
+  metadata it is read under). An online-migration cutover report carried by
   an open counts once that first acknowledgement is applied, and a report
   from an earlier open never replaces a later open's. The check before the
   stream refuses an absent or retired registration, a point behind an
