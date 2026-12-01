@@ -37520,9 +37520,9 @@ work_packages:
     - CTX-007
 - id: WP-958
   closure:
-    status: partial
+    status: done
     completed_at: '2026-11-30'
-    requirements_satisfied: [CQA-004, CQA-005, CQA-006, CQA-007, CQA-008]
+    requirements_satisfied: [CQA-004, CQA-005, CQA-006, CQA-007, CQA-008, CQA-009]
     requirements_partial:
     - id: CQA-003
       proven: >-
@@ -37536,32 +37536,6 @@ work_packages:
         of C from its marker on the held notice, so that no follower answers under the successor
         early (WP-959).
       owner: WP-959
-    - id: CQA-009
-      proven: >-
-        Measured locally and enforced in code. The ignored matrix test
-        write_park::measure_cutover_write_park_and_swap drives a real primary and follower
-        through 16 local-acknowledgement cutovers under a continuous Group-durability writer;
-        scripts/check-cutover-write-park-evidence --measure records the result in
-        release/evidence/wp-958/cutover-write-park.json (AMD Ryzen 9 7950X, 32 logical CPUs,
-        125 GiB, consumer NVMe, test profile). Measured: parked writes p50 700 ms, p99 and max
-        752 ms, none failed; swap (hold to release) p50 579 ms, max 627 ms; readiness lag at
-        most 126 sequences and 449,321 bytes. Bounds by the recorded rule (largest measured
-        value times 2, rounded up, never below 32 sequences or 8 MiB; the swap budget adds the
-        250 ms held-notice budget): READINESS_LAG_BOUND_SEQUENCES 256,
-        READINESS_LAG_BOUND_BYTES 8 MiB (the floor, new byte bound), PROPOSAL_SWAP_BUDGET
-        1,550 ms, proposal deadline 1,450 ms. The default --check, run by ci-all and
-        path-triggered from governance/tiers.yaml, re-derives the bounds from the committed
-        runs and refuses compiled constants that differ.
-      open: >-
-        The requirement asks for the values measured on both bench profiles and recorded with
-        their evidence in ADR-0380. The bench N1 and E2 profiles are listed as pending in the
-        evidence file, and ADR-0380 does not yet carry the values: recording them is an edit to
-        accepted guarantee text that needs human acceptance (the proposed amendment text is in
-        the WP-958 report). When the bench profiles are added, the rule re-derives the bounds
-        across all profiles and the check forces the constants to follow.
-      owner: >-
-        WP-958, which stays partial until the coordinator runs the bench N1 and E2
-        measurements and a human accepts the ADR-0380 record
     - id: MIG-022
       proven: >-
         Every live online cutover on a primary runs through Proposed and Activating with the
@@ -37596,14 +37570,13 @@ work_packages:
       owner: WP-959, WP-960
     - id: REP-004
       proven: >-
-        Readiness is a sequence lag bound, never wall-clock time.
+        Readiness is a sequence and byte lag bound, never wall-clock time, with the values
+        measured under CQA-009 on the workstation and the C3D bench profile and recorded in
+        ADR-0380 Amendment 2: 400 transactions and 8 MiB.
       open: >-
-        The bench-profile measurement of the bound (CQA-009); the workstation value is 256
-        sequences and 8 MiB.
-      owner: >-
-        WP-958. Its readiness clause, a sequence and byte lag bound and never
-        wall-clock time, is this package's own and proven here; only the
-        bench-measured value is open, and that is CQA-009's open part
+        Nothing for this package's readiness clause; the requirement's other clauses belong to
+        their own packages.
+      owner: none for WP-958
     - id: REP-005
       proven: >-
         A promoted primary restarted in Proposed withdraws and completes, and one restarted in
@@ -37685,7 +37658,27 @@ work_packages:
       recorded as audit_intent_drain in release/evidence/wp-958/cutover-write-park.json,
       which scripts/check-cutover-write-park-evidence now validates.
       RedbProposalAuditLog::append pushes into the in-memory sidecar in place (no copy) and
-      poisons the log on a failed frame.
+      poisons the log on a failed frame. CQA-009 closed: the C3D bench profile (8 vCPU AMD
+      EPYC 9B14, 31 GiB, GCP pd-balanced, release build, Group durability, one continuous
+      writer, 16 runs) is in release/evidence/wp-958/cutover-write-park.json beside the
+      workstation runs: parked writes at most 206.9 ms with none failed, swap at most
+      125.6 ms, readiness lag at most 195 transactions and 701,240 bytes, a 4,096-intent
+      audit drain at most 126.9 ms. The rule re-derives READINESS_LAG_BOUND_SEQUENCES 400
+      (from C3D's 195), the 8 MiB byte floor, PROPOSAL_SWAP_BUDGET 1,550 ms (from the
+      workstation's 626.6 ms swap) and the 1,450 ms deadline; ADR-0380 Amendment 2, accepted
+      2026-11-30, records them, and scripts/check-cutover-write-park-evidence --check passes
+      (it now measures with --release and validates audit_intent_drain per profile).
+      Rebased onto main at WP-1005 (ADR-0413, bidirectional StreamChangelog). The cutover
+      reports ride on the open request (fields 15 to 18 of the first
+      ReplicationStreamRequest); the held notice and protocol revision on the responses. The
+      online_migration_cutover_matrix target passes 51 with the measurement ignored after the
+      rebase, and replication_control_plane passes 28. replication_follower passes 69 of 70;
+      the failure is listed under hazards.
+      Start-up withdrawal on a promoted primary: RED
+      (promotion_mid_backfill::a_promoted_primary_killed_while_proposed_withdraws_and_completes_after_restart
+      failed at the input head with graph_build class proposed_withdrawal, before and after
+      the rebase), GREEN once start-up waits for the restored-source locator index before it
+      commits the withdrawal.
     decisions_taken:
       - A withdrawal refused on a predecessor whose primary admission a fence has durably
         closed ends the attempt as KeepV1(Fenced), on the quorum path as on the local one;
@@ -37768,6 +37761,23 @@ work_packages:
         active. the_withdrawal_is_the_first_transaction_after_p_ahead_of_every_released_write
         reads the changelog after P with the workers running. A database with an active online
         migration is not hibernated.
+      - CQA-009 uses the C3D bench profile alone, as ADR-0380 Amendment 2 and the reworded
+        requirement record (N1 retired, E2 not needed). The swap budget still comes from the
+        workstation's debug swap, the larger of the two.
+      - Under ADR-0413 an acknowledgement arrives on the open stream. It takes the open's
+        acknowledgement path (ADR-0413 decision 2). Admitted before a freeze, it advances the
+        hold under its admission, which the freeze drains before P is read; during a freeze it
+        is validated read-only against the stored hold (ADR-0380 decisions 5 and 8). It runs
+        in its own task, so a dropped stream cannot release its admission early.
+      - An acknowledgement on the open stream renews the hold's latest open report. Its
+        position and lifetime advance under the same epoch, and the cutover reports stay the
+        open's (ADR-0380 decision 2 says a report is renewed by every open; with the stream
+        no longer reopened to acknowledge, a report would otherwise expire after 60 s and its
+        position would fall outside the lag bound). An older point or another epoch changes
+        nothing. A follower whose reports change opens again (WP-959).
+      - A restarted primary with a Proposed receipt, or leftover intents, waits for its
+        store's initial locator dependency before the start-up withdrawal commits. Only then
+        does a refusal fail start-up.
     hazards:
       - Review findings, fixed RED then GREEN at this head. Mutant (c), a withdrawal after
         the gate releases, is killed by
@@ -37817,19 +37827,40 @@ work_packages:
         the release notes state it.
       - A store that refuses the start-up commit of a withdrawn attempt's leftover intents
         fails start-up retryably and keeps them; the next start commits them.
-      - Not fixed (lower severity). Demotion while Activating. cutover_hold_gate.rs keys the
-        decision 13 refusal on gate mode, not receipt phase, so between a durable Activating
-        and begin_hold() a demotion is refused when decision 13 says it should complete after
-        the swap. Fail-closed and retryable. A daemon-level multi-database hibernation test
-        (idle_hibernate with an open migration, plus a control without one) is still owed; the
-        crate unit test remains the proof.
+      - Lower-severity items left open, listed in follow_ups. Demotion while Activating is
+        refused (fail-closed, retryable) where decision 13 says it should complete after the
+        swap. The hibernation refusal and the hosted-HTTP denied-fence path have no
+        daemon-level boundary test.
       - quorum_proposal::an_acknowledgement_admitted_before_the_freeze_commits_before_p failed
         once ("the application write never reached the follower") when the module ran with
         other daemon tests on two threads, and passed twice alone. Timing under load; not
-        related to the review fixes.
-      - The bounds come from one workstation in the debug test profile, so they are
-        conservative for release builds but are not yet bench evidence. ADR-0380 does not yet
-        record them (CQA-009 stays partial).
+        related to the review fixes. After the rebase its scripted single opens acknowledge only
+        at their open, so the parked second admission is still the second open's.
+      - The report renewal by an acknowledgement on the open stream keeps a stage-ready report
+        alive for as long as the stream acknowledges. A follower whose stage stops being ready
+        must reopen to say so (WP-959). Readiness is never evidence for Held, so a stale
+        report can cost at most one futile proposal and its park.
+      - An Attach-phase open (a newly bootstrapped follower) is not refused or validated
+        read-only during a freeze; its attachment commits its hold row as before. Its later
+        acknowledgements on the stream do take the freeze. No test drives an attach during a
+        proposal.
+      - The production-source test of a frozen acknowledgement shows the read-only path
+        refuses a stale epoch and commits nothing, but its point carries only hold receipts,
+        which an unfrozen acknowledgement would not persist either. The daemon-level freeze
+        test is the discriminating proof.
+      - replication_follower's
+        retired_promotion::a_runtime_acknowledgement_rejoins_the_ledger_without_lowering_readiness
+        failed intermittently after the rebase (StorageUnavailable on the writer's replayed
+        acknowledgement, retired_promotion.rs line 719). 2 of 11 runs alone, against 0 of 6 on
+        main and 0 of 6 at the pre-rebase head. The path is a single promoted node with no
+        stream and no proposal; the cause is not found.
+      - Open defect from the review-fix round (eb8ba4347), unchanged by the rebase.
+        riffdb-commit's architecture test
+        coordinator_actor_uses_only_the_reviewed_current_thread_channel_surface fails because
+        SubmissionGate::performed_fences (the Amendment 1 fence tracking) is a
+        std::sync::Mutex inside the coordinator actor's reviewed source. Replacing the
+        primitive or widening the reviewed surface is a design decision left to the
+        maintainer.
       - Under two or more continuous writers in the test profile, the stage's catch-up did not
         converge, and the cutover deferred until writes eased. That is the designed behaviour,
         but the measurement does not cover a cutover under that load.
@@ -37844,10 +37875,13 @@ work_packages:
         readiness, prepared and refused reports on revision 2; acting on the cutover_held notice
         (commit C from the marker); decision 13 for Activating; and end-to-end quorum activation
         over real followers, which also completes CQA-003's follower half.
-      - The ADR-0380 bench work. Run scripts/check-cutover-write-park-evidence --measure
-        --profile on the bench N1 and E2 profiles (release builds), merge the profiles into the
-        evidence, let --check re-derive the constants, and record the values and evidence in
-        ADR-0380 once a human accepts the amendment text (CQA-009).
+      - Demotion while Activating. cutover_hold_gate.rs keys the decision 13 refusal on gate
+        mode, not receipt phase, so between a durable Activating and begin_hold() a demotion is
+        refused where decision 13 says it should complete after the swap.
+      - A daemon-level multi-database hibernation test (idle_hibernate with an open
+        migration, plus a control without one); the crate unit test is the proof today.
+      - A hosted-HTTP denied-fence boundary test while Proposed (the standalone Denied row is
+        written ahead and the attempt still activates); today only the gRPC path is driven.
   name: Service-layer write park gate and the primary cutover proposal
   tier: guarantee
   depends_on: [WP-953]
