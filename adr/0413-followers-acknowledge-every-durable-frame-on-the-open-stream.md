@@ -10,9 +10,11 @@ requires: [ADR-0337, ADR-0387, ADR-0296]
 amends:
   - ADR-0337 decision 1, by carrying the follower acknowledgement it names as a message on the open replication stream rather than a separate RPC.
   - SPEC REP-003 and REP-006 (decision 6).
+  - ADR-0296 decisions 7 and 8, by Amendment 1 decision 3, and ADR-0337 decision 1, by counting the acknowledgement in memory (Amendment 1 decision 1).
+  - SPEC REP-006 (Amendment 1 decision 8).
 supersedes: []
-requirements: [REP-003, REP-006]
-packages: [WP-1005]
+requirements: [REP-003, REP-006, REP-008]
+packages: [WP-1005, WP-1009]
 # No deferred obligation: no proof exists before building. Each planned proof
 # named under Checks is tagged with the requirement it proves when WP-1005
 # lands.
@@ -22,6 +24,7 @@ review_triggers:
   - Acknowledging re-establishes a replication stream, or appends an audit record or any changelog receipt other than the hold's persisted advance.
   - A message after the handshake is applied on a phase that does not acknowledge, or for a hold, lineage or epoch other than the stream's own.
   - An administrative result is released while a receipt at or below its release target is counted acknowledged without a quorum acknowledging it, other than a pure hold receipt under decision 4.
+  - Under Amendment 1, an acknowledgement takes a writer turn, a checkpoint or a hold write; a persisted hold, or a point acknowledged before this process or epoch, counts toward a release; or a hold persists more than once per second, by a checkpoint of its own, or above a point its follower acknowledged.
 ---
 # ADR-0413: Followers Acknowledge Every Durable Frame On The Open Stream
 
@@ -132,6 +135,114 @@ reason to withhold the reply.
    than the persisted advance of its hold." ADR-0337 decision 1's
    "via `AcknowledgeReplicationFollower`" names that message. No separate RPC
    is added, as the stream-audit amendment requires.
+
+### Amendment 1: release counts acknowledgements in memory and the hold persists lazily (proposed)
+
+On main at 8cd470b37, eight concurrent writers with one attached follower reach
+33% of the follower-free rate, against 85% at 257f12cb4, and p95 rises from 5
+to 28 ms (`tests/storage_recovery/follower_write_throughput.rs`, branch
+`investigate-follower-c8-regression`). The bisect names WP-1005 (03e143045):
+acknowledgements now arrive four to five times a second. Each one takes a
+coordinator `Barrier` turn. To write the hold beside it, ADR-0296 decisions 7
+and 8 have that turn materialize the published journal suffix in an Immediate
+two-phase checkpoint (`store.rs:5375`, about 24 ms). The turn then commits the
+hold receipt (`changelog_source_control_transaction.rs:279`, about 13 ms), and
+each checkpoint rewrites the locator snapshot (`store.rs:6454`, 200 to 300 ms
+of background CPU). REP-008 requires a registered follower to leave
+acknowledgement latency unchanged. The checkpoint serves only the hold write.
+The point is already validated read-only before it is applied: the stream
+repeats the open's handshake and exact cursor open on the current publication
+(`replication_source.rs:466-477`). During a freeze ADR-0380 decision 8 applies
+nothing more. A Raft leader commits on `matchIndex` held in memory.
+PostgreSQL keeps a synchronous standby's flush position in memory and writes
+replication slots at checkpoint; after a crash a slot can only be behind, so
+more WAL is kept.
+
+This adopts option 5. It does not change ADR-0416 decision 4. A test-only
+count of every qualification-epoch move ran the same bench on WP-1008
+(9b7c870fc), with retention keeping 1,000 sequences. Of 540
+acknowledgements, the forced checkpoints moved the epoch 0 times. The hold
+writes moved it 540 times, each rebased by its own owner, and no submission
+yielded `ChangedQualification`. The only other mover was the journaled source
+cut, 57 times.
+
+1. **Release counts the point in memory.** For each registered follower hold,
+   the primary keeps the highest point acknowledged to this process under its
+   current epoch. An acknowledgement is counted after read-only checks only:
+   the stream's checks above, and that the hold is attached
+   (`validate_follower_open`). It is never counted below the current point.
+   It takes no writer turn, checkpoint or hold write. Quorum release of
+   results and linearizable reads, the voter-removal barrier, and any other
+   count of acknowledged points read these points, under the same voter, K and
+   configuration rules. Decision 4's rule that trailing pure hold receipts
+   count as acknowledged is kept.
+2. **Counting starts empty.** When a primary process starts, and at every
+   epoch step, no follower counts until it acknowledges to that process under
+   the current epoch. A persisted hold never counts toward a release. This is
+   Raft's `matchIndex` reset, and it is ADR-0410 Amendment 2's rule by
+   construction. Followers acknowledge at their next open (ADR-0416 decision
+   2). A release in that window waits within its timeout or answers
+   `OutcomeUnknown`, which is conservative.
+3. **The hold persists lazily.** The persisted hold is retention state. The
+   source advances a hold to its in-memory point at most once per second, and
+   at clean close, through ADR-0296's closed acknowledgement operation and
+   validation. Under the Standard profile the advance is published through the
+   ordinary group-commit journal on the acknowledged composite pin, as
+   ADR-0278 publishes a journaled cut. Under Hardened, which has no journal
+   suffix, it stays the Immediate control transaction. It never materializes
+   the suffix, requests a checkpoint, or runs in an acknowledgement's path.
+   Decision 4's rule stays: an advance across only pure hold receipts persists
+   nothing. A cutover freeze stops the persisted advance as it stops today's
+   (ADR-0380 decisions 5 and 8). In-memory points still advance, since they
+   write nothing.
+4. **After a restart the hold only lags.** Retention, reclamation (ADR-0278,
+   ADR-0296 Amendment 1) and offline prune read only persisted holds. A
+   persisted hold is a point the follower acknowledged and made durable, so it
+   is at or below the follower's position. After a crash the source retains
+   more history, never less. Budget health is recorded at each persisted
+   advance, as today, and is health only.
+5. **Health reads memory.** Replication health and statistics report a
+   follower's lag from its in-memory point once it has acknowledged to this
+   process, and from its persisted hold before that.
+6. **No other reader changes.** Designation ranks the members' own durable
+   reports (ADR-0408). Primary fences and epoch steps bind the source tail and
+   the registration, not the point (ADR-0387, ADR-0403). Cutover counts member
+   reports (ADR-0380 decision 8). `AcknowledgePromotionReceiptLoss` is
+   released like any administrative result. A released result survives
+   failover because the follower made it durable before acknowledging
+   (REP-006), not because the primary recorded the acknowledgement.
+7. **Locator snapshot.** ADR-0335 is unchanged. It writes the snapshot when a
+   checkpoint advances the frontier. Without a checkpoint per acknowledgement,
+   checkpoints return to the ordinary cadence its option 2 assumes.
+8. **Text.** The acceptance commit changes SPEC `REP-006` as follows. "A
+   registered follower's acknowledged frontier MUST join the retention fencing
+   set as an additive input so offline prune never passes it." becomes "A
+   registered follower's persisted hold MUST join the retention fencing set as
+   an additive input so offline prune never passes it; the hold MUST NOT pass
+   a point the follower acknowledged, and the source MUST advance it at most
+   once per second and never by a checkpoint of its own or in the path of an
+   acknowledgement." In the quorum sentence, "durably acknowledges the
+   committed sequence, or fail closed" becomes "durably acknowledges the
+   committed sequence, counting only acknowledgements this primary process
+   received and validated under its current epoch and never a persisted hold,
+   or fail closed". Decision 6's added sentence, and `REP-003` and `REP-008`,
+   are unchanged.
+9. **Design tests.** Interface safety: no application, CLI, MCP or SDK surface
+   changes. No caller or follower can choose when a hold persists, have a
+   persisted hold counted, or have a point counted that is off the published
+   history, above its vote, or for another hold. Scale: one point per hold, at
+   most 16, and at most one persisted advance per hold per second.
+10. **Package and checks.** WP-1009 implements this amendment. Its planned
+    proofs are tagged with `REP-006` or `REP-008` when it lands:
+    `measure_follower_write_throughput` (`tests/storage_recovery/`), run in the
+    release profile with `RIFFDB_FOLLOWER_WRITE_MIN_PERCENT=75`, RED on main.
+    75% is ten points under the 85% 257f12cb4 measured, for run-to-run spread,
+    and more than twice the 33% on main. A real-daemon test under quorum
+    (`tests/replication_control_plane/`) shows a release takes no checkpoint
+    and commits no hold receipt. Another restarts the primary and shows that
+    no release counts before the follower re-acknowledges, and that history
+    at or above the persisted hold is retained. A third shows that after a
+    `Fork` designation the anchor registration counts toward nothing.
 
 ## Options considered
 

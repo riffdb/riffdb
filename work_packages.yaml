@@ -43519,3 +43519,61 @@ work_packages:
     interface_safety: No application, CLI, MCP or SDK surface changes; the stream's client half expresses only acknowledgements for its own hold and lineage, and no caller can choose a lifetime above the source's limit, skip ADR-0296 validation, or gate frames.
     scale: At most 16 streams, each bounded by the idle limit, the 15-minute lifetime and transport keepalive; one acknowledgement in flight per hold with later ones coalesced; no pin, certificate or cache beyond ADR-0296 decision 4's limits.
   human_review_triggers: *id001
+- id: WP-1009
+  name: Release counts follower acknowledgements in memory and the hold persists lazily
+  tier: guarantee
+  depends_on: [WP-1005, WP-1008]
+  objective: After exact acceptance of ADR-0413 Amendment 1, count each registered follower's
+    acknowledged point in memory after read-only validation for quorum release and every
+    other count of acknowledged points (decisions 1 and 2), persist the hold at most once per
+    second through the group-commit journal and never by a checkpoint of its own (decision 3),
+    keep retention on persisted holds (decision 4), report health from memory (decision 5),
+    and apply decision 8's SPEC REP-006 text.
+  requirements: [REP-006, REP-008]
+  required_adrs: [ADR-0413, ADR-0296, ADR-0278, ADR-0337, ADR-0380, ADR-0387, ADR-0410, ADR-0416]
+  allowed_paths:
+  - SPEC.md
+  - work_packages.yaml
+  - adr/0413-followers-acknowledge-every-durable-frame-on-the-open-stream.md
+  - crates/riffdb-storage-api/src/changelog_v3/source_progress.rs
+  - crates/riffdb-storage-redb/src/shared_ports.rs
+  - crates/riffdb-storage-redb/src/changelog_v3_progress.rs
+  - crates/riffdb-storage-redb/src/changelog_follower_acknowledgement.rs
+  - crates/riffdb-storage-redb/src/changelog_source_control_transaction.rs
+  - crates/riffdb-storage-redb/src/changelog_source_control_journaled.rs
+  - crates/riffdb-storage-redb/src/store_changelog_source_control.rs
+  - crates/riffdb-storage-redb/src/store/maintenance_writer.rs
+  - crates/riffdb-server/src/lifecycle_service.rs
+  - crates/riffdb-server/src/replication_source.rs
+  - crates/riffdb-server/src/replication_source_tests.rs
+  - crates/riffdb-server/src/replication_bootstrap_source.rs
+  - crates/riffdb-server/src/replication_acknowledgement_turns.rs
+  - crates/riffdb-server/src/replication_operational_status.rs
+  - crates/riffdb-server/src/cutover_quorum.rs
+  - crates/riffdb-server/src/online_migration_driver.rs
+  - crates/riffdb-server/src/process_graph.rs
+  - tests/replication_control_plane.rs
+  - tests/replication_control_plane/**
+  - tests/replication_follower.rs
+  - tests/replication_follower/**
+  - tests/storage_recovery/online_migration_cutover_matrix.rs
+  - tests/storage_recovery/follower_write_throughput.rs
+  - docs/operations/FOLLOWER-ADMINISTRATION.md
+  - release/RELEASE_NOTES.md
+  deliverables:
+  - measure_follower_write_throughput in tests/storage_recovery/follower_write_throughput.rs, run first in the release profile with RIFFDB_FOLLOWER_WRITE_MIN_PERCENT=75 and RED on main (33% on 8cd470b37), passing at 75% or more, with the four arms' JSON lines recorded in the closure.
+  - A real-daemon test under quorum acknowledgement that a released result takes no checkpoint and commits no hold receipt on its acknowledgement path, and that the hold's persisted advance commits at most once per second through the group-commit journal.
+  - A real-daemon test that after a primary restart no release counts a follower before it re-acknowledges under the current epoch, and that history at or above each persisted hold is retained.
+  - A real-daemon test that after a Fork designation a registration at the anchor counts toward no release until the member acknowledges under the new epoch (ADR-0410 Amendment 2).
+  - Server tests that an acknowledgement off the published history, above the vote, or for an unattached hold is not counted; that a cutover freeze stops the persisted advance and not the in-memory point; and that replication health reports lag from the in-memory point.
+  - SPEC REP-006 text of Amendment 1 decision 8, handbook text in docs/operations/FOLLOWER-ADMINISTRATION.md, and a release-notes entry.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1009
+  - ./scripts/ci-all
+  exit_gate: Eight concurrent writers with one attached follower reach at least 75% of the
+    follower-free rate in the release-profile bench, and no acknowledgement takes a writer
+    turn, a checkpoint or a hold write.
+  standing_design_tests:
+    interface_safety: No application, CLI, MCP or SDK surface changes; no caller or follower can choose when a hold persists, have a persisted hold counted toward a release, or have a point counted that is off the published history, above its vote, or for another hold.
+    scale: One in-memory point per registered hold (at most 16) and at most one persisted hold advance per hold per second; acknowledgement cost does not grow with history or write rate.
+  human_review_triggers: *id001
