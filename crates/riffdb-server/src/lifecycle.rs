@@ -440,7 +440,7 @@ impl GrpcLifecycleRoute for ProductionLifecycleRoute {
         }
         self.lock_state()
             .model
-            .allows_offline_maintenance(self.runtime.is_routing_allowed())
+            .allows_replication(self.runtime.is_routing_allowed())
             .then(|| self.replication.get().cloned())
             .flatten()
     }
@@ -829,6 +829,18 @@ impl LifecycleModel {
             | LifecycleStage::BootstrapInFlight
             | LifecycleStage::Stopped => false,
         }
+    }
+
+    /// Replication streams are administrative, like the follower
+    /// registrations already admitted before a first deployment: a cluster
+    /// formed before any contract is deployed must let its members bootstrap
+    /// and stream (ADR-0414), so a primary awaiting deployment serves them.
+    const fn allows_replication(self, runtime_ready: bool) -> bool {
+        runtime_ready
+            && matches!(
+                self.stage,
+                LifecycleStage::Ready | LifecycleStage::DeploymentRequired
+            )
     }
 
     const fn allows_offline_maintenance(self, runtime_ready: bool) -> bool {

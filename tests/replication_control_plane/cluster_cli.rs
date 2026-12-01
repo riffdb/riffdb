@@ -663,3 +663,113 @@ async fn a_joiner_refuses_a_primary_store_a_join_file_without_it_and_an_unreadab
         "a refused join writes no marker"
     );
 }
+
+/// The node id and hold of the member of `status` with `tls_identity`.
+fn member_with_identity(status: &Value, tls_identity: &str) -> (u64, String) {
+    let member = status["members"]
+        .as_array()
+        .expect("members")
+        .iter()
+        .find(|member| member["tls_identity"] == tls_identity)
+        .unwrap_or_else(|| panic!("a member for {tls_identity}: {status}"));
+    (
+        member["node_id"].as_u64().expect("a node id"),
+        member["registration_hold"]
+            .as_str()
+            .expect("a registration hold")
+            .to_owned(),
+    )
+}
+
+/// A cluster is formed before any contract is deployed: `cluster init` on a
+/// production primary awaiting its first deployment, then `member add
+/// --join-file`, and the joiner, started from that join file, bootstraps
+/// from the primary and becomes ready. A primary awaiting deployment used to
+/// refuse every replication stream as unavailable, so the joiner retried
+/// forever and never printed readiness.
+// req: CPC-030
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_joiner_bootstraps_from_a_primary_awaiting_its_first_deployment() {
+    let deadline = Instant::now() + 2 * GROUP_TIMEOUT;
+    let binary = riffdb_binary();
+    let fixture = Fixture::with_peers(&["peer"]);
+    let certificates = issue(&fixture);
+    let ports = [fixture.reserve_port(), fixture.reserve_port()];
+    let mut primary = fixture.start("primary", None);
+    stop(&mut primary);
+    let (_, admin, token) = seed_primary(&fixture.database("primary"));
+    let credential = fixture.write_protected("admin.token", token.as_bytes());
+    let mut primary = fixture.start("primary", None);
+    let mut client = fixture.client("primary").await;
+    let replication = create_replication_capability(&mut client, &admin).await;
+    fixture.write_protected("replication.token", replication.as_bytes());
+    drop(client);
+    stop(&mut primary);
+    let cli = Cli {
+        binary,
+        endpoint: fixture.endpoint("primary"),
+        trust_root: fixture.root().join("ca.crt"),
+        credential,
+    };
+    configure_control_plane(&fixture, &certificates, ports[0].port());
+    let mut node = production_node(&fixture);
+    expect_line(&node, "riffdbd-ready-v1\t", deadline);
+    let first = cli.run(&["init"]).expect("cluster init")["node_id"]
+        .as_u64()
+        .expect("a node id");
+    stop(&mut node);
+    // The joiner's source names the store's lineage before the plane runs;
+    // a bootstrap accepts it once the designation has stepped the epoch.
+    let lineage = open_primary(&fixture.database("primary"))
+        .published_changelog_snapshot_v3()
+        .unwrap()
+        .authoritative_state_v3()
+        .unwrap()
+        .history()
+        .lineage();
+    let mut node = production_node(&fixture);
+    expect_line(&node, "riffdbd-ready-v1\t", deadline);
+    while cli.settled(&["status"], deadline).expect("cluster status")["designated_node_id"] != first
+    {
+        assert!(Instant::now() < deadline, "never designated");
+    }
+    let port = ports[1].port();
+    let join_file = fixture.root().join("join-2.json");
+    let join_text = join_file.to_str().unwrap().to_owned();
+    let added = cli
+        .settled(
+            &[
+                "member",
+                "add",
+                "--member-endpoint",
+                &format!("https://127.0.0.1:{port}"),
+                "--tls-identity",
+                &identity(2),
+                "--join-file",
+                &join_text,
+            ],
+            deadline,
+        )
+        .expect("member add");
+    let (_, hold) = member_with_identity(&added, &identity(2));
+    fixture.configure_source_with_hold(
+        "follower",
+        lineage,
+        &replication,
+        &fixture.endpoint("primary"),
+        &hold,
+    );
+    configure_member(
+        &fixture,
+        &certificates,
+        "follower",
+        2,
+        port,
+        &format!("join_file = {join_text:?}\n"),
+    );
+    let mut joiner = production(&fixture, "follower", Some("follower"));
+    expect_line(&joiner, "riffdbd-ready-v1\t", deadline);
+    assert!(join_marker(&fixture, "follower").exists());
+    stop(&mut joiner);
+    stop(&mut node);
+}

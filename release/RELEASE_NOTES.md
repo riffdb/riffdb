@@ -893,6 +893,11 @@ are not part of the `v0.2.5` artifacts.
   store's first transaction. The joiner must still be configured as a
   follower of the designated primary. See
   `docs/operations/CLUSTER-ADMINISTRATION.md`.
+- **Replication before the first deployment.** A primary that awaits its
+  first contract deployment now serves `ReplicationService/StreamChangelog`,
+  as it already served follower registration. It used to refuse every stream
+  as `storage_unavailable`, so a node joining a cluster formed before any
+  deployment retried forever and never became ready.
 
 ## Product Binaries
 

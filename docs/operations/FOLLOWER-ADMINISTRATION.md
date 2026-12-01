@@ -8,7 +8,9 @@ Replication-stream permission alone is insufficient. Application roles,
 row policies, tenant restrictions and unmet approval requirements refuse these
 operations. They are not MCP tools.
 
-Registration is available before contract deployment. The primary checks its
+Registration and the replication stream are available before contract
+deployment, so a follower can bootstrap from a primary that awaits its first
+deployment. The primary checks its
 current database ID, history incarnation and leadership epoch. Followers refuse
 both operations with the typed follower-mode error.
 
