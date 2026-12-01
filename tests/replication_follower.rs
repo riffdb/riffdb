@@ -11,6 +11,9 @@ mod stream_audit;
 
 #[path = "replication_follower/administration.rs"]
 mod administration;
+#[cfg(feature = "test-fixtures")]
+#[path = "replication_follower/batch_apply.rs"]
+mod batch_apply;
 #[path = "replication_follower/causal_query_wait.rs"]
 mod causal_query_wait;
 #[path = "replication_follower/causal_vector_reads.rs"]

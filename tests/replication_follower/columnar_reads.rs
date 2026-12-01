@@ -153,6 +153,33 @@ pub(super) async fn write(
     title: &str,
     components: [f32; 4],
 ) -> u64 {
+    let request = create_document(id, org, title, components);
+    let response = client.execute(request.clone(), caller).await.unwrap();
+    assert_eq!(response.outcome_type, "Created");
+    assert_eq!(
+        response.status,
+        v1::execute_command_response::CompletionStatus::Committed as i32
+    );
+    assert!(!response.provenance_uri.is_empty());
+    let mut retry = request;
+    retry.request_id = request_id(id + 100);
+    let replay = client.execute(retry, caller).await.unwrap();
+    assert_eq!(
+        replay.status,
+        v1::execute_command_response::CompletionStatus::Replayed as i32
+    );
+    assert_eq!(replay.commit_sequence, response.commit_sequence);
+    assert_eq!(replay.outcome, response.outcome);
+    response.commit_sequence
+}
+
+/// One `CreateEmbeddedDocument` request for document `id` of `org`.
+pub(super) fn create_document(
+    id: u8,
+    org: u8,
+    title: &str,
+    components: [f32; 4],
+) -> v1::ExecuteCommandRequest {
     let mut fields = [
         (
             "idempotency_key",
@@ -185,31 +212,14 @@ pub(super) async fn write(
     })
     .collect::<Vec<_>>();
     fields.sort_by(|left, right| left.name.cmp(&right.name));
-    let request = v1::ExecuteCommandRequest {
+    v1::ExecuteCommandRequest {
         request_id: request_id(id),
         command_name: "CreateEmbeddedDocument".into(),
         expected_contract_version: Some(1),
         input: Some(v1::Value {
             kind: Some(v1::value::Kind::RecordValue(v1::ValueRecord { fields })),
         }),
-    };
-    let response = client.execute(request.clone(), caller).await.unwrap();
-    assert_eq!(response.outcome_type, "Created");
-    assert_eq!(
-        response.status,
-        v1::execute_command_response::CompletionStatus::Committed as i32
-    );
-    assert!(!response.provenance_uri.is_empty());
-    let mut retry = request;
-    retry.request_id = request_id(id + 100);
-    let replay = client.execute(retry, caller).await.unwrap();
-    assert_eq!(
-        replay.status,
-        v1::execute_command_response::CompletionStatus::Replayed as i32
-    );
-    assert_eq!(replay.commit_sequence, response.commit_sequence);
-    assert_eq!(replay.outcome, response.outcome);
-    response.commit_sequence
+    }
 }
 
 pub(super) async fn nearest(

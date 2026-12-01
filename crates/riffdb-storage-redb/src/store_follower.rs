@@ -661,6 +661,7 @@ impl RedbFollowerApplier {
                 locator_capability,
             )?;
             crash_edge("committed");
+            note_durable_transaction(covered);
             if let Some(indexes) = indexes {
                 let mut state = self
                     .shared
@@ -798,6 +799,7 @@ impl RedbFollowerApplier {
             capability,
         )?;
         crash_edge("acknowledgement-committed");
+        note_durable_transaction(applied);
         Ok(applied)
     }
 
@@ -869,6 +871,26 @@ fn stage_roots(
         .map_err(precommit_storage_error)?;
     }
     Ok(())
+}
+
+/// Test fixtures only: appends one line, the applied application frontier,
+/// for each durable transaction this applier commits, to the file named by
+/// `RIFFDB_TEST_FOLLOWER_TRANSACTIONS`, so a real-daemon test can count them.
+fn note_durable_transaction(_applied: ChangelogHistoryPointV3) {
+    #[cfg(feature = "test-fixtures")]
+    if let Some(path) = std::env::var_os("RIFFDB_TEST_FOLLOWER_TRANSACTIONS")
+        && let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+    {
+        use std::io::Write as _;
+        let _ = writeln!(
+            file,
+            "{}",
+            _applied.frontier().application().map_or(0, |value| value.get())
+        );
+    }
 }
 
 fn crash_edge(_edge: &str) {

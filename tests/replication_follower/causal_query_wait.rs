@@ -37,7 +37,7 @@ const QUERY: &str = "query DocumentTitle(
     }
 }
 ";
-const ORGANIZATION: u8 = 0x31;
+pub(super) const ORGANIZATION: u8 = 0x31;
 const WAIT_REGISTERED: &str = "riffdb-application-head-wait-registered-v1";
 /// The server-owned freshness-wait ceiling the timed-out case must outlast.
 const CEILING: Duration = Duration::from_secs(10);
@@ -47,7 +47,7 @@ const ROUTED_REPLICA_SHARE: Duration = Duration::from_millis(250);
 /// below the follower's 10 s ceiling that an unbounded replica attempt hits.
 const ROUTED_SLACK: Duration = Duration::from_secs(2);
 
-async fn deploy(client: &mut RiffDbClient, admin: &CallMetadata) -> [u8; 32] {
+pub(super) async fn deploy(client: &mut RiffDbClient, admin: &CallMetadata) -> [u8; 32] {
     let deployed = client
         .deploy_contract(
             v1::DeployContractRequest {
@@ -93,7 +93,7 @@ async fn deploy(client: &mut RiffDbClient, admin: &CallMetadata) -> [u8; 32] {
     module.module.unwrap().module_hash.try_into().unwrap()
 }
 
-async fn authority(
+pub(super) async fn authority(
     client: &mut RiffDbClient,
     admin: &CallMetadata,
     module: [u8; 32],
@@ -174,7 +174,7 @@ async fn authority(
     CallMetadata::authenticated(BearerCredential::new(&created.token).unwrap())
 }
 
-fn title_query(module: [u8; 32], document: u8, head: u64) -> NamedQuery {
+pub(super) fn title_query(module: [u8; 32], document: u8, head: u64) -> NamedQuery {
     NamedQuery::new(
         ApplicationContract::Active,
         QUERY_NAME,
