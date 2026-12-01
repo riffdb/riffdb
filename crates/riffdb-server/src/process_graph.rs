@@ -511,7 +511,12 @@ impl ProductionGraphBuilder {
         // refused withdrawal fails start-up retryably; nothing is served.
         if lifecycle.online_execution_enabled() {
             maintenance
-                .withdraw_proposed_before_serving(&storage.shared_read_ports())
+                .withdraw_proposed_before_serving(&storage.shared_read_ports(), || {
+                    match storage.initial_native_dependency()? {
+                        Some(locator) => locator.wait(),
+                        None => Ok(()),
+                    }
+                })
                 .map_err(|_| ProductionGraphBuildError::ProposedWithdrawal)?;
         }
         let consumer_recovery_time = clocks

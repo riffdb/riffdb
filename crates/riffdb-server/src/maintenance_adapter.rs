@@ -791,10 +791,14 @@ impl MaintenanceController {
     ///
     /// Any refusal is returned, and the caller fails start-up retryably: a
     /// store that refused the withdrawal installs no writer, so nothing can
-    /// commit ahead of it on a later attempt.
+    /// commit ahead of it on a later attempt. Before it writes, it waits on
+    /// `wait_for_locator`: a promoted primary's restored-source open builds
+    /// its locator index in the background and refuses every write until it
+    /// is built, so without the wait such a node would refuse at every start.
     pub(crate) fn withdraw_proposed_before_serving(
         &self,
         shared_ports: &riffdb_storage_redb::RedbSharedPorts,
+        wait_for_locator: impl FnOnce() -> Result<(), StorageError>,
     ) -> Result<(), StorageError> {
         use riffdb_storage_api::OnlineMigrationPhaseV1 as Phase;
         let unavailable = || StorageError::new(StorageErrorKind::Unavailable, None);
@@ -820,6 +824,7 @@ impl MaintenanceController {
                 }
                 let build = crate::maintenance_driver::contract_migration_backup_build_metadata()
                     .map_err(|_| unavailable())?;
+                wait_for_locator()?;
                 match self.reconcile_online_migration_after_reopen(shared_ports, &build)? {
                     // The reconcile keeps a refused withdrawal `Proposed`.
                     Some(still) if still.current_phase() == Phase::Proposed => Err(unavailable()),
@@ -842,6 +847,7 @@ impl MaintenanceController {
                 {
                     return Ok(());
                 }
+                wait_for_locator()?;
                 riffdb_storage_redb::RedbOnlineMigrationController::commit_proposal_audit_intents_on_store(
                     maintenance,
                     shared_ports,
