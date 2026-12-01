@@ -43430,6 +43430,12 @@ work_packages:
       (a_start_after_a_terminal_status_is_admitted,
       waiting_starts_are_bounded_and_a_start_past_the_bound_is_refused_at_once,
       only_a_finished_online_task_is_waited_for_and_its_release_frees_the_slot) pass unchanged.
+      ./scripts/acceptance --wp WP-1007 at e1c64b0b2 passes 15 of 19 steps; the four failures
+      are environment-only. nextest runs 5700 tests and 5699 pass, the failure being
+      zero_downtime_evolution (TypeScript runtime npm install); check-generated fails only its
+      query-client step under Node 26 (`as const`); handbook check fails only the TypeScript
+      recipe (tsc missing); check-container-startup needs release binaries. check-allowed-paths,
+      fmt, clippy -D warnings, check-requirement-coverage and check-adr-obligations pass.
     decision: The maintenance slot's try_write sites are lock_start_storage (every offline
       start, already under Amendment 2, and the restore-retry host's start) and
       acknowledge_promotion_receipt_loss. The one writer changed is AcknowledgePromotionReceiptLoss
