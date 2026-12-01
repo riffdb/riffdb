@@ -139,9 +139,12 @@ pass the token of the commit that wrote it.
 - A vector dimension or model/version mismatch is an input error naming the
   symbolic field or input path. Regenerate or use the field-specific generated
   constructor; do not encode vectors as bytes.
-- Building, rebuilding, or detached projection state is unavailable until a
-  complete checkpoint is published. RiffDB never serves a partial graph or an
-  old generation as if it were current.
+- A source that is still building, on its first demand or after a rebuild,
+  returns `RDB-PROJECTION-0103` with `retry` / `retry_later` guidance until a
+  complete checkpoint is published; first-party clients retry it within the
+  query's `maximum_attempts`. A degraded or detached source stays
+  `RDB-QUERY-0102`. RiffDB never serves a partial graph or an old generation as
+  if it were current.
 
 ## Bounds, joins, and hybrid search
 

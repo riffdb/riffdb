@@ -150,12 +150,14 @@ or a nearby older provider.
 
 The initial request for a new plan/policy/partition slot waits for a fixed,
 bounded readiness window while background construction remains the sole owner
-of authoritative scans and provider publication. It can still return
-`RDB-QUERY-0102` when construction does not finish within that window. The same
-typed lifecycle, freshness (`RDB-PROJECTION-0103`), retired-snapshot,
-divergence, and revocation failures cross every public transport. The
-application may use a bounded retry budget; it may not emulate the result while
-the provider is unavailable.
+of authoritative scans and provider publication. When construction does not
+finish within that window, the request returns the freshness refusal
+`RDB-PROJECTION-0103` with `retry` / `retry_later` guidance, as it does when a
+published provider has not yet reached the request's frontier. The same typed
+freshness, retired-snapshot, divergence, and revocation failures cross every
+public transport. First-party clients retry `RDB-PROJECTION-0103` with backoff
+within the query's `maximum_attempts` and deadline. The application may use a
+bounded retry budget; it may not emulate the result while the provider builds.
 
 Healthy binary-text and exact-predicate providers replay retained V3 receipt
 post-images in bounded passes of at most 64 application commits and one source

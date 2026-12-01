@@ -4117,22 +4117,50 @@ where
 #[path = "symbolic_query_vector_wait_tests.rs"]
 mod vector_wait_tests;
 
+/// Public code for a columnar observation the request cannot read, or `None`
+/// when it is servable.
+///
+/// A cold source on its first demand, or one still building or rebuilding,
+/// has not published a generation the request can read: the
+/// freshness-unsatisfied family with retry guidance (ADR-0164 decision 4).
+/// A degraded or invalid source stays unavailable.
+fn columnar_unservable_code(
+    observation: &crate::ColumnarObservation,
+) -> Option<ApplicationErrorCode> {
+    match observation.lifecycle() {
+        Some(
+            crate::ColumnarLifecycle::Degraded { .. } | crate::ColumnarLifecycle::Invalid { .. },
+        ) => Some(ApplicationErrorCode::QueryUnavailable),
+        Some(crate::ColumnarLifecycle::Building | crate::ColumnarLifecycle::Rebuilding { .. }) => {
+            Some(ApplicationErrorCode::FreshnessUnsatisfied)
+        }
+        Some(crate::ColumnarLifecycle::Ready) | None if !observation.has_published() => {
+            Some(ApplicationErrorCode::FreshnessUnsatisfied)
+        }
+        Some(crate::ColumnarLifecycle::Ready) | None => None,
+    }
+}
+
 fn vector_projection_failure(
     service: &RiffDbServiceInner,
     operation: ServiceOperationV1,
     error: VectorProjectionPortError,
 ) -> ServiceFailure {
     let code = match error {
-        VectorProjectionPortError::FreshnessUnsatisfied => {
+        // A cold source's first demand, or a rebuild, has not published a
+        // generation the request can read within its bound: the same
+        // freshness refusal as an exact provider still building (ADR-0164
+        // decision 4), with retry guidance.
+        VectorProjectionPortError::Building
+        | VectorProjectionPortError::Rebuilding
+        | VectorProjectionPortError::FreshnessUnsatisfied => {
             Some(ApplicationErrorCode::FreshnessUnsatisfied)
         }
         VectorProjectionPortError::Degraded => Some(ApplicationErrorCode::QueryUnavailable),
-        VectorProjectionPortError::Building
-        | VectorProjectionPortError::Rebuilding
-        | VectorProjectionPortError::Unavailable
+        VectorProjectionPortError::Unavailable
         // A checked query that cannot currently be executed, which is exactly
-        // what an unadmitted source is. It shares the code with Building rather
-        // than the incident path it used to take (ADR-0251 decision 4).
+        // what an unadmitted source is, rather than the incident path it used
+        // to take (ADR-0251 decision 4).
         | VectorProjectionPortError::NotRegistered => {
             Some(ApplicationErrorCode::QueryUnavailable)
         }
@@ -4921,15 +4949,10 @@ async fn fetch_columnar_projection_candidate_rows(
         observe_once()?
     };
 
-    if !observation.has_published()
-        || !matches!(
-            observation.lifecycle(),
-            Some(crate::ColumnarLifecycle::Ready) | None
-        )
-    {
+    if let Some(code) = columnar_unservable_code(&observation) {
         return Err(application_validation_failure(
             ValidationCode::InvalidValue,
-            ApplicationErrorCode::QueryUnavailable,
+            code,
         ));
     }
     if let ProjectedVectorFreshnessV1::Bounded { max_lag_ms } = freshness {
@@ -6134,6 +6157,12 @@ async fn execute_exact_provider_with_readiness<T>(
     .await
 }
 
+/// Maps an exact-provider refusal that survived the bounded readiness wait.
+///
+/// A slot still `Building` or `Rebuilding` when the wait ends has not reached
+/// the request's floor within its bound: that is the freshness-unsatisfied
+/// family with retry guidance (ADR-0164 decision 4), never an unavailable
+/// query that tells the caller to refresh its contract.
 const fn exact_projection_application_code(
     error: ExactTextProjectionPortError,
 ) -> Option<ApplicationErrorCode> {
@@ -6145,13 +6174,13 @@ const fn exact_projection_application_code(
         ExactTextProjectionPortError::SnapshotRetired => {
             Some(ApplicationErrorCode::SnapshotRetired)
         }
-        ExactTextProjectionPortError::FreshnessUnsatisfied => {
+        ExactTextProjectionPortError::Building
+        | ExactTextProjectionPortError::Rebuilding
+        | ExactTextProjectionPortError::FreshnessUnsatisfied => {
             Some(ApplicationErrorCode::FreshnessUnsatisfied)
         }
         ExactTextProjectionPortError::Diverged => Some(ApplicationErrorCode::ProjectionDiverged),
-        ExactTextProjectionPortError::Building
-        | ExactTextProjectionPortError::Rebuilding
-        | ExactTextProjectionPortError::Unavailable => Some(ApplicationErrorCode::QueryUnavailable),
+        ExactTextProjectionPortError::Unavailable => Some(ApplicationErrorCode::QueryUnavailable),
         ExactTextProjectionPortError::Integrity => None,
     }
 }
@@ -9602,11 +9631,11 @@ query SearchUsers(
         let mappings = [
             (
                 ExactTextProjectionPortError::Building,
-                Some(ApplicationErrorCode::QueryUnavailable),
+                Some(ApplicationErrorCode::FreshnessUnsatisfied),
             ),
             (
                 ExactTextProjectionPortError::Rebuilding,
-                Some(ApplicationErrorCode::QueryUnavailable),
+                Some(ApplicationErrorCode::FreshnessUnsatisfied),
             ),
             (
                 ExactTextProjectionPortError::Unavailable,

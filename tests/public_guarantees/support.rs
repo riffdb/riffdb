@@ -33,6 +33,8 @@ use tokio::task::JoinHandle;
 
 pub(crate) const SERVER_CHILD_ENV: &str = "RIFFDB_PG_SERVER_CHILD";
 pub(crate) const CLI_CHILD_ENV: &str = "RIFFDB_PG_CLI_CHILD";
+/// Milliseconds the fixture daemon holds each exact-provider slot's first build.
+pub(crate) const EXACT_BUILD_HOLD_ENV: &str = "RIFFDB_PG_EXACT_BUILD_HOLD_MS";
 pub(crate) const GRPC_AUDIENCE: &str = "riffdb-public-guarantees";
 pub(crate) const ALLOWED_MCP_ORIGIN: &str = "http://127.0.0.1:3000";
 pub(crate) const CONTRACT_LINEAGE: &str = "GuaranteeSuite";
@@ -692,8 +694,17 @@ impl TestWorkspace {
     }
 
     pub(crate) fn spawn_server(&self, options: &ServerOptions) -> TestResult<RunningServer> {
+        self.spawn_server_with_env(options, &[])
+    }
+
+    /// Spawns the server child with extra fixture-only environment.
+    pub(crate) fn spawn_server_with_env(
+        &self,
+        options: &ServerOptions,
+        environment: &[(&str, String)],
+    ) -> TestResult<RunningServer> {
         self.write_server_config(options)?;
-        RunningServer::spawn(&self.server_config_path, self.grpc_port)
+        RunningServer::spawn(&self.server_config_path, self.grpc_port, environment)
     }
 
     pub(crate) fn bootstrap_operator(&self) -> TestResult<()> {
@@ -1449,14 +1460,21 @@ pub(crate) struct RunningServer {
 }
 
 impl RunningServer {
-    pub(crate) fn spawn(server_config: &Path, expected_port: u16) -> TestResult<Self> {
-        let spec = ChildProcessSpec::new(std::env::current_exe()?)?
+    pub(crate) fn spawn(
+        server_config: &Path,
+        expected_port: u16,
+        environment: &[(&str, String)],
+    ) -> TestResult<Self> {
+        let mut spec = ChildProcessSpec::new(std::env::current_exe()?)?
             .clear_environment()
             .arg("--projections-root")?
             .arg(server_config.with_extension("projections").into_os_string())?
             .arg("--config")?
             .arg(server_config.as_os_str().to_owned())?
             .env(SERVER_CHILD_ENV, "1")?;
+        for (name, value) in environment {
+            spec = spec.env(*name, value.as_str())?;
+        }
         let controller = ChildProcessController::spawn(&spec)?;
         let ready = controller.wait_for_readiness(READY_PREFIX, START_TIMEOUT)?;
         if ready != format!("{READY_PREFIX}127.0.0.1:{expected_port}") {

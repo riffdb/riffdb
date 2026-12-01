@@ -19,15 +19,27 @@ mod rolling_client_rollout;
 mod serving_window_evolution;
 mod support;
 mod uncertainty_and_restart_recovery;
+mod warming_provider_retry;
 mod wide_cursor_pagination;
 
+use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Instant;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use support::TestResult;
 
 fn main() -> ExitCode {
     if std::env::var_os(support::SERVER_CHILD_ENV).is_some() {
+        if let Some(hold) = std::env::var_os(support::EXACT_BUILD_HOLD_ENV) {
+            let Some(hold) = hold.to_str().and_then(|hold| hold.parse::<u64>().ok()) else {
+                return ExitCode::FAILURE;
+            };
+            if !install_exact_build_hold(Duration::from_millis(hold)) {
+                return ExitCode::FAILURE;
+            }
+        }
         return riffdb_server::riffdbd_main();
     }
     if std::env::var_os(support::CLI_CHILD_ENV).is_some() {
@@ -100,6 +112,16 @@ async fn run_all(filter: Option<&str>) -> TestResult<()> {
         long_pattern_cold_partitions::run().await?;
         eprintln!(
             "[public_guarantees] long_pattern_cold_partitions passed ({:.2?})",
+            started.elapsed()
+        );
+        executed += 1;
+    }
+
+    if should_run(filter, "warming_provider_retry") {
+        let started = Instant::now();
+        warming_provider_retry::run().await?;
+        eprintln!(
+            "[public_guarantees] warming_provider_retry passed ({:.2?})",
             started.elapsed()
         );
         executed += 1;
@@ -179,6 +201,26 @@ async fn run_all(filter: Option<&str>) -> TestResult<()> {
         return Err(format!("RIFFDB_PG_FILTER={filter:?} matched zero modules").into());
     }
     Ok(())
+}
+
+/// Holds each exact-provider slot's first build in the fixture daemon so a
+/// waiting request observes it still `Building` past its readiness window.
+/// Later rebuilds of the same slot are not held.
+fn install_exact_build_hold(hold: Duration) -> bool {
+    use riffdb_server::test_fixtures::{ExactProviderTestPoint, install_exact_provider_probe};
+    let held = Mutex::new(BTreeSet::<PathBuf>::new());
+    install_exact_provider_probe(move |point, path, _head| {
+        if point != ExactProviderTestPoint::Preparing {
+            return;
+        }
+        let first = held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(path.to_owned());
+        if first {
+            std::thread::sleep(hold);
+        }
+    })
 }
 
 fn should_run(filter: Option<&str>, name: &str) -> bool {

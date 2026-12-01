@@ -1084,8 +1084,11 @@ has not caught up returns the existing typed freshness or availability refusal.
 Configured scalar and vector columnar sources stay cold until demand. One owned
 worker builds independently validated disposable V2 views under
 `projections_root/follower-columnar`; no source artifact is required and no local
-authoritative control is written. Cold or activating sources return the existing
-typed Building/unavailable outcome and keep columnar health degraded. Failed
+authoritative control is written. Cold or activating sources return the typed
+Building outcome to projected queries; a RiffQL query that reads one returns
+the freshness refusal `RDB-PROJECTION-0103` with `retry` / `retry_later`
+guidance, which first-party clients retry within `maximum_attempts`. These
+sources keep columnar health degraded until they publish. Failed
 materialization remains closed until owned recovery or restart; a request cannot
 clear failure. Restart rebuilds these disposable views from the completed prefix.
 

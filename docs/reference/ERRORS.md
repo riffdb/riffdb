@@ -83,6 +83,21 @@ after a durable primary fence, including after restart. It uses
 registration, sequence or credential. Fencing cannot be undone; retrying a
 command does not reopen admission. See [follower administration](../operations/FOLLOWER-ADMINISTRATION.md).
 
+`RDB-PROJECTION-0103` (`FAILED_PRECONDITION`, `retry` recovery, `retry_later`
+fix) means no derived provider snapshot satisfied the query's freshness within
+its bounded wait. That includes an exact provider (exact text, long pattern,
+exact predicate, nullable predicate or tokenized `text_index`) still building
+or rebuilding when its readiness window ends, and the first demand of a cold
+columnar or vector source. The Rust client, and the Python, TypeScript and Go
+clients through `riffdb-driverd`, retry it with backoff within the query's
+`maximum_attempts` and never past the caller's deadline; with one attempt the
+caller receives it directly. `RDB-QUERY-0102` (`refresh_contract` recovery,
+`pin_active_module` fix) stays for a query the contract or deployed module
+cannot serve: a query name absent from the module, a role or row policy that
+no longer matches, a degraded, invalid or unregistered projection source, a
+result that exceeds a candidate or scan bound, or exhausted exact-provider
+capacity.
+
 Detectable scoped-token or discovery-fence history mismatches return
 `RDB-HISTORY-0101`. Unresolved opaque process-local continuations, including
 foreign or obsolete handles, return `RDB-CURSOR-0101` without releasing a page.

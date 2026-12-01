@@ -150,11 +150,13 @@ share the worker.
 
 If building, rebuilding, or freshness work does not finish inside that bound,
 or if capacity exhaustion, corruption, stale state, or generation retirement
-is observed, the query returns the corresponding typed refusal. A build that
-outlasts the readiness window returns `RDB-QUERY-0102`, as the other exact
-providers do. It never
-reports provider activation as generic storage unavailability and never serves
-a lower frontier or partial candidate population.
+is observed, the query returns the corresponding typed refusal. A build or
+rebuild that outlasts the readiness window returns the freshness refusal
+`RDB-PROJECTION-0103` with `retry` / `retry_later` guidance, as the other exact
+providers do, and first-party clients retry it within the query's
+`maximum_attempts` and deadline. It never reports provider activation as
+generic storage unavailability or as a contract problem, and never serves a
+lower frontier or partial candidate population.
 
 The provider and ordinary candidate sources share one admission-head-fenced
 participant proof. For a finite partition set, that proof binds every

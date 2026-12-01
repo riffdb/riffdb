@@ -53,7 +53,11 @@ Exact result sets and projected vector reads use four projection codes. `RDB-PRO
 reports that the declared providers cannot prove one common epoch;
 `RDB-PROJECTION-0102` reports that a requested snapshot has retired; and
 `RDB-PROJECTION-0103` reports that no retained snapshot satisfies the requested
-freshness floor. `RDB-PROJECTION-0104` reports that a retained nearest-query
+freshness floor, including a derived provider or columnar source that is still
+building or rebuilding when the server's bounded wait ends. Generated query
+methods retry `RDB-PROJECTION-0103` with backoff within the query's
+`maximum_attempts` (default 3) and the caller's deadline, so a caller sees it
+only once that budget is spent. `RDB-PROJECTION-0104` reports that a retained nearest-query
 artifact predates the required compiler-owned projected source; regenerate,
 deploy, and pin the current query module. The first and third permit a bounded retry. The retired-
 snapshot response requires a new first-page/current-snapshot request. None of

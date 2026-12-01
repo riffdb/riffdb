@@ -248,15 +248,18 @@ rather than stable traversal across concurrent writes. Use ordinary cursor
 queries when snapshot-bound continuation is required.
 
 The initial request waits for a fixed, bounded readiness window while the
-derived provider builds in the background. It may still return
-`RDB-QUERY-0102` when that window expires. `RDB-PROJECTION-0101` means the
+derived provider builds in the background. `RDB-PROJECTION-0101` means the
 required providers cannot prove one common epoch, `RDB-PROJECTION-0102` means
 the requested snapshot retired, and `RDB-PROJECTION-0103` means no provider
 snapshot yet satisfies the request's current or read-after-commit freshness.
+A provider still building or rebuilding when the readiness window expires is
+that same `RDB-PROJECTION-0103`, with `retry` / `retry_later` guidance.
 Generated clients expose these as the same typed application error codes on
-every transport. A host may retry these lifecycle outcomes with a bounded
-attempt budget; it must not emulate a scan, retain a stale page, or weaken
-freshness.
+every transport, and the Rust, Python, TypeScript and Go clients retry
+`RDB-PROJECTION-0103` with backoff within the query's `maximum_attempts`
+(default 3) and deadline. A host may retry these lifecycle outcomes with a
+bounded attempt budget; it must not emulate a scan, retain a stale page, or
+weaken freshness.
 
 The narrow exact-result form accepts one partition equality, one exact text
 predicate, and at most one compiler-declared optional typed equality filter.

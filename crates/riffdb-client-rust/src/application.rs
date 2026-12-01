@@ -568,6 +568,16 @@ impl PeerClient {
                         && query_error_requires_backoff_retry(&error) =>
                 {
                     let delay = crate::command::overloaded_backoff(jitter_seed, retry_index);
+                    // A retry that could not start before the caller's
+                    // deadline returns the last answer instead of sleeping
+                    // past it.
+                    if metadata.request_deadline().is_some_and(|deadline| {
+                        Instant::now()
+                            .checked_add(delay)
+                            .is_none_or(|wake| wake >= deadline)
+                    }) {
+                        return Err(error);
+                    }
                     retry_index = retry_index.saturating_add(1);
                     crate::command::apply_overloaded_backoff(delay).await;
                 }
@@ -3704,9 +3714,24 @@ fn validate_pinned_query_response(
     Ok(())
 }
 
+/// Whether a failed query attempt is retried, with backoff, within the
+/// caller's attempt budget and deadline.
+///
+/// Beyond the transport and capacity failures every operation retries, a query
+/// retries `FreshnessUnsatisfied`: the server's bounded wait ended before a
+/// provider, still building or catching up, could serve the request
+/// (ADR-0164 decision 4). Reads are side-effect free, so a fresh submission
+/// is always safe.
 const fn query_error_requires_backoff_retry(error: &ApplicationClientError) -> bool {
     match error {
-        ApplicationClientError::Client(client) => crate::command::requires_retry_backoff(client),
+        ApplicationClientError::Client(client) => {
+            crate::command::requires_retry_backoff(client)
+                || matches!(
+                    client,
+                    ClientError::Application(application)
+                        if matches!(application.code(), ApplicationErrorCode::FreshnessUnsatisfied)
+                )
+        }
         ApplicationClientError::InvalidInput
         | ApplicationClientError::InvalidResponse
         | ApplicationClientError::IdentifierUnavailable => false,
@@ -6076,6 +6101,159 @@ mod tests {
                 .expect("causal query fails over past lagging followers to promoted standby");
             assert_eq!(result.outcome, "FoundOnPromoted");
             assert_eq!(result.application_head, 92);
+        });
+    }
+
+    fn freshness_retry_fixture(
+        scripted: Vec<Result<app_v1::ExecuteQueryResponse, ClientError>>,
+    ) -> StableApplicationClient {
+        let active_contract = v1::GetActiveContractResponse {
+            result: Some(v1::get_active_contract_response::Result::Present(
+                v1::ContractDescriptor {
+                    contract_lineage: "TicketDesk".to_owned(),
+                    contract_version: 1,
+                    bundle_hash: vec![7; 32],
+                    ..v1::ContractDescriptor::default()
+                },
+            )),
+            database_alias: "default".to_owned(),
+        };
+        scripted.into_iter().fold(
+            StableApplicationClient::scripted_for_test(active_contract),
+            StableApplicationClient::push_scripted_query,
+        )
+    }
+
+    fn freshness_refusal() -> Result<app_v1::ExecuteQueryResponse, ClientError> {
+        Err(ClientError::Application(Box::new(ApplicationError::new(
+            ApplicationErrorCode::FreshnessUnsatisfied,
+            ApplicationOperation::ExecuteQuery,
+            ApplicationErrorContext::empty(),
+            None,
+        ))))
+    }
+
+    fn freshness_retry_found() -> Result<app_v1::ExecuteQueryResponse, ClientError> {
+        Ok(app_v1::ExecuteQueryResponse {
+            identity: Some(app_v1::QueryIdentity {
+                contract_lineage: "TicketDesk".to_owned(),
+                contract_version: 1,
+                contract_bundle_hash: vec![7; 32],
+                query_name: Some("TicketPage".to_owned()),
+                plan_hash: vec![2; 32],
+                module_hash: Some(vec![3; 32]),
+            }),
+            outcome: "Found".to_owned(),
+            application_head: 5,
+            fields: Vec::new(),
+            next_cursor: None,
+            selected_result_encoding: app_v1::NamedResultEncoding::LegacyRecords as i32,
+            compact_result: None,
+            packed_result: None,
+        })
+    }
+
+    fn freshness_retry_query(attempts: u32) -> NamedQuery {
+        NamedQuery::new(
+            ApplicationContract::Exact {
+                lineage: "TicketDesk".to_owned(),
+                version: 1,
+                bundle_hash: Some([7; 32]),
+            },
+            "TicketPage",
+            Some([3; 32]),
+            BTreeMap::new(),
+            None,
+        )
+        .expect("query")
+        .expect_plan_hash([2; 32])
+        .with_options(
+            QueryOptions::new()
+                .with_maximum_attempts(AttemptBudget::new(attempts).expect("budget")),
+        )
+        .expect("query options")
+    }
+
+    fn freshness_code(error: &ApplicationClientError) -> Option<ApplicationErrorCode> {
+        error.semantic_error().map(ApplicationError::code)
+    }
+
+    /// A provider still building past the server's readiness window answers
+    /// `FreshnessUnsatisfied`; the query retries it within its attempt budget.
+    // req: QRY-001, DRV-005
+    #[test]
+    fn query_retries_freshness_unsatisfied_within_its_attempt_budget() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("current-thread runtime");
+        runtime.block_on(async {
+            let metadata = CallMetadata::default();
+
+            let mut client = freshness_retry_fixture(vec![
+                freshness_refusal(),
+                freshness_refusal(),
+                freshness_retry_found(),
+            ]);
+            let result = client
+                .execute_named_query(freshness_retry_query(3), &metadata)
+                .await
+                .expect("the third attempt is served");
+            assert_eq!(result.outcome, "Found");
+            assert_eq!(client.scripted_queries().len(), 3);
+
+            let mut client =
+                freshness_retry_fixture(vec![freshness_refusal(), freshness_retry_found()]);
+            let error = client
+                .execute_named_query(freshness_retry_query(1), &metadata)
+                .await
+                .expect_err("one attempt returns the freshness refusal");
+            assert_eq!(
+                freshness_code(&error),
+                Some(ApplicationErrorCode::FreshnessUnsatisfied)
+            );
+            assert_eq!(client.scripted_queries().len(), 1);
+
+            let mut client = freshness_retry_fixture(vec![
+                freshness_refusal(),
+                freshness_refusal(),
+                freshness_refusal(),
+                freshness_retry_found(),
+            ]);
+            let error = client
+                .execute_named_query(freshness_retry_query(3), &metadata)
+                .await
+                .expect_err("the budget bounds the retries");
+            assert_eq!(
+                freshness_code(&error),
+                Some(ApplicationErrorCode::FreshnessUnsatisfied)
+            );
+            assert_eq!(client.scripted_queries().len(), 3);
+        });
+    }
+
+    /// A freshness retry never starts after the caller's deadline: when the
+    /// backoff would end past it, the last refusal is returned.
+    // req: QRY-001, DRV-005
+    #[test]
+    fn query_freshness_retry_never_sleeps_past_the_caller_deadline() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("current-thread runtime");
+        runtime.block_on(async {
+            let metadata = CallMetadata::default().with_request_deadline(Instant::now());
+            let mut client =
+                freshness_retry_fixture(vec![freshness_refusal(), freshness_retry_found()]);
+            let error = client
+                .execute_named_query(freshness_retry_query(3), &metadata)
+                .await
+                .expect_err("no retry fits before the deadline");
+            assert_eq!(
+                freshness_code(&error),
+                Some(ApplicationErrorCode::FreshnessUnsatisfied)
+            );
+            assert_eq!(client.scripted_queries().len(), 1);
         });
     }
 

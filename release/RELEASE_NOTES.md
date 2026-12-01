@@ -581,6 +581,22 @@ are not part of the `v0.2.5` artifacts.
   same way. The worker now builds partitions that a request is waiting on
   before, and between, the rebuilds of partitions that nobody is waiting on.
   See `docs/riffql/LONG-PATTERN.md`.
+- **A provider still building is a freshness refusal, and clients retry it.**
+  When an exact provider (exact text, long pattern, exact predicate, nullable
+  predicate or tokenized `text_index`) is still building or rebuilding at the
+  end of its 250 ms readiness window, or a RiffQL query is the first demand of
+  a cold columnar or vector source, the query now returns
+  `RDB-PROJECTION-0103` (`retry` / `retry_later`), as ADR-0164 requires when a
+  bounded freshness wait expires. It used to return `RDB-QUERY-0102` with
+  `refresh_contract` / `pin_active_module`, which sent callers to fix a
+  contract that was fine. The Rust client now retries `RDB-PROJECTION-0103`
+  with backoff within `QueryOptions` `maximum_attempts` (default 3), and never
+  starts a retry that would end past the caller's deadline; the Python,
+  TypeScript and Go clients get the same retry through `riffdb-driverd`.
+  `RDB-QUERY-0102` stays for queries the contract or module cannot serve,
+  degraded or unregistered sources, bound overruns and exhausted provider
+  capacity. Callers that matched `RDB-QUERY-0102` to detect a warming
+  provider should match `RDB-PROJECTION-0103`. See `docs/reference/ERRORS.md`.
 
 ## Product Binaries
 
