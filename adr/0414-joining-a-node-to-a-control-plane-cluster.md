@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-11-30
 accepted: 2026-11-30
-acceptance: 'maintainer, in session, 2026-11-30: exact text accepted as it stands at bab144c02; Amendment 1 accepted in session, 2026-12-01, exact text as it stands at 049b20302; Amendment 2 accepted in session, 2026-12-01, exact text as it stands at b5c70bf27'
+acceptance: 'maintainer, in session, 2026-11-30: exact text accepted as it stands at bab144c02; Amendment 1 accepted in session, 2026-12-01, exact text as it stands at 049b20302; Amendment 2 accepted in session, 2026-12-01, exact text as it stands at b5c70bf27; Amendment 3 accepted in session, 2026-12-01, exact text as it stands at 7c412ae7e'
 requires: [ADR-0387, ADR-0393, ADR-0410]
 amends:
   - ADR-0387 decision 11 and annex 4.5, by decisions 1, 4 and 5 here.
@@ -228,7 +228,7 @@ joiner holds the database id or the incarnation.
 4. **Unchanged.** `StreamChangelogRequest` and its validation rules do not
    change; no lineage is configured.
 
-### Amendment 3: a node that is not the designee says so (proposed)
+### Amendment 3: a node that is not the designee says so (accepted 2026-12-01)
 
 Amendment 1 decision 3 assumed a former designee refuses a member bootstrap
 "as a non-primary already does". It does not: a node whose lifecycle admits no
