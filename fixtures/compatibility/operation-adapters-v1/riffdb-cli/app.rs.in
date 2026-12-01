@@ -2971,6 +2971,19 @@ async fn application_command(
         }
         None => None,
     };
+    // ADR-0114: refuse a role this deployment cannot bind completely before
+    // any remote mutation, so no contract, module, or capability is created
+    // for it and no reduced credential is ever minted.
+    let prepared_grant = match prepared_role.as_ref() {
+        Some(compiled) => {
+            let principal = format!("app:{}", locked.manifest().application_name());
+            match deployment_role_grant(identity, compiled, &principal) {
+                Ok(grant) => Some(grant),
+                Err(terminal) => return terminal,
+            }
+        }
+        None => None,
+    };
     let deployment_installation = match load_deployment_installation(
         installation_plan.as_deref(),
         installation_campaign_id.as_deref(),
@@ -3645,7 +3658,7 @@ async fn application_command(
 
     let mut application_credential = None;
     if let Some(role) = provision_role {
-        let Some(compiled_role) = prepared_role else {
+        let (Some(compiled_role), Some(deployment_grant)) = (prepared_role, prepared_grant) else {
             return local_error(
                 identity,
                 "application_role_preflight_absent",
@@ -3782,6 +3795,7 @@ async fn application_command(
                 &deployment_root,
                 &mut state,
                 &compiled_role,
+                &deployment_grant,
                 lifetime_seconds,
                 &authentication_audience,
                 config,
@@ -3859,7 +3873,7 @@ async fn application_command(
             let disposition = match create_compiled_role_binding(
                 PreparedRoleBinding {
                     role: compiled_role.clone(),
-                    bound_grant: deployment_role_grant(&compiled_role, &principal),
+                    bound_grant: Some(deployment_grant.clone()),
                     principal,
                     actor_kind: RoleActorKind::Service,
                     lifetime_seconds: lifetime_seconds.to_string(),
@@ -11323,6 +11337,7 @@ async fn rotate_application_credential(
     deployment_root: &Path,
     state: &mut ApplicationDeploymentState,
     role: &CompiledApplicationRole,
+    deployment_grant: &CapabilityGrantV1,
     lifetime_seconds: u32,
     authentication_audience: &str,
     config: &EffectiveConfig,
@@ -11397,7 +11412,7 @@ async fn rotate_application_credential(
         let disposition = create_compiled_role_binding(
             PreparedRoleBinding {
                 role: role.clone(),
-                bound_grant: deployment_role_grant(role, &principal),
+                bound_grant: Some(deployment_grant.clone()),
                 principal,
                 actor_kind: RoleActorKind::Service,
                 lifetime_seconds: lifetime_seconds.to_string(),
@@ -12222,18 +12237,63 @@ fn role_description(role: &CompiledApplicationRole) -> serde_json::Value {
 
 /// The grant an application deployment provisions for its service principal.
 ///
-/// Deployment accepts no principal-fact input, so a role that declares no
-/// facts binds the complete empty fact set exactly as `role bind` does. That
-/// bound grant carries every operation the role names, including the reactive,
+/// Deployment accepts no principal-fact input. A role that declares no facts
+/// binds the complete empty fact set exactly as `role bind` does, so the
+/// credential carries every operation the role names, including the reactive,
 /// query, and command permissions the compiler withholds from the unbound
-/// grant once the contract declares any row policy (ADR-0114). A role that
-/// declares facts keeps the unbound grant: deployment cannot bind facts it
-/// was never given.
+/// grant once the contract declares any row policy. ADR-0114 forbids
+/// provisioning a role without one complete fact set, so a role that declares
+/// facts, or whose policy cannot bind the deployment principal, is refused with
+/// a typed error naming `role bind`; there is no fallback to the unbound grant.
 fn deployment_role_grant(
+    identity: CommandIdentity,
     role: &CompiledApplicationRole,
     principal: &str,
-) -> Option<CapabilityGrantV1> {
-    bind_role_principal_facts(role, principal, None).ok()
+) -> Result<CapabilityGrantV1, Terminal> {
+    if !role.principal_fact_schemas().is_empty() {
+        return Err(deployment_role_requires_role_bind(
+            identity,
+            role,
+            "application_role_principal_facts_required",
+            "the application role declares principal facts; deployment cannot provision it without one complete operator-owned fact set",
+            "bind_with_principal_facts",
+            "riffdb role bind <APPLICATION_SOURCE> --role <ROLE> --principal <PRINCIPAL> --actor-kind service --audience <AUDIENCE> --principal-facts <JSON_OBJECT_PATH> --credential-output <PATH>",
+        ));
+    }
+    let principal = ActorId::new(principal.to_owned()).map_err(|_| invalid_input(identity))?;
+    role.bind_principal_facts_for(&principal, CapabilityPrincipalFactsV1::empty())
+        .map_err(|_| {
+            deployment_role_requires_role_bind(
+                identity,
+                role,
+                "application_role_principal_unbindable",
+                "the application role cannot be bound to the deployment principal; its selected row policy requires an explicit principal",
+                "bind_with_role_bind",
+                "riffdb role bind <APPLICATION_SOURCE> --role <ROLE> --principal <UUID> --actor-kind service --audience <AUDIENCE> --credential-output <PATH>",
+            )
+        })
+}
+
+fn deployment_role_requires_role_bind(
+    identity: CommandIdentity,
+    role: &CompiledApplicationRole,
+    code: &'static str,
+    message: &'static str,
+    recovery_action: &'static str,
+    remedy: &'static str,
+) -> Terminal {
+    let detail = serde_json::json!({
+        "code": code,
+        "message": message,
+        "role": role.role_name(),
+        "required_facts": role.principal_fact_schemas().iter().map(|fact| serde_json::json!({
+            "name": fact.name(),
+            "type": fact.value_type(),
+        })).collect::<Vec<_>>(),
+        "recovery_action": recovery_action,
+        "remedy": remedy,
+    });
+    local_error_with(identity, &detail, code, message, 2)
 }
 
 fn bind_role_principal_facts(

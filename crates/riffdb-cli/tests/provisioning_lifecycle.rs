@@ -831,7 +831,7 @@ fn fresh_vector_contract_reports_healthy_staleness_and_provisions_role() -> Test
 fn deploy_provisioned_role_consumes_its_event_stream_like_role_bind() -> TestResult<()> {
     const ROLE: &str = "StreamReader";
     const POLICY: &str = "\n  row policy LabelAccess on Label {\n    \
-        allow read when true\n    allow create when true\n  }\n}\n";
+        allow read when true\n    allow create when true\n  }\n";
     const ORGANIZATION: &str =
         r#"organization_id={"type":"uuid","value":"018f0f8b-7c6d-7e31-8a4f-2c2d37a52b11"}"#;
 
@@ -844,23 +844,10 @@ fn deploy_provisioned_role_consumes_its_event_stream_like_role_bind() -> TestRes
     // The reactive ticketdesk application with one row policy on `Label` and
     // a single role that consumes only the `TicketEvents` stream.
     let app_src = work.path().join("stream-app");
-    copy_dir_recursive(&workspace_root().join("examples/ticketdesk"), &app_src)?;
-    let contract_path = app_src.join("riffdb/contract.riff");
-    let contract = fs::read_to_string(&contract_path)?;
-    let protected = contract
-        .trim_end()
-        .strip_suffix('}')
-        .ok_or_else(|| err("ticketdesk contract no longer ends its contract block"))?;
-    fs::write(&contract_path, format!("{protected}{POLICY}"))?;
-    let manifest_path = app_src.join("riffdb.application.json");
-    let mut manifest: Value = serde_json::from_slice(&fs::read(&manifest_path)?)?;
-    let object = manifest
-        .as_object_mut()
-        .ok_or_else(|| err("ticketdesk manifest is not an object"))?;
-    // Row policies need the V6 source, whose roles name their selected policies.
-    object.insert("schema".to_owned(), json!("riffdb.application-source/v6"));
-    object.insert(
-        "roles".to_owned(),
+    let manifest_path = write_ticketdesk_variant(
+        &bins,
+        &app_src,
+        POLICY,
         json!([{
             "name": ROLE,
             "environment": "development",
@@ -872,16 +859,7 @@ fn deploy_provisioned_role_consumes_its_event_stream_like_role_bind() -> TestRes
             "agent_subscriptions": [],
             "row_policies": []
         }]),
-    );
-    fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest)?)?;
-    let locked = run_cli(&bins.riffdb, &app_src, &["application", "lock", "--write"])?;
-    if !locked.status.success() {
-        return Err(err(format!(
-            "locking the stream application failed: stdout={} stderr={}",
-            String::from_utf8_lossy(&locked.stdout),
-            String::from_utf8_lossy(&locked.stderr),
-        )));
-    }
+    )?;
     let lock: Value =
         serde_json::from_slice(&fs::read(app_src.join("riffdb.application.lock.json"))?)?;
     let module_hash = lock["reactive_modules"][0]["module_hash"]
@@ -1027,6 +1005,209 @@ fn deploy_provisioned_role_consumes_its_event_stream_like_role_bind() -> TestRes
 
     server.stop()?;
     Ok(())
+}
+
+/// ADR-0114: a role that declares principal facts cannot be provisioned without
+/// one complete fact set. Deployment takes no facts document, so `application
+/// deploy --provision-role` and `application bind-dev-role` refuse such a role
+/// with a typed error naming `role bind --principal-facts`, before any remote
+/// mutation and without minting a capability or a credential file.
+// req: DX-004
+#[test]
+fn deploy_refuses_a_fact_declaring_role_without_minting_a_capability() -> TestResult<()> {
+    const ROLE: &str = "LabelWriter";
+    const POLICY: &str = "\n  principal fact org_ids: list<uuid, 8>\n\n  \
+        row policy LabelAccess on Label {\n    \
+        allow read when organization_id in principal.fact.org_ids\n    \
+        allow create when organization_id in principal.fact.org_ids\n  }\n";
+
+    let bins = WorkspaceBinaries::resolve()?;
+    let work = tempfile::Builder::new()
+        .prefix("riffdb-prov-facts-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let app_src = work.path().join("facts-app");
+    let manifest_path = write_ticketdesk_variant(
+        &bins,
+        &app_src,
+        POLICY,
+        json!([{
+            "name": ROLE,
+            "environment": "development",
+            "tenant_scope": "global",
+            "queries": [],
+            "commands": ["CreateLabel"],
+            "event_streams": [],
+            "watch_queries": [],
+            "agent_subscriptions": [],
+            "row_policies": ["LabelAccess"]
+        }]),
+    )?;
+    let lock_path = app_src.join("riffdb.application.lock.json");
+
+    let server_port = reserve_loopback_port()?;
+    let certs = TlsMaterial::copy_from_fixtures(work.path())?;
+    let server_config = write_multi_db_server_config(work.path(), server_port, &certs)?;
+    let mut server = DaemonProcess::spawn(&bins.riffdbd, &server_config)?;
+    server.wait_ready()?;
+    let endpoint = format!("https://127.0.0.1:{server_port}");
+    let ca_pem = path_str(&certs.ca_pem)?.to_owned();
+    let connection = [
+        "--output",
+        "json",
+        "--endpoint",
+        endpoint.as_str(),
+        "--tls-trust-root",
+        ca_pem.as_str(),
+        "--database",
+        "default",
+    ];
+    let creds_dir = work.path().join("creds");
+    fs::create_dir_all(&creds_dir)?;
+    fs::set_permissions(&creds_dir, fs::Permissions::from_mode(0o700))?;
+    let op_cred = creds_dir.join("operator.credential");
+    let op_cred_str = path_str(&op_cred)?.to_owned();
+    let boot = run_cli_json(
+        &bins.riffdb,
+        work.path(),
+        &[
+            &connection[..],
+            &[
+                "capability",
+                "bootstrap",
+                "--operator",
+                "--bearer-output",
+                &op_cred_str,
+            ],
+        ]
+        .concat(),
+    )?;
+    assert_eq!(boot["ok"], true, "{boot}");
+
+    let deployments = work.path().join("deployments");
+    fs::create_dir_all(&deployments)?;
+    fs::set_permissions(&deployments, fs::Permissions::from_mode(0o700))?;
+    let provisioned = creds_dir.join("provisioned.credential");
+    let deploy = [
+        "application",
+        "deploy",
+        path_str(&manifest_path)?,
+        "--lock",
+        path_str(&lock_path)?,
+        "--provision-role",
+        ROLE,
+        "--deployment-dir",
+        path_str(&deployments)?,
+        "--credential-output",
+        path_str(&provisioned)?,
+    ];
+    let bind_dev = [
+        "application",
+        "bind-dev-role",
+        path_str(&manifest_path)?,
+        "--lock",
+        path_str(&lock_path)?,
+        "--role",
+        ROLE,
+    ];
+    for command in [&deploy[..], &bind_dev[..]] {
+        let out = run_cli(
+            &bins.riffdb,
+            work.path(),
+            &[
+                &connection[..],
+                &["--credential-file", op_cred_str.as_str()],
+                command,
+            ]
+            .concat(),
+        )?;
+        let body: Value = serde_json::from_slice(&out.stdout).map_err(|e| {
+            err(format!(
+                "{command:?} emitted no JSON ({e}): stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            ))
+        })?;
+        assert!(!out.status.success(), "{command:?} succeeded: {body}");
+        assert_eq!(body["ok"], false, "{command:?}: {body}");
+        assert_eq!(
+            body["error"]["code"], "application_role_principal_facts_required",
+            "{command:?}: {body}"
+        );
+        assert_eq!(body["error"]["role"], ROLE, "{body}");
+        assert_eq!(
+            body["error"]["recovery_action"], "bind_with_principal_facts",
+            "{body}"
+        );
+        assert_eq!(
+            body["error"]["required_facts"][0]["name"], "org_ids",
+            "{body}"
+        );
+    }
+    assert!(
+        !provisioned.exists(),
+        "a refused deployment retained a credential file"
+    );
+
+    server.stop()?;
+    // The only capability in the stopped database is the bootstrap operator.
+    let listed = run_cli_json(
+        &bins.riffdb,
+        work.path(),
+        &[
+            "--output",
+            "json",
+            "capability",
+            "list",
+            "--database-path",
+            path_str(&work.path().join("data/default.redb"))?,
+        ],
+    )?;
+    let capabilities = listed["result"]["capabilities"]
+        .as_array()
+        .ok_or_else(|| err(format!("capability list has no capabilities: {listed}")))?;
+    assert_eq!(
+        capabilities.len(),
+        1,
+        "a refused provisioning minted: {listed}"
+    );
+    Ok(())
+}
+
+/// Copies the reactive ticketdesk example to `app_src`, appends `declarations`
+/// to its contract, replaces its roles with `roles` under the V6 source (whose
+/// roles name their selected row policies), and writes the lock.
+fn write_ticketdesk_variant(
+    bins: &WorkspaceBinaries,
+    app_src: &Path,
+    declarations: &str,
+    roles: Value,
+) -> TestResult<PathBuf> {
+    copy_dir_recursive(&workspace_root().join("examples/ticketdesk"), app_src)?;
+    let contract_path = app_src.join("riffdb/contract.riff");
+    let contract = fs::read_to_string(&contract_path)?;
+    let body = contract
+        .trim_end()
+        .strip_suffix('}')
+        .ok_or_else(|| err("ticketdesk contract no longer ends its contract block"))?;
+    fs::write(&contract_path, format!("{body}{declarations}}}\n"))?;
+    let manifest_path = app_src.join("riffdb.application.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&manifest_path)?)?;
+    let object = manifest
+        .as_object_mut()
+        .ok_or_else(|| err("ticketdesk manifest is not an object"))?;
+    object.insert("schema".to_owned(), json!("riffdb.application-source/v6"));
+    object.insert("roles".to_owned(), roles);
+    fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest)?)?;
+    let locked = run_cli(&bins.riffdb, app_src, &["application", "lock", "--write"])?;
+    if !locked.status.success() {
+        return Err(err(format!(
+            "locking the ticketdesk variant failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&locked.stdout),
+            String::from_utf8_lossy(&locked.stderr),
+        )));
+    }
+    Ok(manifest_path)
 }
 
 #[cfg(feature = "test-fixtures")]

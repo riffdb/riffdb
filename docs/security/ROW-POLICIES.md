@@ -241,3 +241,12 @@ for each member.
 When a selected policy reads `principal.id`, the bound principal must be a
 canonical lowercase UUID. Diagnostics may name the required fact and public
 type but never render its value.
+
+`riffdb application deploy --provision-role`, `riffdb push --provision-role`
+and `riffdb application bind-dev-role` take no facts document. They refuse a
+role that declares principal facts with
+`application_role_principal_facts_required`, and a role whose policy cannot
+bind `app:<application>` with `application_role_principal_unbindable`. Both
+refusals happen before any remote change and mint no capability; bind such a
+role with `role bind` as shown above. See
+[application manifests](../getting-started/APPLICATION-MANIFEST.md).
