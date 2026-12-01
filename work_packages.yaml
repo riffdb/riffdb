@@ -43259,6 +43259,11 @@ work_packages:
   - crates/riffdb-server/src/follower_online_migration.rs
   - crates/riffdb-server/src/replication_transport_source_tests.rs
   - crates/riffdb-server/src/replication_projection_recovery_tests.rs
+  - crates/riffdb-server/src/replication_source.rs
+  - crates/riffdb-server/src/replication_source_tests.rs
+  - crates/riffdb-service/src/replication.rs
+  - crates/riffdb-storage-redb/src/migration_cutover_stage.rs
+  - tests/storage_recovery/online_cutover_compose_commit.rs
   - tests/replication_follower.rs
   - tests/replication_follower/**
   - docs/operations/FOLLOWER-ADMINISTRATION.md
