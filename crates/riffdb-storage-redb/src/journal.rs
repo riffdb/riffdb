@@ -68,8 +68,10 @@ const EXTENT_DATA_OFFSET: usize = EXTENT_HEADER_SLOT_BYTES * EXTENT_HEADER_SLOT_
 pub const COMPACT_EXTENT_DATA_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum logical frame bytes in the compact journal extent profile (4 MiB, ADR-0317).
 pub const COMPACT_MAX_JOURNAL_FRAME_BYTES: usize = 4 * 1024 * 1024;
-/// Physical utilization threshold at which the compact profile begins background spare preparation (2 MiB, ADR-0317).
-pub const COMPACT_LAZY_SPARE_THRESHOLD_BYTES: usize = COMPACT_EXTENT_DATA_BYTES / 4;
+/// Physical utilization at which the compact profile's checkpoint progress
+/// reaches the spare-preparation threshold: a quarter of its 4 MiB physical
+/// checkpoint start (1 MiB, ADR-0317 Amendment 1 item 2).
+pub const COMPACT_LAZY_SPARE_THRESHOLD_BYTES: usize = COMPACT_EXTENT_DATA_BYTES / 8;
 /// Data capacity of every extent written so far. Each extent stamps its own
 /// capacity, so recovery reads it whatever the configured size, and the open
 /// path replaces a recovered extent of another size with one of the configured
@@ -88,13 +90,15 @@ pub(crate) const EXTENT_DATA_BYTES: usize = LEGACY_EXTENT_DATA_BYTES;
 #[cfg(test)]
 const EXTENT_FILE_BYTES: usize = EXTENT_DATA_OFFSET + EXTENT_DATA_BYTES;
 
-/// Per-database durability journal extent sizing and spare-allocation profile (ADR-0317).
+/// Per-database durability journal extent sizing profile (ADR-0317). Both
+/// profiles prepare the next spare lazily, once checkpoint progress reaches a
+/// quarter, and pace it to be ready at seven eighths (Amendment 1).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum JournalExtentProfile {
-    /// Standard extent capacity (`320 MiB` in production, `40 MiB` in test builds) with eager spare preparation.
+    /// Standard extent capacity (`320 MiB` in production, `40 MiB` in test builds).
     #[default]
     Standard,
-    /// Compact `8 MiB` extent capacity with `4 MiB` physical checkpoint threshold and lazy spare preparation at `25%` (`2 MiB`) utilization.
+    /// Compact `8 MiB` extent capacity with a `4 MiB` physical checkpoint threshold.
     Compact,
 }
 
@@ -126,17 +130,44 @@ impl JournalExtentProfile {
             Self::Compact => Some(COMPACT_EXTENT_DATA_BYTES / 2),
         }
     }
+}
 
-    /// Whether background `.riffjournal.spare` preparation should run at the current utilization.
-    #[must_use]
-    pub const fn should_prepare_spare(self, physical_bytes: usize, transitions: usize) -> bool {
-        match self {
-            Self::Standard => true,
-            Self::Compact => {
-                physical_bytes >= COMPACT_LAZY_SPARE_THRESHOLD_BYTES
-                    || transitions >= MAX_JOURNAL_SUFFIX_TRANSITIONS / 8
-            }
-        }
+/// The active extent's checkpoint progress (ADR-0317 Amendment 1 item 1): the
+/// largest of its counters, each over the start value that rotates it, in
+/// millionths. Progress of one million or more is exactly the condition under
+/// which `start_async_checkpoint` rotates.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct CheckpointProgress(u32);
+
+impl CheckpointProgress {
+    /// Progress at which the writer starts preparing the next spare.
+    pub(crate) const SPARE_PREPARATION: Self = Self(crate::media::CHECKPOINT_PROGRESS_SCALE / 4);
+
+    /// The largest `count / start` ratio, saturating at four rotations' worth
+    /// so it always fits; a zero start value counts as reached.
+    pub(crate) fn of(ratios: [(usize, usize); 4]) -> Self {
+        let scale = u128::from(crate::media::CHECKPOINT_PROGRESS_SCALE);
+        let ceiling = scale * 4;
+        let largest = ratios
+            .into_iter()
+            .map(
+                |(count, start)| match (u128::try_from(count), u128::try_from(start)) {
+                    (Ok(_), Ok(0)) | (Err(_), _) | (_, Err(_)) => ceiling,
+                    (Ok(count), Ok(start)) => (count * scale / start).min(ceiling),
+                },
+            )
+            .max()
+            .unwrap_or(0);
+        Self(u32::try_from(largest).unwrap_or(u32::MAX))
+    }
+
+    /// Whether the writer may start preparing the next spare.
+    pub(crate) const fn reaches_spare_preparation(self) -> bool {
+        self.0 >= Self::SPARE_PREPARATION.0
+    }
+
+    pub(crate) const fn millionths(self) -> u32 {
+        self.0
     }
 }
 
@@ -3709,6 +3740,12 @@ pub(crate) fn record_seal_outcome(outcome: Result<Option<PathBuf>, JournalIoErro
     }
 }
 
+static SPARE_PREPARATIONS_STARTED: AtomicU64 = AtomicU64::new(0);
+static SPARE_ROTATION_WAITS: AtomicU64 = AtomicU64::new(0);
+static SPARE_PACED_PAUSES: AtomicU64 = AtomicU64::new(0);
+static SPARE_MIN_START_PROGRESS: AtomicU64 = AtomicU64::new(u64::MAX);
+static EXTENT_MAINTENANCE_JOBS: AtomicU64 = AtomicU64::new(0);
+
 /// Counts one background spare preparation's outcome.
 pub(crate) fn record_spare_outcome(outcome: Result<bool, JournalIoError>) {
     match outcome {
@@ -3719,6 +3756,157 @@ pub(crate) fn record_spare_outcome(outcome: Result<bool, JournalIoError>) {
         Err(_) => {
             SPARE_FAILURES.fetch_add(1, Ordering::Relaxed);
         }
+    }
+}
+
+/// Counts one spare preparation started at `progress` millionths.
+pub(crate) fn record_spare_preparation_start(progress: u32) {
+    SPARE_PREPARATIONS_STARTED.fetch_add(1, Ordering::Relaxed);
+    SPARE_MIN_START_PROGRESS.fetch_min(u64::from(progress), Ordering::Relaxed);
+}
+
+/// Counts one rotation that found no published spare and waited for one
+/// (ADR-0317 Amendment 1 item 5).
+pub(crate) fn record_spare_rotation_wait() {
+    SPARE_ROTATION_WAITS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Counts one background extent-maintenance job (sealing and, when asked,
+/// spare preparation).
+pub(crate) fn record_extent_maintenance_job() {
+    EXTENT_MAINTENANCE_JOBS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// See `riffdb_storage_redb::writer_spare_census_v1`.
+pub(crate) fn spare_census() -> [u64; 7] {
+    let started = SPARE_PREPARATIONS_STARTED.load(Ordering::Relaxed);
+    let min_start = SPARE_MIN_START_PROGRESS.load(Ordering::Relaxed);
+    [
+        started,
+        PREPARED_SPARES.load(Ordering::Relaxed),
+        SPARE_FAILURES.load(Ordering::Relaxed),
+        SPARE_ROTATION_WAITS.load(Ordering::Relaxed),
+        SPARE_PACED_PAUSES.load(Ordering::Relaxed),
+        if started == 0 { 0 } else { min_start },
+        EXTENT_MAINTENANCE_JOBS.load(Ordering::Relaxed),
+    ]
+}
+
+/// Test-fixture kill and hold points inside a paced spare preparation
+/// (`RIFFDB_TEST_SPARE_PREPARATION_FAILPOINT`), read once per process. They
+/// never exist outside `test-fixtures` builds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SparePreparationPoint {
+    /// The first preparation of the process waits, before its first chunk,
+    /// until a rotation or another joiner marks it urgent.
+    HoldFirst,
+    /// Abort as the first paced pause begins.
+    AbortInPause,
+    /// Abort after the first synced chunk, before the next chunk's write.
+    AbortBetweenChunks,
+    /// Abort after the zero-fill, before the extent header write.
+    AbortBeforeHeader,
+    /// Abort after the publishing rename, before its directory sync.
+    AbortBeforePublicationSync,
+}
+
+#[cfg(feature = "test-fixtures")]
+fn armed_spare_preparation_point() -> Option<SparePreparationPoint> {
+    static ARMED: std::sync::OnceLock<Option<SparePreparationPoint>> = std::sync::OnceLock::new();
+    *ARMED.get_or_init(|| {
+        match std::env::var("RIFFDB_TEST_SPARE_PREPARATION_FAILPOINT").as_deref() {
+            Ok("hold_first") => Some(SparePreparationPoint::HoldFirst),
+            Ok("abort_in_pause") => Some(SparePreparationPoint::AbortInPause),
+            Ok("abort_between_chunks") => Some(SparePreparationPoint::AbortBetweenChunks),
+            Ok("abort_before_header") => Some(SparePreparationPoint::AbortBeforeHeader),
+            Ok("abort_before_publication_sync") => {
+                Some(SparePreparationPoint::AbortBeforePublicationSync)
+            }
+            _ => None,
+        }
+    })
+}
+
+/// Reaches one paced-preparation point. Without `test-fixtures` it does
+/// nothing.
+fn reach_spare_preparation_point(
+    point: SparePreparationPoint,
+    pacing: Option<&crate::media::ExtentPreparationPacing>,
+) {
+    #[cfg(feature = "test-fixtures")]
+    {
+        let Some(pacing) = pacing else {
+            return;
+        };
+        if armed_spare_preparation_point() != Some(point) {
+            return;
+        }
+        if point == SparePreparationPoint::HoldFirst {
+            static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !HELD.swap(true, Ordering::AcqRel) {
+                while !pacing.is_urgent() {
+                    pacing.wait_unless_urgent(Duration::from_millis(100));
+                }
+            }
+            return;
+        }
+        crate::hooks::abort_without_core_dump();
+    }
+    #[cfg(not(feature = "test-fixtures"))]
+    let _ = (point, pacing);
+}
+
+/// Paces one extent preparation's synced zero-fill chunks against checkpoint
+/// progress (ADR-0317 Amendment 1 item 3). Without pacing it only marks
+/// chunk boundaries, so unpaced preparation keeps its exact syscalls.
+struct PreparationPace<'a> {
+    media: &'a dyn JournalMedia,
+    pacing: Option<&'a crate::media::ExtentPreparationPacing>,
+    chunk_started: Duration,
+    total: usize,
+}
+
+impl<'a> PreparationPace<'a> {
+    fn begin(
+        media: &'a dyn JournalMedia,
+        pacing: Option<&'a crate::media::ExtentPreparationPacing>,
+        total: usize,
+    ) -> Self {
+        reach_spare_preparation_point(SparePreparationPoint::HoldFirst, pacing);
+        let chunk_started = if pacing.is_some() {
+            media.extent_preparation_clock()
+        } else {
+            Duration::ZERO
+        };
+        Self {
+            media,
+            pacing,
+            chunk_started,
+            total,
+        }
+    }
+
+    /// Called after a chunk's sync, with `filled` bytes now synced. While on
+    /// schedule and work remains, pauses for as long as the chunk took.
+    fn chunk_synced(&mut self, filled: usize) {
+        let Some(pacing) = self.pacing else {
+            return;
+        };
+        let now = self.media.extent_preparation_clock();
+        let chunk = now.saturating_sub(self.chunk_started);
+        if filled < self.total {
+            reach_spare_preparation_point(SparePreparationPoint::AbortBetweenChunks, self.pacing);
+            if pacing.on_schedule(filled, self.total) {
+                reach_spare_preparation_point(SparePreparationPoint::AbortInPause, self.pacing);
+                SPARE_PACED_PAUSES.fetch_add(1, Ordering::Relaxed);
+                self.media.pause_extent_preparation(chunk, pacing);
+            }
+        }
+        self.chunk_started = self.media.extent_preparation_clock();
+    }
+
+    fn before_header(&self) {
+        reach_spare_preparation_point(SparePreparationPoint::AbortBeforeHeader, self.pacing);
     }
 }
 
@@ -4282,6 +4470,7 @@ fn prepare_recycled_extent_with_media_and_capacity(
     path: &Path,
     header: &JournalFileHeader,
     data_bytes: usize,
+    pacing: Option<&crate::media::ExtentPreparationPacing>,
 ) -> Result<(), JournalIoError> {
     let mut file = media
         .open_read_write(path)
@@ -4294,9 +4483,12 @@ fn prepare_recycled_extent_with_media_and_capacity(
         .map_err(|_| JournalIoError::Corrupt)?;
     let full = extent_file_bytes(data_bytes);
     // Preserve already allocated frame blocks. Only the trimmed tail needs
-    // allocation, on the background preparation thread, never the writer.
+    // allocation, on the background preparation thread, never the writer. A
+    // recycled extent's shorter fill is paced like a fresh one.
     let zeros = [0_u8; 64 * 1024];
     let mut offset = length.min(full);
+    let first = offset;
+    let mut pace = PreparationPace::begin(media, pacing, full - first);
     let mut unsynced = 0_usize;
     while offset < full {
         let bytes = zeros.len().min(full - offset);
@@ -4307,10 +4499,12 @@ fn prepare_recycled_extent_with_media_and_capacity(
         if unsynced >= EXTENT_ZERO_FILL_SYNC_BYTES {
             file.sync_data().map_err(|_| JournalIoError::Io)?;
             unsynced = 0;
+            pace.chunk_synced(offset - first);
         }
     }
     file.set_len(u64::try_from(full).map_err(|_| JournalIoError::Corrupt)?)
         .map_err(|_| JournalIoError::Io)?;
+    pace.before_header();
     let mut successor = current.successor(header.clone())?;
     successor.data_bytes = data_bytes;
     file.write_all_at(
@@ -4337,15 +4531,20 @@ pub(crate) fn prepare_spare_extent_with_media(
         header,
         spare_lock,
         EXTENT_DATA_BYTES,
+        None,
     )
 }
 
+/// With `pacing`, the zero-fill is paced against checkpoint progress
+/// (ADR-0317 Amendment 1 item 3); chunk size, syncs, header write, directory
+/// sync, and publication order are unchanged.
 pub(crate) fn prepare_spare_extent_with_media_and_capacity(
     media: &dyn JournalMedia,
     database_path: &Path,
     header: &JournalFileHeader,
     spare_lock: &std::sync::Mutex<()>,
     data_bytes: usize,
+    pacing: Option<&crate::media::ExtentPreparationPacing>,
 ) -> Result<bool, JournalIoError> {
     let _maintenance = ExtentMaintenanceGuard::enter();
     let spare = spare_journal_path(database_path);
@@ -4377,12 +4576,15 @@ pub(crate) fn prepare_spare_extent_with_media_and_capacity(
         // The pool claim is complete. Foreground rotation need not wait for
         // this scratch-name directory sync while holding its spare lock.
         sync_parent_with_media(media, &preparing)?;
-        prepare_recycled_extent_with_media_and_capacity(media, &preparing, header, data_bytes)?;
+        prepare_recycled_extent_with_media_and_capacity(
+            media, &preparing, header, data_bytes, pacing,
+        )?;
     } else {
         create_extent_file_with_media(
             media,
             &preparing,
             &ExtentHeader::initial_with_capacity(header.clone(), data_bytes),
+            pacing,
         )?;
     }
     let _guard = spare_lock.lock().map_err(|_| JournalIoError::Io)?;
@@ -4395,6 +4597,7 @@ pub(crate) fn prepare_spare_extent_with_media_and_capacity(
     media
         .rename(&preparing, &spare)
         .map_err(|_| JournalIoError::Io)?;
+    reach_spare_preparation_point(SparePreparationPoint::AbortBeforePublicationSync, pacing);
     sync_parent_with_media(media, &spare)?;
     Ok(true)
 }
@@ -4424,19 +4627,24 @@ fn create_extent_file_with_media(
     media: &dyn JournalMedia,
     path: &Path,
     header: &ExtentHeader,
+    pacing: Option<&crate::media::ExtentPreparationPacing>,
 ) -> Result<(), JournalIoError> {
     let mut file = media
         .create_new_read_write(path)
         .map_err(|_| JournalIoError::Io)?;
     let zeroes = vec![0_u8; 1024 * 1024];
-    let mut remaining = extent_file_bytes(header.data_bytes);
+    let total = extent_file_bytes(header.data_bytes);
+    let mut remaining = total;
+    let mut pace = PreparationPace::begin(media, pacing, total);
     let mut unsynced = 0_usize;
     while remaining != 0 {
         let count = remaining.min(zeroes.len());
+        let mut synced = false;
         let written = file.write_all(&zeroes[..count]).and_then(|()| {
             unsynced += count;
             if unsynced >= EXTENT_ZERO_FILL_SYNC_BYTES {
                 unsynced = 0;
+                synced = true;
                 file.sync_data()
             } else {
                 Ok(())
@@ -4448,7 +4656,11 @@ fn create_extent_file_with_media(
             return Err(classify_extent_creation_error(&error));
         }
         remaining -= count;
+        if synced {
+            pace.chunk_synced(total - remaining);
+        }
     }
+    pace.before_header();
     if let Err(error) = file
         .write_all_at(&header.encode(), 0)
         .and_then(|()| file.sync_data())
@@ -4488,6 +4700,7 @@ fn create_initial_extent_with_media_and_capacity(
         media,
         &replacement,
         &ExtentHeader::initial_with_capacity(expected.clone(), data_bytes),
+        None,
     )?;
     media
         .rename(&replacement, path)
@@ -4536,7 +4749,7 @@ fn normalize_extent_capacity_to(
         revision: 0,
         anchor_position: EXTENT_DATA_OFFSET,
     };
-    create_extent_file_with_media(media, &replacement, &header)?;
+    create_extent_file_with_media(media, &replacement, &header, None)?;
     media
         .rename(&replacement, path)
         .map_err(|_| JournalIoError::Io)?;
@@ -7185,7 +7398,7 @@ fn reset_journal_after_generation_with_media_and_capacity(
             if let Some(predecessor) = predecessor_generation {
                 initial.generation = predecessor.checked_add(1).ok_or(JournalIoError::Corrupt)?;
             }
-            return create_extent_file_with_media(media, path, &initial);
+            return create_extent_file_with_media(media, path, &initial, None);
         }
         Err(_) => return Err(JournalIoError::Io),
     };

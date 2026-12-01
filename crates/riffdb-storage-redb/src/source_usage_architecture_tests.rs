@@ -824,7 +824,10 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // own footprint, so the owner may rebase across it; no table recipe
         // changed. Renewed again for WP-1009's review: a direct write
         // records its carried advances right after the engine commit, before
-        // its post-commit steps; no table recipe changed.
+        // its post-commit steps; no table recipe changed. Renewed for
+        // WP-1010 (ADR-0317 Amendment 1): the
+        // journal sealer carries its preparation pacing and `SharedRedb`
+        // publishes checkpoint progress; no table recipe changed.
         "store.rs",
         "d7961dcba215268e92c06f2cd76183c2cbaf3e4cb0fa1f021cffcf39dc1a16a5",
     ),

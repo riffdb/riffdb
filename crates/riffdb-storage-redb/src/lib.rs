@@ -280,6 +280,37 @@ pub fn writer_overlay_census_v1() -> u64 {
     checkpoint_census::peak_overlay_charge()
 }
 
+/// Journal spare-extent preparation census (ADR-0317 Amendment 1), reported
+/// beside the checkpoint census: preparations started, spares published,
+/// failed preparations, rotations that found no published spare and waited
+/// for one, paced pauses, the least checkpoint progress (millionths) at which
+/// a preparation started (zero when none started), and background
+/// extent-maintenance jobs started. Process generation totals.
+#[doc(hidden)]
+#[must_use]
+pub fn writer_spare_census_v1() -> [u64; 7] {
+    journal::spare_census()
+}
+
+/// The versioned `riffdb-journal-spare-census-v1` line for
+/// [`writer_spare_census_v1`] values.
+#[doc(hidden)]
+#[must_use]
+pub fn render_writer_spare_census_v1(values: [u64; 7]) -> String {
+    let [
+        started,
+        prepared,
+        failed,
+        rotation_waits,
+        paced_pauses,
+        min_start,
+        maintenance_jobs,
+    ] = values;
+    format!(
+        "riffdb-journal-spare-census-v1\tstarted={started}\tprepared={prepared}\tfailed={failed}\trotation_waits={rotation_waits}\tpaced_pauses={paced_pauses}\tmin_start_progress_ppm={min_start}\tmaintenance_jobs={maintenance_jobs}"
+    )
+}
+
 /// Installs, once per process, the source of the epoch this node's persisted
 /// control-plane vote maps to. While it maps above the store's lineage
 /// epoch, the store writes no history receipt of its own: every receipt at
@@ -494,8 +525,8 @@ pub use maintenance::{
 };
 #[doc(hidden)]
 pub use media::{
-    JournalMedia, JournalMediaDirectory, JournalMediaFile, MediaFile, MediaFileMetadata,
-    RealJournalMedia, RedbStorageMedia,
+    ExtentPreparationPacing, JournalMedia, JournalMediaDirectory, JournalMediaFile, MediaFile,
+    MediaFileMetadata, RealJournalMedia, RedbStorageMedia,
 };
 pub use migration_stage::{
     OnlineSourceStageStanding, RedbContractMigrationContext, RedbContractMigrationImmutableWitness,

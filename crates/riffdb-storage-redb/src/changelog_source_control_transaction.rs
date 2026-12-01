@@ -1224,6 +1224,7 @@ mod tests {
             handle: worker,
             publication_complete: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             finished,
+            pacing: None,
         });
         entry.recv().unwrap();
         let epoch = ports.shared.durable_commit_epoch();

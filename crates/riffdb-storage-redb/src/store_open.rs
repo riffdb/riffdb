@@ -722,6 +722,7 @@ impl RedbStore {
                 idle_journal_lane: Mutex::new(None),
                 journal_checkpoint: Mutex::new(None),
                 journal_spare: Arc::new(Mutex::new(())),
+                journal_progress: Arc::new(std::sync::atomic::AtomicU32::new(0)),
                 journal_sealer: Mutex::new(None),
                 history_resolver: std::sync::OnceLock::new(),
                 snapshot_history_resolver: std::sync::OnceLock::new(),

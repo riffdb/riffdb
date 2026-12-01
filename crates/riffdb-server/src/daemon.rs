@@ -798,6 +798,9 @@ fn run_from_process(
     crate::shutdown_census::record_post_graph_release();
     emit_diagnostic(Diagnostic::Shutdown);
     emit_diagnostic(Diagnostic::Extents);
+    emit_diagnostic(Diagnostic::JournalSpares(
+        riffdb_storage_redb::writer_spare_census_v1(),
+    ));
     emit_diagnostic(Diagnostic::Receipts);
     emit_diagnostic(Diagnostic::SourceValidation);
     emit_diagnostic(Diagnostic::SourceAdmission);
@@ -5573,6 +5576,9 @@ async fn supervise_ready_process(
         emit_diagnostic(Diagnostic::Checkpoint(*shutdown_stages));
         emit_diagnostic(Diagnostic::Shutdown);
         emit_diagnostic(Diagnostic::Extents);
+        emit_diagnostic(Diagnostic::JournalSpares(
+            riffdb_storage_redb::writer_spare_census_v1(),
+        ));
         emit_diagnostic(Diagnostic::Receipts);
         emit_diagnostic(Diagnostic::SourceValidation);
         emit_diagnostic(Diagnostic::SourceAdmission);

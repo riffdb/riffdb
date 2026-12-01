@@ -394,6 +394,13 @@ release (`docs/compatibility.md`; there is no upgrade edge before 1.0).
 Extent creation reserves and physically zero-fills its fixed capacity before
 the database becomes ready. Insufficient space therefore fails during startup,
 backup staging, or restore staging—not after a command has been accepted.
+The next journal (spare) extent is not created at open or restore: it is
+zero-filled in the background once the active extent is a quarter of the way
+to its checkpoint rotation, paced to finish before that rotation. Recovery
+discards a partial or unused spare, so a restored or reopened database holds
+only its active and sealed extents until it is written again. A rotation that
+finds no spare creates one first; a capacity failure there refuses the
+admission with the typed error before any command is accepted.
 
 The journal format is local recovery media. Replication and changelog records
 continue to derive from published durable frontiers and do not copy journal

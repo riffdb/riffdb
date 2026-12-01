@@ -111,6 +111,9 @@ impl SharedRedb {
             // The installed extent is retained history now (ADR-0263): it is
             // sealed, not recycled. The sealer retires and seals it off the
             // writer's path; the next rotation waits for the checkpoint name.
+            // It prepares no spare: the next one is started by an admission
+            // once the new active extent's progress reaches a quarter
+            // (ADR-0317 Amendment 1 item 2).
             self.start_journal_sealer_with_spare(
                 crate::journal::JournalFileHeader::with_frontiers(
                     runtime.database_id,
@@ -118,10 +121,7 @@ impl SharedRedb {
                     runtime.last_administration_sequence,
                     runtime.last_hash,
                 ),
-                self.extent_profile.should_prepare_spare(
-                    runtime.suffix_physical_bytes,
-                    runtime.suffix_transitions,
-                ),
+                false,
             )?;
             #[cfg(feature = "test-fixtures")]
             if let Some(controller) = &self.test_controller {

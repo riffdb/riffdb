@@ -127,6 +127,26 @@ fn graceful_close_does_not_prepare_a_spare_it_immediately_deletes() {
     );
 }
 
+/// Raises the open writer's physical suffix to a quarter of the profile's
+/// physical checkpoint start and admits, as a frame admission would.
+fn cross_spare_preparation_threshold(ports: &RedbOperationalPorts) {
+    let quarter = ports
+        .shared
+        .extent_profile
+        .checkpoint_start_physical_bytes()
+        .unwrap()
+        / 4;
+    ports
+        .shared
+        .journal_runtime
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .suffix_physical_bytes = quarter;
+    ports.shared.maybe_start_async_checkpoint().unwrap();
+}
+
 // req: REC-001, REC-002, REC-004, STO-032, PERF-019
 #[test]
 fn ordinary_journal_runtime_still_prepares_its_spare_before_close() {
@@ -135,6 +155,12 @@ fn ordinary_journal_runtime_still_prepares_its_spare_before_close() {
     let root = ports.shared.capture_checkpoint_root().unwrap();
     *ports.shared.durable_read_frontier.write().unwrap() = Some(root);
     drop(ports.shared.journal_runtime().unwrap());
+    ports.shared.join_journal_sealer();
+    // An empty active extent is below a quarter of checkpoint progress, so
+    // opening the writer prepares nothing (ADR-0317 Amendment 1 item 2).
+    assert_eq!(media.creates.load(Ordering::Relaxed), 0);
+    assert!(!crate::journal::spare_journal_path(&ports.shared.path).exists());
+    cross_spare_preparation_threshold(&ports);
     ports.shared.join_journal_sealer();
     assert_eq!(media.creates.load(Ordering::Relaxed), 1);
     assert!(crate::journal::spare_journal_path(&ports.shared.path).is_file());
@@ -174,6 +200,9 @@ fn failed_close_leaves_later_writer_spare_preparation_intact() {
     drop(meta);
     drop(read);
     drop(ports.shared.journal_runtime().unwrap());
+    ports.shared.join_journal_sealer();
+    assert_eq!(media.creates.load(Ordering::Relaxed), 0);
+    cross_spare_preparation_threshold(&ports);
     ports.shared.join_journal_sealer();
     assert_eq!(media.creates.load(Ordering::Relaxed), 1);
     assert!(crate::journal::spare_journal_path(&ports.shared.path).is_file());
@@ -410,17 +439,35 @@ fn compact_extent_profile_defers_spare_until_utilization_threshold_or_checkpoint
         "post-checkpoint sealer in compact profile must also defer spare when new suffix is empty"
     );
 
-    // 3. Cross the compact utilization threshold and verify background spare preparation
+    // 3. Just below the compact 1 MiB physical threshold (a quarter of the 4 MiB physical
+    // checkpoint start, ADR-0317 Amendment 1 item 2) and below 8,192 transitions, an admission
+    // prepares nothing.
+    assert_eq!(crate::COMPACT_LAZY_SPARE_THRESHOLD_BYTES, 1024 * 1024);
+    {
+        let mut runtime = ports.shared.journal_runtime.lock().unwrap();
+        let runtime = runtime.as_mut().unwrap();
+        runtime.suffix_physical_bytes = 1024 * 1024 - 4096;
+        runtime.suffix_transitions = 8_191;
+    }
+    ports.shared.maybe_start_async_checkpoint().unwrap();
+    ports.shared.join_journal_sealer();
+    assert!(
+        !spare_path.exists(),
+        "below a quarter of checkpoint progress no spare may be prepared"
+    );
+    assert_eq!(media.creates.load(Ordering::Relaxed), 0);
+
+    // 4. Cross the 1 MiB compact utilization threshold and verify background spare preparation
     // allocates an 8 MiB .riffjournal.spare off the writer path.
     {
         let mut runtime = ports.shared.journal_runtime.lock().unwrap();
-        runtime.as_mut().unwrap().suffix_physical_bytes = crate::COMPACT_LAZY_SPARE_THRESHOLD_BYTES;
+        runtime.as_mut().unwrap().suffix_physical_bytes = 1024 * 1024;
     }
     ports.shared.maybe_start_async_checkpoint().unwrap();
     ports.shared.join_journal_sealer();
     assert!(
         spare_path.is_file(),
-        "crossing COMPACT_LAZY_SPARE_THRESHOLD_BYTES must prepare .riffjournal.spare"
+        "crossing the 1 MiB compact threshold must prepare .riffjournal.spare"
     );
     assert_eq!(
         std::fs::metadata(&spare_path).unwrap().len(),

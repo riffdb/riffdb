@@ -164,6 +164,19 @@ maintenance, replicated availability, and crash recovery backed by the passing
 The changes in this section are in the source tree after the `v0.2.5` tag and
 are not part of the `v0.2.5` artifacts.
 
+- **Journal spare extents are prepared lazily and paced (`ADR-0317`
+  Amendment 1, `WP-1010`).** A `standard` database zero-filled a `320 MiB`
+  spare journal extent on every open, restart, and hibernation wake, and
+  after every checkpoint, whether or not it then wrote. On one consumer NVMe
+  disk this made the first contract deploy on a fresh database about 800 ms
+  slower. Both extent profiles now start the spare only once the active
+  extent is a quarter of the way to its checkpoint rotation, and pace its
+  synced 2 MiB chunks so it is ready by seven eighths. Bootstrap and a first
+  deploy fill no spare. A rotation that finds no spare completes one first,
+  as before, and counts it in the new `riffdb-journal-spare-census-v1`
+  shutdown diagnostic (`rotation_waits`). `compact` starts at `1 MiB` written
+  instead of `2 MiB`. No configuration, stored byte, or recovery rule changes.
+
 - **One `riffdb-driverd` serves two versions of a role with read replicas.**
   A driver host with two `[[applications]]` for the same database and role
   (for example `v1` and `v2`) and `read_replica_endpoints` failed every `v1`

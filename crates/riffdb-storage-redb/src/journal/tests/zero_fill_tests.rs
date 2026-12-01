@@ -226,3 +226,219 @@ fn recycled_spare_zero_fill_syncs_each_bounded_chunk_and_keeps_allocated_frames(
     assert_eq!(tail.transition_count, 0);
     assert!(!tail.incomplete_tail);
 }
+
+/// Counting media with a deterministic preparation clock and a recorded,
+/// non-sleeping pause, so pacing is observed without wall time (ADR-0113).
+#[derive(Debug, Default)]
+struct PacedMedia {
+    counting: CountingMedia,
+    /// Each data sync is charged this many milliseconds of device time.
+    sync_millis: u64,
+    /// (pause, unsynced bytes when it began).
+    pauses: Mutex<Vec<(Duration, usize)>>,
+}
+
+impl JournalMedia for PacedMedia {
+    fn open_directory(&self, path: &Path) -> io::Result<Box<dyn JournalMediaDirectory>> {
+        self.counting.open_directory(path)
+    }
+    fn try_exists(&self, path: &Path) -> io::Result<bool> {
+        self.counting.try_exists(path)
+    }
+    fn metadata(&self, path: &Path) -> io::Result<MediaFileMetadata> {
+        self.counting.metadata(path)
+    }
+    fn open_read(&self, path: &Path) -> io::Result<MediaFile> {
+        self.counting.open_read(path)
+    }
+    fn open_read_write(&self, path: &Path) -> io::Result<MediaFile> {
+        self.counting.open_read_write(path)
+    }
+    fn create_new_read_write(&self, path: &Path) -> io::Result<MediaFile> {
+        self.counting.create_new_read_write(path)
+    }
+    fn create_new_write_only(&self, path: &Path) -> io::Result<MediaFile> {
+        self.counting.create_new_write_only(path)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.counting.rename(from, to)
+    }
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        self.counting.remove_file(path)
+    }
+    fn sync_parent_data(&self, path: &Path) -> io::Result<()> {
+        self.counting.sync_parent_data(path)
+    }
+    fn sync_parent_all(&self, path: &Path) -> io::Result<()> {
+        self.counting.sync_parent_all(path)
+    }
+    fn extent_preparation_clock(&self) -> Duration {
+        let syncs = self.counting.census.lock().unwrap().data_syncs;
+        Duration::from_millis(self.sync_millis * u64::try_from(syncs).unwrap())
+    }
+    fn pause_extent_preparation(
+        &self,
+        pause: Duration,
+        _pacing: &crate::media::ExtentPreparationPacing,
+    ) {
+        let unsynced = self.counting.census.lock().unwrap().unsynced;
+        self.pauses.lock().unwrap().push((pause, unsynced));
+    }
+}
+
+fn paced_media() -> PacedMedia {
+    PacedMedia {
+        sync_millis: 7,
+        ..PacedMedia::default()
+    }
+}
+
+/// Prepares a fresh spare under `pacing` and returns the recorded pauses.
+fn prepare_paced_spare(
+    label: &str,
+    media: &PacedMedia,
+    pacing: &crate::media::ExtentPreparationPacing,
+) -> Vec<(Duration, usize)> {
+    let database_path = TestPath::new(label);
+    let header = JournalFileHeader::new(database_id(63), None, [0; HASH_BYTES]);
+    assert!(
+        prepare_spare_extent_with_media_and_capacity(
+            media,
+            &database_path.0,
+            &header,
+            &Mutex::new(()),
+            EXTENT_DATA_BYTES,
+            Some(pacing),
+        )
+        .unwrap()
+    );
+    let spare = spare_journal_path(&database_path.0);
+    assert_eq!(
+        std::fs::metadata(&spare).unwrap().len(),
+        u64::try_from(extent_file_bytes(EXTENT_DATA_BYTES)).unwrap()
+    );
+    let (_, tail) = scan_journal(&spare, database_id(63), |_| {
+        panic!("paced spare has a frame")
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(tail.transition_count, 0);
+    assert!(!preparing_spare_journal_path(&database_path.0).exists());
+    let (max_unsynced, _) = media.counting.census();
+    assert!(
+        max_unsynced <= MAX_UNSYNCED_ZERO_FILL,
+        "{max_unsynced} unsynced bytes queued ahead of the journal"
+    );
+    media.pauses.lock().unwrap().clone()
+}
+
+fn progress_at(millionths: u32) -> Arc<std::sync::atomic::AtomicU32> {
+    Arc::new(std::sync::atomic::AtomicU32::new(millionths))
+}
+
+// req: STO-032, REC-001, PERF-008
+#[test]
+fn paced_spare_zero_fill_pauses_between_synced_chunks_for_each_chunks_duration() {
+    // Progress has not moved since preparation started, so every chunk is on
+    // schedule: the preparer pauses after each synced chunk except the last,
+    // for exactly that chunk's measured write and sync, with nothing unsynced.
+    let media = paced_media();
+    let pacing = crate::media::ExtentPreparationPacing::new(progress_at(250_000));
+    let pauses = prepare_paced_spare("paced-zero-fill-on-schedule", &media, &pacing);
+    // The extent's header slots make it 8 KiB longer than whole chunks, so
+    // every synced 2 MiB chunk leaves work behind it and is followed by a pause.
+    let total = extent_file_bytes(EXTENT_DATA_BYTES);
+    let chunk = 2 * 1024 * 1024;
+    let synced_chunks = total / chunk;
+    let followed = if total.is_multiple_of(chunk) {
+        synced_chunks - 1
+    } else {
+        synced_chunks
+    };
+    assert!(followed >= 2);
+    assert_eq!(
+        pauses.len(),
+        followed,
+        "one pause after each synced chunk that leaves work behind it"
+    );
+    for (pause, unsynced) in pauses {
+        assert_eq!(pause, Duration::from_millis(7), "a pause lasts one chunk");
+        assert_eq!(unsynced, 0, "a pause never holds an unsynced chunk");
+    }
+}
+
+// req: STO-032, REC-001, PERF-008
+#[test]
+fn paced_spare_zero_fill_never_pauses_behind_schedule_urgent_or_past_the_due_point() {
+    // Behind schedule: progress already reached the due point, so the filled
+    // fraction is always short of the spent interval.
+    let progress = progress_at(250_000);
+    let pacing = crate::media::ExtentPreparationPacing::new(Arc::clone(&progress));
+    progress.store(875_000, std::sync::atomic::Ordering::Release);
+    let media = paced_media();
+    assert!(prepare_paced_spare("paced-zero-fill-behind", &media, &pacing).is_empty());
+
+    // Urgent: a rotation is waiting, so the preparation runs unpaced.
+    let pacing = crate::media::ExtentPreparationPacing::new(progress_at(250_000));
+    pacing.mark_urgent();
+    let media = paced_media();
+    assert!(prepare_paced_spare("paced-zero-fill-urgent", &media, &pacing).is_empty());
+
+    // Started at or past seven eighths: never paused.
+    let pacing = crate::media::ExtentPreparationPacing::new(progress_at(875_000));
+    let media = paced_media();
+    assert!(prepare_paced_spare("paced-zero-fill-late-start", &media, &pacing).is_empty());
+}
+
+// req: STO-032, REC-001, PERF-008
+#[test]
+fn paced_spare_schedule_compares_filled_fraction_with_spent_interval() {
+    // p0 = 1/4 and due at 7/8: the interval is 625,000 millionths.
+    let progress = progress_at(250_000);
+    let pacing = crate::media::ExtentPreparationPacing::new(Arc::clone(&progress));
+    // Half the interval spent (p = 562,500): half filled is on schedule,
+    // anything less is behind.
+    progress.store(562_500, std::sync::atomic::Ordering::Release);
+    assert!(pacing.on_schedule(50, 100));
+    assert!(!pacing.on_schedule(49, 100));
+    // Progress that falls (a rotation reset it) counts as nothing spent.
+    progress.store(0, std::sync::atomic::Ordering::Release);
+    assert!(pacing.on_schedule(0, 100));
+    // An urgent preparation is never on schedule.
+    pacing.mark_urgent();
+    assert!(!pacing.on_schedule(100, 100));
+}
+
+// req: STO-032, REC-001, PERF-008
+#[test]
+fn paced_recycled_spare_zero_fill_pauses_only_between_synced_chunks() {
+    let database_path = TestPath::new("paced-zero-fill-recycled");
+    let database_id = database_id(64);
+    let (_, second) = sealing_extent(&database_path.0, database_id);
+    let sealed = seal_extent_with_media(&RealJournalMedia, &database_path.0, database_id)
+        .unwrap()
+        .unwrap();
+    std::fs::rename(&sealed, recycled_journal_path(&database_path.0)).unwrap();
+    let media = paced_media();
+    let pacing = crate::media::ExtentPreparationPacing::new(progress_at(300_000));
+    let header = JournalFileHeader::new(database_id, Some(sequence(2)), second.frame_hash());
+    assert!(
+        prepare_spare_extent_with_media_and_capacity(
+            &media,
+            &database_path.0,
+            &header,
+            &Mutex::new(()),
+            EXTENT_DATA_BYTES,
+            Some(&pacing),
+        )
+        .unwrap()
+    );
+    let (max_unsynced, _) = media.counting.census();
+    assert!(max_unsynced <= MAX_UNSYNCED_ZERO_FILL);
+    let pauses = media.pauses.lock().unwrap().clone();
+    assert!(
+        !pauses.is_empty(),
+        "a recycled extent's fill is paced like a fresh one"
+    );
+    assert!(pauses.iter().all(|(_, unsynced)| *unsynced == 0));
+}

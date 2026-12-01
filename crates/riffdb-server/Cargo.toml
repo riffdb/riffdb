@@ -161,6 +161,10 @@ name = "writer_fail_fast"
 path = "../../tests/writer_fail_fast.rs"
 
 [[test]]
+name = "lazy_spare_preparation"
+path = "../../tests/storage_recovery/lazy_spare_preparation.rs"
+
+[[test]]
 name = "replication_follower"
 path = "../../tests/replication_follower.rs"
 

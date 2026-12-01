@@ -19,6 +19,9 @@ use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 /// Metadata for one media path: whether it names a regular file and its
 /// current length. Mirrors the two facts the format preflight reads from
@@ -236,6 +239,105 @@ pub trait JournalMedia: std::fmt::Debug + Send + Sync {
     fn sync_parent_data(&self, path: &Path) -> io::Result<()>;
     /// Opens the parent directory and flushes it with `fsync`.
     fn sync_parent_all(&self, path: &Path) -> io::Result<()>;
+    /// Monotonic time that paced extent preparation reads to measure how long
+    /// one zero-fill chunk's write and sync held the device (ADR-0317
+    /// Amendment 1 item 3). Only differences are meaningful. A simulated
+    /// medium supplies its own clock.
+    fn extent_preparation_clock(&self) -> Duration {
+        static ORIGIN: OnceLock<Instant> = OnceLock::new();
+        ORIGIN.get_or_init(Instant::now).elapsed()
+    }
+    /// Pauses paced extent preparation for at most `pause`, returning early
+    /// once `pacing` turns urgent (a rotation is waiting for the spare). The
+    /// pause is a port operation so a simulation schedules it instead of
+    /// sleeping (ADR-0113).
+    fn pause_extent_preparation(&self, pause: Duration, pacing: &ExtentPreparationPacing) {
+        pacing.wait_unless_urgent(pause);
+    }
+}
+
+/// Scale of [`ExtentPreparationPacing`] progress values: millionths of the
+/// start value that rotates the active extent (ADR-0317 Amendment 1 item 1).
+pub(crate) const CHECKPOINT_PROGRESS_SCALE: u32 = 1_000_000;
+/// Progress at which a spare is due: seven eighths of the rotation interval.
+pub(crate) const SPARE_DUE_PROGRESS: u32 = CHECKPOINT_PROGRESS_SCALE / 8 * 7;
+
+/// Pacing state of one spare-extent preparation (ADR-0317 Amendment 1).
+///
+/// The preparer reads the active extent's live checkpoint progress, which the
+/// ordered writer publishes at each admission, against the progress at which
+/// the preparation started. After each synced chunk it is on schedule when
+/// the filled fraction is at least the fraction of the remaining interval to
+/// the due point already spent; on schedule it pauses for as long as that
+/// chunk took. A waiting rotation (or any joiner) marks it urgent, which ends
+/// the current pause and every later one.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct ExtentPreparationPacing {
+    progress: Arc<AtomicU32>,
+    start: u32,
+    urgent: Mutex<bool>,
+    wake: Condvar,
+}
+
+impl ExtentPreparationPacing {
+    /// Starts pacing against `progress`, recording its current value as the
+    /// starting progress.
+    pub(crate) fn new(progress: Arc<AtomicU32>) -> Self {
+        let start = progress.load(Ordering::Acquire);
+        Self {
+            progress,
+            start,
+            urgent: Mutex::new(false),
+            wake: Condvar::new(),
+        }
+    }
+
+    /// The checkpoint progress, in millionths, at which preparation started.
+    #[must_use]
+    pub fn start_progress(&self) -> u32 {
+        self.start
+    }
+
+    /// Whether a rotation or another joiner is waiting for this preparation.
+    #[must_use]
+    pub fn is_urgent(&self) -> bool {
+        *self.urgent.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Ends the current pause and every later one.
+    pub(crate) fn mark_urgent(&self) {
+        *self.urgent.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.wake.notify_all();
+    }
+
+    /// Blocks for at most `pause`, or until the preparation is urgent.
+    pub fn wait_unless_urgent(&self, pause: Duration) {
+        let urgent = self.urgent.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = self
+            .wake
+            .wait_timeout_while(urgent, pause, |urgent| !*urgent)
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+
+    /// Whether, with `filled` of `total` bytes prepared, the preparation is
+    /// ahead of the schedule that completes it when progress reaches the due
+    /// point: `filled / total >= (p - p0) / (7/8 - p0)`. Never when urgent or
+    /// when preparation started at or past the due point.
+    pub(crate) fn on_schedule(&self, filled: usize, total: usize) -> bool {
+        if self.start >= SPARE_DUE_PROGRESS || self.is_urgent() {
+            return false;
+        }
+        let spent = self
+            .progress
+            .load(Ordering::Acquire)
+            .saturating_sub(self.start);
+        let interval = SPARE_DUE_PROGRESS - self.start;
+        let (Ok(filled), Ok(total)) = (u128::try_from(filled), u128::try_from(total)) else {
+            return false;
+        };
+        filled * u128::from(interval) >= u128::from(spent) * total
+    }
 }
 
 /// Low-level native restore input custody. This alone grants no engine,

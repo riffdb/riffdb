@@ -42,8 +42,23 @@ fn main() -> std::process::ExitCode {
         }
     };
 
+    // An optional comma-separated subset, for example `base` for a
+    // before/after comparison of one binary against another.
+    let selected: Option<Vec<String>> = std::env::var("PERF_SURFACE_VARIANTS").ok().map(|names| {
+        names
+            .split(',')
+            .map(|name| name.trim().to_owned())
+            .collect()
+    });
+
     let mut measurements = Vec::new();
     for (name, mechanisms) in variants() {
+        if selected
+            .as_ref()
+            .is_some_and(|selected| !selected.contains(&name))
+        {
+            continue;
+        }
         let run_dir = root.join(&name);
         let source = contract_source(&mechanisms);
         match runtime.block_on(measure_variant(
@@ -79,6 +94,8 @@ fn report_row(measurement: &VariantMeasurement) {
          frame_bytes_per_doc={frame:.1} \
          segment_bytes_per_doc={segment:.1} \
          writer_busy_us_per_doc={busy:.1} \
+         rotation_waits={waits} \
+         first_deploy_ms={deploy:.0} \
          commit_us_per_doc={commit:.1} \
          final_apply_us_per_doc={apply:.1}",
         name = measurement.name,
@@ -91,6 +108,10 @@ fn report_row(measurement: &VariantMeasurement) {
         frame = measurement.frame_bytes_per_document(),
         segment = measurement.segment_bytes_per_document(),
         busy = measurement.writer_busy_us_per_document(),
+        waits = measurement
+            .rotation_waits
+            .map_or_else(|| "none".to_owned(), |waits| waits.to_string()),
+        deploy = measurement.first_deploy.as_secs_f64() * 1000.0,
         commit = measurement.commit_us_per_document(),
         apply = measurement.final_apply_us_per_document(),
     );

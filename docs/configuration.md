@@ -853,13 +853,20 @@ idle_hibernate_seconds = 300
   `max_coordinator_capacity` (`1..=4_096`): override the per-database blocking pool
   and commit coordinator queue bounds.
 - `extent_profile` (`"standard"` or `"compact"`, default `"standard"`): selects
-  the per-database journal extent profile. `"standard"` preallocates
-  `320 MiB` active and spare extents; `"compact"` preallocates an `8 MiB` active
-  extent (`4 MiB` checkpoint rotation threshold) and defers `.riffjournal.spare`
-  allocation until `2 MiB` (`25%`) active utilization or on-demand checkpoint
-  rotation. Switching profiles across restarts normalizes empty active extents in
-  place and seals extents that contain materialized history stubs before opening
-  the next generation at the newly configured capacity.
+  the per-database journal extent profile. `"standard"` uses `320 MiB` extents;
+  `"compact"` uses `8 MiB` extents with a `4 MiB` physical checkpoint rotation
+  threshold. Both profiles preallocate only the active extent at first. The
+  next (spare) extent is zero-filled in the background only once the active
+  extent is a quarter of the way to its checkpoint rotation (for `"compact"`,
+  `1 MiB` written or `8,192` transitions), so opening, waking, bootstrapping,
+  or deploying a contract on a lightly written database fills no spare. The
+  fill is paced against write progress so it is ready by seven eighths of the
+  way and shares the disk with acknowledged writes. A rotation that still finds
+  no spare, such as an early on-demand checkpoint, completes one before it
+  proceeds and counts it as a rotation wait in the `riffdb-journal-spare-census-v1`
+  shutdown line. Switching profiles across restarts normalizes empty active
+  extents in place and seals extents that contain materialized history stubs
+  before opening the next generation at the newly configured capacity.
 - `idle_hibernate_seconds` (`1..=86_400`, default absent): enables scale-to-zero
   idle hibernation for a database in multi-database hosting. When no gRPC or
   hosted MCP request has touched the database for `idle_hibernate_seconds`, and

@@ -460,6 +460,7 @@ fn unfinished_extent_publication_yields_before_spending_or_waiting_for_a_root_pi
     *ports.shared.journal_sealer.lock().unwrap() = Some(JournalSealer {
         publication_complete: Arc::new(AtomicBool::new(false)),
         finished,
+        pacing: None,
         handle: std::thread::spawn(move || {
             entered.send(()).unwrap();
             released.recv().unwrap();

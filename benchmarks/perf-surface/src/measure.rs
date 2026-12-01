@@ -40,6 +40,16 @@ pub struct VariantMeasurement {
     pub concurrency: usize,
     /// Wall time for the publish phase only, excluding setup and seeding.
     pub elapsed: Duration,
+    /// Wall time of bootstrap and the first contract deploy on the fresh
+    /// database. Spare-extent preparation at open used to land here
+    /// (ADR-0317 Amendment 1); it is reported so a regression shows.
+    pub first_deploy: Duration,
+    /// Rotations that found no published spare extent and waited for one,
+    /// from the daemon's journal spare census. Zero when the spare is
+    /// prepared in time (ADR-0317 Amendment 1 item 5). `None` only for a
+    /// daemon that predates the census, so an A/B against an older binary
+    /// still runs; it is never read as zero.
+    pub rotation_waits: Option<u64>,
     /// Wall time spent waiting for the projection to reach the authoritative
     /// head after the publish phase. Zero for a variant that declares none.
     /// Reported rather than folded into `elapsed`, so a throughput figure and
@@ -161,9 +171,14 @@ pub async fn measure_variant(
     let daemon = Daemon::start(binary, run_dir)
         .map_err(|error| SessionError::Rpc(format!("daemon start: {error}")))?;
     let endpoint = daemon.endpoint();
+    // The shutdown census lines on stderr are written after `shutdown`
+    // consumes the handle, so keep the collector.
+    let stderr = daemon.stderr_collector();
 
+    let deploy_started = Instant::now();
     let bootstrap_token =
         bootstrap_and_deploy(&endpoint, &run_dir.join("bootstrap.credential"), source).await?;
+    let first_deploy = deploy_started.elapsed();
     let runner = issue_command_capability(&endpoint, &bootstrap_token, source, &[]).await?;
     let metadata = bearer(&runner)?;
     let mut client = application_client(&endpoint).await?;
@@ -307,6 +322,8 @@ pub async fn measure_variant(
 
     let evidence = parse_writer_evidence(&stdout)
         .ok_or_else(|| SessionError::Rpc("shutdown emitted no writer evidence".to_owned()))?;
+    let stderr = stderr.lock().map(|lines| lines.clone()).unwrap_or_default();
+    let rotation_waits = parse_rotation_waits(&stderr);
 
     Ok(VariantMeasurement {
         name: name.to_owned(),
@@ -314,6 +331,8 @@ pub async fn measure_variant(
         documents,
         concurrency,
         elapsed,
+        first_deploy,
+        rotation_waits,
         committed_commands: census.0,
         frame_bytes: census.1,
         segment_bytes: census.2,
@@ -348,6 +367,19 @@ fn parse_frame_census(stdout: &[String]) -> Option<(u64, u64, u64)> {
         return None;
     }
     Some((values[0], values[2], values[4]))
+}
+
+/// Reads the rotation-wait count from the journal spare census on stderr.
+/// `None` when the daemon emitted no census, never zero.
+fn parse_rotation_waits(stderr: &[String]) -> Option<u64> {
+    stderr
+        .iter()
+        .rev()
+        .find_map(|line| line.strip_prefix("riffdb-journal-spare-census-v1\t"))?
+        .split('\t')
+        .find_map(|field| field.strip_prefix("rotation_waits="))?
+        .parse()
+        .ok()
 }
 
 /// Reads (commit us, final apply us) from the writer evidence.

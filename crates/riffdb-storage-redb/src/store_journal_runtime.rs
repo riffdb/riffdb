@@ -184,9 +184,11 @@ impl SharedRedb {
                 }
             };
             if matches!(purpose, JournalRuntimePurpose::Writer) {
-                // Refresh an existing spare's generation now; a missing one (the
-                // last install consumed it) is zero-filled off the writer's path
-                // once the active extent profile's preparation threshold is reached.
+                // Refresh an existing spare's generation now. A missing one (the
+                // last install consumed it, or recovery removed it) is prepared
+                // off the writer's path only once checkpoint progress reaches a
+                // quarter (ADR-0317 Amendment 1 item 2). At open the suffix
+                // counters are empty, so only the retained prefix counts.
                 let spare_path = crate::journal::spare_journal_path(&self.path);
                 let spare_guard = self
                     .journal_spare
@@ -208,9 +210,8 @@ impl SharedRedb {
                     drop(spare_guard);
                 } else {
                     drop(spare_guard);
-                    if self.extent_profile.should_prepare_spare(physical_bytes, 0) {
-                        self.ensure_journal_spare(spare_header)?;
-                    }
+                    let progress = self.journal_checkpoint_progress(0, 0, physical_bytes, 0)?;
+                    self.note_journal_progress(progress, spare_header)?;
                 }
             }
             *runtime = Some(JournalRuntime {
@@ -239,6 +240,27 @@ impl SharedRedb {
             });
         }
         Ok(runtime)
+    }
+
+    /// The active extent's checkpoint progress from its counters (ADR-0317
+    /// Amendment 1 item 1): each over the start value that rotates it.
+    fn journal_checkpoint_progress(
+        &self,
+        transitions: usize,
+        encoded_bytes: usize,
+        physical_bytes: usize,
+        overlay_bytes: usize,
+    ) -> Result<crate::journal::CheckpointProgress, StorageError> {
+        let start_physical_bytes = self
+            .extent_profile
+            .checkpoint_start_physical_bytes()
+            .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
+        Ok(crate::journal::CheckpointProgress::of([
+            (transitions, JOURNAL_CHECKPOINT_START_TRANSITIONS),
+            (encoded_bytes, JOURNAL_CHECKPOINT_START_BYTES),
+            (physical_bytes, start_physical_bytes),
+            (overlay_bytes, JOURNAL_CHECKPOINT_START_OVERLAY_BYTES),
+        ]))
     }
 
     pub(super) fn published_overlay_charged_bytes(&self) -> Result<usize, StorageError> {
@@ -395,33 +417,21 @@ impl SharedRedb {
             && runtime.suffix_physical_bytes < start_physical_bytes
             && overlay_bytes < JOURNAL_CHECKPOINT_START_OVERLAY_BYTES
         {
-            if self
-                .extent_profile
-                .should_prepare_spare(runtime.suffix_physical_bytes, runtime.suffix_transitions)
-            {
-                let spare_header = crate::journal::JournalFileHeader::with_frontiers(
-                    runtime.database_id,
-                    runtime.last_sequence,
-                    runtime.last_administration_sequence,
-                    runtime.last_hash,
-                );
-                drop(runtime_guard);
-                drop(checkpoint_guard);
-                let spare_path = crate::journal::spare_journal_path(&self.path);
-                let has_spare = {
-                    let _spare_guard = self
-                        .journal_spare
-                        .lock()
-                        .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
-                    self.journal_media
-                        .try_exists(&spare_path)
-                        .map_err(|_| storage_error(StorageErrorKind::Unavailable))?
-                };
-                if !has_spare {
-                    self.ensure_journal_spare(spare_header)?;
-                }
-            }
-            return Ok(());
+            let progress = self.journal_checkpoint_progress(
+                runtime.suffix_transitions,
+                runtime.suffix_bytes,
+                runtime.suffix_physical_bytes,
+                overlay_bytes,
+            )?;
+            let spare_header = crate::journal::JournalFileHeader::with_frontiers(
+                runtime.database_id,
+                runtime.last_sequence,
+                runtime.last_administration_sequence,
+                runtime.last_hash,
+            );
+            drop(runtime_guard);
+            drop(checkpoint_guard);
+            return self.note_journal_progress(progress, spare_header);
         }
         let checkpoint_triggers = [
             runtime.suffix_transitions >= JOURNAL_CHECKPOINT_START_TRANSITIONS,
@@ -512,6 +522,16 @@ impl SharedRedb {
             runtime.last_administration_sequence,
             runtime.last_hash,
         );
+        // A rotation that finds no published spare waits for one: it marks any
+        // in-flight preparation urgent and joins it below, or creates the spare
+        // itself at the unpaced rate (ADR-0317 Amendment 1 items 4 and 5).
+        if !self
+            .journal_media
+            .try_exists(&spare_path)
+            .map_err(|_| storage_error(StorageErrorKind::Unavailable))?
+        {
+            crate::journal::record_spare_rotation_wait();
+        }
         // The previous checkpoint extent must have left the checkpoint name.
         self.free_checkpoint_name(runtime.database_id)?;
         let media = self.journal_media.as_ref();
@@ -543,6 +563,9 @@ impl SharedRedb {
         crate::journal::sync_parent_directory_with_media(media, &active_path)
             .map_err(journal_io_error)?;
         drop(spare_guard);
+        // The new active extent is empty; no spare is prepared for it until
+        // its own progress reaches a quarter.
+        self.journal_progress.store(0, Ordering::Release);
         let lane = Arc::new(
             crate::journal::JournalLane::open_with_media_and_capacity(
                 media,
