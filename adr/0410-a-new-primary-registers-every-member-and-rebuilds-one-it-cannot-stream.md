@@ -10,6 +10,7 @@ requires: [ADR-0387, ADR-0326, ADR-0403, ADR-0405, ADR-0408]
 amends:
   - ADR-0387 decision 8, by meeting its registration rule with fresh audited registrations at the new primary's lineage; decision 10, by replacing premise U6 with decisions 1 to 3 here; decision 11 and annex 4.5, by admitting decision 3's rebuild beside truncation; and annex 4.6 and section 6, by the annex text decision 5 names.
   - SPEC CPC-011, CPC-012 and CPC-018, and new CPC-029 (decision 5).
+  - SPEC CPC-029, and the replication refusal enum by `REPLICATION_REFUSAL_BOOTSTRAP_NOT_PERMITTED` (Amendment 3 decisions 6 and 8, proposed).
 supersedes: []
 requirements: [CPC-011, CPC-012, CPC-018, CPC-029]
 packages: [WP-984]
@@ -23,6 +24,7 @@ review_triggers:
   - A new primary admits an application write before registering every member and learner, or registers one other than through the audited registration operation with its hold at the anchor.
   - Position on the designee's lineage is decided other than from points and retained inheritance facts, or a second writer can write within one history incarnation.
   - A rebuild bypasses the bootstrap transfer limits, or a node runs two at once.
+  - Under Amendment 3, a registration that acknowledged a point past the anchor is bootstrapped again, one awaiting bootstrap counts toward a release, barrier, cutover or catch-up check, or a hold id holds two bootstrap holds or both stream and bootstrap custody.
 ---
 # ADR-0410: A New Primary Registers Every Member And Rebuilds One It Cannot Stream
 
@@ -171,6 +173,164 @@ counts only replies received in the new term.
    released until K members acknowledge it under the new epoch, and is
    released once they do; the failover tests' retried commands are released
    only after those acknowledgements.
+
+### Amendment 3: a registration still at the anchor may bootstrap (proposed)
+
+WP-984 found that decision 3 cannot run. At a `Fork` designation the first
+registration round places every member and learner at the anchor
+(`control_plane_host/registrations.rs:209`), and that placement registers the
+hold `Attached` (`replication_administration_write.rs:138-146`). A bootstrap
+hold is admitted only for a registration `AwaitingBootstrap`
+(`changelog_registered_ack.rs:72-80`, checked at
+`store_changelog_source_control.rs:555-575`, in custody and at attachment). So
+a node with no store, or with a prefix below the designee's minimum resume,
+is refused `invalid_position`, which its start does not retry
+(`daemon_follower.rs:219`). That includes a learner whose first bootstrap had
+not finished when the primary died. The designee cannot place it correctly at
+registration, because it learns nothing about a member's store until the
+member connects. Raft's leader sends `InstallSnapshot` when a follower's next
+entry is no longer in its log. It decides from the follower's position, not
+from how the follower was added.
+
+1. **When.** The source admits a bootstrap hold for an `Attached`
+   registration when, at the hold's commit, the registration has
+   acknowledged nothing past the history's anchor. Its persisted hold is
+   at the anchor and, under ADR-0413 Amendment 1, its in-memory point is
+   absent or at the anchor. This is the fact `changelog_v3_progress.rs:43-56`
+   already uses for not counting it. The source decides from its own state.
+   The bootstrap request gains no field, and the source trusts no report of
+   the member's store. An empty store is the empty prefix. A store whose tail
+   is below the anchor, or on a predecessor incarnation it cannot cross in
+   place (decision 2), is a prefix below minimum resume. All of these are
+   decision 3's case. The two other triggers named for this gap reduce to
+   this rule. A hold at the anchor is never below minimum resume, because
+   registration requires the anchor to be resumable and retention never
+   passes a live hold (`REP-006`). A follower with an empty store or a short
+   prefix has acknowledged nothing past the anchor.
+2. **Not after progress.** A registration that has acknowledged a point past
+   the anchor is never bootstrapped again. Raft resends a snapshot in that
+   case because its log compaction ignores followers. Here, as with a
+   PostgreSQL replication slot, retention keeps everything at or above a live
+   hold. A member that still has its store can therefore always resume. One
+   that cannot has lost, replaced or rewound its store, which `CPC-018`
+   forbids. Its earlier acknowledgements may have released commits, so an
+   automatic re-bootstrap would hide a durability fault. etcd likewise
+   requires a member whose data directory is lost to be removed and added
+   again. Such a member's bootstrap is refused under decision 6. The operator
+   removes it and adds it again, and it gets a new hold.
+3. **The registration returns to awaiting bootstrap.** The transaction that
+   writes the bootstrap hold also rewrites the registration as
+   `AwaitingBootstrap`. It keeps the hold, `registered_at`, budget, expiry and
+   degradation point, and it adds no receipt beyond the hold write's own.
+   From then on the existing pending-registration rules apply unchanged:
+   custody (`changelog_bootstrap_custody.rs:31-39`), attachment at the
+   bootstrap fence or a later point (`attach_bootstrap_at`, ADR-0403
+   decision 6), and resumable transfer. No new phase, row or record is added.
+   A delta-switchover attach (`permits_delta_switchover_attach`) stays as it
+   is. It never applies under a `Fork` anchor at sequence 1.
+4. **Hold and counting.** While the registration bootstraps, its hold stays at
+   the anchor and the bootstrap hold keeps history from its cut. Attachment
+   removes the bootstrap hold and moves the registration's hold to the
+   attachment point in one transaction, as today. The source drops any
+   in-memory point for the hold at the rewrite. An `AwaitingBootstrap`
+   registration counts toward no release, no voter-removal barrier, no
+   prepared or applied cutover count and no learner catch-up check
+   (`changelog_v3_progress.rs:48-53`, Amendment 2, ADR-0413 Amendment 1
+   decision 1). It counts again only from an acknowledgement under the
+   primary's current epoch after it attaches: the attachment's own, or any
+   later one.
+5. **Fencing.**
+   - **Current lineage.** The rewrite and the bootstrap hold commit in one
+     transaction at the source's drained barrier. They are refused when the
+     store is write-fenced, in follower mode, or retired from source
+     admission. The bootstrap hold is cut on the store's current lineage, and
+     the registration's lineage must continue into it.
+   - **No double custody.** A hold id has at most one bootstrap hold. A
+     second begin at another fence is refused, and a resume reuses the first.
+     The registration is in exactly one phase, so the stream path and the
+     bootstrap path never both hold custody. A stream open on the hold at the
+     rewrite is closed. Its acknowledgements are refused as they are for any
+     registration that is not attached. The receiver still runs one rebuild
+     at a time (decision 3).
+   - **A concurrent epoch step.** The registration and custody continue
+     across the step (ADR-0403 decision 6). The receiver attaches at the
+     fence or at the later point its vote tailed to.
+   - **A concurrent `Fork`.** Registrations and bootstrap holds are
+     source-only and go with the deposed store (decision 4). That store is
+     write-fenced, so it can attach nothing, and custody refuses an artifact
+     whose lineage does not continue into the current one. The receiver
+     discards a sibling whose source epoch its vote no longer maps to
+     (decision 3). It then bootstraps under the new designee's anchor
+     registration, by decision 1 again.
+   - **Retention and cutover.** The rewrite is written by the transaction
+     that writes the bootstrap hold, so the freeze and write-fence rules that
+     govern that hold today govern it too.
+6. **Refusals.** A bootstrap for an `Attached` registration that fails
+   decision 1 is refused with the new typed replication refusal
+   `REPLICATION_REFUSAL_BOOTSTRAP_NOT_PERMITTED = 13`
+   (`bootstrap_not_permitted`). The follower does not retry it. It writes
+   `RDB-LOG-0309` at once with `retry=false` and reason
+   `bootstrap_not_permitted`, with fix
+   `remove_this_member_and_add_it_again_its_store_was_lost_or_replaced`, and
+   its start ends. The other cases keep their existing refusals: no
+   registration is `not_member` (`CPC-024`), a retired registration is
+   `invalid_position`, and a source over its transfer limits returns
+   decision 3's typed retry.
+7. **Crash.** The rewrite commits with the bootstrap hold or not at all.
+   Before the commit the registration stays attached at the anchor and the
+   retry repeats decision 1. After it, a restarted source finds the
+   registration `AwaitingBootstrap` beside its bootstrap hold, counts
+   nothing for it, and the receiver resumes the transfer from its durable
+   page. Attachment's crash edges, and its idempotent retry
+   (`attached_between`), are unchanged.
+8. **Text.** The acceptance commit appends to SPEC `CPC-029`: "A
+   registration whose hold has acknowledged nothing past the designee's
+   anchor MUST be returned to awaiting bootstrap in the transaction that
+   writes its bootstrap hold, and MUST count toward no release, barrier,
+   cutover or catch-up check until it attaches again; a registration that
+   acknowledged a point past the anchor MUST NOT be bootstrapped again, and
+   its bootstrap MUST be refused as `bootstrap_not_permitted`."
+9. **Design tests.** Interface safety: the only change to the application,
+   CLI, MCP or SDK surface is one output-only refusal on the member
+   replication protocol. No caller, follower or operator setting chooses
+   whether a registration returns to awaiting bootstrap, chooses its fence,
+   has a bootstrapping registration counted, or uses a bootstrap to discard
+   acknowledged progress. Scale: one extra row rewrite in the transaction
+   that writes the bootstrap hold, a check over at most 16 holds, one
+   bootstrap hold per hold id and one rebuild per node.
+10. **Package and checks.** WP-984 implements this amendment. Decision 3's
+    rebuild and `CPC-029` are already in its scope, and the rebuild cannot
+    run without it. Its allowed paths cover the storage, server, service,
+    protocol and client crates this touches. The proofs are real-daemon
+    tests in `tests/replication_control_plane/`, each RED on the unpatched
+    build first and tagged `CPC-029` (`CPC-011` where noted):
+    - `a_fork_with_an_empty_learner_bootstraps_it_and_then_counts_it`: a
+      learner whose directory is still empty when the primary dies is
+      registered at the `Fork` anchor. It bootstraps from the designee and
+      serves no read until it attaches. Until it attaches, `cluster member
+      promote` is refused as `cluster_learner_behind`. After it attaches and
+      acknowledges it is admitted, and the learner reads every
+      quorum-acknowledged commit (`CPC-011`).
+    - `a_member_behind_minimum_resume_bootstraps_under_its_anchor_registration`:
+      a voter stopped behind its peers is a prefix below the designee's
+      minimum resume after a `Fork`. It is rebuilt under its anchor
+      registration. With the third voter stopped, a write is not released
+      before the rebuilt voter attaches and is released once it acknowledges.
+    - `a_follower_with_progress_is_never_bootstrapped_again`: an attached
+      follower that has acknowledged past the anchor resumes after a restart
+      and writes no bootstrap hold. With its store moved aside, its
+      bootstrap is refused `bootstrap_not_permitted` and it logs
+      `RDB-LOG-0309` with `retry=false`. Its registration bytes and the
+      retained history are unchanged.
+    - `a_bootstrap_from_an_anchor_registration_completes_after_a_kill_at_each_step`:
+      the test kills the source after the rewrite commits, the receiver
+      mid-transfer and after publication, and the source at each attachment
+      crash edge. After every restart the hold id has one registration in one
+      phase and at most one bootstrap hold, nothing counts it before
+      attachment, and the bootstrap completes. A `Fork` during the transfer
+      makes the receiver discard the sibling and bootstrap from the new
+      designee. An epoch step during it ends in attachment at the later
+      point.
 
 ## Options considered
 
