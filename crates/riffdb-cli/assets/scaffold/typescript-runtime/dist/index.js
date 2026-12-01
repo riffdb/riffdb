@@ -1283,13 +1283,16 @@ function encodeDriverValue(value, schema, budgetPath) {
     }
     if (schema.kind === "record") {
         const input = exactObject(value);
-        const fields = new Map(schema.fields.map((field) => [field.name, field.schema]));
+        const fields = new Map(schema.fields.map((field) => [field.name, field]));
         if (Object.keys(input).some((name) => !fields.has(name)))
             throw new Error("invalid generated RiffDB record input");
         const output = {};
-        for (const [name, fieldSchema] of fields) {
+        for (const [name, field] of fields) {
+            const fieldSchema = field.schema;
             const fieldValue = input[name];
-            if (fieldValue === undefined && fieldSchema.kind === "optional")
+            // An omitted optional value, or an omitted parameter with a compiled
+            // default, stays off the wire; the server supplies null or the default.
+            if (fieldValue === undefined && (fieldSchema.kind === "optional" || field.defaulted === true))
                 continue;
             if (fieldValue === undefined)
                 throw new Error("generated RiffDB input is missing a field");

@@ -11471,7 +11471,7 @@
           ],
           "name": "ListComments",
           "operation": "ticketdesk_list_comments",
-          "parameter_schema": "{\"fields\":[{\"name\":\"organization_id\",\"schema\":{\"kind\":\"uuid\"}},{\"name\":\"ticket_id\",\"schema\":{\"kind\":\"uuid\"}},{\"name\":\"after\",\"schema\":{\"kind\":\"optional\",\"value\":{\"kind\":\"cursor\"}}},{\"name\":\"limit\",\"schema\":{\"kind\":\"limit\",\"maximum\":499}}],\"kind\":\"record\"}",
+          "parameter_schema": "{\"fields\":[{\"name\":\"organization_id\",\"schema\":{\"kind\":\"uuid\"}},{\"name\":\"ticket_id\",\"schema\":{\"kind\":\"uuid\"}},{\"name\":\"after\",\"schema\":{\"kind\":\"optional\",\"value\":{\"kind\":\"cursor\"}}},{\"defaulted\":true,\"name\":\"limit\",\"schema\":{\"kind\":\"limit\",\"maximum\":499}}],\"kind\":\"record\"}",
           "params": [
             {
               "name": "organization_id",
@@ -11536,7 +11536,7 @@
           ],
           "name": "ListTickets",
           "operation": "ticketdesk_list_tickets",
-          "parameter_schema": "{\"fields\":[{\"name\":\"organization_id\",\"schema\":{\"kind\":\"uuid\"}},{\"name\":\"project_id\",\"schema\":{\"kind\":\"uuid\"}},{\"name\":\"statuses\",\"schema\":{\"kind\":\"list\",\"value\":{\"kind\":\"enum\"}}},{\"name\":\"after\",\"schema\":{\"kind\":\"optional\",\"value\":{\"kind\":\"cursor\"}}},{\"name\":\"limit\",\"schema\":{\"kind\":\"limit\",\"maximum\":499}}],\"kind\":\"record\"}",
+          "parameter_schema": "{\"fields\":[{\"name\":\"organization_id\",\"schema\":{\"kind\":\"uuid\"}},{\"name\":\"project_id\",\"schema\":{\"kind\":\"uuid\"}},{\"name\":\"statuses\",\"schema\":{\"kind\":\"list\",\"value\":{\"kind\":\"enum\"}}},{\"name\":\"after\",\"schema\":{\"kind\":\"optional\",\"value\":{\"kind\":\"cursor\"}}},{\"defaulted\":true,\"name\":\"limit\",\"schema\":{\"kind\":\"limit\",\"maximum\":499}}],\"kind\":\"record\"}",
           "params": [
             {
               "name": "organization_id",
@@ -11606,7 +11606,7 @@
           ],
           "name": "ListTicketsByAssignee",
           "operation": "ticketdesk_list_tickets_by_assignee",
-          "parameter_schema": "{\"fields\":[{\"name\":\"organization_id\",\"schema\":{\"kind\":\"uuid\"}},{\"name\":\"assignee_id\",\"schema\":{\"kind\":\"uuid\"}},{\"name\":\"statuses\",\"schema\":{\"kind\":\"list\",\"value\":{\"kind\":\"enum\"}}},{\"name\":\"after\",\"schema\":{\"kind\":\"optional\",\"value\":{\"kind\":\"cursor\"}}},{\"name\":\"limit\",\"schema\":{\"kind\":\"limit\",\"maximum\":499}}],\"kind\":\"record\"}",
+          "parameter_schema": "{\"fields\":[{\"name\":\"organization_id\",\"schema\":{\"kind\":\"uuid\"}},{\"name\":\"assignee_id\",\"schema\":{\"kind\":\"uuid\"}},{\"name\":\"statuses\",\"schema\":{\"kind\":\"list\",\"value\":{\"kind\":\"enum\"}}},{\"name\":\"after\",\"schema\":{\"kind\":\"optional\",\"value\":{\"kind\":\"cursor\"}}},{\"defaulted\":true,\"name\":\"limit\",\"schema\":{\"kind\":\"limit\",\"maximum\":499}}],\"kind\":\"record\"}",
           "params": [
             {
               "name": "organization_id",

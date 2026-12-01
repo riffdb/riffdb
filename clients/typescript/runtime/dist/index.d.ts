@@ -34,6 +34,7 @@ export type ApplicationValueSchema = {
         readonly name: string;
         readonly schema: ApplicationValueSchema;
         readonly wireId?: number;
+        readonly defaulted?: boolean;
     }>;
 };
 export type InputBudgetCause = "collection_count" | "individual_value_bytes" | "aggregate_canonical_element_bytes";
