@@ -727,11 +727,11 @@ export function ticketPageWithComments(parameters: TicketPageWithCommentsParams)
 }
 
 export interface ChangeInventoryRecordStateInput {
-  readonly subtitle: string | null;
+  readonly subtitle?: string | null;
   readonly tie_rank: bigint;
   readonly record_id: string;
   readonly request_id: string;
-  readonly observed_at: { readonly seconds: bigint; readonly nanos: number } | null;
+  readonly observed_at?: { readonly seconds: bigint; readonly nanos: number } | null;
   readonly organization_id: string;
 }
 

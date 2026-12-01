@@ -389,7 +389,7 @@ AttemptDocumentTransferOutcome: TypeAlias = AttemptDocumentTransferDocumentMissi
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ChangeDocumentAccessInput:
-    group_id: UUID | None
+    group_id: UUID | None = None
     request_id: UUID
     visibility: Visibility
     document_id: UUID
@@ -423,7 +423,7 @@ ChangeDocumentAccessOutcome: TypeAlias = ChangeDocumentAccessDocumentMissing | C
 class CreateArtifactInput:
     path: str
     run_id: UUID
-    group_id: UUID | None
+    group_id: UUID | None = None
     owner_id: UUID
     request_id: UUID
     visibility: Visibility
@@ -460,7 +460,7 @@ class CreateDocumentInput:
     body: str
     state: DocumentState
     title: str
-    group_id: UUID | None
+    group_id: UUID | None = None
     owner_id: UUID
     request_id: UUID
     visibility: Visibility
@@ -494,7 +494,7 @@ CreateDocumentOutcome: TypeAlias = CreateDocumentDocumentExists | CreateDocument
 @dataclass(frozen=True, slots=True, kw_only=True)
 class CreateExperimentInput:
     name: str
-    group_id: UUID | None
+    group_id: UUID | None = None
     owner_id: UUID
     request_id: UUID
     visibility: Visibility
@@ -529,7 +529,7 @@ CreateExperimentOutcome: TypeAlias = CreateExperimentExperimentExists | CreateEx
 class CreateRunInput:
     state: RunState
     run_id: UUID
-    group_id: UUID | None
+    group_id: UUID | None = None
     owner_id: UUID
     request_id: UUID
     visibility: Visibility
@@ -640,7 +640,7 @@ FinishRunOutcome: TypeAlias = FinishRunRunMissing | FinishRunFinishStale | Finis
 class LogMetricInput:
     name: str
     run_id: UUID
-    group_id: UUID | None
+    group_id: UUID | None = None
     owner_id: UUID
     metric_id: UUID
     request_id: UUID

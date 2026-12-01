@@ -447,7 +447,7 @@ export function attemptDocumentTransfer(input: AttemptDocumentTransferInput): Co
 }
 
 export interface ChangeDocumentAccessInput {
-  readonly group_id: string | null;
+  readonly group_id?: string | null;
   readonly request_id: string;
   readonly visibility: string;
   readonly document_id: string;
@@ -474,7 +474,7 @@ export function changeDocumentAccess(input: ChangeDocumentAccessInput): CommandR
 export interface CreateArtifactInput {
   readonly path: string;
   readonly run_id: string;
-  readonly group_id: string | null;
+  readonly group_id?: string | null;
   readonly owner_id: string;
   readonly request_id: string;
   readonly visibility: string;
@@ -504,7 +504,7 @@ export interface CreateDocumentInput {
   readonly body: string;
   readonly state: string;
   readonly title: string;
-  readonly group_id: string | null;
+  readonly group_id?: string | null;
   readonly owner_id: string;
   readonly request_id: string;
   readonly visibility: string;
@@ -531,7 +531,7 @@ export function createDocument(input: CreateDocumentInput): CommandRequest<Creat
 
 export interface CreateExperimentInput {
   readonly name: string;
-  readonly group_id: string | null;
+  readonly group_id?: string | null;
   readonly owner_id: string;
   readonly request_id: string;
   readonly visibility: string;
@@ -559,7 +559,7 @@ export function createExperiment(input: CreateExperimentInput): CommandRequest<C
 export interface CreateRunInput {
   readonly state: string;
   readonly run_id: string;
-  readonly group_id: string | null;
+  readonly group_id?: string | null;
   readonly owner_id: string;
   readonly request_id: string;
   readonly visibility: string;
@@ -620,7 +620,7 @@ export function finishRun(input: FinishRunInput): CommandRequest<FinishRunInput,
 export interface LogMetricInput {
   readonly name: string;
   readonly run_id: string;
-  readonly group_id: string | null;
+  readonly group_id?: string | null;
   readonly owner_id: string;
   readonly metric_id: string;
   readonly request_id: string;

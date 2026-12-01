@@ -731,11 +731,11 @@ TicketPageWithCommentsResult: TypeAlias = TicketPageWithCommentsFound
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ChangeInventoryRecordStateInput:
-    subtitle: str | None
+    subtitle: str | None = None
     tie_rank: Annotated[int, "u64"]
     record_id: UUID
     request_id: UUID
-    observed_at: Timestamp | None
+    observed_at: Timestamp | None = None
     organization_id: UUID
 
 CHANGE_INVENTORY_RECORD_STATE_PLAN_HASH: Final[str] = "baf7cf55cdaed4b4c0b80e11a94631d5d83714a57261db3f5c5e0e146d201eb9"
