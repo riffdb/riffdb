@@ -90,7 +90,8 @@ async fn follower_makes_a_held_backlog_durable_in_at_most_three_transactions() {
         result.fields["document"].records[0].fields["title"],
         ApplicationValue::String("held".into())
     );
-    assert!(started.elapsed() < Duration::from_secs(10));
+    let served = started.elapsed();
+    assert!(served < Duration::from_secs(10));
 
     let released = transactions(&log)[held.len()..].to_vec();
     let made_durable = released
@@ -98,6 +99,10 @@ async fn follower_makes_a_held_backlog_durable_in_at_most_three_transactions() {
         .position(|&frontier| frontier >= last)
         .map(|index| index + 1)
         .unwrap_or_else(|| panic!("no transaction made the last write durable: {released:?}"));
+    eprintln!(
+        "{made_durable} follower durable transactions made {WRITES} held writes durable; \
+         causal read served in {served:?}"
+    );
     assert!(
         made_durable <= MOST_TRANSACTIONS,
         "{made_durable} follower durable transactions made {WRITES} held writes durable: \

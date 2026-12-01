@@ -1,14 +1,14 @@
 //! Follower apply capacity: an already-published backlog is shipped as bounded
-//! multi-transaction frames, so the follower spends one durable storage
-//! transaction per frame rather than one per source transaction.
+//! multi-transaction frames, so the follower spends at most one durable
+//! storage transaction per frame rather than one per source transaction.
 use super::{oracle, proxy, support::*, wait_for_commit, workload};
 
 // A follower that applies one source transaction per durable local commit is
 // capped by its device's flush latency, well below a primary that group-commits
 // (measured: two flushes per transaction, about 55 transactions/s, against a
 // primary emitting 68). The proof is the frame count over the public stream,
-// not a wall-clock rate: every frame is exactly one follower storage
-// transaction, and the backlog below is fully published before the follower
+// not a wall-clock rate: no frame costs more than one follower storage
+// transaction (a batch of frames already received costs one), and the backlog below is fully published before the follower
 // reconnects, so how it is framed does not depend on scheduling.
 // req: REP-002, REP-004
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

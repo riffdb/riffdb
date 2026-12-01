@@ -281,8 +281,9 @@ impl RedbDormantPorts {
     }
 }
 
-/// Sole, move-only follower writer. One complete frame is one hardened Immediate
-/// transaction; cancellation or an error cannot publish a partial prefix.
+/// Sole, move-only follower writer. One batch of complete received frames is
+/// one hardened Immediate transaction; cancellation or an error cannot
+/// publish a partial prefix or a partly applied batch.
 /// The in-memory frame chain is connection-local; durable receipt hashes bind
 /// the shared history across reconnects. Any apply failure fences this handle.
 pub struct RedbFollowerApplier {
@@ -462,33 +463,98 @@ impl RedbFollowerApplier {
         Ok(position)
     }
 
-    /// Checks bounded bytes, complete receipt chaining, exact pre-images and
-    /// physical frontiers before returning only the committed applied position.
-    /// Exact retries bound by the durable terminal receipt hash perform no write.
+    /// Applies one received frame as a batch of one ([`Self::apply_batch`]).
     pub fn apply_frame(&mut self, bytes: &[u8]) -> Result<ChangelogHistoryPointV3, StorageError> {
+        self.apply_batch(&[bytes])
+    }
+
+    /// The most received frames one durable transaction applies.
+    pub const MAX_BATCH_FRAMES: usize = 32;
+
+    /// Checks each of a run of consecutive received frames in order, with
+    /// bounded bytes, the frame chain, complete receipt chaining, exact
+    /// pre-images and physical frontiers, then makes them all durable in one
+    /// hardened transaction that also records the follower-local
+    /// acknowledgement at the new applied point. Any failure aborts the
+    /// whole batch and fuses the handle; only the committed applied position
+    /// is returned. A batch of more than one frame holds at most
+    /// [`Self::MAX_BATCH_FRAMES`] frames of one header epoch whose bytes,
+    /// receipts and transitions fit the ceilings of one frame, and carries
+    /// no epoch step and no exact retry: those are applied alone. Exact
+    /// retries bound by the durable terminal receipt hash perform no write.
+    pub fn apply_batch(
+        &mut self,
+        frames: &[&[u8]],
+    ) -> Result<ChangelogHistoryPointV3, StorageError> {
         self.ensure_live()?;
         self.failed = true;
-        let result = self.apply_inner(bytes);
+        let result = self.apply_inner(frames);
         if result.is_ok() {
             self.failed = false;
         }
         result
     }
 
-    fn apply_inner(&mut self, bytes: &[u8]) -> Result<ChangelogHistoryPointV3, StorageError> {
+    /// Decodes every frame of a batch in order and checks the batch bounds.
+    fn decode_batch(frames: &[&[u8]]) -> Result<Vec<(ChangelogFrameV3, [u8; 32])>, StorageError> {
         let corrupt = || storage_error(StorageErrorKind::CorruptData);
-        // ADR-0399: a peer's frame naming exactly the reserved catalog V1 or
-        // V2 is another release's format: the typed format refusal, in every
-        // build, before the frame is decoded. Any other digest is decoded, so
-        // a damaged V3 header fails its checksum as corruption.
-        if ChangelogFrameV3::declares_reserved_catalog(bytes) {
-            return Err(StorageError::incompatible_format(
-                riffdb_storage_api::FormatRemedy::CreateNewDatabase,
-                riffdb_storage_api::FormatRefusalCause::EarlierRelease,
-            ));
+        let limit = || storage_error(StorageErrorKind::LimitExceeded);
+        if frames.is_empty() || frames.len() > Self::MAX_BATCH_FRAMES {
+            return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
-        let frame = ChangelogFrameV3::decode(bytes).map_err(value_error)?;
-        let checksum = *bytes.last_chunk::<32>().ok_or_else(corrupt)?;
+        if frames.len() > 1
+            && frames
+                .iter()
+                .try_fold(0_usize, |total, bytes| total.checked_add(bytes.len()))
+                .is_none_or(|total| total > riffdb_storage_api::MAX_CHANGELOG_FRAME_BYTES)
+        {
+            return Err(limit());
+        }
+        let mut decoded = Vec::with_capacity(frames.len());
+        let (mut receipts, mut transitions) = (0_usize, 0_u64);
+        for bytes in frames {
+            // ADR-0399: a peer's frame naming exactly the reserved catalog V1
+            // or V2 is another release's format: the typed format refusal, in
+            // every build, before the frame is decoded. Any other digest is
+            // decoded, so a damaged V3 header fails its checksum as corruption.
+            if ChangelogFrameV3::declares_reserved_catalog(bytes) {
+                return Err(StorageError::incompatible_format(
+                    riffdb_storage_api::FormatRemedy::CreateNewDatabase,
+                    riffdb_storage_api::FormatRefusalCause::EarlierRelease,
+                ));
+            }
+            let frame = ChangelogFrameV3::decode(bytes).map_err(value_error)?;
+            let checksum = *bytes.last_chunk::<32>().ok_or_else(corrupt)?;
+            receipts = receipts.saturating_add(frame.receipts().len());
+            for receipt in frame.receipts() {
+                transitions = transitions.saturating_add(receipt.transition_count());
+            }
+            decoded.push((frame, checksum));
+        }
+        if decoded.len() > 1 {
+            if receipts > riffdb_storage_api::MAX_STAGED_COMMANDS
+                || transitions > riffdb_storage_api::MAX_STAGED_COMMANDS as u64
+            {
+                return Err(limit());
+            }
+            // An epoch step or a change of header epoch is applied alone.
+            let epoch = decoded[0].0.binding().leadership_epoch();
+            if decoded.iter().any(|(frame, _)| {
+                frame.binding().leadership_epoch() != epoch
+                    || frame
+                        .receipts()
+                        .iter()
+                        .any(|receipt| receipt.attribution() == ChangelogAttributionV3::EpochStep)
+            }) {
+                return Err(storage_error(StorageErrorKind::InvariantViolation));
+            }
+        }
+        Ok(decoded)
+    }
+
+    fn apply_inner(&mut self, frames: &[&[u8]]) -> Result<ChangelogHistoryPointV3, StorageError> {
+        let corrupt = || storage_error(StorageErrorKind::CorruptData);
+        let decoded = Self::decode_batch(frames)?;
         let _lease = self.shared.mutation_gate.acquire()?;
         let mut write = self
             .shared
@@ -509,34 +575,46 @@ impl RedbFollowerApplier {
         let state = *decode_replication_follower_state_v3(retained.value())
             .map_err(crate::error::codec_error)?
             .value();
-        let (lineage, applied, acknowledged) = state.attached_state().ok_or_else(corrupt)?;
+        let (lineage, applied, _) = state.attached_state().ok_or_else(corrupt)?;
         if history.lineage() != lineage
             || history.tail() != applied
             || meta
                 .get(META_CLEAN_CLOSE_LIFECYCLE)
                 .map_err(precommit_storage_error)?
                 .is_some()
-            || frame.binding().database_id() != lineage.database_id()
-            || frame.binding().history_incarnation() != lineage.history_incarnation()
-            // ADR-0403 decision 6: the header carries the sender's lineage
-            // epoch, which may exceed the epoch of the receipts it carries; a
-            // frame below this store's lineage epoch is refused.
-            || frame.binding().leadership_epoch() < lineage.leadership_epoch().get()
-            || frame.binding().catalog_digest() != lineage.catalog_digest()
         {
             return Err(corrupt());
         }
         drop(retained);
         drop(meta);
-        let first = frame.receipts().first().ok_or_else(corrupt)?;
-        let last = frame.receipts().last().ok_or_else(corrupt)?;
-        let covered = ChangelogHistoryPointV3::from_receipt(last).map_err(value_error)?;
-        if covered == applied {
+        for (frame, _) in &decoded {
+            if frame.binding().database_id() != lineage.database_id()
+                || frame.binding().history_incarnation() != lineage.history_incarnation()
+                // ADR-0403 decision 6: the header carries the sender's lineage
+                // epoch, which may exceed the epoch of the receipts it carries;
+                // a frame below this store's lineage epoch is refused.
+                || frame.binding().leadership_epoch() < lineage.leadership_epoch().get()
+                || frame.binding().catalog_digest() != lineage.catalog_digest()
+            {
+                return Err(corrupt());
+            }
+        }
+        let (first_frame, first_checksum) = decoded.first().ok_or_else(corrupt)?;
+        let first = first_frame.receipts().first().ok_or_else(corrupt)?;
+        let first_covered = ChangelogHistoryPointV3::from_receipt(
+            first_frame.receipts().last().ok_or_else(corrupt)?,
+        )
+        .map_err(value_error)?;
+        if first_covered == applied {
+            // An exact retry is applied alone.
+            if decoded.len() != 1 {
+                return Err(storage_error(StorageErrorKind::InvariantViolation));
+            }
             // On reconnect, only a frame seeded at its exact prior receipt can
             // be retried without a process-local previous-frame witness.
             if self.last_frame_hash.map_or(
-                frame.binding().prior_frame_hash() != first.binding().prior_history_hash,
-                |previous| previous != checksum,
+                first_frame.binding().prior_frame_hash() != first.binding().prior_history_hash,
+                |previous| previous != *first_checksum,
             ) {
                 return Err(corrupt());
             }
@@ -547,15 +625,23 @@ impl RedbFollowerApplier {
             // repeated receipt byte, position and frontier without copying the
             // source-only history population into a follower database.
             write.abort().map_err(precommit_storage_error)?;
-        } else {
-            if frame.binding().prior_frame_hash() != self.prior_frame_hash {
+            self.prior_frame_hash = *first_checksum;
+            self.last_frame_hash = Some(*first_checksum);
+            return Ok(applied);
+        }
+        let tables = table_inventory(&write)?;
+        let mut indexes = self.take_indexes_for_frames(&decoded)?;
+        let mut successor = history;
+        let mut prior_frame_hash = self.prior_frame_hash;
+        let mut source_usage =
+            crate::source_usage_footprint::SourceUsageFootprint::fixed_source_absent();
+        for (frame, checksum) in &decoded {
+            // The frame chain: each frame names the one before it, and the
+            // first the previous batch's last frame or the resume point.
+            if frame.binding().prior_frame_hash() != prior_frame_hash {
                 return Err(corrupt());
             }
-            let tables = table_inventory(&write)?;
-            let mut indexes = self.take_indexes_for_frame(&frame)?;
-            let mut successor = history;
-            let mut source_usage =
-                crate::source_usage_footprint::SourceUsageFootprint::fixed_source_absent();
+            prior_frame_hash = *checksum;
             for receipt in frame.receipts() {
                 source_usage.combine(
                     crate::source_usage_footprint::SourceUsageFootprint::captured(
@@ -620,74 +706,76 @@ impl RedbFollowerApplier {
                 drop(meta);
                 crash_edge("receipt");
             }
-            stage_roots(
-                &write,
-                successor,
-                state
-                    .reattached(successor.lineage(), covered, acknowledged)
-                    .map_err(value_error)?,
-            )?;
-            if crate::changelog_v3_roots::read_checkpoint_roots_for_write(&write)?
-                != Some(successor)
-            {
-                return Err(corrupt());
-            }
-            crash_edge("roots");
-            // The entire received frame and its exact locator successor are
-            // private until this single hardened fence. Metadata-only frames
-            // inherit the exact predecessor membership, never a head hint.
-            let locator_generation = match &indexes {
-                Some(indexes) => indexes.locator_generation()?,
-                None => self
-                    .shared
-                    .capture_checkpoint_root()?
-                    .locator_capability()
-                    .require_complete()?
-                    .clone(),
-            };
-            let locator_capability = crate::locator_capability::LocatorCapability::try_complete(
-                locator_generation,
-                LocatorAllocationClass::Maintenance,
-            )?;
-            source_usage.combine(
-                crate::source_usage_footprint::SourceUsageFootprint::lineage_transition(
-                    history, successor,
-                ),
-            );
-            self.shared.commit_with_source_usage_footprint_and_locator(
-                write,
-                crate::source_continuation::SourceContinuationFootprint::unknown(),
-                source_usage,
-                locator_capability,
-            )?;
-            crash_edge("committed");
-            note_durable_transaction(covered);
-            if let Some(indexes) = indexes {
-                let mut state = self
-                    .shared
-                    .transient_indexes
-                    .write()
-                    .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
-                if !matches!(*state, TransientIndexState::Invalid) {
-                    return Err(storage_error(StorageErrorKind::InvariantViolation));
-                }
-                *state = TransientIndexState::Ready(indexes);
-                drop(state);
-                crash_edge("indexes-published");
-            }
+            crash_edge("frame");
         }
-        self.prior_frame_hash = checksum;
-        self.last_frame_hash = Some(checksum);
+        let covered = successor.tail();
+        // The follower-local acknowledgement rides in this transaction: the
+        // acknowledged point is the new applied point (ADR-0415 decision 3).
+        stage_roots(
+            &write,
+            successor,
+            state
+                .reattached(successor.lineage(), covered, Some(covered))
+                .map_err(value_error)?,
+        )?;
+        if crate::changelog_v3_roots::read_checkpoint_roots_for_write(&write)? != Some(successor) {
+            return Err(corrupt());
+        }
+        crash_edge("roots");
+        // The entire received batch and its exact locator successor are
+        // private until this single hardened fence. Metadata-only batches
+        // inherit the exact predecessor membership, never a head hint.
+        let locator_generation = match &indexes {
+            Some(indexes) => indexes.locator_generation()?,
+            None => self
+                .shared
+                .capture_checkpoint_root()?
+                .locator_capability()
+                .require_complete()?
+                .clone(),
+        };
+        let locator_capability = crate::locator_capability::LocatorCapability::try_complete(
+            locator_generation,
+            LocatorAllocationClass::Maintenance,
+        )?;
+        source_usage.combine(
+            crate::source_usage_footprint::SourceUsageFootprint::lineage_transition(
+                history, successor,
+            ),
+        );
+        self.shared.commit_with_source_usage_footprint_and_locator(
+            write,
+            crate::source_continuation::SourceContinuationFootprint::unknown(),
+            source_usage,
+            locator_capability,
+        )?;
+        crash_edge("committed");
+        note_durable_transaction(covered);
+        if let Some(indexes) = indexes {
+            let mut state = self
+                .shared
+                .transient_indexes
+                .write()
+                .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
+            if !matches!(*state, TransientIndexState::Invalid) {
+                return Err(storage_error(StorageErrorKind::InvariantViolation));
+            }
+            *state = TransientIndexState::Ready(indexes);
+            drop(state);
+            crash_edge("indexes-published");
+        }
+        self.prior_frame_hash = prior_frame_hash;
+        self.last_frame_hash = Some(prior_frame_hash);
         Ok(covered)
     }
 
-    fn take_indexes_for_frame(
+    fn take_indexes_for_frames(
         &self,
-        frame: &ChangelogFrameV3,
+        frames: &[(ChangelogFrameV3, [u8; 32])],
     ) -> Result<Option<TransientIndexes>, StorageError> {
-        if !frame
-            .receipts()
+        if !frames
             .iter()
+            .flat_map(|(frame, _)| frame.receipts())
             .flat_map(|receipt| receipt.mutations())
             .any(|mutation| crate::transient::follower::affects_indexes(mutation.namespace()))
         {
@@ -818,8 +906,8 @@ impl RedbFollowerApplier {
 }
 
 impl riffdb_storage_api::ChangelogFollowerApplyPortV3 for RedbFollowerApplier {
-    fn apply_frame(&mut self, bytes: &[u8]) -> Result<ChangelogHistoryPointV3, StorageError> {
-        RedbFollowerApplier::apply_frame(self, bytes)
+    fn apply_batch(&mut self, frames: &[&[u8]]) -> Result<ChangelogHistoryPointV3, StorageError> {
+        RedbFollowerApplier::apply_batch(self, frames)
     }
     fn resume_stream(&mut self) -> Result<ChangelogHistoryPointV3, StorageError> {
         RedbFollowerApplier::resume_stream(self)
@@ -888,7 +976,10 @@ fn note_durable_transaction(_applied: ChangelogHistoryPointV3) {
         let _ = writeln!(
             file,
             "{}",
-            _applied.frontier().application().map_or(0, |value| value.get())
+            _applied
+                .frontier()
+                .application()
+                .map_or(0, |value| value.get())
         );
     }
 }

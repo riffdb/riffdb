@@ -76,6 +76,19 @@ impl FollowerProjectionTail {
         Ok(ProjectionTailChanges { catalog_changed })
     }
 
+    /// The changes of a batch of frames made durable together; replay then
+    /// runs once for the whole batch, after it is durable (ADR-0415).
+    pub(super) fn plan_batch(
+        &self,
+        frames: &[ChangelogFrameV3],
+    ) -> Result<ProjectionTailChanges, StorageError> {
+        let mut catalog_changed = false;
+        for frame in frames {
+            catalog_changed |= self.plan(frame)?.catalog_changed;
+        }
+        Ok(ProjectionTailChanges { catalog_changed })
+    }
+
     pub(super) fn replay(
         &mut self,
         owner: &mut RedbFollowerApplier,

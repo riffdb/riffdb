@@ -282,6 +282,174 @@ impl FollowerOnlineMigrationTracker {
         }
     }
 
+    /// Applies a run of ordinary frames already received, none carrying an
+    /// online-migration event, in one durable transaction (ADR-0415), then
+    /// feeds an active parallel stage their receipts in order. A run of one
+    /// frame is applied as [`Self::apply_frame_with_parallel_migration`].
+    pub(crate) fn apply_batch_with_parallel_migration(
+        &mut self,
+        mut applier: RedbFollowerApplier,
+        bytes: &[&[u8]],
+        frames: &[ChangelogFrameV3],
+        startup_inputs: &StartupValidationInputs,
+        cancellation: &Arc<AtomicBool>,
+    ) -> Result<FollowerMigrationApplyOutcome, StorageError> {
+        if let ([bytes], [frame]) = (bytes, frames) {
+            return self.apply_frame_with_parallel_migration(
+                applier,
+                bytes,
+                frame,
+                startup_inputs,
+                cancellation,
+            );
+        }
+        if bytes.len() != frames.len() {
+            return Err(corrupt());
+        }
+        for frame in frames {
+            if carries_online_migration_event(frame)? {
+                return Err(corrupt());
+            }
+        }
+        let pre_frame_point = applier.durable_position()?;
+        let applied = applier.apply_batch(bytes)?;
+        check_cancel(cancellation)?;
+        // The batch carries no cutover, so it ends the attempt a prepared
+        // marker of the active stage records (`ADR-0380` decision 12).
+        discard_stale_markers_after_frame(
+            &applier,
+            self.active
+                .as_ref()
+                .map(|active| active.prepare.operation_id())
+                .into_iter(),
+        )?;
+        self.follow_applied_frames(
+            applier,
+            frames,
+            None,
+            pre_frame_point,
+            applied,
+            cancellation,
+        )
+    }
+
+    /// Resumes or advances a parallel stage after `frames`, which carry no
+    /// prepare or cutover, were made durable from `pre_frame_point` to
+    /// `applied`; `abort_in_frame` names an operation they abort.
+    fn follow_applied_frames(
+        &mut self,
+        applier: RedbFollowerApplier,
+        frames: &[ChangelogFrameV3],
+        abort_in_frame: Option<riffdb_types::ContractMigrationOperationId>,
+        pre_frame_point: ChangelogHistoryPointV3,
+        applied: ChangelogHistoryPointV3,
+        cancellation: &Arc<AtomicBool>,
+    ) -> Result<FollowerMigrationApplyOutcome, StorageError> {
+        let slice_time_budget = FOLLOWER_BACKFILL_STEP_TIME_BUDGET;
+        let mut resumed_already_covers_frame = false;
+        if self.active.is_none()
+            && let Ok(active_prepares) = applier.read_active_online_migration_prepares_sync()
+            && let Some(prepare) = active_prepares.into_iter().next()
+            && abort_in_frame != Some(prepare.operation_id())
+            && let Ok((stage, already_covers_applied)) =
+                open_or_create_follower_stage(&applier, prepare, pre_frame_point, applied)
+        {
+            // Proactively resume bounded incremental backfill after a
+            // follower restart instead of deferring all work to cutover (F-48).
+            resumed_already_covers_frame = already_covers_applied;
+            self.active = Some(stage);
+        }
+
+        if resumed_already_covers_frame {
+            return Ok(FollowerMigrationApplyOutcome::Applied {
+                applier,
+                covered: applied,
+                swapped_generation: false,
+            });
+        }
+
+        if let Some(active) = self.active.as_mut() {
+            if abort_in_frame == Some(active.prepare.operation_id()) {
+                let op_id = active.prepare.operation_id();
+                self.active = None;
+                discard_follower_online_migration_stage(applier.database_path(), op_id)?;
+                return Ok(FollowerMigrationApplyOutcome::Applied {
+                    applier,
+                    covered: applied,
+                    swapped_generation: false,
+                });
+            }
+            if !active.backfill_complete {
+                // Buffer replicated receipts (spilling to bounded `<stage>.delta-spill`
+                // on memory pressure) so delta catch-up preserves backfill progress
+                // without querying the source-only HISTORY table on followers (F-48).
+                for frame in frames {
+                    let Err(err) = active.buffer_delta_receipts(frame.receipts()) else {
+                        continue;
+                    };
+                    if err.kind() == StorageErrorKind::LimitExceeded {
+                        let prepare = active.prepare.clone();
+                        let op_id = prepare.operation_id();
+                        self.active = None;
+                        discard_follower_online_migration_stage(applier.database_path(), op_id)?;
+                        if let Ok((reanchored, _)) =
+                            open_or_create_follower_stage(&applier, prepare, applied, applied)
+                        {
+                            self.active = Some(reanchored);
+                        }
+                        return Ok(FollowerMigrationApplyOutcome::Applied {
+                            applier,
+                            covered: applied,
+                            swapped_generation: false,
+                        });
+                    }
+                    return Err(err);
+                }
+                match advance_follower_backfill(
+                    active,
+                    cancellation,
+                    Some((MAX_FOLLOWER_BACKFILL_BATCHES_PER_STEP, slice_time_budget)),
+                )? {
+                    BackfillAdvanceOutcome::InProgress => {}
+                    BackfillAdvanceOutcome::ReadyForCatchUp => {
+                        if !drain_pending_delta_receipts(active, applied, cancellation)? {
+                            let op_id = active.prepare.operation_id();
+                            self.active = None;
+                            discard_follower_online_migration_stage(
+                                applier.database_path(),
+                                op_id,
+                            )?;
+                        }
+                    }
+                    BackfillAdvanceOutcome::NonIntegrityFailed(code) => {
+                        if is_transient_or_resource_finding(code) {
+                            // Frame is already durably applied; retain stage
+                            // so subsequent ticks retry bounded backfill (F-48).
+                            return Ok(FollowerMigrationApplyOutcome::Applied {
+                                applier,
+                                covered: applied,
+                                swapped_generation: false,
+                            });
+                        }
+                        let op_id = active.prepare.operation_id();
+                        self.active = None;
+                        discard_follower_online_migration_stage(applier.database_path(), op_id)?;
+                    }
+                }
+            } else if !replay_frames_onto_follower_stage(active, frames, cancellation)? {
+                let op_id = active.prepare.operation_id();
+                self.active = None;
+                discard_follower_online_migration_stage(applier.database_path(), op_id)?;
+            }
+        }
+
+        Ok(FollowerMigrationApplyOutcome::Applied {
+            applier,
+            covered: applied,
+            swapped_generation: false,
+        })
+    }
+
     /// Applies one incoming `ChangelogFrameV3` to `applier`, staging, catching up,
     /// aborting, or atomically cutting over a parallel follower migration stage
     /// whenever `OnlineMigrationReplicationEventV1` records appear (`MIG-023`).
@@ -400,115 +568,14 @@ impl FollowerOnlineMigrationTracker {
                 });
             }
 
-            let mut resumed_already_covers_frame = false;
-            if self.active.is_none()
-                && let Ok(active_prepares) = applier.read_active_online_migration_prepares_sync()
-                && let Some(prepare) = active_prepares.into_iter().next()
-                && !abort_in_frame.is_some_and(|(_, op_id)| op_id == prepare.operation_id())
-                && let Ok((stage, already_covers_applied)) =
-                    open_or_create_follower_stage(&applier, prepare, pre_frame_point, applied)
-            {
-                // Proactively resume bounded incremental backfill after a
-                // follower restart instead of deferring all work to cutover (F-48).
-                resumed_already_covers_frame = already_covers_applied;
-                self.active = Some(stage);
-            }
-
-            if resumed_already_covers_frame {
-                return Ok(FollowerMigrationApplyOutcome::Applied {
-                    applier,
-                    covered: applied,
-                    swapped_generation: false,
-                });
-            }
-
-            if let Some(active) = self.active.as_mut() {
-                if abort_in_frame.is_some_and(|(_, op_id)| op_id == active.prepare.operation_id()) {
-                    let op_id = active.prepare.operation_id();
-                    self.active = None;
-                    discard_follower_online_migration_stage(applier.database_path(), op_id)?;
-                    return Ok(FollowerMigrationApplyOutcome::Applied {
-                        applier,
-                        covered: applied,
-                        swapped_generation: false,
-                    });
-                }
-                if !active.backfill_complete {
-                    // Buffer replicated receipts (spilling to bounded `<stage>.delta-spill`
-                    // on memory pressure) so delta catch-up preserves backfill progress
-                    // without querying the source-only HISTORY table on followers (F-48).
-                    if let Err(err) = active.buffer_delta_receipts(frame.receipts()) {
-                        if err.kind() == StorageErrorKind::LimitExceeded {
-                            let prepare = active.prepare.clone();
-                            let op_id = prepare.operation_id();
-                            self.active = None;
-                            discard_follower_online_migration_stage(
-                                applier.database_path(),
-                                op_id,
-                            )?;
-                            if let Ok((reanchored, _)) =
-                                open_or_create_follower_stage(&applier, prepare, applied, applied)
-                            {
-                                self.active = Some(reanchored);
-                            }
-                            return Ok(FollowerMigrationApplyOutcome::Applied {
-                                applier,
-                                covered: applied,
-                                swapped_generation: false,
-                            });
-                        }
-                        return Err(err);
-                    }
-                    match advance_follower_backfill(
-                        active,
-                        cancellation,
-                        Some((MAX_FOLLOWER_BACKFILL_BATCHES_PER_STEP, slice_time_budget)),
-                    )? {
-                        BackfillAdvanceOutcome::InProgress => {}
-                        BackfillAdvanceOutcome::ReadyForCatchUp => {
-                            if !drain_pending_delta_receipts(active, applied, cancellation)? {
-                                let op_id = active.prepare.operation_id();
-                                self.active = None;
-                                discard_follower_online_migration_stage(
-                                    applier.database_path(),
-                                    op_id,
-                                )?;
-                            }
-                        }
-                        BackfillAdvanceOutcome::NonIntegrityFailed(code) => {
-                            if is_transient_or_resource_finding(code) {
-                                // Frame is already durably applied; retain stage
-                                // so subsequent ticks retry bounded backfill (F-48).
-                                return Ok(FollowerMigrationApplyOutcome::Applied {
-                                    applier,
-                                    covered: applied,
-                                    swapped_generation: false,
-                                });
-                            }
-                            let op_id = active.prepare.operation_id();
-                            self.active = None;
-                            discard_follower_online_migration_stage(
-                                applier.database_path(),
-                                op_id,
-                            )?;
-                        }
-                    }
-                } else if !replay_receipts_onto_follower_stage(
-                    active,
-                    frame.receipts(),
-                    cancellation,
-                )? {
-                    let op_id = active.prepare.operation_id();
-                    self.active = None;
-                    discard_follower_online_migration_stage(applier.database_path(), op_id)?;
-                }
-            }
-
-            return Ok(FollowerMigrationApplyOutcome::Applied {
+            return self.follow_applied_frames(
                 applier,
-                covered: applied,
-                swapped_generation: false,
-            });
+                std::slice::from_ref(frame),
+                abort_in_frame.map(|(_, op_id)| op_id),
+                pre_frame_point,
+                applied,
+                cancellation,
+            );
         };
 
         // Frame contains `ContractMigrationCutoverV1` at `cutover_idx`!
@@ -770,6 +837,32 @@ fn discard_stale_markers_after_frame(
             discard_stale_follower_prepared_marker(applier.database_path(), operation, &history)?;
     }
     Ok(())
+}
+
+/// Whether `frame` carries an online-migration prepare, abort or cutover
+/// event: such a frame is applied alone (ADR-0415 decision 2).
+pub(crate) fn carries_online_migration_event(
+    frame: &ChangelogFrameV3,
+) -> Result<bool, StorageError> {
+    for receipt in frame.receipts() {
+        if !extract_online_migration_sync_events(receipt)?.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn replay_frames_onto_follower_stage(
+    active: &mut ActiveFollowerMigrationStage,
+    frames: &[ChangelogFrameV3],
+    cancellation: &Arc<AtomicBool>,
+) -> Result<bool, StorageError> {
+    for frame in frames {
+        if !replay_receipts_onto_follower_stage(active, frame.receipts(), cancellation)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn open_or_create_follower_stage(

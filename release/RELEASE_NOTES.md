@@ -448,6 +448,22 @@ are not part of the `v0.2.5` artifacts.
   acknowledgement on any other stream, or of a point the open's checks
   refuse, closes the stream with the typed refusal. A follower and primary
   must run the same release. See `docs/operations/FOLLOWER-ADMINISTRATION.md`.
+- **Followers make received frames durable in one transaction per batch
+  (ADR-0415).** A follower used to spend two durable storage transactions on
+  every frame it received, one to apply it and one to record its local
+  acknowledged position, so under backlog its causal reads fell seconds
+  behind a primary that group-commits. After it receives a frame, a follower
+  now also takes the frames its connection has already delivered, never
+  waiting for more, up to 32 frames within the size and transition limits of
+  one frame, checks each in order, and makes them durable in one storage
+  transaction that also records the acknowledged position. Any failing frame
+  aborts the whole batch. Online-migration, epoch-step and first-after-attach
+  frames, and a frame of a different leadership epoch, are applied on their
+  own. Reads, causal waits and stream acknowledgements see a batch only once
+  all of it is durable, and a batch counts as its frames toward the 32-frame
+  acknowledgement bound. In a real-daemon test 64 held writes became durable
+  on the follower in 3 transactions instead of 127. No wire, storage-format
+  or configuration change. See `docs/operations/FOLLOWER-ADMINISTRATION.md`.
 - **A deployment-provisioned role credential carries the role's full grant.**
   `riffdb application deploy --provision-role`, `riffdb push
   --provision-role` and `application bind-dev-role` minted the role's unbound

@@ -117,8 +117,9 @@ A follower serves `QueryProjection` and `GetProjectionStatus` for every
 projection in its active contract, with the same capability permissions
 (`QueryProjection`, `ReadProjectionStatus`) as the primary. No follower
 configuration is required. The follower computes the projection rows itself from
-the commits it has applied. It replays every projection through each received
-commit before it publishes that commit to readers. So once `Stats` or the
+the commits it has applied. It replays every projection through each batch of
+received commits once the batch is durable, before it publishes those commits
+to readers. So once `Stats` or the
 `replication` component reports an applied frontier of `N`, a projection query
 with `required_sequence` at or below `N` answers `Ready` at frontier `N`, with
 the rows the primary serves at sequence `N`. A larger `required_sequence` waits
@@ -170,10 +171,28 @@ quorum is back.
 
 - **Quorum Commit Durability (`commit_acknowledgement = "quorum"`):** The primary commits locally to the authoritative journal and holds external command outcome release until `quorum_ack_followers` distinct registered followers durably acknowledge the committed sequence. If the quorum barrier times out (`quorum_ack_timeout_ms`), `riffdbd` returns `OutcomeUnknown` so idempotent retry resolves the outcome safely.
 
+- **How followers apply:** A follower makes the frames it receives durable
+  in batches. After it receives a frame, it also takes the frames its
+  connection has already delivered, never waiting for more, up to 32 frames
+  whose total size and transitions fit the limits of one frame. It checks
+  every frame in order and makes the batch durable in one storage
+  transaction, which also records the follower's local acknowledged
+  position, so a batch costs one flush. If any frame fails a check, nothing
+  of the batch is applied, and the follower resumes from its durable
+  position on a new stream. A frame that carries an online-migration
+  prepare, abort or cutover, a leadership-epoch step, the first frame after
+  a new attachment, and a frame of a different leadership epoch are each
+  applied on their own. A frame that the follower's persisted vote refuses
+  ends the batch: the frames before it are made durable first. Readers,
+  causal reads and acknowledgements see a batch only once all of it is
+  durable. With no backlog every frame is a batch of one; under backlog the
+  follower's flushes grow with its disk, not with the primary's commit rate.
+
 - **How followers acknowledge:** A follower acknowledges on the
   replication stream it already has open. After it makes a frame durable, it
-  acknowledges the latest durable point once 32 frames are waiting or the
-  stream has been quiet for 20 ms, whatever the frame holds: application
+  acknowledges the latest durable point once 32 frames are waiting (a batch
+  counts as its frames) or the stream has been quiet for 20 ms, whatever the
+  frame holds: application
   writes, administrative audit only, or the primary's own hold receipts. It
   does not reopen the stream to acknowledge, so one stream establishment (one
   `StreamChangelog` Started/Succeeded audit pair) carries every

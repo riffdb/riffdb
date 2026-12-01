@@ -315,7 +315,7 @@ impl Proxy {
         receive
     }
     /// Takes the receipt count of every frame relayed since the previous call.
-    /// Each frame is one follower storage transaction (REP-002).
+    /// Each frame costs at most one follower storage transaction (REP-002).
     pub(super) fn take_relayed_receipts(&self) -> Vec<usize> {
         std::mem::take(&mut self.control.lock().unwrap().relayed_receipts)
     }

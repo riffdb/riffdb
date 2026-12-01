@@ -7,14 +7,16 @@ pub use reads::{FollowerReadSnapshots, FollowerReadView};
 mod worker;
 use super::*;
 use crate::replication_bootstrap::projection_tail::FollowerProjectionTail;
+use futures_util::FutureExt as _;
 use riffdb_service::{
     ReplicationFailure as Failure, ReplicationItem, ReplicationItemSource, ReplicationPhase,
     ReplicationRequest, ReplicationSourcePort,
 };
 use riffdb_storage_api::{
-    ChangelogFrameV3, ChangelogHistoryPointV3 as Point, ChangelogLineageV3,
+    ChangelogAttributionV3, ChangelogFrameV3, ChangelogHistoryPointV3 as Point, ChangelogLineageV3,
     MAX_CHANGELOG_FRAME_BYTES, MAX_STAGED_COMMANDS, ReplicationSourceHoldIdV1 as HoldId,
 };
+use std::collections::VecDeque;
 pub use worker::RunningFollowerReceiver;
 
 /// At most this many durable frames wait for one acknowledgement.
@@ -183,17 +185,23 @@ struct TailStream {
     frames: u8,
     /// The latest durable point not yet acknowledged on this stream.
     owed: Option<Point>,
+    /// Items already taken from the transport but not yet applied: a frame
+    /// that ended a batch, or one a batch left for the next (ADR-0415). It
+    /// holds at most one batch's frames and one further item.
+    lookahead: VecDeque<Result<Option<ReplicationItem>, Failure>>,
 }
 impl TailStream {
-    /// Records one durable frame applied from this stream.
-    fn applied(&mut self, point: Point) {
-        self.frames = self.frames.saturating_add(1).min(REPORT_FRAMES);
+    /// Records `frames` durable frames applied from this stream in one batch:
+    /// a batch counts as its frames toward the acknowledgement bound.
+    fn applied(&mut self, point: Point, frames: usize) {
+        let frames = u8::try_from(frames).unwrap_or(REPORT_FRAMES);
+        self.frames = self.frames.saturating_add(frames).min(REPORT_FRAMES);
         self.owed = Some(point);
     }
 }
 /// Outcome of one stream open that kept the durable owner.
 enum Opened {
-    Stream(TailStream),
+    Stream(Box<TailStream>),
     /// Stopped, or the open ran out of its deadline.
     Idle,
     /// Refused locally before any network use.
@@ -324,12 +332,7 @@ impl FollowerReceiver {
     /// Whether a received frame headed by `epoch` may be applied: no
     /// persisted vote maps above it (ADR-0403 decision 6).
     fn vote_admits_epoch(&self, epoch: u64) -> bool {
-        let Some(epoch) = riffdb_storage_api::LeadershipEpochV1::new(epoch) else {
-            return false;
-        };
-        self.vote
-            .as_ref()
-            .is_none_or(|vote| vote.admits_frame_epoch(epoch))
+        vote_admits_epoch(self.vote.as_deref(), epoch)
     }
 
     /// Moves the receiver's epoch to `applied`, the lineage of the history it
@@ -468,8 +471,8 @@ impl FollowerReceiver {
                         } else {
                             projection.replay(&mut applier, changes, cancellation)?
                         };
-                        if applied != covered || applier.acknowledge_durable_position()? != applied
-                        {
+                        // The apply recorded the local acknowledgement.
+                        if applied != covered {
                             return Err(corrupt());
                         }
                         let mut view = projection.capture_read_view(&applier)?;
@@ -524,7 +527,7 @@ impl FollowerReceiver {
                     self.attachment = None;
                     stream.claim_pending = false;
                 }
-                stream.applied(applied);
+                stream.applied(applied, 1);
                 if !swapped_generation && Instant::now() < stream.deadline {
                     self.stream = Some(stream);
                 }
@@ -543,7 +546,7 @@ impl FollowerReceiver {
                 let (returned, opened) = self.open_stream(owner, peer, stop).await?;
                 owner = returned;
                 match opened {
-                    Opened::Stream(stream) => stream,
+                    Opened::Stream(stream) => *stream,
                     Opened::Idle => {
                         self.owner = Some(owner);
                         publication_attempt.complete();
@@ -578,6 +581,11 @@ impl FollowerReceiver {
                 && let Err(error) = self.acknowledge_on_stream(&mut stream, stop).await
             {
                 return self.acknowledgement_failed(owner, error, publication_attempt);
+            }
+            // An item a previous batch already took from the transport is
+            // next, without waiting.
+            if let Some(item) = stream.lookahead.pop_front() {
+                break Some(item);
             }
             // An owed acknowledgement waits only for the quiet window; the
             // frames that arrive within it share it.
@@ -728,65 +736,76 @@ impl FollowerReceiver {
         #[cfg(feature = "test-fixtures")]
         crate::control_plane_host::fixture::hold_received_frame(frame_epoch).await;
         if frame_epoch.is_some_and(|epoch| !self.vote_admits_epoch(epoch)) {
-            #[cfg(feature = "test-fixtures")]
-            crate::control_plane_host::fixture::observe(&format!(
-                "frame-refused\t{}",
-                frame_epoch.unwrap_or_default()
-            ));
             self.owner = Some(owner);
             publication_attempt.complete();
-            return Err(vote_fenced());
+            return Err(self.refuse_frame(frame_epoch));
         }
         #[cfg(test)]
         if let Some((received, release)) = self.received_barrier.take() {
             let _ = received.send(bytes.to_vec());
             release.await.map_err(|_| busy())?;
         }
-        // A frame received at the connection boundary gets its own bounded
-        // storage step, without extending that connection's network lifetime.
+        // ADR-0415 decision 1: frames the transport has already delivered
+        // join this one, never waiting for one. The first frame after an
+        // attachment claim is applied alone.
+        let mut batch = vec![bytes];
+        let refused_epoch = if stream.claim_pending && self.attachment.is_some() {
+            None
+        } else {
+            Self::gather_received(self.vote.clone(), &mut stream, &mut batch, frame_epoch).await
+        };
+        // A received batch gets its own bounded storage step, without
+        // extending that connection's network lifetime.
         owner.deadline = Instant::now() + LIFETIME;
         let mut projection = self.projection.take().ok_or_else(busy)?;
         let mut online_migration = self.online_migration.take().ok_or_else(busy)?;
         let startup_inputs = self.startup_inputs.clone();
-        let source_head = bytes.source_head();
         let previous_head = self.source_head;
         let durable = self.reads.durable_recorder();
         let returned = run_step(owner, move |applier, cancellation| {
-            refuse_reserved_catalog(&bytes)?;
-            let frame = ChangelogFrameV3::decode(&bytes).map_err(|_| corrupt())?;
-            if Some(frame.binding().leadership_epoch()) != frame_epoch {
-                return Err(corrupt());
+            let (frames, leftover) = split_batch(&mut batch, frame_epoch)?;
+            let durable_point = applier.durable_position()?;
+            let (mut covered, mut source_head) = (durable_point, previous_head);
+            for (frame, bytes) in frames.iter().zip(&batch) {
+                let point = Point::from_receipt(frame.receipts().last().ok_or_else(corrupt)?)
+                    .map_err(|_| corrupt())?;
+                if point.sequence() <= covered.sequence() {
+                    return Err(corrupt());
+                }
+                validate_source_head(bytes.source_head(), source_head, point)?;
+                covered = point;
+                source_head = bytes.source_head();
             }
-            let covered = Point::from_receipt(frame.receipts().last().ok_or_else(corrupt)?)
-                .map_err(|_| corrupt())?;
-            if covered.sequence() <= applier.durable_position()?.sequence() {
-                return Err(corrupt());
-            }
-            validate_source_head(source_head, previous_head, covered)?;
-            let changes = projection.plan(&frame)?;
+            let changes = projection.plan_batch(&frames)?;
             check_cancel(cancellation)?;
-            match online_migration.apply_frame_with_parallel_migration(
+            let views = batch.iter().map(|bytes| &**bytes).collect::<Vec<&[u8]>>();
+            let outcome = online_migration.apply_batch_with_parallel_migration(
                 applier,
-                &bytes,
-                &frame,
+                &views,
+                &frames,
                 &startup_inputs,
                 cancellation,
-            )? {
+            )?;
+            drop(views);
+            let applied_frames = frames.len();
+            drop(frames);
+            match outcome {
                 crate::follower_online_migration::FollowerMigrationApplyOutcome::Applied {
                     mut applier,
                     covered: applied,
                     swapped_generation,
                 } => {
-                    drop(frame);
                     durable.record(applier.durable_history()?);
                     check_cancel(cancellation)?;
+                    // Once per batch, after it is durable (decision 4).
                     let changed = if swapped_generation {
                         projection = FollowerProjectionTail::default();
                         Vec::new()
                     } else {
                         projection.replay(&mut applier, changes, cancellation)?
                     };
-                    if applied != covered || applier.acknowledge_durable_position()? != applied {
+                    // The apply recorded the local acknowledgement.
+                    if applied != covered {
                         return Err(corrupt());
                     }
                     let mut view = projection.capture_read_view(&applier)?;
@@ -798,18 +817,18 @@ impl FollowerReceiver {
                             None,
                             projection,
                             online_migration,
+                            (applied_frames, source_head, leftover),
                         ),
                     ))
                 }
                 crate::follower_online_migration::FollowerMigrationApplyOutcome::CutoverPendingBackfill {
-                    mut applier,
+                    applier,
                     prefix_applied,
                     pending_cutover_bytes,
                 } => {
-                    drop(frame);
                     durable.record(applier.durable_history()?);
                     let prefix_view = if let Some(prefix_point) = prefix_applied {
-                        if applier.acknowledge_durable_position()? != prefix_point {
+                        if applier.durable_position()? != prefix_point {
                             return Err(corrupt());
                         }
                         let mut view = projection.capture_read_view(&applier)?;
@@ -825,6 +844,7 @@ impl FollowerReceiver {
                             Some((pending_cutover_bytes, prefix_view)),
                             projection,
                             online_migration,
+                            (applied_frames, source_head, leftover),
                         ),
                     ))
                 }
@@ -832,20 +852,37 @@ impl FollowerReceiver {
         })
         .await
         .map_err(storage)?;
-        let (mut owner, (completed, pending_cutover, projection, online_migration)) =
-            returned.separate();
+        let (
+            mut owner,
+            (
+                completed,
+                pending_cutover,
+                projection,
+                online_migration,
+                (frames, source_head, leftover),
+            ),
+        ) = returned.separate();
         self.projection = Some(projection);
         self.online_migration = Some(online_migration);
+        // Frames a batch left keep their order ahead of anything taken since.
+        for frame in leftover.into_iter().rev() {
+            stream
+                .lookahead
+                .push_front(Ok(Some(ReplicationItem::Frame(frame))));
+        }
         if let Some((pending_bytes, prefix_view)) = pending_cutover {
             if let Some(view) = prefix_view {
                 self.reads.publish(view, &[]).map_err(storage)?;
             }
             self.pending_cutover = Some((pending_bytes, source_head));
-            if Instant::now() < stream.deadline {
+            if refused_epoch.is_none() && Instant::now() < stream.deadline {
                 self.stream = Some(stream);
             }
             self.owner = Some(owner);
             publication_attempt.complete();
+            if let Some(epoch) = refused_epoch {
+                return Err(self.refuse_frame(epoch));
+            }
             return Ok(None);
         }
         let (applied, swapped_generation, view, changed) =
@@ -855,8 +892,8 @@ impl FollowerReceiver {
             self.attachment = None;
             stream.claim_pending = false;
         }
-        stream.applied(applied);
-        if !swapped_generation && Instant::now() < stream.deadline {
+        stream.applied(applied, frames);
+        if refused_epoch.is_none() && !swapped_generation && Instant::now() < stream.deadline {
             self.stream = Some(stream);
         }
         let applied_lineage = view.history().lineage();
@@ -865,7 +902,70 @@ impl FollowerReceiver {
         self.source_head = source_head;
         self.owner = Some(owner);
         publication_attempt.complete();
+        // A frame the vote refused ended the batch: the frames before it are
+        // durable and published, and the refusal is returned now.
+        if let Some(epoch) = refused_epoch {
+            return Err(self.refuse_frame(epoch));
+        }
         Ok(Some(applied))
+    }
+
+    /// Takes, after `batch`'s first frame, the further frames `stream`'s
+    /// transport has already delivered, never waiting for one: at most
+    /// [`RedbFollowerApplier::MAX_BATCH_FRAMES`] frames within one frame's
+    /// byte ceiling, all of the first frame's header `epoch`. An item that
+    /// cannot join, a frame of another epoch among them, waits in the
+    /// stream's lookahead. Returns the epoch of a frame the vote refuses: it
+    /// is dropped, and it ends the batch (ADR-0415 decisions 1 and 2).
+    async fn gather_received(
+        vote: Option<Arc<riffdb_commit::ControlVoteCell>>,
+        stream: &mut TailStream,
+        batch: &mut Vec<riffdb_service::ReplicationFrame>,
+        epoch: Option<u64>,
+    ) -> Option<Option<u64>> {
+        let mut bytes = batch.iter().map(|frame| frame.len()).sum::<usize>();
+        while batch.len() < RedbFollowerApplier::MAX_BATCH_FRAMES {
+            let item = match stream.lookahead.pop_front() {
+                Some(item) => item,
+                None => stream.source.next_item().now_or_never()?,
+            };
+            let frame = match item {
+                Ok(Some(ReplicationItem::Frame(frame)))
+                    if epoch.is_some()
+                        && !frame.is_empty()
+                        && bytes
+                            .checked_add(frame.len())
+                            .is_some_and(|total| total <= MAX_CHANGELOG_FRAME_BYTES)
+                        && !ChangelogFrameV3::declares_reserved_catalog(&frame)
+                        && ChangelogFrameV3::peek_leadership_epoch(&frame) == epoch =>
+                {
+                    frame
+                }
+                other => {
+                    stream.lookahead.push_front(other);
+                    return None;
+                }
+            };
+            #[cfg(feature = "test-fixtures")]
+            crate::control_plane_host::fixture::hold_received_frame(epoch).await;
+            if epoch.is_some_and(|epoch| !vote_admits_epoch(vote.as_deref(), epoch)) {
+                return Some(epoch);
+            }
+            bytes += frame.len();
+            batch.push(frame);
+        }
+        None
+    }
+
+    /// The refusal of a received frame the vote refused (ADR-0387 decision
+    /// 6a), once the frames before it are durable.
+    fn refuse_frame(&self, _epoch: Option<u64>) -> Failure {
+        #[cfg(feature = "test-fixtures")]
+        crate::control_plane_host::fixture::observe(&format!(
+            "frame-refused\t{}",
+            _epoch.unwrap_or_default()
+        ));
+        vote_fenced()
     }
 
     /// Whether `stream` owes an acknowledgement it can carry now: it has an
@@ -1075,7 +1175,7 @@ impl FollowerReceiver {
             .network(async { tokio::time::timeout_at(open_deadline, peer.open(request)).await })
             .await
         {
-            Some(Ok(Ok(mut source))) => Opened::Stream(TailStream {
+            Some(Ok(Ok(mut source))) => Opened::Stream(Box::new(TailStream {
                 acknowledgements: if reports_position {
                     source.take_acknowledgements()
                 } else {
@@ -1087,7 +1187,8 @@ impl FollowerReceiver {
                 claim_pending: reports_position,
                 frames: 0,
                 owed: None,
-            }),
+                lookahead: VecDeque::new(),
+            })),
             Some(Ok(Err(error))) => Opened::Failed(error),
             None | Some(Err(_)) => Opened::Idle,
         };
@@ -1105,6 +1206,55 @@ impl FollowerReceiver {
         Ok(())
     }
 }
+/// Decodes `batch` in order and keeps the frames applied together: the
+/// first, then each further frame until one is applied alone or would exceed
+/// one frame's receipt or transition ceiling. A frame carrying an
+/// online-migration event or an epoch step is applied alone (ADR-0415
+/// decision 2). Returns the kept frames, decoded, and the rest, undecoded.
+fn split_batch(
+    batch: &mut Vec<riffdb_service::ReplicationFrame>,
+    epoch: Option<u64>,
+) -> Result<(Vec<ChangelogFrameV3>, Vec<riffdb_service::ReplicationFrame>), StorageError> {
+    let mut frames = Vec::with_capacity(batch.len());
+    let (mut receipts, mut transitions) = (0_usize, 0_u64);
+    for bytes in batch.iter() {
+        refuse_reserved_catalog(bytes)?;
+        let frame = ChangelogFrameV3::decode(bytes).map_err(|_| corrupt())?;
+        if Some(frame.binding().leadership_epoch()) != epoch {
+            return Err(corrupt());
+        }
+        let alone = frame
+            .receipts()
+            .iter()
+            .any(|receipt| receipt.attribution() == ChangelogAttributionV3::EpochStep)
+            || crate::follower_online_migration::carries_online_migration_event(&frame)?;
+        receipts = receipts.saturating_add(frame.receipts().len());
+        transitions = frame.receipts().iter().fold(transitions, |total, receipt| {
+            total.saturating_add(receipt.transition_count())
+        });
+        if !frames.is_empty()
+            && (alone || receipts > MAX_STAGED_COMMANDS || transitions > MAX_STAGED_COMMANDS as u64)
+        {
+            break;
+        }
+        frames.push(frame);
+        if alone {
+            break;
+        }
+    }
+    let leftover = batch.split_off(frames.len());
+    Ok((frames, leftover))
+}
+
+/// Whether `vote`, when a control plane persists one, admits a received
+/// frame headed by `epoch` (ADR-0403 decision 6).
+fn vote_admits_epoch(vote: Option<&riffdb_commit::ControlVoteCell>, epoch: u64) -> bool {
+    let Some(epoch) = riffdb_storage_api::LeadershipEpochV1::new(epoch) else {
+        return false;
+    };
+    vote.is_none_or(|vote| vote.admits_frame_epoch(epoch))
+}
+
 fn validate_source_head(
     head: Option<riffdb_service::ReplicationSourceHead>,
     previous: Option<riffdb_service::ReplicationSourceHead>,

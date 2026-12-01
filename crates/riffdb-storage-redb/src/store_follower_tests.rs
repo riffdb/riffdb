@@ -1,5 +1,7 @@
 //! Isolated applier transaction evidence; fixtures do not grant server readiness.
 // req: REP-002, REP-003, REC-001
+#[path = "store_follower_tests/batch.rs"]
+mod batch;
 #[path = "store_follower_tests/command_prefix.rs"]
 mod command_prefix;
 #[path = "store_follower_tests/epoch_step.rs"]
@@ -273,7 +275,14 @@ fn follower_apply_process_child() {
         ],
     );
     let mut applier = isolated_applier(store);
-    applier.apply_frame(&bytes).unwrap();
+    // An applied frame records its own acknowledgement, so the separate
+    // acknowledgement transaction is exercised where it still runs: an open
+    // that finds the applied point not yet recorded (ADR-0415 decision 3).
+    if !std::env::var("RIFFDB_FOLLOWER_APPLY_EDGE")
+        .is_ok_and(|edge| edge.starts_with("acknowledgement"))
+    {
+        applier.apply_frame(&bytes).unwrap();
+    }
     applier.acknowledge_durable_position().unwrap();
     panic!("requested follower crash edge did not fire");
 }
@@ -359,10 +368,7 @@ fn follower_acknowledgement_crashes_never_allocate_or_rewrite_source_receipts() 
             let history = crate::changelog_v3_roots::validate_retained_history(&read)
                 .unwrap()
                 .unwrap();
-            assert_eq!(
-                history.tail().sequence().get(),
-                original.tail().sequence().get() + 2
-            );
+            assert_eq!(history, original);
             let meta = read.open_table(META).unwrap();
             let row = meta
                 .get(N::ReplicationFollowerState.metadata_key().unwrap())
@@ -483,13 +489,13 @@ fn follower_consumer_port_preserves_durable_position_across_reconnect() {
     let mut port: Box<dyn riffdb_storage_api::ChangelogFollowerApplyPortV3> = Box::new(applier);
     assert_eq!(port.resume_stream().unwrap(), original.tail());
     let bytes = frame(original, vec![vec![]]);
-    let applied = port.apply_frame(&bytes).unwrap();
+    let applied = port.apply_batch(&[&bytes]).unwrap();
     assert_eq!(port.acknowledge_durable_position().unwrap(), applied);
     assert_eq!(port.resume_stream().unwrap(), applied);
     let history = original
         .advance(&ChangelogFrameV3::decode(&bytes).unwrap().receipts()[0])
         .unwrap();
-    let next = port.apply_frame(&frame(history, vec![vec![]])).unwrap();
+    let next = port.apply_batch(&[&frame(history, vec![vec![]])]).unwrap();
     assert_eq!(next.sequence(), applied.sequence().checked_next().unwrap());
     port.close().unwrap();
     let reopened = isolated_applier(RedbFollowerStore::open(&path).unwrap());

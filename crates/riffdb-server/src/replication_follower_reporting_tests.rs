@@ -9,12 +9,18 @@ use riffdb_storage_api::{
 };
 use std::collections::VecDeque;
 
+#[path = "replication_follower_batch_tests.rs"]
+mod batch;
+
 struct ReceiptPeer {
     lineage: ChangelogLineageV3,
     receipts: Vec<AuthoritativeTransactionV3>,
     requests: Mutex<Vec<ReplicationRequest>>,
     /// Every acknowledgement sent on an open stream, in order.
     acknowledgements: Arc<Acknowledged>,
+    /// The index of the first receipt whose frame header names the next
+    /// leadership epoch, above the receipts' own (ADR-0403 decision 6).
+    header_step_from: Option<usize>,
 }
 #[derive(Default)]
 struct Acknowledged {
@@ -70,13 +76,15 @@ impl ReplicationSourcePort for ReceiptPeer {
             let frames = self
                 .receipts
                 .iter()
-                .filter(|receipt| receipt.binding().sequence.get() > request.after_sequence)
-                .map(|receipt| {
+                .enumerate()
+                .filter(|(_, receipt)| receipt.binding().sequence.get() > request.after_sequence)
+                .map(|(index, receipt)| {
+                    let stepped = self.header_step_from.is_some_and(|from| index >= from);
                     let bytes = ChangelogFrameV3::new(
                         ChangelogFrameBindingV3::new(
                             self.lineage.database_id(),
                             self.lineage.history_incarnation(),
-                            self.lineage.leadership_epoch().get(),
+                            self.lineage.leadership_epoch().get() + u64::from(stepped),
                             self.lineage.catalog_digest(),
                             frame_hash,
                         )
@@ -151,6 +159,7 @@ fn receipts_with(manifest: Manifest, attributions: &[ChangelogAttributionV3]) ->
         receipts,
         requests: Mutex::new(vec![]),
         acknowledgements: Arc::default(),
+        header_step_from: None,
     }
 }
 
@@ -165,9 +174,17 @@ async fn continuous_receiver_reports_after_bounded_batches_and_flushes_progress_
         .unwrap();
     let readers = receiver.prepare_readers().await.unwrap();
     assert!(readers.latest().unwrap().source_head().is_none());
-    for receipt in &peer.receipts {
+    // The first frame after the attachment claim is applied alone; the
+    // others are already delivered, so the next 32 are one batch and the
+    // last frame another (ADR-0415 decisions 1 and 2).
+    let mut through = 0;
+    for frames in [1, 32, 1] {
+        through += frames;
         let applied = receiver.advance(&peer).await.unwrap().unwrap();
-        assert_eq!(applied, Point::from_receipt(receipt).unwrap());
+        assert_eq!(
+            applied,
+            Point::from_receipt(&peer.receipts[through - 1]).unwrap()
+        );
         let view = readers.latest().unwrap();
         assert_eq!(view.history().tail(), applied);
         let head = view.source_head().unwrap();
@@ -180,12 +197,15 @@ async fn continuous_receiver_reports_after_bounded_batches_and_flushes_progress_
             peer.receipts.last().unwrap().binding().covered_frontier
         );
     }
+    assert_eq!(through, peer.receipts.len());
     // All 34 frames arrive on the attaching stream, which acknowledged the
-    // first 32 on that stream instead of reopening (ADR-0413 decision 1).
+    // first 33 on that stream instead of reopening (ADR-0413 decision 1): a
+    // batch counts as its frames, so the 32-frame batch is acknowledged
+    // before the next receive (ADR-0415 decision 3).
     assert_eq!(peer.requests.lock().unwrap().len(), 1);
     assert_eq!(
         peer.acknowledgements.points(),
-        [Point::from_receipt(&peer.receipts[31]).unwrap()]
+        [Point::from_receipt(&peer.receipts[32]).unwrap()]
     );
     assert_eq!(receiver.advance(&peer).await.unwrap(), None); // the source closes
     assert_eq!(receiver.advance(&peer).await.unwrap(), None); // the reopen's EOF
