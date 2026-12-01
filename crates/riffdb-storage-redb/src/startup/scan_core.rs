@@ -1005,12 +1005,17 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
             self.walked_prefix_counts[phase] = self.walked_prefix_counts[phase].saturating_add(1);
             return Ok(None);
         }
+        // Every row a range-skipped phase walks is a suffix row, counted once
+        // here before any phase's own inspection returns. ExactEnd compares
+        // these counts with the phase's walked rows.
+        if crate::validated_prefix::is_range_skipped_phase(phase) {
+            self.walked_suffix_counts[phase] = self.walked_suffix_counts[phase].saturating_add(1);
+        }
         if phase == 10 {
             // Successful outcomes may be segment-owned with no physical
             // IDEMPOTENCY row, so phase 8 is not guaranteed to build this
             // reciprocal cache before the command-authority walk.
             self.ensure_command_cache()?;
-            self.walked_suffix_counts[phase] = self.walked_suffix_counts[phase].saturating_add(1);
             let needs_initial = !self
                 .structural_cursors
                 .as_ref()
@@ -1101,7 +1106,6 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
                 value,
             )?
         {
-            self.walked_suffix_counts[phase] = self.walked_suffix_counts[phase].saturating_add(1);
             return Ok(finding);
         }
         let inspect_index = match phase {
@@ -1110,9 +1114,6 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
                 .unwrap_or(index),
             _ => index,
         };
-        if crate::validated_prefix::is_range_skipped_phase(phase) {
-            self.walked_suffix_counts[phase] = self.walked_suffix_counts[phase].saturating_add(1);
-        }
         let transaction = self.validation_read.as_ref().ok_or_else(invariant)?;
         let context = StructuralInspectContext {
             engine: &self.shared,

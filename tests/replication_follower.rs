@@ -26,6 +26,8 @@ mod data_directory;
 mod exact_reads;
 #[path = "replication_follower/export.rs"]
 mod export;
+#[path = "replication_follower/follower_kill_restart.rs"]
+mod follower_kill_restart;
 #[path = "replication_follower/follower_maintenance.rs"]
 mod follower_maintenance;
 #[path = "replication_follower/history_oracle.rs"]
