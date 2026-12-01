@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-10-18
 accepted: 2026-10-18
-acceptance: 'user, in session, 2026-10-18: "I accept"'
+acceptance: 'user, in session, 2026-10-18: "I accept"; Amendment 1 accepted in session, 2026-12-01, exact text as it stands at 96f5b1878'
 requires: [ADR-0103, ADR-0157, ADR-0263, ADR-0271, ADR-0316]
 amends:
   - ADR-0263
@@ -49,7 +49,7 @@ For multi-database developer hosting (`[databases.<alias>]` under `ADR-0271` and
    - During foreground frame admission on a `Compact` store, once the active extent reaches `>= 25%` physical utilization (`>= 2 MiB`) or `suffix_transitions >= JOURNAL_CHECKPOINT_START_TRANSITIONS / 4`, the store triggers background `ensure_journal_spare` off the writer gate so the spare is ready before the 50% (`4 MiB`) checkpoint threshold.
    - If a checkpoint rotation (`start_async_checkpoint`) is triggered before `.riffjournal.spare` exists on disk (for example, by a direct administrative write or explicit checkpoint while utilization is `< 2 MiB`), `start_async_checkpoint` joins any in-flight sealer and prepares `.riffjournal.spare` on demand with the store's configured `extent_data_bytes` before rotating `active -> checkpoint` and `spare -> active`.
 
-### Amendment 1: spares are prepared lazily and paced in both profiles (proposed)
+### Amendment 1: spares are prepared lazily and paced in both profiles (accepted 2026-12-01)
 
 Decision 1 keeps eager spare preparation for the Standard profile. A writer
 that opens without a spare starts zero-filling a 320 MiB `.riffjournal.spare`
