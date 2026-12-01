@@ -115,6 +115,7 @@ impl ScriptedFollower {
     }
 
     /// Opens one stream with `reports` and does not reopen it when it ends.
+    /// It acknowledges only at its open, never on the stream.
     fn open_once(&self, reports: Reports) -> OpenStream {
         self.spawn(reports, Arc::clone(&self.history), true)
     }
@@ -216,7 +217,10 @@ impl ScriptedFollower {
                                 }
                                 state.tail()
                             };
-                            let _ = acknowledge.send(position(tail));
+                            // A single open acknowledges only at its open.
+                            if !once {
+                                let _ = acknowledge.send(position(tail));
+                            }
                         }
                     }
                 }
