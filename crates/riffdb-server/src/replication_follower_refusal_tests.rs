@@ -108,6 +108,44 @@ async fn a_refusal_is_reported_after_the_stall_period_rate_limited_and_recovered
     assert!(!monitor.stall_reported());
 }
 
+// A member with a store that a control-plane source keeps refusing as not a
+// member (`NOT_MEMBER`, CPC-024) retries, and once the refusals last the
+// stall period one `RDB-LOG-0309` warning names `not_member` with its fix;
+// `NOT_DESIGNEE` (ADR-0414 Amendment 3) is reported the same way under its
+// own reason.
+// req: REP-003, CPC-024
+#[tokio::test(start_paused = true)]
+async fn a_not_member_stall_is_reported_with_its_reason() {
+    let records = Records::default();
+    let _events =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(records.clone()));
+    let mut monitor = SourceRefusalMonitor::with_period(PERIOD);
+    assert!(!monitor.refused(ReplicationFailure::NotMember));
+    tokio::time::advance(PERIOD).await;
+    assert!(monitor.refused(ReplicationFailure::NotMember));
+    let reported = records.take();
+    assert_eq!(reported.len(), 1);
+    assert_eq!(reported[0].0, "RDB-LOG-0309");
+    assert_eq!(
+        reported[0].1,
+        serde_json::json!({
+            "reason": "not_member",
+            "refusing_for_ms": 20_000,
+            "retry": true,
+            "fix": "check_cluster_status_that_this_node_is_a_member_or_learner",
+        })
+    );
+    assert!(monitor.refused(ReplicationFailure::NotDesignee));
+    let reported = records.take();
+    assert_eq!(reported.len(), 1);
+    assert_eq!(reported[0].1["reason"], "not_designee");
+    assert_eq!(reported[0].1["retry"], true);
+    // Neither is terminal: the worker retries both (`transient`).
+    assert!(!monitor.refused_terminally(ReplicationFailure::NotMember));
+    assert!(!monitor.refused_terminally(ReplicationFailure::NotDesignee));
+    assert!(records.take().is_empty());
+}
+
 // Every typed refusal of the protocol, and the transport, has its own
 // reason and fix token, all of them bounded snake-case tokens.
 // req: REP-003
@@ -126,6 +164,8 @@ fn every_refusal_has_its_own_reason() {
         ReplicationFailure::Source(E::UnsupportedBounds),
         ReplicationFailure::Source(E::InvalidPosition),
         ReplicationFailure::Source(E::CorruptHistory),
+        ReplicationFailure::NotMember,
+        ReplicationFailure::NotDesignee,
     ];
     assert_eq!(failures.len(), REASONS);
     let mut names = std::collections::BTreeSet::new();

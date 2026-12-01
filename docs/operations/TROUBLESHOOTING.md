@@ -351,18 +351,23 @@ interruption, such as a source restart, logs neither.
 | `transport_unavailable` | The source could not be reached or did not answer. | That the source runs and its `[server.replication_source]` endpoint and trust root are reachable from the follower. |
 | `unavailable` | The source answered that it cannot serve replication yet, as before its first contract deploy. | That the source has a deployed contract and is ready. |
 | `authorization_denied` | The source refused the follower's credential, for example because its capability was revoked or lacks `replicate_changelog`. Not retried. | Grant the follower credential `replicate_changelog` on the source, then restart the follower. |
+| `not_member` | A control-plane node's source does not record this node's hold in its applied membership, as for a learner before the primary applies the entry that adds it. | `riffdb cluster status`: that this node is a member or learner of the cluster. |
+| `not_designee` | A control-plane node streamed from a member that is not the designated primary; each retry streams from the member the applied designation names. | `riffdb cluster status`: that the cluster has a designated primary. |
 
 An authorization refusal after the follower's bootstrap is not retried: the
 follower stops replicating, logs one `RDB-LOG-0309` at once with `reason`
 `authorization_denied` and `retry` `false`, and stops serving, health
 included, until it is restarted with a granted credential; no `RDB-LOG-0310`
 follows. At first start the same
-refusal ends the start instead, with `RDB-LOG-0004`.
+refusal ends the start instead, with `RDB-LOG-0004`. Likewise, a node
+joining into an empty directory whose join file names a member that is not
+the designee is refused at start with `RDB-CONFIG-0001`, not retried: its
+join file is stale.
 
 `reason` takes one value for each typed refusal of the replication protocol
 (`foreign_lineage`, `stale_epoch`, `history_pruned`, `unsupported_format`,
 `unsupported_catalog`, `unsupported_bounds`, `invalid_position`,
-`corrupt_history`) besides the three above. In this release only the three
+`corrupt_history`) besides the five above. In this release only the five
 above are reported; the others end the follower's stream as described in
 [follower administration](FOLLOWER-ADMINISTRATION.md). Being refused as
 behind an epoch step is reported separately, as `RDB-LOG-0308` above.

@@ -46,10 +46,17 @@ pub(crate) enum SourceRefusalReason {
     UnsupportedBounds,
     InvalidPosition,
     CorruptHistory,
+    /// A control-plane source whose applied membership does not record this
+    /// node's hold (CPC-024); retried, since a learner's hold becomes a
+    /// member's once the primary applies the entry recording it.
+    NotMember,
+    /// A control-plane member that is not the designee (ADR-0414 Amendment
+    /// 3); retried against the member the applied designation names.
+    NotDesignee,
 }
 
 /// Distinct reasons, the size of the per-reason repeat table.
-const REASONS: usize = 11;
+const REASONS: usize = 13;
 
 impl SourceRefusalReason {
     /// The reason of `failure`. Exhaustive over both closed enums, so a new
@@ -58,6 +65,8 @@ impl SourceRefusalReason {
         match failure {
             ReplicationFailure::AuthorizationDenied => Self::AuthorizationDenied,
             ReplicationFailure::Unavailable => Self::TransportUnavailable,
+            ReplicationFailure::NotMember => Self::NotMember,
+            ReplicationFailure::NotDesignee => Self::NotDesignee,
             ReplicationFailure::Source(source) => match source {
                 ReplicationStreamErrorV3::ForeignLineage => Self::ForeignLineage,
                 ReplicationStreamErrorV3::StaleEpoch => Self::StaleEpoch,
@@ -86,6 +95,8 @@ impl SourceRefusalReason {
             Self::UnsupportedBounds => "unsupported_bounds",
             Self::InvalidPosition => "invalid_position",
             Self::CorruptHistory => "corrupt_history",
+            Self::NotMember => "not_member",
+            Self::NotDesignee => "not_designee",
         }
     }
 
@@ -111,6 +122,8 @@ impl SourceRefusalReason {
                 "run_the_same_release_on_the_follower_and_its_source"
             }
             Self::CorruptHistory => "inspect_the_source_and_bootstrap_the_follower_again",
+            Self::NotMember => "check_cluster_status_that_this_node_is_a_member_or_learner",
+            Self::NotDesignee => "check_cluster_status_that_the_cluster_has_a_designated_primary",
         }
     }
 
@@ -127,6 +140,8 @@ impl SourceRefusalReason {
             Self::UnsupportedBounds => 8,
             Self::InvalidPosition => 9,
             Self::CorruptHistory => 10,
+            Self::NotMember => 11,
+            Self::NotDesignee => 12,
         }
     }
 }
