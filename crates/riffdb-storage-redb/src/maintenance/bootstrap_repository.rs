@@ -159,6 +159,13 @@ impl RedbBootstrapRepository {
         Ok(preparation)
     }
 
+    /// The source's follower hold advance offers under the Standard profile
+    /// (`ADR-0413` Amendment 2); `None` under Hardened.
+    #[must_use]
+    pub fn hold_advance_offers(&self) -> Option<crate::RedbHoldAdvanceOffers> {
+        self.inner.ports.replication_hold_advance_offers_v3()
+    }
+
     #[doc(hidden)]
     pub fn validate_follower_open(
         &self,

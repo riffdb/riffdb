@@ -122,7 +122,9 @@ pub(crate) mod changelog_lifecycle;
 
 #[path = "store_changelog_source_control.rs"]
 pub(crate) mod changelog_source_control;
+pub use changelog_source_control::RedbHoldAdvanceOffers;
 pub(crate) use changelog_source_control::epoch_step::{ReclaimedEpoch, RetainedEpochSteps};
+pub(crate) use changelog_source_control::hold_advance::{CarriedHoldAdvances, HoldAdvanceOffers};
 pub(crate) use changelog_source_control::{AcknowledgementPublication, ReplicationSourceControl};
 pub(crate) use changelog_source_control::{
     ControlWrite, PendingPrefixRefresh, PrefixRefreshPublication,
@@ -516,6 +518,10 @@ pub(crate) struct SharedRedb {
     /// Graph handles share one source-proof owner. A weak link avoids retaining
     /// the database through its own proof owner after graph shutdown.
     pub(crate) source_control_owner: Mutex<std::sync::Weak<Mutex<ReplicationSourceControl>>>,
+    /// The follower hold advances the source-control owner offers to the
+    /// next transaction that materializes the journal suffix or closes the
+    /// store (`ADR-0413` Amendment 2).
+    pub(crate) hold_advance_offers: HoldAdvanceOffers,
     /// Even values name stable redb roots; odd values mean an engine commit is
     /// in flight or visible but has not yet published its exact root identity.
     /// Readers use the adjacent condition variable only while an odd value is
@@ -1822,6 +1828,9 @@ pub(crate) struct RedbWriteAccess {
     journal_mutations: Option<RefCell<crate::journal::JournalMutationBuffer>>,
     journal_mutation_start: u32,
     journal_checkpoint: Option<JournalRuntime>,
+    /// The follower hold advances a direct write's drain carries
+    /// (`ADR-0413` Amendment 2), recorded when it commits.
+    carried_holds: Option<CarriedHoldAdvances>,
     composite_predecessor: Option<OwnedCapacitySharedV1<RedbCompositeReadView>>,
     pub(crate) composite_stage: Option<RefCell<crate::composite_view::RedbCompositeMutationStage>>,
     command_prefix_capture: RefCell<crate::command_prefix::CommandMutationCapture>,
@@ -3849,6 +3858,27 @@ impl RedbOperationalPorts {
         } else {
             crate::source_continuation::SourceContinuationFootprint::fresh()
         };
+        // ADR-0413 Amendment 2: a drain that materialized the published suffix
+        // carries the due follower hold advances after its last frame, before
+        // this write's own mutations and receipt.
+        let carried_holds = if journal_checkpoint.is_some() {
+            match self.shared.stage_carried_hold_advances(&transaction) {
+                Ok(carried) => carried,
+                Err(error) => {
+                    let _ = transaction.abort();
+                    if let Some(runtime) = journal_checkpoint {
+                        self.shared.restore_journal_runtime(runtime)?;
+                    }
+                    return Err(error);
+                }
+            }
+        } else {
+            CarriedHoldAdvances::none()
+        };
+        let mut footprint = footprint;
+        if carried_holds.wrote() {
+            footprint.combine(crate::source_continuation::SourceContinuationFootprint::unknown());
+        }
         drop(apply_span);
         if let Some(timing) = timing {
             timing.drain_us = elapsed_us(gate_acquired, std::time::Instant::now());
@@ -3883,6 +3913,7 @@ impl RedbOperationalPorts {
             journal_mutations: None,
             journal_mutation_start: 0,
             journal_checkpoint,
+            carried_holds: Some(carried_holds),
             composite_predecessor: None,
             composite_stage: None,
             command_prefix_capture: RefCell::default(),
@@ -4037,6 +4068,7 @@ impl RedbOperationalPorts {
             )),
             journal_mutation_start: 0,
             journal_checkpoint: None,
+            carried_holds: None,
             composite_predecessor: Some(composite_predecessor),
             composite_stage: Some(RefCell::new(composite_stage)),
             command_prefix_capture: RefCell::default(),
@@ -4737,6 +4769,9 @@ impl RedbWriteAccess {
             self.invalidate_transient_indexes();
             return Err(error);
         }
+        if let Some(carried) = self.carried_holds.take() {
+            carried.committed_now(&self.shared.hold_advance_offers);
+        }
         for _ in 0..execution_failure_rows {
             self.shared.note_terminal_execution_failure_row();
         }
@@ -4999,6 +5034,7 @@ impl RedbDurabilityEpoch {
             journal_mutations: Some(RefCell::new(journal_mutations)),
             journal_mutation_start,
             journal_checkpoint: None,
+            carried_holds: None,
             composite_predecessor: None,
             composite_stage: composite_stage.map(RefCell::new),
             command_prefix_capture: RefCell::default(),
@@ -5421,6 +5457,20 @@ impl SharedRedb {
                 return Err(error);
             }
         };
+        // ADR-0413 Amendment 2: the barrier drain carries the due follower
+        // hold advances after the suffix's last frame.
+        let mut footprint = footprint;
+        let carried = match self.stage_carried_hold_advances(&transaction) {
+            Ok(carried) => carried,
+            Err(error) => {
+                let _ = transaction.abort();
+                self.restore_journal_runtime(runtime)?;
+                return Err(error);
+            }
+        };
+        if carried.wrote() {
+            footprint.combine(crate::source_continuation::SourceContinuationFootprint::unknown());
+        }
         if let Some(max_seq) = runtime.last_sequence
             && let Err(error) = crate::derived::checkpoint::flush_shared_to_primary_write(
                 self,
@@ -5439,6 +5489,7 @@ impl SharedRedb {
         #[cfg(test)]
         crate::changelog_v3_journal::recovery_crash_edge("checkpoint-staged");
         self.commit_with_source_footprint_and_locator(transaction, footprint, locator_capability)?;
+        carried.committed_now(&self.hold_advance_offers);
         #[cfg(test)]
         crate::changelog_v3_journal::recovery_crash_edge("checkpoint-committed");
         if online_source {

@@ -190,13 +190,11 @@ struct PersistSlot {
 /// `acknowledge_follower`, so its validation, the pure-hold-receipt rule
 /// (decision 4) and the freeze admission are unchanged.
 ///
-/// The commit route of an advance is the coordinator's control
-/// transaction. Under Hardened that is the Immediate control transaction
-/// decision 3 keeps. Under Standard, that same route still drains the
-/// published journal suffix before it writes; decision 3's Standard route
-/// is replaced by ADR-0413 Amendment 2 (a hold advance carried by a
-/// transaction that already materializes the journal), not yet built here.
-/// This is the only place an advance is committed.
+/// This route serves Hardened only, whose advance is the Immediate control
+/// transaction decision 3 keeps. Under Standard an advance is instead offered
+/// to the next transaction that already materializes the journal suffix or
+/// closes the store, and appends no receipt (`ADR-0413` Amendment 2); see
+/// [`request_hold_advance`].
 pub(crate) struct HoldPersistence {
     slots: std::sync::Mutex<std::collections::BTreeMap<HoldId, PersistSlot>>,
     interval: Duration,
@@ -343,6 +341,43 @@ impl HoldPersistence {
     }
 }
 
+/// Asks for `hold`'s persisted advance to `point`, off the acknowledgement's
+/// path and without waiting. Under Standard the point is offered to the next
+/// transaction that already materializes the journal or closes the store
+/// (`ADR-0413` Amendment 2): the offer holds a cutover acknowledgement
+/// admission, so none is offered while a proposal is open. Under Hardened the
+/// lazy worker persists it (Amendment 1 decision 3).
+fn request_hold_advance(
+    jobs: &Arc<BootstrapSourceJobs>,
+    hold: HoldId,
+    lineage: ChangelogLineageV3,
+    point: ChangelogHistoryPointV3,
+    publications: &ReplicationPublishedSnapshots,
+    cutover_quorum: &Option<Arc<crate::cutover_quorum::CutoverQuorum>>,
+) {
+    if let Some(offers) = jobs.hold_advance_offers() {
+        // A failed offer only leaves the hold behind; the next
+        // acknowledgement offers again.
+        let _ = offers.offer(hold, lineage, point, || match cutover_quorum {
+            Some(quorum) => quorum
+                .admit_acknowledgement()
+                .map(|admission| Some(Box::new(admission) as Box<dyn Send + Sync>)),
+            None => Some(None),
+        });
+        return;
+    }
+    jobs.hold_persistence().request(
+        jobs,
+        hold,
+        PersistRequest {
+            lineage,
+            point,
+            publications: publications.clone(),
+            cutover_quorum: cutover_quorum.clone(),
+        },
+    );
+}
+
 /// One persisted advance. False only when a cutover freeze stopped it
 /// (`ADR-0380` decisions 5 and 8); a failure is dropped, and the next
 /// acknowledgement asks again.
@@ -487,6 +522,12 @@ impl PublishedReplicationSource {
         Arc::clone(self.bootstrap.acknowledged_points())
     }
 
+    /// The Standard profile's hold advance offers a cutover freeze withdraws
+    /// (`ADR-0413` Amendment 2 decision 2).
+    pub(crate) fn hold_advance_offers(&self) -> Option<riffdb_storage_redb::RedbHoldAdvanceOffers> {
+        self.bootstrap.hold_advance_offers().cloned()
+    }
+
     /// Persists every hold's unpersisted point at clean close (`ADR-0413`
     /// Amendment 1 decision 3). Cloneable before the source is handed to
     /// the transport.
@@ -501,6 +542,11 @@ pub(crate) struct HoldFlush(Arc<BootstrapSourceJobs>);
 
 impl HoldFlush {
     pub(crate) async fn flush(&self) {
+        // Under Standard the store's final clean-close transaction carries
+        // every due offer (`ADR-0413` Amendment 2 decision 1).
+        if self.0.hold_advance_offers().is_some() {
+            return;
+        }
         let persistence = Arc::clone(self.0.hold_persistence());
         persistence.flush(&self.0).await;
     }
@@ -626,8 +672,28 @@ impl ReplicationSourcePort for PublishedReplicationSource {
                     _permit: permit,
                 }) as Box<dyn ReplicationItemSource>);
             }
-            let cursor = bounded_read(Arc::clone(&permit), move || {
-                ChangelogFrameCursorV3::open(pin.as_ref(), handshake)
+            // An acknowledging phase's points are counted under the source
+            // lineage of the pin it opened on, read once here rather than on
+            // every acknowledgement (`ADR-0413` Amendment 1 decision 1). After
+            // an epoch step that lineage is no longer the store's, so no
+            // point counted under it is released; the stream then ends.
+            let acknowledging = matches!(
+                request.phase,
+                riffdb_service::ReplicationPhase::Follower { .. }
+                    | riffdb_service::ReplicationPhase::Attach { .. }
+            );
+            let (cursor, received_under) = bounded_read(Arc::clone(&permit), move || {
+                let cursor = ChangelogFrameCursorV3::open(pin.as_ref(), handshake)?;
+                let received_under = if acknowledging {
+                    Some(
+                        pin.changelog_receipts_v3(lineage, after)
+                            .map(|receipts| receipts.history().lineage())
+                            .map_err(riffdb_errors::ReplicationStreamErrorV3::from)?,
+                    )
+                } else {
+                    None
+                };
+                Ok::<_, riffdb_errors::ReplicationStreamErrorV3>((cursor, received_under))
             })
             .await
             .map_err(|_| ReplicationFailure::Unavailable)?
@@ -686,6 +752,7 @@ impl ReplicationSourcePort for PublishedReplicationSource {
                 permit: Arc::clone(&permit),
                 pending: opening.as_ref().map(|opening| opening.point),
                 opening,
+                received_under,
                 #[cfg(test)]
                 gate: None,
             });
@@ -813,6 +880,9 @@ struct PublishedAcknowledgements {
     /// The open's acknowledgement, until the first acknowledgement applied
     /// on the stream records its cutover reports.
     opening: Option<OpeningAcknowledgement>,
+    /// The source lineage the stream opened on, which its points are
+    /// counted under; read at each acknowledgement when absent.
+    received_under: Option<ChangelogLineageV3>,
     /// Parks each acknowledgement after its handshake read, for tests.
     #[cfg(test)]
     gate: Option<Arc<AcknowledgementGate>>,
@@ -841,6 +911,7 @@ impl riffdb_service::ReplicationAcknowledgementSink for PublishedAcknowledgement
         let jobs = Arc::clone(&self.jobs);
         let cutover_quorum = self.cutover_quorum.clone();
         let opening = self.opening.take();
+        let cached = self.received_under;
         #[cfg(test)]
         let gate = self.gate.clone();
         // The acknowledgement runs to its end in its own task, even if the
@@ -859,9 +930,13 @@ impl riffdb_service::ReplicationAcknowledgementSink for PublishedAcknowledgement
             // lineage it is counted under is the source's, at its epoch.
             let received_under = bounded_read(Arc::clone(&permit), move || {
                 ChangelogFrameCursorV3::open(pin.as_ref(), handshake)?;
-                pin.changelog_receipts_v3(lineage, point)
-                    .map(|cursor| cursor.history().lineage())
-                    .map_err(riffdb_errors::ReplicationStreamErrorV3::from)
+                match cached {
+                    Some(lineage) => Ok(lineage),
+                    None => pin
+                        .changelog_receipts_v3(lineage, point)
+                        .map(|cursor| cursor.history().lineage())
+                        .map_err(riffdb_errors::ReplicationStreamErrorV3::from),
+                }
             })
             .await
             .map_err(|_| ReplicationFailure::Unavailable)?
@@ -891,15 +966,13 @@ impl riffdb_service::ReplicationAcknowledgementSink for PublishedAcknowledgement
                     {
                         jobs.notify_counted_acknowledgement();
                     }
-                    jobs.hold_persistence().request(
+                    request_hold_advance(
                         &jobs,
                         hold,
-                        PersistRequest {
-                            lineage,
-                            point,
-                            publications: publications.clone(),
-                            cutover_quorum: cutover_quorum.clone(),
-                        },
+                        lineage,
+                        point,
+                        &publications,
+                        &cutover_quorum,
                     );
                 }
                 // A registration this acknowledgement attaches: attaching is

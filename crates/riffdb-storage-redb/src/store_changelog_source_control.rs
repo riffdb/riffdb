@@ -58,6 +58,8 @@ mod eligible_bytes;
 pub(crate) mod epoch_step;
 #[path = "changelog_follower_acknowledgement.rs"]
 mod follower_acknowledgement;
+#[path = "checkpoint_hold_advance.rs"]
+pub(crate) mod hold_advance;
 #[path = "changelog_source_control_journaled.rs"]
 mod journaled;
 #[path = "changelog_source_pacing.rs"]
@@ -70,6 +72,63 @@ mod registered_ack;
 mod registration_maintenance;
 #[path = "changelog_source_control_retention.rs"]
 mod retention;
+
+/// The source-control owner's offer slots for follower hold advances under
+/// the Standard profile (`ADR-0413` Amendment 2 decisions 2 and 4). An offer
+/// writes nothing: the next transaction that materializes the published
+/// journal suffix or closes the store carries it, at most once a second per
+/// hold, after ADR-0296 decision 6's rechecks. It names only an attached
+/// follower hold's id, lineage and acknowledged point; no caller chooses the
+/// carrying transaction, its time or its point.
+#[derive(Clone)]
+pub struct RedbHoldAdvanceOffers(Arc<SharedRedb>);
+
+impl RedbHoldAdvanceOffers {
+    /// Offers `id`'s persisted advance to `acknowledged`, replacing an untaken
+    /// offer. `admit` runs under the slot lock and answers `None` while a
+    /// cutover freeze is open; the admission it returns is held until the
+    /// offer is withdrawn or the transaction that took it ends. Never waits
+    /// for a writer. False when nothing was offered.
+    pub fn offer(
+        &self,
+        id: riffdb_storage_api::ReplicationSourceHoldIdV1,
+        lineage: riffdb_storage_api::ChangelogLineageV3,
+        acknowledged: riffdb_storage_api::ChangelogHistoryPointV3,
+        admit: impl FnOnce() -> Option<Option<Box<dyn Send + Sync>>>,
+    ) -> Result<bool, StorageError> {
+        if self.0.write_fenced.load(Ordering::Acquire) || self.0.is_follower_mode() {
+            return Err(storage_error(StorageErrorKind::Unavailable));
+        }
+        let offers = &self.0.hold_advance_offers;
+        let prior = if offers.knows_prior(id)? {
+            None
+        } else {
+            // Hold rows are written only by committed transactions, never
+            // by a journal frame, so the checkpoint root holds the row.
+            let root = self.0.capture_checkpoint_root()?;
+            let table = root.open_table(SOURCE_HOLDS).map_err(table_error)?;
+            let key = Hold::storage_key_for(id, Kind::FollowerAcknowledgement);
+            let Some(row) = table.get(key.as_slice()).map_err(precommit_storage_error)? else {
+                return Ok(false);
+            };
+            Some(row.value().to_vec())
+        };
+        offers.offer(id, lineage, acknowledged, prior, admit)
+    }
+
+    /// Withdraws every untaken offer and releases its admission (the cutover
+    /// freeze, `ADR-0413` Amendment 2 decision 2).
+    pub fn withdraw(&self) -> Result<(), StorageError> {
+        self.0.hold_advance_offers.withdraw()
+    }
+
+    /// Carrying commits that persisted an advance, and persisted advances.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn carried_counts(&self) -> (u64, u64) {
+        self.0.hold_advance_offers.counts()
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Observation {
@@ -211,6 +270,16 @@ impl RedbOperationalPorts {
             return Err(Refusal::InvalidPosition);
         }
         Ok(true)
+    }
+
+    /// The follower hold advances this store carries in transactions that
+    /// already materialize its journal or close it (`ADR-0413` Amendment 2):
+    /// `Some` under the Standard profile, `None` under Hardened, which keeps
+    /// no journal suffix and persists through its own control transaction.
+    #[must_use]
+    pub fn replication_hold_advance_offers_v3(&self) -> Option<RedbHoldAdvanceOffers> {
+        (self.shared.application_commit_profile == RedbCommitProfile::Standard)
+            .then(|| RedbHoldAdvanceOffers(Arc::clone(&self.shared)))
     }
 
     #[doc(hidden)]

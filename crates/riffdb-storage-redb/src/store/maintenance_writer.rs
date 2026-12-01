@@ -725,6 +725,7 @@ impl SharedRedb {
             )),
             journal_mutation_start: 0,
             journal_checkpoint: None,
+            carried_holds: None,
             composite_predecessor: Some(predecessor),
             composite_stage: Some(RefCell::new(stage)),
             command_prefix_capture: RefCell::default(),

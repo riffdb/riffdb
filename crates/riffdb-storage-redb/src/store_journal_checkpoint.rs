@@ -307,6 +307,18 @@ impl SharedRedb {
             let _ = transaction.abort();
             return Err(storage_error(StorageErrorKind::CorruptData));
         }
+        // ADR-0413 Amendment 2: this transaction already materializes the
+        // suffix, so it carries the due follower hold advances after its last
+        // frame. A hold row is retained history, not an append: its commit
+        // moves the qualification epoch once.
+        let carried = if v3 {
+            self.stage_carried_hold_advances(&transaction)?
+        } else {
+            crate::store::CarriedHoldAdvances::none()
+        };
+        if carried.wrote() {
+            footprint.combine(crate::source_continuation::SourceContinuationFootprint::unknown());
+        }
         if let Some(max_seq) = batch.last_sequence
             && let Err(error) = crate::derived::checkpoint::flush_shared_to_primary_write(
                 self,
@@ -334,6 +346,7 @@ impl SharedRedb {
             .enter()
             .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
         self.commit_with_source_footprint_and_locator(transaction, footprint, locator_capability)?;
+        carried.committed_now(&self.hold_advance_offers);
         #[cfg(test)]
         crate::changelog_v3_journal::recovery_crash_edge("checkpoint-committed");
         Ok(())

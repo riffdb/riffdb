@@ -32,10 +32,13 @@ async fn open_acknowledged(
 }
 
 #[tokio::test]
+/// Under Hardened, which keeps no journal suffix, a hold persists through
+/// ADR-0296's Immediate control transaction and its hold receipt (`ADR-0413`
+/// Amendment 1 decision 3, kept by Amendment 2 decision 1).
 async fn production_source_bootstrap_resumes_exact_pages_and_attaches_to_retained_successors() {
     let (_scope, path) = crate::real_storage_support::temporary_database_scope("production-source");
     let key = ReadableDigestKey::v1(DigestKeyId::new(1).unwrap());
-    let startup = crate::startup::open_redb_startup(
+    let startup = crate::startup::open_redb_startup_with_commit_profile(
         &path,
         StartupValidationInputs::new(
             Timestamp::new(1000, 0).unwrap(),
@@ -43,6 +46,7 @@ async fn production_source_bootstrap_resumes_exact_pages_and_attaches_to_retaine
             ReadableIdempotencyDigestInventory::new(vec![key]).unwrap(),
         ),
         &crate::identifiers::ProductionIdentifierSources::new().database_ids(),
+        riffdb_storage_redb::RedbCommitProfile::Hardened,
     )
     .unwrap();
     let (database_id, _, _, _, _, mut ports) = startup.into_parts();
@@ -374,6 +378,7 @@ async fn production_source_bootstrap_resumes_exact_pages_and_attaches_to_retaine
             ),
             pending: None,
             opening: None,
+            received_under: None,
             gate: None,
         };
         assert_eq!(
@@ -414,6 +419,7 @@ async fn production_source_bootstrap_resumes_exact_pages_and_attaches_to_retaine
         permit: Arc::new(Arc::clone(&source.capacity).try_acquire_owned().unwrap()),
         pending: None,
         opening: None,
+        received_under: None,
         gate: Some(Arc::clone(&gate)),
     };
     let reached = gate.reached.notified();
@@ -465,6 +471,7 @@ async fn production_source_bootstrap_resumes_exact_pages_and_attaches_to_retaine
         ),
         pending: None,
         opening: None,
+        received_under: None,
         gate: None,
     };
     let mut stale = open.clone();
@@ -556,6 +563,7 @@ async fn production_source_bootstrap_resumes_exact_pages_and_attaches_to_retaine
             reports,
             opened: Some(quorum.stamp_open()),
         }),
+        received_under: None,
         gate: None,
     };
     let mut first = opened(stage_ready);
@@ -670,6 +678,7 @@ async fn production_source_bootstrap_resumes_exact_pages_and_attaches_to_retaine
             ),
             pending: None,
             opening: None,
+            received_under: None,
             gate: None,
         };
     let freeze = quorum.begin_freeze();
@@ -701,6 +710,76 @@ async fn production_source_bootstrap_resumes_exact_pages_and_attaches_to_retaine
         "one lazily persisted hold receipt"
     );
     assert_eq!(counted(), Some(written.tail()));
+
+    // ADR-0413 Amendment 1 decision 3: a hold persists at most once an
+    // interval. Points acknowledged inside it coalesce into the next advance,
+    // the latest one, and the clean close persists what is still pending.
+    let persistence = Arc::new(HoldPersistence::with_interval(Duration::from_secs(3_600)));
+    let write = || {
+        let next = history_now()
+            .tail()
+            .frontier()
+            .application()
+            .map_or(1, |sequence| sequence.get() + 1);
+        ports
+            .shared_ports()
+            .record_application_commit_sequence_for_test(
+                riffdb_types::CommitSequence::new(next).unwrap(),
+            )
+            .unwrap();
+        publisher.observe_published_snapshot_v3(ports.published_changelog_snapshot_v3().unwrap());
+        history_now()
+    };
+    let ask = |point: riffdb_storage_api::ChangelogHistoryPointV3| {
+        persistence.request(
+            &source.bootstrap,
+            hold,
+            PersistRequest {
+                lineage: request_lineage(&open).unwrap(),
+                point,
+                publications: source.publications.clone(),
+                cutover_quorum: None,
+            },
+        );
+    };
+    let first = write();
+    ask(first.tail());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while history_now().tail().sequence() == first.tail().sequence() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the first point persists at once");
+    let advanced = history_now();
+    assert_eq!(
+        advanced.tail().sequence(),
+        first.tail().sequence().checked_next().unwrap(),
+        "one hold receipt"
+    );
+    let second = write();
+    ask(second.tail());
+    let third = write();
+    ask(third.tail());
+    {
+        let slots = persistence.slots();
+        let slot = slots.get(&hold).expect("the hold's slot");
+        assert!(slot.running, "the worker waits out the interval");
+        assert_eq!(
+            slot.pending.as_ref().map(|pending| pending.point),
+            Some(third.tail()),
+            "later points coalesce to the latest"
+        );
+    }
+    assert_eq!(history_now(), third, "nothing persists inside the interval");
+    persistence.flush(&source.bootstrap).await;
+    let flushed = history_now();
+    assert_eq!(
+        flushed.tail().sequence(),
+        third.tail().sequence().checked_next().unwrap(),
+        "the clean close persists the pending point in one hold receipt"
+    );
+    assert!(persistence.slots().get(&hold).unwrap().pending.is_none());
 }
 
 #[tokio::test]
@@ -780,4 +859,209 @@ async fn production_source_fence_evidence_refuses_active_missing_and_capacity_ex
             riffdb_errors::ReplicationStreamErrorV3::Unavailable
         ))
     );
+}
+
+/// One acknowledged service audit, journaled by the Standard writer.
+fn journal_audit(ports: &mut riffdb_storage_redb::RedbOperationalPorts, ordinal: u64) {
+    use riffdb_storage_api::{
+        AuditPrincipalV1, ServiceAuditAppendIntentV1, ServiceAuditAppendRepository,
+        ServiceAuditGroupAppend,
+    };
+    use riffdb_types::{
+        ActorId, ActorKind, CapabilityId, RequestId, ServiceAuditLinkV1, ServiceAuditPhaseV1,
+        ServiceAuditTargetsV1, ServiceIngressKindV1, ServiceOperationV1,
+    };
+    let intent = ServiceAuditAppendIntentV1::new(
+        RequestId::from_unix_milliseconds_and_random(40 + ordinal, [0x71; 10]).unwrap(),
+        Timestamp::new(1_700_000_000, 0).unwrap(),
+        ServiceOperationV1::GetHealth,
+        ServiceAuditPhaseV1::Denied,
+        AuditPrincipalV1::new(
+            ActorId::new("hold-advance-proposal").unwrap(),
+            ActorKind::Human,
+            CapabilityId::from_unix_milliseconds_and_random(40, [0x72; 10]).unwrap(),
+            std::num::NonZeroU64::MIN,
+        ),
+        ServiceIngressKindV1::Grpc,
+        ServiceAuditTargetsV1::empty(),
+        None,
+        ServiceAuditLinkV1::None,
+    )
+    .unwrap();
+    let ServiceAuditGroupAppend::Submitted(fence) =
+        ports.submit_service_audit_group(&[intent]).unwrap()
+    else {
+        panic!("the Standard writer journals the audit");
+    };
+    assert_eq!(fence.wait().unwrap().len(), 1);
+}
+
+#[tokio::test]
+// req: REP-006
+/// `ADR-0413` Amendment 2 decision 5 with `ADR-0380`: under Standard an
+/// acknowledgement offers its hold advance to the next transaction that
+/// materializes the journal suffix, holding a cutover admission. A cutover
+/// freeze withdraws the untaken offer, so its drain completes, and a carrying
+/// commit during the open proposal, here the cutover's own barrier drain,
+/// leaves the hold row unchanged. After the proposal the next carrying commit
+/// persists the hold and appends no receipt.
+async fn a_carrying_commit_during_an_open_proposal_carries_no_hold_advance() {
+    let (_scope, path) = crate::real_storage_support::temporary_database_scope("proposal-carry");
+    let key = ReadableDigestKey::v1(DigestKeyId::new(1).unwrap());
+    let startup = crate::startup::open_redb_startup(
+        &path,
+        StartupValidationInputs::new(
+            Timestamp::new(1000, 0).unwrap(),
+            ReadableCapabilityDigestInventory::new(vec![key]).unwrap(),
+            ReadableIdempotencyDigestInventory::new(vec![key]).unwrap(),
+        ),
+        &crate::identifiers::ProductionIdentifierSources::new().database_ids(),
+    )
+    .unwrap();
+    let (_, _, _, _, _, mut ports) = startup.into_parts();
+    let jobs = BootstrapSourceJobs::from_repository(
+        ports
+            .bootstrap_repository(&path.parent().unwrap().join("artifacts"))
+            .unwrap(),
+    );
+    let offers = jobs
+        .hold_advance_offers()
+        .cloned()
+        .expect("Standard carries hold advances");
+    let history = |ports: &riffdb_storage_redb::RedbOperationalPorts| {
+        ports
+            .published_changelog_snapshot_v3()
+            .unwrap()
+            .authoritative_state_v3()
+            .unwrap()
+            .history()
+    };
+    let persisted = |ports: &riffdb_storage_redb::RedbOperationalPorts| {
+        ports
+            .published_changelog_snapshot_v3()
+            .unwrap()
+            .replication_source_progress_v3()
+            .unwrap()
+            .oldest_acknowledged()
+            .expect("the follower's hold")
+    };
+    let id = [0x63; 16];
+    let hold = riffdb_storage_api::ReplicationSourceHoldIdV1::new(id).unwrap();
+    let registered = history(&ports);
+    ports
+        .shared_ports()
+        .register_replication_source_hold_v3(riffdb_storage_api::ReplicationSourceHoldV1::new(
+            hold,
+            riffdb_storage_api::ReplicationSourceHoldKindV1::FollowerAcknowledgement,
+            registered.lineage(),
+            registered.tail(),
+        ))
+        .unwrap();
+    let registered = persisted(&ports);
+    journal_audit(&mut ports, 1);
+    let written = history(&ports);
+    assert!(written.tail().sequence() > registered.sequence());
+    let (publisher, publications) = ReplicationPublication::channel();
+    publisher.observe_published_snapshot_v3(ports.published_changelog_snapshot_v3().unwrap());
+    let source = PublishedReplicationSource::new(publications, jobs);
+    let quorum = crate::cutover_quorum::CutoverQuorum::new(
+        crate::cutover_quorum::CutoverQuorumPolicy {
+            k: std::num::NonZeroU32::new(1).unwrap(),
+            quorum_ack_timeout: Duration::from_secs(5),
+            voters: None,
+        },
+        Duration::from_secs(60),
+        Box::new(crate::cutover_quorum::PendingControlPlaneCountingSets),
+    );
+    quorum.bind_hold_advance_offers(offers);
+    let request = ReplicationRequest {
+        cutover_reports: Default::default(),
+        database_id: written.lineage().database_id(),
+        phase: ReplicationPhase::Follower { hold_id: id },
+        history_incarnation: written.lineage().history_incarnation(),
+        leadership_epoch: written.lineage().leadership_epoch().get(),
+        after_sequence: written.tail().sequence().get(),
+        after_hash: written.tail().history_hash(),
+        after_frontier: written.tail().frontier(),
+        readable_format: ChangelogFrameV3::IDENTITY.to_owned(),
+        catalog_digest: written.lineage().catalog_digest(),
+        maximum_frame_bytes: riffdb_storage_api::MAX_CHANGELOG_FRAME_BYTES as u64,
+        maximum_transitions: riffdb_storage_api::MAX_STAGED_COMMANDS as u64,
+    };
+    let half = || PublishedAcknowledgements {
+        jobs: source.bootstrap.clone(),
+        hold,
+        lineage: request_lineage(&request).unwrap(),
+        request: request.clone(),
+        publications: source.publications.clone(),
+        cutover_quorum: Some(Arc::clone(&quorum)),
+        permit: Arc::new(
+            Arc::new(tokio::sync::Semaphore::new(1))
+                .try_acquire_owned()
+                .unwrap(),
+        ),
+        pending: None,
+        opening: None,
+        received_under: None,
+        gate: None,
+    };
+    let drained =
+        || futures_util::FutureExt::now_or_never(quorum.drain_acknowledgements()).is_some();
+    let carry = |ports: &riffdb_storage_redb::RedbOperationalPorts| {
+        ports
+            .shared_ports()
+            .flush_journal_checkpoint_for_online_cutover()
+            .unwrap();
+    };
+
+    // The acknowledgement is counted and offered; the offer holds an admission.
+    riffdb_service::ReplicationAcknowledgementSink::acknowledge(&mut half(), written.tail())
+        .await
+        .unwrap();
+    assert!(!drained(), "an untaken offer holds its admission");
+    assert_eq!(
+        persisted(&ports),
+        registered,
+        "the acknowledgement commits nothing"
+    );
+
+    // The freeze withdraws the offer, so its drain completes; a carrying
+    // commit during the proposal carries nothing.
+    let freeze = quorum.begin_freeze();
+    assert!(drained(), "the freeze withdrew the untaken offer");
+    riffdb_service::ReplicationAcknowledgementSink::acknowledge(&mut half(), written.tail())
+        .await
+        .unwrap();
+    assert!(drained(), "a frozen acknowledgement makes no offer");
+    carry(&ports);
+    assert_eq!(
+        persisted(&ports),
+        registered,
+        "the drain carried no hold advance"
+    );
+    journal_audit(&mut ports, 2);
+    carry(&ports);
+    assert_eq!(
+        persisted(&ports),
+        registered,
+        "nor did a later carrying commit"
+    );
+    drop(freeze);
+
+    // After the proposal the next carrying commit persists the hold, and the
+    // advance appends no receipt. An idle store has nothing to materialize,
+    // so the commit follows a journaled write.
+    riffdb_service::ReplicationAcknowledgementSink::acknowledge(&mut half(), written.tail())
+        .await
+        .unwrap();
+    journal_audit(&mut ports, 3);
+    let before = history(&ports);
+    carry(&ports);
+    assert_eq!(
+        persisted(&ports),
+        written.tail(),
+        "carried after the proposal"
+    );
+    assert_eq!(history(&ports).tail(), before.tail(), "no hold receipt");
+    assert!(drained(), "the carrying commit released the admission");
 }

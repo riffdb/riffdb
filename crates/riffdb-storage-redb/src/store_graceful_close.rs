@@ -240,6 +240,10 @@ impl SharedRedb {
         drop(lifecycle_bytes);
         drop(history);
         drop(meta);
+        // ADR-0413 Amendment 2 decision 1: the final clean-close transaction
+        // carries the due follower hold advances, before its own receipt and
+        // state binding. A skipped advance never fails the close.
+        let carried = self.stage_carried_hold_advances(&write)?;
         let receipt = changelog_lifecycle::prepare(
             &write,
             changelog_lifecycle::LifecycleSource::Clean,
@@ -297,6 +301,7 @@ impl SharedRedb {
         changelog_lifecycle::crash_edge("clean-staged");
         self.before_test_commit(RedbTestOperation::CleanCloseLifecycle)?;
         self.commit_durable(write)?;
+        carried.committed_now(&self.hold_advance_offers);
         #[cfg(test)]
         changelog_lifecycle::crash_edge("clean-committed");
         self.observe_changelog_checkpoint_v3();

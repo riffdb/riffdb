@@ -706,6 +706,7 @@ impl RedbStore {
                 durable_commit_epoch: AtomicU64::new(0),
                 source_continuation_epoch: AtomicU64::new(0),
                 source_control_owner: Mutex::new(std::sync::Weak::new()),
+                hold_advance_offers: crate::store::HoldAdvanceOffers::default(),
                 durable_root_publication: AtomicU64::new(0),
                 durable_locator_capability: RwLock::new(None),
                 durable_root_publication_wait: Mutex::new(()),

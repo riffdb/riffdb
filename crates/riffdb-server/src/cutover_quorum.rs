@@ -260,6 +260,10 @@ pub(crate) struct CutoverQuorum {
     /// composition, for the readiness lag fixture's health read (`ADR-0413`
     /// Amendment 1 decision 5).
     acknowledged_points: std::sync::OnceLock<Arc<crate::replication_source::AcknowledgedPoints>>,
+    /// The source's Standard-profile hold advance offers, bound once at
+    /// composition, which a freeze withdraws (`ADR-0413` Amendment 2
+    /// decision 2).
+    hold_advance_offers: std::sync::OnceLock<riffdb_storage_redb::RedbHoldAdvanceOffers>,
 }
 
 impl std::fmt::Debug for CutoverQuorum {
@@ -293,6 +297,7 @@ impl CutoverQuorum {
             held: tokio::sync::watch::channel(None).0,
             held_streams: Arc::new(tokio::sync::watch::channel(0).0),
             acknowledged_points: std::sync::OnceLock::new(),
+            hold_advance_offers: std::sync::OnceLock::new(),
         })
     }
 
@@ -551,10 +556,30 @@ impl CutoverQuorum {
     /// (`ADR-0380` decisions 5 and 8); the guard ends the freeze.
     /// No acknowledgement is admitted once it returns; those admitted
     /// before it are waited for by [`Self::drain_acknowledgements`].
+    ///
+    /// Under the Standard profile an untaken hold advance offer holds an
+    /// admission too; the freeze withdraws every one after it stops new
+    /// admissions, so the drain waits only for offers a carrying transaction
+    /// already took (`ADR-0413` Amendment 2 decision 2).
     pub(crate) fn begin_freeze(self: &Arc<Self>) -> CutoverFreeze {
         let mut freezes = self.freezes.lock().unwrap_or_else(PoisonError::into_inner);
         *freezes = freezes.saturating_add(1);
-        CutoverFreeze(Arc::clone(self))
+        drop(freezes);
+        let freeze = CutoverFreeze(Arc::clone(self));
+        if let Some(offers) = self.hold_advance_offers.get() {
+            // A poisoned slot lock withdraws nothing; the freeze's drain
+            // stays bounded by its budget.
+            let _ = offers.withdraw();
+        }
+        freeze
+    }
+
+    /// Binds the source's hold advance offers once, at composition.
+    pub(crate) fn bind_hold_advance_offers(
+        &self,
+        offers: riffdb_storage_redb::RedbHoldAdvanceOffers,
+    ) {
+        let _ = self.hold_advance_offers.set(offers);
     }
 
     /// Binds the source's counted points once, at composition.
@@ -566,6 +591,7 @@ impl CutoverQuorum {
     }
 
     /// The source's counted points, when bound.
+    #[cfg(feature = "test-fixtures")]
     pub(crate) fn acknowledged_points(
         &self,
     ) -> Option<&Arc<crate::replication_source::AcknowledgedPoints>> {

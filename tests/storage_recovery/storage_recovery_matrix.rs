@@ -86,6 +86,9 @@ const CHILD_MODE: &str = "RIFFDB_STORAGE_RECOVERY_CHILD_MODE";
 mod bounded_dirty_startup;
 mod changelog_compatibility;
 #[cfg(feature = "test-fixtures")]
+#[path = "checkpoint_hold_advance.rs"]
+mod checkpoint_hold_advance;
+#[cfg(feature = "test-fixtures")]
 mod checkpoint_pipeline;
 #[path = "covering_index_recovery.rs"]
 mod covering_index_recovery;

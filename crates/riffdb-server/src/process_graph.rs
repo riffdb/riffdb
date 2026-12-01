@@ -856,6 +856,14 @@ impl ProductionGraphBuilder {
         if let (Some(quorum), Some(points)) = (&cutover_quorum, &acknowledged_points) {
             quorum.bind_acknowledged_points(Arc::clone(points));
         }
+        if let (Some(quorum), Some(offers)) = (
+            &cutover_quorum,
+            replication_source.as_ref().and_then(
+                crate::replication_source::PublishedReplicationSource::hold_advance_offers,
+            ),
+        ) {
+            quorum.bind_hold_advance_offers(offers);
+        }
         let empty_projection_registry = ProjectionSchemaRegistry::new(Vec::new())
             .expect("the empty checked projection registry is valid");
         let projection_notifier = ProjectionNotifier::from_registry(&empty_projection_registry);

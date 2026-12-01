@@ -32,8 +32,12 @@ pub struct BootstrapSourceJobs {
     turns: Arc<AcknowledgementTurns>,
     /// The points release counts (`ADR-0413` Amendment 1 decision 1).
     points: Arc<crate::replication_source::AcknowledgedPoints>,
-    /// The lazy persisted advance of each hold (Amendment 1 decision 3).
+    /// The lazy persisted advance of each hold (Amendment 1 decision 3)
+    /// under Hardened.
     persistence: Arc<crate::replication_source::HoldPersistence>,
+    /// Under Standard, the offers a transaction that already materializes
+    /// the journal or closes the store carries (`ADR-0413` Amendment 2).
+    offers: Option<riffdb_storage_redb::RedbHoldAdvanceOffers>,
 }
 
 type AcknowledgementTurns = super::acknowledgement_turns::AcknowledgementTurns<
@@ -58,7 +62,9 @@ impl BootstrapSourceJobs {
     #[must_use]
     pub fn new(ports: Arc<RedbOperationalPorts>) -> Self {
         let (ack_notifier, _) = watch::channel(0);
+        let offers = ports.replication_hold_advance_offers_v3();
         Self {
+            offers,
             backend: SourceBackend::Direct(ports),
             capacity: Arc::new(Semaphore::new(MAX_JOBS)),
             coordinator: None,
@@ -73,7 +79,9 @@ impl BootstrapSourceJobs {
     #[must_use]
     pub fn from_repository(repository: RedbBootstrapRepository) -> Self {
         let (ack_notifier, _) = watch::channel(0);
+        let offers = repository.hold_advance_offers();
         Self {
+            offers,
             backend: SourceBackend::Repository(repository),
             capacity: Arc::new(Semaphore::new(MAX_JOBS)),
             coordinator: None,
@@ -95,6 +103,14 @@ impl BootstrapSourceJobs {
     /// The lazy persisted advance of each hold (Amendment 1 decision 3).
     pub(crate) fn hold_persistence(&self) -> &Arc<crate::replication_source::HoldPersistence> {
         &self.persistence
+    }
+
+    /// The Standard profile's hold advance offers (`ADR-0413` Amendment 2);
+    /// `None` under Hardened, where [`Self::hold_persistence`] persists.
+    pub(crate) fn hold_advance_offers(
+        &self,
+    ) -> Option<&riffdb_storage_redb::RedbHoldAdvanceOffers> {
+        self.offers.as_ref()
     }
 
     /// Wakes release waiters after a counted point advanced.
