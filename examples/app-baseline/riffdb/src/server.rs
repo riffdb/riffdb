@@ -3175,9 +3175,14 @@ fn parse_key_values(line: &str, prefix: &str) -> io::Result<BTreeMap<String, Str
 /// evidence): state, rows walked, total microseconds, rows per second.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BackgroundScrubObservation {
+    /// The scrub's closed state at shutdown: `pending`, `running`,
+    /// `complete`, `failed` or `cancelled`.
     pub state: &'static str,
+    /// Rows the scrub walked.
     pub rows_walked: u64,
+    /// Total microseconds the scrub ran.
     pub total_us: u64,
+    /// Rows walked per second of scrub time.
     pub rows_per_second: u64,
 }
 

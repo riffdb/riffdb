@@ -185,6 +185,7 @@ const EXTENT_FRAME_HEADER_BYTES: usize = 128;
 const EXTENT_FRAME_FOOTER_BYTES: usize = 64;
 const EXTENT_HEADER_CHECKSUM_OFFSET: usize = EXTENT_HEADER_SLOT_BYTES - HASH_BYTES;
 const HASH_BYTES: usize = 32;
+#[cfg(any(test, feature = "test-fixtures"))]
 const FILE_HEADER_BYTES: usize = 8 + 2 + 16 + 8 + 8 + HASH_BYTES + HASH_BYTES;
 /// Fixed header of a version 2 logical frame (and every legacy journal frame).
 const FRAME_HEADER_BYTES_V2: usize =
