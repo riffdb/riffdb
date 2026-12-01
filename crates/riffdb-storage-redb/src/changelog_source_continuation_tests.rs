@@ -305,3 +305,98 @@ fn changed_receipt_preimages_and_gaps_refuse_continuation_and_release_failed_pin
         );
     }
 }
+
+/// `ADR-0416` Amendment 1 on the captured Immediate path, the one a saga
+/// transition commits through: a write to an `Independent` namespace keeps
+/// the qualification epoch, so a completed validation survives it; a
+/// replaced `RetainedHistory` row and an `unknown()` footprint still move it.
+mod an_independent_write_keeps_the_qualification_epoch {
+    use super::*;
+
+    fn epoch(ports: &crate::RedbOperationalPorts) -> u64 {
+        ports
+            .shared
+            .source_continuation_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn captured(
+        ports: &crate::RedbOperationalPorts,
+        table: redb::TableDefinition<&'static [u8], &'static [u8]>,
+        key: &[u8],
+        value: &[u8],
+    ) {
+        let _lease = ports.shared.mutation_gate.acquire().unwrap();
+        let write = crate::changelog_v3_write::CapturedImmediateWrite::begin(
+            &ports.shared.database,
+            crate::RedbCommitProfile::Hardened,
+            ChangelogAttributionV3::ApplicationInstallationCampaign,
+        )
+        .unwrap();
+        write.open_table(table).unwrap().insert(key, value).unwrap();
+        write.finish().unwrap().commit(&ports.shared).unwrap();
+    }
+
+    // req: REP-006, STO-030
+    #[test]
+    fn on_the_captured_immediate_path() {
+        let (_scope, ports, _) = crate::changelog_v3_control_tests::fixture();
+        let walk = qualified_walk(&ports);
+        let before = epoch(&ports);
+        // A saga instance row, written and then transitioned in place.
+        captured(
+            &ports,
+            crate::layout::APPLICATION_INSTALLATION_CAMPAIGNS,
+            b"saga-instance",
+            b"started",
+        );
+        captured(
+            &ports,
+            crate::layout::APPLICATION_INSTALLATION_CAMPAIGNS,
+            b"saga-instance",
+            b"transitioned",
+        );
+        assert_eq!(epoch(&ports), before, "saga row writes keep the epoch");
+        assert!(
+            walk.qualifies(epoch(&ports)),
+            "the validation stays qualified"
+        );
+        // A new audit-by-request row is the append continuation validates;
+        // replacing it is a write to retained history.
+        captured(
+            &ports,
+            crate::layout::AUDIT_BY_REQUEST,
+            b"request",
+            b"first",
+        );
+        assert_eq!(
+            epoch(&ports),
+            before,
+            "a new retained-history append keeps it"
+        );
+        captured(
+            &ports,
+            crate::layout::AUDIT_BY_REQUEST,
+            b"request",
+            b"second",
+        );
+        let moved = epoch(&ports);
+        assert!(
+            moved > before,
+            "a replaced retained-history row moves the epoch"
+        );
+        assert!(!walk.qualifies(moved));
+        // A commit with no mutation inventory moves it too.
+        let _lease = ports.shared.mutation_gate.acquire().unwrap();
+        let raw = ports.shared.database.begin_write().unwrap();
+        raw.open_table(crate::layout::APPLICATION_INSTALLATION_CAMPAIGNS)
+            .unwrap()
+            .insert(b"saga-instance".as_slice(), b"raw".as_slice())
+            .unwrap();
+        ports.shared.commit_durable(raw).unwrap();
+        assert!(
+            epoch(&ports) > moved,
+            "an unknown() footprint moves the epoch"
+        );
+    }
+}
