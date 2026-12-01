@@ -41,6 +41,10 @@ struct ReceiptStream {
 }
 struct RecordedAcknowledgements(Arc<Acknowledged>);
 impl riffdb_service::ReplicationAcknowledgementSink for RecordedAcknowledgements {
+    fn take_pending(&mut self) -> Option<Point> {
+        None
+    }
+
     fn acknowledge(&mut self, point: Point) -> ReplicationFuture<'_, ()> {
         Box::pin(async move {
             self.0.points.lock().unwrap().push(point);

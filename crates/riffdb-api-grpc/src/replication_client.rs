@@ -196,6 +196,11 @@ struct WireItems {
 /// item.
 struct WireAcknowledgements(tokio::sync::watch::Sender<Option<Point>>);
 impl ReplicationAcknowledgementSink for WireAcknowledgements {
+    /// The open's point travelled on the open request; the source applies it.
+    fn take_pending(&mut self) -> Option<Point> {
+        None
+    }
+
     fn acknowledge(&mut self, point: Point) -> ReplicationFuture<'_, ()> {
         Box::pin(async move {
             if self.0.is_closed() {

@@ -482,6 +482,20 @@ are not part of the `v0.2.5` artifacts.
   for, so no acknowledgement covers more than 32 frames. In a real-daemon test 64 held writes became durable
   on the follower in 3 transactions instead of 127. No wire, storage-format
   or configuration change. See `docs/operations/FOLLOWER-ADMINISTRATION.md`.
+- **Replication delivery never waits on an acknowledgement (ADR-0416).** A
+  follower stopped tracking a sparse database, and a reopening follower
+  received nothing, while the primary paced or retried one of its
+  acknowledgements: the primary applied an open's acknowledgement before it
+  returned the stream, and every stream ended `Unavailable` at the 30-second
+  request deadline. The request deadline now bounds only a stream's
+  establishment; an established stream ends at the 30-second idle limit, at
+  its lifetime (15 minutes, or the caller's `grpc-timeout` when shorter), on
+  a refusal, on cancellation or on keepalive failure. A `Follower` open is
+  checked without writing and its position is applied as the stream's first
+  acknowledgement while frames flow; its refusal closes the stream typed, and
+  its cutover reports count once it is applied. A busy stream keeps one
+  `StreamChangelog` audit pair for its lifetime. No wire, storage-format or
+  configuration change. See `docs/operations/FOLLOWER-ADMINISTRATION.md`.
 - **A deployment-provisioned role credential carries the role's full grant.**
   `riffdb application deploy --provision-role`, `riffdb push
   --provision-role` and `application bind-dev-role` minted the role's unbound

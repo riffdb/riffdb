@@ -12,6 +12,22 @@ use riffdb_storage_api::{
 };
 use riffdb_types::{DigestKeyId, DualFrontier, Timestamp};
 
+/// Opens a `Follower` stream and applies its open's acknowledgement, which is
+/// the stream's first pending one (`ADR-0416` decision 2), as the transport
+/// does beside the frames.
+async fn open_acknowledged(
+    source: &PublishedReplicationSource,
+    request: ReplicationRequest,
+) -> Result<Box<dyn riffdb_service::ReplicationItemSource>, ReplicationFailure> {
+    let mut stream = source.open(request).await?;
+    let mut half = stream
+        .take_acknowledgements()
+        .expect("an acknowledgement half");
+    let point = half.take_pending().expect("the open's acknowledgement");
+    half.acknowledge(point).await?;
+    Ok(stream)
+}
+
 #[tokio::test]
 async fn production_source_bootstrap_resumes_exact_pages_and_attaches_to_retained_successors() {
     let (_scope, path) = crate::real_storage_support::temporary_database_scope("production-source");
@@ -214,7 +230,7 @@ async fn production_source_bootstrap_resumes_exact_pages_and_attaches_to_retaine
     idle_ack.after_sequence = hold_only.tail().sequence().get();
     idle_ack.after_hash = hold_only.tail().history_hash();
     idle_ack.after_frontier = hold_only.tail().frontier();
-    drop(source.open(idle_ack).await.unwrap());
+    drop(open_acknowledged(&source, idle_ack).await.unwrap());
     assert_eq!(
         ports
             .published_changelog_snapshot_v3()
@@ -272,13 +288,13 @@ async fn production_source_bootstrap_resumes_exact_pages_and_attaches_to_retaine
         );
         assert_eq!(current_history(), before);
     }
-    drop(source.open(follower.clone()).await.unwrap());
+    drop(open_acknowledged(&source, follower.clone()).await.unwrap());
     let advanced = current_history();
     assert_eq!(
         advanced.tail().sequence(),
         before.tail().sequence().checked_next().unwrap()
     );
-    drop(source.open(follower.clone()).await.unwrap());
+    drop(open_acknowledged(&source, follower.clone()).await.unwrap());
     assert_eq!(
         current_history(),
         advanced,
@@ -353,6 +369,8 @@ async fn production_source_bootstrap_resumes_exact_pages_and_attaches_to_retaine
                     .try_acquire_owned()
                     .unwrap(),
             ),
+            pending: None,
+            opening: None,
         };
         assert_eq!(
             riffdb_service::ReplicationAcknowledgementSink::acknowledge(&mut half, point)
@@ -391,6 +409,8 @@ async fn production_source_bootstrap_resumes_exact_pages_and_attaches_to_retaine
                 .try_acquire_owned()
                 .unwrap(),
         ),
+        pending: None,
+        opening: None,
     };
     let mut stale = open.clone();
     stale.leadership_epoch += 1;
@@ -421,6 +441,100 @@ async fn production_source_bootstrap_resumes_exact_pages_and_attaches_to_retaine
         "the freeze still admits no acknowledgement"
     );
     drop(freeze);
+
+    // ADR-0416 decisions 2 and 3: an open's cutover reports are recorded
+    // when its acknowledgement, the stream's first, is applied, not when the
+    // stream is returned; a later open's changed reports replace them the
+    // same way, and a later acknowledgement on a stream only renews.
+    struct OneMember;
+    impl crate::cutover_quorum::CutoverCountingSets for OneMember {
+        fn counting_sets(&self) -> Option<Vec<crate::cutover_quorum::CountingSet>> {
+            Some(vec![crate::cutover_quorum::CountingSet {
+                size: 1,
+                members: None,
+            }])
+        }
+    }
+    let quorum = crate::cutover_quorum::CutoverQuorum::new(
+        crate::cutover_quorum::CutoverQuorumPolicy {
+            k: std::num::NonZeroU32::new(1).unwrap(),
+            quorum_ack_timeout: Duration::from_secs(5),
+            voters: None,
+        },
+        Duration::from_secs(60),
+        Box::new(OneMember),
+    );
+    let operation = riffdb_types::ContractMigrationOperationId::from_unix_milliseconds_and_random(
+        1_785_000_000_000,
+        [3; 10],
+    )
+    .unwrap();
+    let stage_ready = riffdb_service::CutoverStreamReportsV1 {
+        stage_ready: Some(operation),
+        ..riffdb_service::CutoverStreamReportsV1::NONE
+    };
+    let head = at_open.tail();
+    let ready = || {
+        quorum.ready(
+            operation,
+            head,
+            open.leadership_epoch,
+            std::time::Instant::now(),
+            &|_| true,
+        )
+    };
+    let opened = |reports: riffdb_service::CutoverStreamReportsV1| PublishedAcknowledgements {
+        jobs: source.bootstrap.clone(),
+        hold,
+        lineage: request_lineage(&open).unwrap(),
+        request: open.clone(),
+        publications: source.publications.clone(),
+        cutover_quorum: Some(Arc::clone(&quorum)),
+        permit: Arc::new(
+            Arc::new(tokio::sync::Semaphore::new(1))
+                .try_acquire_owned()
+                .unwrap(),
+        ),
+        pending: Some(head),
+        opening: Some(OpeningAcknowledgement {
+            point: head,
+            reports,
+        }),
+    };
+    let mut first = opened(stage_ready);
+    assert!(!ready(), "nothing is recorded before the acknowledgement");
+    let point = riffdb_service::ReplicationAcknowledgementSink::take_pending(&mut first).unwrap();
+    assert_eq!(point, head);
+    assert_eq!(
+        riffdb_service::ReplicationAcknowledgementSink::take_pending(&mut first),
+        None,
+        "taken once"
+    );
+    riffdb_service::ReplicationAcknowledgementSink::acknowledge(&mut first, point)
+        .await
+        .unwrap();
+    assert!(
+        ready(),
+        "the open's reports are recorded once it is applied"
+    );
+    riffdb_service::ReplicationAcknowledgementSink::acknowledge(&mut first, point)
+        .await
+        .unwrap();
+    assert!(ready(), "a later acknowledgement renews the open's reports");
+    // A reopen whose reports changed: until its acknowledgement is applied
+    // the earlier report stands; then the changed one replaces it.
+    let mut changed = opened(riffdb_service::CutoverStreamReportsV1::NONE);
+    assert!(ready());
+    let point = riffdb_service::ReplicationAcknowledgementSink::take_pending(&mut changed).unwrap();
+    riffdb_service::ReplicationAcknowledgementSink::acknowledge(&mut changed, point)
+        .await
+        .unwrap();
+    assert!(!ready(), "the changed report replaced the earlier one");
+    assert_eq!(
+        current_history(),
+        at_open,
+        "a repeated point commits nothing"
+    );
 }
 
 #[tokio::test]

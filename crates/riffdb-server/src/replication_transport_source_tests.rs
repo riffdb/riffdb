@@ -309,6 +309,24 @@ async fn replication_tls_real_source_transfers_complete_bootstrap_and_attaches_e
     for attempt in 0..2 {
         applier.resume_stream().unwrap();
         let mut tail = peer.open(claim.clone()).await.unwrap();
+        // The open's acknowledgement is applied beside the stream (ADR-0416
+        // decision 2): the first one mints the hold receipt the stream then
+        // serves.
+        if attempt == 0 {
+            bounded(async {
+                while ports
+                    .published_changelog_snapshot_v3()
+                    .unwrap()
+                    .authoritative_state_v3()
+                    .unwrap()
+                    .history()
+                    == before
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+        }
         publisher.observe_published_snapshot_v3(ports.published_changelog_snapshot_v3().unwrap());
         let Some(ReplicationItem::Frame(bytes)) = bounded(tail.next_item()).await.unwrap() else {
             panic!("acknowledgement tail")
@@ -400,7 +418,14 @@ async fn replication_tls_real_source_transfers_complete_bootstrap_and_attaches_e
             .history()
     };
     assert_eq!(history().tail(), applied);
-    let acknowledged = hook.acknowledged.notified();
+    // The open's own acknowledgement is the stream's first (ADR-0416
+    // decision 2) and may notify first; wait for the one that records
+    // `applied`.
+    let acknowledged = async {
+        while history().tail() == applied {
+            hook.acknowledged.notified().await;
+        }
+    };
     tokio::select! {
         result = following.advance(&peer) => panic!("the open stream ended: {result:?}"),
         () = acknowledged => {}
@@ -439,6 +464,10 @@ struct HookedAcknowledgements {
     acknowledged: Arc<tokio::sync::Notify>,
 }
 impl riffdb_service::ReplicationAcknowledgementSink for HookedAcknowledgements {
+    fn take_pending(&mut self) -> Option<riffdb_service::ChangelogHistoryPointV3> {
+        self.sink.take_pending()
+    }
+
     fn acknowledge(
         &mut self,
         point: riffdb_service::ChangelogHistoryPointV3,

@@ -1196,6 +1196,11 @@ impl FollowerReceiver {
                 ));
             }
         }
+        // The open is bounded by 30 s; the stream it opens by the receiver's
+        // 15-minute lifetime (`REP-003`). A follower ends a stream that
+        // carries frames only at that lifetime, or when it owes an
+        // acknowledgement the stream cannot carry; never on a timer of its
+        // own, so delivery never waits on a reopen's acknowledgement.
         let deadline = owner.deadline;
         let open_deadline = deadline.min(Instant::now() + Duration::from_secs(30));
         let opened = match stop
@@ -1210,7 +1215,7 @@ impl FollowerReceiver {
                 },
                 source,
                 lineage,
-                deadline: open_deadline,
+                deadline,
                 claim_pending: reports_position,
                 frames: 0,
                 owed: None,

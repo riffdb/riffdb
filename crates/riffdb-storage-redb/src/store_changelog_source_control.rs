@@ -142,25 +142,34 @@ impl RedbOperationalPorts {
     }
 
     #[doc(hidden)]
-    /// Validates a follower's open without writing (`ADR-0380` decision 8):
-    /// during a cutover proposal hold rows do not advance, so an open is
-    /// admitted only for the attached registered follower hold of `lineage`
-    /// at or past its stored fence. The caller has already checked that
-    /// `acknowledged` lies on the published history.
+    /// Validates a follower's open without writing. Every `Follower`-phase
+    /// open is checked this way before its stream is returned, and its point
+    /// is then applied as the stream's first acknowledgement (`ADR-0416`
+    /// decision 2); during a cutover proposal hold rows do not advance, so
+    /// that acknowledgement is this validation too (`ADR-0380` decision 8).
+    /// `true` only for the attached registered follower hold whose lineage
+    /// `lineage` is or continues past an epoch step (as the acknowledgement
+    /// it precedes is), at or past its stored fence. A registration not yet
+    /// attached answers `false`: its acknowledgement alone can say whether it
+    /// attaches (a delta switchover attach does), and under the freeze it is
+    /// retryable. An absent hold or a point behind an attached hold's fence
+    /// is an invalid position, and a lineage the hold's does not continue is
+    /// the stale-epoch or foreign-lineage refusal. The caller has already
+    /// checked that `acknowledged` lies on the published history.
     pub fn validate_replication_follower_open_v3(
         &self,
         id: riffdb_storage_api::ReplicationSourceHoldIdV1,
         lineage: riffdb_storage_api::ChangelogLineageV3,
         acknowledged: riffdb_storage_api::ChangelogHistoryPointV3,
-    ) -> Result<bool, StorageError> {
+    ) -> Result<bool, Refusal> {
         if self.shared.is_follower_mode() {
-            return Err(storage_error(StorageErrorKind::Unavailable));
+            return Err(storage_error(StorageErrorKind::Unavailable).into());
         }
         let root = self.shared.capture_checkpoint_root()?;
         let table = root.open_table(SOURCE_HOLDS).map_err(table_error)?;
         let key = Hold::storage_key_for(id, Kind::FollowerAcknowledgement);
         let Some(row) = table.get(key.as_slice()).map_err(precommit_storage_error)? else {
-            return Ok(false);
+            return Err(Refusal::InvalidPosition);
         };
         let state = *decode_replication_source_hold(row.value())
             .map_err(crate::error::codec_error)?
@@ -169,11 +178,29 @@ impl RedbOperationalPorts {
             State::Legacy(hold) => (hold, true),
             State::Registered(policy) => (policy.hold(), policy.phase() == Phase::Attached),
         };
-        Ok(active
-            && hold.id() == id
-            && hold.kind() == Kind::FollowerAcknowledgement
-            && hold.lineage() == lineage
-            && acknowledged.sequence() >= hold.fence().sequence())
+        if hold.id() != id || hold.kind() != Kind::FollowerAcknowledgement {
+            return Err(Refusal::InvalidPosition);
+        }
+        if !hold.lineage().continues_into(lineage) {
+            return Err(
+                if hold.lineage().database_id() == lineage.database_id()
+                    && hold.lineage().history_incarnation() == lineage.history_incarnation()
+                {
+                    Refusal::StaleEpoch
+                } else {
+                    Refusal::ForeignLineage
+                },
+            );
+        }
+        if !active {
+            // A registration not yet attached: only its acknowledgement can
+            // tell (a delta switchover attach is one), so it decides.
+            return Ok(false);
+        }
+        if acknowledged.sequence() < hold.fence().sequence() {
+            return Err(Refusal::InvalidPosition);
+        }
+        Ok(true)
     }
 
     #[doc(hidden)]

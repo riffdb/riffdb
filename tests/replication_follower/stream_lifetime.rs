@@ -342,15 +342,32 @@ async fn a_busy_stream_outlives_the_request_deadline() {
     stop(&mut primary);
 
     let ports = open_primary(&fixture.database("primary"));
-    let AdministrationAuditScan::ExactEnd { records } = ports
-        .scan_administration_audit(AdministrationAuditScanRequest::new(
-            None,
-            StorageScanLimit::new(1024).unwrap(),
-        ))
-        .unwrap()
-    else {
-        panic!("bounded audit inventory");
-    };
+    // The busy writes audit too: read the whole inventory a page at a time.
+    let mut records = Vec::new();
+    let mut after = None;
+    for _ in 0..64 {
+        match ports
+            .scan_administration_audit(AdministrationAuditScanRequest::new(
+                after,
+                StorageScanLimit::new(256).unwrap(),
+            ))
+            .unwrap()
+        {
+            AdministrationAuditScan::Page {
+                records: page,
+                next_after,
+            } => {
+                records.extend(page);
+                after = Some(next_after);
+            }
+            AdministrationAuditScan::ExactEnd { records: page } => {
+                records.extend(page);
+                after = None;
+                break;
+            }
+        }
+    }
+    assert!(after.is_none(), "bounded audit inventory");
     let phases: Vec<_> = records
         .into_iter()
         .filter_map(|record| match record.into_parts().0 {

@@ -89,13 +89,43 @@ impl BootstrapSourceJobs {
     }
 
     /// Validates a follower's open read-only, for the cutover freeze
-    /// (`ADR-0380` decision 8): hold rows do not advance.
+    /// (`ADR-0380` decision 8): hold rows do not advance, and only an
+    /// attached hold validates.
     pub(crate) async fn validate_follower_open(
         &self,
         id: HoldId,
         lineage: riffdb_storage_api::ChangelogLineageV3,
         acknowledged: ChangelogHistoryPointV3,
     ) -> Result<(), Refusal> {
+        if self.follower_open(id, lineage, acknowledged).await? {
+            Ok(())
+        } else {
+            Err(unavailable())
+        }
+    }
+
+    /// The read-only check every `Follower` open passes before its stream is
+    /// returned (`ADR-0416` decision 2): a typed refusal for a point no
+    /// acknowledgement of the hold could take. A registration not yet
+    /// attached passes; the open's acknowledgement, applied on the stream,
+    /// decides it.
+    pub(crate) async fn check_follower_open(
+        &self,
+        id: HoldId,
+        lineage: riffdb_storage_api::ChangelogLineageV3,
+        acknowledged: ChangelogHistoryPointV3,
+    ) -> Result<(), Refusal> {
+        self.follower_open(id, lineage, acknowledged)
+            .await
+            .map(drop)
+    }
+
+    async fn follower_open(
+        &self,
+        id: HoldId,
+        lineage: riffdb_storage_api::ChangelogLineageV3,
+        acknowledged: ChangelogHistoryPointV3,
+    ) -> Result<bool, Refusal> {
         let backend = self.backend.clone();
         let permit = Arc::clone(&self.capacity)
             .try_acquire_owned()
@@ -113,7 +143,7 @@ impl BootstrapSourceJobs {
         })
         .await
         .map_err(|_| unavailable())??;
-        if admitted { Ok(()) } else { Err(unavailable()) }
+        Ok(admitted)
     }
 
     pub(crate) fn is_follower_already_acknowledged(

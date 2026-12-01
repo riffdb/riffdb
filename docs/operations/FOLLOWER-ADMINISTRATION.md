@@ -275,7 +275,22 @@ quorum is back.
   acknowledgement for the stream's life, and an answer whose only durable
   effect is audit is released like any other. A follower whose persisted
   vote is above the stream's epoch sends no acknowledgement. Every open also
-  acknowledges the follower's durable position, as before.
+  acknowledges the follower's durable position: the primary checks that
+  position without writing, returns the stream, and applies the position as
+  the stream's first acknowledgement while frames flow. Delivery never waits
+  for an acknowledgement, so a follower keeps applying new writes while the
+  primary paces or retries one. An online-migration cutover report carried by
+  an open counts once that first acknowledgement is applied.
+
+- **How long a stream lives:** The request deadline bounds only a stream's
+  establishment. An established stream ends when it has been idle for 30
+  seconds, at its lifetime (15 minutes, or the caller's `grpc-timeout` when
+  shorter), on a typed refusal, on cancellation, or when the connection's
+  HTTP/2 keepalive fails. A busy follower therefore keeps one stream, and
+  one `StreamChangelog` Started/Succeeded audit pair, for up to 15 minutes.
+  The follower bounds its own open by 30 seconds and reopens after the
+  lifetime, or when it owes an acknowledgement across a leadership-epoch
+  step.
 
   On the wire, `ReplicationService/StreamChangelog` is bidirectional. The
   first request is the `StreamChangelogRequest` open; each later request is a

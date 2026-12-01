@@ -3260,6 +3260,21 @@ fn application_context(
     context
 }
 
+/// The end of a stream's lifetime that the caller's own `grpc-timeout`
+/// asks for, unclamped by the request duration limit, or `None` when the
+/// caller sets no timeout. Only an established replication stream uses it:
+/// its establishment stays bounded by the request deadline (`REP-003`), and
+/// the source bounds its lifetime whatever the caller asks.
+pub(crate) fn requested_stream_lifetime(metadata: &MetadataMap) -> Result<Option<Instant>, Status> {
+    grpc_timeout(metadata)?
+        .map(|requested| {
+            Instant::now()
+                .checked_add(requested)
+                .ok_or_else(invalid_request)
+        })
+        .transpose()
+}
+
 fn grpc_timeout(metadata: &MetadataMap) -> Result<Option<Duration>, Status> {
     let mut values = metadata.get_all(GRPC_TIMEOUT_METADATA_KEY).iter();
     let Some(value) = values.next() else {

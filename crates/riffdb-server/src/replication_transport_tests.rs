@@ -215,25 +215,51 @@ struct Frames {
     dropped: Option<oneshot::Sender<()>>,
     /// Every acknowledgement the source applied: the hold's advances.
     acknowledged: Option<Acknowledged>,
+    /// The open's own acknowledgement, if the test gives one: its point, and
+    /// the outcome its turn waits for.
+    opening: Option<Opening>,
 }
 type Acknowledged = Arc<Mutex<Vec<riffdb_service::ChangelogHistoryPointV3>>>;
-struct RecordedAcknowledgements(Acknowledged);
+type Opening = (
+    riffdb_service::ChangelogHistoryPointV3,
+    oneshot::Receiver<Result<(), ReplicationFailure>>,
+);
+struct RecordedAcknowledgements {
+    acknowledged: Acknowledged,
+    pending: Option<riffdb_service::ChangelogHistoryPointV3>,
+    outcome: Option<oneshot::Receiver<Result<(), ReplicationFailure>>>,
+}
 impl riffdb_service::ReplicationAcknowledgementSink for RecordedAcknowledgements {
+    fn take_pending(&mut self) -> Option<riffdb_service::ChangelogHistoryPointV3> {
+        self.pending.take()
+    }
+
     fn acknowledge(
         &mut self,
         point: riffdb_service::ChangelogHistoryPointV3,
     ) -> ReplicationFuture<'_, ()> {
-        self.0.lock().unwrap().push(point);
-        Box::pin(async { Ok(()) })
+        let outcome = self.outcome.take();
+        let acknowledged = Arc::clone(&self.acknowledged);
+        Box::pin(async move {
+            if let Some(outcome) = outcome {
+                outcome.await.unwrap()?;
+            }
+            acknowledged.lock().unwrap().push(point);
+            Ok(())
+        })
     }
 }
 impl ReplicationItemSource for Frames {
     fn take_acknowledgements(
         &mut self,
     ) -> Option<Box<dyn riffdb_service::ReplicationAcknowledgementSink>> {
+        let (pending, outcome) = self.opening.take().unzip();
         self.acknowledged.take().map(|acknowledged| {
-            Box::new(RecordedAcknowledgements(acknowledged))
-                as Box<dyn riffdb_service::ReplicationAcknowledgementSink>
+            Box::new(RecordedAcknowledgements {
+                acknowledged,
+                pending,
+                outcome,
+            }) as Box<dyn riffdb_service::ReplicationAcknowledgementSink>
         })
     }
 
@@ -361,6 +387,7 @@ impl Harness {
                 entered: entered_sender,
                 dropped: Some(dropped_sender),
                 acknowledged: Some(Arc::clone(&acknowledged)),
+                opening: None,
             })),
             requests: Mutex::new(vec![]),
             refusal: Mutex::new(None),
@@ -1186,6 +1213,84 @@ async fn replication_tls_attachment_keeps_exact_acknowledgement_and_manifest_in_
     drop(stream);
     drop(client);
     bounded(transport.drain_after_signal()).await.unwrap();
+}
+
+/// ADR-0416 decisions 2 and 3: a `Follower` open's own acknowledgement is
+/// the stream's first turn, and frames are served while it is applied. When
+/// that turn refuses, the stream closes with the turn's typed refusal and the
+/// hold records nothing.
+// req: REP-003, REP-006
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replication_tls_serves_frames_while_the_opens_acknowledgement_is_applied() {
+    for refused in [false, true] {
+        let mut harness = Harness::new();
+        let opened = riffdb_service::ChangelogHistoryPointV3::new(
+            riffdb_auth::ChangelogTransactionSequence::new(19).unwrap(),
+            [0x52; 32],
+            riffdb_types::DualFrontier::new(
+                riffdb_types::CommitSequence::new(3),
+                AdministrationSequence::new(5),
+            ),
+        );
+        let (outcome, turn) = oneshot::channel();
+        harness
+            .source
+            .frames
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .opening = Some((opened, turn));
+        let (_scope, mut transport, channel) = tls(&harness.application).await;
+        let mut client = ReplicationServiceClient::new(channel);
+        let (send, mut stream, _) = open_follower_stream(&mut client).await;
+        // The open's acknowledgement is in flight and has not finished; the
+        // stream serves a frame meanwhile.
+        bounded(harness.entered.recv()).await.unwrap();
+        harness
+            .frames
+            .try_send(Ok(Some(ReplicationItem::Frame(vec![9].into()))))
+            .unwrap();
+        assert_eq!(
+            bounded(stream.message()).await.unwrap().unwrap().item,
+            Some(v1::stream_changelog_response::Item::Frame(vec![9]))
+        );
+        assert!(harness.acknowledged.lock().unwrap().is_empty());
+        if refused {
+            outcome
+                .send(Err(ReplicationFailure::Source(
+                    ReplicationStreamErrorV3::StaleEpoch,
+                )))
+                .unwrap();
+            assert_eq!(
+                bounded(stream.message()).await.unwrap().unwrap().item,
+                Some(v1::stream_changelog_response::Item::Refusal(
+                    v1::ReplicationRefusal::StaleEpoch as i32
+                ))
+            );
+            assert!(bounded(stream.message()).await.unwrap().is_none());
+            assert!(
+                harness.acknowledged.lock().unwrap().is_empty(),
+                "a refused turn records nothing"
+            );
+        } else {
+            outcome.send(Ok(())).unwrap();
+            bounded(async {
+                while harness.acknowledged.lock().unwrap().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+            assert_eq!(*harness.acknowledged.lock().unwrap(), [opened]);
+            bounded(harness.entered.recv()).await.unwrap();
+            harness.frames.try_send(Ok(None)).unwrap();
+            assert!(bounded(stream.message()).await.unwrap().is_none());
+        }
+        drop(send);
+        drop(stream);
+        drop(client);
+        bounded(transport.drain_after_signal()).await.unwrap();
+    }
 }
 
 #[path = "replication_transport_source_tests.rs"]

@@ -167,10 +167,9 @@ impl RedbBootstrapRepository {
         acknowledged: ChangelogHistoryPointV3,
     ) -> Result<bool, Refusal> {
         self.inner.verify()?;
-        Ok(self
-            .inner
+        self.inner
             .ports
-            .validate_replication_follower_open_v3(id, lineage, acknowledged)?)
+            .validate_replication_follower_open_v3(id, lineage, acknowledged)
     }
 
     #[doc(hidden)]

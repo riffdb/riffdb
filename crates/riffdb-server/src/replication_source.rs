@@ -76,12 +76,13 @@ async fn bounded_read<T: Send + 'static>(
     .await
 }
 
-/// Applies a follower's acknowledgement, from its open or its open stream
-/// (`ADR-0413` decision 2). During a cutover proposal hold rows do not
-/// advance: the point is validated read-only against the stored hold
-/// (`ADR-0380` decisions 5 and 8). An acknowledgement admitted before the
-/// freeze holds its admission until it finished, and the freeze waits for it
-/// before `P` is read, so no hold row commits after `P`.
+/// Applies a follower's acknowledgement on its open stream, the open's own
+/// point first (`ADR-0413` decision 2, `ADR-0416` decision 2). During a
+/// cutover proposal hold rows do not advance: the point is validated
+/// read-only against the stored hold (`ADR-0380` decisions 5 and 8). An
+/// acknowledgement admitted before the freeze holds its admission until it
+/// finished, and the freeze waits for it before `P` is read, so no hold row
+/// commits after `P`.
 async fn acknowledge_or_validate(
     cutover_quorum: Option<&Arc<crate::cutover_quorum::CutoverQuorum>>,
     jobs: &Arc<BootstrapSourceJobs>,
@@ -304,30 +305,23 @@ impl ReplicationSourcePort for PublishedReplicationSource {
             .map_err(|_| ReplicationFailure::Unavailable)?
             .map_err(ReplicationFailure::Source)?;
             let mut acknowledged_hold = None;
+            let mut opening = None;
             if let riffdb_service::ReplicationPhase::Follower { hold_id } = request.phase {
                 let id = riffdb_storage_api::ReplicationSourceHoldIdV1::new(hold_id)
                     .ok_or_else(invalid)?;
-                acknowledge_or_validate(
-                    self.cutover_quorum.as_ref(),
-                    &self.bootstrap,
-                    id,
-                    lineage,
-                    after,
-                    &publications,
-                )
-                .await?;
-                // Only a registered follower's acknowledged open reports,
-                // under the stream's epoch (`ADR-0380` decisions 1 and 2).
-                if let Some(quorum) = &self.cutover_quorum {
-                    quorum.record(
-                        hold_id,
-                        request.leadership_epoch,
-                        after,
-                        request.cutover_reports,
-                        std::time::Instant::now(),
-                    );
-                }
+                // ADR-0416 decision 2: only read-only checks precede the
+                // stream. The open's point is the stream's first pending
+                // acknowledgement, applied while frames flow; its cutover
+                // reports are recorded when it is applied.
+                self.bootstrap
+                    .check_follower_open(id, lineage, after)
+                    .await
+                    .map_err(bootstrap::storage_failure)?;
                 acknowledged_hold = Some(id);
+                opening = Some(OpeningAcknowledgement {
+                    point: after,
+                    reports: request.cutover_reports,
+                });
             }
             if let riffdb_service::ReplicationPhase::Attach { manifest } = &request.phase {
                 let manifest = riffdb_storage_api::ReplicationBootstrapManifestV1::decode(manifest)
@@ -353,6 +347,8 @@ impl ReplicationSourcePort for PublishedReplicationSource {
                 publications: publications.clone(),
                 cutover_quorum: self.cutover_quorum.clone(),
                 permit: Arc::clone(&permit),
+                pending: opening.as_ref().map(|opening| opening.point),
+                opening,
             });
             Ok(Box::new(PublishedFrames {
                 publications,
@@ -444,6 +440,13 @@ impl PublishedFrames {
     }
 }
 
+/// The acknowledgement an acknowledging `Follower` open carries: its point and
+/// the cutover reports that ride only on an open (`ADR-0380` decision 2).
+struct OpeningAcknowledgement {
+    point: ChangelogHistoryPointV3,
+    reports: riffdb_service::CutoverStreamReportsV1,
+}
+
 /// One acknowledging stream's half (ADR-0413 decision 2). Each acknowledgement
 /// takes the path an acknowledging open takes: the open's handshake checks of
 /// the point against the current publication (the typed foreign-lineage,
@@ -451,7 +454,9 @@ impl PublishedFrames {
 /// `acknowledge_follower` with ADR-0296's proof and pacing, or, while a
 /// cutover proposal is frozen, the read-only validation against the stored
 /// hold (`ADR-0380` decisions 5 and 8). It shares the stream's capacity permit
-/// and can name no other hold or lineage.
+/// and can name no other hold or lineage. A `Follower` open's own point is
+/// its first pending acknowledgement (`ADR-0416` decision 2): frames flow
+/// while it is applied.
 struct PublishedAcknowledgements {
     jobs: Arc<BootstrapSourceJobs>,
     hold: riffdb_storage_api::ReplicationSourceHoldIdV1,
@@ -460,45 +465,74 @@ struct PublishedAcknowledgements {
     publications: ReplicationPublishedSnapshots,
     cutover_quorum: Option<Arc<crate::cutover_quorum::CutoverQuorum>>,
     permit: Arc<OwnedSemaphorePermit>,
+    /// The open's point, until the transport takes it as the first pending
+    /// acknowledgement.
+    pending: Option<ChangelogHistoryPointV3>,
+    /// The open's acknowledgement, until the first acknowledgement applied
+    /// on the stream records its cutover reports.
+    opening: Option<OpeningAcknowledgement>,
 }
 
 impl riffdb_service::ReplicationAcknowledgementSink for PublishedAcknowledgements {
+    fn take_pending(&mut self) -> Option<ChangelogHistoryPointV3> {
+        self.pending.take()
+    }
+
     fn acknowledge(&mut self, point: ChangelogHistoryPointV3) -> ReplicationFuture<'_, ()> {
-        Box::pin(async move {
-            let handshake = bootstrap::handshake(&self.request, self.lineage, point)?;
-            let pin = self
-                .publications
+        let request = self.request.clone();
+        let lineage = self.lineage;
+        let hold = self.hold;
+        let mut publications = self.publications.clone();
+        let permit = Arc::clone(&self.permit);
+        let jobs = Arc::clone(&self.jobs);
+        let cutover_quorum = self.cutover_quorum.clone();
+        let opening = self.opening.take();
+        // The acknowledgement runs to its end in its own task, even if the
+        // stream ends meanwhile: the open's cutover reports are recorded
+        // exactly when its acknowledgement is applied.
+        let applied = tokio::spawn(async move {
+            let handshake = bootstrap::handshake(&request, lineage, point)?;
+            let pin = publications
                 .latest()
                 .map_err(ReplicationFailure::Source)?
                 .ok_or(ReplicationFailure::Unavailable)?;
-            bounded_read(Arc::clone(&self.permit), move || {
+            bounded_read(permit, move || {
                 ChangelogFrameCursorV3::open(pin.as_ref(), handshake).map(drop)
             })
             .await
             .map_err(|_| ReplicationFailure::Unavailable)?
             .map_err(ReplicationFailure::Source)?;
             acknowledge_or_validate(
-                self.cutover_quorum.as_ref(),
-                &self.jobs,
-                self.hold,
-                self.lineage,
+                cutover_quorum.as_ref(),
+                &jobs,
+                hold,
+                lineage,
                 point,
-                &self.publications,
+                &publications,
             )
             .await?;
-            // The acknowledged position and liveness of the hold's latest
-            // open report; its cutover reports are the open's (`ADR-0380`
-            // decision 2).
-            if let Some(quorum) = &self.cutover_quorum {
-                quorum.renew(
-                    *self.hold.as_bytes(),
-                    self.request.leadership_epoch,
-                    point,
-                    std::time::Instant::now(),
-                );
+            if let Some(quorum) = &cutover_quorum {
+                let now = std::time::Instant::now();
+                match opening {
+                    // Only a registered follower's acknowledged open
+                    // reports, under the stream's epoch (`ADR-0380`
+                    // decisions 1 and 2), once its acknowledgement applied.
+                    Some(opening) => quorum.record(
+                        *hold.as_bytes(),
+                        request.leadership_epoch,
+                        point,
+                        opening.reports,
+                        now,
+                    ),
+                    // The acknowledged position and liveness of the hold's
+                    // latest open report; its cutover reports are the
+                    // open's.
+                    None => quorum.renew(*hold.as_bytes(), request.leadership_epoch, point, now),
+                }
             }
             Ok(())
-        })
+        });
+        Box::pin(async move { applied.await.map_err(|_| ReplicationFailure::Unavailable)? })
     }
 }
 

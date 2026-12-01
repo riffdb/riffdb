@@ -35,6 +35,10 @@ impl ReplicationService for GrpcApplication {
     ) -> Result<Response<Self::StreamChangelogStream>, Status> {
         self.refuse_unconfidential_replication()?;
         let (metadata, _, mut inbound) = split_request(request);
+        // REP-003: the request deadline bounds only establishment. The
+        // established stream lives until the source's idle or lifetime
+        // limit, or the end of the caller's own `grpc-timeout`.
+        let lifetime = requested_stream_lifetime(&metadata)?.map(tokio::time::Instant::from_std);
         let lifecycle = self.select_lifecycle(&metadata)?;
         let service = lifecycle
             .admit_replication()
@@ -66,6 +70,8 @@ impl ReplicationService for GrpcApplication {
         .map_err(|_| crate::error::structural_validation_status())?;
         let (context, cancellation) =
             Self::finish_normal_invocation(request_id, principal, deadline);
+        // The request deadline: it bounds the open, through to the item
+        // source returned, and nothing after it.
         let deadline = tokio::time::Instant::from_std(context.control().deadline());
         let handshake = match handshake(message) {
             Ok(handshake) => handshake,
@@ -128,8 +134,16 @@ impl ReplicationService for GrpcApplication {
                     return Some((Ok(refusal(ReplicationFailure::Unavailable)), None));
                 }
                 // One pull per item, never restarted: only a refusal drops it.
+                // No request deadline bounds it; the caller's lifetime does.
                 let next = {
-                    let pull = tokio::time::timeout_at(deadline, subscription.next_item());
+                    let pull = async {
+                        match lifetime {
+                            Some(lifetime) => {
+                                tokio::time::timeout_at(lifetime, subscription.next_item()).await
+                            }
+                            None => Ok(subscription.next_item().await),
+                        }
+                    };
                     tokio::pin!(pull);
                     loop {
                         match refusals.as_mut() {
@@ -165,7 +179,9 @@ impl ReplicationService for GrpcApplication {
                     },
                     Ok(Ok(None)) => None,
                     Ok(Err(error)) => Some((Ok(refusal(error)), None)),
-                    Err(_) => Some((Ok(refusal(ReplicationFailure::Unavailable)), None)),
+                    // The caller's lifetime ended: the stream ends there, as
+                    // it does at the source's own lifetime limit.
+                    Err(_) => None,
                 }
             },
         );
@@ -208,7 +224,9 @@ type AcknowledgementTurn = Pin<
 
 /// Reads every later request as one acknowledgement. At most one is applied
 /// at a time; those that arrive meanwhile coalesce into the latest, which the
-/// next turn applies (ADR-0413 decision 2). A client that half-closes only
+/// next turn applies (ADR-0413 decision 2). The acknowledgement the open
+/// carried is the first, applied while frames flow (ADR-0416 decision 2).
+/// A client that half-closes only
 /// stops acknowledging. Any refusal is sent once and ends this task. A
 /// stream with no acknowledgement half (a bootstrap or fence-evidence
 /// stream) refuses any acknowledgement as an invalid position. Each turn is
@@ -216,14 +234,16 @@ type AcknowledgementTurn = Pin<
 /// this replication service, the stream closes `Unavailable`.
 async fn apply_acknowledgements(
     mut inbound: tonic::Streaming<v1::ReplicationStreamRequest>,
-    half: Option<riffdb_service::ReplicationAcknowledgements>,
+    mut half: Option<riffdb_service::ReplicationAcknowledgements>,
     admitted: impl Fn() -> bool + Send + 'static,
     refused: tokio::sync::oneshot::Sender<ReplicationFailure>,
 ) {
     let accepts = half.is_some();
+    let mut pending = half
+        .as_mut()
+        .and_then(riffdb_service::ReplicationAcknowledgements::take_pending);
     let mut idle = half;
     let mut turn: Option<AcknowledgementTurn> = None;
-    let mut pending = None;
     let mut reading = true;
     loop {
         if pending.is_some() && !accepts {

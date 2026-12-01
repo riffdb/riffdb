@@ -207,6 +207,14 @@ pub trait ReplicationAcknowledgementSink: Send {
     /// is the typed outcome an acknowledging open with that point receives,
     /// and closes the stream.
     fn acknowledge(&mut self, point: ChangelogHistoryPointV3) -> ReplicationFuture<'_, ()>;
+
+    /// Takes, once, the acknowledgement the stream's open carried, which is
+    /// the stream's first pending acknowledgement (`ADR-0416` decision 2):
+    /// the transport applies it through [`Self::acknowledge`] while frames
+    /// flow, before any later one. `None` when the open carried none, as for
+    /// an `Attach` open, which attaches before it serves. Required, so that a
+    /// wrapping sink cannot silently drop the open's acknowledgement.
+    fn take_pending(&mut self) -> Option<ChangelogHistoryPointV3>;
 }
 
 /// Administrative application surface shared by transport adapters.
@@ -307,6 +315,17 @@ pub struct ReplicationAcknowledgements {
 }
 
 impl ReplicationAcknowledgements {
+    /// Takes, once, the acknowledgement the stream's open carried: the first
+    /// one the transport applies (`ADR-0416` decision 2). The stream is
+    /// served while it is applied, and its refusal closes the stream as any
+    /// acknowledgement's does.
+    pub fn take_pending(&mut self) -> Option<ChangelogHistoryPointV3> {
+        if !self.accepts {
+            return None;
+        }
+        self.sink.as_mut()?.take_pending()
+    }
+
     /// Applies one acknowledgement. The caller keeps at most one in flight.
     pub async fn acknowledge(
         &mut self,
@@ -323,18 +342,12 @@ impl ReplicationAcknowledgements {
         };
         let result = crate::catch_continuation_panic(async {
             authorize_context(&self.service, &self.context, self.database_id)?;
-            if self.context.control().is_cancelled()
-                || self.context.control().is_deadline_exceeded()
-            {
+            if self.context.control().is_cancelled() {
                 return Err(ReplicationFailure::Unavailable);
             }
-            crate::wait::wait_with_control(
-                self.context.control(),
-                self.service.providers.deadline_scheduler.as_ref(),
-                sink.acknowledge(point),
-            )
-            .await
-            .map_err(|_| ReplicationFailure::Unavailable)?
+            until_cancelled(self.context.control(), sink.acknowledge(point))
+                .await
+                .map_err(|()| ReplicationFailure::Unavailable)?
         })
         .await
         .unwrap_or(Err(ReplicationFailure::Source(
@@ -367,6 +380,24 @@ impl std::fmt::Debug for ReplicationAcknowledgements {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("ReplicationAcknowledgements([redacted])")
     }
+}
+
+/// Waits for `future` unless the request is cancelled first. An established
+/// stream's waits are not bounded by the request deadline, which bounded
+/// only its establishment (`REP-003`); the source bounds them.
+async fn until_cancelled<F: Future>(
+    control: &crate::RequestControl,
+    future: F,
+) -> Result<F::Output, ()> {
+    let mut future = std::pin::pin!(future);
+    let mut cancelled = std::pin::pin!(control.cancelled());
+    std::future::poll_fn(|context| {
+        if control.is_cancelled() || cancelled.as_mut().poll(context).is_ready() {
+            return std::task::Poll::Ready(Err(()));
+        }
+        future.as_mut().poll(context).map(Ok)
+    })
+    .await
 }
 
 fn record_closure(service: &RiffDbServiceInner, error: ReplicationFailure) {
@@ -455,7 +486,10 @@ impl ReplicationSubscription {
     }
 
     /// Pulls one item under fresh authority; emission never acknowledges remote
-    /// durability or releases a source retention hold.
+    /// durability or releases a source retention hold. The request deadline
+    /// bounded only the stream's establishment (`REP-003`): a pull waits
+    /// for the source, which ends the stream at its idle or lifetime limit,
+    /// or for cancellation.
     pub async fn next_item(&mut self) -> Result<Option<ReplicationItem>, ReplicationFailure> {
         if self.finished {
             return Ok(None);
@@ -467,18 +501,12 @@ impl ReplicationSubscription {
         self.finished = true;
         let result = crate::catch_continuation_panic(async {
             authorize_context(&self.service, &self.context, self.database_id)?;
-            if self.context.control().is_cancelled()
-                || self.context.control().is_deadline_exceeded()
-            {
+            if self.context.control().is_cancelled() {
                 return Err(ReplicationFailure::Unavailable);
             }
-            let frame = crate::wait::wait_with_control(
-                self.context.control(),
-                self.service.providers.deadline_scheduler.as_ref(),
-                source.next_item(),
-            )
-            .await
-            .map_err(|_| ReplicationFailure::Unavailable)??;
+            let frame = until_cancelled(self.context.control(), source.next_item())
+                .await
+                .map_err(|()| ReplicationFailure::Unavailable)??;
             if frame.as_ref().is_some_and(|item| !item.bounded())
                 || !self.emission.observe(frame.as_ref())
             {
@@ -487,9 +515,7 @@ impl ReplicationSubscription {
                 ));
             }
             authorize_context(&self.service, &self.context, self.database_id)?;
-            if self.context.control().is_cancelled()
-                || self.context.control().is_deadline_exceeded()
-            {
+            if self.context.control().is_cancelled() {
                 return Err(ReplicationFailure::Unavailable);
             }
             Ok(frame)
