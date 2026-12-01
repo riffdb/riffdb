@@ -8,6 +8,9 @@
 mod store_instance;
 #[path = "replication_follower/stream_audit.rs"]
 mod stream_audit;
+#[cfg(feature = "test-fixtures")]
+#[path = "replication_follower/stream_lifetime.rs"]
+mod stream_lifetime;
 
 #[path = "replication_follower/administration.rs"]
 mod administration;
