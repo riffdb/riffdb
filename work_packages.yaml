@@ -43608,3 +43608,45 @@ work_packages:
     interface_safety: No application, CLI, MCP or SDK surface changes; no caller or follower can choose when a hold persists, have a persisted hold counted toward a release, or have a point counted that is off the published history, above its vote, or for another hold.
     scale: One in-memory point per registered hold (at most 16) and at most one persisted hold advance per hold per second, one row in a transaction that already commits and one qualification-epoch move per carrying commit; acknowledgement cost does not grow with history or write rate.
   human_review_triggers: *id001
+- id: WP-1010
+  name: Lazy, progress-paced journal spare preparation
+  tier: guarantee
+  depends_on: [WP-877, WP-828]
+  objective: After exact acceptance of ADR-0317 Amendment 1, start journal spare preparation
+    in both extent profiles only once the active extent's checkpoint progress reaches 1/4
+    (items 1 and 2), pace its synced 2 MiB chunks against that progress so the spare is due
+    at 7/8 (item 3), complete a missing spare synchronously and unpaced at rotation (item 4),
+    count rotations that wait (item 5), and keep the crash and recovery behaviour of item 6.
+  requirements: [STO-032, REC-001, PERF-008]
+  required_adrs: [ADR-0317, ADR-0263, ADR-0280, ADR-0113, ADR-0318]
+  allowed_paths:
+  - work_packages.yaml
+  - adr/0317-compact-journal-extent-profile-and-lazy-spare-allocation.md
+  - crates/riffdb-storage-redb/**
+  - crates/riffdb-server/Cargo.toml
+  - crates/riffdb-storage-redb/Cargo.toml
+  - tests/storage_recovery/lazy_spare_preparation.rs
+  - benchmarks/perf-surface/**
+  - docs/configuration.md
+  - docs/backup-restore.md
+  - release/RELEASE_NOTES.md
+  deliverables:
+  - Checkpoint progress, the 1/4 preparation threshold at open and admission, and no preparation at checkpoint install, for both JournalExtentProfile values in crates/riffdb-storage-redb (Amendment 1 items 1 and 2).
+  - Progress-paced extent preparation that keeps ADR-0280's 2 MiB synced chunks and publication order, pauses through the journal media port for one chunk's duration while on schedule, and drops pacing when a rotation waits (items 3 and 4).
+  - A rotation that finds no published spare marks any in-flight preparation urgent and joins it, or creates the spare unpaced, and a rotation-wait counter reported beside the writer census (items 4 and 5).
+  - fresh_database_first_deploy_prepares_no_spare_extent in tests/storage_recovery/lazy_spare_preparation.rs, written first and RED on main, showing through a real daemon that bootstrap and the first contract deploy leave no .riffjournal.spare or .riffjournal.next.prep and never enter extent maintenance, and that load past the threshold publishes a spare before the next rotation.
+  - sustained_writes_never_rotate_onto_an_unprepared_spare in the same file, through at least four rotations with every rotation consuming a published spare and the wait counter at 0, plus a control with preparation held at a test-fixtures hook in which the rotation completes synchronously, the counter reads 1, and no acknowledged command is lost.
+  - crash_during_paced_spare_preparation_recovers_and_reprepares_at_threshold in the same file, killing the process during a pause, between chunks, before the header write, and between the publishing rename and the directory sync; each of two reopens recovers every acknowledged command, holds no scratch or spare file, and prepares again only past the threshold.
+  - Updated Compact deferral test (compact_extent_profile_defers_spare_until_utilization_threshold_or_checkpoint_rotation) for the 1 MiB physical threshold, and the ADR-0280 zero-fill tests extended to the paced path with at most one 2 MiB chunk unsynced.
+  - 'Perf regression check: perf-surface reports first-deploy wall time on a fresh database and the rotation-wait counter beside the timed-window writer_busy_us_per_doc; a release-profile A/B (no test-fixtures) against the pre-change main at 1 and 32 clients, recorded in the closure, shows the first deploy no slower than main with spare preparation removed (about 800 ms faster on the workstation), writer_busy_us_per_doc within host spread, and zero rotation waits.'
+  - docs/configuration.md extent_profile text and docs/backup-restore.md extent-creation text for lazy spare preparation, and a release-notes entry.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1010
+  - ./scripts/ci-all
+  exit_gate: A fresh Standard database's first deploy prepares no spare, sustained writes rotate
+    only onto published spares with the wait counter at 0, a crash during paced preparation
+    recovers every acknowledged command, and the release-profile A/B shows no regression.
+  standing_design_tests:
+    interface_safety: No application, CLI, MCP, SDK or configuration surface changes; no caller can start, skip or hasten a preparation, or make a rotation proceed without a validated, generation-monotonic empty extent.
+    scale: At most one preparation per database, at most one 2 MiB chunk unsynced, pauses bounded by one chunk's duration, a synchronous fill bounded by one extent, and no spare on disk below a quarter of checkpoint progress.
+  human_review_triggers: *id001
