@@ -281,6 +281,20 @@ impl RedbBootstrapRepository {
         manifest: Manifest,
         acknowledged: ChangelogHistoryPointV3,
     ) -> Result<(), Refusal> {
+        if acknowledged != manifest.fence().history().tail() {
+            return Err(Refusal::InvalidPosition);
+        }
+        self.attach_at(manifest, manifest.fence().history().lineage(), acknowledged)
+    }
+
+    /// `attach` at a later point of the published history that the
+    /// manifest's fence leads to (`attach_replication_bootstrap_at_v3`).
+    pub fn attach_at(
+        &self,
+        manifest: Manifest,
+        lineage: riffdb_storage_api::ChangelogLineageV3,
+        acknowledged: ChangelogHistoryPointV3,
+    ) -> Result<(), Refusal> {
         let _guard = self.inner.admission.lock().map_err(|_| unavailable())?;
         self.inner.inventory()?;
         let id = manifest.fence().hold_id();
@@ -290,7 +304,7 @@ impl RedbBootstrapRepository {
         }
         self.inner
             .ports
-            .attach_replication_bootstrap_v3(manifest, acknowledged)?;
+            .attach_replication_bootstrap_at_v3(manifest, lineage, acknowledged)?;
         crash_edge("repository-attached");
         if let Some(artifact) = artifact {
             self.inner.remove(artifact)?;

@@ -296,13 +296,37 @@ impl RedbOperationalPorts {
         if acknowledged != fence.history().tail() {
             return Err(Refusal::InvalidPosition);
         }
-        self.replication_source_control()
-            .attach_bootstrap(Hold::new(
+        self.attach_replication_bootstrap_at_v3(manifest, fence.history().lineage(), acknowledged)
+    }
+
+    /// Records the authenticated receiver's attachment at `acknowledged`
+    /// under `lineage`: the bootstrap fence, or a later point of this
+    /// published history the fence leads to, which a receiver fenced by its
+    /// vote reached by tailing across an epoch step before it could
+    /// acknowledge (`ADR-0403` decision 6). The source replaces the bootstrap
+    /// hold with a follower hold at that point; nothing below it is
+    /// acknowledged. A point off the history or before the fence is refused.
+    pub fn attach_replication_bootstrap_at_v3(
+        &self,
+        manifest: Manifest,
+        lineage: riffdb_storage_api::ChangelogLineageV3,
+        acknowledged: ChangelogHistoryPointV3,
+    ) -> Result<(), Refusal> {
+        let fence = manifest.fence();
+        self.replication_source_control().attach_bootstrap_at(
+            Hold::new(
                 fence.hold_id(),
                 Kind::Bootstrap,
                 fence.history().lineage(),
+                fence.history().tail(),
+            ),
+            Hold::new(
+                fence.hold_id(),
+                Kind::FollowerAcknowledgement,
+                lineage,
                 acknowledged,
-            ))?;
+            ),
+        )?;
         Ok(())
     }
 

@@ -8,21 +8,42 @@ impl ReplicationSourceControl {
     /// The caller must have checked an authenticated, durable acknowledgement
     /// at the published bootstrap fence; this internal method does not infer it.
     pub(crate) fn attach_bootstrap(&mut self, bootstrap: Hold) -> Result<bool, Refusal> {
-        if bootstrap.kind() != Kind::Bootstrap {
+        self.attach_bootstrap_at(
+            bootstrap,
+            Hold::new(
+                bootstrap.id(),
+                Kind::FollowerAcknowledgement,
+                bootstrap.lineage(),
+                bootstrap.fence(),
+            ),
+        )
+    }
+
+    /// Replaces this bootstrap hold with a follower hold at `follower`: the
+    /// bootstrap fence itself, or a later point of this published history
+    /// that the fence leads to, which a receiver fenced by its vote reached
+    /// by tailing across an epoch step before it could acknowledge
+    /// (`ADR-0403` decision 6). Both points are checked on the durable
+    /// history. A retry after the attachment committed is idempotent: the
+    /// registration is attached at a point between the fence and `follower`.
+    pub(crate) fn attach_bootstrap_at(
+        &mut self,
+        bootstrap: Hold,
+        follower: Hold,
+    ) -> Result<bool, Refusal> {
+        if bootstrap.kind() != Kind::Bootstrap
+            || !registered_ack::bootstrap_leads_to(bootstrap, follower)
+        {
             return Err(Refusal::InvalidPosition);
         }
         let barrier = Barrier::acquire(Arc::clone(&self.shared))?;
-        drop(crate::changelog_v3_cursor::open(
-            &RedbReadAccess::Durable(barrier.root.clone()),
-            bootstrap.lineage(),
-            bootstrap.fence(),
-        )?);
-        let follower = Hold::new(
-            bootstrap.id(),
-            Kind::FollowerAcknowledgement,
-            bootstrap.lineage(),
-            bootstrap.fence(),
-        );
+        for point in [bootstrap, follower] {
+            drop(crate::changelog_v3_cursor::open(
+                &RedbReadAccess::Durable(barrier.root.clone()),
+                point.lineage(),
+                point.fence(),
+            )?);
+        }
         let table = barrier.root.open_table(SOURCE_HOLDS).map_err(table_error)?;
         let read_hold = |expected: Hold| -> Result<Option<Hold>, StorageError> {
             table
@@ -47,7 +68,7 @@ impl ReplicationSourceControl {
             .transpose()?;
         let policy = match (old_bootstrap, old_follower) {
             (None, Some(State::Registered(policy)))
-                if policy.phase() == Phase::Attached && policy.hold() == follower =>
+                if registered_ack::attached_between(policy, bootstrap, follower) =>
             {
                 return Ok(false);
             }
@@ -55,8 +76,13 @@ impl ReplicationSourceControl {
                 if exact == bootstrap && registered_ack::permits_bootstrap(policy, bootstrap) =>
             {
                 Some(
-                    registered_ack::attach(policy, bootstrap, barrier.observation().history)
-                        .map_err(value_error)?,
+                    registered_ack::attach(
+                        policy,
+                        bootstrap,
+                        follower,
+                        barrier.observation().history,
+                    )
+                    .map_err(value_error)?,
                 )
             }
             (None, Some(State::Legacy(exact))) if exact == follower => return Ok(false),

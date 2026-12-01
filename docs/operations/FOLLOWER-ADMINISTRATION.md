@@ -277,7 +277,15 @@ quorum is back.
   `StreamChangelog` Started/Succeeded audit pair) carries every
   acknowledgement for the stream's life, and an answer whose only durable
   effect is audit is released like any other. A follower whose persisted
-  vote is above the stream's epoch sends no acknowledgement. Every open also
+  vote is above the stream's epoch sends no acknowledgement. A follower
+  that finished its bootstrap but has not attached yet, and whose vote moved
+  above the bootstrap's epoch meanwhile, does not wait for the primary to
+  reach its vote: it opens a tail stream, applies frames without
+  acknowledging, and attaches at its durable point once it has applied the
+  primary's step to an epoch its vote admits. The primary accepts that
+  attachment at any point of its published history the bootstrap's fence
+  leads to, and refuses one before the fence or off that history with
+  `InvalidPosition`. Every open also
   acknowledges the follower's durable position: the primary checks that
   position without writing, returns the stream, and applies the position as
   the stream's first acknowledgement while frames flow. Delivery never waits

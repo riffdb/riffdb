@@ -314,7 +314,11 @@ async fn a_fork_designees_promotion_rebinds_the_plane_to_its_primary_graph() {
     voters.stop(designee);
 
     // The designee's store holds that step, from the designated epoch to
-    // the continued one, and its lineage is the continued epoch.
+    // the continued one, and its lineage is the continued epoch. The
+    // promotion is read first, before the store is opened in this process,
+    // so its read-only inspection never races that store's release.
+    let lineage = assert_promoted_once(&voters, designee);
+    assert_eq!(lineage.leadership_epoch().get(), continued.leadership_epoch);
     let path = voters.fixture.database(name(designee));
     let steps = retained_receipts(&path)
         .into_iter()
@@ -324,8 +328,6 @@ async fn a_fork_designees_promotion_rebinds_the_plane_to_its_primary_graph() {
         steps.contains(&(promoted.leadership_epoch, continued.leadership_epoch)),
         "a step from the designated epoch to the continued one: {steps:?}"
     );
-    let lineage = assert_promoted_once(&voters, designee);
-    assert_eq!(lineage.leadership_epoch().get(), continued.leadership_epoch);
 }
 
 /// ADR-0387 annex 4.1 (CPC-006): with node 3 stopped, node 2 is the only

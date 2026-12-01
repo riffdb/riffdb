@@ -69,7 +69,7 @@ impl ReplicationRequest {
                 Some(ReplicationSourceHoldIdV1::new(*hold_id).ok_or_else(invalid)?)
             }
             ReplicationPhase::Attach { manifest } if self.after_sequence != 0 => {
-                Some(self.checked_manifest(manifest)?.fence().hold_id())
+                Some(self.checked_attachment(manifest)?.fence().hold_id())
             }
             ReplicationPhase::Bootstrap {
                 hold_id,
@@ -109,7 +109,53 @@ impl ReplicationRequest {
             .map_err(|_| invalid())
     }
 
+    /// A resumed bootstrap's manifest. The request names the receiver's own
+    /// lineage epoch. A source that stepped its epoch since the receiver
+    /// registered serves its current state, so the manifest's epoch may be
+    /// above it, never below (ADR-0403 decision 6).
     fn checked_manifest(
+        &self,
+        bytes: &[u8],
+    ) -> Result<ReplicationBootstrapManifestV1, ReplicationFailure> {
+        let manifest = self.decoded_manifest(bytes)?;
+        if manifest
+            .fence()
+            .history()
+            .lineage()
+            .leadership_epoch()
+            .get()
+            < self.leadership_epoch
+        {
+            return Err(invalid());
+        }
+        Ok(manifest)
+    }
+
+    /// An attachment's manifest. The receiver attaches at its durable tail:
+    /// on the manifest's lineage, or on a later epoch whose step it applied
+    /// while its vote fenced the manifest's epoch, so the manifest's epoch
+    /// may be below the request's, never above (ADR-0403 decision 6).
+    fn checked_attachment(
+        &self,
+        bytes: &[u8],
+    ) -> Result<ReplicationBootstrapManifestV1, ReplicationFailure> {
+        let manifest = self.decoded_manifest(bytes)?;
+        if manifest
+            .fence()
+            .history()
+            .lineage()
+            .leadership_epoch()
+            .get()
+            > self.leadership_epoch
+        {
+            return Err(invalid());
+        }
+        Ok(manifest)
+    }
+
+    /// A bounded manifest of this request's database, incarnation and
+    /// catalog.
+    fn decoded_manifest(
         &self,
         bytes: &[u8],
     ) -> Result<ReplicationBootstrapManifestV1, ReplicationFailure> {
@@ -119,13 +165,8 @@ impl ReplicationRequest {
         }
         let manifest = ReplicationBootstrapManifestV1::decode(bytes).map_err(|_| invalid())?;
         let lineage = manifest.fence().history().lineage();
-        // The request names the receiver's own lineage epoch. A source that
-        // stepped its epoch since the receiver registered serves its current
-        // state, so the manifest's epoch may be above it, never below
-        // (ADR-0403 decision 6).
         if lineage.database_id() != self.database_id
             || lineage.history_incarnation() != self.history_incarnation
-            || lineage.leadership_epoch().get() < self.leadership_epoch
             || lineage.catalog_digest() != self.catalog_digest
         {
             return Err(invalid());

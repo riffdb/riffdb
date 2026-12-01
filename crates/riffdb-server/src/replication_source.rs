@@ -965,13 +965,20 @@ impl ReplicationSourcePort for PublishedReplicationSource {
             if let riffdb_service::ReplicationPhase::Attach { manifest } = &request.phase {
                 let manifest = riffdb_storage_api::ReplicationBootstrapManifestV1::decode(manifest)
                     .map_err(|_| invalid())?;
-                if manifest.fence().history().lineage() != lineage
-                    || manifest.fence().history().tail() != after
+                // The receiver attaches at its durable tail: the manifest's
+                // fence, or a later point of this history the fence leads
+                // to, reached by tailing across an epoch step while its vote
+                // fenced the fence's epoch (ADR-0403 decision 6). The cursor
+                // above has placed `after` on the published history; the
+                // attachment refuses a point before the fence.
+                let fence = manifest.fence().history();
+                if !fence.lineage().continues_into(lineage)
+                    || !(after.sequence() > fence.tail().sequence() || after == fence.tail())
                 {
                     return Err(invalid());
                 }
                 self.bootstrap
-                    .attach(manifest, after)
+                    .attach_at(manifest, lineage, after)
                     .await
                     .map_err(bootstrap::storage_failure)?;
                 acknowledged_hold = Some(manifest.fence().hold_id());

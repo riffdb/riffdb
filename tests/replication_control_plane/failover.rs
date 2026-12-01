@@ -73,7 +73,20 @@ impl Voters {
 
     /// As [`Self::prepare`], under local acknowledgement unless `quorum`.
     pub(super) async fn prepare_with(seed: u8, quorum: bool) -> Self {
+        Self::prepare_holding(seed, quorum, false).await
+    }
+
+    /// As [`Self::prepare_with`]; when `hold_attachment`, node 2 bootstraps
+    /// with its attaching open held (`RIFFDB_TEST_ATTACH_HOLD`, at
+    /// [`Self::attach_hold`]), so it stops with its attachment still pending
+    /// and the file still present.
+    pub(super) async fn prepare_holding(seed: u8, quorum: bool, hold_attachment: bool) -> Self {
         let fixture = Fixture::with_peers(&["peer"]);
+        let attach_hold = fixture.root().join("attach-hold");
+        if hold_attachment {
+            std::fs::write(&attach_hold, b"").unwrap();
+        }
+        let attach_hold = attach_hold.to_str().unwrap().to_owned();
         let certificates = issue(&fixture);
         let ports = [
             fixture.reserve_port(),
@@ -122,7 +135,15 @@ impl Voters {
         }
         // Both followers bootstrap and acknowledge before the plane exists.
         let mut primary = fixture.start("primary", None);
-        let mut follower = fixture.start("follower", Some("follower"));
+        let mut follower = if hold_attachment {
+            fixture.start_with_env(
+                "follower",
+                Some("follower"),
+                &[("RIFFDB_TEST_ATTACH_HOLD", attach_hold.as_str())],
+            )
+        } else {
+            fixture.start("follower", Some("follower"))
+        };
         let mut peer = fixture.start("peer", Some("follower"));
         await_quorum_acknowledged_probe(&fixture, &application, 0x70, deadline).await;
         stop(&mut peer);
@@ -212,6 +233,11 @@ impl Voters {
     pub(super) fn start(&mut self, id: u64, environment: &[(&str, &str)]) {
         let process = ChildProcessController::spawn(&self.spec(id, environment)).unwrap();
         self.nodes[usize::try_from(id - 1).unwrap()] = Some(process);
+    }
+
+    /// The file that holds a pending attachment's open while it exists.
+    pub(super) fn attach_hold(&self) -> std::path::PathBuf {
+        self.fixture.root().join("attach-hold")
     }
 
     pub(super) fn node(&self, id: u64) -> &ChildProcessController {
@@ -1507,6 +1533,136 @@ async fn a_continued_primary_writes_after_a_leadership_blip_without_reattaching_
             "follower {id} holds the write released after the blip"
         );
     }
+}
+
+/// ADR-0403 decision 6 over real daemons, deterministically: node 2 installs
+/// its bootstrap and its attaching open is held, across its restart under
+/// the control plane, while leadership moves to
+/// node 3 and back, so its vote moves above the epoch of the lineage its
+/// bootstrap installed and the primary steps its epoch by `Continue`. Once
+/// released, node 2 acknowledges nothing below its vote: it tails across the
+/// step, attaches at the later point of the primary's history it reached,
+/// and applies a write the primary releases after the blip, without its
+/// receiver ever ending.
+///
+/// Before the fix, the held attachment acknowledged only at its bootstrap's
+/// fence, which its vote fences, so it refused every open and never applied
+/// another frame.
+// req: CPC-027, CPC-011
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_joiner_whose_vote_moves_before_it_attaches_tails_across_the_step_then_attaches() {
+    let deadline = Instant::now() + 4 * GROUP_TIMEOUT;
+    // Node 2 bootstraps before the plane with its attaching open held, so
+    // it joins the plane with its attachment pending.
+    let mut voters = Voters::prepare_holding(56, false, true).await;
+    let transfer = voters.fixture.root().join("transfer");
+    let transfer_path = transfer.to_str().unwrap().to_owned();
+    let hold = voters.attach_hold();
+    let hold_path = hold.to_str().unwrap().to_owned();
+    voters.start(1, &[("RIFFDB_TEST_TRANSFER", transfer_path.as_str())]);
+    expect_line(voters.node(1), "riffdbd-ready-v1\t", deadline);
+    voters.start(2, &[("RIFFDB_TEST_ATTACH_HOLD", hold_path.as_str())]);
+    voters.start(3, &[]);
+    // Node 2 reopens its store, and reaches its held open, as it starts:
+    // either line may come first.
+    let mut awaited = vec![
+        format!("{OBSERVED}\tstarted\t2"),
+        format!("{OBSERVED}\tattach-held"),
+    ];
+    while !awaited.is_empty() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "node 2 never printed {awaited:?}");
+        if let Ok(line) = voters.node(2).wait_for_readiness("riffdb", remaining) {
+            awaited.retain(|wanted| !line.starts_with(wanted.as_str()));
+        }
+    }
+    expect_line(voters.node(3), &format!("{OBSERVED}\tstarted\t3"), deadline);
+    expect_formed_and_designated(voters.node(1), 3, deadline);
+    let before = released_on(&voters, 1, 0x7a, deadline).await;
+    assert!(!before.replayed);
+    // Leadership moves to node 3, which transfers back to the tied latest
+    // designee: node 2 votes in each later term while its attachment waits.
+    std::fs::write(&transfer, b"3").unwrap();
+    expect_line(
+        voters.node(1),
+        &format!("{OBSERVED}\ttransferred\t3"),
+        deadline,
+    );
+    loop {
+        let line = expect_line(
+            voters.node(1),
+            &format!("{OBSERVED}\tdesignation\t"),
+            deadline,
+        );
+        assert_no_operator_or_failed(1, std::slice::from_ref(&line));
+        if line.ends_with("\tDesignated") {
+            break;
+        }
+    }
+    std::fs::remove_file(&transfer).unwrap();
+    let after = released_on(&voters, 1, 0x7b, deadline).await;
+    assert!(!after.replayed);
+    let written = after.commit_sequence.expect("a committed write");
+    std::fs::remove_file(&hold).unwrap();
+    expect_line(
+        voters.node(2),
+        &format!("{OBSERVED}\tattach-released"),
+        deadline,
+    );
+    let mut client = voters.fixture.client(name(2)).await;
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "node 2 never applied the write released after the blip"
+        );
+        let stats = client
+            .stats(
+                v1::StatsRequest {
+                    request_id: fresh_request_id(),
+                },
+                &voters.admin,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("node 2 stats: {error:?}"));
+        let applied = Some(stats)
+            .and_then(|stats| stats.replication)
+            .and_then(|replication| replication.applied_frontier)
+            .and_then(|frontier| frontier.application)
+            .and_then(|position| position.position);
+        if matches!(
+            applied,
+            Some(v1::frontier_position::Position::AppliedThrough(through)) if through >= written
+        ) {
+            break;
+        }
+    }
+    for id in [1, 2, 3] {
+        let lines = printed(voters.node(id));
+        assert_no_operator_or_failed(id, &lines);
+        // Node 2's receiver never ended after its release: it tailed and
+        // attached on the store its bootstrap installed.
+        assert!(
+            id != 2 || !lines.iter().any(|line| line.contains("follower-ended")),
+            "node 2's receiver ended: {lines:?}"
+        );
+    }
+    voters.stop(2);
+    voters.stop(3);
+    voters.stop(1);
+    let primary = open_primary(&voters.fixture.database(name(1)))
+        .read_replication_primary_admission()
+        .unwrap()
+        .lineage();
+    assert!(primary.leadership_epoch() > voters.lineage.leadership_epoch());
+    let history = super::oracle::follower(&voters.fixture.database(name(2)))
+        .durable_history()
+        .unwrap();
+    assert_eq!(
+        history.lineage().leadership_epoch(),
+        primary.leadership_epoch(),
+        "node 2 applied the step"
+    );
+    assert!(history.tail().frontier().application().map(|s| s.get()) >= Some(written));
 }
 
 /// A retained receipt: its sequence, attribution and, for an epoch step,

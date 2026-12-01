@@ -327,6 +327,55 @@ fn bootstrap_attachment_refuses_missing_substituted_and_conflicting_fences_witho
     assert_eq!(history(&ports), before);
 }
 
+// A receiver fenced by its vote tails across an epoch step before it can
+// acknowledge, so it attaches at a later point its bootstrap fence leads to
+// (ADR-0403 decision 6). The source refuses a point before the fence and one
+// off its published history, writing nothing, and replaces the bootstrap
+// hold with a follower hold at the later point; a retry from further along
+// is recognised as that attachment.
+// req: REP-003, CPC-011
+#[test]
+fn bootstrap_attachment_at_a_later_point_refuses_one_before_the_fence_or_off_the_history() {
+    let (_scope, ports, states) = fixture();
+    let bootstrap = hold(Kind::Bootstrap, states[3]);
+    let at = |fence| {
+        Hold::new(
+            bootstrap.id(),
+            Kind::FollowerAcknowledgement,
+            bootstrap.lineage(),
+            fence,
+        )
+    };
+    let mut control = ports.replication_source_control();
+    control.register(bootstrap).unwrap();
+    let before = history(&ports);
+    let epoch = ports.shared.durable_commit_epoch();
+    for refused in [
+        at(states[2].tail()),
+        at(riffdb_storage_api::ChangelogHistoryPointV3::new(
+            states[5].tail().sequence(),
+            [0x95; 32],
+            states[5].tail().frontier(),
+        )),
+    ] {
+        assert_eq!(
+            control.attach_bootstrap_at(bootstrap, refused),
+            Err(Refusal::InvalidPosition)
+        );
+        assert_eq!(history(&ports), before);
+        assert_eq!(ports.shared.durable_commit_epoch(), epoch);
+        assert_eq!(retained(&ports, bootstrap), Some(bootstrap));
+        assert_eq!(retained(&ports, follower(bootstrap)), None);
+    }
+    let later = at(states[5].tail());
+    assert!(control.attach_bootstrap_at(bootstrap, later).unwrap());
+    assert_eq!(retained(&ports, bootstrap), None);
+    assert_eq!(retained(&ports, later), Some(later));
+    let after = history(&ports);
+    assert!(!control.attach_bootstrap_at(bootstrap, later).unwrap());
+    assert_eq!(history(&ports), after);
+}
+
 #[test]
 fn bootstrap_attachment_accepts_an_already_registered_identical_follower_without_a_gap() {
     let (_scope, ports, states) = fixture();

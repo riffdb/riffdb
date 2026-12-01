@@ -79,17 +79,60 @@ pub(super) fn permits_bootstrap(prior: Policy, bootstrap: Hold) -> bool {
         && prior.registered_at().precedes_or_equals(bootstrap.fence())
 }
 
-pub(super) fn attach(prior: Policy, bootstrap: Hold, history: History) -> Result<Policy, Error> {
-    if !permits_bootstrap(prior, bootstrap) {
+/// Whether a bootstrap fence leads to `follower`, the point at which its
+/// receiver attaches: the same hold, a follower hold, the fence's lineage or
+/// a later epoch of it (`ADR-0403` decision 6), and the fence itself or a
+/// later point. The caller checks both points on its published history.
+pub(super) fn bootstrap_leads_to(bootstrap: Hold, follower: Hold) -> bool {
+    bootstrap.kind() == Kind::Bootstrap
+        && follower.kind() == Kind::FollowerAcknowledgement
+        && bootstrap.id() == follower.id()
+        && bootstrap.lineage().continues_into(follower.lineage())
+        && reaches(bootstrap.fence(), follower.fence())
+}
+
+/// Whether `later` is `earlier` or a later point of the same history:
+/// a higher sequence, or the identical point.
+fn reaches(
+    earlier: riffdb_storage_api::ChangelogHistoryPointV3,
+    later: riffdb_storage_api::ChangelogHistoryPointV3,
+) -> bool {
+    later.sequence() > earlier.sequence() || later == earlier
+}
+
+/// Whether a registration already attached by the bootstrap that leads to
+/// `follower` (an exact retry, or a retry from further along after the
+/// attachment committed and the receiver tailed on): its hold is this one's,
+/// on the same lineage rule, at or after the bootstrap fence and at or
+/// before `follower`.
+pub(super) fn attached_between(prior: Policy, bootstrap: Hold, follower: Hold) -> bool {
+    let hold = prior.hold();
+    prior.phase() == Phase::Attached
+        && bootstrap_leads_to(bootstrap, follower)
+        && hold.id() == follower.id()
+        && hold.kind() == Kind::FollowerAcknowledgement
+        && names_registered_lineage(hold.lineage(), follower.lineage())
+        && reaches(bootstrap.fence(), hold.fence())
+        && reaches(hold.fence(), follower.fence())
+}
+
+/// Attaches a registration awaiting bootstrap at `follower`, the point its
+/// bootstrap leads to on the published history (`bootstrap_leads_to`): the
+/// fence itself, or a later point a receiver fenced by its vote tailed to
+/// before it could acknowledge. Nothing below that point is acknowledged.
+pub(super) fn attach(
+    prior: Policy,
+    bootstrap: Hold,
+    follower: Hold,
+    history: History,
+) -> Result<Policy, Error> {
+    if !permits_bootstrap(prior, bootstrap)
+        || !bootstrap_leads_to(bootstrap, follower)
+        || !follower.fence().precedes_or_equals(history.tail())
+    {
         return Err(Error::PredecessorMismatch);
     }
-    let hold = Hold::new(
-        bootstrap.id(),
-        Kind::FollowerAcknowledgement,
-        bootstrap.lineage(),
-        bootstrap.fence(),
-    );
-    with_fence(prior, hold, history)
+    with_fence(prior, follower, history)
 }
 
 fn with_fence(prior: Policy, hold: Hold, history: History) -> Result<Policy, Error> {
@@ -182,6 +225,98 @@ mod tests {
             }
             assert!(advance(original, original.hold(), history).is_err());
         }
+    }
+
+    // A registration awaiting bootstrap attaches at the point its bootstrap
+    // fence leads to: the fence itself, or a later point of the history a
+    // receiver fenced by its vote tailed to across an epoch step (ADR-0403
+    // decision 6). A point before the fence, past the history's tail or of
+    // another incarnation is refused, and a retry once attached at or after
+    // the fence and at or before the point is recognised.
+    // req: REP-006, CPC-011
+    #[test]
+    fn an_awaiting_registration_attaches_only_where_its_bootstrap_fence_leads() {
+        let database =
+            DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [1; 10]).unwrap();
+        let lineage = |incarnation, epoch| {
+            Lineage::new_frozen_catalog_v1(
+                database,
+                incarnation,
+                LeadershipEpochV1::new(epoch).unwrap(),
+            )
+            .unwrap()
+        };
+        let id = ReplicationSourceHoldIdV1::new([1; 16]).unwrap();
+        let held = |kind, lineage, fence| Hold::new(id, kind, lineage, fence);
+        let bootstrap = held(Kind::Bootstrap, lineage(1, 2), point(4, 3));
+        let follower = |lineage, fence| held(Kind::FollowerAcknowledgement, lineage, fence);
+        let history =
+            History::new_unstepped_for_test(lineage(1, 4), point(1, 0), point(9, 7), point(1, 0))
+                .unwrap();
+        let awaiting = Policy::new(
+            follower(lineage(1, 1), point(2, 1)),
+            point(2, 1),
+            FollowerHoldBudget::new(64).unwrap(),
+            None,
+            Phase::AwaitingBootstrap,
+            None,
+        )
+        .unwrap();
+        // The fence itself, and a later point on the stepped lineage.
+        for at in [
+            follower(lineage(1, 2), point(4, 3)),
+            follower(lineage(1, 4), point(7, 6)),
+        ] {
+            let attached = attach(awaiting, bootstrap, at, history).unwrap();
+            assert_eq!(attached.hold(), at);
+            assert_eq!(attached.phase(), Phase::Attached);
+            assert!(attached_between(attached, bootstrap, at));
+            assert!(attached_between(
+                attached,
+                bootstrap,
+                follower(lineage(1, 4), point(9, 7))
+            ));
+        }
+        for refused in [
+            // Before the fence.
+            follower(lineage(1, 2), point(3, 2)),
+            // At the fence's sequence, off its point.
+            follower(
+                lineage(1, 2),
+                Point::new(
+                    Sequence::new(4).unwrap(),
+                    [0x95; 32],
+                    DualFrontier::new(CommitSequence::new(3), None),
+                ),
+            ),
+            // Past the history's tail.
+            follower(lineage(1, 4), point(10, 8)),
+            // Another incarnation, an epoch below the fence's, and a hold
+            // of another kind.
+            follower(lineage(2, 4), point(7, 6)),
+            follower(lineage(1, 1), point(7, 6)),
+            held(Kind::Bootstrap, lineage(1, 4), point(7, 6)),
+        ] {
+            assert!(attach(awaiting, bootstrap, refused, history).is_err());
+        }
+        let attached = attach(
+            awaiting,
+            bootstrap,
+            follower(lineage(1, 4), point(7, 6)),
+            history,
+        )
+        .unwrap();
+        // A retry from before the attached point is not this attachment.
+        assert!(!attached_between(
+            attached,
+            bootstrap,
+            follower(lineage(1, 4), point(5, 4))
+        ));
+        assert!(!attached_between(
+            awaiting,
+            bootstrap,
+            follower(lineage(1, 2), point(4, 3))
+        ));
     }
 
     // A source accepts an acknowledgement at a point of its history on an

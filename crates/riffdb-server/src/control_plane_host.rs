@@ -2489,6 +2489,32 @@ pub(crate) mod fixture {
         observe("stream-released");
     }
 
+    /// The test's hold on a pending attachment's open: while the file named
+    /// by `RIFFDB_TEST_ATTACH_HOLD` exists, a follower that has installed its
+    /// bootstrap keeps its attaching open back, before the vote check that
+    /// decides how it opens. Reports `attach-held` once the plane's
+    /// observation is installed (a follower may reach its open first), then
+    /// `attach-released` on the file's removal; it gives up after four
+    /// minutes, so a lost release cannot hold a daemon forever.
+    pub(crate) async fn hold_attach_open() {
+        if !held("RIFFDB_TEST_ATTACH_HOLD") {
+            return;
+        }
+        let mut reported = false;
+        let mut tick = tokio::time::interval(Duration::from_millis(10));
+        for _ in 0..24_000 {
+            if !reported && OBSERVE.get().is_some() {
+                observe("attach-held");
+                reported = true;
+            }
+            if !held("RIFFDB_TEST_ATTACH_HOLD") {
+                break;
+            }
+            tick.tick().await;
+        }
+        observe("attach-released");
+    }
+
     /// The test's hold on a `Fork` crossing: while the file named by
     /// `RIFFDB_TEST_CROSSING_HOLD` exists, a follower whose designee refused
     /// its lineage as foreign keeps its generation, serving reads and

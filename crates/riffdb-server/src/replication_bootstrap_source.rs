@@ -232,6 +232,23 @@ impl BootstrapSourceJobs {
         manifest: Manifest,
         acknowledged: ChangelogHistoryPointV3,
     ) -> Result<(), Refusal> {
+        if acknowledged != manifest.fence().history().tail() {
+            return Err(Refusal::InvalidPosition);
+        }
+        self.attach_at(manifest, manifest.fence().history().lineage(), acknowledged)
+            .await
+    }
+
+    /// `attach` at `acknowledged` under `lineage`: the manifest's fence, or a
+    /// later point of the published history that the fence leads to, which a
+    /// receiver fenced by its vote reached by tailing across an epoch step
+    /// before it could acknowledge (`ADR-0403` decision 6).
+    pub async fn attach_at(
+        &self,
+        manifest: Manifest,
+        lineage: riffdb_storage_api::ChangelogLineageV3,
+        acknowledged: ChangelogHistoryPointV3,
+    ) -> Result<(), Refusal> {
         let permit = Arc::clone(&self.capacity)
             .try_acquire_owned()
             .map_err(|_| unavailable())?;
@@ -244,9 +261,11 @@ impl BootstrapSourceJobs {
             Instant::now() + LIFETIME,
             move |backend| match backend {
                 SourceBackend::Direct(ports) => {
-                    ports.attach_replication_bootstrap_v3(manifest, acknowledged)
+                    ports.attach_replication_bootstrap_at_v3(manifest, lineage, acknowledged)
                 }
-                SourceBackend::Repository(repository) => repository.attach(manifest, acknowledged),
+                SourceBackend::Repository(repository) => {
+                    repository.attach_at(manifest, lineage, acknowledged)
+                }
             },
         )
         .await?;

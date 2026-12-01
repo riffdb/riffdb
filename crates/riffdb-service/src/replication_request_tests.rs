@@ -72,7 +72,7 @@ fn targets_are_empty_for_tail_and_exactly_request_selected_for_every_follower_ph
 #[test]
 fn corrupt_or_substituted_manifest_cannot_select_an_audit_target() {
     let original = attachment();
-    for change in 0..5 {
+    for change in 0..4 {
         let mut request = original.clone();
         match change {
             0 => {
@@ -80,8 +80,7 @@ fn corrupt_or_substituted_manifest_cannot_select_an_audit_target() {
                     riffdb_types::DatabaseId::from_unix_milliseconds_and_random(1, [3; 10]).unwrap()
             }
             1 => request.history_incarnation += 1,
-            2 => request.leadership_epoch += 1,
-            3 => request.catalog_digest[0] ^= 1,
+            2 => request.catalog_digest[0] ^= 1,
             _ => request.leadership_epoch = 0,
         }
         assert_eq!(request.checked_audit_targets(), Err(invalid()));
@@ -184,5 +183,58 @@ fn a_resumed_bootstrap_accepts_a_manifest_stepped_above_its_request_epoch() {
     );
     // A manifest below the request's epoch is another lineage.
     request.leadership_epoch = stepped_lineage.leadership_epoch().get() + 1;
+    assert_eq!(request.checked_audit_targets(), Err(invalid()));
+}
+
+/// ADR-0403 decision 6: a pending attachment fenced by its vote tails across
+/// the source's epoch step before it attaches, so its request names the
+/// stepped epoch it applied while its manifest keeps the earlier one. The
+/// manifest's epoch may be at or below the request's, never above.
+// req: CPC-027, CPC-011
+#[test]
+fn an_attachment_names_an_epoch_at_or_above_its_manifest_never_below() {
+    let mut request = attachment();
+    let manifest = ReplicationBootstrapManifestV1::decode(&manifest_bytes()).unwrap();
+    let lineage = manifest.fence().history().lineage();
+    request.leadership_epoch = lineage.leadership_epoch().checked_next().unwrap().get();
+    // The audit target is the follower's hold at the epoch it names.
+    assert_eq!(
+        request.checked_audit_targets().unwrap(),
+        ServiceAuditTargetsV1::new([ServiceAuditTargetV1::ReplicationFollower(
+            ReplicationFollowerAuditTargetV1::new(
+                request.database_id,
+                request.history_incarnation,
+                lineage.leadership_epoch().checked_next().unwrap(),
+                manifest.fence().hold_id(),
+            )
+            .unwrap(),
+        )])
+        .unwrap()
+    );
+    // A manifest stepped above the request's epoch is another lineage.
+    let stepped_lineage = riffdb_storage_api::ChangelogLineageV3::new_with_catalog(
+        lineage.database_id(),
+        lineage.history_incarnation(),
+        lineage
+            .leadership_epoch()
+            .checked_next()
+            .and_then(|epoch| epoch.checked_next())
+            .unwrap(),
+        lineage.catalog_digest(),
+    )
+    .unwrap();
+    let history = manifest.fence().history();
+    let stepped = manifest.with_history_for_test(
+        riffdb_storage_api::ChangelogHistoryStateV3::new_unstepped_for_test(
+            stepped_lineage,
+            history.anchor(),
+            history.tail(),
+            history.minimum_resume(),
+        )
+        .unwrap(),
+    );
+    request.phase = ReplicationPhase::Attach {
+        manifest: stepped.encode().unwrap(),
+    };
     assert_eq!(request.checked_audit_targets(), Err(invalid()));
 }

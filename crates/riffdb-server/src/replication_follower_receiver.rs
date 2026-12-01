@@ -106,15 +106,21 @@ impl BootstrapReceiverJobs {
             if !lineage.continues_into(history.lineage()) {
                 return Err(corrupt());
             }
+            // An attachment is confirmed by retiring the bootstrap scratch,
+            // at the open the source accepted. While the repository still
+            // retains its manifest it is pending, even past the fence: a
+            // receiver fenced by its vote tails across an epoch step before
+            // it attaches (ADR-0403 decision 6). A supplied manifest alone
+            // is pending only at its fence.
             let attachment = match bootstrap {
-                Some(manifest) if history.tail() == manifest.fence().history().tail() => {
-                    Some(manifest)
+                Some(manifest) if !leads_to(manifest.fence().history().tail(), history.tail()) => {
+                    return Err(corrupt());
                 }
                 Some(manifest)
-                    if history.tail().sequence()
-                        <= manifest.fence().history().tail().sequence() =>
+                    if retained.is_some()
+                        || history.tail() == manifest.fence().history().tail() =>
                 {
-                    return Err(corrupt());
+                    Some(manifest)
                 }
                 _ => None,
             };
@@ -207,8 +213,6 @@ enum Opened {
     Stream(Box<TailStream>),
     /// Stopped, or the open ran out of its deadline.
     Idle,
-    /// Refused locally before any network use.
-    Refused(Failure),
     Failed(Failure),
 }
 impl FollowerReceiver {
@@ -431,15 +435,6 @@ impl FollowerReceiver {
         #[cfg(feature = "test-fixtures")]
         self.release_held_publication().map_err(storage)?;
         let mut publication_attempt = self.reads.attempt();
-        // A pending attachment acknowledges at its open, so it waits for the
-        // vote. A plain follower still connects without acknowledging: frames
-        // of an epoch at or above the vote (a continued primary's, past its
-        // epoch step) are applied; others are refused on receipt.
-        if self.attachment.is_some() && !self.vote_admits_lineage() {
-            self.stream = None;
-            publication_attempt.complete();
-            return Err(vote_fenced());
-        }
         // Ownership leaves self before every possible wait. A cancelled caller
         // cannot regain an applier whose blocking operation may still be running.
         let mut owner = self.owner.take().ok_or_else(busy)?;
@@ -557,32 +552,11 @@ impl FollowerReceiver {
                 let (returned, opened) = self.open_stream(owner, peer, stop).await?;
                 owner = returned;
                 match opened {
-                    // An accepted acknowledging open of a pending attachment
-                    // is that attachment: the source committed it before it
-                    // answered with the stream. It is confirmed now, not at
-                    // the stream's first frame or clean end, so an idle
-                    // source cannot leave it pending into a later epoch,
-                    // where the vote fence refuses every acknowledging open
-                    // and the follower could never receive the epoch step
-                    // that would lift its lineage (ADR-0403 decision 6).
-                    Opened::Stream(mut stream)
-                        if stream.claim_pending && self.attachment.is_some() =>
-                    {
-                        owner = retire_scratch(owner).await.map_err(storage)?;
-                        self.attachment = None;
-                        stream.claim_pending = false;
-                        *stream
-                    }
                     Opened::Stream(stream) => *stream,
                     Opened::Idle => {
                         self.owner = Some(owner);
                         publication_attempt.complete();
                         return Ok(None);
-                    }
-                    Opened::Refused(error) => {
-                        self.owner = Some(owner);
-                        publication_attempt.complete();
-                        return Err(error);
                     }
                     Opened::Failed(error) => {
                         // Under a control plane a source's stale-epoch
@@ -1154,15 +1128,30 @@ impl FollowerReceiver {
         peer: &dyn ReplicationSourcePort,
         stop: &mut worker::StopSignal,
     ) -> Result<(Custody<RedbFollowerApplier>, Opened), Failure> {
+        // A test's hold on a pending attachment's open, before the vote is
+        // read to decide how it opens. A stop ends it.
+        #[cfg(feature = "test-fixtures")]
+        if self.attachment.is_some()
+            && stop
+                .network(crate::control_plane_host::fixture::hold_attach_open())
+                .await
+                .is_none()
+        {
+            return Ok((owner, Opened::Idle));
+        }
         let configured = self.lineage;
         let attachment = self.attachment;
         let returned = run_step(owner, move |mut applier, flag| {
             let history = applier.durable_history()?;
             // The receiver's lineage, or it after epoch steps applied since
             // (ADR-0403 decision 6). Requests carry the applied lineage.
+            // A pending attachment's store is its manifest's fence, or a
+            // later point it tailed to across an epoch step while its vote
+            // fenced the fence's epoch (ADR-0403 decision 6).
             if !configured.continues_into(history.lineage())
-                || attachment
-                    .is_some_and(|manifest| history.tail() != manifest.fence().history().tail())
+                || attachment.is_some_and(|manifest| {
+                    !leads_to(manifest.fence().history().tail(), history.tail())
+                })
             {
                 return Err(corrupt());
             }
@@ -1214,18 +1203,11 @@ impl FollowerReceiver {
         {
             // A follower behind a continued primary's epoch step tails
             // without acknowledging until it applies the step (ADR-0403
-            // decision 6). A pending attachment acknowledges at its open.
-            if matches!(request.phase, ReplicationPhase::Follower { .. }) {
-                request.phase = ReplicationPhase::Tail;
-                reports_position = false;
-            } else {
-                return Ok((
-                    owner,
-                    Opened::Refused(Failure::Source(
-                        riffdb_service::ReplicationStreamErrorV3::StaleEpoch,
-                    )),
-                ));
-            }
+            // decision 6). So does a pending attachment: it acknowledges
+            // nothing below its vote, and attaches once it has applied the
+            // step, at the later point of the source's history it reached.
+            request.phase = ReplicationPhase::Tail;
+            reports_position = false;
         }
         // The open is bounded by 30 s; the stream it opens by the receiver's
         // 15-minute lifetime (`REP-003`). A follower ends a stream that
@@ -1366,6 +1348,11 @@ impl std::fmt::Debug for FollowerReceiver {
 }
 fn corrupt() -> StorageError {
     StorageError::new(StorageErrorKind::CorruptData, None)
+}
+/// Whether `later` is `earlier` or a later point of the same history: a
+/// higher sequence, or the identical point.
+fn leads_to(earlier: Point, later: Point) -> bool {
+    later.sequence() > earlier.sequence() || later == earlier
 }
 /// ADR-0399: a peer frame naming exactly the reserved catalog V1 or V2 is
 /// another release's format. It is refused before the frame is decoded, so
