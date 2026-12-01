@@ -228,6 +228,31 @@ joiner holds the database id or the incarnation.
 4. **Unchanged.** `StreamChangelogRequest` and its validation rules do not
    change; no lineage is configured.
 
+### Amendment 3: a node that is not the designee says so (proposed)
+
+Amendment 1 decision 3 assumed a former designee refuses a member bootstrap
+"as a non-primary already does". It does not: a node whose lifecycle admits no
+replication answers `StreamChangelog` as `UNAVAILABLE` (`service_not_ready`),
+which a joiner cannot tell from a primary that is down, so a joiner whose file
+names a former designee retries forever. Raft followers answer a client with
+"not leader"; this does the same.
+
+1. **A typed refusal.** A control-plane member that is not the applied
+   designee answers a `StreamChangelog` open on its cluster listener, after
+   the member binding of ADR-0393 decision 4(e), with the new
+   `ReplicationRefusal` value `NOT_DESIGNEE`. It names no other node and no
+   endpoint. A node still starting, or one whose plane has applied no
+   designation, keeps answering `UNAVAILABLE`.
+2. **The joiner refuses start.** On its first bootstrap an empty-directory
+   joiner that receives `NOT_DESIGNEE` refuses start as `RDB-CONFIG-0001`
+   with Amendment 1 decision 3's remedy. `UNAVAILABLE` is still retried.
+3. **A member re-resolves.** A member or learner that already holds a store
+   and receives `NOT_DESIGNEE` re-reads its applied designation and opens to
+   the designee it names (ADR-0387 decision 10); it never fails start for it.
+4. **Encoding.** The new refusal value is the next free `ReplicationRefusal`
+   number at implementation. Clients that do not know it treat it as an
+   unknown refusal, which fails closed.
+
 ## Options considered
 
 1. **Primary mints, joiner starts from a join file (chosen).** This is
