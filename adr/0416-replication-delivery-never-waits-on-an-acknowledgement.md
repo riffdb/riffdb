@@ -11,6 +11,7 @@ amends:
   - ADR-0413 decisions 2 and 3, by applying an open's acknowledgement as the stream's first on-stream acknowledgement and by bounding only a stream's establishment with the request deadline.
   - ADR-0296 decision 9 and Amendment 1, by keeping a completed validation across the source's own history reclamation (decision 4).
   - SPEC REP-003 (decision 6).
+  - ADR-0296 decisions 3 and 9, by revoking a completed validation only on a write to retained history, and this record's decision 4, which it replaces (Amendment 1).
 supersedes: []
 requirements: [REP-003, REP-004, REP-006]
 packages: [WP-1008]
@@ -22,7 +23,7 @@ review_triggers:
   - A frame is withheld from a stream, or a stream is not returned to its follower, while an acknowledgement of that stream's hold is prepared, rested or recorded.
   - An established stream ends on a request deadline, or a follower ends a stream that is delivering frames on a timer of its own other than the lifetime limit.
   - An open's acknowledgement is recorded, or its report counted, before ADR-0296 validation completes, or a hold row commits after the cutover freeze reads P.
-  - A completed validation is kept across a publication other than the source's own closed history reclamation, or a caught-up follower's acknowledgement turn takes more than one bounded preparation page and one writer turn while reclamation runs.
+  - Under Amendment 1, a completed validation is kept across a write to a `RetainedHistory` namespace or an `unknown()` footprint other than its own owner's rebased acknowledgement or reclamation; a namespace is classified by a wildcard or default, or is `Independent` while source validation reads it; or a caught-up follower's acknowledgement turn takes more than one bounded preparation page and one writer turn while reclamation runs.
 ---
 # ADR-0416: Replication Delivery Never Waits On An Acknowledgement
 
@@ -142,6 +143,134 @@ without waiting to process earlier replies.
    including the one its open carries, is being recorded." `REP-004` and
    `REP-006` are unchanged. Their waits and release rules hold, and decisions
    2 and 4 shorten them.
+
+### Amendment 1: only a write to retained history revokes a completed validation (proposed)
+
+Decision 5 counted the yields before decision 4 was built. WP-1008 (67d333dba)
+ran the 180 s endurance campaign (`tests/endurance_campaign.rs`, branch
+`wp973-c2`) and classified each `ChangedQualification` yield against the
+composite history. All 82 were `EpochMovedWithoutReclamation`, and
+`minimum_resume` never advanced. Decision 4's premise, that the source's own
+reclamation moves the qualification epoch, does not hold for this workload.
+
+A test-only count then recorded every move of the epoch by commit site,
+namespace and database, and charged each yield with the moves between its
+walk's bound epoch and the current one. In a second 180 s run on 67d333dba,
+all 2,292 moves on the primary came from the checkpointed commit path
+(`store/source_usage_commit.rs:154`); the group-commit journal and the
+journaled cut moved it 0 times. 79 moves were writes to
+`ApplicationInstallationCampaigns`, which stores saga instances (ADR-0334). All
+79 yields fell on the database running the sagas, and each yield's window held
+exactly one move: a saga row write. 2,192 moves were the acknowledgement
+owner's own hold writes (`Barrier::acknowledge_follower`), each rebased by that
+owner. The remaining 21 were deployment metadata (9: `ContractBundles`,
+`QueryModules`, `ReactiveModules`, `CapabilityBootstrap`, `RecordRegistry`) and
+closed owners that write source history (12: initialization, clean-close
+lifecycle, registration, attachment, administration). The earlier report of 8
+unattributed yields came from charging each yield with the process's last move,
+whatever its database; per-database windows charge none of them to a hold write.
+With only `ApplicationInstallationCampaigns` reclassified, a third run had no
+`ChangedQualification` yield. Its 2,310 moves were all hold writes,
+deployment metadata and the closed owners above.
+
+The cause is the classification, not reclamation. Continuation (ADR-0296
+decision 3, `continue_source`) validates only appended receipts and audit rows,
+and checks lineage, anchor and `minimum_resume`. It does not re-read rows the
+walk has already validated. The epoch exists to revoke the walk when such a row
+may have changed. Source validation reads only changelog receipts, the history
+roots and allocator, the source holds, audit and audit-by-request rows, primary
+admission, and the lineage, catalog, registry, format and clean-close
+metadata that `validate_roots` checks. A write to any other table cannot
+change what the walk proved. Two hand-kept lists decide this today.
+`SourceContinuationFootprint::composite`, the journal path, matches
+exhaustively and names `ApplicationInstallationCampaigns` independent.
+`SourceContinuationFootprint::captured`, the checkpointed path, ends in
+`_ => false`, so the same table moves the epoch there. A saga transition commits
+through `OperationalWriteTransaction` on that path, revokes the walk, and the
+next acknowledgement repeats paced initial validation.
+
+Until WP-1009 lands, each such revocation also delays quorum release, as the
+Context describes. ADR-0413 Amendment 1 then moves release to in-memory points,
+and the walk gates only the persisted hold, at most once a second, and with it
+retention. That does not remove the defect. A revocation every 2 s, about the
+saga rate here, restarts a walk of 112 to 130 pages with rests of about 400 ms,
+which takes far longer. Under a steady saga load the persisted hold, and the
+reclamation behind it, would stop advancing.
+
+1. **Classify by retained history.** This replaces decision 4. Every namespace
+   of the closed catalog (`AuthoritativeNamespaceV1`, the V3-only namespaces,
+   and `CompositeTableV1`) is classified once, as `RetainedHistory` or
+   `Independent`, by one exhaustive match with no wildcard arm. `captured`,
+   `composite` and `captured_checked` all use it, so a new namespace does not
+   compile until it is classified. A namespace is `RetainedHistory` when source
+   validation reads it, or when it fixes the lineage, catalog, registry or format
+   under which history is read: `ChangelogHistory`, `ChangelogHistoryState`,
+   `NextChangelogTransaction`, `ReplicationSourceHolds`, `Audit`,
+   `AuditByRequest`, `LeadershipEpoch`, `AuthoritativeStateCatalog`,
+   `DatabaseIdentity`, `HistoryIncarnation`, `RecordRegistry`, `FormatVersion`,
+   `CleanCloseLifecycle`, `ChangelogV2RotationReceipt` and
+   `ReplicationFollowerState`. Every other namespace is `Independent`. That adds
+   `ApplicationInstallationCampaigns`, `ApplicationExportOperations`,
+   `ApplicationExportPageCommitments`, `ContractBundles`, `CatalogActive`,
+   `QueryModules`, `QueryModuleActive`, `ReactiveModules`,
+   `ContractMigrationJournal`, `ContractMigrations`, `ContractWriteRetirements`,
+   `CapabilityBootstrap`, `IndexEpochRowsRepaired` and the V3 projection-source
+   and generation-source namespaces to today's list.
+2. **The existing exceptions stay.** A `RetainedHistory` write keeps the epoch
+   only where it does today: an audit row appended above the administration
+   frontier, a new audit-by-request row, the checked canonical audit
+   representation, and the receipt owner's own checked allocation of
+   `NextChangelogTransaction`. The next-sequence allocators stay `Independent`,
+   as today; continuation checks them against the successor's tail.
+3. **Fail closed is unchanged.** A mutation outside the catalog, a commit with
+   no mutation inventory (`unknown()`), a failed commit, a source cut and a
+   journal frame without a changelog successor still move the epoch.
+   `commit_durable` and every closed source-control owner keep `unknown()`.
+   They write retained history (initialization, clean close, registration,
+   attachment, administration, acknowledgement, reclamation, primary fence,
+   epoch step), so the move is correct. Each commit path that has the complete
+   mutation set computes its footprint from it, as both paths do today. ADR-0296
+   decision 9 still revokes on every listed cause. An `Independent` write is no
+   longer one of them.
+4. **Decision 4 is withdrawn.** No rebase is added. The measured stall had no
+   reclamation in it. Reclamation and acknowledgement share the database's one
+   source-control owner and walk (`shared_source_control`). That owner already
+   rebases its own deletion on all three paths
+   (`store_changelog_source_control.rs:1103`,
+   `changelog_source_control_checkpointed_online.rs:164`,
+   `changelog_source_control_journaled.rs:467`) and its own hold write
+   (`rebase_own_acknowledgement`). A `ChangedQualification` yield still retires
+   the walk. Decision 5's counts stay test-only, and the counter gains the
+   per-database window attribution above.
+5. **The lazy hold advance.** Under ADR-0413 Amendment 1 decision 3 the
+   persisted hold advance writes `ReplicationSourceHolds` and a receipt, on
+   either commit path, so it moves the epoch. Only its own owner rebases it,
+   with `rebase_own_acknowledgement`'s checks. WP-1009 builds that path.
+6. **Text.** SPEC is unchanged. `REP-003`, `REP-004` and `REP-006` already state
+   the behaviour. This changes only which writes ADR-0296 counts as
+   unclassified.
+7. **Design tests.** Interface safety: no application, CLI, MCP or SDK surface
+   changes. The classification is a compile-time function of the closed
+   catalog. No caller or command can choose it, assert qualification or mark a
+   write independent. An application command reaches a `RetainedHistory`
+   namespace only by the audit append that continuation validates. Scale: no state, pin, certificate or cache is added. Fewer
+   revocations mean fewer paced walks.
+8. **Package and checks.** WP-1008 closes with this amendment in place of
+   decision 4's check. Its planned proofs are tagged `REP-006` when it lands. A
+   storage test per commit path, `an_independent_write_keeps_the_qualification_epoch`,
+   covers the captured Immediate write, the prepared Immediate receipt, the
+   group-commit journal, the journaled maintenance writer and journal
+   checkpoint materialization. Each shows that a saga row write leaves the epoch
+   unchanged and that a write to each `RetainedHistory` namespace, or an
+   `unknown()` footprint, moves it. A real-daemon test in
+   `tests/replication_follower/stream_lifetime.rs`,
+   `a_saga_workload_keeps_a_completed_acknowledgement_validation`, runs one saga
+   transition every 500 ms for 60 s with an attached follower under production
+   durability. It is RED on main: the test-only counter records a
+   `ChangedQualification` yield and a paced rest. It must record none, with every
+   acknowledgement recorded within 1 s. The endurance campaign records zero
+   `ChangedQualification` yields whose window holds only `Independent` writes,
+   with its cause counts, in the closure.
 
 ## Options considered
 

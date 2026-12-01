@@ -43467,8 +43467,9 @@ work_packages:
   objective: After exact acceptance of ADR-0416, bound only a StreamChangelog's establishment
     by the request deadline at the source and the follower (decision 1), apply an open's
     acknowledgement as the stream's first on-stream acknowledgement so frames flow while it is
-    recorded (decisions 2 and 3), keep a completed source validation across the source's own
-    history reclamation (decisions 4 and 5), and apply decision 6's SPEC REP-003 text.
+    recorded (decisions 2 and 3), revoke a completed source validation only on a write to
+    retained history, classified exhaustively per namespace (Amendment 1, replacing decision 4),
+    record decision 5's cause counts, and apply decision 6's SPEC REP-003 text.
   requirements: [REP-003, REP-004, REP-006]
   required_adrs: [ADR-0416, ADR-0413, ADR-0296, ADR-0380, ADR-0387]
   allowed_paths:
@@ -43508,18 +43509,21 @@ work_packages:
   - a_busy_stream_outlives_the_request_deadline, a real-daemon test that one stream carries continuous writes for at least 90 s under production durability with one Started and Succeeded audit pair, RED on main.
   - an_acknowledging_open_serves_frames_while_its_turn_rests, a real-daemon test that a follower restarted while the fixture holds its turn applies its next write within 5 s.
   - Server tests that an open whose turn refuses closes the stream with that typed refusal, that an open acknowledgement admitted before a freeze drains before P and one admitted after advances no hold row, and that a changed cutover report ends the stream and is recorded by the next open.
-  - a_completed_validation_survives_its_own_reclamation_between_preparation_and_submission, per reclamation commit path, showing no retained row read outside the new receipts and no pacing rest, and that an unclassified publication still revokes; plus test-only ChangedQualification counts by cause from the RED run and after.
+  - ADR-0416 Amendment 1 decisions 1 to 3, one exhaustive RetainedHistory or Independent classification of every catalog namespace with no wildcard arm, used by SourceContinuationFootprint::captured, composite and captured_checked; an_independent_write_keeps_the_qualification_epoch per commit path (captured Immediate write, prepared Immediate receipt, group-commit journal, journaled maintenance writer, journal checkpoint materialization), showing that a saga row write keeps the epoch and that each RetainedHistory namespace and an unknown() footprint move it.
+  - a_saga_workload_keeps_a_completed_acknowledgement_validation in tests/replication_follower/stream_lifetime.rs, a real-daemon test of one saga transition every 500 ms for 60 s with an attached follower under production durability, RED on main with a ChangedQualification yield and a paced rest, passing with none and every acknowledgement recorded within 1 s; plus test-only ChangedQualification counts by cause, each yield charged with the epoch moves of its own database's window, from the RED run and after.
   - SPEC REP-003 text of decision 6, handbook text in docs/operations/FOLLOWER-ADMINISTRATION.md, a release-notes entry, and the endurance campaign plus a quorum run with reclamation active recorded in the closure.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-1008
   - ./scripts/ci-all
   exit_gate: A follower's applied frontier tracks the primary within 5 s through a held
     acknowledgement turn and past 30 s on one stream, a caught-up follower's acknowledgement
-    stays foreground while the source reclaims history, and the endurance campaign shows no
-    apply gap over 1 s, no RDB-PROJECTION-0103 refusal and no OutcomeUnknown quorum release.
+    stays foreground under a saga workload and while the source reclaims history, and the
+    endurance campaign shows no ChangedQualification yield whose window holds only Independent
+    writes, no apply gap over 1 s, no RDB-PROJECTION-0103 refusal and no OutcomeUnknown quorum
+    release.
   standing_design_tests:
-    interface_safety: No application, CLI, MCP or SDK surface changes; the stream's client half expresses only acknowledgements for its own hold and lineage, and no caller can choose a lifetime above the source's limit, skip ADR-0296 validation, or gate frames.
-    scale: At most 16 streams, each bounded by the idle limit, the 15-minute lifetime and transport keepalive; one acknowledgement in flight per hold with later ones coalesced; no pin, certificate or cache beyond ADR-0296 decision 4's limits.
+    interface_safety: No application, CLI, MCP or SDK surface changes; the stream's client half expresses only acknowledgements for its own hold and lineage, and no caller can choose a lifetime above the source's limit, skip ADR-0296 validation, gate frames, or choose or assert a write's qualification classification.
+    scale: At most 16 streams, each bounded by the idle limit, the 15-minute lifetime and transport keepalive; one acknowledgement in flight per hold with later ones coalesced; no pin, certificate or cache beyond ADR-0296 decision 4's limits; the namespace classification is a compile-time match with no state.
   human_review_triggers: *id001
 - id: WP-1009
   name: Release counts follower acknowledgements in memory and the hold persists lazily
