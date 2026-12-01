@@ -793,3 +793,60 @@ fn lock_write_sync_manifest_with_the_default_bare_source_path_publishes_everythi
         String::from_utf8_lossy(&exact_check.stderr)
     );
 }
+
+/// ADR-0369 reserves the `riffdb_` MCP tool namespace, so a query module named
+/// `riffdb_<app>` (whose tools would be `riffdb_<app>_<query>`) is refused. The
+/// refusal must name that module, point at its name in the manifest, and say
+/// why the name is refused, not send the author to the `riffdb/queries`
+/// directory with advice the name already satisfies.
+// req: DX-005, DX-012
+#[test]
+fn reserved_query_module_name_points_at_the_module_in_the_manifest() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let app = dir.path().join("app");
+    let created = run(dir.path(), &["new", "checkout", "--directory", "app"]);
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let manifest_path = app.join("riffdb.application.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["query_modules"][0]["name"] = serde_json::json!("riffdb_checkout");
+    let manifest_text = serde_json::to_string_pretty(&manifest).unwrap();
+    std::fs::write(&manifest_path, &manifest_text).unwrap();
+    let start = manifest_text.find("\"riffdb_checkout\"").unwrap() + 1;
+    let line = manifest_text[..start].matches('\n').count() + 1;
+    let column = start
+        - manifest_text[..start]
+            .rfind('\n')
+            .map_or(0, |index| index + 1)
+        + 1;
+
+    let output = run(&app, &["--output", "json-v2", "application", "check"]);
+    assert!(!output.status.success());
+    let diagnostics: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    let entry = &diagnostics["diagnostics"][0];
+    assert_eq!(entry["code"], "RDB-QM001", "{entry}");
+    assert_eq!(entry["path"], "riffdb.application.json", "{entry}");
+    assert_eq!(
+        entry["span"],
+        serde_json::json!({"start": start, "end": start + "riffdb_checkout".len()}),
+        "{entry}"
+    );
+    assert_eq!(entry["location"]["start"]["line"], line, "{entry}");
+    assert_eq!(entry["location"]["start"]["column"], column, "{entry}");
+    assert_eq!(entry["symbol_path"], serde_json::json!(["riffdb_checkout"]));
+    let help = entry["help"].as_str().unwrap();
+    assert!(help.contains("`riffdb_`"), "{help}");
+    assert!(help.contains("reserved"), "{help}");
+
+    let human = run(&app, &["application", "check"]);
+    let rendered = String::from_utf8_lossy(&human.stderr);
+    assert!(
+        rendered.contains(&format!("--> riffdb.application.json:{line}:{column}")),
+        "{rendered}"
+    );
+    assert!(rendered.contains("symbol: riffdb_checkout"), "{rendered}");
+}

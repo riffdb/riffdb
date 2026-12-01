@@ -2444,6 +2444,11 @@ fn compile_symbolic_application_source_mode(
         )
         .map_err(|_| ScaffoldError::CompileQuery)?;
         modules.push(QueryModule::compile(candidate, &contract).map_err(|error| {
+            if error.query_name().is_none()
+                && error.kind() == riffdb_query_module::QueryModuleErrorKind::InvalidName
+            {
+                return query_module_name_diagnostic(source_path, declared.name(), &error);
+            }
             let path = error.query_name().and_then(|name| {
                 declared
                     .queries()
@@ -2969,6 +2974,42 @@ fn query_diagnostic(path: &str, error: &riffdb_query_module::QueryModuleError) -
         .ok()
         .and_then(|path| AuthoringDiagnostics::from_query_module(path, error).ok())
         .map_or(ScaffoldError::CompileQuery, ScaffoldError::Authoring)
+}
+
+/// Reports a refused query module name at that name in the application
+/// manifest. The refusal belongs to no query source, so pointing at one (or at
+/// the `riffdb/queries` directory) would send the author to the wrong file.
+fn query_module_name_diagnostic(
+    manifest_path: &Path,
+    module_name: &str,
+    error: &riffdb_query_module::QueryModuleError,
+) -> ScaffoldError {
+    let manifest = read_bounded(manifest_path, 1_048_576)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok());
+    let span = manifest
+        .as_deref()
+        .and_then(|text| manifest_query_module_name_span(text, module_name));
+    diagnostic_path(manifest_path)
+        .and_then(|path| {
+            AuthoringDiagnostics::from_query_module_name(path, module_name, span, error.kind()).ok()
+        })
+        .and_then(|diagnostics| match manifest.as_deref() {
+            Some(text) => diagnostics.with_source_snapshot(text).ok(),
+            None => Some(diagnostics),
+        })
+        .map_or(ScaffoldError::CompileQuery, ScaffoldError::Authoring)
+}
+
+/// Byte span of a query module's name string in the manifest text: the first
+/// JSON string exactly equal to the name after the `query_modules` key. Module
+/// names are plain ASCII identifiers, so they never need JSON escapes.
+fn manifest_query_module_name_span(manifest: &str, module_name: &str) -> Option<(u32, u32)> {
+    let modules = manifest.find("\"query_modules\"")?;
+    let quoted = format!("\"{module_name}\"");
+    let start = modules + manifest[modules..].find(&quoted)? + 1;
+    let end = start + module_name.len();
+    Some((u32::try_from(start).ok()?, u32::try_from(end).ok()?))
 }
 
 fn python_generation_diagnostic(

@@ -243,6 +243,16 @@ query references, and unknown members are rejected. Versions are positive.
 Names and collections are bounded; the source document may not exceed one MiB.
 No hash field is valid in author source.
 
+A query module's MCP tools are named `<module>_<query>` in snake case, and
+the `riffdb_` tool namespace is reserved for RiffDB's built-in tools. A
+query module therefore may not be named `riffdb` or begin with `riffdb_` in
+snake case (name it `shop`, not `riffdb_shop`), and each `<module>_<query>`
+tool name must fit in 128 bytes. `riffdb application check` refuses such a
+module with `RDB-QM001` at the module's name in `riffdb.application.json`.
+After renaming a module, run `riffdb application lock --write` to re-lock and
+regenerate bindings; the rename changes the module's identity and its MCP tool
+names, so callers that name those tools must follow.
+
 The manifest format also permits the domain-empty bootstrap emitted by `riffdb init`: it
 contains one named structural query module whose `queries` array is empty and
 an empty `roles` array. The module still receives a canonical identity for

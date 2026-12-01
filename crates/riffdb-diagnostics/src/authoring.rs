@@ -664,6 +664,29 @@ impl AuthoringDiagnostics {
         }
     }
 
+    /// Converts a refusal of a query module's own name, located at that name
+    /// in the application manifest rather than at any one query source.
+    pub fn from_query_module_name(
+        path: AuthoringSourcePath,
+        module_name: &str,
+        span: Option<(u32, u32)>,
+        kind: QueryModuleErrorKind,
+    ) -> Result<Self, AuthoringDiagnosticBoundsError> {
+        Self::new(vec![
+            diagnostic_value(
+                AuthoringStage::QueryPlan,
+                query_module_code(kind),
+                path,
+                span,
+                vec![module_name.to_owned()],
+                query_module_summary(kind),
+                query_module_cause(kind),
+                vec![query_module_fix(kind)],
+            )?
+            .with_help(Some(query_module_help(kind))),
+        ])
+    }
+
     /// Converts a symbolic application-source failure.
     pub fn from_application_source(
         path: AuthoringSourcePath,
@@ -1439,7 +1462,7 @@ const fn query_plan_help(code: riffdb_query_compiler::PlannerDiagnosticCode) -> 
 const fn query_module_help(kind: QueryModuleErrorKind) -> &'static str {
     match kind {
         QueryModuleErrorKind::InvalidName => {
-            "rename the module or query with an ASCII identifier beginning with a letter"
+            "rename the module or query: a name is an ASCII identifier beginning with a letter; the `riffdb_` MCP tool namespace is reserved for built-in tools, so a query module name must not be `riffdb` or begin with `riffdb_` in snake case (rename `riffdb_shop` to `shop`), and each `<module>_<query>` tool name in snake case must fit in 128 bytes; then run `riffdb application lock --write` to re-lock and regenerate bindings"
         }
         QueryModuleErrorKind::LimitExceeded => {
             "reduce query count, identifier bytes, or source bytes to the documented module bounds"
@@ -1772,6 +1795,34 @@ query Bad($organization_id: Organization.organization_id, $limit: Limit = 10) {
             diagnostic
                 .help()
                 .is_some_and(|help| help.contains("Limit<MAX>"))
+        );
+    }
+
+    #[test]
+    fn reserved_module_name_diagnostic_names_the_module_at_its_manifest_span() {
+        let manifest = "{\n  \"query_modules\": [\n    { \"name\": \"riffdb_shop\" }\n  ]\n}\n";
+        let start = u32::try_from(manifest.find("riffdb_shop").expect("name")).expect("offset");
+        let diagnostics = AuthoringDiagnostics::from_query_module_name(
+            AuthoringSourcePath::new("riffdb.application.json").expect("path"),
+            "riffdb_shop",
+            Some((start, start + 11)),
+            QueryModuleErrorKind::InvalidName,
+        )
+        .expect("diagnostics")
+        .with_source_snapshot(manifest)
+        .expect("snapshot");
+        let diagnostic = &diagnostics.as_slice()[0];
+
+        assert_eq!(diagnostic.code().as_str(), "RDB-QM001");
+        assert_eq!(diagnostic.symbol_path(), ["riffdb_shop".to_owned()]);
+        assert!(diagnostic.help().is_some_and(|help| {
+            help.contains("`riffdb_` MCP tool namespace is reserved")
+                && help.contains("riffdb application lock --write")
+        }));
+        let rendered = diagnostics.render_human().expect("render");
+        assert!(
+            rendered.contains("  --> riffdb.application.json:3:16\n  symbol: riffdb_shop\n"),
+            "{rendered}"
         );
     }
 
