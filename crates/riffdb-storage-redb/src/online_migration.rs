@@ -421,8 +421,10 @@ impl RedbOnlineMigrationController {
 
     /// Completes an `Activating` cutover once the successor is open and its
     /// audit intents have committed: the source hold is released, the stage
-    /// files are gone, the receipt is `Complete`, and only then is the
-    /// sidecar removed (`ADR-0380` decision 10).
+    /// files and the drained sidecar are gone, and only then is the receipt
+    /// `Complete` (`ADR-0380` decision 10). A `Complete` receipt therefore
+    /// never sits beside a sidecar; a crash before it leaves `Activating`
+    /// with nothing left to drain, and the next start completes it.
     pub fn complete_activated_cutover(
         maintenance: &RedbMaintenanceStorage,
         shared_ports: &RedbSharedPorts,
@@ -443,14 +445,14 @@ impl RedbOnlineMigrationController {
             .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
         let _ = shared_ports.release_online_migration_source_hold_v3(&receipt.source_hold_id());
         maintenance.discard_online_contract_migration_stage(operation_id)?;
+        remove_file_durably(
+            &maintenance.online_contract_migration_proposal_sidecar_path(operation_id),
+        )?;
         let completed = receipt
             .clone()
             .mark_complete(edge.retirement().administration_sequence())
             .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
         maintenance.replace_online_contract_migration_receipt(&completed, &receipt)?;
-        remove_file_durably(
-            &maintenance.online_contract_migration_proposal_sidecar_path(operation_id),
-        )?;
         Ok(completed)
     }
 
