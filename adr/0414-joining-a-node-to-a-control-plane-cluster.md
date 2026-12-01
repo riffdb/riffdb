@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-11-30
 accepted: 2026-11-30
-acceptance: 'maintainer, in session, 2026-11-30: exact text accepted as it stands at bab144c02; Amendment 1 accepted in session, 2026-12-01, exact text as it stands at 049b20302'
+acceptance: 'maintainer, in session, 2026-11-30: exact text accepted as it stands at bab144c02; Amendment 1 accepted in session, 2026-12-01, exact text as it stands at 049b20302; Amendment 2 accepted in session, 2026-12-01, exact text as it stands at b5c70bf27'
 requires: [ADR-0387, ADR-0393, ADR-0410]
 amends:
   - ADR-0387 decision 11 and annex 4.5, by decisions 1, 4 and 5 here.
@@ -204,7 +204,7 @@ its first bootstrap. Its first source has to come from somewhere else.
    enters the file, and the file still grants nothing: the member leaf and
    the hold `member add` recorded are what the source checks.
 
-### Amendment 2: the join file names the database lineage (proposed)
+### Amendment 2: the join file names the database lineage (accepted 2026-12-01)
 
 An empty-directory joiner's first bootstrap must name the database id,
 history incarnation and leadership epoch: the source refuses incarnation 0
