@@ -90,16 +90,31 @@ async fn acknowledge_or_validate(
     lineage: ChangelogLineageV3,
     point: ChangelogHistoryPointV3,
     publications: &ReplicationPublishedSnapshots,
+    permit: &Arc<OwnedSemaphorePermit>,
 ) -> Result<(), ReplicationFailure> {
     let admission = match cutover_quorum {
         Some(quorum) => quorum.admit_acknowledgement().map(Some),
         None => Some(None),
     };
     let Some(admission) = admission else {
-        return jobs
-            .validate_follower_open(id, lineage, point)
-            .await
-            .map_err(bootstrap::storage_failure);
+        // Only an attached hold validates under the freeze. Anything else is
+        // retryable, as it was before the stream served the open first.
+        let validated = bounded_read(
+            Arc::clone(permit),
+            jobs.follower_open_check(id, lineage, point),
+        )
+        .await
+        .map_err(|_| ReplicationFailure::Unavailable)?;
+        return match validated {
+            Ok(true) => Ok(()),
+            Ok(false)
+            | Err(
+                riffdb_storage_api::ChangelogCursorErrorV3::InvalidPosition
+                | riffdb_storage_api::ChangelogCursorErrorV3::StaleEpoch
+                | riffdb_storage_api::ChangelogCursorErrorV3::ForeignLineage,
+            ) => Err(ReplicationFailure::Unavailable),
+            Err(error) => Err(bootstrap::storage_failure(error)),
+        };
     };
     #[cfg(feature = "test-fixtures")]
     crate::online_cutover_probe::observe(
@@ -313,14 +328,23 @@ impl ReplicationSourcePort for PublishedReplicationSource {
                 // stream. The open's point is the stream's first pending
                 // acknowledgement, applied while frames flow; its cutover
                 // reports are recorded when it is applied.
-                self.bootstrap
-                    .check_follower_open(id, lineage, after)
-                    .await
-                    .map_err(bootstrap::storage_failure)?;
+                // The check runs under this stream's own permit, never a
+                // job permit that paced acknowledgement turns hold.
+                bounded_read(
+                    Arc::clone(&permit),
+                    self.bootstrap.follower_open_check(id, lineage, after),
+                )
+                .await
+                .map_err(|_| ReplicationFailure::Unavailable)?
+                .map_err(bootstrap::storage_failure)?;
                 acknowledged_hold = Some(id);
                 opening = Some(OpeningAcknowledgement {
                     point: after,
                     reports: request.cutover_reports,
+                    opened: self
+                        .cutover_quorum
+                        .as_ref()
+                        .map(|quorum| quorum.stamp_open()),
                 });
             }
             if let riffdb_service::ReplicationPhase::Attach { manifest } = &request.phase {
@@ -349,6 +373,8 @@ impl ReplicationSourcePort for PublishedReplicationSource {
                 permit: Arc::clone(&permit),
                 pending: opening.as_ref().map(|opening| opening.point),
                 opening,
+                #[cfg(test)]
+                gate: None,
             });
             Ok(Box::new(PublishedFrames {
                 publications,
@@ -445,6 +471,9 @@ impl PublishedFrames {
 struct OpeningAcknowledgement {
     point: ChangelogHistoryPointV3,
     reports: riffdb_service::CutoverStreamReportsV1,
+    /// When the open arrived, so a slow earlier open never replaces a later
+    /// open's reports.
+    opened: Option<crate::cutover_quorum::OpenStamp>,
 }
 
 /// One acknowledging stream's half (ADR-0413 decision 2). Each acknowledgement
@@ -471,6 +500,18 @@ struct PublishedAcknowledgements {
     /// The open's acknowledgement, until the first acknowledgement applied
     /// on the stream records its cutover reports.
     opening: Option<OpeningAcknowledgement>,
+    /// Parks each acknowledgement after its handshake read, for tests.
+    #[cfg(test)]
+    gate: Option<Arc<AcknowledgementGate>>,
+}
+
+/// A test's hold on an acknowledgement task: it signals `reached` after the
+/// handshake read and waits for `release`.
+#[cfg(test)]
+#[derive(Default)]
+struct AcknowledgementGate {
+    reached: tokio::sync::Notify,
+    release: tokio::sync::Notify,
 }
 
 impl riffdb_service::ReplicationAcknowledgementSink for PublishedAcknowledgements {
@@ -487,21 +528,30 @@ impl riffdb_service::ReplicationAcknowledgementSink for PublishedAcknowledgement
         let jobs = Arc::clone(&self.jobs);
         let cutover_quorum = self.cutover_quorum.clone();
         let opening = self.opening.take();
+        #[cfg(test)]
+        let gate = self.gate.clone();
         // The acknowledgement runs to its end in its own task, even if the
         // stream ends meanwhile: the open's cutover reports are recorded
-        // exactly when its acknowledgement is applied.
+        // exactly when its acknowledgement is applied. The task keeps the
+        // stream's capacity permit until it ends, so detached tasks stay
+        // within the stream limit.
         let applied = tokio::spawn(async move {
             let handshake = bootstrap::handshake(&request, lineage, point)?;
             let pin = publications
                 .latest()
                 .map_err(ReplicationFailure::Source)?
                 .ok_or(ReplicationFailure::Unavailable)?;
-            bounded_read(permit, move || {
+            bounded_read(Arc::clone(&permit), move || {
                 ChangelogFrameCursorV3::open(pin.as_ref(), handshake).map(drop)
             })
             .await
             .map_err(|_| ReplicationFailure::Unavailable)?
             .map_err(ReplicationFailure::Source)?;
+            #[cfg(test)]
+            if let Some(gate) = gate {
+                gate.reached.notify_one();
+                gate.release.notified().await;
+            }
             acknowledge_or_validate(
                 cutover_quorum.as_ref(),
                 &jobs,
@@ -509,6 +559,7 @@ impl riffdb_service::ReplicationAcknowledgementSink for PublishedAcknowledgement
                 lineage,
                 point,
                 &publications,
+                &permit,
             )
             .await?;
             if let Some(quorum) = &cutover_quorum {
@@ -517,7 +568,8 @@ impl riffdb_service::ReplicationAcknowledgementSink for PublishedAcknowledgement
                     // Only a registered follower's acknowledged open
                     // reports, under the stream's epoch (`ADR-0380`
                     // decisions 1 and 2), once its acknowledgement applied.
-                    Some(opening) => quorum.record(
+                    Some(opening) => quorum.record_opened(
+                        opening.opened.unwrap_or_else(|| quorum.stamp_open()),
                         *hold.as_bytes(),
                         request.leadership_epoch,
                         point,
@@ -530,6 +582,7 @@ impl riffdb_service::ReplicationAcknowledgementSink for PublishedAcknowledgement
                     None => quorum.renew(*hold.as_bytes(), request.leadership_epoch, point, now),
                 }
             }
+            drop(permit);
             Ok(())
         });
         Box::pin(async move { applied.await.map_err(|_| ReplicationFailure::Unavailable)? })

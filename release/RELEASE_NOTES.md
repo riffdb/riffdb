@@ -493,8 +493,14 @@ are not part of the `v0.2.5` artifacts.
   a refusal, on cancellation or on keepalive failure. A `Follower` open is
   checked without writing and its position is applied as the stream's first
   acknowledgement while frames flow; its refusal closes the stream typed, and
-  its cutover reports count once it is applied. A busy stream keeps one
-  `StreamChangelog` audit pair for its lifetime. No wire, storage-format or
+  its cutover reports count once it is applied, never replacing a later
+  open's. An absent or retired registration is still refused
+  `InvalidPosition` before any frame, and the check takes no bootstrap job
+  permit, so paced acknowledgements never refuse an open. A busy stream
+  keeps one `StreamChangelog` audit pair for its lifetime. Audit change: an
+  open whose first acknowledgement is refused on the stream is audited
+  Started/Succeeded, with the refusal in replication telemetry, where it was
+  Started/OutcomeUncertain. No wire, storage-format or
   configuration change. See `docs/operations/FOLLOWER-ADMINISTRATION.md`.
 - **A deployment-provisioned role credential carries the role's full grant.**
   `riffdb application deploy --provision-role`, `riffdb push

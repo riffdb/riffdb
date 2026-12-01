@@ -191,8 +191,13 @@ pub(crate) struct CutoverQuorumPolicy {
     pub(crate) voters: Option<crate::control_plane_host::VoterPopulation>,
 }
 
+/// The order of one stream open among all opens this source received.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct OpenStamp(u64);
+
 #[derive(Clone, Copy, Debug)]
 struct MemberReport {
+    opened: OpenStamp,
     epoch: u64,
     acknowledged: ChangelogHistoryPointV3,
     at: Instant,
@@ -235,6 +240,8 @@ pub(crate) struct CutoverQuorum {
     report_lifetime: Duration,
     counting: Box<dyn CutoverCountingSets>,
     members: Mutex<BTreeMap<[u8; 16], MemberReport>>,
+    /// The next open's stamp.
+    opens: std::sync::atomic::AtomicU64,
     proposal: Mutex<Option<ProposalBinding>>,
     /// Open freezes: while above zero, follower opens advance no hold row.
     /// Admission of an acknowledgement and the start of a freeze take this
@@ -274,6 +281,7 @@ impl CutoverQuorum {
             report_lifetime,
             counting,
             members: Mutex::new(BTreeMap::new()),
+            opens: std::sync::atomic::AtomicU64::new(0),
             proposal: Mutex::new(None),
             freezes: Mutex::new(0),
             acknowledgements: Arc::new(tokio::sync::watch::channel(0).0),
@@ -299,11 +307,36 @@ impl CutoverQuorum {
         &self.policy
     }
 
-    /// Records the latest open of a registered follower. Every open replaces
-    /// the member's previous report, so an open without a readiness report
-    /// leaves readiness.
+    /// Stamps one stream open, in the order the opens arrive.
+    pub(crate) fn stamp_open(&self) -> OpenStamp {
+        OpenStamp(
+            self.opens
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    /// Records the latest open of a registered follower, as stamped now.
+    #[cfg(test)]
     pub(crate) fn record(
         &self,
+        hold: [u8; 16],
+        epoch: u64,
+        acknowledged: ChangelogHistoryPointV3,
+        reports: CutoverStreamReportsV1,
+        now: Instant,
+    ) {
+        self.record_opened(self.stamp_open(), hold, epoch, acknowledged, reports, now);
+    }
+
+    /// Records an open of a registered follower once its acknowledgement is
+    /// applied (`ADR-0416` decision 2). A later open replaces the member's
+    /// previous report, so an open without a readiness report leaves
+    /// readiness. An open stamped before the member's current report is
+    /// ignored: a slow earlier open's acknowledgement never replaces a later
+    /// open's reports.
+    pub(crate) fn record_opened(
+        &self,
+        opened: OpenStamp,
         hold: [u8; 16],
         epoch: u64,
         acknowledged: ChangelogHistoryPointV3,
@@ -320,6 +353,12 @@ impl CutoverQuorum {
         }
         {
             let mut members = self.members.lock().unwrap_or_else(PoisonError::into_inner);
+            if members
+                .get(&hold)
+                .is_some_and(|current| current.opened > opened)
+            {
+                return;
+            }
             if !members.contains_key(&hold) && members.len() >= MAX_TRACKED_MEMBERS {
                 let stalest = members
                     .iter()
@@ -332,6 +371,7 @@ impl CutoverQuorum {
             members.insert(
                 hold,
                 MemberReport {
+                    opened,
                     epoch,
                     acknowledged,
                     at: now,

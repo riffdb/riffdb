@@ -88,62 +88,37 @@ impl BootstrapSourceJobs {
             .send_modify(|generation| *generation = generation.wrapping_add(1));
     }
 
-    /// Validates a follower's open read-only, for the cutover freeze
-    /// (`ADR-0380` decision 8): hold rows do not advance, and only an
-    /// attached hold validates.
-    pub(crate) async fn validate_follower_open(
-        &self,
-        id: HoldId,
-        lineage: riffdb_storage_api::ChangelogLineageV3,
-        acknowledged: ChangelogHistoryPointV3,
-    ) -> Result<(), Refusal> {
-        if self.follower_open(id, lineage, acknowledged).await? {
-            Ok(())
-        } else {
-            Err(unavailable())
-        }
+    /// Takes every job permit, as paced acknowledgement turns and bootstraps
+    /// can between them.
+    #[cfg(test)]
+    pub(crate) fn hold_every_job_permit_for_test(&self) -> tokio::sync::OwnedSemaphorePermit {
+        Arc::clone(&self.capacity)
+            .try_acquire_many_owned(MAX_JOBS as u32)
+            .unwrap()
     }
 
-    /// The read-only check every `Follower` open passes before its stream is
-    /// returned (`ADR-0416` decision 2): a typed refusal for a point no
-    /// acknowledgement of the hold could take. A registration not yet
-    /// attached passes; the open's acknowledgement, applied on the stream,
-    /// decides it.
-    pub(crate) async fn check_follower_open(
+    /// The read-only hold check of a `Follower` open and of an
+    /// acknowledgement during the cutover freeze, as a bounded blocking read
+    /// for the caller to run under its stream's own capacity permit: it takes
+    /// no job permit, so paced acknowledgement turns and bootstraps holding
+    /// every job permit never refuse an open (`ADR-0416` decision 2). `true`
+    /// for an attached hold; `false` for a registration its acknowledgement
+    /// would attach (a delta switchover attach); a typed refusal otherwise.
+    pub(crate) fn follower_open_check(
         &self,
         id: HoldId,
         lineage: riffdb_storage_api::ChangelogLineageV3,
         acknowledged: ChangelogHistoryPointV3,
-    ) -> Result<(), Refusal> {
-        self.follower_open(id, lineage, acknowledged)
-            .await
-            .map(drop)
-    }
-
-    async fn follower_open(
-        &self,
-        id: HoldId,
-        lineage: riffdb_storage_api::ChangelogLineageV3,
-        acknowledged: ChangelogHistoryPointV3,
-    ) -> Result<bool, Refusal> {
+    ) -> impl FnOnce() -> Result<bool, Refusal> + Send + 'static {
         let backend = self.backend.clone();
-        let permit = Arc::clone(&self.capacity)
-            .try_acquire_owned()
-            .map_err(|_| unavailable())?;
-        let admitted = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            match &backend {
-                SourceBackend::Direct(ports) => {
-                    Ok(ports.validate_replication_follower_open_v3(id, lineage, acknowledged)?)
-                }
-                SourceBackend::Repository(repository) => {
-                    repository.validate_follower_open(id, lineage, acknowledged)
-                }
+        move || match &backend {
+            SourceBackend::Direct(ports) => {
+                Ok(ports.validate_replication_follower_open_v3(id, lineage, acknowledged)?)
             }
-        })
-        .await
-        .map_err(|_| unavailable())??;
-        Ok(admitted)
+            SourceBackend::Repository(repository) => {
+                repository.validate_follower_open(id, lineage, acknowledged)
+            }
+        }
     }
 
     pub(crate) fn is_follower_already_acknowledged(

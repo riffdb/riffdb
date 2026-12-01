@@ -353,3 +353,43 @@ fn a_freeze_admits_no_acknowledgement_and_waits_for_those_admitted_before_it() {
         "the freeze ended and acknowledgements are admitted again"
     );
 }
+
+// ADR-0416 decision 2: an open's cutover reports are recorded when its
+// acknowledgement is applied, so a slow earlier open can be applied after a
+// later one. Its older reports never replace the later open's.
+// req: MIG-023, REP-006
+#[test]
+fn a_delayed_earlier_open_never_overwrites_a_later_opens_reports() {
+    let quorum = table(1, any_registered(1));
+    let now = Instant::now();
+    let any = |_: ChangelogHistoryPointV3| true;
+    let head = point(1_000, 7);
+    let earlier = quorum.stamp_open();
+    let later = quorum.stamp_open();
+    // The later open, at the same point, reports the stage ready first.
+    quorum.record_opened(later, [1; 16], 4, point(1_000, 1), ready(), now);
+    assert!(quorum.ready(operation(), head, 4, now, &any));
+    // The earlier open, with no report, is applied after it.
+    quorum.record_opened(
+        earlier,
+        [1; 16],
+        4,
+        point(1_000, 1),
+        CutoverStreamReportsV1::NONE,
+        now,
+    );
+    assert!(
+        quorum.ready(operation(), head, 4, now, &any),
+        "the earlier open's reports replaced the later open's"
+    );
+    // A still later open replaces them.
+    quorum.record_opened(
+        quorum.stamp_open(),
+        [1; 16],
+        4,
+        point(1_000, 1),
+        CutoverStreamReportsV1::NONE,
+        now,
+    );
+    assert!(!quorum.ready(operation(), head, 4, now, &any));
+}

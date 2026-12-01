@@ -280,7 +280,18 @@ quorum is back.
   the stream's first acknowledgement while frames flow. Delivery never waits
   for an acknowledgement, so a follower keeps applying new writes while the
   primary paces or retries one. An online-migration cutover report carried by
-  an open counts once that first acknowledgement is applied.
+  an open counts once that first acknowledgement is applied, and a report
+  from an earlier open never replaces a later open's. The check before the
+  stream refuses an absent or retired registration, a point behind an
+  attached follower's acknowledged position, or a registration no
+  acknowledgement could attach, with `InvalidPosition` and no frame. When the
+  first acknowledgement itself is refused, the stream has already been
+  established: it closes with that typed refusal, possibly after some frames,
+  and its `StreamChangelog` audit pair is Started/Succeeded, with the
+  refusal counted in replication telemetry, where an open refused this way
+  used to be audited Started/OutcomeUncertain. During an online-migration
+  freeze an acknowledgement that cannot be validated read-only closes the
+  stream `Unavailable`, as before.
 
 - **How long a stream lives:** The request deadline bounds only a stream's
   establishment. An established stream ends when it has been idle for 30
@@ -289,8 +300,8 @@ quorum is back.
   HTTP/2 keepalive fails. A busy follower therefore keeps one stream, and
   one `StreamChangelog` Started/Succeeded audit pair, for up to 15 minutes.
   The follower bounds its own open by 30 seconds and reopens after the
-  lifetime, or when it owes an acknowledgement across a leadership-epoch
-  step.
+  lifetime, when its own cutover reports change (they ride only on an
+  open), or when it owes an acknowledgement across a leadership-epoch step.
 
   On the wire, `ReplicationService/StreamChangelog` is bidirectional. The
   first request is the `StreamChangelogRequest` open; each later request is a

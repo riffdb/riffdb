@@ -371,6 +371,7 @@ async fn production_source_bootstrap_resumes_exact_pages_and_attaches_to_retaine
             ),
             pending: None,
             opening: None,
+            gate: None,
         };
         assert_eq!(
             riffdb_service::ReplicationAcknowledgementSink::acknowledge(&mut half, point)
@@ -382,6 +383,56 @@ async fn production_source_bootstrap_resumes_exact_pages_and_attaches_to_retaine
         assert_eq!(current_history(), at_open);
     }
     drop(stream);
+
+    // ADR-0416 decision 2: the open's read-only check takes no bootstrap job
+    // permit. With every job permit held, as paced acknowledgement turns and
+    // bootstraps can hold them, a caught-up follower still opens.
+    let jobs = source.bootstrap.hold_every_job_permit_for_test();
+    let mut held = source
+        .open(open.clone())
+        .await
+        .expect("a caught-up follower opens while every job permit is held");
+    assert!(held.take_acknowledgements().is_some());
+    drop(held);
+    drop(jobs);
+
+    // ADR-0416 decision 2: an acknowledgement task keeps its stream's
+    // capacity permit until it ends, even after the stream and its half are
+    // gone, so detached acknowledgement tasks stay within the stream limit.
+    let streams = source.capacity.available_permits();
+    let gate = Arc::new(AcknowledgementGate::default());
+    let mut detached = PublishedAcknowledgements {
+        jobs: source.bootstrap.clone(),
+        hold,
+        lineage: request_lineage(&open).unwrap(),
+        request: open.clone(),
+        publications: source.publications.clone(),
+        cutover_quorum: None,
+        permit: Arc::new(Arc::clone(&source.capacity).try_acquire_owned().unwrap()),
+        pending: None,
+        opening: None,
+        gate: Some(Arc::clone(&gate)),
+    };
+    let reached = gate.reached.notified();
+    drop(riffdb_service::ReplicationAcknowledgementSink::acknowledge(
+        &mut detached,
+        at_open.tail(),
+    ));
+    drop(detached);
+    reached.await;
+    assert_eq!(
+        source.capacity.available_permits(),
+        streams - 1,
+        "a detached acknowledgement task holds its stream's permit"
+    );
+    gate.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while source.capacity.available_permits() != streams {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the permit returns once the task ends");
 
     // ADR-0380 decisions 5 and 8 on the open stream: while a cutover proposal
     // is frozen an acknowledgement is admitted to no hold advance, is
@@ -411,6 +462,7 @@ async fn production_source_bootstrap_resumes_exact_pages_and_attaches_to_retaine
         ),
         pending: None,
         opening: None,
+        gate: None,
     };
     let mut stale = open.clone();
     stale.leadership_epoch += 1;
@@ -499,7 +551,9 @@ async fn production_source_bootstrap_resumes_exact_pages_and_attaches_to_retaine
         opening: Some(OpeningAcknowledgement {
             point: head,
             reports,
+            opened: Some(quorum.stamp_open()),
         }),
+        gate: None,
     };
     let mut first = opened(stage_ready);
     assert!(!ready(), "nothing is recorded before the acknowledgement");

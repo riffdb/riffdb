@@ -149,13 +149,15 @@ impl RedbOperationalPorts {
     /// that acknowledgement is this validation too (`ADR-0380` decision 8).
     /// `true` only for the attached registered follower hold whose lineage
     /// `lineage` is or continues past an epoch step (as the acknowledgement
-    /// it precedes is), at or past its stored fence. A registration not yet
-    /// attached answers `false`: its acknowledgement alone can say whether it
-    /// attaches (a delta switchover attach does), and under the freeze it is
-    /// retryable. An absent hold or a point behind an attached hold's fence
-    /// is an invalid position, and a lineage the hold's does not continue is
-    /// the stale-epoch or foreign-lineage refusal. The caller has already
-    /// checked that `acknowledged` lies on the published history.
+    /// it precedes is), at or past its stored fence. `false` only for a
+    /// registration awaiting bootstrap whose acknowledgement at `acknowledged`
+    /// would be a delta switchover attach on the current history, checked
+    /// read-only on the same root: that acknowledgement, applied on the
+    /// stream, attaches it. Every other hold is an invalid position: an
+    /// absent or retired hold, a registration no acknowledgement attaches, a
+    /// lineage the hold's does not continue, or a point behind an attached
+    /// hold's fence. The caller has already checked that `acknowledged` lies
+    /// on the published history.
     pub fn validate_replication_follower_open_v3(
         &self,
         id: riffdb_storage_api::ReplicationSourceHoldIdV1,
@@ -174,30 +176,33 @@ impl RedbOperationalPorts {
         let state = *decode_replication_source_hold(row.value())
             .map_err(crate::error::codec_error)?
             .value();
-        let (hold, active) = match state {
-            State::Legacy(hold) => (hold, true),
-            State::Registered(policy) => (policy.hold(), policy.phase() == Phase::Attached),
+        drop(row);
+        drop(table);
+        let hold = match state {
+            State::Legacy(hold) => hold,
+            State::Registered(policy) => match policy.phase() {
+                Phase::Attached => policy.hold(),
+                Phase::AwaitingBootstrap => {
+                    let history = crate::changelog_v3_roots::read_checkpoint_roots(&root)?
+                        .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+                    let attaching =
+                        Hold::new(id, Kind::FollowerAcknowledgement, lineage, acknowledged);
+                    return if registered_ack::permits_delta_switchover_attach(
+                        policy, attaching, history,
+                    ) {
+                        Ok(false)
+                    } else {
+                        Err(Refusal::InvalidPosition)
+                    };
+                }
+                Phase::Retired => return Err(Refusal::InvalidPosition),
+            },
         };
-        if hold.id() != id || hold.kind() != Kind::FollowerAcknowledgement {
-            return Err(Refusal::InvalidPosition);
-        }
-        if !hold.lineage().continues_into(lineage) {
-            return Err(
-                if hold.lineage().database_id() == lineage.database_id()
-                    && hold.lineage().history_incarnation() == lineage.history_incarnation()
-                {
-                    Refusal::StaleEpoch
-                } else {
-                    Refusal::ForeignLineage
-                },
-            );
-        }
-        if !active {
-            // A registration not yet attached: only its acknowledgement can
-            // tell (a delta switchover attach is one), so it decides.
-            return Ok(false);
-        }
-        if acknowledged.sequence() < hold.fence().sequence() {
+        if hold.id() != id
+            || hold.kind() != Kind::FollowerAcknowledgement
+            || !hold.lineage().continues_into(lineage)
+            || acknowledged.sequence() < hold.fence().sequence()
+        {
             return Err(Refusal::InvalidPosition);
         }
         Ok(true)
