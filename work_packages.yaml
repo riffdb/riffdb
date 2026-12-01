@@ -43500,6 +43500,7 @@ work_packages:
   - crates/riffdb-storage-redb/src/changelog_source_continuation_tests.rs
   - crates/riffdb-storage-redb/src/source_continuation.rs
   - crates/riffdb-storage-redb/src/source_continuation_tests.rs
+  - crates/riffdb-storage-redb/src/source_usage_architecture_tests.rs
   - crates/riffdb-storage-redb/src/store/source_reclamation_drain_tests.rs
   - tests/replication_follower.rs
   - tests/replication_follower/**
