@@ -20,7 +20,10 @@ use riffdb_commit::{
     AdministrationAuditExecutionError, CapabilityBootstrapTerminalPreparation,
     ControlPlaneExecutionAdmissionError, ControlPlaneExecutionErrorKind, CoordinatorLifecycleState,
 };
-use riffdb_errors::{AuthorizationDiagnosticCode, PublicError};
+use riffdb_errors::{
+    AuthorizationDiagnosticCode, PublicError, ValidationCode, ValidationIssue, ValidationIssues,
+    ValidationPath,
+};
 use riffdb_policy::{
     ApplicationExportAuthorizationRequestV1, ApplicationExportDecisionV1,
     ApplicationExportPolicyOperationV1, ApplicationReimportAuthorizationRequestV1,
@@ -1375,8 +1378,7 @@ impl RiffDbServiceInner {
             .await
         {
             lifecycle.fail_start();
-            self.note_audit_failure_with_cause(operation, failure.cause());
-            return Err(PublicError::storage_unavailable().into());
+            return Err(self.refuse_failed_start(operation, failure).into());
         }
         lifecycle.mark_durable_start();
         lifecycle
@@ -1505,8 +1507,7 @@ impl RiffDbServiceInner {
             .await
         {
             lifecycle.fail_start();
-            self.note_audit_failure_with_cause(operation, failure.cause());
-            return Err(PublicError::storage_unavailable().into());
+            return Err(self.refuse_failed_start(operation, failure).into());
         }
         lifecycle.mark_durable_start();
         lifecycle
@@ -1662,8 +1663,7 @@ impl RiffDbServiceInner {
             .await
         {
             lifecycle.fail_start();
-            self.note_audit_failure_with_cause(operation, failure.cause());
-            return Err(PublicError::storage_unavailable().into());
+            return Err(self.refuse_failed_start(operation, failure).into());
         }
         lifecycle.mark_durable_start();
         if lifecycle.confirm_start().is_err() {
@@ -1916,10 +1916,11 @@ impl RiffDbServiceInner {
                             lifecycle.fail_start();
                             return Err(PublicError::idempotency_key_reuse().into());
                         }
-                        (_, cause) => {
+                        // A start that is not replayable: a conflict is a
+                        // reused `request_id`, refused as validation.
+                        _ => {
                             lifecycle.fail_start();
-                            self.note_audit_failure_with_cause(operation, cause);
-                            return Err(PublicError::storage_unavailable().into());
+                            return Err(self.refuse_failed_start(operation, failure).into());
                         }
                     }
                 }
@@ -2006,17 +2007,24 @@ impl RiffDbServiceInner {
         } else {
             AuditAppendControl::Terminal
         };
-        self.append_audit(
-            context,
-            operation,
-            phase,
-            targets,
-            None,
-            ServiceAuditLinkV1::None,
-            control_mode,
-        )
-        .await
-        .map_err(|_| PublicError::storage_unavailable().into())
+        let result = self
+            .append_audit(
+                context,
+                operation,
+                phase,
+                targets,
+                None,
+                ServiceAuditLinkV1::None,
+                control_mode,
+            )
+            .await;
+        match result {
+            Ok(()) => Ok(()),
+            Err(failure) if phase == ServiceAuditPhaseV1::Started => {
+                Err(self.refuse_failed_start(operation, failure).into())
+            }
+            Err(_) => Err(PublicError::storage_unavailable().into()),
+        }
     }
 
     /// Appends the terminal row of a saga administration request whose
@@ -2356,6 +2364,30 @@ impl RiffDbServiceInner {
             });
     }
 
+    /// Maps the failed immediate `Started` append of a start that is neither
+    /// deferred nor replayed. A `RequestConflict` or `MatchingStart` means the
+    /// `request_id` already names a recorded audit lifecycle (another
+    /// request's, or this non-replayable request's own): nothing was written
+    /// and no retry under that `request_id` can succeed, so it is the
+    /// non-retryable reused-`request_id` refusal (`ADR-0374` decision 4,
+    /// `ADR-0391` decision 1). Any other failure stays retryable
+    /// `StorageUnavailable` and is reported to audit health.
+    pub(crate) fn refuse_failed_start(
+        &self,
+        operation: ServiceOperationV1,
+        failure: AuditAppendFailure,
+    ) -> PublicError {
+        match failure.cause() {
+            AuditFailureCause::RequestConflict | AuditFailureCause::MatchingStart => {
+                reused_request_id_refusal()
+            }
+            cause => {
+                self.note_audit_failure_with_cause(operation, cause);
+                PublicError::storage_unavailable()
+            }
+        }
+    }
+
     pub(crate) fn note_audit_failure(&self, operation: ServiceOperationV1) {
         self.note_audit_failure_with_cause(operation, AuditFailureCause::SubsystemUnavailable);
     }
@@ -2386,6 +2418,16 @@ impl RiffDbServiceInner {
             | AuditFailureCause::ProposalRefused => {}
         }
     }
+}
+
+/// The one refusal of a reused audit `request_id`: the non-retryable
+/// validation error with a single root `InvalidValue` issue (`ADR-0374`
+/// decision 4, `ADR-0391` decision 1).
+pub(crate) fn reused_request_id_refusal() -> PublicError {
+    PublicError::validation(ValidationIssues::one(ValidationIssue::new(
+        ValidationCode::InvalidValue,
+        ValidationPath::root(),
+    )))
 }
 
 pub(crate) fn terminal_audit_control(request: &RequestControl) -> RequestControl {

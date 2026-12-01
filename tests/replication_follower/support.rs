@@ -24,7 +24,7 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 // Debug daemon startup and populated recovery have a separate bounded watchdog.
 // This is a fixture budget, not a product latency guarantee.
 pub(super) const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
-const AUDIENCE: &str = "replication-process-test";
+pub(super) const AUDIENCE: &str = "replication-process-test";
 const ENVIRONMENT: &str = "replication-test";
 
 struct ReservedPort {

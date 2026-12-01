@@ -21,7 +21,12 @@ contain only schema-safe, redacted fields. Reusing an already-committed audit
 `request_id` for a distinct request fails only that offending command as a
 non-retryable `InvalidValue` validation error (`RequestConflict` internally)
 without failing innocent peers batched in the same commit group or stopping the
-commit coordinator.
+commit coordinator. The same refusal applies to every audited operation, such
+as a contract deploy, a capability change, or a replication administration
+call, whose `request_id` another request already recorded, and to an exact
+repeat of such a request: nothing is written, and the call succeeds only under
+a fresh `request_id`. An operation that replays an exact repeat answers it from
+its recorded outcome instead.
 
 A structurally invalid `riffdb.v1` request returns one fixed validation error.
 This covers a body that fails the server's strict wire decoding and a request

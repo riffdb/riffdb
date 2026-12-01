@@ -116,8 +116,7 @@ impl RiffDbServiceInner {
             .await
         {
             lifecycle.fail_start();
-            self.note_audit_failure_with_cause(operation, failure.cause());
-            return Err(PublicError::storage_unavailable().into());
+            return Err(self.refuse_failed_start(operation, failure).into());
         }
         lifecycle.mark_durable_start();
         lifecycle
