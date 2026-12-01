@@ -402,6 +402,30 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
     ),
     (
         "changelog_source_continuation_tests.rs",
+        // Reviewed for WP-1008 (ADR-0416 Amendment 1): the raw write commits a
+        // saga row with no mutation inventory, so unknown() moves the epoch.
+        "on_the_captured_immediate_path",
+        1,
+        &["4a58cd295930beeb5b27a7f351c3179ac70b55e149424abbcf9c25cbf5c278d6"],
+    ),
+    (
+        "changelog_source_continuation_tests.rs",
+        // Reviewed for WP-1008 (ADR-0416 Amendment 1): the raw write commits a
+        // saga row with no mutation inventory, so unknown() moves the epoch.
+        "on_the_journaled_maintenance_writer_and_its_checkpoint_materialization",
+        1,
+        &["c91b6483783253ce839c7c3fd753213c0098c2e609de0842c35737453dc09746"],
+    ),
+    (
+        "changelog_source_continuation_tests.rs",
+        // Reviewed for WP-1008 (ADR-0416 Amendment 1): the raw write commits a
+        // saga row with no mutation inventory, so unknown() moves the epoch.
+        "on_the_prepared_immediate_receipt",
+        1,
+        &["f33f36083af4cf9060bfdd8783f3657fae39b8d320efd66b99438675d9ffc474"],
+    ),
+    (
+        "changelog_source_continuation_tests.rs",
         "unclassified_publication_invalidates_a_proof_even_when_source_roots_are_equal",
         1,
         &["599455fcea772698699be4b3d04d0e16ecd74ab7235948e2453bb62f825d124c"],
@@ -560,6 +584,14 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         "prefix_refresh_discards_stale_structural_and_catalog_pages",
         1,
         &["420401714cfa924231e6cf7a00b0a450d99c21fe288351630668c4c9988df1b9"],
+    ),
+    (
+        "startup/native_source_continuation_tests.rs",
+        // Reviewed for WP-1008 (ADR-0416 Amendment 1): the raw write commits a
+        // saga row with no mutation inventory, so unknown() moves the epoch.
+        "an_independent_write_keeps_the_qualification_epoch_on_the_group_commit_journal",
+        1,
+        &["a384fc2e3db76a58b7b080c80ff027e61f93372b1bbfd69f26bf39b00ebdb843"],
     ),
     (
         "startup/offline_logical_proof_tests.rs",
