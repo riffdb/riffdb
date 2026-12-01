@@ -43549,6 +43549,23 @@ work_packages:
   - crates/riffdb-storage-redb/src/changelog_source_control_journaled.rs
   - crates/riffdb-storage-redb/src/store_changelog_source_control.rs
   - crates/riffdb-storage-redb/src/store/maintenance_writer.rs
+  - crates/riffdb-storage-redb/src/lib.rs
+  - crates/riffdb-storage-redb/src/store.rs
+  - crates/riffdb-storage-redb/src/store_journal_checkpoint.rs
+  - crates/riffdb-storage-redb/src/store_journal_checkpoint_tests.rs
+  - crates/riffdb-storage-redb/src/store_journal_runtime.rs
+  - crates/riffdb-storage-redb/src/store_graceful_close.rs
+  - crates/riffdb-storage-redb/src/store_graceful_close_tests.rs
+  - crates/riffdb-storage-redb/src/checkpoint_hold_advance.rs
+  - crates/riffdb-storage-redb/src/checkpoint_hold_advance_tests.rs
+  - crates/riffdb-storage-redb/src/changelog_registered_ack.rs
+  - crates/riffdb-storage-redb/src/changelog_v3_retained_validation.rs
+  - crates/riffdb-storage-redb/src/changelog_source_checkpoint_license.rs
+  - crates/riffdb-storage-redb/src/changelog_source_eligible_bytes.rs
+  - crates/riffdb-storage-redb/src/changelog_source_eligible_continuation.rs
+  - crates/riffdb-storage-redb/src/changelog_source_accounting.rs
+  - crates/riffdb-storage-redb/src/changelog_source_accounting_holds.rs
+  - crates/riffdb-storage-redb/src/source_continuation.rs
   - crates/riffdb-server/src/lifecycle_service.rs
   - crates/riffdb-server/src/replication_source.rs
   - crates/riffdb-server/src/replication_source_tests.rs
@@ -43564,6 +43581,8 @@ work_packages:
   - tests/replication_follower/**
   - tests/storage_recovery/online_migration_cutover_matrix.rs
   - tests/storage_recovery/follower_write_throughput.rs
+  - tests/storage_recovery/checkpoint_hold_advance.rs
+  - tests/storage_recovery/storage_recovery_matrix.rs
   - docs/operations/FOLLOWER-ADMINISTRATION.md
   - release/RELEASE_NOTES.md
   deliverables:
