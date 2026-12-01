@@ -129,6 +129,35 @@ async fn anchor_advance_refused_by_follower_state_leaves_the_store_byte_identica
     drop(owner);
 }
 
+// A `Fork` crossing takes only a canonical `Fork` anchor receipt whose
+// inheritance fact names this follower's lineage and tail (ADR-0410 decision
+// 2). Bytes that are no receipt, and a canonical receipt that is a lossless
+// switchover anchor rather than a `Fork` anchor, are refused from the
+// inspected follower store, which is left byte-identical.
+// req: AFC-003
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_crossing_refused_without_a_fork_anchor_leaves_the_store_byte_identical() {
+    let fixture = Fixture::new();
+    let fenced = fenced_primary(&fixture, Some(End::Stop), End::Stop).await;
+    let anchor = lossless_anchor(&fixture, &fenced);
+    let mut owner = follower_owner(&fixture);
+    let before = snapshot(fixture.root());
+    assert!(
+        owner
+            .advance_attached_follower_across_fork_anchor(&[0])
+            .is_err(),
+        "bytes that are no receipt cross nothing"
+    );
+    assert!(
+        owner
+            .advance_attached_follower_across_fork_anchor(&anchor.receipt)
+            .is_err(),
+        "a switchover anchor is not a Fork anchor"
+    );
+    assert_unchanged(&before, &snapshot(fixture.root()));
+    drop(owner);
+}
+
 // The same refused advance on a follower killed mid-stream. The store needs
 // engine repair before any engine can read it, and the refusal may perform
 // that repair and nothing else: the result is exactly the crashed bytes after

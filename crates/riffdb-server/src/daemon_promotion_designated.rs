@@ -126,7 +126,7 @@ pub(super) async fn run(
 /// Restarts this database's follower graph over its store after an attempt
 /// failed closed once it was taken offline, as a demotion starts one, and
 /// rebinds every ingress to it. Any failure is the caller's to fail closed.
-async fn restore_follower(
+pub(crate) async fn restore_follower(
     config: &ServerConfig,
     database: &DatabaseConfig,
     generation: &mut MultiDatabaseGraph,

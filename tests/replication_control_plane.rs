@@ -658,7 +658,7 @@ async fn three_daemons_form_a_control_group_over_verified_tls() {
     let replication = create_replication_capability(&mut control, &admin).await;
     workload::deploy(&mut control, &admin).await;
     let application = workload::authority_token_with_seed(&mut control, &admin, 40).await;
-    for (name, hold) in [("follower", [0x01; 16]), ("second", [0x02; 16])] {
+    for hold in [[0x01; 16], [0x02; 16]] {
         let registered = control
             .register_follower(
                 v1::RegisterFollowerRequest {
@@ -683,16 +683,18 @@ async fn three_daemons_form_a_control_group_over_verified_tls() {
             registered.result,
             Some(v1::register_follower_response::Result::Receipt(_))
         ));
-        fixture.configure_source_with_hold(
-            name,
-            lineage,
-            &replication,
-            &format!("https://127.0.0.1:{}", cluster(1)),
-            &hex(&hold),
-        );
     }
+    // No source is configured: each empty directory's first bootstrap names
+    // the designee and lineage a join file would (ADR-0414 Amendments 1 and
+    // 2), and the plane governs after it.
+    fixture.write_protected("replication.token", replication.as_bytes());
     drop(control);
     stop(&mut primary);
+    let first_bootstrap = format!(
+        "1:{}:{}",
+        hex(lineage.database_id().as_bytes()),
+        lineage.history_incarnation()
+    );
 
     // Every member is recorded at its cluster listener, each follower with
     // the hold it streams under (CPC-024).
@@ -752,6 +754,8 @@ async fn three_daemons_form_a_control_group_over_verified_tls() {
                 "RIFFDB_TEST_CONTROL_HOLD",
                 hex(&[u8::try_from(id - 1).unwrap(); 16]),
             )
+            .unwrap()
+            .env("RIFFDB_TEST_CONTROL_FIRST_BOOTSTRAP", &first_bootstrap)
             .unwrap(),
         )
         .unwrap()
@@ -1402,14 +1406,9 @@ async fn operational_health_counts_degraded_registrations_over_the_configured_vo
     let members = format!("{},{held}", record(1));
     let added = format!("{};voter:{},learner:{held}", hex(&CLUSTER), record(1));
     let node = |id: u64| &certificates.nodes[usize::try_from(id - 1).unwrap()];
-    // A member streams from the primary's cluster listener (CPC-024).
-    fixture.configure_source_with_hold(
-        "follower",
-        lineage,
-        &replication,
-        &format!("https://127.0.0.1:{}", cluster(1)),
-        &hex(&VOTER),
-    );
+    // A member streams from the designee's cluster listener (CPC-024),
+    // never from a configured source (ADR-0414 Amendment 1 decision 4).
+    fixture.remove_source("follower");
     // The replicated policy is the configured quorum of one: a configuration
     // that disagreed with it would refuse to start (annex 4.8).
     let mut seed = ChildProcessController::spawn(

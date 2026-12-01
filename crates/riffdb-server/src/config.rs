@@ -608,8 +608,15 @@ impl ServerConfig {
             return Err(ServerConfigError::ControlPlaneWithReplicationSource);
         }
         if databases.iter().any(|database| {
-            let sourced =
-                database.follower.is_some() || database.replication.control_plane.is_some();
+            // A fixture's control plane comes from its environment, not
+            // this document; its source is bound at start all the same.
+            #[cfg(feature = "test-fixtures")]
+            let fixture_plane = crate::control_plane_host::fixture::hosts(database.alias.as_str());
+            #[cfg(not(feature = "test-fixtures"))]
+            let fixture_plane = false;
+            let sourced = database.follower.is_some()
+                || database.replication.control_plane.is_some()
+                || fixture_plane;
             if mode == ServerMode::Follower {
                 !sourced
             } else {

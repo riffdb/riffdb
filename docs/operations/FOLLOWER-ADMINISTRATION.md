@@ -9,19 +9,12 @@ row policies, tenant restrictions and unmet approval requirements refuse these
 operations. They are not MCP tools.
 
 Registration and the replication stream are available before contract
-deployment, so a follower can bootstrap from a primary that awaits its first
-deployment. The primary checks its
-current database ID, history incarnation and leadership epoch. Followers refuse
-both operations with the typed follower-mode error.
-
-The replication stream itself is not yet available before the first contract
-deployment. In this release a primary serves `StreamChangelog` only once it is
-ready, and a primary that awaits its first deployment is not: it refuses the
-stream as unavailable, and a configured follower keeps retrying its bootstrap
-without becoming ready. Deploy the first contract on the primary before you
-start a follower. A pending change lets a primary that awaits its first
-deployment serve replication, so a follower can bootstrap before any contract
-is deployed.
+deployment: a primary that awaits its first deployment serves
+`StreamChangelog`, so a follower can bootstrap from it before any contract is
+deployed, and you do not need to deploy the first contract before you start a
+follower. The primary checks its current database ID, history incarnation and
+leadership epoch. Followers refuse both operations with the typed
+follower-mode error.
 
 ## Create the replication capability
 

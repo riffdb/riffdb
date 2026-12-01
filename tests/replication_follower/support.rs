@@ -341,6 +341,14 @@ hold_id = {hold_hex:?}
         fs::write(self.config(name), self.document(name) + &source).unwrap();
     }
 
+    /// Removes node `name`'s configured source: a control-plane member
+    /// follows the designee its plane applies, never a configured endpoint
+    /// (ADR-0414 Amendment 1 decision 4).
+    #[allow(dead_code, reason = "used by the control-plane suite only")]
+    pub(super) fn remove_source(&self, name: &str) {
+        fs::write(self.config(name), self.document(name)).unwrap();
+    }
+
     pub(super) fn start(&self, name: &str, mode: Option<&str>) -> ChildProcessController {
         self.start_with_env(name, mode, &[])
     }

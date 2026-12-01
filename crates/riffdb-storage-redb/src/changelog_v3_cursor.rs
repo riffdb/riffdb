@@ -1161,6 +1161,62 @@ pub(crate) fn open_admitted_v1(
     Ok(Box::new(cursor))
 }
 
+/// This history's `Fork` anchor for a receiver of the predecessor
+/// incarnation exactly at its predecessor tail `after` (ADR-0410 decision 2):
+/// `None` unless the history starts its own incarnation at a retained anchor
+/// at sequence 1 whose inheritance fact names `predecessor`'s database and
+/// incarnation and exactly `after`.
+pub(crate) fn fork_anchor(
+    access: &RedbReadAccess,
+    predecessor: ChangelogLineageV3,
+    after: ChangelogHistoryPointV3,
+) -> Result<Option<(ChangelogLineageV3, AuthoritativeTransactionV3)>, ChangelogCursorErrorV3> {
+    let history = history(access)?;
+    if predecessor.database_id() != history.lineage().database_id()
+        || predecessor.history_incarnation() >= history.lineage().history_incarnation()
+        || predecessor.catalog_digest() != history.lineage().catalog_digest()
+        || history.anchor().sequence().get() != 1
+        || history.minimum_resume() != history.anchor()
+    {
+        return Ok(None);
+    }
+    let anchor_seq = history.anchor().sequence();
+    let (root, sources) = match access {
+        RedbReadAccess::Current(root) | RedbReadAccess::Durable(root) => {
+            ((root).clone(), Vec::new())
+        }
+        RedbReadAccess::Composite(view) => (
+            view.checkpoint_root_shared(),
+            view.changelog_suffix().sources_from(anchor_seq)?,
+        ),
+    };
+    let probe = ReceiptCursor {
+        root,
+        history,
+        sources,
+        current: history.anchor(),
+        switchover_handoff: None,
+        emit_anchor_first: false,
+        failure: None,
+        _provider_metadata: None,
+    };
+    let receipt = probe.read_receipt(anchor_seq)?;
+    if receipt.attribution() != ChangelogAttributionV3::Promotion
+        || receipt.binding().predecessor.is_some()
+    {
+        return Ok(None);
+    }
+    let anchor = crate::promotion_cutover::fork_anchor(&receipt)?;
+    if anchor.predecessor.lineage().database_id() != predecessor.database_id()
+        || anchor.predecessor.lineage().history_incarnation() != predecessor.history_incarnation()
+        || anchor.predecessor.tail() != after
+        || anchor.point != history.anchor()
+    {
+        return Ok(None);
+    }
+    Ok(Some((history.lineage(), receipt)))
+}
+
 fn try_open_switchover_anchor(
     access: &RedbReadAccess,
     history: ChangelogHistoryStateV3,

@@ -407,6 +407,124 @@ impl RedbMaintenanceStorage {
         Ok(anchor.point)
     }
 
+    /// Crosses an attached follower into the incarnation a `Fork` anchor
+    /// starts, in place (ADR-0410 decision 2): the anchor must be the
+    /// canonical anchor of its promotion, and its inheritance fact must name
+    /// exactly this store's lineage and applied point as the predecessor
+    /// tail. One durable transaction applies the anchor's mutations and
+    /// installs the new lineage with the anchor as its tail and resume point.
+    /// Any other store is refused and left unchanged. Returns the new lineage.
+    pub fn advance_attached_follower_across_fork_anchor(
+        &mut self,
+        encoded_anchor_receipt: &[u8],
+    ) -> Result<ChangelogLineageV3, StorageError> {
+        self.verify_path_custody()?;
+        let receipt =
+            AuthoritativeTransactionV3::decode(encoded_anchor_receipt).map_err(|_| corrupt())?;
+        let anchor = crate::promotion_cutover::fork_anchor(&receipt)?;
+        let new_lineage = anchor.successor;
+        let (file, mut marker) = self.pin_admissible_store()?;
+        let inspection = self.inspect_pinned_store(&file)?;
+        let before = {
+            let read = inspection.begin_read()?;
+            if !crate::follower_lifecycle::is_attached(&read)? {
+                return Err(corrupt());
+            }
+            let before =
+                crate::changelog_v3_roots::read_checkpoint_roots_for_registry_completion(&read)?
+                    .ok_or_else(corrupt)?;
+            let predecessor = anchor.predecessor.lineage();
+            if before.lineage().database_id() != predecessor.database_id()
+                || before.lineage().history_incarnation() != predecessor.history_incarnation()
+                || before.lineage().catalog_digest() != new_lineage.catalog_digest()
+                || before.tail() != anchor.predecessor.tail()
+            {
+                return Err(corrupt());
+            }
+            let tables = table_inventory(&read)?;
+            let rewind = Rewind::default();
+            for mutation in receipt.mutations() {
+                if !tables.contains(mutation.namespace().table()) {
+                    return Err(corrupt());
+                }
+                rewind.check_predecessor(&read, mutation)?;
+            }
+            before
+        };
+
+        let database = inspection.into_writable(&file)?;
+        let mut transaction = database.begin_write().map_err(transaction_error)?;
+        transaction.set_two_phase_commit(true);
+        transaction
+            .set_durability(Durability::Immediate)
+            .map_err(|_| invariant())?;
+        // As the switchover advance: the maintenance lock excludes writers,
+        // and the inspected state is bound by its roots.
+        if crate::changelog_v3_roots::read_checkpoint_roots_for_write(&transaction)? != Some(before)
+        {
+            return Err(corrupt());
+        }
+        let after = ChangelogHistoryStateV3::new(
+            new_lineage,
+            anchor.point,
+            anchor.point,
+            anchor.point,
+            new_lineage.leadership_epoch(),
+        )
+        .map_err(|_| corrupt())?;
+        let tables = table_inventory(&transaction)?;
+        for mutation in receipt.mutations() {
+            if !tables.contains(mutation.namespace().table()) {
+                return Err(corrupt());
+            }
+            check_predecessor(&transaction, mutation)?;
+        }
+        let encoded_history = encode_changelog_history_state_v3(after).map_err(codec_error)?;
+        let allocator = encode_changelog_transaction_allocator_v3(after.expected_allocator())
+            .map_err(codec_error)?;
+        // The store keeps its instance identity (ADR-0398 decision 3).
+        let attached = encode_replication_follower_state_v3(
+            crate::follower_lifecycle::current_for_write(&transaction)?
+                .reattached(new_lineage, anchor.point, Some(anchor.point))
+                .map_err(|_| corrupt())?,
+        )
+        .map_err(codec_error)?;
+        let epoch =
+            encode_leadership_epoch_v1(new_lineage.leadership_epoch()).map_err(codec_error)?;
+        for mutation in receipt.mutations() {
+            apply_mutation(&transaction, mutation)?;
+        }
+        {
+            let mut meta = transaction.open_table(META).map_err(table_error)?;
+            for (meta_key, value) in [
+                (dest_key(N::ReplicationFollowerState)?, attached.as_bytes()),
+                (dest_key(N::LeadershipEpoch)?, epoch.as_bytes()),
+                (
+                    dest_key(N::ChangelogHistoryState)?,
+                    encoded_history.as_bytes(),
+                ),
+                (dest_key(N::NextChangelogTransaction)?, allocator.as_bytes()),
+            ] {
+                meta.insert(meta_key, value)
+                    .map_err(precommit_storage_error)?;
+            }
+        }
+        if crate::changelog_v3_roots::read_checkpoint_roots_for_write(&transaction)? != Some(after)
+        {
+            return Err(corrupt());
+        }
+        self.verify_path_custody()?;
+        self.require_pinned_store(&file)?;
+        super::super::path_guard::check_admissible_marker(&mut marker)?;
+        transaction.commit().map_err(commit_error)?;
+        crate::store::validate_follower_open(
+            &database,
+            &self.database_file,
+            &crate::media::RealJournalMedia,
+        )?;
+        Ok(new_lineage)
+    }
+
     /// How many demotions of the store at `path` in this process replayed its
     /// journal before deciding their refusals. Keyed by store so concurrent
     /// tests in one process do not observe each other. Test evidence only.

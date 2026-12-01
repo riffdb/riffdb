@@ -210,16 +210,17 @@ impl RedbOperationalPorts {
     /// is then applied as the stream's first acknowledgement (`ADR-0416`
     /// decision 2); during a cutover proposal hold rows do not advance, so
     /// that acknowledgement is this validation too (`ADR-0380` decision 8).
-    /// `true` only for the attached registered follower hold whose lineage
-    /// `lineage` is or continues past an epoch step (as the acknowledgement
-    /// it precedes is), at or past its stored fence. `false` only for a
+    /// `true` only for the attached registered follower hold that `lineage`
+    /// names under `registered_ack::names_registered_lineage` (the hold's
+    /// lineage, an earlier epoch of it, or a later one past epoch steps, as
+    /// for the acknowledgement it precedes), at or past its stored fence. `false` only for a
     /// registration awaiting bootstrap whose acknowledgement at `acknowledged`
     /// would be a delta switchover attach on the current history, checked
     /// read-only on the published history (checkpoint root plus journal
     /// suffix) as the acknowledgement is: that acknowledgement, applied on the
     /// stream, attaches it. Every other hold is an invalid position: an
     /// absent or retired hold, a registration no acknowledgement attaches, a
-    /// lineage the hold's does not continue, or a point behind an attached
+    /// lineage of another incarnation, or a point behind an attached
     /// hold's fence. The caller has already checked that `acknowledged` lies
     /// on the published history.
     pub fn validate_replication_follower_open_v3(
@@ -266,9 +267,11 @@ impl RedbOperationalPorts {
                 Phase::Retired => return Err(Refusal::InvalidPosition),
             },
         };
+        // The acknowledged lineage is the hold's, an earlier epoch of it, or
+        // a later one past epoch steps (ADR-0403 decision 6).
         if hold.id() != id
             || hold.kind() != Kind::FollowerAcknowledgement
-            || !hold.lineage().continues_into(lineage)
+            || !registered_ack::names_registered_lineage(hold.lineage(), lineage)
             || acknowledged.sequence() < hold.fence().sequence()
         {
             return Err(Refusal::InvalidPosition);
@@ -326,10 +329,13 @@ impl RedbOperationalPorts {
             State::Legacy(hold) => (hold, true),
             State::Registered(policy) => (policy.hold(), policy.phase() == Phase::Attached),
         };
+        // An acknowledgement on an earlier epoch of the hold's lineage is a
+        // point of this history the hold may already cover (ADR-0403
+        // decision 6).
         if !(active
             && hold.id() == id
             && hold.kind() == Kind::FollowerAcknowledgement
-            && hold.lineage().continues_into(lineage))
+            && registered_ack::names_registered_lineage(hold.lineage(), lineage))
         {
             return Ok(false);
         }

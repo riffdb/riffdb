@@ -128,16 +128,12 @@ impl Voters {
         stop(&mut peer);
         stop(&mut follower);
         stop(&mut primary);
-        // Under the plane each member streams from node 1's cluster listener
-        // under its member leaf (CPC-024).
-        for (id, hold) in [2, 3].into_iter().zip(HOLDS) {
-            fixture.configure_source_with_hold(
-                name(id),
-                lineage,
-                &replication,
-                &format!("https://127.0.0.1:{}", ports[0].port()),
-                &hex(&hold),
-            );
+        // Under the plane each member streams from the designee its plane
+        // applies, on that member's cluster listener under its own member
+        // leaf (CPC-024), never from a configured source (ADR-0414
+        // Amendment 1 decision 4).
+        for id in [2, 3] {
+            fixture.remove_source(name(id));
         }
         let database = hex(lineage.database_id().as_bytes());
         Self {
@@ -410,9 +406,10 @@ pub(super) async fn released_on(
 
 /// One write of `probe` on node `id`, admitted but never released: the
 /// designation's policy counts K follower acknowledgements at its epoch
-/// (ADR-0387 annex 4.8, ADR-0408 decision 4), and no survivor re-attaches to
-/// a designee before WP-984, so the answer is `OutcomeUnknown`. Retried
-/// while the node is unavailable; a release fails the test.
+/// (ADR-0387 annex 4.8, ADR-0408 decision 4), and a survivor held before it
+/// crosses the designee's anchor acknowledges nothing under the new epoch
+/// (ADR-0410 Amendment 2), so the answer is `OutcomeUnknown`. Retried while
+/// the node is unavailable; a release fails the test.
 pub(super) async fn unreleased_on(voters: &Voters, id: u64, probe: u8, deadline: Instant) {
     use riffdb_ticketdesk::*;
     let mut client = TicketDeskClient::new(
@@ -667,16 +664,26 @@ pub(super) fn assert_registered_at_anchor(
 /// ADR-0405's check: the primary is killed after a quorum-acknowledged
 /// write; the survivors designate by `Fork`, and the designee promotes and
 /// admits a write at the designated epoch with a new incarnation that reads
-/// the earlier one, without releasing it before a follower re-attaches
-/// (WP-984); its receipt holds both reports and RPO 0; an operator
+/// the earlier one; its receipt holds both reports and RPO 0; an operator
 /// `PromoteFollower` on the other survivor is refused before drain with the
-/// control-plane remedy and leaves that follower intact.
-// req: CPC-028, REP-005
+/// control-plane remedy and leaves that follower intact. The other survivor,
+/// at the anchor's predecessor tail, crosses the `Fork` anchor in place with
+/// no bootstrap and re-attaches (ADR-0410 decision 2, CPC-011). ADR-0410
+/// Amendment 2: while it is held before crossing, the retried write at the
+/// anchor is not released, since a member registered at the anchor has
+/// acknowledged nothing under the new epoch; once it crosses and
+/// acknowledges, the retry is released, as is a new write, and no
+/// quorum-acknowledged commit is lost from the re-attached node (CPC-007).
+// req: CPC-028, REP-005, CPC-007, CPC-011
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fork_designee_promotes_after_its_primary_dies() {
     let deadline = Instant::now() + 6 * GROUP_TIMEOUT;
     let mut voters = Voters::prepare(44).await;
-    voters.form(&[], deadline).await;
+    let held = voters.fixture.root().join("crossing.hold");
+    std::fs::write(&held, b"").unwrap();
+    let held_path = held.to_str().unwrap().to_owned();
+    let environment = [("RIFFDB_TEST_CROSSING_HOLD", held_path.as_str())];
+    voters.form(&environment, deadline).await;
     // The quorum-acknowledged write the designee must hold.
     let acknowledged = released_on(&voters, 1, 0x72, deadline).await;
     assert!(!acknowledged.replayed);
@@ -684,11 +691,16 @@ async fn a_fork_designee_promotes_after_its_primary_dies() {
 
     let (designee, _) = await_designee(&voters, None, deadline);
     let other = 5 - designee;
+    expect_line(
+        voters.node(other),
+        &format!("{OBSERVED}\tcrossing-held"),
+        deadline,
+    );
     // The earlier write's retry and a new write are admitted at the
     // designated epoch but not released: the designation's quorum:1 policy
     // needs a follower acknowledgement under the new epoch, and a member
     // registered at the anchor has acknowledged nothing (ADR-0410
-    // Amendment 2) until it re-attaches.
+    // Amendment 2) while it is held before crossing.
     unreleased_on(&voters, designee, 0x72, deadline).await;
     unreleased_on(&voters, designee, 0x73, deadline).await;
 
@@ -721,12 +733,27 @@ async fn a_fork_designee_promotes_after_its_primary_dies() {
         Some(riffdb_errors::OperatorRemedyCode::UseControlPlanePromotion)
     );
     drop(client);
+
+    // Released, the other survivor crosses the anchor in place and
+    // acknowledges under the new epoch: the retry is released as the
+    // original commit, and a new write is released.
+    std::fs::remove_file(&held).unwrap();
+    expect_line(
+        voters.node(other),
+        &format!("{OBSERVED}\tfork-crossed"),
+        deadline,
+    );
+    let retried = released_on(&voters, designee, 0x72, deadline).await;
+    assert!(retried.replayed, "the retry answers the original commit");
+    assert_eq!(retried.commit_sequence, acknowledged.commit_sequence);
+    let fresh = released_on(&voters, designee, 0x74, deadline).await;
+    assert!(!fresh.replayed);
     voters.stop(other);
     voters.stop(designee);
 
-    // The other survivor is still an attached follower at the old lineage:
-    // any attempt it audited was closed before drain, with no selection,
-    // and no promotion record exists.
+    // The other survivor promoted nothing: any attempt it audited was
+    // closed before drain, with no selection, and no promotion record
+    // exists.
     let owner = riffdb_storage_redb::RedbMaintenanceStorage::open_for_promotion_recovery(
         voters.fixture.database(name(other)),
         voters
@@ -749,24 +776,33 @@ async fn a_fork_designee_promotes_after_its_primary_dies() {
     }
     assert!(super::support::current_promotion(&owner).is_none());
     drop(owner);
-    // It opens, fully validated, as an attached follower of the old
-    // incarnation.
-    let follower = super::oracle::follower(&voters.fixture.database(name(other)))
-        .durable_history()
-        .unwrap()
-        .lineage();
-    assert_eq!(follower.database_id(), voters.lineage.database_id());
-    assert_eq!(
-        follower.history_incarnation(),
-        voters.lineage.history_incarnation(),
-        "an intact follower of the old incarnation"
-    );
 
     let lineage = assert_promoted_once(&voters, designee);
     // The unreleased write committed durably at the designated epoch, above
     // the acknowledged one the designee holds (RPO 0).
     assert!(lineage.leadership_epoch() > voters.lineage.leadership_epoch());
     assert!(application_head(&voters, designee) > acknowledged.commit_sequence);
+    // It opens, fully validated, as an attached follower of the designee's
+    // incarnation, holding every released commit (CPC-007).
+    let history = super::oracle::follower(&voters.fixture.database(name(other)))
+        .durable_history()
+        .unwrap();
+    let follower = history.lineage();
+    assert_eq!(follower.database_id(), voters.lineage.database_id());
+    assert_eq!(
+        follower.history_incarnation(),
+        lineage.history_incarnation(),
+        "the follower crossed into the designee's incarnation"
+    );
+    assert!(
+        history
+            .tail()
+            .frontier()
+            .application()
+            .map(|head| head.get())
+            >= fresh.commit_sequence,
+        "the re-attached follower holds every released commit"
+    );
 }
 
 /// ADR-0405 decision 6: a designee killed at `edge` of its promotion
@@ -794,9 +830,12 @@ async fn a_designee_killed_at(edge: &str) {
     voters.start(designee, &[]);
     let (completed, _) = await_designee(&voters, None, deadline);
     assert_eq!(completed, designee, "the same survivor completes");
-    // The retry is admitted but not released: no member has acknowledged
-    // it under the new epoch (ADR-0410 Amendment 2).
-    unreleased_on(&voters, designee, 0x74, deadline).await;
+    // The retry is released as the original commit once the other
+    // survivor crosses the anchor and acknowledges it under the new epoch
+    // (ADR-0410 decision 2 and Amendment 2).
+    let retried = released_on(&voters, designee, 0x74, deadline).await;
+    assert!(retried.replayed);
+    assert_eq!(retried.commit_sequence, acknowledged.commit_sequence);
     voters.stop(5 - designee);
     voters.stop(designee);
     assert_promoted_once(&voters, designee);
@@ -832,12 +871,14 @@ async fn a_designee_killed_after_its_cutover_commits_promotes_once() {
 /// survivors' frontier reports and whose store holds the quorum-acknowledged
 /// write (RPO 0 in its receipt). The deposed primary, restarted over its own
 /// store, releases nothing: every write it answers is refused, never a fresh
-/// commit, while the designee keeps admitting; it releases once a follower
-/// re-attaches, which is WP-984's. Before its first write the designee
+/// commit, while the designee keeps admitting; it releases once the
+/// surviving voter re-attaches, which it does without operator action, and
+/// that voter loses no quorum-acknowledged commit (CPC-007). Before its
+/// first write the designee
 /// registers every other member at its anchor under the control plane's
 /// service principal (ADR-0410 decision 4, CPC-012), and restarted it writes
 /// no registration again.
-// req: REP-005, REP-006, CPC-012
+// req: REP-005, REP-006, CPC-012, CPC-007
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_of_three_voters_designate_a_new_primary_after_the_primary_dies() {
     use riffdb_ticketdesk::*;
@@ -848,7 +889,12 @@ async fn two_of_three_voters_designate_a_new_primary_after_the_primary_dies() {
     assert!(!acknowledged.replayed);
     voters.kill(1);
     let (designee, _) = await_designee(&voters, None, deadline);
-    unreleased_on(&voters, designee, 0x72, deadline).await;
+    // CPC-007: the surviving voter re-attaches to the new primary without
+    // operator action, and the new primary releases the retried write as
+    // the original commit under quorum acknowledgement.
+    let retried = released_on(&voters, designee, 0x72, deadline).await;
+    assert!(retried.replayed, "the retry answers the original commit");
+    assert_eq!(retried.commit_sequence, acknowledged.commit_sequence);
 
     // The deposed primary restarts over its store at its old epoch.
     let deposed = voters.fixture.database(name(1));
@@ -895,8 +941,9 @@ async fn two_of_three_voters_designate_a_new_primary_after_the_primary_dies() {
         );
     }
     drop(deposed);
-    // The designee keeps admitting writes; release waits for WP-984.
-    unreleased_on(&voters, designee, 0x73, deadline).await;
+    // The designee keeps admitting and releasing writes.
+    let fresh = released_on(&voters, designee, 0x73, deadline).await;
+    assert!(!fresh.replayed);
     voters.stop(1);
     assert_eq!(
         deposed_head(),
@@ -927,10 +974,29 @@ async fn two_of_three_voters_designate_a_new_primary_after_the_primary_dies() {
         &format!("{OBSERVED}\tregistered\t"),
         deadline,
     );
-    unreleased_on(&voters, designee, 0x74, deadline).await;
+    let after_restart = released_on(&voters, designee, 0x74, deadline).await;
+    assert!(!after_restart.replayed);
     voters.stop(5 - designee);
     voters.stop(designee);
     let lineage = assert_promoted_once(&voters, designee);
+    // CPC-007: the re-attached voter is in the designee's incarnation and
+    // lost no quorum-acknowledged commit.
+    let history = super::oracle::follower(&voters.fixture.database(name(5 - designee)))
+        .durable_history()
+        .unwrap();
+    assert_eq!(
+        history.lineage().history_incarnation(),
+        lineage.history_incarnation()
+    );
+    assert!(
+        history
+            .tail()
+            .frontier()
+            .application()
+            .map(|head| head.get())
+            >= after_restart.commit_sequence,
+        "the re-attached voter holds every released commit"
+    );
     // CPC-012: before its first write the designee registered every other
     // member, the deposed primary among them, at its anchor, exactly once
     // across both designations.
@@ -1078,7 +1144,11 @@ async fn a_restored_designation_promoted_store_follows_the_role_state_rules() {
     voters.kill(1);
     let (designee, _) = await_designee(&voters, None, deadline);
     let other = 5 - designee;
-    unreleased_on(&voters, designee, 0x75, deadline).await;
+    assert!(
+        !released_on(&voters, designee, 0x75, deadline)
+            .await
+            .replayed
+    );
     let role_state = voters
         .fixture
         .data_directory(name(designee))

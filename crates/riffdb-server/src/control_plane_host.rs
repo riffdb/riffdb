@@ -1068,10 +1068,13 @@ pub(crate) fn bind_member_source(
         return Ok(());
     };
     let follower_mode = config.mode() == ServerMode::Follower;
-    let Some(database) = config.databases_mut().iter_mut().find(|database| {
-        database.alias().as_str() == settings.database
-            && database.replication().control_plane.is_some()
-    }) else {
+    // The plane's settings name its database, whether its configuration
+    // came from the document or, in a fixture, from the environment.
+    let Some(database) = config
+        .databases_mut()
+        .iter_mut()
+        .find(|database| database.alias().as_str() == settings.database)
+    else {
         return Ok(());
     };
     // An attached-follower role state (a demotion) already names the store's
@@ -1099,6 +1102,7 @@ pub(crate) fn bind_member_source(
     // What the local stores say: the follower store's lineage, and the
     // control store's record of this node's hold.
     let mut local_lineage = None;
+    let mut designated_primary = None;
     let mut own_hold = settings.own.registration_hold;
     if exists || bound.is_none() {
         let owner = riffdb_storage_redb::RedbMaintenanceStorage::acquire_for_startup_recovery(
@@ -1112,13 +1116,20 @@ pub(crate) fn bind_member_source(
                 .map_err(MemberSourceError::Store)?
             {
                 Some(history) => local_lineage = Some(history.lineage()),
-                // A primary store may hold writes outside the cluster.
-                None if bound.is_none() => {
-                    return Err(MemberSourceError::Config(
-                        ServerConfigError::ControlPlaneJoin(Refusal::JoinWithPrimaryStore),
-                    ));
+                // A primary store: one its designation promoted (ADR-0405
+                // decision 6) is this member's own; any other may hold
+                // writes outside the cluster.
+                None => {
+                    let receipts = owner
+                        .promotion_receipts()
+                        .map_err(MemberSourceError::Store)?;
+                    designated_primary = Some(
+                        receipts
+                            .receipts()
+                            .iter()
+                            .any(|receipt| receipt.request().is_designation()),
+                    );
                 }
-                None => {}
             }
         }
         match owner.open_control_store() {
@@ -1144,6 +1155,18 @@ pub(crate) fn bind_member_source(
                 if error.kind() == riffdb_storage_api::StorageErrorKind::InvariantViolation => {}
             Err(error) => return Err(MemberSourceError::Store(error)),
         }
+    }
+    // A designation's primary store starts as the primary it promoted, its
+    // recovery completing that promotion with no source (ADR-0405 decision
+    // 6), so it binds none.
+    match designated_primary {
+        Some(true) if bound.is_none() => return Ok(()),
+        Some(false) if bound.is_none() => {
+            return Err(MemberSourceError::Config(
+                ServerConfigError::ControlPlaneJoin(Refusal::JoinWithPrimaryStore),
+            ));
+        }
+        _ => {}
     }
     let (lineage, hold) = match bound {
         Some(bound) => bound,
@@ -1181,6 +1204,61 @@ pub(crate) fn bind_member_source(
     database.set_follower_override(Some(source));
     config.set_mode_override(ServerMode::Follower);
     Ok(())
+}
+
+/// The follower's `Fork` crossing (ADR-0410 decision 2): requested by its
+/// receiver when the designee refuses its lineage as foreign, taken by the
+/// next start of its follower generation, which asks the designee for the
+/// anchor at its tail before it reopens the store.
+static FORK_CROSSING: Mutex<ForkCrossing> = Mutex::new(ForkCrossing::Idle);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ForkCrossing {
+    Idle,
+    Requested,
+    /// The designee offered no anchor this store can cross in place; the
+    /// store needs a rebuild (ADR-0410 decision 3), so its receiver ends as
+    /// any foreign lineage does instead of restarting again.
+    Refused,
+}
+
+/// Requests a `Fork` crossing at the next start of the follower generation.
+/// False, and nothing is requested, once a crossing was refused.
+pub(crate) fn request_fork_crossing() -> bool {
+    let mut state = FORK_CROSSING.lock().unwrap_or_else(PoisonError::into_inner);
+    match *state {
+        ForkCrossing::Refused => false,
+        ForkCrossing::Idle | ForkCrossing::Requested => {
+            *state = ForkCrossing::Requested;
+            true
+        }
+    }
+}
+
+/// Whether a follower generation's receiver ended to cross a `Fork`.
+pub(crate) fn fork_crossing_requested() -> bool {
+    *FORK_CROSSING.lock().unwrap_or_else(PoisonError::into_inner) == ForkCrossing::Requested
+}
+
+/// Takes a requested crossing for the start that will attempt it.
+pub(crate) fn take_fork_crossing() -> bool {
+    let mut state = FORK_CROSSING.lock().unwrap_or_else(PoisonError::into_inner);
+    let requested = *state == ForkCrossing::Requested;
+    if requested {
+        *state = ForkCrossing::Idle;
+    }
+    requested
+}
+
+/// Records the taken crossing's outcome: installed (`Some(true)`), refused
+/// because the designee offered no anchor this store can cross
+/// (`Some(false)`), or not attempted because the designee could not be
+/// reached (`None`), which the next foreign-lineage refusal requests again.
+pub(crate) fn fork_crossing_done(crossed: Option<bool>) {
+    *FORK_CROSSING.lock().unwrap_or_else(PoisonError::into_inner) = match crossed {
+        Some(false) => ForkCrossing::Refused,
+        Some(true) | None => ForkCrossing::Idle,
+    };
 }
 
 /// Whether this node starts from its join file into an empty directory:
@@ -2262,7 +2340,28 @@ pub(crate) mod fixture {
             driver: Some(Driver { members, observe }),
             joins_from_file: false,
             join_refusal: None,
-            first_bootstrap: None,
+            first_bootstrap: match var("RIFFDB_TEST_CONTROL_FIRST_BOOTSTRAP") {
+                Some(text) => Some(first_bootstrap(&text)?),
+                None => None,
+            },
+        })
+    }
+
+    /// Parses `<designee node>:<database hex>:<incarnation>`: what a join
+    /// file names for an empty directory's first bootstrap (ADR-0414
+    /// Amendments 1 and 2), in place of a configured source.
+    fn first_bootstrap(text: &str) -> Option<super::FirstBootstrap> {
+        let mut parts = text.split(':');
+        let designee = parts.next()?.parse::<u64>().ok()?;
+        let database_id = hex(parts.next()?)?;
+        let history_incarnation = parts.next()?.parse::<u64>().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(super::FirstBootstrap {
+            designee: ControlNodeEntropyV1::from_bytes(designee.to_le_bytes()).node_id()?,
+            database_id,
+            history_incarnation,
         })
     }
 
@@ -2323,6 +2422,14 @@ pub(crate) mod fixture {
         settings(observe).is_some_and(super::install)
     }
 
+    /// Whether this fixture process's environment-installed control plane
+    /// hosts database `alias`.
+    pub(crate) fn hosts(alias: &str) -> bool {
+        super::SETTINGS
+            .get()
+            .is_some_and(|settings| settings.database == alias)
+    }
+
     static OBSERVE: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
 
     /// Writes one observation line, once the fixture's plane is configured.
@@ -2380,6 +2487,27 @@ pub(crate) mod fixture {
             tick.tick().await;
         }
         observe("stream-released");
+    }
+
+    /// The test's hold on a `Fork` crossing: while the file named by
+    /// `RIFFDB_TEST_CROSSING_HOLD` exists, a follower whose designee refused
+    /// its lineage as foreign keeps its generation, serving reads and
+    /// acknowledging nothing, before it ends it to cross. Reports `crossing-held` once, then
+    /// `crossing-released` on the file's removal; it gives up after two
+    /// minutes, so a lost release cannot hold a daemon forever.
+    pub(crate) async fn hold_fork_crossing() {
+        if !held("RIFFDB_TEST_CROSSING_HOLD") {
+            return;
+        }
+        observe("crossing-held");
+        let mut tick = tokio::time::interval(Duration::from_millis(10));
+        for _ in 0..12_000 {
+            if !held("RIFFDB_TEST_CROSSING_HOLD") {
+                break;
+            }
+            tick.tick().await;
+        }
+        observe("crossing-released");
     }
 
     /// The test's hold on a follower's read publication: while the file named

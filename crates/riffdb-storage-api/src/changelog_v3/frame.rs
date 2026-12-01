@@ -530,6 +530,19 @@ impl ChangelogFrameV3 {
         Some(u64::from_be_bytes(epoch))
     }
 
+    /// The header's history incarnation, read without validating the frame;
+    /// `None` when the bytes carry no V3 header. A receiver uses it only to
+    /// tell a frame of another incarnation from one it can apply; the full
+    /// decode still binds every field.
+    #[must_use]
+    pub fn peek_history_incarnation(bytes: &[u8]) -> Option<u64> {
+        if bytes.get(..8)? != MAGIC || bytes.get(8..10)? != 3_u16.to_be_bytes() {
+            return None;
+        }
+        let incarnation: [u8; 8] = bytes.get(26..34)?.try_into().ok()?;
+        Some(u64::from_be_bytes(incarnation))
+    }
+
     /// Validates checksums, exact ends, counts, identities and every receipt edge
     /// before yielding a frame. Allocation is bounded by actual input bytes.
     pub fn decode(bytes: &[u8]) -> Result<Self, ChangelogV3Error> {

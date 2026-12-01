@@ -17,6 +17,40 @@ pub(super) fn permits_delta_switchover_attach(prior: Policy, hold: Hold, history
             || prior.registered_at().precedes_or_equals(hold.fence()))
 }
 
+/// The one lineage rule for an acknowledgement or open naming a registered
+/// follower hold: the hold's own lineage, an earlier epoch of the same
+/// incarnation that the hold's lineage continues past epoch steps, or a later
+/// epoch that continues the hold's (ADR-0403 decision 6).
+pub(super) fn names_registered_lineage(
+    registered: riffdb_storage_api::ChangelogLineageV3,
+    acknowledged: riffdb_storage_api::ChangelogLineageV3,
+) -> bool {
+    registered.continues_into(acknowledged) || acknowledged.continues_into(registered)
+}
+
+/// `acknowledged` under the lineage of `registered` when it names the same
+/// hold under an earlier epoch of the same incarnation, which the registered
+/// lineage continues past epoch steps (ADR-0403 decision 6): a source accepts
+/// a point of its own published history on an ancestor lineage, and the hold
+/// keeps its registered lineage. Any other acknowledgement is unchanged.
+/// The caller must have checked that the point lies on the published history.
+pub(super) fn on_registered_lineage(registered: Hold, acknowledged: Hold) -> Hold {
+    if registered.id() == acknowledged.id()
+        && registered.kind() == acknowledged.kind()
+        && registered.lineage() != acknowledged.lineage()
+        && acknowledged.lineage().continues_into(registered.lineage())
+    {
+        Hold::new(
+            acknowledged.id(),
+            acknowledged.kind(),
+            registered.lineage(),
+            acknowledged.fence(),
+        )
+    } else {
+        acknowledged
+    }
+}
+
 pub(super) fn advance(prior: Policy, hold: Hold, history: History) -> Result<Policy, Error> {
     if permits_delta_switchover_attach(prior, hold, history) {
         return with_fence(prior, hold, history);
@@ -147,6 +181,43 @@ mod tests {
                 assert_eq!(advanced.expires_at(), original.expires_at());
             }
             assert!(advance(original, original.hold(), history).is_err());
+        }
+    }
+
+    // A source accepts an acknowledgement at a point of its history on an
+    // earlier epoch of the same incarnation, which the registered lineage
+    // continues past epoch steps, and keeps the registered lineage; any other
+    // lineage is left to the existing refusals (ADR-0403 decision 6).
+    // req: REP-006, CPC-011
+    #[test]
+    fn an_acknowledgement_on_an_ancestor_epoch_keeps_the_registered_lineage() {
+        let database =
+            DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [1; 10]).unwrap();
+        let lineage = |incarnation, epoch| {
+            Lineage::new_frozen_catalog_v1(
+                database,
+                incarnation,
+                LeadershipEpochV1::new(epoch).unwrap(),
+            )
+            .unwrap()
+        };
+        let id = ReplicationSourceHoldIdV1::new([1; 16]).unwrap();
+        let hold = |lineage, fence| Hold::new(id, Kind::FollowerAcknowledgement, lineage, fence);
+        let registered = hold(lineage(2, 4), point(3, 2));
+        let earlier = hold(lineage(2, 3), point(5, 4));
+        assert!(on_registered_lineage(registered, earlier) == hold(lineage(2, 4), point(5, 4)));
+        for unchanged in [
+            hold(lineage(2, 4), point(5, 4)),
+            hold(lineage(2, 5), point(5, 4)),
+            hold(lineage(1, 3), point(5, 4)),
+            Hold::new(
+                ReplicationSourceHoldIdV1::new([2; 16]).unwrap(),
+                Kind::FollowerAcknowledgement,
+                lineage(2, 3),
+                point(5, 4),
+            ),
+        ] {
+            assert!(on_registered_lineage(registered, unchanged) == unchanged);
         }
     }
 }

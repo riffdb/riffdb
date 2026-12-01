@@ -891,6 +891,25 @@ pub trait PublishedDurableSnapshot: Send + Sync {
         Err(crate::StorageError::new(crate::StorageErrorKind::IncompatibleFormat, None).into())
     }
 
+    /// The `Fork` anchor of this snapshot's history for a receiver of the
+    /// predecessor incarnation exactly at `after` (ADR-0410 decision 2): the
+    /// anchor is retained, is a `Promotion` that starts this incarnation, and
+    /// its inheritance fact names `predecessor`'s database and incarnation
+    /// with `after` as the predecessor tail. Returns this history's lineage
+    /// and the anchor receipt; `None` for any other receiver. The receiver
+    /// checks the fact again against its own applied point before it installs
+    /// the anchor. Legacy backends serve none.
+    fn fork_anchor_v3(
+        &self,
+        _predecessor: crate::ChangelogLineageV3,
+        _after: crate::ChangelogHistoryPointV3,
+    ) -> Result<
+        Option<(crate::ChangelogLineageV3, crate::AuthoritativeTransactionV3)>,
+        crate::ChangelogCursorErrorV3,
+    > {
+        Ok(None)
+    }
+
     /// Reads one exact row from the pinned published snapshot.
     fn read_value(
         &self,

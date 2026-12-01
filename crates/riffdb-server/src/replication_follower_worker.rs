@@ -156,6 +156,24 @@ async fn run(
                     receiver.report_source_refusal();
                 }
             }
+            // A designee in another incarnation refuses this follower's
+            // lineage as foreign, whatever its vote: the receiver ends so its generation
+            // restarts and crosses the designee's `Fork` anchor in place
+            // before it reopens (ADR-0410 decision 2).
+            Err(error)
+                if receiver.under_control_plane()
+                    && error
+                        == Failure::Source(
+                            riffdb_service::ReplicationStreamErrorV3::ForeignLineage,
+                        ) =>
+            {
+                // A test's hold before the generation ends to cross: the
+                // follower keeps serving reads and acknowledges nothing.
+                #[cfg(feature = "test-fixtures")]
+                crate::control_plane_host::fixture::hold_fork_crossing().await;
+                let _ = crate::control_plane_host::request_fork_crossing();
+                break Err(error);
+            }
             // Fenced by the control plane's vote: paused, not failed. The
             // store and its reads stay, so the member still reports its
             // durable frontier; it retries at the bounded backoff.
@@ -194,6 +212,10 @@ async fn run(
             retry = retry.saturating_mul(2).min(MAX_RETRY);
         }
     };
+    #[cfg(feature = "test-fixtures")]
+    if let Err(error) = outcome {
+        crate::control_plane_host::fixture::observe(&format!("follower-ended\t{error:?}"));
+    }
     let close = if receiver.owner.is_some() {
         receiver.close().await.map_err(storage)
     } else {

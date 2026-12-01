@@ -381,6 +381,11 @@ impl Barrier {
             }
             State::Registered(_) => return Err(Refusal::InvalidPosition),
         };
+        // A point on an earlier epoch of this incarnation, which the
+        // registered lineage continues past its epoch steps, is a point of
+        // this published history (`open_exact` checked it above): the hold
+        // keeps its registered lineage (ADR-0403 decision 6).
+        let hold = registered_ack::on_registered_lineage(prior, hold);
         if prior.id() != hold.id() || !prior.lineage().continues_into(hold.lineage()) {
             return Err(Refusal::InvalidPosition);
         }

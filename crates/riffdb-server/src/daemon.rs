@@ -2558,6 +2558,8 @@ async fn run_multi_database_server(
                             .get(database_index)
                             .is_some_and(|graph| graph.generation == generation)
                         {
+                            let crossing = graphs[database_index].follower.is_some()
+                                && crate::control_plane_host::fork_crossing_requested();
                             quarantine_multi_database_generation(
                                 database_index,
                                 &routes,
@@ -2566,6 +2568,61 @@ async fn run_multi_database_server(
                                 &mut graphs,
                             )
                             .await?;
+                            // A control-plane follower whose designee moved to
+                            // another incarnation restarts its generation,
+                            // which crosses the `Fork` anchor in place before
+                            // it reopens (ADR-0410 decision 2). A start that
+                            // fails leaves the generation quarantined.
+                            if crossing {
+                                let restarted = match config
+                                    .databases()
+                                    .iter()
+                                    .find(|db| db.alias() == &graphs[database_index].alias)
+                                    .cloned()
+                                {
+                                    Some(database) => promotion::designated::restore_follower(
+                                        &config,
+                                        &database,
+                                        &mut graphs[database_index],
+                                        &routes,
+                                        &hosted_mcp,
+                                        &hosted_http,
+                                    )
+                                    .await
+                                    .map_err(|error| error.kind()),
+                                    None => Err("no_database"),
+                                };
+                                #[cfg(feature = "test-fixtures")]
+                                crate::control_plane_host::fixture::observe(&format!(
+                                    "follower-restarted\t{restarted:?}"
+                                ));
+                                if restarted.is_ok()
+                                    && let Some(mut promo_rx) =
+                                        graphs[database_index].promotion_receiver.take()
+                                {
+                                    let sender = event_sender.clone();
+                                    monitors.push(tokio::spawn(async move {
+                                        while let Some(trigger) = promo_rx.recv().await {
+                                            if sender
+                                                .send(MultiDatabaseEvent::Promotion {
+                                                    database_index,
+                                                    trigger,
+                                                })
+                                                .await
+                                                .is_err()
+                                            {
+                                                return;
+                                            }
+                                        }
+                                    }));
+                                    monitors.push(spawn_multi_runtime_monitor(
+                                        database_index,
+                                        graphs[database_index].generation,
+                                        graphs[database_index].routing.clone(),
+                                        event_sender.clone(),
+                                    ));
+                                }
+                            }
                         }
                         continue;
                     }

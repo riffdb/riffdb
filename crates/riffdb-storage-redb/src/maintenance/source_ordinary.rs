@@ -88,6 +88,12 @@ pub trait SourceMaintenanceAccessV1:
         new_lineage: riffdb_storage_api::ChangelogLineageV3,
         encoded_promotion_anchor_receipt: &[u8],
     ) -> Result<riffdb_storage_api::ChangelogHistoryPointV3, StorageError>;
+    /// Crosses an attached follower into a `Fork` anchor's incarnation in
+    /// place (ADR-0410 decision 2).
+    fn advance_attached_follower_across_fork_anchor(
+        &mut self,
+        encoded_anchor_receipt: &[u8],
+    ) -> Result<riffdb_storage_api::ChangelogLineageV3, StorageError>;
     /// Delegates the existing checked ordinary operation without changing ownership.
     fn persist_promotion_receipt(
         &mut self,
@@ -261,6 +267,15 @@ impl SourceMaintenanceAccessV1 for RedbMaintenanceStorage {
             encoded_promotion_anchor_receipt,
         )
     }
+    fn advance_attached_follower_across_fork_anchor(
+        &mut self,
+        encoded_anchor_receipt: &[u8],
+    ) -> Result<riffdb_storage_api::ChangelogLineageV3, StorageError> {
+        RedbMaintenanceStorage::advance_attached_follower_across_fork_anchor(
+            self,
+            encoded_anchor_receipt,
+        )
+    }
     fn persist_promotion_receipt(
         &mut self,
         receipt: &riffdb_storage_api::ReplicationPromotionReceiptV1,
@@ -431,6 +446,13 @@ impl SourceMaintenanceAccessV1 for SourceOrdinaryMaintenanceV1<'_> {
             new_lineage,
             encoded_promotion_anchor_receipt,
         )
+    }
+    fn advance_attached_follower_across_fork_anchor(
+        &mut self,
+        encoded_anchor_receipt: &[u8],
+    ) -> Result<riffdb_storage_api::ChangelogLineageV3, StorageError> {
+        self.owner
+            .advance_attached_follower_across_fork_anchor(encoded_anchor_receipt)
     }
     fn persist_promotion_receipt(
         &mut self,

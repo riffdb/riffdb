@@ -5,11 +5,6 @@ one; see [Control-Plane Configuration](CONTROL-PLANE-CONFIGURATION.md).
 Without one, every `riffdb cluster` command answers
 `cluster_not_configured` and changes nothing.
 
-> **Release limit.** A follower that holds a store and must cross a `Fork`
-> designation is not yet re-attached across it automatically, so after a
-> failover a quorum policy may release no write until such a follower is
-> rebuilt.
-
 A control plane's voters, learners and replication policy change only
 through `riffdb cluster`. The commands call two administration RPCs,
 `AdminService/GetClusterStatus` and `AdminService/ChangeCluster`. Both need
@@ -180,9 +175,32 @@ Remove the member from the cluster first.
 > **Release limit.** Until every member is registered at the designated
 > epoch, the primary admits nothing at that epoch, so a registration that
 > cannot be written (the 4,096-entry hold limit, or a hold id an operator
-> already retired) keeps the primary closed. Followers re-attaching to a
-> new primary, and a rebuild of a follower behind its anchor, are not
-> available yet.
+> already retired) keeps the primary closed. A rebuild of a follower
+> behind its anchor is not available yet.
+
+## Re-attachment after a failover
+
+Every member and learner follows the primary its control plane designates;
+no follower names a source in its configuration. After a failover that
+starts a new history incarnation (a `Fork` designation), a follower whose
+store ends exactly where the new primary's history begins, which is the
+usual case for a follower that was caught up, crosses into the new
+incarnation in place: it asks the new primary for its first history entry,
+checks that entry names its own last applied position, installs it in one
+durable transaction, and resumes streaming. It needs no bootstrap and no
+operator step, and its event and query cursors of the old incarnation fail
+closed as they do on the new primary.
+
+Under quorum acknowledgement a write the new primary retries after the
+failover is released only once the policy's count of members acknowledge
+it under the new primary's epoch, which they do as soon as they re-attach;
+until then it answers `OutcomeUnknown`, like any unreleased write.
+
+> **Release limit.** A follower whose store ends anywhere else (behind the
+> new primary's first entry, or past it) is not re-attached yet: it stops
+> replicating and its database is taken offline until it is rebuilt from
+> the new primary, which is not available yet. Under a quorum policy with
+> too few re-attached members, writes are admitted but not released.
 
 ## Changing the policy
 

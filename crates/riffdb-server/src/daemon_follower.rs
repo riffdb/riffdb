@@ -343,7 +343,8 @@ pub(super) async fn connect(
     // and may be down while this node restarts: the peer then connects on
     // first use, so the local store reopens and the plane runs.
     let peer = if crate::control_plane_host::hosted() {
-        let endpoint = designee_or_configured(&source).ok_or(ReplicationFailure::Unavailable)?;
+        let endpoint = crate::control_plane_host::designee_endpoint()
+            .ok_or(ReplicationFailure::Unavailable)?;
         let channel = crate::control_plane_host::member_source_channel(&endpoint)
             .await
             .ok_or(ReplicationFailure::Unavailable)?;
@@ -359,16 +360,6 @@ pub(super) async fn connect(
     Ok(Arc::new(peer))
 }
 
-/// The member endpoint a control-plane node streams from now: a configured
-/// source's (the fixture environment's), else the designee its plane
-/// applied or its join file names.
-fn designee_or_configured(source: &FollowerSourceConfig) -> Option<String> {
-    match source.tls.as_ref() {
-        Some(tls) => Some(tls.endpoint().as_str().to_owned()),
-        None => crate::control_plane_host::designee_endpoint(),
-    }
-}
-
 /// The follower's source under a control plane (ADR-0387 decision 10,
 /// ADR-0414 decision 4(f)): each stream it opens resolves the member the
 /// plane designates at that moment, so a member or learner re-targets when
@@ -381,8 +372,11 @@ struct DesigneePeer {
 
 impl DesigneePeer {
     async fn peer(&self) -> Result<replication_peer::VerifiedReplicationPeer, ReplicationFailure> {
-        let endpoint =
-            designee_or_configured(&self.source).ok_or(ReplicationFailure::Unavailable)?;
+        // The member the plane designates now, or before any designation
+        // the one the join file names; never a configured endpoint
+        // (ADR-0414 Amendment 1 decision 4).
+        let endpoint = crate::control_plane_host::designee_endpoint()
+            .ok_or(ReplicationFailure::Unavailable)?;
         let channel = crate::control_plane_host::member_source_channel(&endpoint)
             .await
             .ok_or(ReplicationFailure::Unavailable)?;
@@ -429,7 +423,7 @@ impl ReplicationSourcePort for DesigneePeer {
 async fn follower_peer(
     source: FollowerSourceConfig,
 ) -> Result<Arc<dyn ReplicationSourcePort>, ReplicationFailure> {
-    if crate::control_plane_host::hosted() && source.tls.is_none() {
+    if crate::control_plane_host::hosted() {
         return Ok(Arc::new(DesigneePeer { source }));
     }
     Ok(connect(source).await?)
@@ -500,15 +494,33 @@ pub(super) async fn open_managed_with_maintenance(
     })
     .await
     .map_err(|_| ReplicationFailure::Unavailable)??;
+    let mut lineage = source.lineage;
+    if exists
+        && crate::control_plane_host::hosted()
+        && let Some(maint) = maintenance_storage
+    {
+        // A receiver refused as foreign by a designee in another incarnation
+        // asked for this start to cross its `Fork` anchor in place (ADR-0410
+        // decision 2) before the store reopens.
+        if crate::control_plane_host::take_fork_crossing() {
+            let outcome = try_cross_fork_anchor(maint, peer).await;
+            #[cfg(feature = "test-fixtures")]
+            crate::control_plane_host::fixture::observe(match outcome {
+                Ok(true) => "fork-crossed",
+                Ok(false) => "fork-crossing-refused",
+                Err(_) => "fork-crossing-unreachable",
+            });
+            crate::control_plane_host::fork_crossing_done(outcome.ok());
+        }
+        // Under a control plane the store's own lineage governs: it moves
+        // across a `Fork` without a configured source.
+        if let Some(local) = local_follower_history(maint).await? {
+            lineage = local.lineage();
+        }
+    }
     if exists {
         match jobs
-            .reopen_follower(
-                path.clone(),
-                inputs.clone(),
-                source.lineage,
-                source.hold,
-                None,
-            )
+            .reopen_follower(path.clone(), inputs.clone(), lineage, source.hold, None)
             .await
         {
             Ok(receiver) => return Ok(receiver),
@@ -580,6 +592,108 @@ pub(super) async fn open_managed_with_maintenance(
 }
 fn storage(error: StorageError) -> ReplicationFailure {
     ReplicationFailure::Source(riffdb_storage_api::ChangelogCursorErrorV3::from(error).into())
+}
+
+/// The attached follower history of the store, if it is one.
+async fn local_follower_history(
+    maintenance_storage: &crate::maintenance_adapter::SharedMaintenanceStorage,
+) -> Result<Option<riffdb_storage_api::ChangelogHistoryStateV3>, ReplicationFailure> {
+    let maint_read = maintenance_storage.clone();
+    tokio::task::spawn_blocking(move || {
+        let slot = maint_read.read().ok()?;
+        let owner = slot.ordinary_ref().ok()?;
+        owner.read_attached_follower_history_state().ok().flatten()
+    })
+    .await
+    .map_err(|_| ReplicationFailure::Unavailable)
+}
+
+/// Crosses the designee's `Fork` anchor in place from this store's applied
+/// point (ADR-0410 decision 2): a `Tail` open at the store's own lineage and
+/// tail, which the designee answers with its anchor alone only when the
+/// anchor's inheritance fact names exactly that point. The store checks the
+/// anchor and the fact again and installs the new lineage in one durable
+/// transaction. False when no anchor was offered or it was refused, with the
+/// store unchanged.
+async fn try_cross_fork_anchor(
+    maintenance_storage: &crate::maintenance_adapter::SharedMaintenanceStorage,
+    peer: &dyn ReplicationSourcePort,
+) -> Result<bool, ReplicationFailure> {
+    let Some(local) = local_follower_history(maintenance_storage).await? else {
+        return Ok(false);
+    };
+    let lineage = local.lineage();
+    let request = ReplicationRequest {
+        cutover_reports: Default::default(),
+        database_id: lineage.database_id(),
+        history_incarnation: lineage.history_incarnation(),
+        leadership_epoch: lineage.leadership_epoch().get(),
+        phase: ReplicationPhase::Tail,
+        after_sequence: local.tail().sequence().get(),
+        after_hash: local.tail().history_hash(),
+        after_frontier: local.tail().frontier(),
+        readable_format: ChangelogFrameV3::IDENTITY.to_owned(),
+        catalog_digest: lineage.catalog_digest(),
+        maximum_frame_bytes: MAX_CHANGELOG_FRAME_BYTES as u64,
+        maximum_transitions: MAX_STAGED_COMMANDS as u64,
+    };
+    // A designee that cannot be reached, or answers nothing, is retried at
+    // the next foreign-lineage refusal; only an answer that is no crossable
+    // anchor refuses the crossing.
+    let mut stream = peer.open(request).await.map_err(|error| match error {
+        ReplicationFailure::Source(riffdb_service::ReplicationStreamErrorV3::ForeignLineage) => {
+            ReplicationFailure::Source(riffdb_service::ReplicationStreamErrorV3::ForeignLineage)
+        }
+        _ => ReplicationFailure::Unavailable,
+    });
+    if matches!(
+        stream,
+        Err(ReplicationFailure::Source(
+            riffdb_service::ReplicationStreamErrorV3::ForeignLineage
+        ))
+    ) {
+        return Ok(false);
+    }
+    let first = tokio::time::timeout(
+        Duration::from_secs(10),
+        stream
+            .as_mut()
+            .map_err(|_| ReplicationFailure::Unavailable)?
+            .next_item(),
+    )
+    .await
+    .map_err(|_| ReplicationFailure::Unavailable)?
+    .map_err(|_| ReplicationFailure::Unavailable)?;
+    drop(stream);
+    let Some(riffdb_service::ReplicationItem::Frame(frame_bytes)) = first else {
+        return Ok(false);
+    };
+    let Ok(frame) = ChangelogFrameV3::decode(&frame_bytes) else {
+        return Ok(false);
+    };
+    let [anchor] = frame.receipts() else {
+        return Ok(false);
+    };
+    if anchor.attribution() != riffdb_storage_api::ChangelogAttributionV3::Promotion
+        || anchor.binding().predecessor.is_some()
+        || anchor.binding().history_incarnation == lineage.history_incarnation()
+    {
+        return Ok(false);
+    }
+    let Ok(encoded) = anchor.encode() else {
+        return Ok(false);
+    };
+    let maint_write = maintenance_storage.clone();
+    let crossed = tokio::task::spawn_blocking(move || {
+        let mut slot = maint_write.write().ok()?;
+        let mut owner = slot.ordinary_mut().ok()?;
+        owner
+            .advance_attached_follower_across_fork_anchor(&encoded)
+            .ok()
+    })
+    .await
+    .map_err(|_| ReplicationFailure::Unavailable)?;
+    Ok(crossed.is_some())
 }
 
 async fn try_repoint_follower_across_switchover(

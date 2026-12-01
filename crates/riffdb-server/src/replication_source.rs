@@ -893,7 +893,9 @@ impl ReplicationSourcePort for PublishedReplicationSource {
                 riffdb_service::ReplicationPhase::Follower { .. }
                     | riffdb_service::ReplicationPhase::Attach { .. }
             );
-            let (cursor, received_under) = bounded_read(Arc::clone(&permit), move || {
+            let tail = matches!(request.phase, riffdb_service::ReplicationPhase::Tail);
+            let anchor_pin = tail.then(|| pin.clone());
+            let opened = bounded_read(Arc::clone(&permit), move || {
                 let cursor = ChangelogFrameCursorV3::open(pin.as_ref(), handshake)?;
                 let received_under = if acknowledging {
                     Some(
@@ -907,8 +909,31 @@ impl ReplicationSourcePort for PublishedReplicationSource {
                 Ok::<_, riffdb_errors::ReplicationStreamErrorV3>((cursor, received_under))
             })
             .await
-            .map_err(|_| ReplicationFailure::Unavailable)?
-            .map_err(ReplicationFailure::Source)?;
+            .map_err(|_| ReplicationFailure::Unavailable)?;
+            let (cursor, received_under) = match (opened, anchor_pin) {
+                (Ok(opened), _) => opened,
+                // A `Tail` receiver of the predecessor incarnation exactly at
+                // the predecessor tail this history's `Fork` anchor inherits
+                // is sent that anchor alone, to cross in place (ADR-0410
+                // decision 2); any other foreign lineage stays refused.
+                (Err(riffdb_errors::ReplicationStreamErrorV3::ForeignLineage), Some(pin)) => {
+                    let anchor = bounded_read(Arc::clone(&permit), move || {
+                        pin.fork_anchor_v3(lineage, after)
+                    })
+                    .await
+                    .map_err(|_| ReplicationFailure::Unavailable)?
+                    .map_err(|error| {
+                        ReplicationFailure::Source(riffdb_errors::ReplicationStreamErrorV3::from(
+                            error,
+                        ))
+                    })?
+                    .ok_or(ReplicationFailure::Source(
+                        riffdb_errors::ReplicationStreamErrorV3::ForeignLineage,
+                    ))?;
+                    return fork_anchor_items(anchor, publications, expires, permit);
+                }
+                (Err(error), _) => return Err(ReplicationFailure::Source(error)),
+            };
             let mut acknowledged_hold = None;
             let mut opening = None;
             if let riffdb_service::ReplicationPhase::Follower { hold_id } = request.phase {
@@ -987,6 +1012,70 @@ impl ReplicationSourcePort for PublishedReplicationSource {
                 held_sent: false,
                 permit,
             }) as Box<dyn ReplicationItemSource>)
+        })
+    }
+}
+
+/// The one frame of a `Fork` anchor crossing: the anchor receipt alone, under
+/// this history's lineage. The stream ends after it; the receiver installs
+/// the anchor and reopens in the new incarnation.
+fn fork_anchor_items(
+    (lineage, receipt): (
+        riffdb_storage_api::ChangelogLineageV3,
+        riffdb_storage_api::AuthoritativeTransactionV3,
+    ),
+    publications: ReplicationPublishedSnapshots,
+    expires: tokio::time::Instant,
+    permit: Arc<OwnedSemaphorePermit>,
+) -> Result<Box<dyn ReplicationItemSource>, ReplicationFailure> {
+    let corrupt =
+        || ReplicationFailure::Source(riffdb_errors::ReplicationStreamErrorV3::CorruptHistory);
+    let binding = riffdb_storage_api::ChangelogFrameBindingV3::new(
+        lineage.database_id(),
+        lineage.history_incarnation(),
+        lineage.leadership_epoch().get(),
+        lineage.catalog_digest(),
+        [0; 32],
+    )
+    .map_err(|_| corrupt())?;
+    let frame = riffdb_storage_api::ChangelogFrameV3::new(binding, vec![receipt])
+        .and_then(|frame| frame.encode())
+        .map_err(|_| corrupt())?;
+    Ok(Box::new(ForkAnchorItems {
+        frame: Some(frame),
+        publications,
+        expires,
+        _permit: permit,
+    }))
+}
+
+struct ForkAnchorItems {
+    frame: Option<Vec<u8>>,
+    publications: ReplicationPublishedSnapshots,
+    expires: tokio::time::Instant,
+    _permit: Arc<OwnedSemaphorePermit>,
+}
+impl ReplicationItemSource for ForkAnchorItems {
+    fn take_acknowledgements(
+        &mut self,
+    ) -> Option<Box<dyn riffdb_service::ReplicationAcknowledgementSink>> {
+        // A `Tail` stream carries no acknowledgement half.
+        None
+    }
+
+    fn next_item(&mut self) -> ReplicationFuture<'_, Option<riffdb_service::ReplicationItem>> {
+        Box::pin(async move {
+            let Some(frame) = self.frame.take() else {
+                return Ok(None);
+            };
+            if tokio::time::Instant::now() >= self.expires {
+                return Err(ReplicationFailure::Unavailable);
+            }
+            self.publications
+                .latest()
+                .map_err(ReplicationFailure::Source)?
+                .ok_or(ReplicationFailure::Unavailable)?;
+            Ok(Some(riffdb_service::ReplicationItem::Frame(frame.into())))
         })
     }
 }

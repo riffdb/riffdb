@@ -405,6 +405,69 @@ pub(crate) fn receipt_with(
     .map_err(|_| corrupt())
 }
 
+/// A catalog V3 `Fork` anchor read from its bytes alone (ADR-0410 decision
+/// 2): the inheritance fact it writes names the predecessor history whose
+/// tail it continues, and the lineage it starts.
+pub(crate) struct ForkAnchor {
+    pub(crate) predecessor: ChangelogHistoryStateV3,
+    pub(crate) successor: riffdb_storage_api::ChangelogLineageV3,
+    pub(crate) point: ChangelogHistoryPointV3,
+}
+
+/// Checks that `receipt` is exactly the canonical anchor of a catalog V3
+/// promotion that minted an incarnation: a `Promotion` at sequence 1 with no
+/// predecessor, rebuilt byte for byte from the control record and the
+/// inheritance fact it carries (F-08, ADR-0326 decision 15), so no other
+/// mutation can ride on it.
+pub(crate) fn fork_anchor(
+    receipt: &AuthoritativeTransactionV3,
+) -> Result<ForkAnchor, StorageError> {
+    let binding = receipt.binding();
+    if receipt.attribution() != ChangelogAttributionV3::Promotion
+        || binding.predecessor.is_some()
+        || binding.sequence.get() != 1
+    {
+        return Err(corrupt());
+    }
+    let record = receipt
+        .mutations()
+        .iter()
+        .filter(|mutation| mutation.namespace() == N::Audit)
+        .find_map(|mutation| {
+            mutation
+                .value()
+                .and_then(|bytes| decode_promotion_administration(bytes).ok())
+                .map(|decoded| decoded.value().clone())
+        })
+        .ok_or_else(corrupt)?;
+    let sequence = record.inheritance_sequence().ok_or_else(corrupt)?;
+    let audit_put = |key: &[u8]| {
+        receipt
+            .mutations()
+            .iter()
+            .find(|mutation| mutation.namespace() == N::Audit && mutation.key() == key)
+            .and_then(Mutation::value)
+    };
+    let fact = audit_put(crate::keys::encode_audit_key(sequence).as_slice()).ok_or_else(corrupt)?;
+    if *receipt != receipt_with(&record, Some(fact))? {
+        return Err(corrupt());
+    }
+    let budget = riffdb_types::ProjectionSourceWorkingBudgetV1::new();
+    let decoded = decode_source_inheritance_admitted_v1(fact, &budget).map_err(|_| corrupt())?;
+    let parts = decoded.value().parts();
+    let selection = record.attempt().selection().ok_or_else(corrupt)?;
+    if selection.is_lossless_switchover()
+        || parts.successor_lineage != selection.published_lineage()
+    {
+        return Err(corrupt());
+    }
+    Ok(ForkAnchor {
+        predecessor: parts.predecessor_history,
+        successor: parts.successor_lineage,
+        point: ChangelogHistoryPointV3::from_receipt(receipt).map_err(|_| corrupt())?,
+    })
+}
+
 /// Checks that `encoded` is exactly the inheritance fact of `record`'s
 /// promotion anchor `binding` and returns the anchor mutations it carries.
 fn inheritance_mutations(

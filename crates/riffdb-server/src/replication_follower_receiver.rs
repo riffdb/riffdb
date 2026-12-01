@@ -557,6 +557,22 @@ impl FollowerReceiver {
                 let (returned, opened) = self.open_stream(owner, peer, stop).await?;
                 owner = returned;
                 match opened {
+                    // An accepted acknowledging open of a pending attachment
+                    // is that attachment: the source committed it before it
+                    // answered with the stream. It is confirmed now, not at
+                    // the stream's first frame or clean end, so an idle
+                    // source cannot leave it pending into a later epoch,
+                    // where the vote fence refuses every acknowledging open
+                    // and the follower could never receive the epoch step
+                    // that would lift its lineage (ADR-0403 decision 6).
+                    Opened::Stream(mut stream)
+                        if stream.claim_pending && self.attachment.is_some() =>
+                    {
+                        owner = retire_scratch(owner).await.map_err(storage)?;
+                        self.attachment = None;
+                        stream.claim_pending = false;
+                        *stream
+                    }
                     Opened::Stream(stream) => *stream,
                     Opened::Idle => {
                         self.owner = Some(owner);
@@ -736,6 +752,21 @@ impl FollowerReceiver {
             return Err(storage(corrupt()));
         }
         refuse_reserved_catalog(&bytes).map_err(storage)?;
+        // A control-plane designee in another incarnation answers this
+        // follower's position with its `Fork` anchor alone (ADR-0410
+        // decision 2): nothing of it is applied here. The stream ends as a
+        // foreign lineage, with the store kept, so the generation restarts
+        // and crosses the anchor in place before it reopens.
+        if self.under_control_plane()
+            && ChangelogFrameV3::peek_history_incarnation(&bytes)
+                .is_some_and(|incarnation| incarnation != self.lineage.history_incarnation())
+        {
+            self.owner = Some(owner);
+            publication_attempt.complete();
+            return Err(Failure::Source(
+                riffdb_service::ReplicationStreamErrorV3::ForeignLineage,
+            ));
+        }
         // ADR-0403 decision 6: the header carries the sender's epoch; a frame
         // below the persisted vote is never applied. The stream is dropped and
         // the durable writer kept, so reports still read the frontier. The

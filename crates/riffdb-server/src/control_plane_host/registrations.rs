@@ -5,11 +5,12 @@
 //! the store writes at the epoch of this node's own applied designation, it
 //! registers every other member's and learner's membership hold through the
 //! coordinator's control-plane registration intent, and only then records
-//! the epoch as registered, which opens admission at it. A `Fork` designee's
-//! first round places each hold at the store's anchor, attached; a hold
-//! registered later (a learner added under this primary, or one first seen
-//! after a `Continue`) is placed at the tail awaiting its bootstrap, as an
-//! operator registration places it. The registration is idempotent by hold
+//! the epoch as registered, which opens admission at it. The first round of a
+//! designee whose run of designations began with its own `Fork`, including a
+//! `Continue` of it after a restart, places each hold at the store's anchor,
+//! attached; a hold registered later (a learner added under this primary, or
+//! one first seen under a seed's or switchover target's `Continue`) is placed
+//! at the tail awaiting its bootstrap, as an operator registration places it. The registration is idempotent by hold
 //! id, so a repeated round writes nothing.
 //!
 //! The intent is built here and nowhere else: no request handler,
@@ -24,7 +25,7 @@ use riffdb_commit::{
     ControlAdmission, ControlPlaneExecutor, ControlRegistrationAuthority, ControlRegistrationIntent,
 };
 use riffdb_storage_api::control_store::{
-    ControlDesignationKindV1, ControlMembershipV1, ControlNodeIdV1,
+    ControlDesignationKindV1, ControlDesignationLinkV1, ControlMembershipV1, ControlNodeIdV1,
 };
 use riffdb_storage_api::{
     ControlRegistrationOutcomeV1, ControlRegistrationPlacementV1, FollowerHoldBudget,
@@ -51,6 +52,26 @@ pub(super) fn member_holds(
         .filter_map(|(_, record)| record.registration_hold)
         .filter_map(ReplicationSourceHoldIdV1::new)
         .collect()
+}
+
+/// Whether `me`'s current run of consecutive designations, the latest last
+/// in `chain`, began with a `Fork`: then this node minted the store's
+/// incarnation, and its anchor is that `Fork`'s promotion anchor. A run that
+/// began with a `Continue` (the seed's first designation or a switchover
+/// target) or that the bounded chain no longer shows from its start is not.
+pub(super) fn tenure_started_by_fork(
+    chain: &[ControlDesignationLinkV1],
+    me: ControlNodeIdV1,
+) -> bool {
+    for link in chain.iter().rev() {
+        if link.node_id != me {
+            return false;
+        }
+        if link.kind == ControlDesignationKindV1::Fork {
+            return true;
+        }
+    }
+    false
 }
 
 /// The running plane's authority over its own registrations.
@@ -180,9 +201,12 @@ async fn round(registrar: &Registrar) {
             .filter(|hold| !confirmed.holds.contains(hold))
             .collect::<Vec<_>>()
     };
-    // A `Fork` designee's first round holds every member at its anchor: each
-    // was a member of the history before it, which it resumes from there.
-    let placement = if first && designation.kind == ControlDesignationKindV1::Fork {
+    // The first round of a designee whose own `Fork` started this tenure
+    // holds every member at its anchor: each was a member of the history
+    // before it, which it resumes from there. That includes a `Continue` of
+    // the same designee after a restart that ended its `Fork` round early:
+    // an epoch step moves no anchor (ADR-0403 decision 10).
+    let placement = if first && tenure_started_by_fork(&applied.designation_chain, me) {
         ControlRegistrationPlacementV1::Anchor
     } else {
         ControlRegistrationPlacementV1::Bootstrap
@@ -240,4 +264,66 @@ async fn register(
         .submit_control_registration(ControlRegistrationIntent::new(hold, placement, budget))
         .ok()?;
     receipt.completion().await.ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tenure_started_by_fork;
+    use riffdb_storage_api::control_store::{
+        ControlAcknowledgementModeV1, ControlDesignationAnchorV1, ControlDesignationKindV1,
+        ControlDesignationLinkV1, ControlNodeIdV1, ControlReplicationPolicyV1,
+    };
+    use riffdb_types::LeadershipEpochV1;
+
+    fn link(node: u64, epoch: u64, kind: ControlDesignationKindV1) -> ControlDesignationLinkV1 {
+        ControlDesignationLinkV1 {
+            node_id: ControlNodeIdV1::new(node).unwrap(),
+            epoch: LeadershipEpochV1::new(epoch).unwrap(),
+            kind,
+            anchor: ControlDesignationAnchorV1 {
+                leadership_epoch: epoch,
+                transaction_sequence: 1,
+                history_incarnation: 1,
+                history_hash: [0; 32],
+            },
+            policy: ControlReplicationPolicyV1 {
+                mode: ControlAcknowledgementModeV1::Quorum,
+                acknowledgement_count: 1,
+                auto_failover: true,
+            },
+        }
+    }
+
+    // A designee restarted after its own `Fork` is continued by `Continue`:
+    // its first round still places every member at the anchor, which the
+    // epoch step did not move; a seed's or switchover target's run of
+    // `Continue` does not (ADR-0410 decision 4, ADR-0403 decision 10).
+    // req: CPC-012
+    #[test]
+    fn a_continued_fork_designee_still_places_members_at_its_anchor() {
+        use ControlDesignationKindV1::{Continue, Fork};
+        let me = ControlNodeIdV1::new(2).unwrap();
+        // The seed's first designation, then a `Fork` of this node, then
+        // its `Continue` after a restart.
+        let chain = [link(1, 2, Continue), link(2, 3, Fork), link(2, 4, Continue)];
+        assert!(tenure_started_by_fork(&chain, me));
+        assert!(tenure_started_by_fork(&chain[..2], me));
+        // The seed itself, and a switchover target continued after another
+        // node's tenure.
+        assert!(!tenure_started_by_fork(&[link(2, 2, Continue)], me));
+        assert!(!tenure_started_by_fork(
+            &[
+                link(1, 2, Continue),
+                link(2, 3, Continue),
+                link(2, 4, Continue)
+            ],
+            me
+        ));
+        // Another node's designation is latest: not this node's tenure.
+        assert!(!tenure_started_by_fork(
+            &[link(2, 3, Fork), link(1, 4, Fork)],
+            me
+        ));
+        assert!(!tenure_started_by_fork(&[], me));
+    }
 }
