@@ -37774,10 +37774,17 @@ work_packages:
         open's (ADR-0380 decision 2 says a report is renewed by every open; with the stream
         no longer reopened to acknowledge, a report would otherwise expire after 60 s and its
         position would fall outside the lag bound). An older point or another epoch changes
-        nothing. A follower whose reports change opens again (WP-959).
+        nothing. A follower whose reports change opens again (WP-959). The coordinator approved
+        this renewal (CutoverQuorum::renew) as a ruling on 2026-11-30.
       - A restarted primary with a Proposed receipt, or leftover intents, waits for its
         store's initial locator dependency before the start-up withdrawal commits. Only then
         does a refusal fail start-up.
+      - The Proposed seal's performed-fence set (Amendment 1) is the coordinator writer
+        thread's own bounded Vec (at most 16), not shared state. Only that thread judges the
+        seal. A seal change bumps an atomic generation before it stores the state, and the
+        writer clears the set when it sees a new generation, so no admitted fence carries into
+        a later seal. The reviewed actor surface is unchanged (no std::sync::Mutex);
+        coordinator_actor_uses_only_the_reviewed_current_thread_channel_surface passes.
     hazards:
       - Review findings, fixed RED then GREEN at this head. Mutant (c), a withdrawal after
         the gate releases, is killed by
@@ -37850,17 +37857,14 @@ work_packages:
         test is the discriminating proof.
       - replication_follower's
         retired_promotion::a_runtime_acknowledgement_rejoins_the_ledger_without_lowering_readiness
-        failed intermittently after the rebase (StorageUnavailable on the writer's replayed
-        acknowledgement, retired_promotion.rs line 719). 2 of 11 runs alone, against 0 of 6 on
-        main and 0 of 6 at the pre-rebase head. The path is a single promoted node with no
-        stream and no proposal; the cause is not found.
-      - Open defect from the review-fix round (eb8ba4347), unchanged by the rebase.
-        riffdb-commit's architecture test
-        coordinator_actor_uses_only_the_reviewed_current_thread_channel_surface fails because
-        SubmissionGate::performed_fences (the Amendment 1 fence tracking) is a
-        std::sync::Mutex inside the coordinator actor's reviewed source. Replacing the
-        primitive or widening the reviewed surface is a design decision left to the
-        maintainer.
+        fails intermittently, and the failure predates this package. Instrumented, the writer's
+        replayed acknowledgement finds the maintenance slot write still held by the backup the
+        test ran just before it. The test sees that backup's Succeeded receipt, which is
+        published before the online task releases the slot (ADR-0389 Amendment 2's window). The
+        acknowledgement uses try_write and answers StorageUnavailable, the documented retryable
+        refusal. The base commit 03e143045 fails the same way (5 of 20 module runs on four
+        threads); this branch failed 6 of 20, and 12 of 12 runs alone pass. Amendment 2's wait
+        covers starts only, so making the acknowledgement wait is outside this package.
       - Under two or more continuous writers in the test profile, the stage's catch-up did not
         converge, and the cutover deferred until writes eased. That is the designed behaviour,
         but the measurement does not cover a cutover under that load.
@@ -37882,6 +37886,11 @@ work_packages:
         migration, plus a control without one); the crate unit test is the proof today.
       - A hosted-HTTP denied-fence boundary test while Proposed (the standalone Denied row is
         written ahead and the attempt still activates); today only the gRPC path is driven.
+      - AcknowledgePromotionReceiptLoss sent just after an online backup's terminal receipt is
+        visible is refused StorageUnavailable until the task releases the slot. Either it takes
+        ADR-0389 Amendment 2's bounded wait for a finished holder, or the retired_promotion
+        test retries the documented retryable refusal. This is a design decision for the
+        maintainer.
   name: Service-layer write park gate and the primary cutover proposal
   tier: guarantee
   depends_on: [WP-953]
