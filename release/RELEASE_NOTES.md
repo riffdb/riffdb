@@ -465,6 +465,22 @@ are not part of the `v0.2.5` artifacts.
   acknowledgement on any other stream, or of a point the open's checks
   refuse, closes the stream with the typed refusal. A follower and primary
   must run the same release. See `docs/operations/FOLLOWER-ADMINISTRATION.md`.
+- **Quorum release counts follower acknowledgements in memory, and the hold
+  persists lazily (ADR-0413 Amendments 1 and 2).** The primary used to persist
+  a follower's hold on every acknowledgement, a control transaction that
+  under `Standard` also checkpointed the journal and appended a hold receipt.
+  With one follower attached, eight concurrent writers lost most of their
+  throughput. An acknowledgement is now counted in memory after read-only
+  checks. Quorum release counts only points this primary process received
+  under its current epoch, so after a restart, failover or `Fork` designation
+  a follower counts again only once it re-acknowledges.
+
+  The persisted hold that retention reads advances at most once a second.
+  Under `Standard` it is written inside a transaction that already writes
+  the journal into the database, or by the clean close, and appends no
+  receipt. Under `Hardened` it keeps its own Immediate control transaction
+  and hold receipt. No wire, configuration or API change. See
+  `docs/operations/FOLLOWER-ADMINISTRATION.md`.
 - **Followers make received frames durable in one transaction per batch
   (ADR-0415).** A follower used to spend two durable storage transactions on
   every frame it received, one to apply it and one to record its local

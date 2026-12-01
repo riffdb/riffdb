@@ -303,6 +303,32 @@ quorum is back.
   freeze an acknowledgement that cannot be validated read-only closes the
   stream `Unavailable`, as before.
 
+- **How the primary counts acknowledgements and persists holds:** The primary counts an acknowledgement
+  in memory once its read-only checks pass. The point must be on the
+  published history, for an attached registration, and not above the
+  follower's vote. Counting takes no writer turn, checkpoint or hold write.
+  Quorum release counts only points this primary process received under
+  its current leadership epoch. It never counts a persisted hold. After a
+  primary restart, a failover or a `Fork` designation, no follower counts
+  toward a release until it acknowledges again. Its stream's first
+  acknowledgement does that on reopen. Replication health and lag report
+  the in-memory point, falling back to the persisted hold.
+
+  The persisted hold, which retention and offline prune read, follows the
+  counted point lazily: at most once a second per follower, never above a
+  point the follower acknowledged, and never by a checkpoint of its own.
+  Under the default `Standard` commit profile the hold row is written
+  inside a transaction that already writes the journal into the database
+  (the background checkpoint, a barrier drain or a direct write's drain)
+  or by the final clean close. It appends no changelog receipt, so an
+  advance never wakes a follower. A store with no new writes therefore
+  leaves the hold where it is until a later write or a clean close carries
+  it. A crash before that point leaves the previous hold, which only
+  retains more history. Under `Hardened` the hold advances in its own
+  Immediate control transaction and appends one hold receipt, as before.
+  While an online-migration cutover proposal is open, no hold row advances.
+  The in-memory point keeps advancing.
+
 - **How long a stream lives:** The request deadline bounds only a stream's
   establishment. An established stream ends when it has been idle for 30
   seconds, at its lifetime (15 minutes, or the caller's `grpc-timeout` when
