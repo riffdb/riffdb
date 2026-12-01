@@ -481,6 +481,14 @@ are not part of the `v0.2.5` artifacts.
   receipt. Under `Hardened` it keeps its own Immediate control transaction
   and hold receipt. No wire, configuration or API change. See
   `docs/operations/FOLLOWER-ADMINISTRATION.md`.
+- **An online migration on a primary with a registered follower no longer
+  retries its cutover under `local` acknowledgement (ADR-0380).** Only a
+  `quorum` primary froze follower hold advances while a cutover proposal was
+  open. Under the default `local` mode a follower's acknowledgement could
+  commit a hold write after the proposal read its predecessor tail, which
+  withdrew the proposal as `superseded` and retried it, often several times.
+  Every primary that serves a registered follower now freezes hold advances
+  for the proposal, so it activates on its first attempt.
 - **Followers make received frames durable in one transaction per batch
   (ADR-0415).** A follower used to spend two durable storage transactions on
   every frame it received, one to apply it and one to record its local

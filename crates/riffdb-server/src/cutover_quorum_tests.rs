@@ -319,21 +319,21 @@ fn a_freeze_admits_no_acknowledgement_and_waits_for_those_admitted_before_it() {
         let mut context = std::task::Context::from_waker(std::task::Waker::noop());
         future.as_mut().poll(&mut context).is_ready()
     }
-    let quorum = table(1, any_registered(1));
-    let first = quorum
+    let rows = HoldRowGate::new();
+    let first = rows
         .admit_acknowledgement()
         .expect("admitted before any freeze");
-    let second = quorum
+    let second = rows
         .admit_acknowledgement()
         .expect("admitted before any freeze");
-    let freeze = quorum.begin_freeze();
-    assert!(quorum.frozen());
+    let freeze = rows.begin_freeze();
+    assert!(rows.frozen());
     assert!(
-        quorum.admit_acknowledgement().is_none(),
+        rows.admit_acknowledgement().is_none(),
         "no acknowledgement is admitted once the freeze began"
     );
     let mut drain: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + '_>> =
-        Box::pin(quorum.drain_acknowledgements());
+        Box::pin(rows.drain_acknowledgements());
     assert!(
         !poll(&mut drain),
         "two admitted acknowledgements are in flight"
@@ -347,9 +347,9 @@ fn a_freeze_admits_no_acknowledgement_and_waits_for_those_admitted_before_it() {
     assert!(poll(&mut drain), "every admitted acknowledgement finished");
     drop(drain);
     drop(freeze);
-    assert!(!quorum.frozen());
+    assert!(!rows.frozen());
     assert!(
-        quorum.admit_acknowledgement().is_some(),
+        rows.admit_acknowledgement().is_some(),
         "the freeze ended and acknowledgements are admitted again"
     );
 }

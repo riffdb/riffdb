@@ -243,14 +243,9 @@ pub(crate) struct CutoverQuorum {
     /// The next open's stamp.
     opens: std::sync::atomic::AtomicU64,
     proposal: Mutex<Option<ProposalBinding>>,
-    /// Open freezes: while above zero, follower opens advance no hold row.
-    /// Admission of an acknowledgement and the start of a freeze take this
-    /// lock, so no acknowledgement is admitted once a freeze has begun.
-    freezes: Mutex<usize>,
-    /// Acknowledgements admitted before a freeze that have not finished; a
-    /// freeze waits for them before `P` is read (`ADR-0380` decisions 5 and
-    /// 8).
-    acknowledgements: Arc<tokio::sync::watch::Sender<usize>>,
+    /// The hold-row freeze this primary's source shares (`ADR-0380`
+    /// decisions 5 and 8).
+    hold_rows: Arc<HoldRowGate>,
     changed: tokio::sync::watch::Sender<u64>,
     held: tokio::sync::watch::Sender<Option<CutoverAttemptV1>>,
     /// Streams watching for the held notice that have not ended yet; a
@@ -260,10 +255,6 @@ pub(crate) struct CutoverQuorum {
     /// composition, for the readiness lag fixture's health read (`ADR-0413`
     /// Amendment 1 decision 5).
     acknowledged_points: std::sync::OnceLock<Arc<crate::replication_source::AcknowledgedPoints>>,
-    /// The source's Standard-profile hold advance offers, bound once at
-    /// composition, which a freeze withdraws (`ADR-0413` Amendment 2
-    /// decision 2).
-    hold_advance_offers: std::sync::OnceLock<riffdb_storage_redb::RedbHoldAdvanceOffers>,
 }
 
 impl std::fmt::Debug for CutoverQuorum {
@@ -291,13 +282,11 @@ impl CutoverQuorum {
             members: Mutex::new(BTreeMap::new()),
             opens: std::sync::atomic::AtomicU64::new(0),
             proposal: Mutex::new(None),
-            freezes: Mutex::new(0),
-            acknowledgements: Arc::new(tokio::sync::watch::channel(0).0),
+            hold_rows: HoldRowGate::new(),
             changed: tokio::sync::watch::channel(0).0,
             held: tokio::sync::watch::channel(None).0,
             held_streams: Arc::new(tokio::sync::watch::channel(0).0),
             acknowledged_points: std::sync::OnceLock::new(),
-            hold_advance_offers: std::sync::OnceLock::new(),
         })
     }
 
@@ -552,34 +541,9 @@ impl CutoverQuorum {
         }
     }
 
-    /// Freezes hold rows from before `P` is read until the attempt ends
-    /// (`ADR-0380` decisions 5 and 8); the guard ends the freeze.
-    /// No acknowledgement is admitted once it returns; those admitted
-    /// before it are waited for by [`Self::drain_acknowledgements`].
-    ///
-    /// Under the Standard profile an untaken hold advance offer holds an
-    /// admission too; the freeze withdraws every one after it stops new
-    /// admissions, so the drain waits only for offers a carrying transaction
-    /// already took (`ADR-0413` Amendment 2 decision 2).
-    pub(crate) fn begin_freeze(self: &Arc<Self>) -> CutoverFreeze {
-        let mut freezes = self.freezes.lock().unwrap_or_else(PoisonError::into_inner);
-        *freezes = freezes.saturating_add(1);
-        drop(freezes);
-        let freeze = CutoverFreeze(Arc::clone(self));
-        if let Some(offers) = self.hold_advance_offers.get() {
-            // A poisoned slot lock withdraws nothing; the freeze's drain
-            // stays bounded by its budget.
-            let _ = offers.withdraw();
-        }
-        freeze
-    }
-
-    /// Binds the source's hold advance offers once, at composition.
-    pub(crate) fn bind_hold_advance_offers(
-        &self,
-        offers: riffdb_storage_redb::RedbHoldAdvanceOffers,
-    ) {
-        let _ = self.hold_advance_offers.set(offers);
+    /// The hold-row freeze this table's source shares.
+    pub(crate) fn hold_rows(&self) -> Arc<HoldRowGate> {
+        Arc::clone(&self.hold_rows)
     }
 
     /// Binds the source's counted points once, at composition.
@@ -596,34 +560,6 @@ impl CutoverQuorum {
         &self,
     ) -> Option<&Arc<crate::replication_source::AcknowledgedPoints>> {
         self.acknowledged_points.get()
-    }
-
-    /// Whether a proposal freeze is open.
-    pub(crate) fn frozen(&self) -> bool {
-        *self.freezes.lock().unwrap_or_else(PoisonError::into_inner) > 0
-    }
-
-    /// Admits a registered follower's open to advance its hold row, or
-    /// answers `None` while a freeze is open, when the open is validated
-    /// read-only instead. The admission lasts until the guard drops, after
-    /// the acknowledgement committed or failed.
-    pub(crate) fn admit_acknowledgement(&self) -> Option<AcknowledgementAdmission> {
-        let freezes = self.freezes.lock().unwrap_or_else(PoisonError::into_inner);
-        if *freezes > 0 {
-            return None;
-        }
-        self.acknowledgements
-            .send_modify(|admitted| *admitted = admitted.saturating_add(1));
-        drop(freezes);
-        Some(AcknowledgementAdmission(Arc::clone(&self.acknowledgements)))
-    }
-
-    /// Waits until every acknowledgement admitted before the freeze has
-    /// finished, so none commits after `P`. Each is bounded by its own
-    /// deadline; the caller bounds the wait.
-    pub(crate) async fn drain_acknowledgements(&self) {
-        let mut admitted = self.acknowledgements.subscribe();
-        let _ = admitted.wait_for(|admitted| *admitted == 0).await;
     }
 
     /// Publishes the attempt the primary is proposing, for the status counts.
@@ -719,14 +655,135 @@ impl Drop for HeldStreamGuard {
 /// on its next open (`ADR-0380` decision 10). Part of the swap budget.
 pub(crate) const HELD_NOTICE_DELIVERY_BUDGET: Duration = Duration::from_millis(250);
 
-/// An open proposal freeze; dropping it ends the freeze and the proposal's
-/// status counts.
+/// An open proposal freeze; dropping it ends the hold-row freeze and, on a
+/// quorum primary, the proposal's status counts.
 #[must_use = "the freeze ends when the guard drops"]
-pub(crate) struct CutoverFreeze(Arc<CutoverQuorum>);
+pub(crate) struct CutoverFreeze {
+    quorum: Option<Arc<CutoverQuorum>>,
+    _rows: HoldRowFreeze,
+}
+
+impl CutoverFreeze {
+    /// Freezes `rows` for a proposal; `quorum` is the primary's report
+    /// table, when it acknowledges by quorum.
+    pub(crate) fn begin(rows: &Arc<HoldRowGate>, quorum: Option<Arc<CutoverQuorum>>) -> Self {
+        Self {
+            quorum,
+            _rows: rows.begin_freeze(),
+        }
+    }
+}
 
 impl Drop for CutoverFreeze {
     fn drop(&mut self) {
-        self.0.set_proposal(None);
+        if let Some(quorum) = &self.quorum {
+            quorum.set_proposal(None);
+        }
+    }
+}
+
+/// The hold-row freeze of a primary whose source serves registered
+/// followers, whatever its acknowledgement mode (`ADR-0380` decisions 5 and
+/// 8): nothing commits while a cutover proposal is open, a follower's hold
+/// row included. Only the counting of reports is quorum-only
+/// ([`CutoverQuorum`]).
+pub(crate) struct HoldRowGate {
+    /// Open freezes: while above zero, follower opens advance no hold row.
+    /// Admission of an acknowledgement and the start of a freeze take this
+    /// lock, so no acknowledgement is admitted once a freeze has begun.
+    freezes: Mutex<usize>,
+    /// Acknowledgements admitted before a freeze that have not finished; a
+    /// freeze waits for them before `P` is read (`ADR-0380` decisions 5 and
+    /// 8).
+    acknowledgements: Arc<tokio::sync::watch::Sender<usize>>,
+    /// The source's Standard-profile hold advance offers, bound once at
+    /// composition, which a freeze withdraws (`ADR-0413` Amendment 2
+    /// decision 2).
+    hold_advance_offers: std::sync::OnceLock<riffdb_storage_redb::RedbHoldAdvanceOffers>,
+}
+
+impl std::fmt::Debug for HoldRowGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HoldRowGate")
+            .field("frozen", &self.frozen())
+            .finish_non_exhaustive()
+    }
+}
+
+impl HoldRowGate {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            freezes: Mutex::new(0),
+            acknowledgements: Arc::new(tokio::sync::watch::channel(0).0),
+            hold_advance_offers: std::sync::OnceLock::new(),
+        })
+    }
+
+    /// Freezes hold rows from before `P` is read until the attempt ends
+    /// (`ADR-0380` decisions 5 and 8); the guard ends the freeze.
+    /// No acknowledgement is admitted once it returns; those admitted
+    /// before it are waited for by [`Self::drain_acknowledgements`].
+    ///
+    /// Under the Standard profile an untaken hold advance offer holds an
+    /// admission too; the freeze withdraws every one after it stops new
+    /// admissions, so the drain waits only for offers a carrying transaction
+    /// already took (`ADR-0413` Amendment 2 decision 2). The withdrawal
+    /// recovers a poisoned slot lock, so no untaken offer outlives the
+    /// freeze's start.
+    pub(crate) fn begin_freeze(self: &Arc<Self>) -> HoldRowFreeze {
+        let mut freezes = self.freezes.lock().unwrap_or_else(PoisonError::into_inner);
+        *freezes = freezes.saturating_add(1);
+        drop(freezes);
+        let freeze = HoldRowFreeze(Arc::clone(self));
+        if let Some(offers) = self.hold_advance_offers.get() {
+            offers.withdraw();
+        }
+        freeze
+    }
+
+    /// Binds the source's hold advance offers once, at composition.
+    pub(crate) fn bind_hold_advance_offers(
+        &self,
+        offers: riffdb_storage_redb::RedbHoldAdvanceOffers,
+    ) {
+        let _ = self.hold_advance_offers.set(offers);
+    }
+
+    /// Whether a proposal freeze is open.
+    pub(crate) fn frozen(&self) -> bool {
+        *self.freezes.lock().unwrap_or_else(PoisonError::into_inner) > 0
+    }
+
+    /// Admits a registered follower's open to advance its hold row, or
+    /// answers `None` while a freeze is open, when the open is validated
+    /// read-only instead. The admission lasts until the guard drops, after
+    /// the acknowledgement committed or failed.
+    pub(crate) fn admit_acknowledgement(&self) -> Option<AcknowledgementAdmission> {
+        let freezes = self.freezes.lock().unwrap_or_else(PoisonError::into_inner);
+        if *freezes > 0 {
+            return None;
+        }
+        self.acknowledgements
+            .send_modify(|admitted| *admitted = admitted.saturating_add(1));
+        drop(freezes);
+        Some(AcknowledgementAdmission(Arc::clone(&self.acknowledgements)))
+    }
+
+    /// Waits until every acknowledgement admitted before the freeze has
+    /// finished, so none commits after `P`. Each is bounded by its own
+    /// deadline; the caller bounds the wait.
+    pub(crate) async fn drain_acknowledgements(&self) {
+        let mut admitted = self.acknowledgements.subscribe();
+        let _ = admitted.wait_for(|admitted| *admitted == 0).await;
+    }
+}
+
+/// An open hold-row freeze; dropping it ends the freeze.
+#[must_use = "the freeze ends when the guard drops"]
+pub(crate) struct HoldRowFreeze(Arc<HoldRowGate>);
+
+impl Drop for HoldRowFreeze {
+    fn drop(&mut self) {
         let mut freezes = self
             .0
             .freezes

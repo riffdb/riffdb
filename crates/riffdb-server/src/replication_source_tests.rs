@@ -371,6 +371,7 @@ async fn production_source_bootstrap_resumes_exact_pages_and_attaches_to_retaine
             request,
             publications: source.publications.clone(),
             cutover_quorum: None,
+            hold_rows: crate::cutover_quorum::HoldRowGate::new(),
             permit: Arc::new(
                 Arc::new(tokio::sync::Semaphore::new(1))
                     .try_acquire_owned()
@@ -416,6 +417,7 @@ async fn production_source_bootstrap_resumes_exact_pages_and_attaches_to_retaine
         request: open.clone(),
         publications: source.publications.clone(),
         cutover_quorum: None,
+        hold_rows: crate::cutover_quorum::HoldRowGate::new(),
         permit: Arc::new(Arc::clone(&source.capacity).try_acquire_owned().unwrap()),
         pending: None,
         opening: None,
@@ -456,7 +458,7 @@ async fn production_source_bootstrap_resumes_exact_pages_and_attaches_to_retaine
         Duration::from_secs(60),
         Box::new(crate::cutover_quorum::PendingControlPlaneCountingSets),
     );
-    let freeze = quorum.begin_freeze();
+    let freeze = quorum.hold_rows().begin_freeze();
     let half = |request: ReplicationRequest| PublishedAcknowledgements {
         jobs: source.bootstrap.clone(),
         hold,
@@ -464,6 +466,7 @@ async fn production_source_bootstrap_resumes_exact_pages_and_attaches_to_retaine
         request,
         publications: source.publications.clone(),
         cutover_quorum: Some(Arc::clone(&quorum)),
+        hold_rows: quorum.hold_rows(),
         permit: Arc::new(
             Arc::new(tokio::sync::Semaphore::new(1))
                 .try_acquire_owned()
@@ -499,7 +502,7 @@ async fn production_source_bootstrap_resumes_exact_pages_and_attaches_to_retaine
         "a frozen acknowledgement commits nothing"
     );
     assert!(
-        quorum.admit_acknowledgement().is_none(),
+        quorum.hold_rows().admit_acknowledgement().is_none(),
         "the freeze still admits no acknowledgement"
     );
     drop(freeze);
@@ -552,6 +555,7 @@ async fn production_source_bootstrap_resumes_exact_pages_and_attaches_to_retaine
         request: open.clone(),
         publications: source.publications.clone(),
         cutover_quorum: Some(Arc::clone(&quorum)),
+        hold_rows: quorum.hold_rows(),
         permit: Arc::new(
             Arc::new(tokio::sync::Semaphore::new(1))
                 .try_acquire_owned()
@@ -670,6 +674,11 @@ async fn production_source_bootstrap_resumes_exact_pages_and_attaches_to_retaine
             lineage: request_lineage(&open).unwrap(),
             request: open.clone(),
             publications: source.publications.clone(),
+            hold_rows: quorum
+                .as_ref()
+                .map_or_else(crate::cutover_quorum::HoldRowGate::new, |quorum| {
+                    quorum.hold_rows()
+                }),
             cutover_quorum: quorum,
             permit: Arc::new(
                 Arc::new(tokio::sync::Semaphore::new(1))
@@ -681,7 +690,7 @@ async fn production_source_bootstrap_resumes_exact_pages_and_attaches_to_retaine
             received_under: None,
             gate: None,
         };
-    let freeze = quorum.begin_freeze();
+    let freeze = quorum.hold_rows().begin_freeze();
     riffdb_service::ReplicationAcknowledgementSink::acknowledge(
         &mut half(Some(Arc::clone(&quorum))),
         written.tail(),
@@ -738,7 +747,7 @@ async fn production_source_bootstrap_resumes_exact_pages_and_attaches_to_retaine
                 lineage: request_lineage(&open).unwrap(),
                 point,
                 publications: source.publications.clone(),
-                cutover_quorum: None,
+                hold_rows: crate::cutover_quorum::HoldRowGate::new(),
             },
         );
     };
@@ -906,6 +915,20 @@ fn journal_audit(ports: &mut riffdb_storage_redb::RedbOperationalPorts, ordinal:
 /// leaves the hold row unchanged. After the proposal the next carrying commit
 /// persists the hold and appends no receipt.
 async fn a_carrying_commit_during_an_open_proposal_carries_no_hold_advance() {
+    carrying_commit_during_an_open_proposal(true).await;
+}
+
+#[tokio::test]
+// req: REP-006, MIG-023
+/// `ADR-0380` decisions 5 and 8 are unconditional: a primary at the default
+/// `local` acknowledgement, with no quorum table, freezes its hold rows for
+/// a proposal exactly as a quorum primary does. The source's own freeze
+/// holds the offer's admission and withdraws it.
+async fn a_local_acknowledgement_source_freezes_its_hold_rows_for_a_proposal() {
+    carrying_commit_during_an_open_proposal(false).await;
+}
+
+async fn carrying_commit_during_an_open_proposal(quorum_acknowledgement: bool) {
     let (_scope, path) = crate::real_storage_support::temporary_database_scope("proposal-carry");
     let key = ReadableDigestKey::v1(DigestKeyId::new(1).unwrap());
     let startup = crate::startup::open_redb_startup(
@@ -963,17 +986,26 @@ async fn a_carrying_commit_during_an_open_proposal_carries_no_hold_advance() {
     assert!(written.tail().sequence() > registered.sequence());
     let (publisher, publications) = ReplicationPublication::channel();
     publisher.observe_published_snapshot_v3(ports.published_changelog_snapshot_v3().unwrap());
-    let source = PublishedReplicationSource::new(publications, jobs);
-    let quorum = crate::cutover_quorum::CutoverQuorum::new(
-        crate::cutover_quorum::CutoverQuorumPolicy {
-            k: std::num::NonZeroU32::new(1).unwrap(),
-            quorum_ack_timeout: Duration::from_secs(5),
-            voters: None,
-        },
-        Duration::from_secs(60),
-        Box::new(crate::cutover_quorum::PendingControlPlaneCountingSets),
-    );
-    quorum.bind_hold_advance_offers(offers);
+    drop(offers);
+    // The source binds its offers to the freeze it shares: its own under
+    // `local` acknowledgement, the quorum table's under `quorum`.
+    let quorum = quorum_acknowledgement.then(|| {
+        crate::cutover_quorum::CutoverQuorum::new(
+            crate::cutover_quorum::CutoverQuorumPolicy {
+                k: std::num::NonZeroU32::new(1).unwrap(),
+                quorum_ack_timeout: Duration::from_secs(5),
+                voters: None,
+            },
+            Duration::from_secs(60),
+            Box::new(crate::cutover_quorum::PendingControlPlaneCountingSets),
+        )
+    });
+    let source =
+        PublishedReplicationSource::new(publications, jobs).with_cutover_quorum(quorum.clone());
+    let rows = source.hold_rows();
+    if let Some(quorum) = &quorum {
+        assert!(Arc::ptr_eq(&rows, &quorum.hold_rows()));
+    }
     let request = ReplicationRequest {
         cutover_reports: Default::default(),
         database_id: written.lineage().database_id(),
@@ -994,7 +1026,8 @@ async fn a_carrying_commit_during_an_open_proposal_carries_no_hold_advance() {
         lineage: request_lineage(&request).unwrap(),
         request: request.clone(),
         publications: source.publications.clone(),
-        cutover_quorum: Some(Arc::clone(&quorum)),
+        cutover_quorum: quorum.clone(),
+        hold_rows: Arc::clone(&rows),
         permit: Arc::new(
             Arc::new(tokio::sync::Semaphore::new(1))
                 .try_acquire_owned()
@@ -1005,8 +1038,7 @@ async fn a_carrying_commit_during_an_open_proposal_carries_no_hold_advance() {
         received_under: None,
         gate: None,
     };
-    let drained =
-        || futures_util::FutureExt::now_or_never(quorum.drain_acknowledgements()).is_some();
+    let drained = || futures_util::FutureExt::now_or_never(rows.drain_acknowledgements()).is_some();
     let carry = |ports: &riffdb_storage_redb::RedbOperationalPorts| {
         ports
             .shared_ports()
@@ -1027,7 +1059,7 @@ async fn a_carrying_commit_during_an_open_proposal_carries_no_hold_advance() {
 
     // The freeze withdraws the offer, so its drain completes; a carrying
     // commit during the proposal carries nothing.
-    let freeze = quorum.begin_freeze();
+    let freeze = rows.begin_freeze();
     assert!(drained(), "the freeze withdrew the untaken offer");
     riffdb_service::ReplicationAcknowledgementSink::acknowledge(&mut half(), written.tail())
         .await

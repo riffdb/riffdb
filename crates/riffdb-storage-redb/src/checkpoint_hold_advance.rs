@@ -135,23 +135,27 @@ impl HoldAdvanceOffers {
     }
 
     /// Withdraws every untaken offer, releasing its admission (the cutover
-    /// freeze, Amendment 2 decision 2).
-    pub(crate) fn withdraw(&self) -> Result<(), StorageError> {
+    /// freeze, Amendment 2 decision 2). A poisoned slot lock is recovered,
+    /// so no untaken offer, nor its admission, outlives the freeze's start.
+    /// The admissions drop after the lock is released.
+    pub(crate) fn withdraw(&self) {
         let withdrawn = self
-            .slots()?
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values_mut()
             .filter_map(|slot| slot.offer.take())
             .collect::<Vec<_>>();
         drop(withdrawn);
-        Ok(())
     }
 
-    /// Takes the offers due at `now` for one carrying transaction.
-    pub(crate) fn take_due(
-        &self,
-        now: std::time::Instant,
-    ) -> Result<CarriedHoldAdvances, StorageError> {
-        let mut slots = self.slots()?;
+    /// Takes the offers due at `now` for one carrying transaction. A
+    /// poisoned slot lock takes none: the carrying transaction commits
+    /// without an advance, and no new offer is made.
+    pub(crate) fn take_due(&self, now: std::time::Instant) -> CarriedHoldAdvances {
+        let Ok(mut slots) = self.slots() else {
+            return CarriedHoldAdvances::none();
+        };
         let taken = slots
             .iter_mut()
             .filter(|(_, slot)| {
@@ -165,11 +169,11 @@ impl HoldAdvanceOffers {
                 Some((*hold, slot.offer.take()?, prior))
             })
             .collect();
-        Ok(CarriedHoldAdvances {
+        CarriedHoldAdvances {
             taken,
             staged: Vec::new(),
             stale: Vec::new(),
-        })
+        }
     }
 
     /// Carrying commits that persisted an advance, and persisted advances.
@@ -353,9 +357,7 @@ impl SharedRedb {
         &self,
         transaction: &WriteTransaction,
     ) -> Result<CarriedHoldAdvances, StorageError> {
-        let mut carried = self
-            .hold_advance_offers
-            .take_due(std::time::Instant::now())?;
+        let mut carried = self.hold_advance_offers.take_due(std::time::Instant::now());
         carried.stage(self, transaction)?;
         Ok(carried)
     }

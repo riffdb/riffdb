@@ -268,8 +268,7 @@ fn an_idle_store_a_sealed_cutover_or_a_stale_offer_carries_nothing() {
     ports
         .replication_hold_advance_offers_v3()
         .unwrap()
-        .withdraw()
-        .unwrap();
+        .withdraw();
     barrier_drain(&ports);
     assert_eq!(
         persisted(&ports),
@@ -353,7 +352,7 @@ fn an_offer_holds_its_admission_until_withdrawn_or_its_carrying_commit_ends() {
     assert_eq!(alive(), 1);
     // The freeze withdraws every untaken offer and releases its admission;
     // an offer refused admission is not made.
-    offers.withdraw().unwrap();
+    offers.withdraw();
     assert_eq!(alive(), 0, "withdrawn");
     assert!(
         !offers
@@ -363,8 +362,7 @@ fn an_offer_holds_its_admission_until_withdrawn_or_its_carrying_commit_ends() {
     let none = ports
         .shared
         .hold_advance_offers
-        .take_due(std::time::Instant::now())
-        .unwrap();
+        .take_due(std::time::Instant::now());
     assert_eq!(none.taken.len(), 0);
 
     // A taken offer keeps its admission through a withdrawal until the
@@ -377,10 +375,9 @@ fn an_offer_holds_its_admission_until_withdrawn_or_its_carrying_commit_ends() {
     let taken = ports
         .shared
         .hold_advance_offers
-        .take_due(std::time::Instant::now())
-        .unwrap();
+        .take_due(std::time::Instant::now());
     assert_eq!(taken.taken.len(), 1);
-    offers.withdraw().unwrap();
+    offers.withdraw();
     assert_eq!(alive(), 1, "a taken offer is not withdrawn");
     drop(taken.committed_now(&ports.shared.hold_advance_offers));
     assert_eq!(alive(), 0, "released when its transaction ends");
@@ -393,8 +390,60 @@ fn an_offer_holds_its_admission_until_withdrawn_or_its_carrying_commit_ends() {
         ports
             .shared
             .hold_advance_offers
-            .take_due(std::time::Instant::now())
-            .unwrap(),
+            .take_due(std::time::Instant::now()),
     );
     assert_eq!(alive(), 0, "an aborted carrier releases it too");
+}
+
+// A panic under the slot lock poisons it. The cutover freeze's withdrawal
+// still releases every untaken offer's admission, so the freeze's drain is
+// not left waiting on it; a carrying commit then takes nothing and no new
+// offer is made (`ADR-0413` Amendment 2 decision 2).
+#[test]
+// req: REP-006
+fn a_poisoned_slot_lock_still_withdraws_every_untaken_offer() {
+    let (_scope, mut ports, _) = attached();
+    let admitted = Arc::new(AtomicU64::new(0));
+    let admit = || {
+        admitted.fetch_add(1, Ordering::AcqRel);
+        Some(Some(
+            Box::new(Admission(Arc::clone(&admitted))) as HoldAdvanceAdmission
+        ))
+    };
+    let alive = || admitted.load(Ordering::Acquire);
+    let before = persisted(&ports);
+    let history = journal(&mut ports, 0, 2);
+    let offers = ports.replication_hold_advance_offers_v3().unwrap();
+    assert!(
+        offers
+            .offer(id(), history.lineage(), history.tail(), admit)
+            .unwrap()
+    );
+    assert_eq!(alive(), 1);
+    let slots = &ports.shared.hold_advance_offers.slots;
+    std::thread::scope(|scope| {
+        let poisoner = scope.spawn(|| {
+            let _slots = slots.lock().unwrap();
+            panic!("poison the slot lock");
+        });
+        assert!(poisoner.join().is_err());
+    });
+    assert!(slots.is_poisoned());
+
+    offers.withdraw();
+    assert_eq!(alive(), 0, "the withdrawal released the admission");
+    assert!(
+        offers
+            .offer(id(), history.lineage(), history.tail(), admit)
+            .is_err(),
+        "no offer is made on a poisoned slot lock"
+    );
+    assert_eq!(alive(), 0);
+    let none = ports
+        .shared
+        .hold_advance_offers
+        .take_due(std::time::Instant::now());
+    assert_eq!(none.taken.len(), 0);
+    barrier_drain(&ports);
+    assert_eq!(persisted(&ports), before, "nothing was carried");
 }

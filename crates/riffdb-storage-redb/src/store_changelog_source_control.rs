@@ -117,9 +117,10 @@ impl RedbHoldAdvanceOffers {
     }
 
     /// Withdraws every untaken offer and releases its admission (the cutover
-    /// freeze, `ADR-0413` Amendment 2 decision 2).
-    pub fn withdraw(&self) -> Result<(), StorageError> {
-        self.0.hold_advance_offers.withdraw()
+    /// freeze, `ADR-0413` Amendment 2 decision 2), even after a panic
+    /// poisoned the slot lock.
+    pub fn withdraw(&self) {
+        self.0.hold_advance_offers.withdraw();
     }
 
     /// Carrying commits that persisted an advance, and persisted advances.

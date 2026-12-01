@@ -1194,6 +1194,194 @@ async fn real_daemon_gate_a_online_migration_and_attached_follower_cut_over_unde
     fixture.stop(&mut restarted_primary);
 }
 
+// ADR-0380 decision 5 is unconditional: nothing commits on the predecessor
+// while a cutover proposal is open, a registered follower's hold row
+// included (decision 8), whatever the commit acknowledgement mode. Under the
+// default `local` mode with a registered, attached follower acknowledging
+// every durable frame (ADR-0413) and writers committing throughout, the
+// first proposal is never superseded by a transaction after `P`: the
+// migration completes on its first attempt with no withdrawal. The Standard
+// arm is the production default; the Hardened arm persists the hold through
+// its own lazy acknowledgement transaction (ADR-0413 Amendment 1 decision 3),
+// which only the freeze's admission keeps from committing after `P`.
+// req: MIG-022, MIG-023, REP-006
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_local_acknowledgement_primary_with_an_attached_follower_cuts_over_on_its_first_proposal_under_continuous_writes()
+ {
+    local_acknowledgement_first_proposal("local-ack-first-proposal", false).await;
+}
+
+// As above, under the Hardened commit profile (`CoordinatorDurability::Sync`).
+// req: MIG-022, MIG-023, REP-006
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hardened_local_acknowledgement_primary_with_an_attached_follower_cuts_over_on_its_first_proposal()
+ {
+    local_acknowledgement_first_proposal("local-ack-first-proposal-hardened", true).await;
+}
+
+async fn local_acknowledgement_first_proposal(label: &str, hardened: bool) {
+    const SEEDED: u64 = 24;
+    const WRITERS: u64 = 3;
+    let fixture = ClusterFixture::new(label);
+    if hardened {
+        let document = fs::read_to_string(fixture.config("primary")).expect("read config");
+        assert!(document.starts_with("[server]\n"));
+        fs::write(
+            fixture.config("primary"),
+            document.replacen(
+                "[server]\n",
+                "[server]\nredb_commit_profile = \"hardened\"\n",
+                1,
+            ),
+        )
+        .expect("write config");
+    }
+    let mut boot = fixture.start("primary", None);
+    fixture.stop(&mut boot);
+    let (lineage, admin_meta) = fixture.seed_primary_bootstrap();
+
+    let v1_bundle = compile_contract_source(GATE_A_V1).expect("compile v1");
+    let v2_bundle = compile_contract_successor(GATE_A_V2, &v1_bundle).expect("compile v2");
+    let migration = compile_migration_source(GATE_A_MIGRATION, &v1_bundle, &v2_bundle)
+        .expect("compile migration");
+    let plan = ValidatedMigrationPlan::from_artifacts(
+        ValidatedContractBundle::from_compiler_bundle(v1_bundle.clone()).expect("v1"),
+        ValidatedContractBundle::from_compiler_bundle(v2_bundle.clone()).expect("v2"),
+        migration,
+    )
+    .expect("plan");
+
+    // The fixture's configuration names no acknowledgement mode: `local`.
+    let mut primary = fixture.start("primary", None);
+    let mut client = fixture.client("primary").await;
+    deploy_contract_source(&mut client, &admin_meta, GATE_A_V1).await;
+    let app_meta = create_union_capability(
+        &mut client,
+        &admin_meta,
+        GATE_A_LINEAGE,
+        &v1_bundle,
+        &v2_bundle,
+        0x61,
+    )
+    .await;
+    for id in 1..=SEEDED {
+        exec_save_row(&mut client, &app_meta, Some(1), id, (id * 3) as i64).await;
+    }
+    let token = fixture
+        .create_replication_capability(&mut client, &admin_meta)
+        .await;
+    let Some(v1::register_follower_response::Result::Receipt(_)) = client
+        .register_follower(
+            v1::RegisterFollowerRequest {
+                request_id: next_request_id(),
+                target: Some(v1::ReplicationFollowerTarget {
+                    database_id: lineage.database_id().as_bytes().to_vec(),
+                    history_incarnation: lineage.history_incarnation(),
+                    leadership_epoch: lineage.leadership_epoch().get(),
+                    hold_id: vec![1; 16],
+                }),
+                hold_budget_sequences: 1_000_000,
+                expires_at_application_sequence: None,
+            },
+            &admin_meta,
+        )
+        .await
+        .expect("register follower")
+        .result
+    else {
+        panic!("follower registration receipt");
+    };
+    fixture.configure_follower(lineage, &token);
+    let mut follower = fixture.start("follower", Some("follower"));
+    let mut follower_client = fixture.client("follower").await;
+    // A row written once the follower serves arrives over its attached
+    // stream, so the registered hold is attached and acknowledging.
+    wait_until_entity_present(&mut follower_client, &app_meta, 1, SEEDED, &[2]).await;
+    exec_save_row(
+        &mut client,
+        &app_meta,
+        Some(1),
+        SEEDED + 1,
+        ((SEEDED + 1) * 3) as i64,
+    )
+    .await;
+    wait_until_entity_present(&mut follower_client, &app_meta, 1, SEEDED + 1, &[2]).await;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut writers = Vec::new();
+    for writer in 0..WRITERS {
+        let stop = Arc::clone(&stop);
+        let meta = app_meta.clone();
+        let mut writer_client = fixture.client("primary").await;
+        writers.push(tokio::spawn(async move {
+            let mut next = 10_000 * (writer + 1);
+            let mut written = 0_u64;
+            while !stop.load(Ordering::Acquire) {
+                exec_save_row(
+                    &mut writer_client,
+                    &meta,
+                    Some(1),
+                    next,
+                    (next % 300) as i64,
+                )
+                .await;
+                next += 1;
+                written += 1;
+            }
+            written
+        }));
+    }
+
+    let operation = operation_id(0x62);
+    let accepted = client
+        .apply_contract_migration(
+            v1::ApplyContractMigrationRequest {
+                request_id: next_request_id(),
+                operation_id: operation.as_bytes().to_vec(),
+                candidate_bundle: v2_bundle.canonical_bytes().to_vec(),
+                migration_bundle: plan.canonical_migration_bundle().to_vec(),
+                confirmation: v1::ContractMigrationApplyConfirmation::AllowApplyContractMigration
+                    as i32,
+                confirmed_migration_hash: plan.migration_bundle_hash().as_bytes().to_vec(),
+                offline: false,
+            },
+            &app_meta,
+        )
+        .await
+        .expect("ApplyContractMigration accepted online");
+    assert_eq!(
+        accepted.disposition,
+        v1::ContractMigrationStartDisposition::Accepted as i32
+    );
+    let terminal = wait_for_migration_terminal(&mut client, &app_meta, operation).await;
+    stop.store(true, Ordering::Release);
+    let mut written = 0;
+    for writer in writers {
+        written += writer.await.expect("writers commit with zero errors");
+    }
+    assert!(written > 0, "the writers committed during the migration");
+    assert_eq!(
+        terminal.phase,
+        v1::ContractMigrationPhase::Succeeded as i32,
+        "{terminal:?}"
+    );
+    assert_eq!(
+        terminal.last_withdrawal,
+        v1::OnlineContractMigrationWithdrawal::Unspecified as i32,
+        "no proposal may be withdrawn, superseded by a commit after P least of all: {terminal:?}"
+    );
+    assert_eq!(
+        terminal.proposal_attempts, 1,
+        "the first proposal activates: {terminal:?}"
+    );
+    assert_eq!(active_contract_version(&mut client, &app_meta).await, 2);
+
+    drop(follower_client);
+    fixture.stop(&mut follower);
+    drop(client);
+    fixture.stop(&mut primary);
+}
+
 // req: MIG-015, MIG-022
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_daemon_gate_b_c_rekey_and_retire_fences_retired_predecessor_writes_while_preserving_outcomes()

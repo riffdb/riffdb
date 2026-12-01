@@ -170,7 +170,7 @@ struct PersistRequest {
     lineage: ChangelogLineageV3,
     point: ChangelogHistoryPointV3,
     publications: ReplicationPublishedSnapshots,
-    cutover_quorum: Option<Arc<crate::cutover_quorum::CutoverQuorum>>,
+    hold_rows: Arc<crate::cutover_quorum::HoldRowGate>,
 }
 
 #[derive(Default)]
@@ -345,7 +345,8 @@ impl HoldPersistence {
 /// path and without waiting. Under Standard the point is offered to the next
 /// transaction that already materializes the journal or closes the store
 /// (`ADR-0413` Amendment 2): the offer holds a cutover acknowledgement
-/// admission, so none is offered while a proposal is open. Under Hardened the
+/// admission, so none is offered while a proposal is open, whatever the
+/// acknowledgement mode (`ADR-0380` decisions 5 and 8). Under Hardened the
 /// lazy worker persists it (Amendment 1 decision 3).
 fn request_hold_advance(
     jobs: &Arc<BootstrapSourceJobs>,
@@ -353,16 +354,15 @@ fn request_hold_advance(
     lineage: ChangelogLineageV3,
     point: ChangelogHistoryPointV3,
     publications: &ReplicationPublishedSnapshots,
-    cutover_quorum: &Option<Arc<crate::cutover_quorum::CutoverQuorum>>,
+    hold_rows: &Arc<crate::cutover_quorum::HoldRowGate>,
 ) {
     if let Some(offers) = jobs.hold_advance_offers() {
         // A failed offer only leaves the hold behind; the next
         // acknowledgement offers again.
-        let _ = offers.offer(hold, lineage, point, || match cutover_quorum {
-            Some(quorum) => quorum
+        let _ = offers.offer(hold, lineage, point, || {
+            hold_rows
                 .admit_acknowledgement()
-                .map(|admission| Some(Box::new(admission) as Box<dyn Send + Sync>)),
-            None => Some(None),
+                .map(|admission| Some(Box::new(admission) as Box<dyn Send + Sync>))
         });
         return;
     }
@@ -373,7 +373,7 @@ fn request_hold_advance(
             lineage,
             point,
             publications: publications.clone(),
-            cutover_quorum: cutover_quorum.clone(),
+            hold_rows: Arc::clone(hold_rows),
         },
     );
 }
@@ -382,12 +382,8 @@ fn request_hold_advance(
 /// (`ADR-0380` decisions 5 and 8); a failure is dropped, and the next
 /// acknowledgement asks again.
 async fn persist(jobs: &Arc<BootstrapSourceJobs>, hold: HoldId, request: &PersistRequest) -> bool {
-    let admission = match &request.cutover_quorum {
-        Some(quorum) => match quorum.admit_acknowledgement() {
-            Some(admission) => Some(admission),
-            None => return false,
-        },
-        None => None,
+    let Some(admission) = request.hold_rows.admit_acknowledgement() else {
+        return false;
     };
     let _ = jobs
         .acknowledge_follower(
@@ -409,7 +405,7 @@ async fn persist(jobs: &Arc<BootstrapSourceJobs>, hold: HoldId, request: &Persis
 /// finished, and the freeze waits for it before `P` is read, so no hold row
 /// commits after `P`.
 async fn acknowledge_or_validate(
-    cutover_quorum: Option<&Arc<crate::cutover_quorum::CutoverQuorum>>,
+    hold_rows: &crate::cutover_quorum::HoldRowGate,
     jobs: &Arc<BootstrapSourceJobs>,
     id: riffdb_storage_api::ReplicationSourceHoldIdV1,
     lineage: ChangelogLineageV3,
@@ -417,11 +413,7 @@ async fn acknowledge_or_validate(
     publications: &ReplicationPublishedSnapshots,
     permit: &Arc<OwnedSemaphorePermit>,
 ) -> Result<(), ReplicationFailure> {
-    let admission = match cutover_quorum {
-        Some(quorum) => quorum.admit_acknowledgement().map(Some),
-        None => Some(None),
-    };
-    let Some(admission) = admission else {
+    let Some(admission) = hold_rows.admit_acknowledgement() else {
         // Only an attached hold validates under the freeze. Anything else is
         // retryable, as it was before the stream served the open first.
         let validated = bounded_read(
@@ -467,17 +459,36 @@ pub(crate) struct PublishedReplicationSource {
     /// acknowledgement outlives a cancelled open together with its admission.
     bootstrap: Arc<BootstrapSourceJobs>,
     cutover_quorum: Option<Arc<crate::cutover_quorum::CutoverQuorum>>,
+    /// The hold-row freeze of every acknowledgement mode (`ADR-0380`
+    /// decisions 5 and 8); a quorum primary's is its report table's.
+    hold_rows: Arc<crate::cutover_quorum::HoldRowGate>,
 }
 
 impl PublishedReplicationSource {
     /// Records the cutover reports of registered follower opens and sends
     /// the held notice on open streams (`ADR-0380` decisions 2, 8 and 10).
+    /// The source's hold rows then freeze with the table's proposals.
     pub(crate) fn with_cutover_quorum(
         mut self,
         cutover_quorum: Option<Arc<crate::cutover_quorum::CutoverQuorum>>,
     ) -> Self {
+        if let Some(quorum) = &cutover_quorum {
+            self.hold_rows = Self::bound_hold_rows(quorum.hold_rows(), &self.bootstrap);
+        }
         self.cutover_quorum = cutover_quorum;
         self
+    }
+
+    /// Binds the Standard profile's hold advance offers to `rows`, so its
+    /// freeze withdraws them (`ADR-0413` Amendment 2 decision 2).
+    fn bound_hold_rows(
+        rows: Arc<crate::cutover_quorum::HoldRowGate>,
+        bootstrap: &BootstrapSourceJobs,
+    ) -> Arc<crate::cutover_quorum::HoldRowGate> {
+        if let Some(offers) = bootstrap.hold_advance_offers() {
+            rows.bind_hold_advance_offers(offers.clone());
+        }
+        rows
     }
 
     pub(crate) fn with_coordinator(
@@ -492,11 +503,14 @@ impl PublishedReplicationSource {
         publications: ReplicationPublishedSnapshots,
         bootstrap: BootstrapSourceJobs,
     ) -> Self {
+        let hold_rows =
+            Self::bound_hold_rows(crate::cutover_quorum::HoldRowGate::new(), &bootstrap);
         Self {
             publications,
             bootstrap: Arc::new(bootstrap),
             capacity: Arc::new(Semaphore::new(MAX_STREAMS)),
             cutover_quorum: None,
+            hold_rows,
         }
     }
 
@@ -522,10 +536,10 @@ impl PublishedReplicationSource {
         Arc::clone(self.bootstrap.acknowledged_points())
     }
 
-    /// The Standard profile's hold advance offers a cutover freeze withdraws
-    /// (`ADR-0413` Amendment 2 decision 2).
-    pub(crate) fn hold_advance_offers(&self) -> Option<riffdb_storage_redb::RedbHoldAdvanceOffers> {
-        self.bootstrap.hold_advance_offers().cloned()
+    /// The hold-row freeze a cutover proposal takes, whatever the
+    /// acknowledgement mode (`ADR-0380` decisions 5 and 8).
+    pub(crate) fn hold_rows(&self) -> Arc<crate::cutover_quorum::HoldRowGate> {
+        Arc::clone(&self.hold_rows)
     }
 
     /// Persists every hold's unpersisted point at clean close (`ADR-0413`
@@ -749,6 +763,7 @@ impl ReplicationSourcePort for PublishedReplicationSource {
                 request: request.clone(),
                 publications: publications.clone(),
                 cutover_quorum: self.cutover_quorum.clone(),
+                hold_rows: Arc::clone(&self.hold_rows),
                 permit: Arc::clone(&permit),
                 pending: opening.as_ref().map(|opening| opening.point),
                 opening,
@@ -873,6 +888,7 @@ struct PublishedAcknowledgements {
     request: ReplicationRequest,
     publications: ReplicationPublishedSnapshots,
     cutover_quorum: Option<Arc<crate::cutover_quorum::CutoverQuorum>>,
+    hold_rows: Arc<crate::cutover_quorum::HoldRowGate>,
     permit: Arc<OwnedSemaphorePermit>,
     /// The open's point, until the transport takes it as the first pending
     /// acknowledgement.
@@ -910,6 +926,7 @@ impl riffdb_service::ReplicationAcknowledgementSink for PublishedAcknowledgement
         let permit = Arc::clone(&self.permit);
         let jobs = Arc::clone(&self.jobs);
         let cutover_quorum = self.cutover_quorum.clone();
+        let hold_rows = Arc::clone(&self.hold_rows);
         let opening = self.opening.take();
         let cached = self.received_under;
         #[cfg(test)]
@@ -955,9 +972,7 @@ impl riffdb_service::ReplicationAcknowledgementSink for PublishedAcknowledgement
             )
             .await
             .map_err(|_| ReplicationFailure::Unavailable)?;
-            let frozen = cutover_quorum
-                .as_ref()
-                .is_some_and(|quorum| quorum.frozen());
+            let frozen = hold_rows.frozen();
             match attached {
                 Ok(true) => {
                     if jobs
@@ -966,20 +981,13 @@ impl riffdb_service::ReplicationAcknowledgementSink for PublishedAcknowledgement
                     {
                         jobs.notify_counted_acknowledgement();
                     }
-                    request_hold_advance(
-                        &jobs,
-                        hold,
-                        lineage,
-                        point,
-                        &publications,
-                        &cutover_quorum,
-                    );
+                    request_hold_advance(&jobs, hold, lineage, point, &publications, &hold_rows);
                 }
                 // A registration this acknowledgement attaches: attaching is
                 // a registration write, applied as before; then it counts.
                 Ok(false) => {
                     acknowledge_or_validate(
-                        cutover_quorum.as_ref(),
+                        &hold_rows,
                         &jobs,
                         hold,
                         lineage,

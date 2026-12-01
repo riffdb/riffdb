@@ -326,8 +326,11 @@ quorum is back.
   it. A crash before that point leaves the previous hold, which only
   retains more history. Under `Hardened` the hold advances in its own
   Immediate control transaction and appends one hold receipt, as before.
-  While an online-migration cutover proposal is open, no hold row advances.
-  The in-memory point keeps advancing.
+  While an online-migration cutover proposal is open, no hold row advances,
+  whatever `commit_acknowledgement` is: under the default `local` mode as
+  under `quorum`, a primary serving a registered follower freezes hold
+  advances before it reads the proposal's predecessor tail, so no hold write
+  supersedes the proposal. The in-memory point keeps advancing.
 
 - **How long a stream lives:** The request deadline bounds only a stream's
   establishment. An established stream ends when it has been idle for 30

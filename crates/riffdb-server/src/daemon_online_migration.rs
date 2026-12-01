@@ -213,19 +213,22 @@ async fn withdraw_or_end_fenced(
 
 /// Freezes the hold rows for a proposal and waits for the follower
 /// acknowledgements admitted before the freeze, so none commits after `P`
-/// (`ADR-0380` decisions 5 and 8). Each acknowledgement is bounded by its own
-/// deadline, and the caller bounds the wait by the drain budget.
+/// (`ADR-0380` decisions 5 and 8). The freeze holds whenever the generation
+/// serves a replication source, whatever its acknowledgement mode; only the
+/// quorum's report table is a quorum primary's. Each acknowledgement is
+/// bounded by its own deadline, and the caller bounds the wait by the drain
+/// budget.
 async fn freeze_hold_rows(
-    quorum: Option<Arc<crate::cutover_quorum::CutoverQuorum>>,
+    graph: &crate::process_graph::RunningProductionGraph,
 ) -> Option<crate::cutover_quorum::CutoverFreeze> {
-    let quorum = quorum?;
-    let freeze = quorum.begin_freeze();
+    let rows = graph.hold_rows()?;
+    let freeze = crate::cutover_quorum::CutoverFreeze::begin(&rows, graph.cutover_quorum());
     #[cfg(feature = "test-fixtures")]
     crate::online_cutover_probe::observe(
         crate::online_cutover_probe::OnlineCutoverTestPoint::FreezeDrainingAcknowledgements,
         None,
     );
-    quorum.drain_acknowledgements().await;
+    rows.drain_acknowledgements().await;
     Some(freeze)
 }
 
@@ -600,7 +603,7 @@ pub(crate) async fn execute_single_db_online_cutover(
         holds.hold().await;
         audit_freeze = Some(audits.freeze());
         audits.drain_in_flight().await;
-        hold_row_freeze = freeze_hold_rows(graph.cutover_quorum()).await;
+        hold_row_freeze = freeze_hold_rows(&graph).await;
     })
     .await
     .is_err()
@@ -1083,7 +1086,7 @@ pub(crate) async fn execute_multi_db_online_cutover(
         holds.hold().await;
         audit_freeze = Some(audits.freeze());
         audits.drain_in_flight().await;
-        hold_row_freeze = freeze_hold_rows(live_graph.cutover_quorum()).await;
+        hold_row_freeze = freeze_hold_rows(live_graph).await;
     })
     .await
     .is_ok();

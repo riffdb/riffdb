@@ -856,14 +856,11 @@ impl ProductionGraphBuilder {
         if let (Some(quorum), Some(points)) = (&cutover_quorum, &acknowledged_points) {
             quorum.bind_acknowledged_points(Arc::clone(points));
         }
-        if let (Some(quorum), Some(offers)) = (
-            &cutover_quorum,
-            replication_source.as_ref().and_then(
-                crate::replication_source::PublishedReplicationSource::hold_advance_offers,
-            ),
-        ) {
-            quorum.bind_hold_advance_offers(offers);
-        }
+        // `ADR-0380` decisions 5 and 8: a proposal freezes the hold rows of
+        // every acknowledgement mode, not only a quorum primary's.
+        let hold_rows = replication_source
+            .as_ref()
+            .map(crate::replication_source::PublishedReplicationSource::hold_rows);
         let empty_projection_registry = ProjectionSchemaRegistry::new(Vec::new())
             .expect("the empty checked projection registry is valid");
         let projection_notifier = ProjectionNotifier::from_registry(&empty_projection_registry);
@@ -1530,6 +1527,7 @@ impl ProductionGraphBuilder {
             blocking: Some(blocking),
             quiesced_for_cutover: None,
             cutover_quorum,
+            hold_rows,
             proposal_audit,
             hold_flush,
         })
@@ -1627,6 +1625,10 @@ pub(crate) struct RunningProductionGraph {
     /// (`ADR-0380` decisions 1, 2 and 10); `None` when the cutover is held
     /// at once (local acknowledgement or no replication source).
     cutover_quorum: Option<Arc<crate::cutover_quorum::CutoverQuorum>>,
+    /// The hold-row freeze a proposal takes whenever this generation serves
+    /// a replication source, whatever its acknowledgement mode (`ADR-0380`
+    /// decisions 5 and 8); `None` without a replication source.
+    hold_rows: Option<Arc<crate::cutover_quorum::HoldRowGate>>,
     /// The write-ahead routing of stream audits while a proposal is open
     /// (`ADR-0380` decision 6).
     proposal_audit: crate::proposal_audit::ProposalAuditDiversion,
@@ -1794,6 +1796,12 @@ impl RunningProductionGraph {
     /// quorum-acknowledging primary (`ADR-0380`).
     pub(crate) fn cutover_quorum(&self) -> Option<Arc<crate::cutover_quorum::CutoverQuorum>> {
         self.cutover_quorum.clone()
+    }
+
+    /// The hold-row freeze, when this generation serves a replication
+    /// source (`ADR-0380` decisions 5 and 8).
+    pub(crate) fn hold_rows(&self) -> Option<Arc<crate::cutover_quorum::HoldRowGate>> {
+        self.hold_rows.clone()
     }
 
     /// The hold points of this generation's writers outside the cutover gate
