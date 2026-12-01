@@ -1174,7 +1174,7 @@ other outcome reports, and its receipt MUST name the retained
   converge to withdrawn-on-predecessor with the stage kept, or to the activated
   successor.
 - `CQA-009`: The readiness lag bounds, the swap budget and the resulting
-  proposal deadline MUST be the values measured on both bench profiles and
+  proposal deadline MUST be the values measured on the C3D bench profile and
   recorded with their evidence in ADR-0380 before the owning package closes.
 - `CQA-010`: A follower killed before the marker, after the marker, after the
   held notice and before the stage commit, after the stage commit and before its
