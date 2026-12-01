@@ -80,7 +80,8 @@ pub use replication::ReplicationResponseStream;
 #[path = "control_plane.rs"]
 mod control_plane;
 pub use control_plane::{
-    ControlPlaneRpcHandler, ControlPlaneServiceServer, VerifiedPeerCertificate,
+    ControlPlaneRpcHandler, ControlPlaneServiceServer, MemberStreamBinding, MemberStreamGuard,
+    VerifiedPeerCertificate,
 };
 #[cfg(feature = "client")]
 pub use control_plane::{ControlPlaneWireClient, ControlPlaneWireError};
@@ -759,6 +760,20 @@ pub struct GrpcApplication {
     inbound_permits: Arc<tokio::sync::Semaphore>,
     authentication_audience: Option<Audience>,
     replication_confidential: bool,
+    member_streams: MemberStreams,
+}
+
+/// Where this adapter serves replication streams under a control plane
+/// (ADR-0393 decisions 1 and 8).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MemberStreams {
+    /// No control plane is configured: every stream keeps its existing rules.
+    Unconfigured,
+    /// An application listener of a control-plane node: a stream naming a
+    /// member's hold is refused as not a member.
+    ApplicationListener,
+    /// The cluster listener: only a stream bound to a member is served.
+    ClusterListener,
 }
 
 impl GrpcApplication {
@@ -769,6 +784,26 @@ impl GrpcApplication {
     pub fn for_confidential_listener(&self) -> Self {
         let mut application = self.clone();
         application.replication_confidential = true;
+        application
+    }
+
+    /// Marks this adapter as serving a node with a configured control plane
+    /// (ADR-0393 decision 8): its application listeners refuse a stream that
+    /// names a member's registration hold. The daemon calls this once, from
+    /// its configuration; no request selects it.
+    #[must_use]
+    pub fn with_control_plane(mut self) -> Self {
+        self.member_streams = MemberStreams::ApplicationListener;
+        self
+    }
+
+    /// Selects the cluster listener's adapter (ADR-0393 decision 1): a
+    /// confidential listener whose handshake verified a member leaf, serving
+    /// only streams bound to a member.
+    #[must_use]
+    pub fn for_cluster_listener(&self) -> Self {
+        let mut application = self.for_confidential_listener();
+        application.member_streams = MemberStreams::ClusterListener;
         application
     }
 
@@ -783,6 +818,7 @@ impl GrpcApplication {
             )),
             authentication_audience: None,
             replication_confidential: false,
+            member_streams: MemberStreams::Unconfigured,
         }
     }
 
@@ -801,6 +837,7 @@ impl GrpcApplication {
             )),
             authentication_audience: Some(authentication_audience),
             replication_confidential: false,
+            member_streams: MemberStreams::Unconfigured,
         }
     }
 
@@ -818,6 +855,7 @@ impl GrpcApplication {
             )),
             authentication_audience: None,
             replication_confidential: false,
+            member_streams: MemberStreams::Unconfigured,
         }
     }
 
@@ -836,6 +874,7 @@ impl GrpcApplication {
             )),
             authentication_audience: Some(authentication_audience),
             replication_confidential: false,
+            member_streams: MemberStreams::Unconfigured,
         }
     }
 

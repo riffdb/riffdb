@@ -55,6 +55,23 @@ both the listener's server certificate and the client certificate this node
 presents to other members. The application listener and its client CA are
 unchanged.
 
+A member's replication stream is bound to that member. A follower that is a
+member, learners included, streams from the primary's cluster listener and
+presents its member certificate. The primary serves a stream that names a
+member's registration hold only there, and only when the certificate is valid
+for that member's `tls_identity` and for no other member's. It refuses every
+other such stream with the replication refusal `NOT_MEMBER`: on the
+application listener whatever certificate it presents, and on the cluster
+listener with another member's certificate. A stream that names no hold, such
+as the read-only tail a follower behind an epoch step opens, is served on the
+cluster listener only under a certificate valid for exactly one member, and
+never acknowledges. At each acknowledgement the primary
+checks again that the certificate is within its validity period and still
+bound to the member, and closes the stream with `NOT_MEMBER` when it is not.
+Only these bound streams can count toward quorum acknowledgement. Streams that
+name no member's hold, such as backup, export and tails, keep their existing
+rules on the application listener.
+
 ## Member certificates
 
 A member certificate must:
@@ -107,7 +124,10 @@ listener opens or store is created.
 | An application server certificate under the member CA | Issue application certificates from another CA. |
 | A member certificate not under the member CA now, without `clientAuth` or `serverAuth`, valid for more than 90 days, or not valid for `tls_identity` | Issue a member certificate that meets every rule above. |
 
-The certificate checks run when `riffdbd` starts.
+The certificate checks run when `riffdbd` starts. A follower also refuses to
+start with this refusal when its member certificate is valid for another
+recorded member's identity, as a wildcard can be, since no primary would
+serve its stream.
 
 ## Helm
 

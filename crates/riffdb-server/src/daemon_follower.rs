@@ -130,6 +130,15 @@ async fn start_inner(
     let source = database.follower().ok_or(DaemonError::Config(
         ServerConfigError::InvalidFollowerConfiguration,
     ))?;
+    // A member streams only under its own member leaf (CPC-024): one its plane
+    // would refuse is refused here, before any source is asked.
+    if crate::control_plane_host::hosted()
+        && !crate::control_plane_host::own_member_leaf_usable().await
+    {
+        return Err(DaemonError::Config(
+            ServerConfigError::ControlPlaneWithoutMemberCertificate,
+        ));
+    }
     let peer = if let Some(sig) = signal.as_deref_mut() {
         tokio::select! {
             biased;
@@ -145,7 +154,8 @@ async fn start_inner(
             .map_err(DaemonError::Replication)?
     };
     let store_instance = bootstrap_store_instance(database).map_err(DaemonError::Replication)?;
-    // A source that is unavailable for now, such as a primary whose control
+    // A source that is unavailable for now, or that does not yet record this
+    // node as a member (CPC-024), such as a primary whose control
     // plane has not yet designated it and so refuses every write, including
     // the stream's own audit, is retried at a bounded backoff until it serves
     // or the process is told to stop. Every other refusal ends the start.
@@ -198,6 +208,7 @@ async fn start_inner(
                     error,
                     DaemonError::Replication(
                         ReplicationFailure::Unavailable
+                            | ReplicationFailure::NotMember
                             | ReplicationFailure::Source(
                                 riffdb_service::ReplicationStreamErrorV3::Unavailable
                             )
@@ -297,16 +308,21 @@ pub(super) async fn connect(
     .await
     .map_err(|_| ReplicationFailure::Unavailable)?
     .map_err(|_| ReplicationFailure::Unavailable)?;
-    // Under a control plane the source is whichever primary the plane last
-    // designated, and may be down while this node restarts: the peer then
-    // connects on first use, so the local store reopens and the plane runs.
+    // Under a control plane the source is a member: the stream runs on its
+    // cluster listener under this node's member leaf (ADR-0393 decisions 6
+    // and 8, CPC-024). It is whichever primary the plane last designated,
+    // and may be down while this node restarts: the peer then connects on
+    // first use, so the local store reopens and the plane runs.
     let peer = if crate::control_plane_host::hosted() {
-        replication_peer::VerifiedReplicationPeer::connect_lazily(
-            source.tls,
+        let channel =
+            crate::control_plane_host::member_source_channel(source.tls.endpoint().as_str())
+                .await
+                .ok_or(ReplicationFailure::Unavailable)?;
+        replication_peer::VerifiedReplicationPeer::over_member_channel(
+            channel,
             credential,
             source.database,
         )
-        .await?
     } else {
         replication_peer::VerifiedReplicationPeer::connect(source.tls, credential, source.database)
             .await?

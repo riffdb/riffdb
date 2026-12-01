@@ -34,6 +34,16 @@ impl ReplicationService for GrpcApplication {
         request: Request<tonic::Streaming<v1::ReplicationStreamRequest>>,
     ) -> Result<Response<Self::StreamChangelogStream>, Status> {
         self.refuse_unconfidential_replication()?;
+        // Only the cluster listener's handshake verifies a member leaf; an
+        // application listener's client certificate never binds a member.
+        let peer = (self.member_streams == MemberStreams::ClusterListener)
+            .then(|| {
+                request
+                    .extensions()
+                    .get::<VerifiedPeerCertificate>()
+                    .cloned()
+            })
+            .flatten();
         let (metadata, _, mut inbound) = split_request(request);
         // REP-003: the request deadline bounds only establishment. The
         // established stream lives until the source's idle or lifetime
@@ -68,15 +78,21 @@ impl ReplicationService for GrpcApplication {
                 .map_err(|_| crate::error::structural_validation_status())?,
         )
         .map_err(|_| crate::error::structural_validation_status())?;
+        let handshake = match handshake(message) {
+            Ok(handshake) => handshake,
+            Err(error) => return Ok(Response::new(terminal(error))),
+        };
+        // ADR-0393 decision 8: a stream naming a member's hold is served only
+        // bound to that member, before the source sees it.
+        let member = match self.bind_member_stream(&lifecycle, &principal, &handshake, peer) {
+            Ok(member) => member,
+            Err(error) => return Ok(Response::new(terminal(error))),
+        };
         let (context, cancellation) =
             Self::finish_normal_invocation(request_id, principal, deadline);
         // The request deadline: it bounds the open, through to the item
         // source returned, and nothing after it.
         let deadline = tokio::time::Instant::from_std(context.control().deadline());
-        let handshake = match handshake(message) {
-            Ok(handshake) => handshake,
-            Err(error) => return Ok(Response::new(terminal(error))),
-        };
         let mut subscription =
             match tokio::time::timeout_at(deadline, service.stream_changelog(context, handshake))
                 .await
@@ -98,9 +114,20 @@ impl ReplicationService for GrpcApplication {
                     let lifecycle = Arc::clone(&lifecycle);
                     let service = Arc::clone(&service);
                     move || {
-                        lifecycle
+                        if !lifecycle
                             .admit_replication()
                             .is_some_and(|current| Arc::ptr_eq(&current, &service))
+                        {
+                            return Err(ReplicationFailure::Unavailable);
+                        }
+                        // CPC-024: at each acknowledgement, the member leaf is
+                        // still in its validity period and still bound.
+                        match &member {
+                            Some(member) if !member.still_bound() => {
+                                Err(ReplicationFailure::NotMember)
+                            }
+                            _ => Ok(()),
+                        }
                     }
                 },
                 refused,
@@ -189,7 +216,91 @@ impl ReplicationService for GrpcApplication {
     }
 }
 
+/// An application-listener stream naming a hold no member records: it stays
+/// served only while that remains so (ADR-0393 decision 8).
+struct UnboundHold {
+    handler: Arc<dyn ControlPlaneRpcHandler>,
+    principal: AuthenticatedPrincipal,
+    hold: [u8; 16],
+}
+
+impl MemberStreamGuard for UnboundHold {
+    fn still_bound(&self) -> bool {
+        matches!(
+            self.handler
+                .bind_member_stream(&self.principal, Some(self.hold), None),
+            MemberStreamBinding::NoMember
+        )
+    }
+}
+
 impl GrpcApplication {
+    /// Binds a stream to the member whose hold it names (ADR-0393 decisions
+    /// 4 and 8, CPC-024). Without a control plane nothing is bound. On an
+    /// application listener a stream naming a member's hold is refused as
+    /// not a member; on the cluster listener a stream naming no member's hold
+    /// is, unless it is a tail under a leaf bound to exactly one member: a
+    /// member's read-only stream, as a follower behind a continued primary's
+    /// epoch step opens (ADR-0403 decision 6). A node whose control plane is
+    /// configured but not serving refuses
+    /// either as unavailable, since it cannot tell. The guard returned is
+    /// rechecked at each acknowledgement.
+    fn bind_member_stream(
+        &self,
+        lifecycle: &Arc<dyn GrpcLifecycleRoute>,
+        principal: &AuthenticatedPrincipal,
+        request: &ReplicationRequest,
+        peer: Option<VerifiedPeerCertificate>,
+    ) -> Result<Option<Arc<dyn MemberStreamGuard>>, ReplicationFailure> {
+        let cluster = match self.member_streams {
+            MemberStreams::Unconfigured => return Ok(None),
+            MemberStreams::ApplicationListener => false,
+            MemberStreams::ClusterListener => true,
+        };
+        let hold = request.named_hold().map(|hold| *hold.as_bytes());
+        // A stream naming no hold keeps its rules on the application
+        // listener; on the cluster listener it is a member's tail.
+        let Some(member_hold) = hold else {
+            if !cluster {
+                return Ok(None);
+            }
+            let handler = lifecycle
+                .admit_control_plane()
+                .ok_or(ReplicationFailure::Unavailable)?;
+            return match handler.bind_member_stream(principal, None, peer.as_ref()) {
+                MemberStreamBinding::Bound(guard) => Ok(Some(guard)),
+                MemberStreamBinding::AuthorizationDenied => {
+                    Err(ReplicationFailure::AuthorizationDenied)
+                }
+                MemberStreamBinding::Unavailable => Err(ReplicationFailure::Unavailable),
+                MemberStreamBinding::NoMember | MemberStreamBinding::NotMember => {
+                    Err(ReplicationFailure::NotMember)
+                }
+            };
+        };
+        let handler = lifecycle
+            .admit_control_plane()
+            .ok_or(ReplicationFailure::Unavailable)?;
+        match handler.bind_member_stream(principal, Some(member_hold), peer.as_ref()) {
+            MemberStreamBinding::NoMember if cluster => Err(ReplicationFailure::NotMember),
+            // Rechecked at each acknowledgement: should the hold come to be
+            // a member's, an unbound stream must not acknowledge for it.
+            MemberStreamBinding::NoMember => Ok(Some(Arc::new(UnboundHold {
+                handler,
+                principal: principal.clone(),
+                hold: member_hold,
+            }))),
+            MemberStreamBinding::Bound(guard) if cluster => Ok(Some(guard)),
+            MemberStreamBinding::Bound(_) | MemberStreamBinding::NotMember => {
+                Err(ReplicationFailure::NotMember)
+            }
+            MemberStreamBinding::AuthorizationDenied => {
+                Err(ReplicationFailure::AuthorizationDenied)
+            }
+            MemberStreamBinding::Unavailable => Err(ReplicationFailure::Unavailable),
+        }
+    }
+
     /// Refuses replication on a connection that is not confidential, before
     /// any credential is read.
     pub(crate) fn refuse_unconfidential_replication(&self) -> Result<(), Status> {
@@ -231,11 +342,12 @@ type AcknowledgementTurn = Pin<
 /// stream with no acknowledgement half (a bootstrap or fence-evidence
 /// stream) refuses any acknowledgement as an invalid position. Each turn is
 /// admitted as an acknowledging open is: once the lifecycle no longer admits
-/// this replication service, the stream closes `Unavailable`.
+/// this replication service, the stream closes `Unavailable`, and once a
+/// member stream's leaf is no longer bound, it closes `NotMember`.
 async fn apply_acknowledgements(
     mut inbound: tonic::Streaming<v1::ReplicationStreamRequest>,
     mut half: Option<riffdb_service::ReplicationAcknowledgements>,
-    admitted: impl Fn() -> bool + Send + 'static,
+    admitted: impl Fn() -> Result<(), ReplicationFailure> + Send + 'static,
     refused: tokio::sync::oneshot::Sender<ReplicationFailure>,
 ) {
     let accepts = half.is_some();
@@ -252,8 +364,11 @@ async fn apply_acknowledgements(
             ));
             return;
         }
-        if turn.is_none() && pending.is_some() && !admitted() {
-            let _ = refused.send(ReplicationFailure::Unavailable);
+        if turn.is_none()
+            && pending.is_some()
+            && let Err(error) = admitted()
+        {
+            let _ = refused.send(error);
             return;
         }
         if turn.is_none()
@@ -482,6 +597,7 @@ fn refusal(error: ReplicationFailure) -> v1::StreamChangelogResponse {
     let code = match error {
         ReplicationFailure::AuthorizationDenied => R::AuthorizationDenied,
         ReplicationFailure::Unavailable => R::Unavailable,
+        ReplicationFailure::NotMember => R::NotMember,
         ReplicationFailure::Source(source) => match source {
             S::ForeignLineage => R::ForeignLineage,
             S::StaleEpoch => R::StaleEpoch,

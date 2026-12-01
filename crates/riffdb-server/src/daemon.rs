@@ -6006,7 +6006,8 @@ struct HostedGrpc {
 /// The dedicated cluster listener of a configured control plane (ADR-0393
 /// decision 1): direct TLS that always requires a client certificate
 /// verified against the member CA, serving the control-plane service and
-/// nothing else. The application listener never serves that service.
+/// member replication streams and nothing else. The application listener
+/// never serves the control-plane service or a member's stream.
 struct ClusterListener {
     drain_limit: Duration,
     shutdown: Option<oneshot::Sender<()>>,
@@ -6041,7 +6042,7 @@ impl ClusterListener {
         );
         let router = cluster_router(
             Server::builder(),
-            &application.for_confidential_listener(),
+            &application.for_cluster_listener(),
             bounds,
         );
         let (shutdown, stopped) = oneshot::channel();
@@ -6070,8 +6071,16 @@ impl HostedGrpc {
         config: ApplicationListenerConfig,
         application: &GrpcApplication,
     ) -> Result<Self, DaemonError> {
-        let cluster = ClusterListener::bind(application)?;
-        let mut hosted = Self::bind_application(config, application)?;
+        // Under a control plane every listener binds member streams
+        // (ADR-0393 decision 8): an application listener refuses a stream
+        // naming a member's hold, and only the cluster listener serves one.
+        let application = if crate::control_plane_host::hosted() {
+            application.clone().with_control_plane()
+        } else {
+            application.clone()
+        };
+        let cluster = ClusterListener::bind(&application)?;
+        let mut hosted = Self::bind_application(config, &application)?;
         hosted.cluster = cluster;
         Ok(hosted)
     }
@@ -6282,7 +6291,8 @@ fn application_router(
     builder.add_routes(routes.into())
 }
 
-/// The cluster listener's routes: the control-plane service only.
+/// The cluster listener's routes: the control-plane service and member
+/// replication streams (ADR-0393 decisions 1 and 8, CPC-024).
 fn cluster_router(
     builder: Server,
     application: &GrpcApplication,
@@ -6294,6 +6304,7 @@ fn cluster_router(
         .http2_keepalive_timeout(Some(bounds.keepalive_interval()))
         .timeout(REQUEST_DURATION_LIMIT);
     let routes = tonic::service::Routes::new(application.control_plane_server())
+        .add_service(application.replication_server())
         .into_axum_router()
         .layer(axum::middleware::from_fn(crate::telemetry_ingress::grpc));
     builder.add_routes(routes.into())
@@ -7782,6 +7793,9 @@ impl DaemonError {
             }
             Self::Replication(riffdb_service::ReplicationFailure::Unavailable) => {
                 "replication_unavailable"
+            }
+            Self::Replication(riffdb_service::ReplicationFailure::NotMember) => {
+                "replication_not_member"
             }
             Self::Config(_) => "config",
             Self::Runtime(_) => "runtime",

@@ -752,11 +752,12 @@ async fn a_joiner_bootstraps_from_a_primary_awaiting_its_first_deployment() {
         )
         .expect("member add");
     let (_, hold) = member_with_identity(&added, &identity(2));
+    // A member streams from the primary's cluster listener (CPC-024).
     fixture.configure_source_with_hold(
         "follower",
         lineage,
         &replication,
-        &fixture.endpoint("primary"),
+        &format!("https://127.0.0.1:{}", ports[0].port()),
         &hold,
     );
     configure_member(

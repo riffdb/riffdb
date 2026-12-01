@@ -298,6 +298,7 @@ fn refusal(code: i32) -> Failure {
     use v1::ReplicationRefusal as R;
     let error = match R::try_from(code) {
         Ok(R::AuthorizationDenied) => return Failure::AuthorizationDenied,
+        Ok(R::NotMember) => return Failure::NotMember,
         Ok(R::ForeignLineage) => E::ForeignLineage,
         Ok(R::StaleEpoch) => E::StaleEpoch,
         Ok(R::HistoryPruned) => E::HistoryPruned,

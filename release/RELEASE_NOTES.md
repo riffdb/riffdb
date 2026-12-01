@@ -898,6 +898,27 @@ are not part of the `v0.2.5` artifacts.
   as it already served follower registration. It used to refuse every stream
   as `storage_unavailable`, so a node joining a cluster formed before any
   deployment retried forever and never became ready.
+- **Member replication streams (`ADR-0393` decision 8, `CPC-024`).** The
+  cluster listener now serves `ReplicationService/StreamChangelog` to
+  members. A follower under a control plane streams from its source's
+  cluster listener and presents its member certificate, so the `endpoint` of
+  its configured `[server.replication_source]` must be the primary's
+  recorded cluster listener endpoint; the connection verifies the primary's
+  member certificate for its recorded `tls_identity` against the member CA.
+  An attached-follower role state keeps its lineage and hold but takes the
+  configured source's endpoint. A stream that names a
+  member's registration hold is served only there, bound to a member
+  certificate valid for that member alone, and is otherwise refused with the
+  new `REPLICATION_REFUSAL_NOT_MEMBER` (11); on the cluster listener a
+  stream that names no hold, such as a follower's tail behind an epoch step,
+  is served only under a certificate valid for exactly one member and is
+  otherwise refused the same way. A follower whose own member certificate
+  its control plane would refuse now refuses to start
+  (`RDB-CONFIG-0001`) instead of following. A bound stream whose
+  certificate expires or whose member is no longer recorded is closed at its
+  next acknowledgement. Streams without a member's hold keep their rules on
+  the application listener. See
+  `docs/operations/CONTROL-PLANE-CONFIGURATION.md`.
 
 ## Product Binaries
 

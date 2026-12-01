@@ -146,6 +146,11 @@ pub enum ReplicationFailure {
     AuthorizationDenied,
     /// Current policy or the bounded source is unavailable.
     Unavailable,
+    /// Under a control plane, the stream names a member's registration hold
+    /// but is not bound to that member's leaf on the cluster listener, or it
+    /// is on the cluster listener and names no member's hold (ADR-0393
+    /// decision 8, CPC-024).
+    NotMember,
     /// Exact source negotiation or history refusal.
     Source(ReplicationStreamErrorV3),
 }

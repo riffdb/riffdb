@@ -541,6 +541,11 @@ fn expected_enum_values() -> BTreeSet<String> {
             "REPLICATION_REFUSAL_AUTHORIZATION_DENIED",
         ),
         (
+            "riffdb.v1.ReplicationRefusal",
+            11,
+            "REPLICATION_REFUSAL_NOT_MEMBER",
+        ),
+        (
             "riffdb.v1.CapabilityApplicationExportScope",
             0,
             "CAPABILITY_APPLICATION_EXPORT_SCOPE_UNSPECIFIED",

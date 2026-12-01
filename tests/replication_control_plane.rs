@@ -28,6 +28,8 @@ mod failover;
 mod fences;
 #[path = "replication_control_plane/hold_persistence.rs"]
 mod hold_persistence;
+#[path = "replication_control_plane/member_streams.rs"]
+mod member_streams;
 #[path = "replication_control_plane/membership.rs"]
 mod membership;
 #[allow(dead_code)]
@@ -605,7 +607,10 @@ fn refused_as(refusal: ControlRpcRefusalV1) -> Outcome {
 }
 
 /// Whether `process`'s control plane started: true at its `started`
-/// observation, false at its closed `failed` one.
+/// observation, false at its closed `failed` one, or when the daemon exits
+/// with a configuration refusal first: a follower refuses an own member leaf
+/// its plane would refuse before it asks a source for a member stream
+/// (CPC-024).
 fn plane_started(process: &ChildProcessController, deadline: Instant) -> bool {
     // The daemon's own failure line, reported if it exits before its plane
     // says either way.
@@ -621,6 +626,13 @@ fn plane_started(process: &ChildProcessController, deadline: Instant) -> bool {
             Ok(line) if line.starts_with(&format!("{OBSERVED}\tstarted")) => return true,
             Ok(line) if line.starts_with("riffdbd-test-failure-v1") => failure = Some(line),
             Ok(_) | Err(ChildProcessError::UnexpectedReadiness) => {}
+            Err(ChildProcessError::ReadinessDisconnected)
+                if failure
+                    .as_deref()
+                    .is_some_and(|line| line == "riffdbd-test-failure-v1\tkind=config") =>
+            {
+                return false;
+            }
             Err(error) => {
                 panic!("waiting for the plane: {error:?}; the daemon reported {failure:?}")
             }
@@ -675,16 +687,24 @@ async fn three_daemons_form_a_control_group_over_verified_tls() {
             name,
             lineage,
             &replication,
-            &fixture.endpoint("primary"),
+            &format!("https://127.0.0.1:{}", cluster(1)),
             &hex(&hold),
         );
     }
     drop(control);
     stop(&mut primary);
 
-    // Every member is recorded at its cluster listener.
+    // Every member is recorded at its cluster listener, each follower with
+    // the hold it streams under (CPC-024).
     let database = hex(lineage.database_id().as_bytes());
-    let record = |id: u64| format!("{id}@https://127.0.0.1:{}", cluster(id));
+    let record = |id: u64| match id {
+        1 => format!("1@https://127.0.0.1:{}", cluster(1)),
+        _ => format!(
+            "{id}@https://127.0.0.1:{}#{}",
+            cluster(id),
+            hex(&[u8::try_from(id - 1).unwrap(); 16])
+        ),
+    };
     let members = [1, 2, 3].map(record).join(",");
     // The `member add` output each joiner starts with: the seed the only
     // voter, every member recorded.
@@ -695,15 +715,47 @@ async fn three_daemons_form_a_control_group_over_verified_tls() {
         record(2),
         record(3)
     );
-    // A wrong one: node 2 its only voter.
+    // A wrong one: node 2 its only voter. The seed is recorded only as a
+    // learner, so node 3 can verify it as its replication source (CPC-024)
+    // yet hears none of its appends.
     let misdirected = format!(
-        "{};voter:{},learner:{}",
+        "{};voter:{},learner:{},learner:{}",
         hex(&CLUSTER),
         record(2),
-        record(3)
+        record(3),
+        record(1)
     );
     let deadline = Instant::now() + GROUP_TIMEOUT;
     let node = |id: u64| &certificates.nodes[usize::try_from(id - 1).unwrap()];
+    // A follower node records the hold it streams under in its own member
+    // record (CPC-024).
+    let spawn_held = |leaf: &Leaf,
+                      name: &str,
+                      id: u64,
+                      cluster: u16,
+                      mode: Option<&str>,
+                      seed: Option<(&str, &str)>,
+                      initial: Option<&str>| {
+        ChildProcessController::spawn(
+            &spec(
+                &fixture,
+                &certificates,
+                leaf,
+                name,
+                id,
+                cluster,
+                mode,
+                seed,
+                initial,
+            )
+            .env(
+                "RIFFDB_TEST_CONTROL_HOLD",
+                hex(&[u8::try_from(id - 1).unwrap(); 16]),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    };
 
     let mut seed = spawn(
         &fixture,
@@ -719,9 +771,7 @@ async fn three_daemons_form_a_control_group_over_verified_tls() {
     expect_line(&seed, "riffdbd-ready-v1\t", deadline);
 
     // A node whose own leaf lasts more than 90 days does not start its plane.
-    let mut long_lived = spawn(
-        &fixture,
-        &certificates,
+    let mut long_lived = spawn_held(
         &certificates.long_lived,
         "second",
         3,
@@ -734,12 +784,17 @@ async fn three_daemons_form_a_control_group_over_verified_tls() {
         !plane_started(&long_lived, deadline),
         "a node whose own leaf lasts 180 days started its plane"
     );
-    stop(&mut long_lived);
+    // It refused to follow under that leaf and exited.
+    assert!(
+        !long_lived
+            .wait_for_exit(Duration::from_secs(30))
+            .unwrap()
+            .status
+            .success()
+    );
     // Nor one whose own leaf the subject-name check accepts for another
     // member: `*.example.com` covers every member's identity.
-    let mut covering = spawn(
-        &fixture,
-        &certificates,
+    let mut covering = spawn_held(
         &certificates.own_and_wildcard_3,
         "second",
         3,
@@ -752,11 +807,16 @@ async fn three_daemons_form_a_control_group_over_verified_tls() {
         !plane_started(&covering, deadline),
         "a node whose own leaf a wildcard makes valid for other members started its plane"
     );
-    stop(&mut covering);
+    // It refused to follow under that leaf and exited.
+    assert!(
+        !covering
+            .wait_for_exit(Duration::from_secs(30))
+            .unwrap()
+            .status
+            .success()
+    );
 
-    let mut follower = spawn(
-        &fixture,
-        &certificates,
+    let mut follower = spawn_held(
         node(2),
         "follower",
         2,
@@ -767,9 +827,7 @@ async fn three_daemons_form_a_control_group_over_verified_tls() {
     );
     // Node 3 starts with the wrong initial membership: it hears only node
     // 2's appends, so the seed's go unanswered and it stays joining.
-    let mut second = spawn(
-        &fixture,
-        &certificates,
+    let mut second = spawn_held(
         node(3),
         "second",
         3,
@@ -822,9 +880,7 @@ async fn three_daemons_form_a_control_group_over_verified_tls() {
     // A restart before any membership applies replaces the initial
     // membership with the new output; then node 3 joins.
     stop(&mut second);
-    let mut second = spawn(
-        &fixture,
-        &certificates,
+    let mut second = spawn_held(
         node(3),
         "second",
         3,
@@ -850,9 +906,7 @@ async fn three_daemons_form_a_control_group_over_verified_tls() {
     // gone and never read again: restarted with the wrong output, node 3
     // is a member at once and hears the seed.
     stop(&mut second);
-    let mut second = spawn(
-        &fixture,
-        &certificates,
+    let mut second = spawn_held(
         node(3),
         "second",
         3,
@@ -1348,6 +1402,14 @@ async fn operational_health_counts_degraded_registrations_over_the_configured_vo
     let members = format!("{},{held}", record(1));
     let added = format!("{};voter:{},learner:{held}", hex(&CLUSTER), record(1));
     let node = |id: u64| &certificates.nodes[usize::try_from(id - 1).unwrap()];
+    // A member streams from the primary's cluster listener (CPC-024).
+    fixture.configure_source_with_hold(
+        "follower",
+        lineage,
+        &replication,
+        &format!("https://127.0.0.1:{}", cluster(1)),
+        &hex(&VOTER),
+    );
     // The replicated policy is the configured quorum of one: a configuration
     // that disagreed with it would refuse to start (annex 4.8).
     let mut seed = ChildProcessController::spawn(

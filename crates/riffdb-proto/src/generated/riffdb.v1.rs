@@ -7046,6 +7046,7 @@ pub enum ReplicationRefusal {
     CorruptHistory = 8,
     Unavailable = 9,
     AuthorizationDenied = 10,
+    NotMember = 11,
 }
 impl ReplicationRefusal {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -7065,6 +7066,7 @@ impl ReplicationRefusal {
             Self::CorruptHistory => "REPLICATION_REFUSAL_CORRUPT_HISTORY",
             Self::Unavailable => "REPLICATION_REFUSAL_UNAVAILABLE",
             Self::AuthorizationDenied => "REPLICATION_REFUSAL_AUTHORIZATION_DENIED",
+            Self::NotMember => "REPLICATION_REFUSAL_NOT_MEMBER",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -7081,6 +7083,7 @@ impl ReplicationRefusal {
             "REPLICATION_REFUSAL_CORRUPT_HISTORY" => Some(Self::CorruptHistory),
             "REPLICATION_REFUSAL_UNAVAILABLE" => Some(Self::Unavailable),
             "REPLICATION_REFUSAL_AUTHORIZATION_DENIED" => Some(Self::AuthorizationDenied),
+            "REPLICATION_REFUSAL_NOT_MEMBER" => Some(Self::NotMember),
             _ => None,
         }
     }

@@ -701,7 +701,17 @@ pub(crate) fn apply_persisted_role_overrides(
                     db.set_bound_store_instance(None);
                 }
                 role @ PersistedReplicationRoleV1::AttachedFollower { .. } => {
-                    let source_cfg = resolve_attached_follower_config(role)?;
+                    let mut source_cfg = resolve_attached_follower_config(role)?;
+                    // Under a control plane a member streams from a member's
+                    // cluster listener, never the application endpoint an
+                    // earlier role state may record (ADR-0393 decision 8):
+                    // the configured source's endpoint and TLS govern, and
+                    // the role state keeps the lineage and hold it attached.
+                    if crate::control_plane_host::hosted()
+                        && let Some(configured) = db.follower()
+                    {
+                        source_cfg.tls = configured.tls.clone();
+                    }
                     db.set_follower_override(Some(source_cfg));
                     // A follower that bootstraps a missing store gives it
                     // this identity, so the role state keeps binding it.

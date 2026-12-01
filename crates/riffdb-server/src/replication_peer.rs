@@ -36,29 +36,32 @@ impl VerifiedReplicationPeer {
         credential: RawCapabilityToken,
         database: DatabaseAlias,
     ) -> Result<Self, Failure> {
-        Self::with_channel(config, credential, database, false).await
+        Self::with_channel(config, credential, database).await
     }
 
-    /// [`Self::connect`] without dialling: the same checked TLS
-    /// configuration and trust file, with the connection made by the first
-    /// request and again after a failure, each bounded by the configured
-    /// connect timeout. A follower under a control plane starts this way, so
-    /// a source that is down does not keep it from reopening its own store
-    /// and serving its control plane (ADR-0405 decision 6); every stream
-    /// still fails closed while the source is unreachable.
-    pub(crate) async fn connect_lazily(
-        config: TlsClientConfig,
+    /// A member follower's peer (ADR-0393 decisions 6 and 8, CPC-024): the
+    /// stream runs on `channel`, which the control plane built to a member's
+    /// cluster listener, presenting this node's member leaf and accepting
+    /// only that member's server leaf. Nothing outside the control plane
+    /// builds such a channel.
+    pub(crate) fn over_member_channel(
+        channel: tonic::transport::Channel,
         credential: RawCapabilityToken,
         database: DatabaseAlias,
-    ) -> Result<Self, Failure> {
-        Self::with_channel(config, credential, database, true).await
+    ) -> Self {
+        Self {
+            client: ReplicationWireClient::new(channel),
+            credential,
+            database,
+            identifiers: ProductionIdentifierSources::new().request_ids(),
+            capacity: Arc::new(Semaphore::new(1)),
+        }
     }
 
     async fn with_channel(
         config: TlsClientConfig,
         credential: RawCapabilityToken,
         database: DatabaseAlias,
-        lazy: bool,
     ) -> Result<Self, Failure> {
         let root = config.trust_root().as_path().to_path_buf();
         let roots = tokio::task::spawn_blocking(move || {
@@ -89,14 +92,10 @@ impl VerifiedReplicationPeer {
             .keep_alive_while_idle(true)
             .tls_config(tls)
             .map_err(|_| unavailable())?;
-        let channel = if lazy {
-            endpoint.connect_lazy()
-        } else {
-            tokio::time::timeout(config.connect_timeout(), endpoint.connect())
-                .await
-                .map_err(|_| unavailable())?
-                .map_err(|_| unavailable())?
-        };
+        let channel = tokio::time::timeout(config.connect_timeout(), endpoint.connect())
+            .await
+            .map_err(|_| unavailable())?
+            .map_err(|_| unavailable())?;
         Ok(Self {
             client: ReplicationWireClient::new(channel),
             credential,

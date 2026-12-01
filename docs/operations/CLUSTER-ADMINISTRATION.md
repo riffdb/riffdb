@@ -8,7 +8,11 @@ Without one, every `riffdb cluster` command answers
 > **Release limit.** A joining node starts from the join file `member add`
 > writes, but it does not yet find the primary's changelog by itself: it
 > must also be configured as a follower of the designated primary
-> (`[server.replication_source]`, with the `hold_id` its join file records).
+> (`[server.replication_source]`, with the `hold_id` its join file records
+> and the primary's recorded cluster listener endpoint as `endpoint`: a
+> member streams only from the cluster listener, under its member
+> certificate, and verifies the primary's member certificate for its
+> recorded `tls_identity`).
 > After a failover, followers are not yet re-attached to the new primary, so
 > a quorum policy releases no write until they are reconfigured.
 

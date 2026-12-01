@@ -35,7 +35,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use riffdb_api_grpc::{
-    ControlPlaneRpcHandler, ControlPlaneWireClient, ControlPlaneWireError, VerifiedPeerCertificate,
+    ControlPlaneRpcHandler, ControlPlaneWireClient, ControlPlaneWireError, MemberStreamBinding,
+    MemberStreamGuard, VerifiedPeerCertificate,
 };
 use riffdb_auth::AuthenticatedPrincipal;
 use riffdb_commit::{
@@ -1528,6 +1529,48 @@ impl ControlPlaneRpcHandler for ControlPlaneEndpoint {
         self.tls.client_leaf_valid_now(peer.der())
     }
 
+    fn bind_member_stream(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        hold: Option<[u8; 16]>,
+        peer: Option<&VerifiedPeerCertificate>,
+    ) -> MemberStreamBinding {
+        match self.policy.authorize_replication(principal) {
+            Ok(ReplicationDecision::Allow(_)) => {}
+            Ok(ReplicationDecision::Deny(_)) => return MemberStreamBinding::AuthorizationDenied,
+            Err(_) => return MemberStreamBinding::Unavailable,
+        }
+        let membership = self.plane.applied().membership;
+        // A named hold selects its member; a tail, the member its leaf names.
+        let Some(node) = membership
+            .members()
+            .iter()
+            .find(|(_, member)| match (hold, peer) {
+                (Some(hold), _) => member.registration_hold == Some(hold),
+                (None, Some(peer)) => member_tls::names_exactly(peer.der(), &member.tls_identity),
+                (None, None) => false,
+            })
+            .map(|(id, _)| *id)
+        else {
+            return MemberStreamBinding::NoMember;
+        };
+        let Some(peer) = peer else {
+            return MemberStreamBinding::NotMember;
+        };
+        let stream = MemberStream {
+            plane: Arc::clone(&self.plane),
+            tls: Arc::clone(&self.tls),
+            node,
+            hold,
+            peer: peer.clone(),
+        };
+        if stream.still_bound() {
+            MemberStreamBinding::Bound(Arc::new(stream))
+        } else {
+            MemberStreamBinding::NotMember
+        }
+    }
+
     fn handle_control_rpc(
         &self,
         principal: AuthenticatedPrincipal,
@@ -1561,6 +1604,37 @@ impl ControlPlaneRpcHandler for ControlPlaneEndpoint {
     }
 }
 
+/// A replication stream bound to the member whose registration hold it names,
+/// or, for a tail, whose identity its leaf names (ADR-0393 decision 8,
+/// CPC-024), rechecked at each acknowledgement against the plane's applied
+/// membership as it then stands.
+struct MemberStream {
+    plane: Arc<ControlPlane>,
+    tls: Arc<member_tls::MemberTls>,
+    node: ControlNodeIdV1,
+    hold: Option<[u8; 16]>,
+    peer: VerifiedPeerCertificate,
+}
+
+impl MemberStreamGuard for MemberStream {
+    fn still_bound(&self) -> bool {
+        let membership = self.plane.applied().membership;
+        let Some(member) = membership.members().get(&self.node) else {
+            return false;
+        };
+        let leaf = self.peer.der();
+        // ADR-0393 decision 3: valid now, for this member's identity, and
+        // for no other member's (a wildcard counts).
+        self.hold
+            .is_none_or(|hold| member.registration_hold == Some(hold))
+            && self.tls.client_leaf_valid_now(leaf)
+            && member_tls::names_exactly(leaf, &member.tls_identity)
+            && !membership.members().iter().any(|(id, other)| {
+                *id != self.node && member_tls::subject_name_accepts(leaf, &other.tls_identity)
+            })
+    }
+}
+
 /// Reaches members over verified TLS with the node's replication credential.
 struct GrpcControlTransport {
     tls: Arc<member_tls::MemberTls>,
@@ -1573,49 +1647,137 @@ struct GrpcControlTransport {
 
 type ClientKey = (String, String, Vec<String>);
 
+/// This node's member TLS material: the member CA and its own leaf and key
+/// (ADR-0393 decisions 1, 2 and 6), read outside the async runtime.
+async fn load_member_tls(settings: &'static ControlPlaneSettings) -> Option<member_tls::MemberTls> {
+    let roots = tokio::task::spawn_blocking(|| {
+        use rustls_pki_types::{CertificateDer, pem::PemObject};
+        let (bytes, _) =
+            crate::daemon::read_transport_file(&settings.trust_root, MAX_TRUST_ROOT_BYTES, false)
+                .ok()?;
+        let mut count = 0_usize;
+        for certificate in CertificateDer::pem_slice_iter(&bytes).take(65) {
+            certificate.ok()?;
+            count += 1;
+        }
+        (1..=64).contains(&count).then_some(bytes)
+    })
+    .await
+    .ok()??;
+    let (certificate, key) = tokio::task::spawn_blocking(|| {
+        let (certificate, _) = crate::daemon::read_transport_file(
+            &settings.certificate_chain,
+            MAX_TRUST_ROOT_BYTES,
+            false,
+        )
+        .ok()?;
+        let (key, _) =
+            crate::daemon::read_transport_file(&settings.private_key, MAX_TRUST_ROOT_BYTES, true)
+                .ok()?;
+        Some((certificate, key))
+    })
+    .await
+    .ok()??;
+    member_tls::MemberTls::from_pem(&roots, &certificate, &key)
+}
+
+/// A lazily connected channel to the recorded member whose cluster listener
+/// is `endpoint`, presenting this node's member leaf and accepting only a
+/// server leaf valid for that member's recorded identity and for no other
+/// member's (ADR-0393 decisions 3, 6 and 8, CPC-024): a member follower's
+/// replication source. `None` without a configured control plane, when no
+/// recorded member's endpoint is `endpoint`, or when the member material or
+/// the recorded membership cannot be read.
+pub(crate) async fn member_source_channel(endpoint: &str) -> Option<tonic::transport::Channel> {
+    let settings = SETTINGS.get()?;
+    let wanted = riffdb_config::CanonicalHttpsEndpoint::parse(endpoint).ok()?;
+    let members = recorded_members()?
+        .into_iter()
+        .map(|(_, member)| member)
+        .collect::<Vec<_>>();
+    let source = members.iter().find(|member| {
+        riffdb_config::CanonicalHttpsEndpoint::parse(&member.endpoint)
+            .is_ok_and(|recorded| recorded == wanted)
+    })?;
+    let others = members
+        .iter()
+        .filter(|member| member.tls_identity != source.tls_identity)
+        .map(|member| member.tls_identity.clone())
+        .collect::<Vec<_>>();
+    let tls = load_member_tls(settings).await?;
+    let connector = tls.connector(&source.tls_identity, others, CONNECT_TIMEOUT)?;
+    Some(https_endpoint(&source.endpoint)?.connect_with_connector_lazy(connector))
+}
+
+/// Whether this node's own member leaf may be presented on a member stream:
+/// valid now, for its `tls_identity` and for no other recorded member's, as
+/// its plane requires before it starts (ADR-0393 decisions 2 and 8). A node
+/// without one never streams as a member, so it refuses to follow rather
+/// than wait on a source that refuses it.
+pub(crate) async fn own_member_leaf_usable() -> bool {
+    let Some(settings) = SETTINGS.get() else {
+        return false;
+    };
+    let Some(tls) = load_member_tls(settings).await else {
+        return false;
+    };
+    // The running plane holds the store once it starts; before then the
+    // opened store names this node.
+    let me = match running() {
+        Some(plane) => Some(plane.node_id()),
+        None => STORE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|store| store.identity().node_id),
+    };
+    let Some(me) = me else {
+        return false;
+    };
+    let others = recorded_members()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(id, _)| *id != me)
+        .map(|(_, member)| member.tls_identity)
+        .collect::<Vec<_>>();
+    tls.own_leaf_valid(&settings.own.tls_identity, &others)
+}
+
+/// Every member record this node holds: the running plane's applied
+/// membership, else the opened store's applied or initial one. `None` when
+/// none can be read.
+fn recorded_members() -> Option<Vec<(ControlNodeIdV1, ControlMemberV1)>> {
+    let membership = match running() {
+        Some(plane) => plane.applied().membership,
+        None => {
+            let store = STORE
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()?;
+            match store.read_initial_membership().ok()? {
+                Some(initial) => initial.membership,
+                None => store.read_state_machine().ok()?.membership,
+            }
+        }
+    };
+    Some(
+        membership
+            .members()
+            .iter()
+            .map(|(id, member)| (*id, member.clone()))
+            .collect(),
+    )
+}
+
 impl GrpcControlTransport {
     async fn load(settings: &'static ControlPlaneSettings) -> Option<Self> {
-        let roots = tokio::task::spawn_blocking(|| {
-            use rustls_pki_types::{CertificateDer, pem::PemObject};
-            let (bytes, _) = crate::daemon::read_transport_file(
-                &settings.trust_root,
-                MAX_TRUST_ROOT_BYTES,
-                false,
-            )
-            .ok()?;
-            let mut count = 0_usize;
-            for certificate in CertificateDer::pem_slice_iter(&bytes).take(65) {
-                certificate.ok()?;
-                count += 1;
-            }
-            (1..=64).contains(&count).then_some(bytes)
-        })
-        .await
-        .ok()??;
         let token = tokio::task::spawn_blocking(|| {
             riffdb_auth::load_capability_token_file(&settings.credential_file)
         })
         .await
         .ok()?
         .ok()?;
-        let (certificate, key) = tokio::task::spawn_blocking(|| {
-            let (certificate, _) = crate::daemon::read_transport_file(
-                &settings.certificate_chain,
-                MAX_TRUST_ROOT_BYTES,
-                false,
-            )
-            .ok()?;
-            let (key, _) = crate::daemon::read_transport_file(
-                &settings.private_key,
-                MAX_TRUST_ROOT_BYTES,
-                true,
-            )
-            .ok()?;
-            Some((certificate, key))
-        })
-        .await
-        .ok()??;
-        let tls = member_tls::MemberTls::from_pem(&roots, &certificate, &key)?;
+        let tls = load_member_tls(settings).await?;
         let text = token.encode_text().ok()?;
         let mut bearer = zeroize::Zeroizing::new(String::from("Bearer "));
         bearer.push_str(std::str::from_utf8(text.expose_secret()).ok()?);

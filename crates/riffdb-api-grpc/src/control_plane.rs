@@ -61,6 +61,58 @@ pub trait ControlPlaneRpcHandler: Send + Sync {
     /// that expired after its connection's handshake is refused as
     /// unauthenticated before the handler is reached.
     fn peer_valid_now(&self, peer: &VerifiedPeerCertificate) -> bool;
+
+    /// Binds a replication stream that names `hold` to the member whose
+    /// registration hold it is (ADR-0393 decisions 4 and 8, CPC-024): first
+    /// the administrative replication permission of `principal`, then, when
+    /// `hold` is a member's under applied membership, that `peer` is present
+    /// (only the cluster listener passes one), within its validity period and
+    /// valid for that member's identity and no other member's. A stream that
+    /// names no hold, a member's read-only tail, is bound to the one member
+    /// `peer` is valid for, and never acknowledges.
+    fn bind_member_stream(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        hold: Option<[u8; 16]>,
+        peer: Option<&VerifiedPeerCertificate>,
+    ) -> MemberStreamBinding;
+}
+
+/// How a replication stream that names a hold stands against the applied
+/// membership (ADR-0393 decision 8).
+pub enum MemberStreamBinding {
+    /// The hold is no member's: off the cluster listener the stream keeps
+    /// its existing rules, and its acknowledgements never count.
+    NoMember,
+    /// Bound to the member whose hold it names; rechecked at each
+    /// acknowledgement.
+    Bound(Arc<dyn MemberStreamGuard>),
+    /// The hold is a member's and the stream is not bound to that member.
+    NotMember,
+    /// The caller lacks the administrative replication permission.
+    AuthorizationDenied,
+    /// The membership or policy cannot be read now.
+    Unavailable,
+}
+
+impl std::fmt::Debug for MemberStreamBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NoMember => "NoMember",
+            Self::Bound(_) => "Bound",
+            Self::NotMember => "NotMember",
+            Self::AuthorizationDenied => "AuthorizationDenied",
+            Self::Unavailable => "Unavailable",
+        })
+    }
+}
+
+/// A member stream's binding, rechecked at each acknowledgement.
+pub trait MemberStreamGuard: Send + Sync {
+    /// Whether the stream's leaf is within its validity period now and still
+    /// valid, under applied membership, for the member whose hold the stream
+    /// names and for no other member. The stream closes when it is not.
+    fn still_bound(&self) -> bool;
 }
 
 /// Tonic unary service adapter for `riffdb.control.v1.ControlPlaneService`.

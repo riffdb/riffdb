@@ -1353,10 +1353,15 @@ fn refuse_reserved_catalog(bytes: &[u8]) -> Result<(), StorageError> {
 fn storage(error: StorageError) -> Failure {
     Failure::Source(riffdb_storage_api::ChangelogCursorErrorV3::Storage(error).into())
 }
+/// Whether a stream failure is retried. `NotMember` is: a learner's hold is
+/// a member's only once the primary applies the entry recording it (CPC-024),
+/// and a source whose applied membership no longer records this node keeps
+/// refusing it, which a retry cannot change.
 fn transient(error: Failure) -> bool {
     matches!(
         error,
         Failure::Unavailable
+            | Failure::NotMember
             | Failure::Source(riffdb_service::ReplicationStreamErrorV3::Unavailable)
     )
 }

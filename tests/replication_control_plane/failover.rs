@@ -128,6 +128,17 @@ impl Voters {
         stop(&mut peer);
         stop(&mut follower);
         stop(&mut primary);
+        // Under the plane each member streams from node 1's cluster listener
+        // under its member leaf (CPC-024).
+        for (id, hold) in [2, 3].into_iter().zip(HOLDS) {
+            fixture.configure_source_with_hold(
+                name(id),
+                lineage,
+                &replication,
+                &format!("https://127.0.0.1:{}", ports[0].port()),
+                &hex(&hold),
+            );
+        }
         let database = hex(lineage.database_id().as_bytes());
         Self {
             fixture,

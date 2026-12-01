@@ -11,6 +11,30 @@ fn invalid() -> ReplicationFailure {
 }
 
 impl ReplicationRequest {
+    /// The registration hold this request names, if any: a follower's or a
+    /// bootstrap's own, an attachment manifest's, or a fence-evidence
+    /// target's. It only reads the request: a named hold proves nothing, and
+    /// a request the source would refuse as invalid may still name one. A
+    /// transport binds a stream naming a control-plane member's hold to that
+    /// member (ADR-0393 decision 8) before the source sees it.
+    #[must_use]
+    pub fn named_hold(&self) -> Option<ReplicationSourceHoldIdV1> {
+        match &self.phase {
+            ReplicationPhase::Tail => None,
+            ReplicationPhase::Follower { hold_id } => ReplicationSourceHoldIdV1::new(*hold_id),
+            ReplicationPhase::Bootstrap { hold_id, .. } => ReplicationSourceHoldIdV1::new(*hold_id),
+            ReplicationPhase::Attach { manifest } => {
+                if manifest.is_empty() || manifest.len() > 512 {
+                    return None;
+                }
+                ReplicationBootstrapManifestV1::decode(manifest)
+                    .ok()
+                    .map(|manifest| manifest.fence().hold_id())
+            }
+            ReplicationPhase::FenceEvidence { request } => Some(request.target().hold_id()),
+        }
+    }
+
     /// Uses only checked caller selection. A decoded manifest proves neither
     /// source origin nor retention, acknowledgement, publication or promotion.
     pub(crate) fn checked_audit_targets(

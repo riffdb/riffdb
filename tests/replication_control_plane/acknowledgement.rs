@@ -452,6 +452,14 @@ async fn audit_only_administrative_answers_are_released_under_quorum_acknowledge
     let members = format!("{},{held}", record(1));
     let added = format!("{};voter:{},learner:{held}", hex(&CLUSTER), record(1));
     let node = |id: u64| &certificates.nodes[usize::try_from(id - 1).unwrap()];
+    // A member streams from the primary's cluster listener (CPC-024).
+    fixture.configure_source_with_hold(
+        "follower",
+        lineage,
+        &replication,
+        &format!("https://127.0.0.1:{}", cluster(1)),
+        &hex(&VOTER),
+    );
     let mut seed = ChildProcessController::spawn(
         &spec(
             &fixture,

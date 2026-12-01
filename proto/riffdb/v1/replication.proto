@@ -144,6 +144,12 @@ enum ReplicationRefusal {
   REPLICATION_REFUSAL_CORRUPT_HISTORY = 8;
   REPLICATION_REFUSAL_UNAVAILABLE = 9;
   REPLICATION_REFUSAL_AUTHORIZATION_DENIED = 10;
+  // Under a control plane (ADR-0393 decision 8): the request names a
+  // member's registration hold and was not made on the cluster listener with
+  // a member leaf valid for that member alone, or a stream on the cluster
+  // listener names no member's hold, or a member stream's leaf left its
+  // validity period or its binding under applied membership.
+  REPLICATION_REFUSAL_NOT_MEMBER = 11;
 }
 
 // Non-durable source progress in the frame's immutable publication pin.
