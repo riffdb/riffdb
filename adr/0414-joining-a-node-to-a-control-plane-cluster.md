@@ -168,6 +168,42 @@ its configuration with an empty data directory and peer TLS, and no token.
 9. **Package.** WP-984 owns this record. Its acceptance commit adds
    `CPC-030` and these deliverables to WP-984 by a plan scope edit.
 
+### Amendment 1: the join file names the designated primary (proposed)
+
+WP-984 found that step 4(f) cannot run as written on an empty directory. A
+learner's control plane authenticates every incoming control RPC with a
+bearer credential and the replication permission (ADR-0393 decision 4(c) and
+(d)). Both are checked against the database's capability store, which an
+empty directory does not have until it bootstraps. So the learner cannot apply
+the leader's appends, and cannot learn the designee from applied state, before
+its first bootstrap. Its first source has to come from somewhere else.
+
+1. **The file names the designee.** `riffdb.cluster-join/v1` gains
+   `designated_node_id`: the node designated when the file is written.
+   `member add` runs on the designated primary, so it names itself;
+   `cluster status --join-file` names the current designee, or refuses with
+   `cluster_no_designee` if none is applied. No address list is added: the
+   designee is one of the member records the file already carries.
+2. **First bootstrap only.** Step 4(f), for an empty directory, bootstraps
+   from the named member's endpoint and TLS identity, under the node's hold,
+   streaming as a member (ADR-0393 decisions 7 and 8). A node that already
+   holds a store resolves its source from that store's applied designation,
+   as 4(f) states, and never reads the field.
+3. **A stale file fails closed.** If the named node is no longer the
+   designee, it refuses the member bootstrap as a non-primary already does.
+   The joiner refuses start as `RDB-CONFIG-0001`, naming the remedy:
+   regenerate the file with `cluster status --join-file` and start again.
+   It changes nothing on disk beyond steps (c) and (d), which a retry with
+   the new file reuses (decision 5).
+4. **After bootstrap the plane governs.** Once the store exists the control
+   plane authenticates as ADR-0393 states, applies the leader's appends, and
+   the node follows the applied designation (ADR-0387 decision 10). A
+   `[server.replication_source]` section on a control-plane node is refused
+   at start as `RDB-CONFIG-0001`.
+5. **Unchanged.** No control RPC is authenticated by leaf alone, no secret
+   enters the file, and the file still grants nothing: the member leaf and
+   the hold `member add` recorded are what the source checks.
+
 ## Options considered
 
 1. **Primary mints, joiner starts from a join file (chosen).** This is
