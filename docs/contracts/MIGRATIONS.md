@@ -617,6 +617,16 @@ an active online migration (`riffdb migrate abort` cleanly removes
 `pre-migration-<operation-id>` backup intact and keeping live traffic
 uninterrupted).
 
+`riffdb push --migrate`, `riffdb application deploy --migrate`, and
+`riffdb migrate up` check the migration before they apply it. When the check
+does not succeed, the command applies nothing, exits `1`, and reports
+`ok: false` (`migration_check_failed` in human output). The JSON error body is
+the check operation (`kind: check`), whose `phase` and `failure` fields give
+the outcome and the typed failure class, for example `phase: failed_closed`
+and `failure: invalid_predecessor`. A standalone `riffdb migration check` still
+reports the refused check as its successful result, with `phase:
+failed_closed` and the same `failure` field.
+
 `pause` and `abort` first stop the background migration worker and wait up to
 10 seconds for it. If the worker is in a step it cannot interrupt for that
 long, the call returns `STORAGE_UNAVAILABLE` and the receipt is unchanged; the

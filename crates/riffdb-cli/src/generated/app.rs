@@ -87,7 +87,8 @@ use crate::output::{
     maintenance_uncertain, render_archive_restore_maintenance_start, render_bootstrap,
     render_commit, render_compilation_diagnostics, render_contract_deploy,
     render_contract_migration_control, render_contract_migration_lookup,
-    render_contract_migration_operation, render_contract_migration_start_with_notice,
+    render_contract_migration_check_refused, render_contract_migration_operation,
+    render_contract_migration_start_with_notice,
     render_contract_migration_waited_terminal, render_contract_validation,
     render_create_maintenance_start, render_entity, render_execution,
     render_follower_status, render_health, render_installation_observation,
@@ -2533,8 +2534,7 @@ async fn migration_command(
                             op.phase == v1::ContractMigrationPhase::Succeeded as i32
                         });
                         if !succeeded {
-                            return render_contract_migration_start_with_notice(
-                                CommandIdentity::MigrationCheck,
+                            return render_contract_migration_check_refused(
                                 response.disposition,
                                 response.operation.as_ref(),
                                 breaking_cutover,
@@ -4769,8 +4769,7 @@ async fn execute_inline_deploy_migration(
                     op.phase == v1::ContractMigrationPhase::Succeeded as i32
                 });
                 if !succeeded {
-                    return Err(render_contract_migration_start_with_notice(
-                        CommandIdentity::MigrationCheck,
+                    return Err(render_contract_migration_check_refused(
                         response.disposition,
                         response.operation.as_ref(),
                         breaking_cutover,

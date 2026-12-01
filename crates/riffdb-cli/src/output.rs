@@ -1233,6 +1233,40 @@ pub(crate) fn render_contract_migration_start_with_notice(
     success(command, status, &operation)
 }
 
+/// Renders a migration check that did not succeed inside a command that must
+/// go on to apply it (`application deploy --migrate`, `push --migrate`). The
+/// check's operation, with its typed failure class, is the error body; the
+/// command fails because nothing was applied.
+pub(crate) fn render_contract_migration_check_refused(
+    disposition: i32,
+    operation: Option<&v1::ContractMigrationOperation>,
+    breaking_client_cutover: bool,
+) -> Terminal {
+    let command = CommandIdentity::MigrationCheck;
+    let status = match v1::ContractMigrationStartDisposition::try_from(disposition) {
+        Ok(v1::ContractMigrationStartDisposition::Accepted) => "accepted",
+        Ok(v1::ContractMigrationStartDisposition::AlreadyAccepted) => "already_accepted",
+        Ok(v1::ContractMigrationStartDisposition::Terminal) => "terminal",
+        Ok(v1::ContractMigrationStartDisposition::AlreadyApplied) => "already_applied",
+        _ => return rendering_failure(command),
+    };
+    let Some(mut dto) =
+        operation.and_then(|operation| MigrationOperationDto::new(status, operation))
+    else {
+        return rendering_failure(command);
+    };
+    if breaking_client_cutover {
+        dto.client_cutover_notice = Some("[breaking_client_cutover]");
+    }
+    local_error_with(
+        command,
+        &dto,
+        "migration_check_failed",
+        "the contract migration check did not succeed; no migration was applied",
+        1,
+    )
+}
+
 pub(crate) fn render_contract_migration_operation(
     response: &v1::GetContractMigrationOperationResponse,
 ) -> Terminal {

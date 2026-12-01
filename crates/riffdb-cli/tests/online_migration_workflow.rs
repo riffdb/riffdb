@@ -1356,6 +1356,436 @@ async fn cli_migration_status_reports_operator_aborted_and_the_retained_backup()
     Ok(())
 }
 
+/// A successor whose migration the stored predecessor rows cannot satisfy.
+const V1_TO_V2_REFUSED_MIGRATION: &str = r#"
+migration OnlineWorkflowSuite from 1 to 2 {
+  transform Ticket {
+    require old.points >= 1000
+    set priority_score = old.points + 10
+  }
+}
+"#;
+
+/// A unified deploy or push whose migration check fails closed must itself
+/// fail: a non-zero exit, `ok: false`, and the typed failure of the check.
+/// Reporting the refused check as success would let an operator, or a script
+/// gating on the exit status, believe the successor is live.
+// req: MIG-024
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unified_deploy_and_push_fail_when_the_migration_check_fails() -> TestResult<()> {
+    let work = tempfile::Builder::new()
+        .prefix("riffdb-online-mig-refused-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let bins = WorkspaceBinaries::resolve(work.path())?;
+    let server_port = reserve_loopback_port()?;
+    let certs = TlsMaterial::copy_from_fixtures(work.path())?;
+    let server_config = write_multi_db_server_config(work.path(), server_port, &certs)?;
+    let mut server = DaemonProcess::spawn(&bins.riffdbd, &server_config)?;
+    server.wait_ready()?;
+
+    let endpoint = format!("https://127.0.0.1:{server_port}");
+    let op_cred = work.path().join("operator-default.credential");
+    bootstrap_operator_with_migration(
+        &bins.riffdb,
+        work.path(),
+        &endpoint,
+        &certs.ca_pem,
+        "default",
+        LINEAGE,
+        &op_cred,
+    )?;
+
+    let app_dir = work.path().join("app");
+    for dir in [
+        "riffdb/queries",
+        "riffdb/reactive",
+        "riffdb/migrations",
+        "riffdb/parents",
+        "generated",
+    ] {
+        fs::create_dir_all(app_dir.join(dir))?;
+    }
+    write_project_toml(&app_dir, server_port, &op_cred, &certs.ca_pem)?;
+    stage_app_version(
+        &app_dir,
+        1,
+        V1_CONTRACT,
+        None,
+        ("GetTicket", QUERY_GET_V1),
+        QUERY_LIST_V1,
+        &reactive_module_source(1),
+        &["CreateTicket"],
+    )?;
+    let app_cred = work.path().join("app.credential");
+    let push = run_cli_json(
+        &bins.riffdb,
+        &app_dir,
+        &[
+            "push",
+            "--provision-role",
+            APP_ROLE,
+            "--credential-output",
+            path_str(&app_cred)?,
+        ],
+    )?;
+    assert_eq!(push["ok"], true);
+    let payload = json!({
+        "req_key": "refused-1",
+        "org_id": deterministic_uuid(1),
+        "ticket_id": deterministic_uuid(2),
+        "title": "below the required points",
+        "points": 5,
+    })
+    .to_string();
+    let created = run_admin_cli_json(
+        &bins.riffdb,
+        &app_dir,
+        &endpoint,
+        &certs.ca_pem,
+        &app_cred,
+        &["command", "run", "CreateTicket", "--input-json", &payload],
+    )?;
+    assert_eq!(created["ok"], true, "{created}");
+
+    stage_app_version(
+        &app_dir,
+        2,
+        V2_CONTRACT,
+        Some(("0001_v2", V1_TO_V2_REFUSED_MIGRATION)),
+        ("GetTicket", QUERY_GET_V2),
+        QUERY_LIST_V1,
+        &reactive_module_source(2),
+        &["CreateTicket"],
+    )?;
+    let lock = run_admin_cli_json(
+        &bins.riffdb,
+        &app_dir,
+        &endpoint,
+        &certs.ca_pem,
+        &op_cred,
+        &["application", "lock", "--write"],
+    )?;
+    assert_eq!(lock["ok"], true);
+
+    let role_flags = [
+        "--provision-role",
+        APP_ROLE,
+        "--replace-role-credential",
+        "--credential-output",
+        path_str(&app_cred)?,
+    ];
+    let connection = [
+        "--output",
+        "json",
+        "--endpoint",
+        &endpoint,
+        "--tls-trust-root",
+        path_str(&certs.ca_pem)?,
+        "--tls-server-name",
+        "127.0.0.1",
+        "--database",
+        "default",
+        "--credential-file",
+        path_str(&op_cred)?,
+    ];
+    let deploy = [
+        &connection[..],
+        &["application", "deploy", "--migrate"],
+        &role_flags,
+    ]
+    .concat();
+    let push = [&connection[..], &["push", "--migrate"], &role_flags].concat();
+    let up = [&connection[..], &["migrate", "up"]].concat();
+    for args in [&deploy, &push, &up] {
+        let out = run_cli(&bins.riffdb, &app_dir, args)?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "{args:?} must exit non-zero when the migration check fails: {stdout}"
+        );
+        let body: Value = serde_json::from_slice(&out.stdout)
+            .map_err(|error| err(format!("{args:?}: {error}: {stdout} {stderr}")))?;
+        assert_eq!(body["ok"], false, "{args:?}: {body}");
+        assert_eq!(body["error"]["kind"], "check", "{args:?}: {body}");
+        assert_eq!(body["error"]["phase"], "failed_closed", "{args:?}: {body}");
+        assert_eq!(
+            body["error"]["failure"], "invalid_predecessor",
+            "{args:?} names the typed check failure: {body}"
+        );
+    }
+
+    server.stop()?;
+    Ok(())
+}
+
+const DESK_LINEAGE: &str = "ChildDesk";
+
+/// The WP-973 campaign's aggregate shape: a log root and its element child.
+/// The child names the root key fields with its own field IDs.
+const DESK_V1_CONTRACT: &str = r#"
+contract ChildDesk version 1 {
+  entity DeskLog {
+    key (organization_id: uuid, log_id: uuid)
+    field length: u64
+  }
+
+  entity DeskElement {
+    key (organization_id: uuid, log_id: uuid, element_id: uuid)
+    field position: u64
+    field assignee_id: uuid
+    field day: u64
+    field weight: u64
+    index by_position (organization_id, log_id, position)
+  }
+
+  aggregate DeskLogs {
+    root DeskLog
+    child DeskElement
+    partition_by organization_id
+    conflict_key (organization_id, log_id)
+  }
+
+  command Append {
+    input idempotency_key: string<128>
+    input organization_id: uuid
+    input log_id: uuid
+    input element_id: uuid
+    input assignee_id: uuid
+    idempotency_key idempotency_key
+    create DeskLog(organization_id, log_id) as log
+      else LogExists { log_id: log_id }
+    create DeskElement(organization_id, log_id, element_id) as element
+      else ElementExists { element_id: element_id }
+    set log.length = 1
+    set element.position = 0
+    set element.assignee_id = assignee_id
+    set element.day = 1
+    set element.weight = 2
+    return Appended { length: log.length }
+  }
+
+  command Touch {
+    input idempotency_key: string<128>
+    input organization_id: uuid
+    input log_id: uuid
+    idempotency_key idempotency_key
+    create DeskLog(organization_id, log_id) as log
+      else LogExists { log_id: log_id }
+    set log.length = 0
+    return Touched { length: log.length }
+  }
+
+  role DeskAgent {
+    commands (Append)
+  }
+}
+"#;
+
+const DESK_QUERY_GET_LOG: &str = r#"
+query GetLog(
+    $organization_id: DeskLog.organization_id,
+    $log_id: DeskLog.log_id,
+) {
+    one log from DeskLog
+        where organization_id == $organization_id && log_id == $log_id
+        else NotFound
+
+    return Found {
+        log: log {
+            log_id
+            length
+        }
+    }
+
+    outcomes Found | NotFound
+}
+"#;
+
+/// The WP-973 campaign's migration: the successor changes only a role, so
+/// the migration acknowledges it and rewrites no row. The check still derives
+/// the partition of every stored row, including the aggregate's child rows,
+/// and must accept them.
+// req: MIG-024
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unified_deploy_migrates_a_database_holding_aggregate_child_rows() -> TestResult<()> {
+    let successor = DESK_V1_CONTRACT
+        .replace("version 1", "version 2")
+        .replace("    commands (Append)\n", "    commands (Append, Touch)\n");
+    assert!(successor.contains("(Append, Touch)"), "fixture rewrite");
+    let migration = "migration ChildDesk from 1 to 2 {\n  acknowledge role DeskAgent\n}\n";
+
+    let work = tempfile::Builder::new()
+        .prefix("riffdb-online-mig-child-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let bins = WorkspaceBinaries::resolve(work.path())?;
+    let server_port = reserve_loopback_port()?;
+    let certs = TlsMaterial::copy_from_fixtures(work.path())?;
+    let server_config = write_multi_db_server_config(work.path(), server_port, &certs)?;
+    let mut server = DaemonProcess::spawn(&bins.riffdbd, &server_config)?;
+    server.wait_ready()?;
+
+    let endpoint = format!("https://127.0.0.1:{server_port}");
+    let op_cred = work.path().join("operator-default.credential");
+    bootstrap_operator_with_migration(
+        &bins.riffdb,
+        work.path(),
+        &endpoint,
+        &certs.ca_pem,
+        "default",
+        DESK_LINEAGE,
+        &op_cred,
+    )?;
+    let app_dir = work.path().join("app");
+    for dir in ["riffdb/migrations", "riffdb/parents", "generated"] {
+        fs::create_dir_all(app_dir.join(dir))?;
+    }
+    write_project_toml(&app_dir, server_port, &op_cred, &certs.ca_pem)?;
+    stage_desk_app_version(&app_dir, 1, DESK_V1_CONTRACT, None)?;
+    let app_cred = work.path().join("app.credential");
+    let push = run_cli_json(
+        &bins.riffdb,
+        &app_dir,
+        &[
+            "push",
+            "--provision-role",
+            APP_ROLE,
+            "--credential-output",
+            path_str(&app_cred)?,
+        ],
+    )?;
+    assert_eq!(push["ok"], true, "{push}");
+    let payload = json!({
+        "idempotency_key": "append-1",
+        "organization_id": deterministic_uuid(1),
+        "log_id": deterministic_uuid(2),
+        "element_id": deterministic_uuid(3),
+        "assignee_id": deterministic_uuid(4),
+    })
+    .to_string();
+    let appended = run_admin_cli_json(
+        &bins.riffdb,
+        &app_dir,
+        &endpoint,
+        &certs.ca_pem,
+        &app_cred,
+        &["command", "run", "Append", "--input-json", &payload],
+    )?;
+    assert_eq!(appended["ok"], true, "{appended}");
+
+    stage_desk_app_version(&app_dir, 2, &successor, Some(("0001_v2", migration)))?;
+    let lock = run_admin_cli_json(
+        &bins.riffdb,
+        &app_dir,
+        &endpoint,
+        &certs.ca_pem,
+        &op_cred,
+        &["application", "lock", "--write"],
+    )?;
+    assert_eq!(lock["ok"], true, "{lock}");
+    let deploy = run_cli(
+        &bins.riffdb,
+        &app_dir,
+        &[
+            "--output",
+            "json",
+            "--endpoint",
+            &endpoint,
+            "--tls-trust-root",
+            path_str(&certs.ca_pem)?,
+            "--tls-server-name",
+            "127.0.0.1",
+            "--database",
+            "default",
+            "--credential-file",
+            path_str(&op_cred)?,
+            "application",
+            "deploy",
+            "--migrate",
+            "--provision-role",
+            APP_ROLE,
+            "--replace-role-credential",
+            "--credential-output",
+            path_str(&app_cred)?,
+        ],
+    )?;
+    let body: Value = serde_json::from_slice(&deploy.stdout)?;
+    assert_ne!(
+        body["error"]["failure"], "invalid_predecessor",
+        "the check must not refuse a stored aggregate child row: {body}"
+    );
+    assert!(deploy.status.success(), "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+    assert_eq!(body["result"]["contract_version"], "2", "{body}");
+
+    server.stop()?;
+    Ok(())
+}
+
+fn stage_desk_app_version(
+    app_dir: &Path,
+    version: u64,
+    contract_src: &str,
+    migration: Option<(&str, &str)>,
+) -> TestResult<()> {
+    let migrations_json = if let Some((mig_name, mig_src)) = migration {
+        let prev_bundle_rel = format!("riffdb/parents/v{}.contract.bundle", version - 1);
+        fs::copy(
+            app_dir.join("generated/riffdb.contract.bundle"),
+            app_dir.join(&prev_bundle_rel),
+        )?;
+        let mig_rel = format!("riffdb/migrations/{mig_name}.riffm");
+        fs::write(app_dir.join(&mig_rel), mig_src)?;
+        vec![json!({ "source": mig_rel, "parent_bundle": prev_bundle_rel })]
+    } else {
+        Vec::new()
+    };
+    fs::write(app_dir.join("riffdb/contract.riff"), contract_src)?;
+    fs::create_dir_all(app_dir.join("riffdb/queries"))?;
+    fs::write(
+        app_dir.join("riffdb/queries/get_log.riffq"),
+        DESK_QUERY_GET_LOG,
+    )?;
+    let manifest = json!({
+        "schema": "riffdb.application-source/v7",
+        "application": "child-desk",
+        "contract": {
+            "source": "riffdb/contract.riff",
+            "lineage": DESK_LINEAGE,
+            "version": version
+        },
+        "generation": { "rust": "generated/rust/client.rs" },
+        "migrations": migrations_json,
+        "query_modules": [{
+            "name": "desk_queries",
+            "version": version,
+            "queries": [{ "name": "GetLog", "source": "riffdb/queries/get_log.riffq" }]
+        }],
+        "reactive_modules": [],
+        "roles": [
+            {
+                "name": APP_ROLE,
+                "environment": "development",
+                "tenant_scope": "global",
+                "queries": ["GetLog"],
+                "commands": ["Append", "Touch"],
+                "event_streams": [],
+                "watch_queries": [],
+                "agent_subscriptions": [],
+                "row_policies": []
+            }
+        ],
+        "seed_inputs": []
+    });
+    fs::write(
+        app_dir.join("riffdb.application.json"),
+        serde_json::to_vec_pretty(&manifest)?,
+    )?;
+    Ok(())
+}
+
 /// Resolves the real daemon with fixture-only online cutover barriers.
 fn resolve_online_cutover_fixture_daemon(work: &Path) -> TestResult<PathBuf> {
     const NAME: &str = "riffdbd-online-cutover-fixture";

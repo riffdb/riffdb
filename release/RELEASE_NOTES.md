@@ -532,6 +532,23 @@ are not part of the `v0.2.5` artifacts.
   wait, or when every waiting place is taken, it still returns the retryable
   `StorageUnavailable`. It never waits for a task whose phase is not terminal.
   See `docs/backup-restore.md`.
+- **A contract migration carries aggregate child rows.** The migration check
+  and apply derived each row's partition by evaluating the aggregate's
+  partition expression, which names the root entity's key fields, against the
+  row's own field IDs. A child entity gives the root key fields its own field
+  IDs, so a database holding any child row (`child` in an `aggregate`) refused
+  every migration as `invalid_predecessor` (`RDB-M102`), or, when the child
+  field carrying the root's field ID had the same type, applied the migration
+  with index entries filed under the wrong partition. The partition now comes
+  from the root-key prefix of the row's own key, as history validation and
+  command prefixes already derive it. Partition-scoped application export
+  filters child rows by the same derivation.
+- **A unified deploy whose migration check fails is a failure.** `riffdb
+  application deploy --migrate`, `riffdb push --migrate`, and `riffdb migrate
+  up` now exit `1` with `ok: false` when the migration check does not succeed;
+  the error body is the check operation with its `phase` and `failure`.
+  Previously they exited `0` and reported the refused check as a successful
+  result, though nothing was applied. See `docs/contracts/MIGRATIONS.md`.
 
 ## Product Binaries
 
