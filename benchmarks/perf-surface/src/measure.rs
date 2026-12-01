@@ -50,6 +50,10 @@ pub struct VariantMeasurement {
     /// daemon that predates the census, so an A/B against an older binary
     /// still runs; it is never read as zero.
     pub rotation_waits: Option<u64>,
+    /// Journal rotations (asynchronous checkpoint starts) from the writer
+    /// checkpoint census, so a zero `rotation_waits` is read beside the
+    /// number of rotations it covers.
+    pub rotations: Option<u64>,
     /// Wall time spent waiting for the projection to reach the authoritative
     /// head after the publish phase. Zero for a variant that declares none.
     /// Reported rather than folded into `elapsed`, so a throughput figure and
@@ -324,6 +328,7 @@ pub async fn measure_variant(
         .ok_or_else(|| SessionError::Rpc("shutdown emitted no writer evidence".to_owned()))?;
     let stderr = stderr.lock().map(|lines| lines.clone()).unwrap_or_default();
     let rotation_waits = parse_rotation_waits(&stderr);
+    let rotations = parse_rotations(&stdout);
 
     Ok(VariantMeasurement {
         name: name.to_owned(),
@@ -333,6 +338,7 @@ pub async fn measure_variant(
         elapsed,
         first_deploy,
         rotation_waits,
+        rotations,
         committed_commands: census.0,
         frame_bytes: census.1,
         segment_bytes: census.2,
@@ -378,6 +384,20 @@ fn parse_rotation_waits(stderr: &[String]) -> Option<u64> {
         .find_map(|line| line.strip_prefix("riffdb-journal-spare-census-v1\t"))?
         .split('\t')
         .find_map(|field| field.strip_prefix("rotation_waits="))?
+        .parse()
+        .ok()
+}
+
+/// Reads the asynchronous checkpoint start count, the first field of the
+/// writer checkpoint census.
+fn parse_rotations(stdout: &[String]) -> Option<u64> {
+    stdout
+        .iter()
+        .rev()
+        .find_map(|line| line.strip_prefix("riffdb-writer-checkpoint-census-v1\t"))?
+        .split(',')
+        .next()?
+        .trim()
         .parse()
         .ok()
 }

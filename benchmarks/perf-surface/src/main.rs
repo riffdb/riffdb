@@ -94,6 +94,7 @@ fn report_row(measurement: &VariantMeasurement) {
          frame_bytes_per_doc={frame:.1} \
          segment_bytes_per_doc={segment:.1} \
          writer_busy_us_per_doc={busy:.1} \
+         rotations={rotations} \
          rotation_waits={waits} \
          first_deploy_ms={deploy:.0} \
          commit_us_per_doc={commit:.1} \
@@ -108,6 +109,9 @@ fn report_row(measurement: &VariantMeasurement) {
         frame = measurement.frame_bytes_per_document(),
         segment = measurement.segment_bytes_per_document(),
         busy = measurement.writer_busy_us_per_document(),
+        rotations = measurement
+            .rotations
+            .map_or_else(|| "none".to_owned(), |rotations| rotations.to_string()),
         waits = measurement
             .rotation_waits
             .map_or_else(|| "none".to_owned(), |waits| waits.to_string()),
