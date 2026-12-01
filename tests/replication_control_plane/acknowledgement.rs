@@ -485,3 +485,354 @@ async fn audit_only_administrative_answers_are_released_under_quorum_acknowledge
     stop(&mut follower);
     stop(&mut seed);
 }
+
+/// Each changelog receipt a tail stream served: when it arrived, its
+/// sequence and attribution.
+type Served = std::sync::Arc<
+    std::sync::Mutex<Vec<(Instant, u64, riffdb_storage_api::ChangelogAttributionV3)>>,
+>;
+
+/// Tails the running primary from `history`'s tail with the replication
+/// credential and records every receipt it serves.
+async fn record_tail(
+    fixture: &support::Fixture,
+    token: &str,
+    history: riffdb_storage_api::ChangelogHistoryStateV3,
+) -> (Served, tokio::task::JoinHandle<()>) {
+    use riffdb_storage_api::ChangelogFrameV3;
+    let frontier = |value: Option<u64>| {
+        Some(v1::FrontierPosition {
+            position: Some(match value {
+                Some(value) => v1::frontier_position::Position::AppliedThrough(value),
+                None => v1::frontier_position::Position::BeforeFirst(v1::Unit {}),
+            }),
+        })
+    };
+    let lineage = history.lineage();
+    let after = history.tail();
+    let mut request = tonic::Request::new(v1::StreamChangelogRequest {
+        request_id: fresh_request_id(),
+        database_id: lineage.database_id().as_bytes().to_vec(),
+        history_incarnation: lineage.history_incarnation(),
+        leadership_epoch: lineage.leadership_epoch().get(),
+        readable_format: ChangelogFrameV3::IDENTITY.into(),
+        catalog_digest: lineage.catalog_digest().to_vec(),
+        after: Some(v1::ReplicationPosition {
+            transaction_sequence: after.sequence().get(),
+            history_hash: after.history_hash().to_vec(),
+            application_frontier: frontier(after.frontier().application().map(|v| v.get())),
+            administration_frontier: frontier(after.frontier().administration().map(|v| v.get())),
+        }),
+        maximum_frame_bytes: riffdb_storage_api::MAX_CHANGELOG_FRAME_BYTES as u64,
+        maximum_transitions: riffdb_storage_api::MAX_STAGED_COMMANDS as u64,
+        ..Default::default()
+    });
+    let mut credential: tonic::metadata::MetadataValue<_> =
+        format!("Bearer {token}").parse().unwrap();
+    credential.set_sensitive(true);
+    request.metadata_mut().insert("authorization", credential);
+    let mut stream =
+        riffdb_api_grpc::generated::replication_service_client::ReplicationServiceClient::new(
+            fixture.channel("primary").await,
+        )
+        .max_decoding_message_size(riffdb_storage_api::MAX_CHANGELOG_FRAME_BYTES + 1024)
+        .stream_changelog(riffdb_proto::replication_open_only(request))
+        .await
+        .unwrap()
+        .into_inner();
+    let served = Served::default();
+    let recorded = std::sync::Arc::clone(&served);
+    let reader = tokio::spawn(async move {
+        while let Ok(Some(message)) = stream.message().await {
+            let Some(v1::stream_changelog_response::Item::Frame(bytes)) = message.item else {
+                break;
+            };
+            let arrived = Instant::now();
+            let frame = ChangelogFrameV3::decode(&bytes).unwrap();
+            let mut served = recorded.lock().unwrap();
+            for receipt in frame.receipts() {
+                served.push((
+                    arrived,
+                    receipt.binding().sequence.get(),
+                    receipt.attribution(),
+                ));
+            }
+        }
+    });
+    (served, reader)
+}
+
+/// Samples the follower's applied frontier until `stop` is set and returns
+/// each time it advanced.
+async fn record_applies(
+    fixture: &support::Fixture,
+    admin: &riffdb_client_rust::CallMetadata,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> tokio::task::JoinHandle<Vec<(Instant, u64)>> {
+    let admin = admin.clone();
+    let mut follower = fixture.client("follower").await;
+    tokio::spawn(async move {
+        let mut applies = Vec::new();
+        let mut last = None;
+        while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+            let applied = follower
+                .stats(
+                    v1::StatsRequest {
+                        request_id: fresh_request_id(),
+                    },
+                    &admin,
+                )
+                .await
+                .unwrap()
+                .last_commit_sequence;
+            if applied != last {
+                last = applied;
+                if let Some(applied) = applied {
+                    applies.push((Instant::now(), applied));
+                }
+            }
+            // The sampling period of the apply-gap measurement; it
+            // synchronizes nothing.
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        applies
+    })
+}
+
+/// ADR-0416's quorum check, with reclamation active: a production-durability
+/// primary under `commit_acknowledgement = "quorum"` with one attached
+/// follower and an online retention target of a few sequences, so the source
+/// reclaims history below the follower's hold throughout. Under continuous
+/// application writes every result is released, none `OutcomeUnknown`; no
+/// acknowledgement yields `ChangedQualification`; every receipt the follower
+/// makes durable is acknowledged, as a hold receipt on the primary, within a
+/// second; and the follower's applied frontier never pauses for more than a
+/// second while writes flow. A journaled reclamation whose cut met a moved
+/// epoch still drops the shared walk (ADR-0416 Amendment 1 decision 4), so
+/// paced rests are reported, not forbidden: retention keeps the revalidated
+/// history short, and the acknowledgement bound is what is held.
+// req: REP-006, REP-003, REP-004
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quorum_releases_every_write_while_the_source_reclaims_history() {
+    use riffdb_storage_api::ChangelogAttributionV3 as Attribution;
+    use riffdb_ticketdesk::*;
+    const WORKLOAD: Duration = Duration::from_secs(60);
+    const BOUND: Duration = Duration::from_secs(1);
+    const QUORUM_TIMEOUT_MS: u64 = 5_000;
+
+    let fixture = Fixture::new();
+    let deadline = Instant::now() + GROUP_TIMEOUT;
+    // Production durability: the standard commit profile.
+    let path = fixture.config("primary");
+    let document = std::fs::read_to_string(&path).unwrap().replacen(
+        "[server]\n",
+        "[server]\nredb_commit_profile = \"standard\"\n",
+        1,
+    );
+    std::fs::write(path, document).unwrap();
+    let mut primary = fixture.start("primary", None);
+    stop(&mut primary);
+    let (lineage, admin, _) = seed_primary(&fixture.database("primary"));
+    primary = fixture.start("primary", None);
+    let mut client = fixture.client("primary").await;
+    let replication = create_replication_capability(&mut client, &admin).await;
+    workload::deploy(&mut client, &admin).await;
+    register_hold(&mut client, &admin, lineage, VOTER, 4096).await;
+    let application = riffdb_client_rust::CallMetadata::authenticated(
+        riffdb_client_rust::BearerCredential::new(
+            &workload::authority_token_with_seed(&mut client, &admin, 41).await,
+        )
+        .unwrap(),
+    );
+    fixture.configure_source_with_hold(
+        "follower",
+        lineage,
+        &replication,
+        &fixture.endpoint("primary"),
+        &hex(&VOTER),
+    );
+    drop(client);
+    stop(&mut primary);
+    append_replication(
+        &fixture,
+        "primary",
+        &format!(
+            "commit_acknowledgement = \"quorum\"\nquorum_ack_followers = 1\nquorum_ack_timeout_ms = {QUORUM_TIMEOUT_MS}\n"
+        ),
+    );
+    // Retain only a few sequences below the application head: the online
+    // lane reclaims history up to the follower's hold, step after step.
+    let config = fixture.config("primary");
+    let mut document = std::fs::read_to_string(&config).unwrap();
+    document
+        .push_str("\n[maintenance.retention]\nretained_sequences = 8\nsequences_per_epoch = 8\n");
+    std::fs::write(&config, document).unwrap();
+    let history = primary_history(&fixture);
+    let yields = fixture.root().join("qualification-yields.tsv");
+    let rests = fixture.root().join("ack-paced-rests.txt");
+    let mut primary = fixture.start_with_env(
+        "primary",
+        None,
+        &[
+            ("RIFFDB_TEST_QUALIFICATION_YIELDS", yields.to_str().unwrap()),
+            ("RIFFDB_TEST_ACK_PACED_RESTS", rests.to_str().unwrap()),
+        ],
+    );
+    let (served, reader) = record_tail(&fixture, &replication, history).await;
+    let mut follower = fixture.start("follower", Some("follower"));
+    // Warm-up: the follower attaches and its first acknowledgements complete
+    // the source's initial, paced, validation.
+    await_quorum_acknowledged_write(&fixture, &application, deadline).await;
+    let yields_before = changed_qualification_yields(&yields);
+    let rests_before = paced_rests(&rests);
+
+    let stop_sampling = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sampler = record_applies(&fixture, &admin, std::sync::Arc::clone(&stop_sampling)).await;
+    let mut writer = TicketDeskClient::new(
+        fixture.application_client().await,
+        application.clone(),
+        riffdb_client_rust::AttemptBudget::new(1).unwrap(),
+    );
+    let workload = Instant::now();
+    let mut released = 0_u32;
+    let mut slowest = Duration::ZERO;
+    while workload.elapsed() < WORKLOAD {
+        let mut organization = [0x6a; 16];
+        organization[12..].copy_from_slice(&released.to_be_bytes());
+        let began = Instant::now();
+        let result = writer
+            .create_organization(CreateOrganizationInput {
+                name: "reclaimed quorum".into(),
+                organization_id: riffdb_app_baseline_core::format_uuid(organization),
+                idempotency_key: format!("reclaimed-quorum-{released}"),
+            })
+            .await;
+        let elapsed = began.elapsed();
+        match result {
+            Ok(result) => assert!(
+                matches!(result.outcome, CreateOrganizationOutcome::Created { .. }),
+                "write {released} was not created"
+            ),
+            Err(error) => panic!("write {released} was not released after {elapsed:?}: {error:?}"),
+        }
+        slowest = slowest.max(elapsed);
+        released += 1;
+    }
+    let ended = Instant::now();
+    // Lets the last write's acknowledgement be served to the tail reader.
+    tokio::time::sleep(2 * BOUND).await;
+    stop_sampling.store(true, std::sync::atomic::Ordering::SeqCst);
+    let applies = sampler.await.unwrap();
+    assert!(!reader.is_finished(), "the tail stream ended");
+    reader.abort();
+    let yields_after = changed_qualification_yields(&yields);
+    let rests_after = paced_rests(&rests);
+    stop(&mut follower);
+    stop(&mut primary);
+
+    let served = served.lock().unwrap().clone();
+    let measured: Vec<_> = served
+        .iter()
+        .filter(|(arrived, _, _)| *arrived >= workload && *arrived <= ended)
+        .collect();
+    let reclamations = measured
+        .iter()
+        .filter(|(_, _, attribution)| {
+            matches!(
+                attribution,
+                Attribution::RetentionPrune | Attribution::HistoryReclamation
+            )
+        })
+        .count();
+    let lags: Vec<_> = measured
+        .iter()
+        .filter(|(_, _, attribution)| *attribution != Attribution::ReplicationSourceHold)
+        .map(|(arrived, sequence, _)| {
+            served
+                .iter()
+                .find(|(_, later, attribution)| {
+                    *attribution == Attribution::ReplicationSourceHold && later > sequence
+                })
+                .map(|(recorded, _, _)| recorded.saturating_duration_since(*arrived))
+        })
+        .collect();
+    let late = lags
+        .iter()
+        .filter(|lag| lag.is_none_or(|lag| lag > BOUND))
+        .count();
+    let slowest_acknowledgement = lags.iter().copied().max().flatten();
+    let applied: Vec<_> = applies
+        .iter()
+        .filter(|(at, _)| *at >= workload && *at <= ended)
+        .collect();
+    let apply_gap = applied
+        .windows(2)
+        .map(|pair| pair[1].0.saturating_duration_since(pair[0].0))
+        .max()
+        .unwrap_or(WORKLOAD);
+    let minimum_resume = primary_history(&fixture).minimum_resume().sequence().get();
+    eprintln!(
+        "{released} quorum writes over {WORKLOAD:?}: slowest release {slowest:?}; \
+         {reclamations} reclamation receipts served, minimum_resume {} -> {minimum_resume}; \
+         ChangedQualification yields {yields_before} -> {yields_after}, paced rests \
+         {rests_before} -> {rests_after}; {} receipts, {late} acknowledged late, slowest \
+         {slowest_acknowledgement:?}; {} follower applies, largest apply gap {apply_gap:?}\n{}",
+        history.minimum_resume().sequence().get(),
+        lags.len(),
+        applied.len(),
+        std::fs::read_to_string(&yields).unwrap_or_default(),
+    );
+    assert!(released >= 50, "only {released} writes were released");
+    assert!(
+        reclamations >= 10,
+        "the source reclaimed history only {reclamations} times during the workload"
+    );
+    assert!(
+        minimum_resume > history.tail().sequence().get(),
+        "reclamation never passed the workload's start"
+    );
+    assert_eq!(
+        yields_after, yields_before,
+        "an acknowledgement's completed validation was revoked"
+    );
+    assert_eq!(
+        late, 0,
+        "{late} receipts were not acknowledged within {BOUND:?}; slowest {slowest_acknowledgement:?}"
+    );
+    assert!(
+        apply_gap <= BOUND,
+        "the follower applied nothing for {apply_gap:?} while writes flowed"
+    );
+}
+
+/// The `ChangedQualification` yields the daemon's test-only counter wrote
+/// to `path`, summed over its closed causes.
+fn changed_qualification_yields(path: &std::path::Path) -> u64 {
+    const CHANGED_QUALIFICATION: [&str; 9] = [
+        "WalkIncomplete",
+        "EpochMovedByOneRebasableReclamation",
+        "EpochMovedWithHistoryReclaimed",
+        "EpochMovedWithoutReclamation",
+        "OwnReclamationNotRebased",
+        "HistoryReplaced",
+        "ContinuationRefusedOther",
+        "RootChanged",
+        "FinishUnvalidated",
+    ];
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .filter(|(cause, _)| CHANGED_QUALIFICATION.contains(cause))
+        .filter_map(|(_, count)| count.split('\t').next()?.trim().parse::<u64>().ok())
+        .sum()
+}
+
+/// The paced acknowledgement rests the daemon's test-only counter wrote to
+/// `path`.
+fn paced_rests(path: &std::path::Path) -> u64 {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or(0)
+}
