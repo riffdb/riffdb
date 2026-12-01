@@ -21,7 +21,10 @@ impl ServerMode {
 
 #[derive(Clone)]
 pub(crate) struct FollowerSourceConfig {
-    pub(crate) tls: TlsClientConfig,
+    /// The configured source's transport; `None` on a node whose control
+    /// plane the public configuration names, which streams from the member
+    /// its plane designates (ADR-0414 Amendment 1).
+    pub(crate) tls: Option<TlsClientConfig>,
     pub(crate) credential: ProtectedFilePath,
     pub(crate) database: DatabaseAlias,
     pub(crate) lineage: ChangelogLineageV3,
@@ -89,7 +92,7 @@ impl FollowerSourceDocument {
             ReplicationSourceHoldIdV1::new(parse_hex16(&self.hold_id).map_err(|_| invalid())?)
                 .ok_or_else(invalid)?;
         Ok(FollowerSourceConfig {
-            tls,
+            tls: Some(tls),
             credential,
             lineage,
             hold,

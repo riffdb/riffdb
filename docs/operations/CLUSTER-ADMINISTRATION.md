@@ -5,16 +5,13 @@ one; see [Control-Plane Configuration](CONTROL-PLANE-CONFIGURATION.md).
 Without one, every `riffdb cluster` command answers
 `cluster_not_configured` and changes nothing.
 
-> **Release limit.** A joining node starts from the join file `member add`
-> writes, but it does not yet find the primary's changelog by itself: it
-> must also be configured as a follower of the designated primary
-> (`[server.replication_source]`, with the `hold_id` its join file records
-> and the primary's recorded cluster listener endpoint as `endpoint`: a
-> member streams only from the cluster listener, under its member
-> certificate, and verifies the primary's member certificate for its
-> recorded `tls_identity`).
-> After a failover, followers are not yet re-attached to the new primary, so
-> a quorum policy releases no write until they are reconfigured.
+> **Release limit.** A follower that holds a store and must cross a `Fork`
+> designation is not yet re-attached across it automatically, so after a
+> failover a quorum policy may release no write until such a follower is
+> rebuilt. A join file that names a member which is no longer the designated
+> primary is not yet refused: the joiner retries until that member serves,
+> so regenerate the file with `cluster status --join-file` after a
+> failover or switchover.
 
 A control plane's voters, learners and replication policy change only
 through `riffdb cluster`. The commands call two administration RPCs,
@@ -89,8 +86,10 @@ before retrying.
 `member add --join-file <path>` also writes the membership it produced as a
 `riffdb.cluster-join/v1` file; `cluster status --join-file <path>` writes
 the current one. The file is public data: the cluster id, each member's
-node id, endpoint, TLS identity, registration hold and role, and
-`designated_node_id`, the member designated when the file was written.
+node id, endpoint, TLS identity, registration hold and role,
+`designated_node_id`, the member designated when the file was written, and
+`database_id` and `history_incarnation`, read from the writing node's own
+store.
 `member add` runs on the designated primary, so its file names that node;
 `cluster status --join-file` names the applied designee, and is refused
 with `cluster_no_designee`, writing nothing, while no designation is
@@ -102,10 +101,17 @@ plane (see [Control-Plane Configuration](CONTROL-PLANE-CONFIGURATION.md)).
 On its first start, the node finds the one record whose endpoint and TLS
 identity are its own, creates its control store under that node id with
 the file's membership in the store's first transaction, and then writes a
-join marker beside its database. A start killed at any step either finds
-nothing and starts again, or finds the store and marker and continues;
-`join_file` is ignored once the store governs. The node refuses to start,
-changing nothing, when:
+join marker beside its database. It is started as a follower
+(`mode = "follower"` or `--mode follower`) and configures no
+`[server.replication_source]`: a control-plane node with one refuses to
+start (`control_plane_with_replication_source`). With an empty data
+directory it bootstraps from the member the file designates, under its own
+registration hold and member certificate, naming the file's database id and
+history incarnation; afterwards each stream follows the designated primary
+its control plane applies, and a node with a store names its store's
+lineage. A start killed at any step either finds nothing and starts again,
+or finds the store and marker and continues; `join_file` is ignored once
+the store governs. The node refuses to start, changing nothing, when:
 
 | Condition | Refusal reason |
 | --- | --- |
@@ -115,6 +121,11 @@ changing nothing, when:
 | The file names another cluster or node than this node's control store or join marker | `control_plane_join_of_another_identity` |
 | A join marker exists without its control store | `control_plane_join_marker_without_store` |
 | A control store records no membership | `control_store_without_membership` |
+| The designated member refuses the file's history incarnation as `FOREIGN_LINEAGE` on the first bootstrap | `control_plane_join_file_stale` |
+
+A stale file's refusal keeps the control store and join marker its start
+wrote; regenerate the file with `cluster status --join-file`, set
+`join_file` to it, and start again.
 
 `cluster init` writes the control store with its seed in the store's
 first transaction and then the join marker, so an init killed before it

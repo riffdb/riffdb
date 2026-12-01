@@ -599,10 +599,23 @@ impl ServerConfig {
                 server_toml_authorization_diagnostics,
             )?
         };
-        if databases
-            .iter()
-            .any(|database| database.follower.is_some() != (mode == ServerMode::Follower))
-        {
+        // A control-plane node follows the designee its plane applies: it
+        // configures no source, and its follower source is bound at start
+        // (ADR-0414 Amendment 1 decision 4).
+        if databases.iter().any(|database| {
+            database.replication.control_plane.is_some() && database.follower.is_some()
+        }) {
+            return Err(ServerConfigError::ControlPlaneWithReplicationSource);
+        }
+        if databases.iter().any(|database| {
+            let sourced =
+                database.follower.is_some() || database.replication.control_plane.is_some();
+            if mode == ServerMode::Follower {
+                !sourced
+            } else {
+                database.follower.is_some()
+            }
+        }) {
             return Err(ServerConfigError::InvalidFollowerConfiguration);
         }
         if mode == ServerMode::Follower
@@ -920,17 +933,16 @@ impl ServerConfig {
             ));
         }
         for database in &self.databases {
-            if let Some(source) = &database.follower {
-                for file in [
-                    source.credential.as_path(),
-                    source.tls.trust_root().as_path(),
-                ] {
+            if let Some(source) = &database.follower
+                && let Some(tls) = &source.tls
+            {
+                for file in [source.credential.as_path(), tls.trust_root().as_path()] {
                     let file = lexical_absolute(file, current_directory)?;
                     if paths.iter().any(|(_, owned)| paths_overlap(&file, owned)) {
                         return Err(ServerConfigError::InvalidFollowerConfiguration);
                     }
                 }
-                if source.credential.as_path() == source.tls.trust_root().as_path() {
+                if source.credential.as_path() == tls.trust_root().as_path() {
                     return Err(ServerConfigError::InvalidFollowerConfiguration);
                 }
             }
@@ -2165,6 +2177,9 @@ pub(crate) enum ServerConfigError {
     ControlPlaneMaterial(ControlPlaneMaterialRefusal),
     /// A joining node's start was refused (ADR-0414 decisions 4 and 5).
     ControlPlaneJoin(ControlPlaneJoinRefusal),
+    /// `[server.replication_source]` beside a control plane, whose node
+    /// follows the applied designation (ADR-0414 Amendment 1 decision 4).
+    ControlPlaneWithReplicationSource,
     UnknownOption,
     MissingValue,
     DuplicateOption,
@@ -2230,6 +2245,9 @@ impl ServerConfigError {
             Self::ControlPlanePolicyDisagrees => Some("control_plane_policy_disagrees"),
             Self::ControlPlaneDatabase => Some("control_plane_database"),
             Self::ControlPlaneJoin(refusal) => Some(refusal.reason()),
+            Self::ControlPlaneWithReplicationSource => {
+                Some("control_plane_with_replication_source")
+            }
             Self::ControlStoreWithoutControlPlane { .. } => {
                 Some("control_store_without_control_plane")
             }
@@ -2281,6 +2299,9 @@ impl fmt::Display for ServerConfigError {
             }
             Self::ControlPlaneMaterial(refusal) => return refusal.fmt(formatter),
             Self::ControlPlaneJoin(refusal) => return refusal.fmt(formatter),
+            Self::ControlPlaneWithReplicationSource => {
+                "a control-plane node follows the designated primary its plane applies, never a configured source; remove [server.replication_source] and start a joining node from its join_file"
+            }
             Self::UnknownOption => "unknown riffdbd option",
             Self::MissingValue => "riffdbd option is missing its value",
             Self::DuplicateOption => "riffdbd option was supplied more than once",

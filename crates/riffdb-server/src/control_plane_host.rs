@@ -122,6 +122,20 @@ pub(crate) struct ControlPlaneSettings {
     /// Why that join file could not be read for this node, if it could
     /// not; refused at start unless the store already governs.
     pub(crate) join_refusal: Option<crate::config::ControlPlaneJoinRefusal>,
+    /// What the join file names for an empty directory's first bootstrap:
+    /// the designee and the database lineage (ADR-0414 Amendments 1 and 2).
+    pub(crate) first_bootstrap: Option<FirstBootstrap>,
+}
+
+/// An empty directory's first bootstrap, as its join file names it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct FirstBootstrap {
+    /// The member designated when the file was written.
+    pub(crate) designee: ControlNodeIdV1,
+    /// The writer's database id.
+    pub(crate) database_id: [u8; 16],
+    /// The writer's history incarnation.
+    pub(crate) history_incarnation: u64,
 }
 
 static SETTINGS: OnceLock<ControlPlaneSettings> = OnceLock::new();
@@ -1016,11 +1030,214 @@ pub(crate) fn configure(
         driver: None,
         joins_from_file: plane.join_file.is_some(),
         join_refusal,
+        first_bootstrap: join.as_ref().map(|join| FirstBootstrap {
+            designee: join.designee,
+            database_id: join.database_id,
+            history_incarnation: join.history_incarnation,
+        }),
     };
     // A plane the fixture environment configured is not configured twice.
     SETTINGS
         .set(settings)
         .map_err(|_| ServerConfigError::InvalidControlPlaneConfiguration)
+}
+
+/// Why a control-plane node's follower source could not be bound at start.
+#[derive(Debug)]
+pub(crate) enum MemberSourceError {
+    /// The configuration cannot name a source, with its typed remedy.
+    Config(crate::config::ServerConfigError),
+    /// The local store or control store could not be read.
+    Store(riffdb_storage_api::StorageError),
+}
+
+/// Binds the follower source of a node whose control plane the public
+/// configuration names, before any role starts (ADR-0414 decision 4(f) and
+/// Amendments 1 and 2). Such a node configures no source: it streams under
+/// its own registration hold, with the plane's credential, from the member
+/// the plane designates, resolved at each stream (`designee_endpoint`). A
+/// node that holds a store names its store's lineage; an empty directory
+/// names the lineage its join file carries, at epoch 1, and adopts the
+/// manifest fence's lineage (ADR-0403 decision 6). A primary, and a node
+/// whose plane the fixture environment configured, are left as they are.
+pub(crate) fn bind_member_source(
+    config: &mut crate::config::ServerConfig,
+) -> Result<(), MemberSourceError> {
+    use crate::config::{ControlPlaneJoinRefusal as Refusal, ServerConfigError, ServerMode};
+    let Some(settings) = SETTINGS.get() else {
+        return Ok(());
+    };
+    let follower_mode = config.mode() == ServerMode::Follower;
+    let Some(database) = config.databases_mut().iter_mut().find(|database| {
+        database.alias().as_str() == settings.database
+            && database.replication().control_plane.is_some()
+    }) else {
+        return Ok(());
+    };
+    // An attached-follower role state (a demotion) already names the store's
+    // lineage and hold; otherwise only a follower start binds a source.
+    let bound = database
+        .follower()
+        .map(|source| (source.lineage, source.hold));
+    if bound.is_none() && !follower_mode {
+        return Ok(());
+    }
+    // A join file that could not be read for this node is the reason no
+    // source can be named; its refusal carries the remedy.
+    let invalid = || {
+        MemberSourceError::Config(settings.join_refusal.map_or(
+            ServerConfigError::InvalidFollowerConfiguration,
+            ServerConfigError::ControlPlaneJoin,
+        ))
+    };
+    let store_path = database.database_path().to_path_buf();
+    let exists = match std::fs::symlink_metadata(&store_path) {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => return Err(invalid()),
+    };
+    // What the local stores say: the follower store's lineage, and the
+    // control store's record of this node's hold.
+    let mut local_lineage = None;
+    let mut own_hold = settings.own.registration_hold;
+    if exists || bound.is_none() {
+        let owner = riffdb_storage_redb::RedbMaintenanceStorage::acquire_for_startup_recovery(
+            &store_path,
+            database.backup_root(),
+        )
+        .map_err(MemberSourceError::Store)?;
+        if exists {
+            match owner
+                .read_attached_follower_history_state()
+                .map_err(MemberSourceError::Store)?
+            {
+                Some(history) => local_lineage = Some(history.lineage()),
+                // A primary store may hold writes outside the cluster.
+                None if bound.is_none() => {
+                    return Err(MemberSourceError::Config(
+                        ServerConfigError::ControlPlaneJoin(Refusal::JoinWithPrimaryStore),
+                    ));
+                }
+                None => {}
+            }
+        }
+        match owner.open_control_store() {
+            Ok(store) => {
+                let me = store.identity().node_id;
+                let state = store
+                    .read_state_machine()
+                    .map_err(MemberSourceError::Store)?;
+                let initial = store
+                    .read_initial_membership()
+                    .map_err(MemberSourceError::Store)?;
+                let record = state
+                    .membership
+                    .members()
+                    .get(&me)
+                    .or_else(|| initial.as_ref()?.membership.members().get(&me));
+                if let Some(record) = record {
+                    own_hold = own_hold.or(record.registration_hold);
+                }
+            }
+            // No control store yet: the join file names everything.
+            Err(error)
+                if error.kind() == riffdb_storage_api::StorageErrorKind::InvariantViolation => {}
+            Err(error) => return Err(MemberSourceError::Store(error)),
+        }
+    }
+    let (lineage, hold) = match bound {
+        Some(bound) => bound,
+        None => {
+            let lineage = match local_lineage {
+                Some(lineage) => lineage,
+                None => {
+                    let first = settings.first_bootstrap.ok_or_else(invalid)?;
+                    riffdb_storage_api::ChangelogLineageV3::new_with_catalog(
+                        riffdb_types::DatabaseId::from_bytes(first.database_id)
+                            .map_err(|_| invalid())?,
+                        first.history_incarnation,
+                        riffdb_types::LeadershipEpochV1::new(1).ok_or_else(invalid)?,
+                        riffdb_storage_redb::replication_catalog_digest(),
+                    )
+                    .map_err(|_| invalid())?
+                }
+            };
+            let hold = own_hold
+                .and_then(riffdb_storage_api::ReplicationSourceHoldIdV1::new)
+                .ok_or_else(invalid)?;
+            (lineage, hold)
+        }
+    };
+    // No configured transport: each stream opens to the member the plane
+    // designates (`daemon_follower::DesigneePeer`).
+    let source = crate::config::FollowerSourceConfig {
+        tls: None,
+        credential: riffdb_config::ProtectedFilePath::new(settings.credential_file.clone())
+            .map_err(|_| invalid())?,
+        database: database.alias().clone(),
+        lineage,
+        hold,
+    };
+    database.set_follower_override(Some(source));
+    config.set_mode_override(ServerMode::Follower);
+    Ok(())
+}
+
+/// Whether this node starts from its join file into an empty directory:
+/// its first bootstrap names the file's designee and lineage, so a refusal
+/// of that lineage or that source means the file is stale (ADR-0414
+/// Amendments 1 to 3).
+pub(crate) fn first_bootstrap_from_join_file() -> bool {
+    SETTINGS
+        .get()
+        .is_some_and(|settings| settings.first_bootstrap.is_some())
+}
+
+/// The cluster listener endpoint of the member this node streams from: the
+/// latest designation applied by the running plane or, before it runs, by
+/// the opened control store (ADR-0387 decision 10, ADR-0414 decision 4(f));
+/// before any designation is applied, the designee the join file names
+/// (Amendment 1). `None` when none is known or this node is the designee, so
+/// the stream is unavailable for now and retried.
+pub(crate) fn designee_endpoint() -> Option<String> {
+    let settings = SETTINGS.get()?;
+    let (me, designated, membership) = match running() {
+        Some(plane) => {
+            let applied = plane.applied();
+            (
+                Some(plane.node_id()),
+                applied.designation.map(|designation| designation.node_id),
+                Some(applied.membership),
+            )
+        }
+        None => match STORE.lock().unwrap_or_else(PoisonError::into_inner).clone() {
+            Some(store) => {
+                let state = store.read_state_machine().ok()?;
+                (
+                    Some(store.identity().node_id),
+                    state.designation.map(|designation| designation.node_id),
+                    (state.membership_log_id.is_some()).then_some(state.membership),
+                )
+            }
+            None => (None, None, None),
+        },
+    };
+    let designee = designated.or_else(|| settings.first_bootstrap.map(|first| first.designee))?;
+    if Some(designee) == me {
+        return None;
+    }
+    membership
+        .as_ref()
+        .and_then(|membership| membership.members().get(&designee))
+        .or_else(|| {
+            settings
+                .initial
+                .as_ref()?
+                .membership
+                .members()
+                .get(&designee)
+        })
+        .map(|member| member.endpoint.clone())
 }
 
 /// The joiner's and every member's start checks (ADR-0414 decisions 4 and
@@ -2035,6 +2252,7 @@ pub(crate) mod fixture {
             driver: Some(Driver { members, observe }),
             joins_from_file: false,
             join_refusal: None,
+            first_bootstrap: None,
         })
     }
 

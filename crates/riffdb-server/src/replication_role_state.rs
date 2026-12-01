@@ -582,7 +582,7 @@ pub(crate) fn resolve_attached_follower_config(
         .ok_or_else(invalid)?;
     let db_alias = DatabaseAlias::new(database.clone()).map_err(|_| invalid())?;
     Ok(FollowerSourceConfig {
-        tls,
+        tls: Some(tls),
         credential: cred_protected,
         database: db_alias,
         lineage,

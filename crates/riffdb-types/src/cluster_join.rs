@@ -3,7 +3,9 @@
 //! joining node names as its `join_file`. Public data, never a secret or an
 //! authority: a join is authorized only by `member add` and the member leaf.
 //! It names the node designated when it was written (ADR-0414 Amendment 1),
-//! which an empty directory first bootstraps from.
+//! which an empty directory first bootstraps from, and the database id and
+//! history incarnation of the writer's store (ADR-0414 Amendment 2), which
+//! that first bootstrap names.
 use serde::{Deserialize, Serialize};
 
 use crate::MAX_REPLICATION_VOTERS_V1;
@@ -41,6 +43,11 @@ pub struct ClusterJoinFileV1 {
     /// The member designated when the file was written (ADR-0414
     /// Amendment 1): the source of an empty directory's first bootstrap.
     pub designated_node_id: u64,
+    /// The database id the writer's store records (ADR-0414 Amendment 2).
+    pub database_id: [u8; 16],
+    /// The history incarnation the writer's store records (ADR-0414
+    /// Amendment 2), nonzero.
+    pub history_incarnation: u64,
 }
 
 /// Why a join file was refused. Names no value.
@@ -69,6 +76,8 @@ struct Document {
     format: String,
     cluster_id: String,
     designated_node_id: u64,
+    database_id: String,
+    history_incarnation: u64,
     members: Vec<Member>,
 }
 
@@ -108,8 +117,9 @@ fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
 impl ClusterJoinFileV1 {
     /// The checked file: a nonzero cluster id, 1 to the member limit
     /// records, each with a nonzero node id and hold, ids and holds unique,
-    /// at least one voter, and a designee that is one of the records;
-    /// records are put in node id order.
+    /// at least one voter, a designee that is one of the records, and a
+    /// nonzero database id and history incarnation; records are put in node
+    /// id order.
     ///
     /// # Errors
     ///
@@ -118,6 +128,8 @@ impl ClusterJoinFileV1 {
         cluster_id: [u8; 16],
         mut members: Vec<ClusterJoinMemberV1>,
         designated_node_id: u64,
+        database_id: [u8; 16],
+        history_incarnation: u64,
     ) -> Result<Self, ClusterJoinFileError> {
         if members.len() > MAX_CLUSTER_JOIN_MEMBERS_V1 {
             return Err(ClusterJoinFileError::TooLarge);
@@ -129,6 +141,8 @@ impl ClusterJoinFileV1 {
             .collect::<Vec<_>>();
         holds.sort_unstable();
         if cluster_id == [0; 16]
+            || database_id == [0; 16]
+            || history_incarnation == 0
             || members.is_empty()
             || !members.iter().any(|member| member.voter)
             || members
@@ -148,6 +162,8 @@ impl ClusterJoinFileV1 {
             cluster_id,
             members,
             designated_node_id,
+            database_id,
+            history_incarnation,
         })
     }
 
@@ -158,6 +174,8 @@ impl ClusterJoinFileV1 {
             format: CLUSTER_JOIN_FORMAT_V1.to_owned(),
             cluster_id: hex(&self.cluster_id),
             designated_node_id: self.designated_node_id,
+            database_id: hex(&self.database_id),
+            history_incarnation: self.history_incarnation,
             members: self
                 .members
                 .iter()
@@ -211,7 +229,14 @@ impl ClusterJoinFileV1 {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        Self::new(cluster_id, members, document.designated_node_id)
+        let database_id = unhex(&document.database_id).ok_or(ClusterJoinFileError::Malformed)?;
+        Self::new(
+            cluster_id,
+            members,
+            document.designated_node_id,
+            database_id,
+            document.history_incarnation,
+        )
     }
 
     /// The designated member's record.
@@ -241,9 +266,14 @@ mod tests {
     // req: CPC-030
     #[test]
     fn a_join_file_round_trips_and_refuses_every_malformed_shape() {
-        let file =
-            ClusterJoinFileV1::new([7; 16], vec![member(9, 2, false), member(3, 1, true)], 3)
-                .unwrap();
+        let file = ClusterJoinFileV1::new(
+            [7; 16],
+            vec![member(9, 2, false), member(3, 1, true)],
+            3,
+            [5; 16],
+            4,
+        )
+        .unwrap();
         assert_eq!(file.members[0].node_id, 3, "records are in node id order");
         assert_eq!(file.designee().node_id, 3);
         let bytes = file.encode();
@@ -257,9 +287,15 @@ mod tests {
                 .unwrap()
                 .contains("\"designated_node_id\": 3")
         );
+        assert!(
+            std::str::from_utf8(&bytes)
+                .unwrap()
+                .contains("\"history_incarnation\": 4")
+        );
         assert_eq!(ClusterJoinFileV1::decode(&bytes).unwrap(), file);
 
-        let malformed = |cluster, members| ClusterJoinFileV1::new(cluster, members, 1).unwrap_err();
+        let malformed =
+            |cluster, members| ClusterJoinFileV1::new(cluster, members, 1, [5; 16], 4).unwrap_err();
         assert_eq!(
             malformed([0; 16], vec![member(1, 1, true)]),
             ClusterJoinFileError::Malformed
@@ -275,11 +311,20 @@ mod tests {
         );
         // ADR-0414 Amendment 1: the designee is one of the records.
         assert_eq!(
-            ClusterJoinFileV1::new([7; 16], vec![member(1, 1, true)], 2),
+            ClusterJoinFileV1::new([7; 16], vec![member(1, 1, true)], 2, [5; 16], 4),
             Err(ClusterJoinFileError::Malformed)
         );
         assert_eq!(
-            ClusterJoinFileV1::new([7; 16], vec![member(1, 1, true)], 0),
+            ClusterJoinFileV1::new([7; 16], vec![member(1, 1, true)], 0, [5; 16], 4),
+            Err(ClusterJoinFileError::Malformed)
+        );
+        // ADR-0414 Amendment 2: a nonzero database id and incarnation.
+        assert_eq!(
+            ClusterJoinFileV1::new([7; 16], vec![member(1, 1, true)], 1, [0; 16], 4),
+            Err(ClusterJoinFileError::Malformed)
+        );
+        assert_eq!(
+            ClusterJoinFileV1::new([7; 16], vec![member(1, 1, true)], 1, [5; 16], 0),
             Err(ClusterJoinFileError::Malformed)
         );
         assert_eq!(
@@ -310,6 +355,9 @@ mod tests {
             text.replace("07070707", "0707070G"),
             text.replace("\"designated_node_id\": 3", "\"designated_node_id\": 4"),
             text.replace("  \"designated_node_id\": 3,\n", ""),
+            text.replace("  \"history_incarnation\": 4,\n", ""),
+            text.replace("\"history_incarnation\": 4", "\"history_incarnation\": 0"),
+            text.replace("05050505", "0505050G"),
             "{}".to_owned(),
         ] {
             assert_eq!(

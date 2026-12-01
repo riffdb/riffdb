@@ -1093,6 +1093,10 @@ authority.
 selects the separate follower startup path before primary initialization or
 maintenance. The default remains `primary`. Each configured database must have
 one complete `replication_source` block; primary mode rejects such blocks.
+The exception is a database with `[server.replication.control_plane]`: it
+follows the primary its control plane designates and must configure no
+`replication_source` (see
+[Control-Plane Configuration](operations/CONTROL-PLANE-CONFIGURATION.md)).
 The mode follows the usual CLI, environment, then file precedence. Source
 identity and trust settings are file-only and cannot be overridden individually.
 

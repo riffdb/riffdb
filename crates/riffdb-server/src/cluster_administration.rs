@@ -282,6 +282,7 @@ fn initialised_status(initialised: &control_plane_host::Initialised) -> Option<C
         membership_changing: false,
         designated_node_id: None,
         policy: Some(policy_from(initialised.policy)),
+        lineage: None,
     })
 }
 
@@ -366,6 +367,14 @@ fn status_of(plane: &riffdb_replication::ControlPlane) -> Option<ClusterStatus> 
             .designation
             .and_then(|designation| NonZeroU64::new(designation.node_id.get())),
         policy: applied.policy.map(policy_from),
+        // ADR-0414 Amendment 2: read from this node's own store.
+        lineage: control_plane_host::bound_history().and_then(|history| {
+            let lineage = history.lineage();
+            Some((
+                *lineage.database_id().as_bytes(),
+                NonZeroU64::new(lineage.history_incarnation())?,
+            ))
+        }),
     })
 }
 

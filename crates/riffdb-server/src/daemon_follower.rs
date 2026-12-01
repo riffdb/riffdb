@@ -146,14 +146,22 @@ async fn start_inner(
                 result.map_err(DaemonError::ShutdownSignal)?;
                 return Ok(None);
             },
-            result = connect(source.clone()) => result.map_err(DaemonError::Replication)?,
+            result = follower_peer(source.clone()) => result.map_err(DaemonError::Replication)?,
         }
     } else {
-        connect(source.clone())
+        follower_peer(source.clone())
             .await
             .map_err(DaemonError::Replication)?
     };
     let store_instance = bootstrap_store_instance(database).map_err(DaemonError::Replication)?;
+    // An empty directory joining from its join file names the file's
+    // designee and lineage in its first bootstrap (ADR-0414 Amendments 1
+    // and 2): a source that refuses that lineage means the file is stale.
+    let first_bootstrap = crate::control_plane_host::first_bootstrap_from_join_file()
+        && matches!(
+            fs::symlink_metadata(database.database_path()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound
+        );
     // A source that is unavailable for now, or that does not yet record this
     // node as a member (CPC-024), such as a primary whose control
     // plane has not yet designated it and so refuses every write, including
@@ -214,6 +222,18 @@ async fn start_inner(
                             )
                     )
                 ) {
+                    if first_bootstrap
+                        && matches!(
+                            error,
+                            DaemonError::Replication(ReplicationFailure::Source(
+                                riffdb_service::ReplicationStreamErrorV3::ForeignLineage
+                            ))
+                        )
+                    {
+                        return Err(DaemonError::Config(ServerConfigError::ControlPlaneJoin(
+                            crate::config::ControlPlaneJoinRefusal::JoinFileStale,
+                        )));
+                    }
                     return Err(error);
                 }
                 if let DaemonError::Replication(failure) = error {
@@ -302,32 +322,108 @@ async fn start_inner(
 pub(super) async fn connect(
     source: FollowerSourceConfig,
 ) -> Result<Arc<replication_peer::VerifiedReplicationPeer>, ReplicationFailure> {
-    let credential = tokio::task::spawn_blocking(move || {
-        riffdb_auth::load_capability_token_file(source.credential.as_path())
-    })
-    .await
-    .map_err(|_| ReplicationFailure::Unavailable)?
-    .map_err(|_| ReplicationFailure::Unavailable)?;
+    let path = source.credential.as_path().to_path_buf();
+    let credential =
+        tokio::task::spawn_blocking(move || riffdb_auth::load_capability_token_file(&path))
+            .await
+            .map_err(|_| ReplicationFailure::Unavailable)?
+            .map_err(|_| ReplicationFailure::Unavailable)?;
     // Under a control plane the source is a member: the stream runs on its
     // cluster listener under this node's member leaf (ADR-0393 decisions 6
     // and 8, CPC-024). It is whichever primary the plane last designated,
     // and may be down while this node restarts: the peer then connects on
     // first use, so the local store reopens and the plane runs.
     let peer = if crate::control_plane_host::hosted() {
-        let channel =
-            crate::control_plane_host::member_source_channel(source.tls.endpoint().as_str())
-                .await
-                .ok_or(ReplicationFailure::Unavailable)?;
+        let endpoint = designee_or_configured(&source).ok_or(ReplicationFailure::Unavailable)?;
+        let channel = crate::control_plane_host::member_source_channel(&endpoint)
+            .await
+            .ok_or(ReplicationFailure::Unavailable)?;
         replication_peer::VerifiedReplicationPeer::over_member_channel(
             channel,
             credential,
             source.database,
         )
     } else {
-        replication_peer::VerifiedReplicationPeer::connect(source.tls, credential, source.database)
-            .await?
+        let tls = source.tls.ok_or(ReplicationFailure::Unavailable)?;
+        replication_peer::VerifiedReplicationPeer::connect(tls, credential, source.database).await?
     };
     Ok(Arc::new(peer))
+}
+
+/// The member endpoint a control-plane node streams from now: a configured
+/// source's (the fixture environment's), else the designee its plane
+/// applied or its join file names.
+fn designee_or_configured(source: &FollowerSourceConfig) -> Option<String> {
+    match source.tls.as_ref() {
+        Some(tls) => Some(tls.endpoint().as_str().to_owned()),
+        None => crate::control_plane_host::designee_endpoint(),
+    }
+}
+
+/// The follower's source under a control plane (ADR-0387 decision 10,
+/// ADR-0414 decision 4(f)): each stream it opens resolves the member the
+/// plane designates at that moment, so a member or learner re-targets when
+/// the designation changes, without a restart or a configured endpoint. It
+/// streams on that member's cluster listener under this node's member leaf
+/// and hold, with the plane's credential read at each open (NET-007).
+struct DesigneePeer {
+    source: FollowerSourceConfig,
+}
+
+impl DesigneePeer {
+    async fn peer(&self) -> Result<replication_peer::VerifiedReplicationPeer, ReplicationFailure> {
+        let endpoint =
+            designee_or_configured(&self.source).ok_or(ReplicationFailure::Unavailable)?;
+        let channel = crate::control_plane_host::member_source_channel(&endpoint)
+            .await
+            .ok_or(ReplicationFailure::Unavailable)?;
+        let path = self.source.credential.as_path().to_path_buf();
+        let credential =
+            tokio::task::spawn_blocking(move || riffdb_auth::load_capability_token_file(&path))
+                .await
+                .map_err(|_| ReplicationFailure::Unavailable)?
+                .map_err(|_| ReplicationFailure::Unavailable)?;
+        Ok(
+            replication_peer::VerifiedReplicationPeer::over_member_channel(
+                channel,
+                credential,
+                self.source.database.clone(),
+            ),
+        )
+    }
+}
+
+impl ReplicationSourcePort for DesigneePeer {
+    fn primary_fence_source_evidence(
+        &self,
+        request: riffdb_service::PrimaryFenceRequestV1,
+        applied: riffdb_service::ChangelogHistoryPointV3,
+    ) -> riffdb_service::ReplicationFuture<'_, riffdb_service::PrimaryFenceSourceEvidenceV1> {
+        Box::pin(async move {
+            self.peer()
+                .await?
+                .primary_fence_source_evidence(request, applied)
+                .await
+        })
+    }
+
+    fn open(
+        &self,
+        request: ReplicationRequest,
+    ) -> riffdb_service::ReplicationFuture<'_, Box<dyn riffdb_service::ReplicationItemSource>> {
+        Box::pin(async move { self.peer().await?.open(request).await })
+    }
+}
+
+/// The source a follower generation streams from: under a control plane,
+/// the plane's designee at each stream; otherwise the configured source.
+async fn follower_peer(
+    source: FollowerSourceConfig,
+) -> Result<Arc<dyn ReplicationSourcePort>, ReplicationFailure> {
+    if crate::control_plane_host::hosted() && source.tls.is_none() {
+        return Ok(Arc::new(DesigneePeer { source }));
+    }
+    Ok(connect(source).await?)
 }
 
 /// The instance identity a store bootstrapped here takes (`ADR-0398` decision
@@ -570,16 +666,18 @@ mod tests {
     fn source_config(lineage: riffdb_storage_api::ChangelogLineageV3) -> FollowerSourceConfig {
         use riffdb_config::*;
         FollowerSourceConfig {
-            tls: TlsClientConfig::new(
-                CanonicalHttpsEndpoint::parse("https://primary.example:7443").unwrap(),
-                ProtectedFilePath::new(PathBuf::from("/etc/riffdb/ca.pem")).unwrap(),
-                TlsServerIdentity::parse("primary.example").unwrap(),
-                Duration::from_secs(5),
-                Duration::from_secs(30),
-                NonZeroU32::MIN,
-                NonZeroU32::MIN,
-            )
-            .unwrap(),
+            tls: Some(
+                TlsClientConfig::new(
+                    CanonicalHttpsEndpoint::parse("https://primary.example:7443").unwrap(),
+                    ProtectedFilePath::new(PathBuf::from("/etc/riffdb/ca.pem")).unwrap(),
+                    TlsServerIdentity::parse("primary.example").unwrap(),
+                    Duration::from_secs(5),
+                    Duration::from_secs(30),
+                    NonZeroU32::MIN,
+                    NonZeroU32::MIN,
+                )
+                .unwrap(),
+            ),
             credential: ProtectedFilePath::new(PathBuf::from("/etc/riffdb/token")).unwrap(),
             database: DatabaseAlias::default_alias(),
             lineage,

@@ -1286,6 +1286,12 @@ message ClusterStatus {
   uint64 designated_node_id = 5;
   // The latest applied policy.
   ClusterPolicy policy = 6;
+  // The database id the answering node's own store records, 16 bytes;
+  // empty when it has no open store (ADR-0414 Amendment 2).
+  bytes database_id = 7;
+  // The history incarnation the answering node's own store records; 0,
+  // which names none, when it has no open store.
+  uint64 history_incarnation = 8;
 }
 
 // Why a cluster operation was refused; nothing changed.

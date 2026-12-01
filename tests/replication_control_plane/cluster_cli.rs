@@ -628,6 +628,8 @@ async fn a_joiner_refuses_a_primary_store_a_join_file_without_it_and_an_unreadab
                 },
             ],
             11,
+            *lineage.database_id().as_bytes(),
+            lineage.history_incarnation(),
         )
         .unwrap();
         let path = fixture.root().join(file);
@@ -660,14 +662,8 @@ async fn a_joiner_refuses_a_primary_store_a_join_file_without_it_and_an_unreadab
     assert!(!join_marker(&fixture, "primary").exists());
     std::fs::write(fixture.config("primary"), &primary_config).unwrap();
 
-    // A follower whose join file does not record it, then one it cannot read.
-    fixture.configure_source_with_hold(
-        "follower",
-        lineage,
-        &replication,
-        &fixture.endpoint("primary"),
-        &hex(&[0x12; 16]),
-    );
+    // A follower whose join file does not record it, then one it cannot
+    // read. Its source is the plane's, never a configured one.
     let follower_config = std::fs::read_to_string(fixture.config("follower")).unwrap();
     let other = write_join("join-other.json", [0x21; 16], "https://127.0.0.1:2");
     let missing = fixture.root().join("join-missing.json");
@@ -689,6 +685,28 @@ async fn a_joiner_refuses_a_primary_store_a_join_file_without_it_and_an_unreadab
         );
         refused("follower", Some("follower"), reason);
     }
+    // ADR-0414 Amendment 1 decision 4: a control-plane node follows the
+    // applied designation, so a configured source is refused.
+    fixture.configure_source_with_hold(
+        "follower",
+        lineage,
+        &replication,
+        &fixture.endpoint("primary"),
+        &hex(&[0x12; 16]),
+    );
+    configure_member(
+        &fixture,
+        &certificates,
+        "follower",
+        2,
+        port,
+        &join_line(&ours),
+    );
+    refused(
+        "follower",
+        Some("follower"),
+        "control_plane_with_replication_source",
+    );
     let follower_store = riffdb_storage_redb::control_store_path(&fixture.database("follower"));
     assert!(!follower_store.exists(), "a refused join creates no store");
     assert!(
@@ -697,102 +715,44 @@ async fn a_joiner_refuses_a_primary_store_a_join_file_without_it_and_an_unreadab
     );
 }
 
-/// The node id and hold of the member of `status` with `tls_identity`.
-fn member_with_identity(status: &Value, tls_identity: &str) -> (u64, String) {
-    let member = status["members"]
-        .as_array()
-        .expect("members")
-        .iter()
-        .find(|member| member["tls_identity"] == tls_identity)
-        .unwrap_or_else(|| panic!("a member for {tls_identity}: {status}"));
-    (
-        member["node_id"].as_u64().expect("a node id"),
-        member["registration_hold"]
-            .as_str()
-            .expect("a registration hold")
-            .to_owned(),
-    )
-}
-
 /// A cluster is formed before any contract is deployed: `cluster init` on a
 /// production primary awaiting its first deployment, then `member add
-/// --join-file`, and the joiner, started from that join file, bootstraps
-/// from the primary and becomes ready. A primary awaiting deployment used to
-/// refuse every replication stream as unavailable, so the joiner retried
-/// forever and never printed readiness.
+/// --join-file`, and the joiner, started from that join file alone, with no
+/// `[server.replication_source]` and no lineage read from another store,
+/// bootstraps from the designee the file names under the database id and
+/// history incarnation it carries (ADR-0414 Amendments 1 and 2) and becomes
+/// ready. A primary awaiting deployment used to refuse every replication
+/// stream as unavailable, so the joiner retried forever and never printed
+/// readiness.
 // req: CPC-030
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_joiner_bootstraps_from_a_primary_awaiting_its_first_deployment() {
     let deadline = Instant::now() + 2 * GROUP_TIMEOUT;
-    let binary = riffdb_binary();
     let fixture = Fixture::with_peers(&["peer"]);
     let certificates = issue(&fixture);
     let ports = [fixture.reserve_port(), fixture.reserve_port()];
-    let mut primary = fixture.start("primary", None);
-    stop(&mut primary);
-    let (_, admin, token) = seed_primary(&fixture.database("primary"));
-    let credential = fixture.write_protected("admin.token", token.as_bytes());
-    let mut primary = fixture.start("primary", None);
-    let mut client = fixture.client("primary").await;
-    let replication = create_replication_capability(&mut client, &admin).await;
-    fixture.write_protected("replication.token", replication.as_bytes());
-    drop(client);
-    stop(&mut primary);
-    let cli = Cli {
-        binary,
-        endpoint: fixture.endpoint("primary"),
-        trust_root: fixture.root().join("ca.crt"),
-        credential,
-    };
-    configure_control_plane(&fixture, &certificates, ports[0].port());
-    let mut node = production_node(&fixture);
-    expect_line(&node, "riffdbd-ready-v1\t", deadline);
-    let first = cli.run(&["init"]).expect("cluster init")["node_id"]
-        .as_u64()
-        .expect("a node id");
-    stop(&mut node);
-    // The joiner's source names the store's lineage before the plane runs;
-    // a bootstrap accepts it once the designation has stepped the epoch.
-    let lineage = open_primary(&fixture.database("primary"))
-        .published_changelog_snapshot_v3()
-        .unwrap()
-        .authoritative_state_v3()
-        .unwrap()
-        .history()
-        .lineage();
-    let mut node = production_node(&fixture);
-    expect_line(&node, "riffdbd-ready-v1\t", deadline);
-    while cli.settled(&["status"], deadline).expect("cluster status")["designated_node_id"] != first
-    {
-        assert!(Instant::now() < deadline, "never designated");
-    }
+    let (cli, mut node, _) =
+        initialised_production_cluster(&fixture, &certificates, ports[0].port(), deadline).await;
     let port = ports[1].port();
     let join_file = fixture.root().join("join-2.json");
     let join_text = join_file.to_str().unwrap().to_owned();
-    let added = cli
-        .settled(
-            &[
-                "member",
-                "add",
-                "--member-endpoint",
-                &format!("https://127.0.0.1:{port}"),
-                "--tls-identity",
-                &identity(2),
-                "--join-file",
-                &join_text,
-            ],
-            deadline,
-        )
-        .expect("member add");
-    let (_, hold) = member_with_identity(&added, &identity(2));
-    // A member streams from the primary's cluster listener (CPC-024).
-    fixture.configure_source_with_hold(
-        "follower",
-        lineage,
-        &replication,
-        &format!("https://127.0.0.1:{}", ports[0].port()),
-        &hold,
-    );
+    cli.settled(
+        &[
+            "member",
+            "add",
+            "--member-endpoint",
+            &format!("https://127.0.0.1:{port}"),
+            "--tls-identity",
+            &identity(2),
+            "--join-file",
+            &join_text,
+        ],
+        deadline,
+    )
+    .expect("member add");
+    // ADR-0414 Amendment 2: the file carries the writer's database lineage,
+    // as the writer's own store records it.
+    let document: Value = serde_json::from_slice(&std::fs::read(&join_file).unwrap()).unwrap();
     configure_member(
         &fixture,
         &certificates,
@@ -804,6 +764,142 @@ async fn a_joiner_bootstraps_from_a_primary_awaiting_its_first_deployment() {
     let mut joiner = production(&fixture, "follower", Some("follower"));
     expect_line(&joiner, "riffdbd-ready-v1\t", deadline);
     assert!(join_marker(&fixture, "follower").exists());
+    stop(&mut joiner);
+    stop(&mut node);
+    let lineage = open_primary(&fixture.database("primary"))
+        .published_changelog_snapshot_v3()
+        .unwrap()
+        .authoritative_state_v3()
+        .unwrap()
+        .history()
+        .lineage();
+    assert_eq!(
+        document["database_id"],
+        hex(lineage.database_id().as_bytes()),
+        "{document}"
+    );
+    assert_eq!(
+        document["history_incarnation"],
+        lineage.history_incarnation(),
+        "{document}"
+    );
+}
+
+/// A production primary configured for a control plane on `cluster`,
+/// initialised by `riffdb cluster init`, restarted so its plane designates
+/// it, and ready: the CLI against it, the running node and its node id.
+async fn initialised_production_cluster(
+    fixture: &Fixture,
+    certificates: &Certificates,
+    cluster: u16,
+    deadline: Instant,
+) -> (Cli, ChildProcessController, u64) {
+    let mut primary = fixture.start("primary", None);
+    stop(&mut primary);
+    let (_, admin, token) = seed_primary(&fixture.database("primary"));
+    let credential = fixture.write_protected("admin.token", token.as_bytes());
+    let mut primary = fixture.start("primary", None);
+    let mut client = fixture.client("primary").await;
+    let replication = create_replication_capability(&mut client, &admin).await;
+    fixture.write_protected("replication.token", replication.as_bytes());
+    drop(client);
+    stop(&mut primary);
+    let cli = Cli {
+        binary: riffdb_binary(),
+        endpoint: fixture.endpoint("primary"),
+        trust_root: fixture.root().join("ca.crt"),
+        credential,
+    };
+    configure_control_plane(fixture, certificates, cluster);
+    let mut node = production_node(fixture);
+    expect_line(&node, "riffdbd-ready-v1\t", deadline);
+    let first = cli.run(&["init"]).expect("cluster init")["node_id"]
+        .as_u64()
+        .expect("a node id");
+    stop(&mut node);
+    let node = production_node(fixture);
+    expect_line(&node, "riffdbd-ready-v1\t", deadline);
+    while cli.settled(&["status"], deadline).expect("cluster status")["designated_node_id"] != first
+    {
+        assert!(Instant::now() < deadline, "never designated");
+    }
+    (cli, node, first)
+}
+
+/// ADR-0414 Amendment 2: a joiner whose join file names an incarnation the
+/// designee does not serve is refused `FOREIGN_LINEAGE` and refuses start as
+/// `RDB-CONFIG-0001` with the remedy to regenerate the file; a retry with the
+/// file `member add` wrote reuses the control store and marker the refused
+/// start created, and becomes ready.
+// req: CPC-030
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_joiner_refuses_a_stale_join_file_and_rejoins_from_a_regenerated_one() {
+    let deadline = Instant::now() + 3 * GROUP_TIMEOUT;
+    let fixture = Fixture::with_peers(&["peer"]);
+    let certificates = issue(&fixture);
+    let ports = [fixture.reserve_port(), fixture.reserve_port()];
+    let (cli, mut node, first) =
+        initialised_production_cluster(&fixture, &certificates, ports[0].port(), deadline).await;
+    let add = |id: u64, port: u16, file: &std::path::Path| {
+        cli.settled(
+            &[
+                "member",
+                "add",
+                "--member-endpoint",
+                &format!("https://127.0.0.1:{port}"),
+                "--tls-identity",
+                &identity(id),
+                "--join-file",
+                file.to_str().unwrap(),
+            ],
+            deadline,
+        )
+        .expect("member add")
+    };
+    let rewrite = |from: &std::path::Path, to: &str, edit: &dyn Fn(&mut Value)| {
+        let mut document: Value = serde_json::from_slice(&std::fs::read(from).unwrap()).unwrap();
+        edit(&mut document);
+        let path = fixture.root().join(to);
+        std::fs::write(&path, serde_json::to_vec_pretty(&document).unwrap()).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let stale = "riffdbd-test-failure-v1\tkind=config reason=control_plane_join_file_stale";
+
+    // An incarnation the designee does not serve.
+    let join_2 = fixture.root().join("join-2.json");
+    add(2, ports[1].port(), &join_2);
+    let older = rewrite(&join_2, "join-2-older.json", &|document| {
+        let incarnation = document["history_incarnation"].as_u64().unwrap();
+        document["history_incarnation"] = Value::from(incarnation + 1);
+    });
+    let follower_config = std::fs::read_to_string(fixture.config("follower")).unwrap();
+    configure_member(
+        &fixture,
+        &certificates,
+        "follower",
+        2,
+        ports[1].port(),
+        &format!("join_file = {older:?}\n"),
+    );
+    let refused = fixture.spawn("follower", Some("follower"));
+    assert_eq!(expect_refused_start(&refused, deadline), stale);
+    assert!(
+        join_marker(&fixture, "follower").exists(),
+        "steps (c) and (d) ran before the refusal"
+    );
+    std::fs::write(fixture.config("follower"), &follower_config).unwrap();
+    configure_member(
+        &fixture,
+        &certificates,
+        "follower",
+        2,
+        ports[1].port(),
+        &format!("join_file = {:?}\n", join_2.to_str().unwrap()),
+    );
+    let mut joiner = production(&fixture, "follower", Some("follower"));
+    expect_line(&joiner, "riffdbd-ready-v1\t", deadline);
+    let status = cli.settled(&["status"], deadline).expect("cluster status");
+    assert_eq!(status["designated_node_id"], first, "{status}");
     stop(&mut joiner);
     stop(&mut node);
 }

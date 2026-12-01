@@ -85,6 +85,10 @@ pub struct ClusterStatus {
     pub designated_node_id: Option<NonZeroU64>,
     /// The latest applied policy.
     pub policy: Option<ClusterPolicy>,
+    /// The database id and history incarnation the answering node's own
+    /// store records, which a join file carries (ADR-0414 Amendment 2);
+    /// `None` without an open store.
+    pub lineage: Option<([u8; 16], NonZeroU64)>,
 }
 
 /// Why a cluster operation was refused; nothing changed.

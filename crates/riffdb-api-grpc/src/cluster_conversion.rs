@@ -111,6 +111,13 @@ fn status_to_proto(status: ClusterStatus) -> v1::ClusterStatus {
         membership_changing: status.membership_changing,
         designated_node_id: status.designated_node_id.map_or(0, NonZeroU64::get),
         policy: Some(policy_to_proto(status.policy)),
+        database_id: status
+            .lineage
+            .map(|(database_id, _)| database_id.to_vec())
+            .unwrap_or_default(),
+        history_incarnation: status
+            .lineage
+            .map_or(0, |(_, incarnation)| incarnation.get()),
     }
 }
 
@@ -180,6 +187,7 @@ mod tests {
             }],
             membership_changing: false,
             designated_node_id: NonZeroU64::new(1),
+            lineage: Some(([5; 16], NonZeroU64::new(2).unwrap())),
             policy: Some(ClusterPolicy {
                 mode: ClusterAcknowledgementMode::Quorum,
                 acknowledgement_count: 1,

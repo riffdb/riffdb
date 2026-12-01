@@ -26,6 +26,10 @@ pub(crate) struct Join {
     /// The member the file names as designated when it was written, which
     /// an empty directory first bootstraps from (ADR-0414 Amendment 1).
     pub(crate) designee: ControlNodeIdV1,
+    /// The database id and history incarnation of the writer's store, which
+    /// an empty directory's first bootstrap names (ADR-0414 Amendment 2).
+    pub(crate) database_id: [u8; 16],
+    pub(crate) history_incarnation: u64,
 }
 
 /// Reads the join file at `path` and finds the one member recorded at
@@ -81,6 +85,8 @@ fn parse(file: &ClusterJoinFileV1, endpoint: &str, tls_identity: &str) -> Result
         node_id,
         hold: me.registration_hold,
         designee,
+        database_id: file.database_id,
+        history_incarnation: file.history_incarnation,
     })
 }
 
@@ -102,10 +108,21 @@ mod tests {
     // req: CPC-030
     #[test]
     fn a_joiner_finds_exactly_its_own_record_in_its_join_file() {
-        let file =
-            ClusterJoinFileV1::new([9; 16], vec![member(4, true), member(7, false)], 4).unwrap();
+        let file = ClusterJoinFileV1::new(
+            [9; 16],
+            vec![member(4, true), member(7, false)],
+            4,
+            [5; 16],
+            2,
+        )
+        .unwrap();
         let join = parse(&file, "https://192.0.2.7:7444", "node-7.example.com").unwrap();
         assert_eq!(join.node_id.get(), 7);
+        assert_eq!(
+            (join.database_id, join.history_incarnation),
+            ([5; 16], 2),
+            "the file names the writer's lineage"
+        );
         assert_eq!(join.hold, [7; 16]);
         assert_eq!(join.designee.get(), 4, "the file names its designee");
         assert_eq!(join.initial.cluster_id.as_bytes(), &[9; 16]);
@@ -124,9 +141,14 @@ mod tests {
         let mut twice = member(8, false);
         twice.endpoint = "https://192.0.2.7:7444".to_owned();
         twice.tls_identity = "node-7.example.com".to_owned();
-        let file =
-            ClusterJoinFileV1::new([9; 16], vec![member(4, true), member(7, false), twice], 4)
-                .unwrap();
+        let file = ClusterJoinFileV1::new(
+            [9; 16],
+            vec![member(4, true), member(7, false), twice],
+            4,
+            [5; 16],
+            2,
+        )
+        .unwrap();
         assert_eq!(
             parse(&file, "https://192.0.2.7:7444", "node-7.example.com"),
             Err(Refusal::JoinFileWithoutThisNode)

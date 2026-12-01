@@ -893,9 +893,20 @@ are not part of the `v0.2.5` artifacts.
   and refuses start, changing nothing, for an unreadable file, a file that
   does not record it, a primary store, another cluster's file, or a marker
   without its store. `cluster init` now writes its seed in the control
-  store's first transaction. The joiner must still be configured as a
-  follower of the designated primary. See
+  store's first transaction. See
   `docs/operations/CLUSTER-ADMINISTRATION.md`.
+- **A joiner needs only its join file (`ADR-0414` Amendments 1 and 2).**
+  The join file gains `database_id` and `history_incarnation`, read from the
+  writing node's own store, and `ClusterStatus` gains them as fields 7 and 8.
+  A node with `[server.replication.control_plane]` started as a follower
+  configures no source: `[server.replication_source]` beside it refuses
+  start (`control_plane_with_replication_source`). An empty directory's
+  first bootstrap goes to the member the file designates under the node's
+  own hold, naming the file's lineage at epoch 1; a node with a store names
+  its store's lineage; and each stream after that opens to the designated
+  primary the plane applies. A file whose incarnation the designee refuses
+  as `FOREIGN_LINEAGE` refuses start as `RDB-CONFIG-0001`
+  (`control_plane_join_file_stale`) with the remedy to regenerate it.
 - **Replication before the first deployment.** A primary that awaits its
   first contract deployment now serves `ReplicationService/StreamChangelog`,
   as it already served follower registration. It used to refuse every stream
@@ -903,13 +914,11 @@ are not part of the `v0.2.5` artifacts.
   deployment retried forever and never became ready.
 - **Member replication streams (`ADR-0393` decision 8, `CPC-024`).** The
   cluster listener now serves `ReplicationService/StreamChangelog` to
-  members. A follower under a control plane streams from its source's
-  cluster listener and presents its member certificate, so the `endpoint` of
-  its configured `[server.replication_source]` must be the primary's
-  recorded cluster listener endpoint; the connection verifies the primary's
-  member certificate for its recorded `tls_identity` against the member CA.
-  An attached-follower role state keeps its lineage and hold but takes the
-  configured source's endpoint. A stream that names a
+  members. A follower under a control plane streams from the designated
+  primary's cluster listener and presents its member certificate; the
+  connection verifies the primary's member certificate for its recorded
+  `tls_identity` against the member CA. An attached-follower role state
+  keeps its lineage and hold. A stream that names a
   member's registration hold is served only there, bound to a member
   certificate valid for that member alone, and is otherwise refused with the
   new `REPLICATION_REFUSAL_NOT_MEMBER` (11); on the cluster listener a

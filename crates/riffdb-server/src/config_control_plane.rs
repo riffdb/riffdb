@@ -133,6 +133,11 @@ pub(crate) enum ControlPlaneJoinRefusal {
     JoinMarkerWithoutStore,
     /// The control store holds no seed, initial or applied membership.
     ControlStoreWithoutMembership,
+    /// An empty directory's first bootstrap was refused because the join
+    /// file names a member that is no longer the designee, or a history
+    /// incarnation the designee does not serve (ADR-0414 Amendments 1 and
+    /// 2).
+    JoinFileStale,
 }
 
 impl ControlPlaneJoinRefusal {
@@ -146,6 +151,7 @@ impl ControlPlaneJoinRefusal {
             Self::JoinOfAnotherIdentity => "control_plane_join_of_another_identity",
             Self::JoinMarkerWithoutStore => "control_plane_join_marker_without_store",
             Self::ControlStoreWithoutMembership => "control_store_without_membership",
+            Self::JoinFileStale => "control_plane_join_file_stale",
         }
     }
 }
@@ -170,6 +176,9 @@ impl fmt::Display for ControlPlaneJoinRefusal {
             }
             Self::ControlStoreWithoutMembership => {
                 "the control store holds no seed, initial or applied membership, which only an earlier build writes; remove the node from the cluster and join it again with an empty data directory"
+            }
+            Self::JoinFileStale => {
+                "the join file names a member that is no longer the designated primary, or a history incarnation the cluster no longer serves; regenerate it with `riffdb cluster status --join-file`, set join_file to it and start again"
             }
         })
     }

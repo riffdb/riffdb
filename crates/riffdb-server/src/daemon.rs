@@ -768,6 +768,18 @@ fn run_from_process(
             Ok(()) => {
                 crate::data_directory::bind_at_startup(&mut config, &current_directory, claims)
                     .map_err(DaemonError::Config)?;
+                // A control-plane node's source is its plane's designee,
+                // bound from its stores or its join file (ADR-0414).
+                crate::control_plane_host::bind_member_source(&mut config).map_err(|error| {
+                    match error {
+                        crate::control_plane_host::MemberSourceError::Config(error) => {
+                            DaemonError::Config(error)
+                        }
+                        crate::control_plane_host::MemberSourceError::Store(error) => {
+                            DaemonError::MaintenanceStorage(error)
+                        }
+                    }
+                })?;
                 None
             }
             Err(refusal) => Some(refusal),

@@ -5,10 +5,12 @@ only when its `riffdbd` configuration names one. This page describes that
 configuration: the `[server.replication.control_plane]` section, the member
 certificates it needs, and the settings `riffdbd` refuses.
 
-> **Release limit.** A joining node is started from the join file
-> `riffdb cluster member add --join-file` writes, named as `join_file`, and
-> must also be configured as a follower of the designated primary; see
-> [Joining a node](CLUSTER-ADMINISTRATION.md#joining-a-node).
+A joining node is started as a follower from the join file
+`riffdb cluster member add --join-file` writes, named as `join_file`; see
+[Joining a node](CLUSTER-ADMINISTRATION.md#joining-a-node). A control-plane
+node follows the designated primary its plane applies and configures no
+source: `[server.replication_source]` beside this section is refused
+(`control_plane_with_replication_source`).
 
 ## The section
 

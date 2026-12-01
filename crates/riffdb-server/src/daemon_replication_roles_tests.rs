@@ -7,16 +7,18 @@ use riffdb_storage_api::{ChangelogLineageV3, ReplicationSourceHoldIdV1};
 
 fn source(lineage: ChangelogLineageV3) -> FollowerSourceConfig {
     FollowerSourceConfig {
-        tls: TlsClientConfig::new(
-            CanonicalHttpsEndpoint::parse("https://unavailable-primary.example:7443").unwrap(),
-            ProtectedFilePath::new(PathBuf::from("/absent/promotion/ca.pem")).unwrap(),
-            TlsServerIdentity::parse("unavailable-primary.example").unwrap(),
-            Duration::from_secs(5),
-            Duration::from_secs(30),
-            NonZeroU32::MIN,
-            NonZeroU32::MIN,
-        )
-        .unwrap(),
+        tls: Some(
+            TlsClientConfig::new(
+                CanonicalHttpsEndpoint::parse("https://unavailable-primary.example:7443").unwrap(),
+                ProtectedFilePath::new(PathBuf::from("/absent/promotion/ca.pem")).unwrap(),
+                TlsServerIdentity::parse("unavailable-primary.example").unwrap(),
+                Duration::from_secs(5),
+                Duration::from_secs(30),
+                NonZeroU32::MIN,
+                NonZeroU32::MIN,
+            )
+            .unwrap(),
+        ),
         credential: ProtectedFilePath::new(PathBuf::from("/absent/promotion/token")).unwrap(),
         database: DatabaseAlias::default_alias(),
         lineage,

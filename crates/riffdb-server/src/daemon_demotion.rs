@@ -236,7 +236,9 @@ fn resolve_attachment_source_config(
     {
         return Err(PrimaryDemotionPortError::SelectionConflict);
     }
-    let fallback_trust = configured_follower.and_then(|f| f.tls.trust_root().as_path().to_str());
+    let fallback_trust = configured_follower
+        .and_then(|f| f.tls.as_ref())
+        .and_then(|tls| tls.trust_root().as_path().to_str());
     let fallback_cred = configured_follower.and_then(|f| f.credential.as_path().to_str());
     // F-08 / ADR-0359 Decision 2: if a configured follower already owns
     // protected trust-root / credential custody, refuse silent path overrides.
@@ -387,7 +389,10 @@ async fn verify_successor_attachment_proof(
             .map_err(|_| PrimaryDemotionPortError::Unavailable)?
             .map_err(|_| PrimaryDemotionPortError::SelectionConflict)?;
     let peer = crate::VerifiedReplicationPeer::connect(
-        source_cfg.tls.clone(),
+        source_cfg
+            .tls
+            .clone()
+            .ok_or(PrimaryDemotionPortError::SelectionConflict)?,
         credential,
         source_cfg.database.clone(),
     )
