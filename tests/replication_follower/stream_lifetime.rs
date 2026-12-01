@@ -679,3 +679,416 @@ async fn a_delta_switchover_reopen_past_the_checkpoint_tail_is_served() {
     drop(stream);
     stop(&mut b);
 }
+
+/// The saga contract of [`a_saga_workload_keeps_a_completed_acknowledgement_validation`]:
+/// one note entity and one saga whose only step archives a note. Every saga
+/// the test starts names a note that does not exist, so it aborts cleanly,
+/// and its durable effect is its saga instance rows
+/// (`ApplicationInstallationCampaigns`, ADR-0334) and the step's outcome.
+const SAGA_CONTRACT: &str = r#"contract SagaAcknowledgement version 1 {
+
+  entity Note {
+    key (organization_id: uuid, note_id: uuid)
+    field title: string<128>
+  }
+
+  aggregate NoteRoot {
+    root Note
+    partition_by organization_id
+    conflict_key (organization_id, note_id)
+  }
+
+  command ArchiveNote {
+    input idempotency_key: string<128>
+    input organization_id: uuid
+    input note_id: uuid
+    idempotency_key idempotency_key
+    mutate Note(organization_id, note_id) as note else NoteMissing {}
+    overwrite note.title = "archived"
+    return Archived {}
+  }
+
+  role NoteOrchestrator {
+    commands (
+      ArchiveNote
+    )
+  }
+
+  saga ArchiveNoteSaga {
+    partition_by organization_id
+    input idempotency_key: string<128>
+    input saga_id: uuid
+    input organization_id: uuid
+    input note_id: uuid
+    idempotency_key idempotency_key
+    execution_role NoteOrchestrator
+
+    step archive {
+      command ArchiveNote(idempotency_key, organization_id, note_id)
+      on Archived (effectful) => complete NoteArchived {}
+      on NoteMissing (no_effect) => abort NoteUnavailable { note_id: note_id }
+    }
+  }
+}
+"#;
+
+/// Deploys [`SAGA_CONTRACT`] and returns a capability that may start its saga.
+#[cfg(feature = "test-fixtures")]
+async fn deploy_saga(
+    client: &mut riffdb_client_rust::RiffDbClient,
+    admin: &CallMetadata,
+) -> CallMetadata {
+    use v1::capability_permission::Permission;
+    let deployed = client
+        .deploy_contract(
+            v1::DeployContractRequest {
+                request_id: request_id(0xd0),
+                source: SAGA_CONTRACT.into(),
+                ..Default::default()
+            },
+            admin,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            deployed.result,
+            Some(v1::deploy_contract_response::Result::Activated(_))
+        ),
+        "{deployed:?}"
+    );
+    let compiled = riffdb_contract_compiler::compile_contract_source(SAGA_CONTRACT).unwrap();
+    let lineage = compiled.lineage().as_str().to_owned();
+    let permissions = compiled
+        .commands()
+        .iter()
+        .map(|command| {
+            Permission::InvokeCommand(v1::LineageScopedStableId {
+                contract_lineage: lineage.clone(),
+                stable_id: command.command_id().get(),
+            })
+        })
+        .chain(compiled.schema().saga_plans().iter().map(|saga| {
+            Permission::ExecuteSaga(v1::SagaPermission {
+                contract_lineage: lineage.clone(),
+                saga_name: saga.name().to_owned(),
+            })
+        }))
+        .map(|permission| v1::CapabilityPermission {
+            permission: Some(permission),
+        })
+        .collect();
+    let response = client
+        .create_capability(
+            v1::CreateCapabilityRequest {
+                request_id: request_id(0xd1),
+                mode: v1::CapabilityCreateMode::Normal as i32,
+                capability_id: capability_id(0xd1).as_bytes().to_vec(),
+                principal_id: "saga-starter".into(),
+                actor_kind: v1::ActorKind::Service as i32,
+                requested_lifetime_seconds: 3600,
+                audiences: vec!["replication-process-test".into()],
+                grant: Some(v1::CapabilityGrant {
+                    tenant_scope: Some(v1::TenantScope {
+                        scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),
+                    }),
+                    partition_scope: Some(v1::PartitionScope {
+                        scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
+                    }),
+                    permissions,
+                    max_scan_rows: 100,
+                    ..Default::default()
+                }),
+            },
+            admin,
+        )
+        .await
+        .unwrap();
+    let Some(v1::create_capability_response::Result::Normal(normal)) = response.result else {
+        panic!("normal capability")
+    };
+    let Some(v1::normal_create_capability_result::Result::Created(created)) = normal.result else {
+        panic!("created capability")
+    };
+    CallMetadata::authenticated(BearerCredential::new(&created.token).unwrap())
+}
+
+/// Starts saga `ordinal` and waits for it to abort on its missing note.
+#[cfg(feature = "test-fixtures")]
+async fn run_saga(
+    client: &mut riffdb_client_rust::RiffDbClient,
+    starter: &CallMetadata,
+    ordinal: u16,
+) {
+    use riffdb_client_rust::{
+        ApplicationUuid, ApplicationValue, AttemptBudget, ClientSagaDisposition, ClientSagaStatus,
+    };
+    let [high, low] = ordinal.to_be_bytes();
+    let saga_id = riffdb_types::SagaId::from_unix_milliseconds_and_random(
+        1_000 + u64::from(ordinal),
+        [high, low, 0x5a, 0, 0, 0, 0, 0, 0, 0],
+    )
+    .unwrap()
+    .to_string();
+    let mut note = [0; 16];
+    note[..3].copy_from_slice(&[high, low, 0x6b]);
+    let input = std::collections::BTreeMap::from([
+        (
+            "idempotency_key".to_owned(),
+            ApplicationValue::String(format!("saga-{ordinal}")),
+        ),
+        (
+            "organization_id".to_owned(),
+            ApplicationValue::Uuid(ApplicationUuid::from_bytes([ORGANIZATION; 16])),
+        ),
+        (
+            "note_id".to_owned(),
+            ApplicationValue::Uuid(ApplicationUuid::from_bytes(note)),
+        ),
+    ]);
+    let started = client
+        .start_saga(
+            "ArchiveNoteSaga",
+            Some(&saga_id),
+            input,
+            Some(Duration::from_secs(5)),
+            AttemptBudget::new(1).unwrap(),
+            starter,
+        )
+        .await
+        .unwrap();
+    assert_eq!(started.disposition, ClientSagaDisposition::Admitted);
+    assert_eq!(
+        started.instance.status,
+        ClientSagaStatus::AbortedClean,
+        "saga {ordinal} settles on its missing note"
+    );
+}
+
+/// Each changelog receipt the tail stream served: when it arrived, its
+/// sequence, and whether it is an acknowledgement's hold receipt.
+#[cfg(feature = "test-fixtures")]
+type Served = std::sync::Arc<std::sync::Mutex<Vec<(Instant, u64, bool)>>>;
+
+/// Tails the primary from `history`'s tail with the replication credential
+/// and records every receipt it serves.
+#[cfg(feature = "test-fixtures")]
+async fn tail_receipts(
+    fixture: &Fixture,
+    token: &str,
+    history: riffdb_storage_api::ChangelogHistoryStateV3,
+) -> (Served, tokio::task::JoinHandle<()>) {
+    use riffdb_api_grpc::generated::replication_service_client::ReplicationServiceClient;
+    use riffdb_proto::v1 as wire;
+    use riffdb_storage_api::{ChangelogAttributionV3, ChangelogFrameV3};
+    let mut stream = ReplicationServiceClient::new(fixture.channel("primary").await)
+        .max_decoding_message_size(riffdb_storage_api::MAX_CHANGELOG_FRAME_BYTES + 1024)
+        .stream_changelog(riffdb_proto::replication_open_only(open_request(
+            history.lineage(),
+            history.tail(),
+            token,
+            0xd2,
+            None,
+        )))
+        .await
+        .unwrap()
+        .into_inner();
+    let served = Served::default();
+    let recorded = std::sync::Arc::clone(&served);
+    let reader = tokio::spawn(async move {
+        while let Ok(Some(message)) = stream.message().await {
+            let Some(wire::stream_changelog_response::Item::Frame(bytes)) = message.item else {
+                break;
+            };
+            let arrived = Instant::now();
+            let frame = ChangelogFrameV3::decode(&bytes).unwrap();
+            let mut served = recorded.lock().unwrap();
+            for receipt in frame.receipts() {
+                served.push((
+                    arrived,
+                    receipt.binding().sequence.get(),
+                    receipt.attribution() == ChangelogAttributionV3::ReplicationSourceHold,
+                ));
+            }
+        }
+    });
+    (served, reader)
+}
+
+/// The `ChangedQualification` causes of the test-only yield counter.
+#[cfg(feature = "test-fixtures")]
+const CHANGED_QUALIFICATION: [&str; 9] = [
+    "WalkIncomplete",
+    "EpochMovedByOneRebasableReclamation",
+    "EpochMovedWithHistoryReclaimed",
+    "EpochMovedWithoutReclamation",
+    "OwnReclamationNotRebased",
+    "HistoryReplaced",
+    "ContinuationRefusedOther",
+    "RootChanged",
+    "FinishUnvalidated",
+];
+
+/// The `ChangedQualification` yields the daemon's test-only counter wrote
+/// to `path`, and the whole file for the report.
+#[cfg(feature = "test-fixtures")]
+fn changed_qualification_yields(path: &std::path::Path) -> (u64, String) {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let total = text
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .filter(|(cause, _)| CHANGED_QUALIFICATION.contains(cause))
+        .filter_map(|(_, count)| count.split('\t').next()?.trim().parse::<u64>().ok())
+        .sum();
+    (total, text)
+}
+
+/// The paced acknowledgement rests the daemon's test-only counter wrote to
+/// `path`.
+#[cfg(feature = "test-fixtures")]
+fn paced_rests(path: &std::path::Path) -> u64 {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// For each receipt served at or after `from` that is not a hold receipt,
+/// how long it waited for the first acknowledgement hold receipt above it,
+/// or `None` when none was served.
+#[cfg(feature = "test-fixtures")]
+fn acknowledgement_lags(served: &[(Instant, u64, bool)], from: Instant) -> Vec<Option<Duration>> {
+    served
+        .iter()
+        .filter(|(arrived, _, hold)| *arrived >= from && !hold)
+        .map(|(arrived, sequence, _)| {
+            served
+                .iter()
+                .find(|(_, later, hold)| *hold && later > sequence)
+                .map(|(recorded, _, _)| recorded.saturating_duration_since(*arrived))
+        })
+        .collect()
+}
+
+/// ADR-0416 Amendment 1 at the boundary: saga transitions write only
+/// `Independent` namespaces, so under a steady saga workload a caught-up
+/// follower's completed acknowledgement validation is never revoked. No
+/// submission yields `ChangedQualification`, no acknowledgement repeats
+/// paced validation, and every receipt the follower makes durable is
+/// acknowledged, as a hold receipt on the primary, within a second.
+// req: REP-006, REP-003
+#[cfg(feature = "test-fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_saga_workload_keeps_a_completed_acknowledgement_validation() {
+    /// One saga transition every interval, for the whole workload.
+    const INTERVAL: Duration = Duration::from_millis(500);
+    const WORKLOAD: Duration = Duration::from_secs(60);
+    const ACKNOWLEDGED_WITHIN: Duration = Duration::from_secs(1);
+    /// Bounds the warm-up's first, paced, validation.
+    const WARM_UP: Duration = Duration::from_secs(120);
+
+    let fixture = Fixture::new();
+    // Production durability: the standard commit profile.
+    let path = fixture.config("primary");
+    let document = std::fs::read_to_string(&path).unwrap().replacen(
+        "[server]\n",
+        "[server]\nredb_commit_profile = \"standard\"\n",
+        1,
+    );
+    std::fs::write(path, document).unwrap();
+    let mut initial = fixture.start("primary", None);
+    stop(&mut initial);
+    let (lineage, admin, _) = seed_primary(&fixture.database("primary"));
+    let history = open_primary(&fixture.database("primary"))
+        .published_changelog_snapshot_v3()
+        .unwrap()
+        .authoritative_state_v3()
+        .unwrap()
+        .history();
+    let yields = fixture.root().join("qualification-yields.tsv");
+    let rests = fixture.root().join("ack-paced-rests.txt");
+    let mut primary = fixture.start_with_env(
+        "primary",
+        None,
+        &[
+            ("RIFFDB_TEST_QUALIFICATION_YIELDS", yields.to_str().unwrap()),
+            ("RIFFDB_TEST_ACK_PACED_RESTS", rests.to_str().unwrap()),
+        ],
+    );
+    let mut client = fixture.client("primary").await;
+    let replication = create_replication_capability(&mut client, &admin).await;
+    let starter = deploy_saga(&mut client, &admin).await;
+    let (served, reader) = tail_receipts(&fixture, &replication, history).await;
+    fixture.configure_follower(lineage, &replication);
+    let mut follower = fixture.start("follower", Some("follower"));
+
+    // Warm-up: the follower's first acknowledgements complete the source's
+    // initial, paced, validation. It is done once a hold receipt follows
+    // the last saga's receipts.
+    let mut ordinal = 0;
+    run_saga(&mut client, &starter, ordinal).await;
+    let warm = Instant::now();
+    loop {
+        let caught_up = {
+            let served = served.lock().unwrap();
+            let last = served.iter().rev().find(|(_, _, hold)| !hold).map(|r| r.1);
+            last.is_some_and(|last| served.iter().any(|(_, s, hold)| *hold && *s > last))
+        };
+        if caught_up {
+            break;
+        }
+        assert!(
+            warm.elapsed() < WARM_UP,
+            "the follower's first acknowledgement was never recorded"
+        );
+        assert!(!reader.is_finished(), "the tail stream ended");
+        // Polls the tail recorder; the bound above is the synchronization.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (yields_before, _) = changed_qualification_yields(&yields);
+    let rests_before = paced_rests(&rests);
+
+    // The workload: one saga transition every interval.
+    let workload = Instant::now();
+    while workload.elapsed() < WORKLOAD {
+        ordinal += 1;
+        run_saga(&mut client, &starter, ordinal).await;
+        // The interval spaces the sagas; it synchronizes nothing.
+        tokio::time::sleep(INTERVAL).await;
+    }
+    // Lets the last saga's acknowledgement be recorded and served.
+    tokio::time::sleep(2 * ACKNOWLEDGED_WITHIN).await;
+    assert!(!reader.is_finished(), "the tail stream ended");
+    reader.abort();
+
+    let (yields_after, counted) = changed_qualification_yields(&yields);
+    let rests_after = paced_rests(&rests);
+    let lags = acknowledgement_lags(&served.lock().unwrap(), workload);
+    let slowest = lags.iter().copied().max();
+    let late = lags
+        .iter()
+        .filter(|lag| lag.is_none_or(|lag| lag > ACKNOWLEDGED_WITHIN))
+        .count();
+    eprintln!(
+        "{ordinal} sagas over {WORKLOAD:?}: ChangedQualification yields {yields_before} -> \
+         {yields_after}, paced rests {rests_before} -> {rests_after}, {} receipts, {late} \
+         acknowledged late, slowest {slowest:?}\n{counted}",
+        lags.len()
+    );
+    assert_eq!(
+        yields_after, yields_before,
+        "a saga transition revoked the completed validation:\n{counted}"
+    );
+    assert_eq!(
+        rests_after, rests_before,
+        "an acknowledgement repeated paced validation"
+    );
+    assert!(lags.len() >= 100, "the workload's receipts were served");
+    assert_eq!(
+        late, 0,
+        "{late} receipts were not acknowledged within {ACKNOWLEDGED_WITHIN:?}; slowest {slowest:?}"
+    );
+    drop(client);
+    stop(&mut follower);
+    stop(&mut primary);
+}

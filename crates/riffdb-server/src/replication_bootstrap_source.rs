@@ -580,6 +580,8 @@ async fn rest_before_submission(
         return Ok(());
     }
     #[cfg(feature = "test-fixtures")]
+    count_paced_rest();
+    #[cfg(feature = "test-fixtures")]
     let wait = fixture_rest(wait);
     tokio::select! {
         biased;
@@ -608,6 +610,20 @@ fn fixture_rest(wait: Duration) -> Duration {
         let _ = stdout.flush();
     }
     LIFETIME
+}
+
+/// Test-only evidence for `ADR-0416` Amendment 1: with
+/// `RIFFDB_TEST_ACK_PACED_RESTS=<file>`, every paced acknowledgement rest
+/// rewrites that file with the process's total, so a real-daemon test can
+/// tell a foreground acknowledgement from a repeated paced validation.
+/// Absent from default builds.
+#[cfg(feature = "test-fixtures")]
+fn count_paced_rest() {
+    static RESTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let total = RESTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if let Some(path) = std::env::var_os("RIFFDB_TEST_ACK_PACED_RESTS") {
+        let _ = std::fs::write(path, format!("{total}\n"));
+    }
 }
 
 fn unavailable() -> Refusal {
