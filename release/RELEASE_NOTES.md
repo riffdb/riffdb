@@ -560,6 +560,17 @@ are not part of the `v0.2.5` artifacts.
   load failure was read as "no migration" and the deploy went on to submit the
   contract without migrating, which the server then refused as
   `locked_contract_requires_migration`. See `docs/contracts/MIGRATIONS.md`.
+- **A new partition's first provider query no longer waits behind other
+  partitions.** In a database with a dozen or more warm `pattern_index`
+  (`long_pattern_v1`) or `text_index` partitions receiving writes, the first
+  query on a new partition could fail with `RDB-QUERY-0102`. The guidance
+  said `refresh_contract` / `pin_active_module`, but nothing was wrong with
+  the contract. The single background provider worker rebuilt every changed
+  partition before it built the new one, so the build overran the 250 ms
+  readiness window. A read-after-write on a warm partition could fail the
+  same way. The worker now builds partitions that a request is waiting on
+  before, and between, the rebuilds of partitions that nobody is waiting on.
+  See `docs/riffql/LONG-PATTERN.md`.
 
 ## Product Binaries
 
