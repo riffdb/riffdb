@@ -164,6 +164,13 @@ maintenance, replicated availability, and crash recovery backed by the passing
 The changes in this section are in the source tree after the `v0.2.5` tag and
 are not part of the `v0.2.5` artifacts.
 
+- **A follower killed on its own restarts.** A follower stopped without a
+  clean close, while its primary kept writing, could be refused on restart
+  with `replication_source` (`CorruptHistory`). Its start-up validation
+  compared the event, outbox and outbox-status rows above the replicated
+  validated-prefix checkpoint with a count that never included them, so any
+  such row refused the open. Those rows are now counted, and the comparison
+  still refuses a real mismatch. No stored byte changes.
 - **`acknowledge role <Name>` and `acknowledge row_policy <Name>` in `.riffm`
   migrations.** A successor that removes, changes, or adds a `role`, or
   removes or changes a `row policy` or adds one over an existing entity, can
