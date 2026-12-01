@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-11-30
 accepted: 2026-11-30
-acceptance: 'maintainer, in session, 2026-11-30: exact text accepted as it stands at 86847d780; Amendment 1 accepted in session, 2026-12-01, exact text as it stands at 471b1d255'
+acceptance: 'maintainer, in session, 2026-11-30: exact text accepted as it stands at 86847d780; Amendment 1 accepted in session, 2026-12-01, exact text as it stands at 471b1d255; Amendment 2 accepted in session, 2026-12-01, exact text as it stands at ac383bb9f'
 requires: [ADR-0337, ADR-0387, ADR-0296, ADR-0416]
 amends:
   - ADR-0337 decision 1, by carrying the follower acknowledgement it names as a message on the open replication stream rather than a separate RPC.
@@ -247,7 +247,7 @@ cut, 57 times.
     at or above the persisted hold is retained. A third shows that after a
     `Fork` designation the anchor registration counts toward nothing.
 
-### Amendment 2: the hold persists inside a transaction that materializes the journal (proposed)
+### Amendment 2: the hold persists inside a transaction that materializes the journal (accepted 2026-12-01)
 
 Amendment 1 decision 3 publishes the Standard advance "through the ordinary
 group-commit journal ... as ADR-0278 publishes a journaled cut". No journal

@@ -1517,9 +1517,10 @@ amend Stage B so the asynchronous tier precedes and does not require consensus.
   record the dropped cutover.
 - `REP-006`: A registered follower's persisted hold MUST join the
   retention fencing set as an additive input so offline prune never passes it;
-  the hold MUST NOT pass a point the follower acknowledged, and the source MUST
-  advance it at most once per second and never by a checkpoint of its own or in
-  the path of an acknowledgement. A
+  the hold MUST NOT pass a point the follower acknowledged, and the source MUST advance it at most once per second, only within a
+  transaction that already materializes its journal or closes the store or,
+  where it keeps no journal, its own control transaction, and never by a
+  checkpoint of its own or in the path of an acknowledgement. A
   follower MUST acknowledge every changelog frame it makes durable, whatever the
   attribution of its receipts, on its open replication stream within 32 frames
   or 20 ms of quiet; an acknowledgement MUST NOT re-establish the stream, and
