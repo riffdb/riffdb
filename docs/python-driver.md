@@ -230,7 +230,7 @@ async def run_approval_worker(
                 )
             )
         except RiffDbApplicationError as err:
-            print(f"Denied unauthorized command: {err.code}")
+            print(f"Denied unauthorized command: {err.details.code}")
 
         # 3. Interrupted work can be negative-acknowledged (or allowed to expire)
         #    for bounded redelivery at attempt + 1 with a fresh lease token:

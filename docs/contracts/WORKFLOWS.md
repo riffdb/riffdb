@@ -174,9 +174,23 @@ revision or token for the caller.
 
 When a workflow must coordinate independent compiled commands across multiple
 aggregates or partitions without distributed two-phase locks, declare a
-contract-level `saga`:
+contract-level `saga`. Its `execution_role` names a contract `role` that must
+grant every forward and compensating command the saga references; the
+compiler refuses the saga otherwise. The step commands themselves
+(`ReserveInventory`, `ChargeWallet`, and so on) are ordinary contract
+commands, omitted here:
 
 ```riff
+role CheckoutOrchestrator {
+  commands (
+    ReserveInventory,
+    ReleaseInventory,
+    ChargeWallet,
+    RefundWallet,
+    ConfirmOrder
+  )
+}
+
 saga CheckoutOrder {
   partition_by order_id
   input idempotency_key: string<128>

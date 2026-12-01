@@ -12,6 +12,57 @@ Registration is available before contract deployment. The primary checks its
 current database ID, history incarnation and leadership epoch. Followers refuse
 both operations with the typed follower-mode error.
 
+The replication stream itself is not yet available before the first contract
+deployment. In this release a primary serves `StreamChangelog` only once it is
+ready, and a primary that awaits its first deployment is not: it refuses the
+stream as unavailable, and a configured follower keeps retrying its bootstrap
+without becoming ready. Deploy the first contract on the primary before you
+start a follower. A pending change lets a primary that awaits its first
+deployment serve replication, so a follower can bootstrap before any contract
+is deployed.
+
+## Create the replication capability
+
+A follower authenticates to the primary with a dedicated replication capability:
+the `replicate_changelog` permission under global tenant scope and all
+partitions. Create it through an existing capability administrator on the
+primary. A replication request file:
+
+```json
+{
+  "principal_id": "follower-replicator",
+  "actor_kind": "service",
+  "requested_lifetime_seconds": 86400,
+  "audiences": ["riffdb-grpc-loopback"],
+  "grant": {
+    "tenant_scope": { "type": "global" },
+    "partition_scope": { "type": "all" },
+    "permissions": [
+      { "type": "replicate_changelog" }
+    ],
+    "field_visibility": [],
+    "max_scan_rows": 100,
+    "approval_required": []
+  }
+}
+```
+
+Use the primary's configured gRPC audience (`server.audience`) in place of the
+default `riffdb-grpc-loopback`. Then create the capability and write its token
+to the follower's protected credential file:
+
+```bash
+riffdb --config ./operator.toml --output json capability create \
+  --request follower-replicator.json \
+  --credential-output /etc/riffdb/follower-replication.credential
+```
+
+Name that file as `credential_file` in the follower's `replication_source`
+block (see [follower mode](../configuration.md#follower-mode)). The permission
+grants only the replication stream: it does not register or retire followers,
+which need `AdministerCapabilities`. Retain the returned capability ID so you can
+rotate or revoke it.
+
 Use authenticated `riffdb server health` or `riffdb follower status` to read
 the database ID, history incarnation, and leadership epoch observed on the
 selected database. The database ID and epoch appear together when the server
@@ -110,6 +161,11 @@ riffdb --config ./operator.toml --output json follower status
 `history_incarnation`, `source_frontier`, `applied_frontier`,
 `acknowledged_frontier`, `registered_followers`, `application_lag_sequences`,
 and `administration_lag_sequences`).
+
+Storage scrub is primary-only. A follower runs no background scrub, so its
+`storage_scrub` health member stays `pending` for as long as it is a follower;
+that is not a fault. `riffdb storage scrub` and every other maintenance start
+on a follower is refused with the typed follower-mode error. Scrub the primary.
 
 ## Projection reads on a follower
 

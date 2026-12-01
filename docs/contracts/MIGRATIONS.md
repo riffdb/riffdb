@@ -200,6 +200,44 @@ min_client_version = 3
 reason = "all v1/v2 workers drained prior to v3 cutover"
 ```
 
+### Serving predecessor clients during a rollout
+
+After cutover the database retains each predecessor contract bundle in the
+serving window `[v_floor ..= v_active]`. A command from a client pinned to a
+retained version `v_old < v_active` is dispatched by that version: the server
+runs `v_old`'s own compiled command plan and attaches a compiler-synthesized
+forward command shim (`ForwardCommandShimV1`). The shim composes the
+consecutive migration hops from `v_old` to `v_active` (at most seven) and lifts
+every entity post-image the plan produces to `v_active`'s schema: fields the
+successor added are filled as `null` or by the migration's `.riffm`
+expressions, and the migration's `require` predicates are checked against each
+lifted row, which refuses the command if one fails. The write commits under
+the active schema binding, so a predecessor client never writes a
+predecessor-shaped row. A command that names no version runs against
+`v_active`; a client pinned to a version outside the window is refused with
+`ContractMismatch`.
+
+The window stays open until an operator closes it:
+`riffdb contract retire-before <VERSION>` advances `v_floor` and fences every
+version below it. Retire a version only after every client pinned to it has
+drained.
+
+To roll application instances from `v1` to `v2` without downtime:
+
+1. Keep the `v1` instances and their `v1` lock and generated bindings running.
+   A single `riffdb-driverd` can serve both versions of one database and role
+   at once; see
+   [serving several contract versions](../sdks/DRIVER-HOST.md#serving-several-contract-versions).
+2. Keep the `v1` role credential unrevoked. `riffdb application deploy
+   --replace-role-credential` revokes the predecessor capability once the
+   successor credential is proven, which would stop every `v1` instance that
+   still authenticates with it. Provision the `v2` credential from a separate
+   deployment directory (`--deployment-dir`) and `--credential-output`, so the
+   `v1` deployment state and credential are untouched.
+3. Move traffic to `v2`, then drain the `v1` instances.
+4. Revoke the `v1` credential with `riffdb capability revoke`, remove the `v1`
+   target from the driver host, and run `riffdb contract retire-before 2`.
+
 Passing `--offline` on `riffdb migrate up`, `riffdb migration apply`,
 `riffdb application deploy`, or `riffdb push --migrate` explicitly selects the
 drained offline execution path, which drains the selected database before

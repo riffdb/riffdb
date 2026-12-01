@@ -37,7 +37,16 @@ provider or feature-set change. See the
   no arbitrary-channel or cleartext constructor. Receiver connections verify
   the configured source lineage and complete durable transfer before allowing
   offline materialization; receiving bytes alone never grants readiness.
-  See [follower administration](operations/FOLLOWER-ADMINISTRATION.md).
+  Create the follower's credential as a dedicated capability whose only
+  permission is `{ "type": "replicate_changelog" }` under
+  `{ "type": "global" }` tenant scope and `{ "type": "all" }` partition scope,
+  with `riffdb capability create --request <file> --credential-output <path>`;
+  [follower administration](operations/FOLLOWER-ADMINISTRATION.md#create-the-replication-capability)
+  gives the complete request. A primary serves the replication stream only once
+  it is ready, so in this release a follower bootstraps only after the
+  primary's first contract deployment. Storage scrub is primary-only: a
+  follower runs no background scrub and refuses `riffdb storage scrub` with
+  the follower-mode error.
 - Projection and outbox workers consume committed authoritative state. Their
   failure may degrade service but cannot roll back a commit.
 - The deterministic runtime receives checked inputs and reserved logical time;

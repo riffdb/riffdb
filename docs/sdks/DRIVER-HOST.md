@@ -158,6 +158,49 @@ When a configured `credential_file` is rotated atomically on disk
 reloads the bearer token live without restarting the driver host or dropping
 established local Unix socket sessions.
 
+### Serving several contract versions
+
+One `riffdb-driverd` can serve two contract versions of the same database and
+role at once, for example `v1` and `v2` instances of one application during a
+rolling upgrade. Each `[[applications]]` entry is a separate target keyed by
+`(database, role, contract_version)`, where the contract version comes from the
+entry's lock file. Two entries with the same key stop startup. Give each
+version its own lock, manifest, operation catalog and `credential_file`:
+
+```toml
+[[applications]]
+lock_file = "/srv/todos/v1/riffdb.application.lock.json"
+manifest_file = "/srv/todos/v1/riffdb.application.json"
+operation_catalog_file = "/srv/todos/v1/generated/mcp/tools.json"
+database = "todos"
+role = "TodoService"
+credential_file = "/run/secrets/todos-service-v1.credential"
+
+[[applications]]
+lock_file = "/srv/todos/v2/riffdb.application.lock.json"
+manifest_file = "/srv/todos/v2/riffdb.application.json"
+operation_catalog_file = "/srv/todos/v2/generated/mcp/tools.json"
+database = "todos"
+role = "TodoService"
+credential_file = "/run/secrets/todos-service-v2.credential"
+```
+
+At startup the host proves, for each target, that the database's active
+contract is that target's version or retains it in the serving window
+`[v_floor ..= v_active]`. Each client's handshake carries its generated
+bindings' identity, including the contract version, and is bound to the one
+target that matches it; a handshake that matches more than one target is
+refused as ambiguous (`RDB-DRIVER-0002`). A `v1` session's commands carry
+version 1, and the server runs them through the forward command shim described
+in [contract migrations](../contracts/MIGRATIONS.md#serving-predecessor-clients-during-a-rollout).
+
+`riffdb application deploy --driver-config-output` adds a target for a lock
+file at a new path whose contract version differs from the existing target's,
+and replaces a target with the same lock file or contract version. Keep the
+`v1` credential unrevoked while `v1` instances run: deploying `v2` with
+`--replace-role-credential` revokes the predecessor capability. Remove the
+`v1` target and revoke its credential once the `v1` instances have drained.
+
 ## Exact handshake
 
 Before binding the socket, the host authenticates across every pooled TLS
