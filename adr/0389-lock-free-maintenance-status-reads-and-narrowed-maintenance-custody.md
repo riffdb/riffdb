@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-11-21
 accepted: 2026-11-22
-acceptance: 'maintainer, in session, 2026-11-22: exact text accepted as it stands at fdc486840; Amendment 1 accepted in session, 2026-11-27, exact text as it stands at 2b139e763; Amendment 2 accepted in session, 2026-11-27, exact text as it stands at 15c596b54'
+acceptance: 'maintainer, in session, 2026-11-22: exact text accepted as it stands at fdc486840; Amendment 1 accepted in session, 2026-11-27, exact text as it stands at 2b139e763; Amendment 2 accepted in session, 2026-11-27, exact text as it stands at 15c596b54; Amendment 3 accepted in session, 2026-12-01, exact text as it stands at 6f9bec14c'
 requires: [ADR-0373, ADR-0352]
 amends: [ADR-0373]
 supersedes: []
@@ -178,7 +178,7 @@ start is admitted.
    immediate start of a new operation is admitted and a repeat of the same
    operation is answered from its receipt, with no retry.
 
-### Amendment 3: every slot writer after a terminal status (proposed)
+### Amendment 3: every slot writer after a terminal status (accepted 2026-12-01)
 
 Amendment 2 decision 2 covers starts only. Other administrative writes that
 take the maintenance slot still fail with `StorageUnavailable` in the same
