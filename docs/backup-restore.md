@@ -129,6 +129,12 @@ still holds the database for its last directory sync and release.
   past 2 seconds, and a start that finds the server's few waiting places all
   taken. Retry it. A later release replaces this refusal with a busy response.
 - A start never waits for a task whose receipt is not yet terminal.
+- Every other administrative request that writes maintenance state follows
+  the same rule. `riffdb follower acknowledge-receipt-loss`
+  (`AcknowledgePromotionReceiptLoss`) waits up to 2 seconds for a finished
+  task's release, shares the same waiting places, and returns the retryable
+  `StorageUnavailable` past the wait or when every place is taken. It never
+  waits for a task whose receipt is not yet terminal.
 
 ## Remote container disaster drill
 

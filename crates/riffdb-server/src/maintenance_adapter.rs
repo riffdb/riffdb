@@ -729,15 +729,22 @@ impl MaintenanceController {
     }
 
     /// Creates the lost promotion-receipt acknowledgement port on one blocking
-    /// driver (`ADR-0379` decision 11).
+    /// driver (`ADR-0379` decision 11). It writes through the maintenance
+    /// slot, so it waits for a finished online task's release as a start does
+    /// (`ADR-0389` Amendment 3).
     pub(crate) fn promotion_receipt_loss_acknowledgement(
         &self,
         driver: &BlockingPortDriver,
     ) -> Arc<dyn riffdb_service::PromotionReceiptLossAcknowledgementPort> {
         let controller = self.clone();
+        let storage = self.storage.clone();
         Arc::new(ServerPromotionReceiptLossAcknowledgement {
-            acknowledge: driver
-                .executor(move |mode| acknowledge_promotion_receipt_loss(&controller, mode)),
+            acknowledge: driver.executor(move |attempt| {
+                terminal_release::attempt_slot_writer(&controller.storage, attempt, |mode| {
+                    acknowledge_promotion_receipt_loss(&controller, mode)
+                })
+            }),
+            storage,
         })
     }
 
@@ -1003,11 +1010,8 @@ type ContractMigrationLineageResolution = Option<(
 )>;
 
 struct ServerPromotionReceiptLossAcknowledgement {
-    acknowledge: BlockingPortExecutor<
-        riffdb_service::PromotionReceiptLossAcknowledgementMode,
-        riffdb_service::AcknowledgePromotionReceiptLossResult,
-        riffdb_service::PromotionReceiptLossAcknowledgementPortError,
-    >,
+    acknowledge: terminal_release::AcknowledgementExecutor,
+    storage: SharedMaintenanceStorage,
 }
 
 impl riffdb_service::PromotionReceiptLossAcknowledgementPort
@@ -1018,7 +1022,14 @@ impl riffdb_service::PromotionReceiptLossAcknowledgementPort
         control: &RequestControl,
     ) -> PortFuture<'_, riffdb_service::PromotionReceiptLossAcknowledgementPermit, PortAdmissionError>
     {
-        let reservation = self.acknowledge.reserve(control);
+        let reservation = self.acknowledge.reserve(control).map(|first| {
+            terminal_release::TerminalReleaseStartPermit {
+                first,
+                executor: self.acknowledge.clone(),
+                storage: self.storage.clone(),
+            }
+            .boxed()
+        });
         Box::pin(async move { reservation })
     }
 }
@@ -1030,7 +1041,9 @@ impl fmt::Debug for ServerPromotionReceiptLossAcknowledgement {
 }
 
 /// Runs the acknowledgement on the installed owner under its exclusive slot
-/// lock. The owner re-takes its retired ledger join first: a busy owner or
+/// lock. A slot held by a finished online task was already waited for by
+/// [`terminal_release::attempt_slot_writer`]; any other holder is not waited
+/// for. The owner re-takes its retired ledger join first: a busy owner or
 /// unavailable storage is retryable with nothing written; a ledger that
 /// cannot be joined (a contradictory or unresolved receipt, or failed
 /// custody) is the typed refusal, with nothing written and readiness and the
@@ -4084,6 +4097,97 @@ mod tests {
             MAX_TERMINAL_RELEASE_WAITERS,
             "every waiter permit is returned"
         );
+        tokio::task::spawn_blocking(move || driver.shutdown_and_drain())
+            .await
+            .expect("drain task")
+            .expect("clean shutdown");
+    }
+
+    // ADR-0389 Amendment 3: the promotion receipt-loss acknowledgement, a slot
+    // writer that is not a start, is refused at once while an online task
+    // whose receipt is not terminal holds the slot, taking no waiter place.
+    // Once that task's receipt is terminal, the acknowledgement waits on a
+    // waiter place for its release and is then answered.
+    // req: PRT-005
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_acknowledgement_waits_only_for_a_finished_online_task() {
+        use riffdb_service::{
+            AcknowledgePromotionReceiptLossResult as Outcome,
+            PromotionReceiptLossAcknowledgementMode as Mode,
+            PromotionReceiptLossAcknowledgementPortError as PortError,
+        };
+        use terminal_release::MAX_TERMINAL_RELEASE_WAITERS;
+
+        let lifecycle = Arc::new(MaintenanceLifecycle::ready());
+        let (_directory, controller, _receiver) = controller(lifecycle);
+        let mut receipt = prepared_create(43).receipt;
+        let operation = receipt.operation_id();
+        let storage = controller.storage.clone();
+        let driver = BlockingPortDriver::with_limits(
+            crate::runtime_support::RuntimeRoutingState::new(),
+            2,
+            64,
+        )
+        .expect("test driver");
+        let port = controller.promotion_receipt_loss_acknowledgement(&driver);
+        let control = RequestControl::new(std::time::Instant::now() + Duration::from_secs(60)).0;
+
+        let mut held = storage
+            .write_for_online_task(operation)
+            .expect("online task slot");
+        held.ordinary_mut()
+            .expect("installed owner")
+            .create_or_read_receipt(&receipt)
+            .expect("persist accepted receipt");
+        let running = port
+            .reserve_acknowledgement(&control)
+            .await
+            .expect("acknowledgement permit")
+            .submit(Mode::Acknowledge)
+            .expect("acknowledgement submitted")
+            .await;
+        assert!(
+            matches!(running, Ok(Err(PortError::Unavailable))),
+            "a running holder is not waited for: {running:?}"
+        );
+        assert_eq!(
+            storage.online_task.free_waiters(),
+            MAX_TERMINAL_RELEASE_WAITERS,
+            "a refused writer took no waiter place"
+        );
+
+        receipt
+            .advance(OfflineMaintenanceReceiptTransitionV1::failed(
+                OfflineMaintenanceReceiptFailureV1::InternalFailure,
+            ))
+            .expect("fail the receipt");
+        held.ordinary_mut()
+            .expect("installed owner")
+            .replace_receipt(&receipt)
+            .expect("publish the terminal receipt");
+        let waiting = port
+            .reserve_acknowledgement(&control)
+            .await
+            .expect("acknowledgement permit")
+            .submit(Mode::Acknowledge)
+            .expect("acknowledgement submitted");
+        tokio::time::timeout(
+            terminal_release::TERMINAL_RELEASE_WAIT,
+            storage.online_task.a_waiter_claimed(),
+        )
+        .await
+        .expect("the acknowledgement waits for the finished task");
+        drop(held);
+        let answered = waiting.await;
+        assert!(
+            matches!(answered, Ok(Ok(Outcome::NoRetiredPromotion))),
+            "the acknowledgement is answered after the release: {answered:?}"
+        );
+        assert_eq!(
+            storage.online_task.free_waiters(),
+            MAX_TERMINAL_RELEASE_WAITERS
+        );
+        drop(port);
         tokio::task::spawn_blocking(move || driver.shutdown_and_drain())
             .await
             .expect("drain task")

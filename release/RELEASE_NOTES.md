@@ -516,6 +516,15 @@ are not part of the `v0.2.5` artifacts.
   `scripts/check-cutover-write-park-evidence` keeps the compiled values equal
   to them. They were measured on a development workstation and on the C3D
   bench profile.
+- **An administrative write after a terminal status is admitted (ADR-0389
+  Amendment 3).** `AcknowledgePromotionReceiptLoss` (`riffdb follower
+  acknowledge-receipt-loss`) sent while an online backup, scrub or restore
+  that already reports a terminal phase still holds the database for its last
+  steps now waits up to 2 seconds for its release, as maintenance starts
+  already did, instead of failing at once with `StorageUnavailable`. Past the
+  wait, or when every waiting place is taken, it still returns the retryable
+  `StorageUnavailable`. It never waits for a task whose phase is not terminal.
+  See `docs/backup-restore.md`.
 
 ## Product Binaries
 

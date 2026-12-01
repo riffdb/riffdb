@@ -433,7 +433,11 @@ There are two ways to clear the finding:
   acknowledgements serialize on the primary's maintenance owner: exactly
   one writes the record, and the other reports `already_acknowledged`, or
   `StorageUnavailable` with nothing written when the owner is busy, and can
-  be retried.
+  be retried. An acknowledgement sent just after an online backup, scrub or
+  restore reports a terminal phase, while that task still holds the owner for
+  its last steps, waits up to 2 seconds for the task's release instead of
+  failing; see the maintenance start rules in `docs/backup-restore.md`. It
+  never waits for a task whose phase is not terminal.
 
 An acknowledgement binds the exact database identity, incarnation, epoch,
 catalog digest, and retirement control record of one promotion. Only a

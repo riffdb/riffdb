@@ -20,8 +20,9 @@ pub enum MaintenanceStatusTestPoint {
     /// An online scrub holds the slot after renaming its terminal receipt
     /// into place, before its lifecycle transition and release.
     OnlineScrubTerminalReceipt,
-    /// A start found the slot held by a task whose receipt is terminal and
-    /// begins waiting for its release (ADR-0389 Amendment 2). Observed on the
+    /// A start, or another administrative slot writer, found the slot held by
+    /// a task whose receipt is terminal and begins waiting for its release
+    /// (ADR-0389 Amendments 2 and 3). Observed on the
     /// waiting blocking task; an observer must not block it.
     StartAwaitingTerminalRelease,
     /// An online backup or scrub completed its lifecycle transition after its

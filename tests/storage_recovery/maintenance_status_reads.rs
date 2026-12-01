@@ -498,7 +498,9 @@ const TERMINAL_TO_RELEASE: std::time::Duration = std::time::Duration::from_secs(
 /// release instead of failing, and is admitted well before the fixture's long
 /// wait could end, so a lost wakeup fails here. The task is released only
 /// once the daemon reports the start waiting, so a start that refuses instead
-/// completes first and fails here.
+/// completes first and fails here. Any other slot writer, such as the
+/// promotion receipt-loss acknowledgement, is driven the same way (ADR-0389
+/// Amendment 3).
 async fn admitted_after_release<T>(
     hold_dir: &Path,
     release: &str,
@@ -507,7 +509,7 @@ async fn admitted_after_release<T>(
     let mut start = std::pin::pin!(start);
     tokio::select! {
         result = &mut start => panic!(
-            "a start sent after a terminal status returned before the finished task released: {:?}",
+            "a slot writer sent after a terminal status returned before the finished task released: {:?}",
             result.err().map(|error| error.public_error().map(|public| public.kind()))
         ),
         () = wait_for_barrier_file(hold_dir, START_AWAITING) => {}
@@ -522,7 +524,7 @@ async fn admitted_after_release<T>(
     let admitted = match start.await {
         Ok(admitted) => admitted,
         Err(error) => panic!(
-            "a start after a terminal status was refused: {:?}",
+            "a slot writer after a terminal status was refused: {:?}",
             error.public_error().map(|public| public.kind())
         ),
     };
@@ -716,6 +718,54 @@ async fn a_start_after_a_terminal_status_is_admitted() {
     wait_for_succeeded(&mut restore_client, &admin, &second_backup, false).await;
     drop(scrub_client);
     drop(restore_client);
+    held.stop();
+}
+
+// ADR-0389 Amendment 3: every administrative slot writer, not only a start,
+// is admitted after a terminal status. AcknowledgePromotionReceiptLoss sent
+// as soon as an online backup reports Succeeded, while the backup is held just
+// after renaming its terminal receipt and so still holds the maintenance slot,
+// waits for the finished task's release and answers on its first attempt
+// instead of failing with StorageUnavailable. On a store that never retired a
+// promotion the answer is no_retired_promotion.
+// req: PRT-005
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_acknowledgement_after_a_terminal_backup_status_is_admitted() {
+    let mut held = HeldBackup::start_with("acknowledgement-after-terminal", 0x61, true).await;
+    let hold_dir = held.hold_dir.clone();
+    // Only the terminal receipt is held in this test.
+    release_barrier_file(&hold_dir, BACKUP_RELEASE);
+    let admin = held.admin.clone();
+    let backup = next_request_id();
+    let started = held
+        .client
+        .create_offline_backup(create_backup(&backup, "acknowledgement-backup"), &admin)
+        .await
+        .expect("online backup accepted");
+    assert_eq!(
+        started.disposition,
+        v1::OfflineMaintenanceStartDisposition::Accepted as i32
+    );
+    wait_for_barrier_file(&hold_dir, "reached.OnlineBackupTerminalReceipt").await;
+    wait_for_succeeded(&mut held.client, &admin, &backup, false).await;
+    let mut acknowledging = held.fixture.client("primary").await;
+    let acknowledged = admitted_after_release(
+        &hold_dir,
+        "release.OnlineBackupTerminalReceipt",
+        acknowledging.acknowledge_promotion_receipt_loss(
+            v1::AcknowledgePromotionReceiptLossRequest {
+                request_id: next_request_id(),
+            },
+            &admin,
+        ),
+    )
+    .await;
+    assert_eq!(
+        acknowledged.outcome,
+        v1::PromotionReceiptLossAcknowledgement::NoRetiredPromotion as i32
+    );
+    assert_prompt_release(&hold_dir, "OnlineBackupTerminalReceipt").await;
+    drop(acknowledging);
     held.stop();
 }
 

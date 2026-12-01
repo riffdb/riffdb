@@ -1,19 +1,24 @@
-//! A start after a terminal status (ADR-0389 Amendment 2).
+//! A start, or any other administrative slot writer, after a terminal status
+//! (ADR-0389 Amendments 2 and 3).
 //!
 //! A status read reports a terminal receipt as soon as it is renamed into
 //! place, while the online task that wrote it still holds the maintenance slot
-//! for its directory sync, lifecycle transition and release. A start sent in
-//! that window must be admitted, not refused:
+//! for its directory sync, lifecycle transition and release. A request that
+//! writes through the slot and is sent in that window must be admitted, not
+//! refused:
 //!
-//! - a repeat of an existing operation ID is answered from its published
-//!   receipt before the slot is consulted (decision 8's first bullet);
-//! - any other start that finds the slot held by an online task whose own
-//!   receipt is already terminal waits for that task's release, on a blocking
-//!   task and never on a port-pool worker, for at most
-//!   [`TERMINAL_RELEASE_WAIT`]. A start against a holder whose receipt is not
-//!   terminal never waits. At most [`MAX_TERMINAL_RELEASE_WAITERS`] starts
-//!   wait at once; a start that finds them all taken is refused at once with
-//!   the same retryable refusal as a wait past its limit.
+//! - a repeat of an existing start's operation ID is answered from its
+//!   published receipt before the slot is consulted (decision 8's first
+//!   bullet);
+//! - any other start, and any other administrative slot writer such as the
+//!   promotion receipt-loss acknowledgement (Amendment 3), that finds the slot
+//!   held by an online task whose own receipt is already terminal waits for
+//!   that task's release, on a blocking task and never on a port-pool worker,
+//!   for at most [`TERMINAL_RELEASE_WAIT`]. A writer against a holder whose
+//!   receipt is not terminal never waits. At most
+//!   [`MAX_TERMINAL_RELEASE_WAITERS`] writers wait at once; a writer that
+//!   finds them all taken is refused at once with the same retryable refusal
+//!   as a wait past its limit.
 
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLockWriteGuard};
@@ -22,10 +27,11 @@ use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use riffdb_service::{
-    AuthorizedContractMigrationStart, AuthorizedOfflineMaintenanceStart, BoxPortCapacityPermit,
-    ContractMigrationStartPortError, ContractMigrationStartResult,
-    OfflineMaintenanceStartPortError, OfflineMaintenanceStartResult, PortAdmissionError,
-    PortCapacityPermit, PortReceipt, port_completion_channel,
+    AcknowledgePromotionReceiptLossResult, AuthorizedContractMigrationStart,
+    AuthorizedOfflineMaintenanceStart, BoxPortCapacityPermit, ContractMigrationStartPortError,
+    ContractMigrationStartResult, OfflineMaintenanceStartPortError, OfflineMaintenanceStartResult,
+    PortAdmissionError, PortCapacityPermit, PortReceipt, PromotionReceiptLossAcknowledgementMode,
+    PromotionReceiptLossAcknowledgementPortError, port_completion_channel,
 };
 use riffdb_storage_redb::{
     MaintenanceReceiptReader, OfflineMaintenanceReceiptReadV1, SourceOfflineStorageSlotV1,
@@ -36,18 +42,19 @@ use super::{MaintenanceController, SharedMaintenanceStorage};
 use crate::port_driver::BlockingPortExecutor;
 use crate::storage::SharedRedbOperationalPorts;
 
-/// `terminal_release_wait_ms`: the longest a start waits for a finished online
-/// task to release the slot (ADR-0389 Amendment 2, fixed at 2,000).
+/// `terminal_release_wait_ms`: the longest a slot writer waits for a finished
+/// online task to release the slot (ADR-0389 Amendment 2, fixed at 2,000).
 pub(crate) const TERMINAL_RELEASE_WAIT: Duration = Duration::from_millis(2_000);
 
-/// The most starts that wait for a finished task's release at once. Each
-/// waits on its own blocking-pool thread, so the bound keeps a burst of starts
+/// The most slot writers that wait for a finished task's release at once.
+/// Each waits on its own blocking-pool thread, so the bound keeps a burst of
+/// writers
 /// from filling that pool, which would let waits outlast
 /// [`TERMINAL_RELEASE_WAIT`].
 pub(crate) const MAX_TERMINAL_RELEASE_WAITERS: usize = 8;
 
 /// The online maintenance task currently holding the slot write, if any, and
-/// the bounded set of starts waiting for its release.
+/// the bounded set of slot writers waiting for its release.
 #[derive(Debug)]
 pub(crate) struct OnlineTaskHolder {
     holder: Mutex<Option<OfflineMaintenanceOperationId>>,
@@ -105,6 +112,13 @@ impl OnlineTaskHolder {
         while self.waiters.available_permits() > 0 {
             self.waiter_claimed.notified().await;
         }
+    }
+
+    /// Returns once a slot writer has taken a waiter permit since the last
+    /// call.
+    #[cfg(test)]
+    pub(super) async fn a_waiter_claimed(&self) {
+        self.waiter_claimed.notified().await;
     }
 
     #[cfg(test)]
@@ -324,6 +338,12 @@ impl TerminalReleaseFailure for ContractMigrationStartPortError {
     }
 }
 
+impl TerminalReleaseFailure for PromotionReceiptLossAcknowledgementPortError {
+    fn unavailable() -> Self {
+        Self::Unavailable
+    }
+}
+
 /// Runs one offline maintenance start attempt. It never waits: a start that
 /// must wait for a finished holder is returned so the wait runs off the port
 /// pool.
@@ -373,6 +393,25 @@ pub(super) fn attempt_migration_start(
         .map(StartAttemptOutcome::Answered)
 }
 
+/// Runs one attempt of an administrative slot writer that no published
+/// receipt answers, such as the promotion receipt-loss acknowledgement
+/// (ADR-0389 Amendment 3). It never waits: a writer that finds the slot held
+/// by a finished online task is handed back, untouched, to wait for its
+/// release off the port pool. Any other writer runs `write`, which takes the
+/// slot as before, so a holder whose receipt is not terminal still meets the
+/// writer's own non-waiting attempt and its existing refusal.
+pub(super) fn attempt_slot_writer<Request, Answer, Failure>(
+    storage: &SharedMaintenanceStorage,
+    attempt: StartAttempt<Request>,
+    write: impl FnOnce(Request) -> Result<Answer, Failure>,
+) -> Result<StartAttemptOutcome<Request, Answer>, Failure> {
+    let StartAttempt { start, may_wait } = attempt;
+    if may_wait && let Some(holder) = storage.finished_online_task() {
+        return Ok(StartAttemptOutcome::AwaitRelease { holder, start });
+    }
+    write(start).map(StartAttemptOutcome::Answered)
+}
+
 pub(super) type StartAttemptExecutor<Start, Answer, Failure> =
     BlockingPortExecutor<StartAttempt<Start>, StartAttemptOutcome<Start, Answer>, Failure>;
 
@@ -383,6 +422,12 @@ pub(super) type OfflineStartExecutor = StartAttemptExecutor<
     AuthorizedOfflineMaintenanceStart,
     OfflineMaintenanceStartResult,
     OfflineMaintenanceStartPortError,
+>;
+
+pub(super) type AcknowledgementExecutor = StartAttemptExecutor<
+    PromotionReceiptLossAcknowledgementMode,
+    AcknowledgePromotionReceiptLossResult,
+    PromotionReceiptLossAcknowledgementPortError,
 >;
 
 pub(super) type MigrationStartAttempt = StartAttempt<AuthorizedContractMigrationStart>;
@@ -469,7 +514,13 @@ where
                         return;
                     }
                     if released {
-                        retry(&executor, start).await
+                        match retry(&executor, start).await {
+                            Ok(result) => result,
+                            // The retry was submitted and its driver stopped:
+                            // it may have run, so it ends without an answer,
+                            // as a first attempt does.
+                            Err(RetryLost) => return,
+                        }
                     } else {
                         // Past the limit: the busy response arrives with
                         // WP-989; until then the retryable refusal.
@@ -484,29 +535,35 @@ where
     }
 }
 
-/// The one retry after a release; it never waits again.
+/// A retry whose driver stopped after it was submitted: the attempt may have
+/// run, so no answer is given, as for a first attempt.
+struct RetryLost;
+
+/// The one retry after a release; it never waits again. Nothing has run when
+/// no permit or submission is available, so that is the retryable refusal.
 async fn retry<Start, Answer, Failure>(
     executor: &StartAttemptExecutor<Start, Answer, Failure>,
     start: Start,
-) -> Result<Answer, Failure>
+) -> Result<Result<Answer, Failure>, RetryLost>
 where
     Start: Send + 'static,
     Answer: Send + 'static,
     Failure: TerminalReleaseFailure,
 {
-    let permit = executor
-        .reserve_continuation()
-        .map_err(|_| Failure::unavailable())?;
-    let receipt = permit
-        .submit(StartAttempt {
-            start,
-            may_wait: false,
-        })
-        .map_err(|_| Failure::unavailable())?;
+    let Ok(permit) = executor.reserve_continuation() else {
+        return Ok(Err(Failure::unavailable()));
+    };
+    let Ok(receipt) = permit.submit(StartAttempt {
+        start,
+        may_wait: false,
+    }) else {
+        return Ok(Err(Failure::unavailable()));
+    };
     match receipt.await {
-        Ok(Ok(StartAttemptOutcome::Answered(answer))) => Ok(answer),
-        Ok(Ok(StartAttemptOutcome::AwaitRelease { .. })) | Err(_) => Err(Failure::unavailable()),
-        Ok(Err(failure)) => Err(failure),
+        Ok(Ok(StartAttemptOutcome::Answered(answer))) => Ok(Ok(answer)),
+        Ok(Ok(StartAttemptOutcome::AwaitRelease { .. })) => Ok(Err(Failure::unavailable())),
+        Ok(Err(failure)) => Ok(Err(failure)),
+        Err(_stopped) => Err(RetryLost),
     }
 }
 

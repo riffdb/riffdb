@@ -43362,3 +43362,95 @@ work_packages:
       tests (internal tier, noted by check-allowed-paths).
     - A plain Follower-phase reopen is not an attachment claim and batches normally; only the
       first frame after an Attach claim is applied alone (approved by the coordinator).
+- id: WP-1007
+  name: Every maintenance slot writer waits for a finished holder
+  tier: guarantee
+  depends_on: [WP-988]
+  objective: Implement ADR-0389 Amendment 3. Route every administrative request
+    that takes the maintenance slot for writing, not only a start, through
+    Amendment 2's bounded wait for an online task whose own receipt is already
+    terminal, on the same blocking task, bound and waiter limit, and return the
+    request's existing retryable refusal past the bound or with no waiter place
+    left. A writer that finds a non-terminal holder never waits, and status
+    reads are unchanged.
+  requirements: [PRT-005]
+  required_adrs: [ADR-0389, ADR-0379]
+  allowed_paths:
+  - work_packages.yaml
+  - crates/riffdb-server/src/maintenance_adapter.rs
+  - crates/riffdb-server/src/maintenance_terminal_release.rs
+  - crates/riffdb-server/src/maintenance_status_probe.rs
+  - tests/storage_recovery/maintenance_status_reads.rs
+  - tests/replication_follower/**
+  - docs/backup-restore.md
+  - docs/operations/FOLLOWER-ADMINISTRATION.md
+  - release/RELEASE_NOTES.md
+  deliverables:
+  - A real-daemon test, written first and run RED on main, that sends AcknowledgePromotionReceiptLoss as soon as an online backup reports Succeeded while the fixture holds the backup task just after its terminal rename, and requires it to be admitted on its first attempt after the finished task's release.
+  - Every administrative slot writer found by a search of the maintenance slot's try_write sites routed through Amendment 2's terminal-release wait, generalised from starts to any writer, with the writers changed listed in the closure.
+  - An in-crate test that a writer meeting a holder whose receipt is not terminal never waits, and that a writer meeting a finished holder is admitted after its release.
+  - Handbook text in docs/backup-restore.md and docs/operations/FOLLOWER-ADMINISTRATION.md, and a release-notes entry.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1007
+  - ./scripts/check-adr-obligations
+  - ./scripts/check-requirement-coverage
+  - ./scripts/handbook check
+  exit_gate: ADR-0389 Amendment 3 decision 3's proofs pass.
+    a_runtime_acknowledgement_rejoins_the_ledger_without_lowering_readiness
+    passes 20 of 20 runs of the replication_follower retired_promotion module on
+    four threads, and an_acknowledgement_after_a_terminal_backup_status_is_admitted
+    sends AcknowledgePromotionReceiptLoss immediately after an online backup
+    reports Succeeded and is admitted with no retry.
+  standing_design_tests:
+    interface_safety: No request gains a field and no error kind or retry hint is added; a caller cannot choose to wait or skip the wait, and the refusal past the bound is the request's existing retryable StorageUnavailable.
+    scale: A waiting writer holds one of the eight shared waiter permits on a blocking task for at most terminal_release_wait_ms and never parks a port-pool worker; a writer meeting a non-terminal holder does constant work and never waits.
+  human_review_triggers:
+  - A writer waits for a holder whose receipt is not terminal, or waits on a BlockingPortDriver worker.
+  - A status read acquires the maintenance slot or waits.
+  - The terminal release bound or the waiter limit changes, or a writer's refusal past the bound changes kind.
+  closure:
+    status: complete
+    completed_at: '2026-12-01'
+    requirements_satisfied: [PRT-005]
+    evidence: RED then GREEN at the public boundary.
+      an_acknowledgement_after_a_terminal_backup_status_is_admitted
+      (tests/storage_recovery/maintenance_status_reads.rs, in online_migration_cutover_matrix)
+      holds an online backup just after its terminal rename through the fixture's
+      OnlineBackupTerminalReceipt hold, reads Succeeded, and sends AcknowledgePromotionReceiptLoss
+      once; the backup is released only after the daemon reports the request waiting. On main
+      (4b48ad94f) it was RED, the acknowledgement returning StorageUnavailable before the
+      release; GREEN, it waits, answers no_retired_promotion on its first attempt, and the
+      backup still does only its lifecycle transition and release after the terminal receipt.
+      In-crate, an_acknowledgement_waits_only_for_a_finished_online_task proves that a holder
+      whose receipt is not terminal is refused at once with Unavailable and takes no waiter
+      place, and that a finished holder is waited for on a waiter place and the acknowledgement
+      answered after its release. a_runtime_acknowledgement_rejoins_the_ledger_without_lowering_readiness
+      passed in 20 of 20 runs of the replication_follower retired_promotion module on four test
+      threads (each run 4 passed). The Amendment 2 tests
+      (a_start_after_a_terminal_status_is_admitted,
+      waiting_starts_are_bounded_and_a_start_past_the_bound_is_refused_at_once,
+      only_a_finished_online_task_is_waited_for_and_its_release_frees_the_slot) pass unchanged.
+    decision: The maintenance slot's try_write sites are lock_start_storage (every offline
+      start, already under Amendment 2, and the restore-retry host's start) and
+      acknowledge_promotion_receipt_loss. The one writer changed is AcknowledgePromotionReceiptLoss
+      (ServerPromotionReceiptLossAcknowledgement), whose port now reserves through
+      TerminalReleaseStartPermit with the same blocking-task wait, TERMINAL_RELEASE_WAIT and
+      MAX_TERMINAL_RELEASE_WAITERS as the starts, and whose attempt runs through the new
+      attempt_slot_writer. Past the bound, or with no waiter place, it returns its existing
+      Unavailable (public StorageUnavailable, nothing written).
+    decisions_taken:
+    - The restore-retry host (restore_retry_host.rs) composes no online backup, scrub or
+      restore, so no finished online task can hold its slot; its start is left on its plain
+      executor.
+    - Contract migration controls take the slot with try_read, not for writing, and are outside
+      Amendment 3; their conflict with a maintenance task's custody is WP-989's.
+    - The one retry after a release now ends without an answer when its driver stops after
+      submission, as the first attempt does, so the service maps it as it maps a lost first
+      attempt (an acknowledgement whose retry may have run reports OutcomeUnknown) instead of
+      the retryable refusal that would claim nothing was written. This applies to the
+      Amendment 2 start retry as well.
+    hazards: Two writers woken by the same release race for the slot and the loser returns
+      StorageUnavailable, as for starts under Amendment 2, until WP-989's busy response.
+      Contract migration controls sent while a finished task still holds the slot are still
+      refused with StorageUnavailable until WP-989. ADR-0389's packages list does not name
+      WP-1007.
