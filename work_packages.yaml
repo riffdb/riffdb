@@ -43460,3 +43460,62 @@ work_packages:
       Contract migration controls sent while a finished task still holds the slot are still
       refused with StorageUnavailable until WP-989. ADR-0389's packages list does not name
       WP-1007.
+- id: WP-1008
+  name: Replication delivery never waits on an acknowledgement
+  tier: guarantee
+  depends_on: [WP-1005, WP-1006]
+  objective: After exact acceptance of ADR-0416, bound only a StreamChangelog's establishment
+    by the request deadline at the source and the follower (decision 1), apply an open's
+    acknowledgement as the stream's first on-stream acknowledgement so frames flow while it is
+    recorded (decisions 2 and 3), keep a completed source validation across the source's own
+    history reclamation (decisions 4 and 5), and apply decision 6's SPEC REP-003 text.
+  requirements: [REP-003, REP-004, REP-006]
+  required_adrs: [ADR-0416, ADR-0413, ADR-0296, ADR-0380, ADR-0387]
+  allowed_paths:
+  - SPEC.md
+  - work_packages.yaml
+  - adr/0416-replication-delivery-never-waits-on-an-acknowledgement.md
+  - crates/riffdb-api-grpc/src/replication.rs
+  - crates/riffdb-api-grpc/src/replication_client.rs
+  - crates/riffdb-api-grpc/src/server.rs
+  - crates/riffdb-server/src/replication_source.rs
+  - crates/riffdb-server/src/replication_source_tests.rs
+  - crates/riffdb-server/src/replication_transport_source_tests.rs
+  - crates/riffdb-server/src/replication_follower_receiver.rs
+  - crates/riffdb-server/src/replication_follower_receiver_tests.rs
+  - crates/riffdb-server/src/replication_follower_reporting_tests.rs
+  - crates/riffdb-server/src/replication_bootstrap_source.rs
+  - crates/riffdb-server/src/cutover_quorum.rs
+  - crates/riffdb-server/src/cutover_quorum_tests.rs
+  - crates/riffdb-service/src/replication.rs
+  - crates/riffdb-storage-redb/src/changelog_v3_retained_validation.rs
+  - crates/riffdb-storage-redb/src/changelog_follower_acknowledgement.rs
+  - crates/riffdb-storage-redb/src/changelog_source_control_transaction.rs
+  - crates/riffdb-storage-redb/src/changelog_source_control_journaled.rs
+  - crates/riffdb-storage-redb/src/changelog_source_control_checkpointed_online.rs
+  - crates/riffdb-storage-redb/src/store_changelog_source_control.rs
+  - crates/riffdb-storage-redb/src/changelog_source_continuation_tests.rs
+  - crates/riffdb-storage-redb/src/store/source_reclamation_drain_tests.rs
+  - tests/replication_follower.rs
+  - tests/replication_follower/**
+  - tests/replication_control_plane.rs
+  - docs/operations/FOLLOWER-ADMINISTRATION.md
+  - release/RELEASE_NOTES.md
+  deliverables:
+  - a_sparse_database_keeps_tracking_while_an_acknowledgement_turn_is_in_flight in tests/replication_follower/stream_lifetime.rs, written first and run RED on main (on 94ca35683 it stalls 35.9 s into the writes at frontier 23 behind commit 24), passing with every write applied within 5 s.
+  - a_busy_stream_outlives_the_request_deadline, a real-daemon test that one stream carries continuous writes for at least 90 s under production durability with one Started and Succeeded audit pair, RED on main.
+  - an_acknowledging_open_serves_frames_while_its_turn_rests, a real-daemon test that a follower restarted while the fixture holds its turn applies its next write within 5 s.
+  - Server tests that an open whose turn refuses closes the stream with that typed refusal, that an open acknowledgement admitted before a freeze drains before P and one admitted after advances no hold row, and that a changed cutover report ends the stream and is recorded by the next open.
+  - a_completed_validation_survives_its_own_reclamation_between_preparation_and_submission, per reclamation commit path, showing no retained row read outside the new receipts and no pacing rest, and that an unclassified publication still revokes; plus test-only ChangedQualification counts by cause from the RED run and after.
+  - SPEC REP-003 text of decision 6, handbook text in docs/operations/FOLLOWER-ADMINISTRATION.md, a release-notes entry, and the endurance campaign plus a quorum run with reclamation active recorded in the closure.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1008
+  - ./scripts/ci-all
+  exit_gate: A follower's applied frontier tracks the primary within 5 s through a held
+    acknowledgement turn and past 30 s on one stream, a caught-up follower's acknowledgement
+    stays foreground while the source reclaims history, and the endurance campaign shows no
+    apply gap over 1 s, no RDB-PROJECTION-0103 refusal and no OutcomeUnknown quorum release.
+  standing_design_tests:
+    interface_safety: No application, CLI, MCP or SDK surface changes; the stream's client half expresses only acknowledgements for its own hold and lineage, and no caller can choose a lifetime above the source's limit, skip ADR-0296 validation, or gate frames.
+    scale: At most 16 streams, each bounded by the idle limit, the 15-minute lifetime and transport keepalive; one acknowledgement in flight per hold with later ones coalesced; no pin, certificate or cache beyond ADR-0296 decision 4's limits.
+  human_review_triggers: *id001
