@@ -19,6 +19,18 @@ async fn quorum_of_one(
     riffdb_client_rust::CallMetadata,
     riffdb_client_rust::CallMetadata,
 ) {
+    quorum_of_one_with_budget(seed, 1 << 20).await
+}
+
+/// As [`quorum_of_one`], with the hold's budget in application sequences.
+async fn quorum_of_one_with_budget(
+    seed: u8,
+    budget: u64,
+) -> (
+    support::Fixture,
+    riffdb_client_rust::CallMetadata,
+    riffdb_client_rust::CallMetadata,
+) {
     let fixture = Fixture::new();
     let mut primary = fixture.start("primary", None);
     stop(&mut primary);
@@ -27,7 +39,7 @@ async fn quorum_of_one(
     let mut client = fixture.client("primary").await;
     let replication = create_replication_capability(&mut client, &admin).await;
     workload::deploy(&mut client, &admin).await;
-    register_hold(&mut client, &admin, lineage, VOTER, 1 << 20).await;
+    register_hold(&mut client, &admin, lineage, VOTER, budget).await;
     let application = riffdb_client_rust::CallMetadata::authenticated(
         riffdb_client_rust::BearerCredential::new(
             &workload::authority_token_with_seed(&mut client, &admin, seed).await,
@@ -146,6 +158,52 @@ async fn a_quorum_release_commits_no_hold_receipt_and_the_carried_hold_reaches_i
         "the carried advance persisted the hold past the earlier tail"
     );
     assert!(after.minimum_resume().precedes_or_equals(hold));
+}
+
+/// Amendment 1 decisions 4 and 5 with Amendment 2: the persisted hold trails
+/// the follower until a transaction that materializes the journal carries
+/// it, but budget health judges a follower from the point it acknowledged to
+/// this process. Writes far past the hold's budget, each released by the
+/// follower's acknowledgement, leave a caught-up follower: replication health
+/// is not degraded by it, and a capability created under quorum is released
+/// instead of being refused as unreachable.
+// req: REP-006
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_caught_up_follower_is_never_degraded_by_its_lazily_persisted_hold() {
+    let (fixture, admin, application) = quorum_of_one_with_budget(0x53, 2).await;
+    let deadline = Instant::now() + GROUP_TIMEOUT;
+    let mut primary = fixture.start("primary", None);
+    let mut follower = fixture.start("follower", Some("follower"));
+    await_quorum_acknowledged_write(&fixture, &application, deadline).await;
+    for probe in 0x60..0x6c_u8 {
+        await_quorum_acknowledged_probe(&fixture, &application, probe, deadline).await;
+    }
+    let mut client = fixture.client("primary").await;
+    // Every write above was released, so the follower acknowledged each of
+    // them to this process: it is caught up, whatever its persisted hold.
+    let (component, _) = replication_health_and_statistics(&mut client, &admin).await;
+    let counters = component.replication.expect("replication counters");
+    assert_eq!(
+        counters.application_lag_sequences,
+        Some(0),
+        "the follower acknowledged every released write: {component:?}"
+    );
+    // The health read's own audit can leave the follower a few
+    // administration sequences behind; with none, health is healthy.
+    if counters.administration_lag_sequences == Some(0) {
+        assert_eq!(
+            component.status,
+            v1::HealthComponentStatus::Healthy as i32,
+            "a caught-up follower is not degraded by its persisted hold: {component:?}"
+        );
+    }
+    // Under quorum a capability is created only while enough followers are
+    // not degraded; a caught-up follower is one, so this is released.
+    let token = create_replication_capability_numbered(&mut client, &admin, 0x0e).await;
+    assert!(!token.is_empty());
+    drop(client);
+    stop(&mut follower);
+    stop(&mut primary);
 }
 
 /// Amendment 1 decisions 1, 2 and 4: after a primary restart the persisted

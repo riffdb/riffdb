@@ -187,28 +187,27 @@ fn observe(
         })?;
     // `ADR-0413` Amendment 1 decision 5: lag from the in-memory point once
     // the follower acknowledged to this process, never past this pin's head.
-    let oldest = match counted {
-        Some((shared, points)) => shared
+    // Budget health is judged from the same in-memory point, so a lazily
+    // persisted hold never degrades a caught-up follower.
+    let health = counted.and_then(|(shared, points)| {
+        shared
             .observe_replication_source_health_progress_v3(voters, &points.counted())
             .ok()
             .filter(|health| health.follower_count() == progress.follower_count())
-            .and_then(|health| health.oldest_acknowledged())
-            .filter(|point| point.sequence() <= progress.history().tail().sequence())
-            .or(progress.oldest_acknowledged()),
-        None => progress.oldest_acknowledged(),
-    };
+    });
+    let oldest = health
+        .and_then(|health| health.oldest_acknowledged())
+        .filter(|point| point.sequence() <= progress.history().tail().sequence())
+        .or(progress.oldest_acknowledged());
+    let degraded = health.map_or(progress.degraded_followers(), |health| {
+        health.degraded_followers()
+    });
     ReplicationStatistics::primary(
         progress.history().tail().frontier(),
         progress.follower_count(),
         oldest.map(|point| point.frontier()),
     )
-    .map(|statistics| {
-        (
-            statistics,
-            progress.degraded_followers() > 0,
-            progress.history().lineage(),
-        )
-    })
+    .map(|statistics| (statistics, degraded > 0, progress.history().lineage()))
     .map_err(|_| OperationalStatusError::Integrity)
 }
 

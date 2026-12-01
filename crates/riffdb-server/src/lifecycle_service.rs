@@ -2367,11 +2367,21 @@ impl AdministrationApplication for ProductionApplicationService {
                     required_followers,
                     ..
                 }) => {
+                    // Budget health judges a follower from the point it
+                    // acknowledged to this process, so a lazily persisted
+                    // hold never makes a caught-up follower unreachable
+                    // (`ADR-0413` Amendment 1 decision 5).
+                    let counted = self
+                        .acknowledged_points
+                        .as_ref()
+                        .map(|points| points.counted())
+                        .unwrap_or_default();
                     let Ok(progress) = self
                         .storage
                         .shared_read_ports()
-                        .observe_replication_source_progress_for_voters_v3(
+                        .observe_replication_source_health_progress_v3(
                             self.voters().as_deref(),
+                            &counted,
                         )
                     else {
                         return unavailable();

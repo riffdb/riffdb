@@ -146,6 +146,17 @@ pub(crate) fn observe_counting(
         // but never charged against the voter count.
         let counted = hold.kind() == Kind::FollowerAcknowledgement
             && voters.is_none_or(|voter_ids| voter_ids.contains(&hold.id()));
+        // Only an attached hold's point counts: a registration awaiting
+        // bootstrap has acknowledged nothing this process can count.
+        let attached = match state {
+            riffdb_storage_api::ReplicationSourceHoldStateV1::Legacy(_) => true,
+            riffdb_storage_api::ReplicationSourceHoldStateV1::Registered(policy) => {
+                policy.phase() == riffdb_storage_api::FollowerRegistrationPhaseV1::Attached
+            }
+        };
+        let memory = (counted && attached)
+            .then(|| counting.counted(hold.id(), history))
+            .flatten();
         if let riffdb_storage_api::ReplicationSourceHoldStateV1::Registered(policy) = state {
             if !policy.registered_at().precedes_or_equals(history.tail())
                 || policy.generation() > history.tail().sequence()
@@ -159,9 +170,27 @@ pub(crate) fn observe_counting(
             if policy.phase() == riffdb_storage_api::FollowerRegistrationPhaseV1::Retired {
                 continue;
             }
+            // Health judges the budget from the follower's in-memory point
+            // once it acknowledged to this process (`ADR-0413` Amendment 1
+            // decision 5), so a hold persisted lazily (decisions 3 and 4,
+            // Amendment 2) never degrades a caught-up follower. Retention
+            // and the durable degradation record keep the persisted hold.
+            let judged = match (counting, memory) {
+                (Counting::InMemoryElsePersisted(_), Some(point))
+                    if point.sequence() > hold.fence().sequence() =>
+                {
+                    riffdb_storage_api::ReplicationSourceHoldV1::new(
+                        hold.id(),
+                        hold.kind(),
+                        history.lineage(),
+                        point,
+                    )
+                }
+                _ => hold,
+            };
             let exhausted = policy
                 .budget()
-                .observe(hold, history)
+                .observe(judged, history)
                 .map_err(value_error)?
                 .is_exhausted();
             let expired = policy
@@ -184,17 +213,6 @@ pub(crate) fn observe_counting(
         }
         if counted {
             count = count.checked_add(1).ok_or_else(limit)?;
-            // Only an attached hold's point counts: a registration awaiting
-            // bootstrap has acknowledged nothing this process can count.
-            let attached = match state {
-                riffdb_storage_api::ReplicationSourceHoldStateV1::Legacy(_) => true,
-                riffdb_storage_api::ReplicationSourceHoldStateV1::Registered(policy) => {
-                    policy.phase() == riffdb_storage_api::FollowerRegistrationPhaseV1::Attached
-                }
-            };
-            let memory = attached
-                .then(|| counting.counted(hold.id(), history))
-                .flatten();
             if let Some(point) = memory {
                 insert_top_acknowledged(&mut counted_in_memory, point);
             }
