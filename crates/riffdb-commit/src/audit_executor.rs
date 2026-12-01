@@ -4030,6 +4030,8 @@ impl CommandWriter {
             lifecycle: self.lifecycle.clone(),
         };
         let completion_lifecycle = self.lifecycle.clone();
+        // Owned by this writer thread, the only judge of the cutover seal.
+        let mut sealed_fence_admissions = SealedFenceAdmissions::default();
         let completion_thread = match thread::Builder::new()
             .name("riffdb-command-completion".to_owned())
             .spawn(move || completion_owner.run(completion_rx, published_tx))
@@ -4166,7 +4168,11 @@ impl CommandWriter {
                 reject_work_unit(unit, &self.lifecycle);
             } else if !self.admits(&unit) {
                 reject_work_unit_not_admitted(unit);
-            } else if self.lifecycle.submission_gate.refuses_for_cutover(&unit) {
+            } else if self
+                .lifecycle
+                .submission_gate
+                .refuses_for_cutover(&unit, &mut sealed_fence_admissions)
+            {
                 // `ADR-0380` decision 5: a request-scoped refusal that neither
                 // fences nor stops the coordinator.
                 reject_work_unit_cutover_sealed(unit);
@@ -5208,6 +5214,17 @@ const fn work_unit_is_primary_fence(unit: &WorkUnit) -> bool {
 /// retryably.
 const MAX_SEALED_PERFORMED_FENCES: usize = 16;
 
+/// The writer thread's record of the primary fences whose `Started` row the
+/// current `Proposed` seal admitted: a fence's terminal row is admitted only
+/// after its own `Started` row (`ADR-0380` Amendment 1). At most
+/// [`MAX_SEALED_PERFORMED_FENCES`]; forgotten whenever the seal generation
+/// changes.
+#[derive(Default)]
+struct SealedFenceAdmissions {
+    generation: u64,
+    performed: Vec<riffdb_types::RequestId>,
+}
+
 /// The `FenceReplicationPrimary` service audits of a unit, as a `Proposed`
 /// seal judges them (`ADR-0380` Amendment 1). `None` when the unit holds
 /// anything else.
@@ -5576,11 +5593,10 @@ struct SubmissionGate {
     /// unit but a primary fence, and while it is `Activating` every one.
     /// Reversible, and never a lifecycle transition.
     cutover_sealed: AtomicU8,
-    /// The requests whose primary fence `Started` row a `Proposed` seal
-    /// admitted: a fence's terminal row is admitted only after its own
-    /// `Started` row (`ADR-0380` Amendment 1). Cleared whenever the seal
-    /// changes.
-    performed_fences: std::sync::Mutex<Vec<riffdb_types::RequestId>>,
+    /// Bumped on every seal change, before the state is stored, so the
+    /// writer forgets the fences the previous seal admitted
+    /// ([`SealedFenceAdmissions`]).
+    cutover_seal_generation: AtomicU64,
 }
 
 impl SubmissionGate {
@@ -5589,16 +5605,14 @@ impl SubmissionGate {
             state: AtomicUsize::new(0),
             primary: Arc::new(primary),
             cutover_sealed: AtomicU8::new(CUTOVER_SEAL_OPEN),
-            performed_fences: std::sync::Mutex::new(Vec::new()),
+            cutover_seal_generation: AtomicU64::new(0),
         }
     }
 
-    /// Moves the seal to `state` and forgets the fences the last one admitted.
+    /// Moves the seal to `state`; the writer forgets the fences the last one
+    /// admitted when it next judges a unit.
     fn set_cutover_seal(&self, state: u8) {
-        self.performed_fences
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+        self.cutover_seal_generation.fetch_add(1, Ordering::SeqCst);
         self.cutover_sealed.store(state, Ordering::SeqCst);
     }
 
@@ -5608,14 +5622,13 @@ impl SubmissionGate {
     /// the `Started` row this seal admitted for the same request. A
     /// standalone `Denied`, `Failed` or `Cancelled` fence row performs no
     /// fence and is refused retryably, as every other audit is.
-    fn admits_performed_fence_audit(&self, unit: &WorkUnit) -> bool {
+    fn admits_performed_fence_audit(
+        unit: &WorkUnit,
+        performed: &mut Vec<riffdb_types::RequestId>,
+    ) -> bool {
         let Some(submissions) = work_unit_fence_audits(unit) else {
             return false;
         };
-        let mut performed = self
-            .performed_fences
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut started = Vec::new();
         for submission in submissions {
             let admitted = match submission {
@@ -5658,13 +5671,29 @@ impl SubmissionGate {
     }
 
     /// Whether the cutover backstop refuses `unit` (`ADR-0380` decision 5).
-    fn refuses_for_cutover(&self, unit: &WorkUnit) -> bool {
-        match self.cutover_sealed.load(Ordering::SeqCst) {
+    /// Called only on the writer thread, which owns `admissions`.
+    fn refuses_for_cutover(&self, unit: &WorkUnit, admissions: &mut SealedFenceAdmissions) -> bool {
+        // A seal change bumps the generation before it stores the state, so a
+        // state read between two equal generation reads belongs to that
+        // generation, and fences admitted under an earlier seal are never
+        // carried into a later one.
+        let state = loop {
+            let generation = self.cutover_seal_generation.load(Ordering::SeqCst);
+            let state = self.cutover_sealed.load(Ordering::SeqCst);
+            if self.cutover_seal_generation.load(Ordering::SeqCst) == generation {
+                if admissions.generation != generation {
+                    admissions.generation = generation;
+                    admissions.performed.clear();
+                }
+                break state;
+            }
+        };
+        match state {
             CUTOVER_SEAL_OPEN => false,
             CUTOVER_SEAL_PROPOSED => {
                 work_unit_may_commit(unit)
                     && !work_unit_is_primary_fence(unit)
-                    && !self.admits_performed_fence_audit(unit)
+                    && !Self::admits_performed_fence_audit(unit, &mut admissions.performed)
             }
             _ => work_unit_may_commit(unit),
         }
