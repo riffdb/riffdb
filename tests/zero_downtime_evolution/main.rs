@@ -19,6 +19,7 @@
 //!    delta re-attach + `<data_dir>/replication-role-state-v1.json` restart & CRC32C tamper
 //!    refusal with **zero failed client requests**.
 
+mod multi_version_replica;
 mod projection_roles;
 mod sdk_workers;
 #[allow(dead_code)]
@@ -344,6 +345,13 @@ async fn run_all_campaigns() -> TestResult<()> {
             "zde campaign 5: projection reads on a primary demoted and re-attached as a follower (REP-004, REP-011)"
         );
         projection_roles::test_projection_reads_follow_role_changes().await?;
+    }
+
+    if should_run("6") {
+        eprintln!(
+            "zde campaign 6: one driverd hosting v1 and v2 of one role with a follower read replica (DRV-019)"
+        );
+        multi_version_replica::test_shared_driver_routes_each_version_to_the_read_replica().await?;
     }
 
     eprintln!("zero_downtime_evolution: requested campaigns passed");

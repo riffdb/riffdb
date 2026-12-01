@@ -144,6 +144,12 @@ supplies alternative endpoints for routing after a role change. The read
 replica list supplies endpoints for eligible reads that satisfy the request's
 freshness requirements. Both lists use the configured TLS trust root and server
 name. The host checks each endpoint against the same exact application identities.
+When several `[[applications]]` share one daemon, including two contract
+versions of the same database and role, every application uses the same
+endpoints. Each query is checked against the identity of the application that
+sent it. A replica answer whose identity differs fails closed as
+`RDB-PROTOCOL-0101`. A standby is checked against that same identity before a
+failover.
 
 Each query carries the invocation's `deadline_millis` to the server as the
 standard gRPC deadline, so a follower's wait for a `read_after_commit` floor

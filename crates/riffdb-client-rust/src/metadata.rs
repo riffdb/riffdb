@@ -175,6 +175,11 @@ impl CallMetadata {
         self.request_deadline
     }
 
+    /// The database this metadata binds its calls to, if any.
+    pub(crate) const fn database(&self) -> Option<&DatabaseAlias> {
+        self.database.as_ref()
+    }
+
     /// Adds bounded trace propagation to this call.
     #[must_use]
     pub fn with_trace_parent(mut self, trace_parent: TraceParent) -> Self {

@@ -15,8 +15,8 @@ use riffdb_proto::{app::v1 as app_v1, application_error_from_proto, v1};
 use tonic::transport::{Channel, Endpoint};
 
 use crate::{
-    AttemptBudget, CallMetadata, ClientError, DetailsFreeStatus, GeneratedExecutionError,
-    IdempotentCommand, RiffDbClient, generate_request_id,
+    AttemptBudget, CallMetadata, ClientError, DatabaseAlias, DetailsFreeStatus,
+    GeneratedExecutionError, IdempotentCommand, RiffDbClient, generate_request_id,
     generated::{GeneratedCommand, GeneratedQuery},
 };
 use riffdb_config::TlsClientConfig;
@@ -122,6 +122,76 @@ struct PinnedContractIdentity {
     bundle_hash: [u8; 32],
     ancestry: Vec<(u64, [u8; 32])>,
     startup_contract_wait: Duration,
+}
+
+/// Bound on the distinct verified contract identities one shared topology
+/// retains: one per application a driver host serves over the same pool.
+const MAX_PINNED_CONTRACTS: usize = 64;
+
+/// The facts one call states about the application identity it runs under.
+/// A shared topology serves several verified applications (for example `v1`
+/// and `v2` of one role), so replica-response validation and standby
+/// verification use the identity of the calling application, never a
+/// topology-global one.
+#[derive(Clone, Copy, Debug, Default)]
+struct PinSelector<'a> {
+    database: Option<&'a str>,
+    lineage: Option<&'a str>,
+    version: Option<u64>,
+}
+
+impl<'a> PinSelector<'a> {
+    fn for_call(metadata: &'a CallMetadata) -> Self {
+        Self {
+            database: metadata.database().map(DatabaseAlias::as_str),
+            lineage: None,
+            version: None,
+        }
+    }
+
+    fn for_query(query: &'a NamedQuery, metadata: &'a CallMetadata) -> Self {
+        let mut selector = Self::for_call(metadata);
+        if let ApplicationContract::Exact {
+            lineage, version, ..
+        } = &query.contract
+        {
+            selector.lineage = Some(lineage);
+            selector.version = Some(*version);
+        }
+        selector
+    }
+
+    fn matches(&self, pin: &PinnedContractIdentity) -> bool {
+        self.database
+            .is_none_or(|database| database == pin.database)
+            && self.lineage.is_none_or(|lineage| lineage == pin.lineage)
+            && self.version.is_none_or(|version| version == pin.version)
+    }
+
+    /// The most recently verified identity this call names. A call naming no
+    /// verified identity gets the most recent one, which then fails closed on
+    /// any mismatch exactly as a single-application client does.
+    fn select(&self, pins: &[PinnedContractIdentity]) -> Option<PinnedContractIdentity> {
+        pins.iter()
+            .rev()
+            .find(|pin| self.matches(pin))
+            .or_else(|| pins.last())
+            .cloned()
+    }
+}
+
+/// Records one verified identity, replacing an earlier verification of the
+/// same `(database, lineage, version)` and evicting the oldest past the bound.
+fn record_pinned_contract(pins: &mut Vec<PinnedContractIdentity>, pin: PinnedContractIdentity) {
+    pins.retain(|existing| {
+        existing.database != pin.database
+            || existing.lineage != pin.lineage
+            || existing.version != pin.version
+    });
+    if pins.len() >= MAX_PINNED_CONTRACTS {
+        pins.remove(0);
+    }
+    pins.push(pin);
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -518,7 +588,9 @@ struct TopologyState {
     initial_active: PeerClient,
     promoted_active: Option<PeerClient>,
     standby: Vec<PeerClient>,
-    pinned_contract: Option<PinnedContractIdentity>,
+    /// Every identity verified through this topology, oldest first. Several
+    /// applications may share one topology, so this is never one slot.
+    pinned_contracts: Vec<PinnedContractIdentity>,
     cursor_affinity: std::collections::VecDeque<(String, CursorOrigin)>,
 }
 
@@ -927,22 +999,18 @@ impl StableApplicationClient {
             .map(|client| client.peer_client())
             .collect();
         let current_peer = self.peer_client();
-        let (initial_active, promoted_active, read_replicas, pinned_contract) =
-            match self.topology.take() {
-                Some(existing) => {
-                    let state = existing.lock_state();
-                    (
-                        state.initial_active.clone(),
-                        state.promoted_active.clone(),
-                        existing.read_replicas.clone(),
-                        state
-                            .pinned_contract
-                            .clone()
-                            .or_else(|| self.pinned_contract.clone()),
-                    )
-                }
-                None => (current_peer, None, Vec::new(), self.pinned_contract.clone()),
-            };
+        let pinned_contracts = self.pinned_contracts();
+        let (initial_active, promoted_active, read_replicas) = match self.topology.take() {
+            Some(existing) => {
+                let state = existing.lock_state();
+                (
+                    state.initial_active.clone(),
+                    state.promoted_active.clone(),
+                    existing.read_replicas.clone(),
+                )
+            }
+            None => (current_peer, None, Vec::new()),
+        };
         if standby_peers.is_empty() && read_replicas.is_empty() && promoted_active.is_none() {
             self.topology = None;
         } else {
@@ -951,7 +1019,7 @@ impl StableApplicationClient {
                     initial_active,
                     promoted_active,
                     standby: standby_peers,
-                    pinned_contract,
+                    pinned_contracts,
                     cursor_affinity: std::collections::VecDeque::new(),
                 }),
                 read_replicas,
@@ -975,21 +1043,17 @@ impl StableApplicationClient {
             .map(|client| client.peer_client())
             .collect();
         let current_peer = self.peer_client();
-        let (initial_active, promoted_active, standby, pinned_contract) = match self.topology.take()
-        {
+        let pinned_contracts = self.pinned_contracts();
+        let (initial_active, promoted_active, standby) = match self.topology.take() {
             Some(existing) => {
                 let state = existing.lock_state();
                 (
                     state.initial_active.clone(),
                     state.promoted_active.clone(),
                     state.standby.clone(),
-                    state
-                        .pinned_contract
-                        .clone()
-                        .or_else(|| self.pinned_contract.clone()),
                 )
             }
-            None => (current_peer, None, Vec::new(), self.pinned_contract.clone()),
+            None => (current_peer, None, Vec::new()),
         };
         if standby.is_empty() && read_replicas.is_empty() && promoted_active.is_none() {
             self.topology = None;
@@ -999,7 +1063,7 @@ impl StableApplicationClient {
                     initial_active,
                     promoted_active,
                     standby,
-                    pinned_contract,
+                    pinned_contracts,
                     cursor_affinity: std::collections::VecDeque::new(),
                 }),
                 read_replicas,
@@ -1041,24 +1105,40 @@ impl StableApplicationClient {
                 self.scripted = promoted.scripted.clone();
                 self.peer_token = Arc::clone(&promoted.peer_token);
             }
-            if self.pinned_contract.is_none() {
-                self.pinned_contract = state.pinned_contract.clone();
-            }
         }
     }
 
-    fn standby_candidates(&self) -> (Vec<PeerClient>, Option<PinnedContractIdentity>) {
-        let Some(topology) = &self.topology else {
-            return (Vec::new(), self.pinned_contract.clone());
-        };
-        let state = topology.lock_state();
-        (
-            state.standby.clone(),
-            state
-                .pinned_contract
-                .clone()
-                .or_else(|| self.pinned_contract.clone()),
-        )
+    /// Every identity verified through this facade or its shared topology,
+    /// oldest first.
+    fn pinned_contracts(&self) -> Vec<PinnedContractIdentity> {
+        let mut pins = self
+            .topology
+            .as_ref()
+            .map(|topology| topology.lock_state().pinned_contracts.clone())
+            .unwrap_or_default();
+        if pins.is_empty()
+            && let Some(own) = &self.pinned_contract
+        {
+            pins.push(own.clone());
+        }
+        pins
+    }
+
+    /// The verified identity that governs one call (see [`PinSelector`]).
+    fn pinned_contract_for(&self, selector: PinSelector<'_>) -> Option<PinnedContractIdentity> {
+        selector.select(&self.pinned_contracts())
+    }
+
+    fn standby_candidates(
+        &self,
+        selector: PinSelector<'_>,
+    ) -> (Vec<PeerClient>, Option<PinnedContractIdentity>) {
+        let standby = self
+            .topology
+            .as_ref()
+            .map(|topology| topology.lock_state().standby.clone())
+            .unwrap_or_default();
+        (standby, self.pinned_contract_for(selector))
     }
 
     fn promote_standby_candidate(&mut self, promoted: PeerClient) {
@@ -1178,7 +1258,7 @@ impl StableApplicationClient {
             .await?;
         self.pinned_contract = Some(expected.clone());
         if let Some(topology) = &self.topology {
-            topology.lock_state().pinned_contract = Some(expected);
+            record_pinned_contract(&mut topology.lock_state().pinned_contracts, expected);
         }
         Ok(())
     }
@@ -1321,11 +1401,9 @@ impl StableApplicationClient {
             && !topology.read_replicas.is_empty()
         {
             let replicas = &topology.read_replicas;
-            let pinned = topology
-                .lock_state()
-                .pinned_contract
-                .clone()
-                .or_else(|| self.pinned_contract.clone());
+            // A replica answer is checked against the identity of the
+            // application issuing this query, not the last one verified.
+            let pinned = self.pinned_contract_for(PinSelector::for_query(&query, metadata));
             match cursor_affinity {
                 Some(CursorOrigin::Primary) => {
                     // Cursor was minted by the primary; do not route to a read
@@ -1420,7 +1498,8 @@ impl StableApplicationClient {
                 Ok(response)
             }
             Err(primary_error) => {
-                let (standby, pinned) = self.standby_candidates();
+                let (standby, pinned) =
+                    self.standby_candidates(PinSelector::for_query(&query, metadata));
                 if !standby.is_empty()
                     && matches!(
                         &primary_error,
@@ -1575,6 +1654,10 @@ impl StableApplicationClient {
     ) -> Result<ApplicationCommandResult, ApplicationClientError> {
         self.sync_active_from_topology();
         let command_name = command.name.clone();
+        let pin_selector = PinSelector {
+            version: command.expected_contract_version,
+            ..PinSelector::for_call(metadata)
+        };
         let idempotent = command.into_idempotent_command()?;
         let mut active = self.peer_client();
         match active
@@ -1583,7 +1666,7 @@ impl StableApplicationClient {
         {
             Ok(response) => raise_application_command_result(response),
             Err(primary_error) => {
-                let (standby, pinned) = self.standby_candidates();
+                let (standby, pinned) = self.standby_candidates(pin_selector);
                 if !standby.is_empty() && client_error_triggers_standby_failover(&primary_error) {
                     let max_passes = if attempts.maximum_submissions() > 1 {
                         MAX_STANDBY_SWITCHOVER_PASSES
@@ -1675,7 +1758,7 @@ impl StableApplicationClient {
                     GeneratedExecutionError::Client(error)
                         if crate::status::carries_uncertainty(error)
                 );
-                let (standby, pinned) = self.standby_candidates();
+                let (standby, pinned) = self.standby_candidates(PinSelector::for_call(metadata));
                 let mut promoted_execution = None;
                 if !standby.is_empty()
                     && matches!(
@@ -4547,6 +4630,56 @@ mod tests {
         let short = routed_replica_share(now + Duration::from_millis(400));
         assert!(short <= Duration::from_millis(100), "{short:?}");
         assert_eq!(routed_replica_share(now), Duration::ZERO);
+    }
+
+    fn pin(database: &str, version: u64) -> PinnedContractIdentity {
+        PinnedContractIdentity {
+            database: database.to_owned(),
+            lineage: "Ledger".to_owned(),
+            version,
+            bundle_hash: [u8::try_from(version).unwrap_or(0xff); 32],
+            ancestry: Vec::new(),
+            startup_contract_wait: Duration::ZERO,
+        }
+    }
+
+    // req: DRV-019
+    #[test]
+    fn a_shared_topology_selects_the_calling_applications_pinned_identity() {
+        let mut pins = Vec::new();
+        record_pinned_contract(&mut pins, pin("default", 1));
+        record_pinned_contract(&mut pins, pin("default", 2));
+        let exact = |version| PinSelector {
+            database: Some("default"),
+            lineage: Some("Ledger"),
+            version: Some(version),
+        };
+        // The defect: one slot held the last verified identity (v2), so a v1
+        // replica answer was compared with v2 and refused.
+        assert_eq!(exact(1).select(&pins), Some(pin("default", 1)));
+        assert_eq!(exact(2).select(&pins), Some(pin("default", 2)));
+        // A call naming no verified identity gets the latest one and fails
+        // closed on mismatch, as a single-application client always has.
+        assert_eq!(exact(3).select(&pins), Some(pin("default", 2)));
+        assert_eq!(
+            PinSelector::default().select(&pins),
+            Some(pin("default", 2))
+        );
+        assert_eq!(PinSelector::default().select(&[]), None);
+        let other_database = PinSelector {
+            database: Some("other"),
+            ..exact(1)
+        };
+        assert_eq!(other_database.select(&pins), Some(pin("default", 2)));
+
+        // Re-verifying one identity replaces it; the set stays bounded.
+        record_pinned_contract(&mut pins, pin("default", 1));
+        assert_eq!(pins, vec![pin("default", 2), pin("default", 1)]);
+        for version in 3..=u64::try_from(MAX_PINNED_CONTRACTS).unwrap() + 3 {
+            record_pinned_contract(&mut pins, pin("default", version));
+        }
+        assert_eq!(pins.len(), MAX_PINNED_CONTRACTS);
+        assert!(pins.iter().all(|kept| kept.version > 2));
     }
     use riffdb_errors::ApplicationErrorCode;
 

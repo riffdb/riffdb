@@ -164,6 +164,16 @@ maintenance, replicated availability, and crash recovery backed by the passing
 The changes in this section are in the source tree after the `v0.2.5` tag and
 are not part of the `v0.2.5` artifacts.
 
+- **One `riffdb-driverd` serves two versions of a role with read replicas.**
+  A driver host with two `[[applications]]` for the same database and role
+  (for example `v1` and `v2`) and `read_replica_endpoints` failed every `v1`
+  query with `RDB-PROTOCOL-0101`. The hosted applications share one
+  connection topology, and that topology kept only the last verified contract
+  identity. A replica answer for `v1` was compared with `v2` and refused. The
+  Rust application client now keeps every verified identity, up to 64. It
+  checks each replica answer, and each standby before a failover, against
+  the identity of the calling application. A single-application client
+  behaves as before.
 - **A follower killed on its own restarts.** A follower stopped without a
   clean close, while its primary kept writing, could be refused on restart
   with `replication_source` (`CorruptHistory`). Its start-up validation
