@@ -43290,22 +43290,40 @@ work_packages:
     completed_at: '2026-11-30'
     requirements_satisfied: [REP-002, REP-004, REP-006]
     evidence: >-
-      RED on main (30c3b4ec9): tests/replication_follower/batch_apply.rs
+      RED on main (140f3689f): tests/replication_follower/batch_apply.rs
       follower_makes_a_held_backlog_durable_in_at_most_three_transactions counted 127 follower
       durable transactions for 64 held writes (one apply plus one acknowledgement transaction
-      per frame, less the frame applied before the hold). GREEN at c7e037636: 3 transactions
+      per frame, less the frame applied before the hold). GREEN at e4d5dfc5c: 3 transactions
       (the held frame alone, then 32, then 31) and the causal read of the last token served in
       346 ms. Storage tests (store_follower_tests/batch.rs): one durable transaction per batch
       with the recorded acknowledged point equal to the applied point; a failing second frame
       (frame chain, pre-image, frontier, receipt chain) commits nothing and fuses the applier;
-      more than 32 frames, the byte and transition ceilings, a mixed header epoch, an EpochStep
-      or a retry inside a batch are refused; a process crash at each batch crash edge (receipt,
-      frame, roots, committed) reopens at the pre-batch point or, after commit, at the batch
-      end. Receiver tests (replication_follower_batch_tests.rs): a frame the vote refuses ends
-      the batch with the frames before it durable, published and recovered on reopen; a
-      header-epoch change ends the batch; online-migration and epoch-step frames and the
-      transition ceiling split a batch; the 32-frame report test sees batches [1, 32, 1] and
-      one acknowledgement at frame 32. Server lib 827 passed; replication_follower 71,
+      follower_batch_refuses_more_than_its_bounds_and_a_retry_inside_it refuses, with nothing
+      written, more than 32 frames, a retry, the byte ceiling, the receipt and transition
+      ceilings, a mixed header epoch, an EpochStep, a reserved catalog and a foreign database
+      or incarnation in frame 2; follower_batch_checks_every_frame_header_before_staging_any_frame
+      (process child with the receipt crash edge armed) proves every header is checked before
+      any frame is staged; an epoch step applies only as a batch of one and the first frame of
+      a new header epoch applies alone, then frames batch again; a process crash at each batch
+      crash edge (receipt, frame, roots, committed) reopens at the pre-batch point or, after
+      commit, at the batch end, and indexes.rs crashes an index-changing batch at all five
+      edges including indexes-published. Mutants on store_follower.rs, each killed: no byte
+      ceiling, no receipt/transition ceilings, no transition ceiling, header check on the first
+      frame only, reserved-catalog check on the first frame only, no mixed-epoch check, no
+      EpochStep check. Receiver tests (replication_follower_batch_tests.rs): a frame the vote
+      refuses ends the batch with the frames before it durable, published and recovered on
+      reopen; the first frame of another header epoch is applied alone (RED before the fix);
+      online-migration and epoch-step frames and the transition ceiling split a batch; frames a
+      split leaves behind are applied in order on the same stream (dropping the requeue's
+      .rev() fails it with CorruptHistory); a frame repeating the applied point is refused,
+      first or inside a batch, with nothing durable. The receiver caps a batch at the room left
+      under the 32-frame acknowledgement bound: the report test sees batches [1, 31, 2] and one
+      acknowledgement at frame 32 (RED at [1, 32, 1] covering 33). The source's frame stream is
+      cancel-safe: production_source_bootstrap_resumes_exact_pages_and_attaches_to_retained_successors
+      drops a first poll and receives the frame (RED: Unavailable). The follower stage's cutover
+      commit records the acknowledged point:
+      a_committed_follower_marker_survives_publication_and_the_startup_sweeps (RED: the old
+      point after publication). After the rebase onto WP-958: server lib 850 passed; replication_follower 71,
       replication_control_plane 28, replication_archive_restore 13 (4 ignored),
       online_migration_cutover_matrix 29 and contract_migration_recovery 5 pass. Endurance
       campaign (wp973-cont harness with the durable consumers running concurrently,
@@ -43322,8 +43340,20 @@ work_packages:
     - The redb applier enforces the batch rules itself (count, bytes, transitions, one header
       epoch, no EpochStep or retry inside a batch); the receiver splits before such frames so
       they are applied alone.
-    - The recorded acknowledged point equals the applied point after every batch; the
-      online-migration swap path keeps its acknowledge call, now read-only.
+    - The recorded acknowledged point equals the applied point after every batch and after
+      the follower stage's cutover commit; the online-migration swap path reads it
+      (recorded_acknowledgement) and writes no second transaction.
+    - A receive takes at most the room left under the 32-frame acknowledgement bound, so no
+      acknowledgement covers more than 32 durable frames (REP-006).
+    - ReplicationItemSource::next_item requires cancel-safety for frame streams;
+      PublishedFrames keeps its in-flight bounded read, and the cursor it holds, across a
+      dropped poll. Plan scope edit approved by the coordinator under delegated authority
+      (replication_source.rs, riffdb-service replication.rs, migration_cutover_stage.rs and
+      their tests).
+    - A frame repeating the durable position is refused by the receiver before apply, as
+      before this package; only the storage applier applies an exact retry, alone.
+    - A batch of ordinary frames ends a stale prepared marker of the active stage, as a single
+      frame does (ADR-0380 decision 12, merged with WP-958).
     - Frames a batch split off return to the front of the lookahead in order.
     - A test-fixtures probe (RIFFDB_TEST_FOLLOWER_TRANSACTIONS) records each follower durable
       transaction for the daemon test.
@@ -43331,4 +43361,4 @@ work_packages:
       replication_follower_reporting_tests.rs, outside allowed_paths, carry the receiver
       tests (internal tier, noted by check-allowed-paths).
     - A plain Follower-phase reopen is not an attachment claim and batches normally; only the
-      first frame after an Attach claim is applied alone.
+      first frame after an Attach claim is applied alone (approved by the coordinator).
