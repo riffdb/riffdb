@@ -1848,12 +1848,15 @@ struct OverlayNode {
 // tree has begun changing. Unused numerical reservations are released on return.
 const MAX_OVERLAY_HEIGHT: usize = 2 * usize::BITS as usize + 2;
 const MAX_OVERLAY_NODE_COPIES: usize = 4 * MAX_OVERLAY_HEIGHT + 8;
-const OVERLAY_NODE_PLAN_BYTES: usize = std::mem::size_of::<OverlayNodeAdmission>();
+// The plan's members live on the heap: one insertion's worst case is 528
+// members, and an inline array of them overflowed the 384 KiB retention lane
+// on its online source cut. The charge covers the members' heap capacity.
+const OVERLAY_NODE_PLAN_BYTES: usize = std::mem::size_of::<OverlayNodeAdmission>()
+    + MAX_OVERLAY_NODE_COPIES
+        * std::mem::size_of::<riffdb_types::exact_provider_budget_v1::PhysicalOwnershipMember>();
 struct OverlayNodeAdmission {
     family: riffdb_types::exact_provider_budget_v1::PhysicalOwnershipFamily,
-    members: [Option<riffdb_types::exact_provider_budget_v1::PhysicalOwnershipMember>;
-        MAX_OVERLAY_NODE_COPIES],
-    remaining: usize,
+    members: Vec<riffdb_types::exact_provider_budget_v1::PhysicalOwnershipMember>,
 }
 impl OverlayNodeAdmission {
     fn try_new(
@@ -1863,31 +1866,25 @@ impl OverlayNodeAdmission {
         if height > MAX_OVERLAY_HEIGHT {
             return Err(StorageValueError::LimitExceeded);
         }
-        let remaining = 4 * height + 8;
-        let mut admission = Self {
-            family: (family).clone(),
-            members: array::from_fn(|_| None),
-            remaining,
-        };
-        for member in &mut admission.members[..remaining] {
-            *member = Some(
+        let planned = 4 * height + 8;
+        let mut members = Vec::with_capacity(planned);
+        for _ in 0..planned {
+            members.push(
                 family
                     .register_member(OVERLAY_NODE_CONTROL_BYTES as u64)
                     .map_err(|_| StorageValueError::LimitExceeded)?,
             );
         }
-        Ok(admission)
+        Ok(Self {
+            family: (family).clone(),
+            members,
+        })
     }
     fn take(
         &mut self,
     ) -> Result<riffdb_types::exact_provider_budget_v1::PhysicalOwnershipMember, StorageValueError>
     {
-        let Some(index) = self.remaining.checked_sub(1) else {
-            self.family.refuse();
-            return Err(StorageValueError::LimitExceeded);
-        };
-        self.remaining = index;
-        self.members[index].take().ok_or_else(|| {
+        self.members.pop().ok_or_else(|| {
             self.family.refuse();
             StorageValueError::LimitExceeded
         })

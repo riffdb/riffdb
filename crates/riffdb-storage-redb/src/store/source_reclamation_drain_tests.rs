@@ -124,6 +124,78 @@ fn source_reclamation_progresses_without_draining_oversized_published_tail() {
     );
 }
 
+/// The retention lane runs an online source cut on a production-sized thread
+/// stack (`riffdb-retention`, 384 KiB). The cut stages the changelog
+/// allocator through the maintenance writer into the composite overlay; an
+/// overlay insertion once built its node admission inline on the stack and
+/// overflowed that thread in a debug build.
+// req: REP-006, STO-030, STO-032
+#[test]
+fn an_online_source_cut_fits_the_retention_lane_stack() {
+    const CHILD: &str = "RIFFDB_SOURCE_CUT_LANE_STACK_CHILD";
+    const NAME: &str = "store::source_reclamation_drain::tests::an_online_source_cut_fits_the_retention_lane_stack";
+    if std::env::var_os(CHILD).is_none() {
+        // A stack overflow aborts rather than unwinds: run the cut in a child
+        // so a regression fails this test instead of the whole binary.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "the online source cut did not complete on the lane stack: {}\n{stderr}",
+            output.status
+        );
+        return;
+    }
+    let (_scope, mut ports, _) = crate::changelog_v3_control_tests::fixture();
+    let mut control = ports.replication_source_control();
+    for _ in 0..16 {
+        assert_eq!(control.reclaim_history_online().unwrap().0, 0);
+        if control.reclamation_yields()[0] == 1 {
+            break;
+        }
+    }
+    append_acknowledged_audits(&mut ports, 300);
+    ports
+        .shared
+        .mutation_gate
+        .note_source_publication_request()
+        .unwrap();
+    let ordinary = ports.begin_deferred_service_audit_write().unwrap();
+    ordinary.abort().unwrap();
+    let writer = ports.shared.mutation_gate.acquire().unwrap();
+    ports.shared.poll_async_checkpoint_locked(true).unwrap();
+    drop(writer);
+    ports.shared.join_journal_sealer();
+    let removed = std::thread::Builder::new()
+        .name("riffdb-retention".to_owned())
+        .stack_size(crate::PRODUCTION_THREAD_STACK_BYTES)
+        .spawn(move || {
+            let mut removed = 0;
+            for _ in 0..32 {
+                removed += control.reclaim_history_online().unwrap().0;
+                for _ in 0..16 {
+                    if !control.receipt_validation_pending() {
+                        break;
+                    }
+                    control.advance_validation_off_gate().unwrap();
+                }
+                if removed > 0 {
+                    break;
+                }
+            }
+            removed
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(removed > 0, "the online lane must cut acknowledged history");
+}
+
 // req: STO-030, STO-031, STO-032, REC-001, END-007, END-008
 #[test]
 fn completed_source_proof_catches_published_checkpoint_before_requesting_admission() {
