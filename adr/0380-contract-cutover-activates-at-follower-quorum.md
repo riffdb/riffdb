@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-11-21
 accepted: 2026-11-22
-acceptance: 'maintainer, in session, 2026-11-22: exact text accepted as it stands at fdc486840; Amendment 1 accepted in session, 2026-11-30, exact text as it stands at 289e63bc0'
+acceptance: 'maintainer, in session, 2026-11-22: exact text accepted as it stands at fdc486840; Amendment 1 accepted in session, 2026-11-30, exact text as it stands at 289e63bc0; Amendment 2 accepted in session, 2026-11-30, exact text as it stands at 0bce7b205'
 requires: [ADR-0352, ADR-0337, ADR-0353, ADR-0387]
 amends: [ADR-0352, ADR-0353]
 supersedes: []
@@ -91,7 +91,7 @@ operations the freeze holds.
    withdrawal, and both backstops are cleared
    (`proposal_driver` and `quorum_proposal` fence tests).
 
-### Amendment 2: the measured cutover bounds (proposed)
+### Amendment 2: the measured cutover bounds (accepted 2026-11-30)
 
 WP-958 measured the decision 2 and 11 bounds under CQA-009, on a development
 workstation (AMD Ryzen 9 7950X, consumer NVMe, debug build) and on the C3D
