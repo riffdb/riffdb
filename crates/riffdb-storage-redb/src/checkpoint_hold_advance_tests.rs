@@ -447,3 +447,51 @@ fn a_poisoned_slot_lock_still_withdraws_every_untaken_offer() {
     barrier_drain(&ports);
     assert_eq!(persisted(&ports), before, "nothing was carried");
 }
+
+// A follower reopened after its source stepped its epoch acknowledges under
+// the lineage it applied (ADR-0403 decision 6). Its offer continues into the
+// stepped lineage, so the carrying commit persists it as the acknowledgement
+// path does (ADR-0296), and the hold does not freeze at its pre-step point.
+#[test]
+// req: REP-006
+fn an_offer_under_the_lineage_before_an_epoch_step_is_carried() {
+    let (_scope, mut ports, at) = attached();
+    let lagging = journal(&mut ports, 0, 3);
+    barrier_drain(&ports);
+    assert_eq!(persisted(&ports).1, at.tail());
+    let request = riffdb_storage_api::EpochStepRequestV1 {
+        to_epoch: lagging.lineage().leadership_epoch().checked_next().unwrap(),
+        history_incarnation: lagging.lineage().history_incarnation(),
+        anchor_sequence: lagging.tail().sequence(),
+        anchor_hash: lagging.tail().history_hash(),
+        designation_digest: [0x5c; 32],
+    };
+    assert!(matches!(
+        ports.step_epoch(request).unwrap(),
+        riffdb_storage_api::EpochStepOutcomeV1::Stepped(_)
+    ));
+    let stepped = published(&ports);
+    assert_ne!(stepped.lineage(), lagging.lineage());
+    assert!(lagging.lineage().continues_into(stepped.lineage()));
+    let later = journal(&mut ports, 3, 2);
+    age(&ports);
+    assert!(
+        ports
+            .replication_hold_advance_offers_v3()
+            .unwrap()
+            .offer(id(), lagging.lineage(), lagging.tail(), || Some(None))
+            .unwrap()
+    );
+    barrier_drain(&ports);
+    assert_eq!(
+        persisted(&ports).1,
+        lagging.tail(),
+        "an offer under the pre-step lineage persists"
+    );
+    // Its next offer under the stepped lineage persists too.
+    age(&ports);
+    assert!(offer(&ports, later.tail()));
+    let _ = journal(&mut ports, 5, 1);
+    barrier_drain(&ports);
+    assert_eq!(persisted(&ports).1, later.tail());
+}

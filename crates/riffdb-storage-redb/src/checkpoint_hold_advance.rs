@@ -306,9 +306,14 @@ fn advanced(
         State::Registered(policy) if policy.phase() == Phase::Attached => policy.hold(),
         State::Registered(_) => return Ok(None),
     };
+    // A follower lagging behind an epoch step acknowledges under the lineage
+    // it has applied (ADR-0403 decision 6). As the acknowledgement path does
+    // (ADR-0296), its point is accepted when the hold continues into it and it
+    // continues into the history; the receipt check below binds the point to
+    // this history's chain.
     if current.id() != hold
         || current.kind() != Kind::FollowerAcknowledgement
-        || offer.lineage != history.lineage()
+        || !offer.lineage.continues_into(history.lineage())
         || !current.lineage().continues_into(offer.lineage)
     {
         return Ok(None);

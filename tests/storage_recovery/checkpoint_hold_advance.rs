@@ -354,3 +354,51 @@ fn a_set_cutover_flag_carries_no_hold_advance() {
     );
     assert_eq!(hold_receipts_after(&ports, baseline), 0, "no hold receipt");
 }
+
+// A follower reopened after its source stepped its epoch acknowledges under
+// the lineage it applied before the step (ADR-0403 decision 6). That lineage
+// continues into the source's, so a carrying commit persists the offer as the
+// acknowledgement path does (ADR-0296); the hold does not freeze at its
+// pre-step point for the stream's life.
+#[test]
+fn an_advance_offered_under_the_lineage_before_an_epoch_step_is_carried() {
+    use riffdb_storage_api::EpochStepPort as _;
+    let path = TestDatabasePath::new("hold-advance-epoch-step");
+    let (registered, _, baseline) = prepare(&path.0);
+    let ports = open_operational_completed_fixture(RedbStore::open(&path.0).expect("open"));
+    seal(&ports, 2).wait().expect("journal a command");
+    let applied = history(&ports);
+    let request = riffdb_storage_api::EpochStepRequestV1 {
+        to_epoch: applied
+            .lineage()
+            .leadership_epoch()
+            .checked_next()
+            .expect("next epoch"),
+        history_incarnation: applied.lineage().history_incarnation(),
+        anchor_sequence: applied.tail().sequence(),
+        anchor_hash: applied.tail().history_hash(),
+        designation_digest: [0x6d; 32],
+    };
+    assert!(matches!(
+        ports.shared_ports().step_epoch(request).expect("step"),
+        riffdb_storage_api::EpochStepOutcomeV1::Stepped(_)
+    ));
+    let stepped = history(&ports);
+    assert_ne!(stepped.lineage(), applied.lineage());
+    assert!(applied.lineage().continues_into(stepped.lineage()));
+    assert_eq!(persisted(&ports), registered);
+
+    // The follower names the point it applied under the pre-step lineage.
+    offer(&ports, applied);
+    seal(&ports, 3).wait().expect("journal a command");
+    ports
+        .shared_ports()
+        .flush_journal_checkpoint_for_online_cutover()
+        .expect("materialize the suffix");
+    assert_eq!(
+        persisted(&ports),
+        applied.tail(),
+        "the pre-step lineage's point is carried"
+    );
+    assert_eq!(hold_receipts_after(&ports, baseline), 0, "no hold receipt");
+}
