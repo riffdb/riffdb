@@ -867,7 +867,167 @@ pub(crate) mod qualification_evidence {
         for (cause, total) in CAUSES.iter().zip(&TOTALS) {
             lines.push_str(&format!("{cause:?}\t{}\n", total.load(Ordering::Relaxed)));
         }
+        lines.push_str(&format!(
+            "IndependentOnlyWindows\t{}\n",
+            INDEPENDENT_ONLY.load(Ordering::Relaxed)
+        ));
+        if let Ok(windows) = WINDOWS.lock() {
+            for ((database, label), (yields, receipts)) in windows.iter() {
+                lines.push_str(&format!(
+                    "window\tdb{database}\t{label}\t{yields}\t{receipts}\n"
+                ));
+            }
+        }
         let _ = std::fs::write(path, lines);
+    }
+
+    /// The receipts one yield's window may read: far above the writes one
+    /// acknowledgement turn can see, and a bound on the evidence's cost.
+    const WINDOW_RECEIPTS: usize = 512;
+
+    /// Per database (by order of first yield) and window label: the yields
+    /// whose window held it, and its receipts across them.
+    static WINDOWS: std::sync::Mutex<std::collections::BTreeMap<(usize, String), (u64, u64)>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+    static DATABASES: std::sync::Mutex<Vec<riffdb_types::DatabaseId>> =
+        std::sync::Mutex::new(Vec::new());
+    /// Yields whose window moved the epoch yet held only `Independent`
+    /// writes and continuation's appends (`ADR-0416` Amendment 1).
+    static INDEPENDENT_ONLY: AtomicU64 = AtomicU64::new(0);
+
+    /// One receipt's window label, by attribution and the strongest source
+    /// dependence of its mutations, and whether it could have kept the
+    /// epoch: only `Independent` writes and continuation's appends.
+    fn receipt_label(receipt: &riffdb_storage_api::AuthoritativeTransactionV3) -> (String, bool) {
+        use crate::source_continuation::{SourceDependence, source_dependence};
+        use riffdb_storage_api::AuthoritativeNamespaceV1 as N;
+        let mut appended = false;
+        for mutation in receipt.mutations() {
+            if source_dependence(mutation.namespace()) == SourceDependence::Independent {
+                continue;
+            }
+            let append = match mutation.namespace().as_v1() {
+                Some(N::Audit | N::AuditByRequest) => {
+                    mutation.expected_hash().is_none() && mutation.value().is_some()
+                }
+                Some(N::NextChangelogTransaction) => true,
+                _ => false,
+            };
+            if !append {
+                return (
+                    format!(
+                        "{:?}:RetainedHistory:{:?}",
+                        receipt.attribution(),
+                        mutation.namespace()
+                    ),
+                    false,
+                );
+            }
+            appended = true;
+        }
+        let class = if appended { "Append" } else { "Independent" };
+        (format!("{:?}:{class}", receipt.attribution()), true)
+    }
+
+    /// Charges one `ChangedQualification` yield with its own database's
+    /// window: the receipts committed after the walk's validated tail, read
+    /// from that database's composite history, and the epoch moves since the
+    /// walk was bound. A window that moved the epoch but holds only
+    /// `Independent` writes and appends is counted apart.
+    pub(crate) fn window(
+        shared: &crate::store::SharedRedb,
+        walk: Option<(Option<u64>, riffdb_storage_api::ChangelogHistoryStateV3)>,
+    ) {
+        let now = shared.source_continuation_epoch.load(Ordering::Acquire);
+        let mut labels = std::collections::BTreeMap::<String, u64>::new();
+        let mut independent = true;
+        let database = walk.map(|(_, history)| history.lineage().database_id());
+        match walk {
+            None => {
+                labels.insert("no walk".into(), 0);
+                independent = false;
+            }
+            Some((bound, history)) => {
+                let moves = bound.map(|bound| now.saturating_sub(bound));
+                labels.insert(format!("epoch moves {moves:?}"), 0);
+                let cursor = shared
+                    .begin_composite_operational_read()
+                    .ok()
+                    .and_then(|access| {
+                        crate::changelog_v3_cursor::open_exact(
+                            &access,
+                            history.lineage(),
+                            history.tail(),
+                        )
+                        .ok()
+                    });
+                let Some(mut cursor) = cursor else {
+                    labels.insert("window unreadable".into(), 0);
+                    return charge(database, labels, false);
+                };
+                let mut read = 0;
+                loop {
+                    if read == WINDOW_RECEIPTS {
+                        labels.insert("window truncated".into(), 0);
+                        independent = false;
+                        break;
+                    }
+                    match cursor.next_receipt() {
+                        Ok(Some(receipt)) => {
+                            read += 1;
+                            let (label, kept) = receipt_label(&receipt);
+                            independent &= kept;
+                            *labels.entry(label).or_default() += 1;
+                        }
+                        Ok(None) => break,
+                        Err(_) => {
+                            labels.insert("window unreadable".into(), 0);
+                            independent = false;
+                            break;
+                        }
+                    }
+                }
+                // A writer moves the epoch before its commit is durable, so
+                // a window may close before its receipt is published. Such a
+                // window, or one whose move has no changelog successor, is
+                // never counted as Independent-only.
+                if read == 0 {
+                    labels.insert("no published receipt".into(), 0);
+                }
+                independent &= read > 0 && moves.is_some_and(|moves| moves > 0);
+            }
+        }
+        charge(database, labels, independent);
+    }
+
+    fn charge(
+        database: Option<riffdb_types::DatabaseId>,
+        labels: std::collections::BTreeMap<String, u64>,
+        independent: bool,
+    ) {
+        if independent {
+            INDEPENDENT_ONLY.fetch_add(1, Ordering::Relaxed);
+        }
+        let index = database.map_or(usize::MAX, |database| {
+            let Ok(mut known) = DATABASES.lock() else {
+                return usize::MAX;
+            };
+            known
+                .iter()
+                .position(|known| *known == database)
+                .unwrap_or_else(|| {
+                    known.push(database);
+                    known.len() - 1
+                })
+        });
+        let Ok(mut windows) = WINDOWS.lock() else {
+            return;
+        };
+        for (label, receipts) in labels {
+            let entry = windows.entry((index, label)).or_default();
+            entry.0 += 1;
+            entry.1 += receipts;
+        }
     }
 }
 

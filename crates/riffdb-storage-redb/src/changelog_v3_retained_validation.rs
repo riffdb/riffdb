@@ -199,6 +199,12 @@ impl RetainedHistoryValidation {
         self.history
     }
 
+    /// The epoch the walk is bound to, for test-only yield evidence.
+    #[cfg(feature = "test-fixtures")]
+    pub(crate) fn qualification_epoch(&self) -> Option<u64> {
+        self.qualification
+    }
+
     pub(crate) fn bind_qualification(&mut self, epoch: u64) {
         self.qualification = (epoch != u64::MAX).then_some(epoch);
     }

@@ -176,6 +176,13 @@ impl ReplicationSourceControl {
                 self.verify_follower_acknowledgement_admission()?;
                 if reason == AdmissionYield::ChangedQualification {
                     #[cfg(feature = "test-fixtures")]
+                    transaction::qualification_evidence::window(
+                        &self.shared,
+                        self.online_validation
+                            .as_ref()
+                            .map(|walk| (walk.qualification_epoch(), walk.walk_history())),
+                    );
+                    #[cfg(feature = "test-fixtures")]
                     transaction::qualification_evidence::acknowledgement_yielded(
                         self.online_validation
                             .as_ref()
