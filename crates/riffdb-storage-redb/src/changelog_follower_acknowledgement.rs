@@ -180,11 +180,13 @@ impl ReplicationSourceControl {
                         self.online_validation
                             .as_ref()
                             .map(|walk| walk.walk_history()),
-                        self.shared.capture_checkpoint_root().ok().and_then(|root| {
-                            crate::changelog_v3_roots::read_checkpoint_roots(&root)
-                                .ok()
-                                .flatten()
-                        }),
+                        // The composite history (checkpoint root plus the
+                        // journal suffix), so a journaled source cut not yet
+                        // checkpointed still shows as reclamation.
+                        self.shared
+                            .capture_source_validation_pin()
+                            .ok()
+                            .and_then(|source| source.history().ok().flatten()),
                     );
                     self.retire_online_validation();
                 }

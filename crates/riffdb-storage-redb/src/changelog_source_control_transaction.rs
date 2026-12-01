@@ -769,6 +769,11 @@ pub(crate) mod qualification_evidence {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub(crate) enum Cause {
         WalkIncomplete,
+        /// One reclamation step past the walk, with nothing else: the
+        /// lineage and anchor equal, `minimum_resume` advanced by at most
+        /// one bounded page and the tail by exactly one receipt, which
+        /// `rebase_own_deletion`'s checks accept.
+        EpochMovedByOneRebasableReclamation,
         EpochMovedWithHistoryReclaimed,
         EpochMovedWithoutReclamation,
         OwnReclamationNotRebased,
@@ -779,8 +784,9 @@ pub(crate) mod qualification_evidence {
         WalkRetiredBeforeSubmission,
     }
 
-    const CAUSES: [Cause; 9] = [
+    const CAUSES: [Cause; 10] = [
         Cause::WalkIncomplete,
+        Cause::EpochMovedByOneRebasableReclamation,
         Cause::EpochMovedWithHistoryReclaimed,
         Cause::EpochMovedWithoutReclamation,
         Cause::OwnReclamationNotRebased,
@@ -791,7 +797,7 @@ pub(crate) mod qualification_evidence {
         Cause::WalkRetiredBeforeSubmission,
     ];
 
-    static TOTALS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+    static TOTALS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
     thread_local! {
         static LAST: Cell<Option<Branch>> = const { Cell::new(None) };
@@ -802,7 +808,8 @@ pub(crate) mod qualification_evidence {
     }
 
     /// Classifies the yield this thread last marked against the walk's
-    /// history and the current checkpoint history.
+    /// history and the current composite history (checkpoint root plus
+    /// journal suffix).
     pub(crate) fn acknowledgement_yielded(
         walk: Option<riffdb_storage_api::ChangelogHistoryStateV3>,
         current: Option<riffdb_storage_api::ChangelogHistoryStateV3>,
@@ -816,6 +823,19 @@ pub(crate) mod qualification_evidence {
             }
             _ => false,
         };
+        let rebasable = match (walk, current) {
+            (Some(walk), Some(current)) => {
+                current.lineage() == walk.lineage()
+                    && current.anchor() == walk.anchor()
+                    && current.minimum_resume().sequence() > walk.minimum_resume().sequence()
+                    && current.minimum_resume().sequence().get()
+                        - walk.minimum_resume().sequence().get()
+                        <= 256
+                    && walk.tail().sequence().get().checked_add(1)
+                        == Some(current.tail().sequence().get())
+            }
+            _ => false,
+        };
         let replaced = match (walk, current) {
             (Some(walk), Some(current)) => {
                 current.lineage() != walk.lineage() || current.anchor() != walk.anchor()
@@ -824,6 +844,7 @@ pub(crate) mod qualification_evidence {
         };
         record(match branch {
             Branch::Incomplete => Cause::WalkIncomplete,
+            Branch::Epoch if rebasable => Cause::EpochMovedByOneRebasableReclamation,
             Branch::Epoch if reclaimed => Cause::EpochMovedWithHistoryReclaimed,
             Branch::Epoch => Cause::EpochMovedWithoutReclamation,
             Branch::Continuation if replaced => Cause::HistoryReplaced,
