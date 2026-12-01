@@ -109,11 +109,9 @@ work_packages:
   depends_on: [WP-999]
   requirements: [ABC-1000]
 YAML
-cat >"$tree/tests/widths.rs" <<'RS'
-// req: ABC-1000
-#[test]
-fn thousandth() {}
-RS
+# The tag is assembled at run time so this script does not itself carry a
+# requirement tag that the repository's own coverage scan would read.
+printf '%s req: ABC-1000\n#[test]\nfn thousandth() {}\n' '//' >"$tree/tests/widths.rs"
 git -C "$tree" init -q
 if ! RIFFDB_GOVERNANCE_ROOT="$tree" ./scripts/check-requirement-coverage --json >"$scratch/coverage.json" 2>&1; then
   fail "check-requirement-coverage rejected four-digit identifiers: $(tr -d '\n' <"$scratch/coverage.json" | head -c 600)"
