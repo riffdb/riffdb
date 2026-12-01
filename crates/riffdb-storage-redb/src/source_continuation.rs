@@ -3,8 +3,9 @@
 //! durability; one checked epoch replaces mutation queues and ancestor pins.
 
 use riffdb_storage_api::{
-    AuthoritativeMutationV3, AuthoritativeNamespaceV1 as N, ChangelogHistoryStateV3,
-    CompositeMutationV1, CompositeTableV1 as T,
+    AuthoritativeMutationV3, AuthoritativeNamespaceV1 as N, AuthoritativeNamespaceV2 as N2,
+    AuthoritativeNamespaceV3 as N3, ChangelogHistoryStateV3, CompositeMutationV1,
+    CompositeTableV1 as T,
 };
 use riffdb_types::{AdministrationSequence, CommitSequence};
 
@@ -39,15 +40,13 @@ impl SourceContinuationFootprint {
     ) -> Self {
         Self {
             append_only: mutations.iter().all(|mutation| {
-                mutation.namespace().as_v1().is_some_and(|namespace| {
-                    unchanged_source_or_append(
-                        namespace,
-                        mutation.key(),
-                        mutation.expected_hash(),
-                        mutation.value(),
-                        history.tail().frontier().administration(),
-                    )
-                })
+                unchanged_source_or_append(
+                    mutation.namespace(),
+                    mutation.key(),
+                    mutation.expected_hash(),
+                    mutation.value(),
+                    history.tail().frontier().administration(),
+                )
             }),
         }
     }
@@ -73,7 +72,7 @@ impl SourceContinuationFootprint {
                                 .lookup_base("meta", mutation.key())
                                 .is_some_and(|namespace| {
                                     unchanged_source_or_append(
-                                        namespace,
+                                        namespace.into(),
                                         mutation.key(),
                                         mutation.expected_hash(),
                                         mutation.value(),
@@ -81,41 +80,15 @@ impl SourceContinuationFootprint {
                                     )
                                 })
                     }
-                    T::Audit => unchanged_source_or_append(
-                        N::Audit,
-                        mutation.key(),
-                        mutation.expected_hash(),
-                        mutation.value(),
-                        prior,
-                    ),
-                    T::AuditByRequest => unchanged_source_or_append(
-                        N::AuditByRequest,
-                        mutation.key(),
-                        mutation.expected_hash(),
-                        mutation.value(),
-                        prior,
-                    ),
-                    // This closed enum has no source-control or catalog namespace.
-                    T::Entities
-                    | T::SecondaryIndexes
-                    | T::IndexEpochs
-                    | T::Idempotency
-                    | T::IdempotencyPending
-                    | T::Events
-                    | T::EventRoutes
-                    | T::Outbox
-                    | T::Provenance
-                    | T::Commits
-                    | T::EntityChainHeads
-                    | T::VectorEvidence
-                    | T::VectorObservations
-                    | T::VectorEvidenceIndex
-                    | T::IdempotencyLocators
-                    | T::ProvenanceLocators
-                    | T::AuditByRequestLocators
-                    | T::HistoryTombstones
-                    | T::OutboxStatus
-                    | T::ApplicationInstallationCampaigns => true,
+                    table => composite_table_namespace(table).is_some_and(|namespace| {
+                        unchanged_source_or_append(
+                            namespace.into(),
+                            mutation.key(),
+                            mutation.expected_hash(),
+                            mutation.value(),
+                            prior,
+                        )
+                    }),
                 }
             }),
         }
@@ -283,60 +256,154 @@ fn checked_audit_representation(
     Ok(true)
 }
 
+/// Whether ADR-0296 source validation depends on a namespace (`ADR-0416`
+/// Amendment 1 decision 1). A namespace is `RetainedHistory` when source
+/// validation reads it, or when it fixes the lineage, catalog, registry or
+/// format under which history is read; a write to any other namespace cannot
+/// change what a completed validation proved.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SourceDependence {
+    RetainedHistory,
+    Independent,
+}
+
+/// The one classification of the closed catalog, shared by every footprint.
+/// It matches exhaustively with no wildcard arm, so a new namespace does not
+/// compile until it is classified.
+pub(crate) const fn source_dependence(namespace: N3) -> SourceDependence {
+    use SourceDependence::{Independent, RetainedHistory};
+    match namespace {
+        N3::Existing(N2::Existing(namespace)) => match namespace {
+            N::ChangelogHistory
+            | N::ChangelogHistoryState
+            | N::NextChangelogTransaction
+            | N::ReplicationSourceHolds
+            | N::Audit
+            | N::AuditByRequest
+            | N::LeadershipEpoch
+            | N::AuthoritativeStateCatalog
+            | N::DatabaseIdentity
+            | N::HistoryIncarnation
+            | N::RecordRegistry
+            | N::FormatVersion
+            | N::CleanCloseLifecycle
+            | N::ChangelogV2RotationReceipt
+            | N::ReplicationFollowerState => RetainedHistory,
+            N::ContractBundles
+            | N::CatalogActive
+            | N::QueryModules
+            | N::QueryModuleActive
+            | N::Entities
+            | N::EntityChainHeads
+            | N::SecondaryIndexes
+            | N::IndexEpochs
+            | N::Idempotency
+            | N::IdempotencyPending
+            | N::Commits
+            | N::Provenance
+            | N::Events
+            | N::EventRoutes
+            | N::Outbox
+            | N::OutboxStatus
+            | N::ProjectionState
+            | N::ProjectionFrontier
+            | N::ProjectionApplied
+            | N::Capabilities
+            | N::CapabilityTokens
+            | N::ContractMigrationJournal
+            | N::ContractMigrations
+            | N::ContractWriteRetirements
+            | N::RetiredEntities
+            | N::HistoryTombstones
+            | N::ReactiveModules
+            | N::EventConsumers
+            | N::EventConsumerDeliveries
+            | N::ApplicationInstallationCampaigns
+            | N::ApplicationExportOperations
+            | N::ValidatedPrefixEntityHeads
+            | N::VectorEvidence
+            | N::VectorObservations
+            | N::VectorEvidenceIndex
+            | N::VectorProjectionControls
+            | N::ColumnarProjectionControls
+            | N::IdempotencyLocators
+            | N::ProvenanceLocators
+            | N::AuditByRequestLocators
+            | N::ApplicationExportPageCommitments
+            | N::NextApplicationSequence
+            | N::NextAdministrationSequence
+            | N::CapabilityBootstrap
+            | N::IndexEpochRowsRepaired
+            | N::ValidatedPrefixCheckpoint
+            | N::RetentionWatermark
+            | N::RetentionHolds => Independent,
+        },
+        // Source validation reads primary admission with the history it
+        // validates (`rebind_native_evidence`).
+        N3::Existing(N2::ReplicationPrimaryAdmission) => RetainedHistory,
+        N3::ProjectionSourceRows
+        | N3::ProjectionSourceObjects
+        | N3::ProjectionSourceRoots
+        | N3::ProjectionSourceMaintenance
+        | N3::GenerationSourceBases
+        | N3::ProjectionSourceAllocator => Independent,
+    }
+}
+
+/// The namespace of a composite journal table. The mixed metadata table has
+/// none of its own and is classified by key.
+const fn composite_table_namespace(table: T) -> Option<N> {
+    Some(match table {
+        T::Meta => return None,
+        T::Entities => N::Entities,
+        T::SecondaryIndexes => N::SecondaryIndexes,
+        T::IndexEpochs => N::IndexEpochs,
+        T::Idempotency => N::Idempotency,
+        T::IdempotencyPending => N::IdempotencyPending,
+        T::Events => N::Events,
+        T::EventRoutes => N::EventRoutes,
+        T::Outbox => N::Outbox,
+        T::Provenance => N::Provenance,
+        T::Commits => N::Commits,
+        T::Audit => N::Audit,
+        T::AuditByRequest => N::AuditByRequest,
+        T::EntityChainHeads => N::EntityChainHeads,
+        T::VectorEvidence => N::VectorEvidence,
+        T::VectorObservations => N::VectorObservations,
+        T::VectorEvidenceIndex => N::VectorEvidenceIndex,
+        T::IdempotencyLocators => N::IdempotencyLocators,
+        T::ProvenanceLocators => N::ProvenanceLocators,
+        T::AuditByRequestLocators => N::AuditByRequestLocators,
+        T::HistoryTombstones => N::HistoryTombstones,
+        T::OutboxStatus => N::OutboxStatus,
+        T::ApplicationInstallationCampaigns => N::ApplicationInstallationCampaigns,
+    })
+}
+
+/// Whether one mutation keeps the qualification epoch: every `Independent`
+/// write does, and a `RetainedHistory` write does only as an append source
+/// validation checks on continuation (Amendment 1 decision 2).
 fn unchanged_source_or_append(
-    namespace: N,
+    namespace: N3,
     key: &[u8],
     before: Option<[u8; 32]>,
     after: Option<&[u8]>,
     prior: Option<AdministrationSequence>,
 ) -> bool {
-    match namespace {
-        N::Audit => {
-            before.is_none()
-                && after.is_some()
-                && crate::keys::decode_audit_key(key)
-                    .is_ok_and(|sequence| prior.is_none_or(|prior| sequence > prior))
-        }
-        N::AuditByRequest => before.is_none() && after.is_some(),
-        // Explicitly independent of retained source receipts/audit/lineage.
-        N::Entities
-        | N::EntityChainHeads
-        | N::SecondaryIndexes
-        | N::IndexEpochs
-        | N::Idempotency
-        | N::IdempotencyPending
-        | N::Commits
-        | N::Provenance
-        | N::Events
-        | N::EventRoutes
-        | N::Outbox
-        | N::OutboxStatus
-        | N::ProjectionState
-        | N::ProjectionFrontier
-        | N::ProjectionApplied
-        | N::Capabilities
-        | N::CapabilityTokens
-        | N::RetiredEntities
-        | N::HistoryTombstones
-        | N::EventConsumers
-        | N::EventConsumerDeliveries
-        | N::VectorEvidence
-        | N::VectorObservations
-        | N::VectorEvidenceIndex
-        | N::VectorProjectionControls
-        | N::ColumnarProjectionControls
-        | N::IdempotencyLocators
-        | N::ProvenanceLocators
-        | N::AuditByRequestLocators
-        | N::ValidatedPrefixEntityHeads
-        | N::ValidatedPrefixCheckpoint
-        | N::RetentionWatermark
-        | N::RetentionHolds
-        | N::NextApplicationSequence
-        | N::NextAdministrationSequence => true,
-        // Includes unknown/incompatible catalog, source authority, registration,
-        // lineage, receipt, clean-close and restore changes. Fail closed.
-        _ => false,
+    match source_dependence(namespace) {
+        SourceDependence::Independent => true,
+        SourceDependence::RetainedHistory => match namespace.as_v1() {
+            Some(N::Audit) => {
+                before.is_none()
+                    && after.is_some()
+                    && crate::keys::decode_audit_key(key)
+                        .is_ok_and(|sequence| prior.is_none_or(|prior| sequence > prior))
+            }
+            Some(N::AuditByRequest) => before.is_none() && after.is_some(),
+            // Source authority, registration, lineage, receipt, clean-close
+            // and restore changes. Fail closed.
+            _ => false,
+        },
     }
 }
 

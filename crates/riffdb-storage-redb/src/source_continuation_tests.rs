@@ -205,10 +205,7 @@ fn source_continuation_read_only_forensic_census_child() {
         let mut invalid = false;
         for mutation in receipt.mutations() {
             if !unchanged_source_or_append(
-                mutation
-                    .namespace()
-                    .as_v1()
-                    .expect("frozen predecessor forensic receipt namespace"),
+                mutation.namespace(),
                 mutation.key(),
                 mutation.expected_hash(),
                 mutation.value(),
@@ -236,7 +233,7 @@ fn continuation_footprint_refuses_old_audit_preimages_and_control_changes() {
     let prior = AdministrationSequence::new(7).unwrap();
     for invalid in [8_u64.to_be_bytes().to_vec(), vec![0; 9], vec![255; 9]] {
         assert!(!unchanged_source_or_append(
-            N::Audit,
+            N::Audit.into(),
             &invalid,
             None,
             Some(b"row"),
@@ -244,7 +241,7 @@ fn continuation_footprint_refuses_old_audit_preimages_and_control_changes() {
         ));
     }
     assert!(unchanged_source_or_append(
-        N::Audit,
+        N::Audit.into(),
         &crate::keys::encode_audit_key(AdministrationSequence::new(8).unwrap()),
         None,
         Some(b"row"),
@@ -252,7 +249,7 @@ fn continuation_footprint_refuses_old_audit_preimages_and_control_changes() {
     ));
     for sequence in [6_u64, 7] {
         assert!(!unchanged_source_or_append(
-            N::Audit,
+            N::Audit.into(),
             &crate::keys::encode_audit_key(AdministrationSequence::new(sequence).unwrap()),
             None,
             Some(b"row"),
@@ -260,21 +257,20 @@ fn continuation_footprint_refuses_old_audit_preimages_and_control_changes() {
         ));
     }
     assert!(!unchanged_source_or_append(
-        N::Audit,
+        N::Audit.into(),
         &crate::keys::encode_audit_key(AdministrationSequence::new(8).unwrap()),
         Some([1; 32]),
         Some(b"row"),
         Some(prior)
     ));
     assert!(!unchanged_source_or_append(
-        N::AuditByRequest,
+        N::AuditByRequest.into(),
         b"key",
         Some([1; 32]),
         None,
         Some(prior)
     ));
     for namespace in [
-        N::CatalogActive,
         N::RecordRegistry,
         N::HistoryIncarnation,
         N::ReplicationSourceHolds,
@@ -285,7 +281,7 @@ fn continuation_footprint_refuses_old_audit_preimages_and_control_changes() {
         N::CleanCloseLifecycle,
     ] {
         assert!(!unchanged_source_or_append(
-            namespace,
+            namespace.into(),
             b"key",
             None,
             Some(b"row"),
@@ -296,4 +292,92 @@ fn continuation_footprint_refuses_old_audit_preimages_and_control_changes() {
     unknown.combine(SourceContinuationFootprint::unknown());
     unknown.combine(SourceContinuationFootprint::fresh());
     assert!(!unknown.is_append_only());
+}
+
+/// `ADR-0416` Amendment 1 decision 1: the namespaces source validation reads,
+/// or that fix the lineage, catalog, registry or format history is read
+/// under, are exactly these.
+const RETAINED_HISTORY: [N; 15] = [
+    N::ChangelogHistory,
+    N::ChangelogHistoryState,
+    N::NextChangelogTransaction,
+    N::ReplicationSourceHolds,
+    N::Audit,
+    N::AuditByRequest,
+    N::LeadershipEpoch,
+    N::AuthoritativeStateCatalog,
+    N::DatabaseIdentity,
+    N::HistoryIncarnation,
+    N::RecordRegistry,
+    N::FormatVersion,
+    N::CleanCloseLifecycle,
+    N::ChangelogV2RotationReceipt,
+    N::ReplicationFollowerState,
+];
+
+// req: REP-006, STO-030
+/// Every catalog namespace has one classification. A write to an
+/// `Independent` namespace (a saga row among them) keeps the qualification
+/// epoch on every footprint; a write to a `RetainedHistory` namespace moves
+/// it except as the appends continuation validates, and so does an
+/// `unknown()` footprint.
+#[test]
+fn every_namespace_has_one_source_dependence_shared_by_every_footprint() {
+    let prior = AdministrationSequence::new(7).unwrap();
+    for namespace in N::ALL {
+        let expected = if RETAINED_HISTORY.contains(&namespace) {
+            SourceDependence::RetainedHistory
+        } else {
+            SourceDependence::Independent
+        };
+        assert_eq!(
+            source_dependence(namespace.into()),
+            expected,
+            "{namespace:?}"
+        );
+        // A replacement, never an append: only an Independent write keeps it.
+        assert_eq!(
+            unchanged_source_or_append(
+                namespace.into(),
+                b"key",
+                Some([1; 32]),
+                Some(b"row"),
+                Some(prior)
+            ),
+            expected == SourceDependence::Independent,
+            "{namespace:?}"
+        );
+    }
+    assert_eq!(
+        source_dependence(N3::Existing(N2::ReplicationPrimaryAdmission)),
+        SourceDependence::RetainedHistory
+    );
+    for namespace in [
+        N3::ProjectionSourceRows,
+        N3::ProjectionSourceObjects,
+        N3::ProjectionSourceRoots,
+        N3::ProjectionSourceMaintenance,
+        N3::GenerationSourceBases,
+        N3::ProjectionSourceAllocator,
+    ] {
+        assert_eq!(
+            source_dependence(namespace),
+            SourceDependence::Independent,
+            "{namespace:?}"
+        );
+    }
+    // The composite journal tables share the classification: a saga row is
+    // independent there as on the checkpointed path.
+    for table in [
+        T::ApplicationInstallationCampaigns,
+        T::Entities,
+        T::OutboxStatus,
+    ] {
+        let mutation = CompositeMutationV1::put(table, b"key".to_vec(), b"row".to_vec()).unwrap();
+        assert!(SourceContinuationFootprint::composite(Some(prior), &[mutation]).is_append_only());
+    }
+    let replaced =
+        CompositeMutationV1::replace(T::Audit, b"key".to_vec(), b"old", b"row".to_vec()).unwrap();
+    assert!(!SourceContinuationFootprint::composite(Some(prior), &[replaced]).is_append_only());
+    assert!(!SourceContinuationFootprint::unknown().is_append_only());
 }
