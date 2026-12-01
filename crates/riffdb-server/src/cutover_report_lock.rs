@@ -77,7 +77,7 @@ impl ProcessReportLock {
     /// The lock for this process's configuration.
     #[must_use]
     pub(crate) fn current() -> Self {
-        if crate::control_plane_host::configured() {
+        if crate::control_plane_host::hosted() {
             Self::ControlPlane(PendingControlPlaneReportLock)
         } else {
             Self::NoControlPlane(NoControlPlaneReportLock)

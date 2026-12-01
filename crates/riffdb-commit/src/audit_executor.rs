@@ -5689,6 +5689,11 @@ fn reject_message_cutover_sealed(message: CoordinatorMessage) {
         CoordinatorMessage::EpochStep { completion, .. } => {
             let _ = completion.send(Err(cutover_sealed_storage_error()));
         }
+        // Likewise for a registration: the registrar retries it once the
+        // cutover ends.
+        CoordinatorMessage::ControlRegistration { completion, .. } => {
+            let _ = completion.send(Err(cutover_sealed_storage_error()));
+        }
         CoordinatorMessage::Shutdown => {}
     }
 }

@@ -43,6 +43,7 @@ fn bootstrap(
         catalog_digest: riffdb_storage_redb::replication_catalog_digest(),
         maximum_frame_bytes: riffdb_storage_api::MAX_CHANGELOG_FRAME_BYTES as u64,
         maximum_transitions: riffdb_storage_api::MAX_STAGED_COMMANDS as u64,
+        cutover_reports: Default::default(),
     }
 }
 

@@ -1126,7 +1126,8 @@ pub const OPERATIONS: [OperationDeclaration; 67] = [
             AdministerCapabilities,
             ReadOnly,
             OperatorProtected,
-            OPERATOR_AUDIENCE
+            OPERATOR_AUDIENCE,
+            Write
         )
     },
     OperationDeclaration {
@@ -1142,7 +1143,8 @@ pub const OPERATIONS: [OperationDeclaration; 67] = [
             AdministerCapabilities,
             IdempotentMutation,
             OperatorProtected,
-            OPERATOR_AUDIENCE
+            OPERATOR_AUDIENCE,
+            Write
         )
     },
 ];

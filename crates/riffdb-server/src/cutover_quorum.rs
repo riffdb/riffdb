@@ -351,7 +351,7 @@ impl CutoverQuorum {
         ports: riffdb_storage_redb::RedbSharedPorts,
         voters: Option<crate::control_plane_host::VoterPopulation>,
     ) -> Box<dyn CutoverCountingSets> {
-        if crate::control_plane_host::configured() {
+        if crate::control_plane_host::hosted() {
             Box::new(PendingControlPlaneCountingSets)
         } else {
             Box::new(RegisteredFollowerCountingSets::new(ports, voters))
