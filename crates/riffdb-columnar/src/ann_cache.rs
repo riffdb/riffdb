@@ -3,9 +3,7 @@ use crate::{
     PrimaryKeyBytes,
     hnsw::{MAX_PARTITIONED_HNSW_ROWS, PartitionedHnswIndex},
 };
-use riffdb_types::{
-    CanonicalVector, ContentHasher, DistanceMetric, EntityVersion, FieldId, HashDomain,
-};
+use riffdb_types::{CanonicalVector, DistanceMetric, EntityVersion, FieldId};
 use std::collections::VecDeque;
 use std::sync::{
     Arc, Mutex, Weak,
@@ -48,10 +46,7 @@ impl Drop for Reservation {
     }
 }
 
-type PopulationFingerprint = [u8; 32];
-
 pub(crate) struct Population {
-    fingerprint: PopulationFingerprint,
     context: Vec<u8>,
     org: Vec<u8>,
     field: FieldId,
@@ -72,65 +67,14 @@ pub(crate) struct PopulationView<'a> {
     pub vectors: &'a [&'a CanonicalVector],
 }
 impl Population {
-    fn fingerprint(view: &PopulationView<'_>) -> Option<PopulationFingerprint> {
-        let mut total_bytes: u64 = 8_u64
-            .checked_add(u64::try_from(view.context.len()).ok()?)?
-            .checked_add(8)?
-            .checked_add(u64::try_from(view.org.len()).ok()?)?
-            .checked_add(4 + 1 + 8)?;
-        for ((key, _), vector) in view.rows.iter().zip(view.vectors.iter()) {
-            let key_len = u64::try_from(key.as_bytes().len()).ok()?;
-            let comp_bytes = u64::try_from(vector.components().len())
-                .ok()?
-                .checked_mul(4)?;
-            total_bytes = total_bytes
-                .checked_add(8)?
-                .checked_add(key_len)?
-                .checked_add(8 + 4)?
-                .checked_add(comp_bytes)?;
-        }
-        let mut hasher = ContentHasher::new(HashDomain::CanonicalValue, total_bytes);
-        hasher
-            .update(&(view.context.len() as u64).to_be_bytes())
-            .ok()?;
-        hasher.update(view.context).ok()?;
-        hasher.update(&(view.org.len() as u64).to_be_bytes()).ok()?;
-        hasher.update(view.org).ok()?;
-        hasher.update(&view.field.get().to_be_bytes()).ok()?;
-        let metric_tag: u8 = match view.metric {
-            DistanceMetric::Cosine => 1,
-            DistanceMetric::Euclidean => 2,
-            DistanceMetric::DotProduct => 3,
-        };
-        hasher.update(&[metric_tag]).ok()?;
-        hasher
-            .update(&(view.rows.len() as u64).to_be_bytes())
-            .ok()?;
-        for ((key, version), vector) in view.rows.iter().zip(view.vectors.iter()) {
-            let key_bytes = key.as_bytes();
-            hasher
-                .update(&(key_bytes.len() as u64).to_be_bytes())
-                .ok()?;
-            hasher.update(key_bytes).ok()?;
-            hasher.update(&version.get().to_be_bytes()).ok()?;
-            let components = vector.components();
-            hasher
-                .update(&(components.len() as u32).to_be_bytes())
-                .ok()?;
-            for component in components {
-                hasher.update(&component.to_bits().to_be_bytes()).ok()?;
-            }
-        }
-        Some(*hasher.finish().ok()?.as_bytes())
-    }
-
     fn same_scope(&self, view: &PopulationView<'_>) -> bool {
         self.org == view.org && self.field == view.field && self.metric == view.metric
     }
 
-    fn matches(&self, view: &PopulationView<'_>, fingerprint: PopulationFingerprint) -> bool {
-        self.fingerprint == fingerprint
-            && self.context == view.context
+    /// Exact population verification (ADR-0229 decision 2): every binding
+    /// byte, admitted key, version and canonical vector.
+    fn matches(&self, view: &PopulationView<'_>) -> bool {
+        self.context == view.context
             && self.org == view.org
             && self.field == view.field
             && self.metric == view.metric
@@ -148,7 +92,7 @@ impl Population {
                 .all(|(lhs, rhs)| lhs == *rhs)
     }
 
-    fn retain(view: &PopulationView<'_>, fingerprint: PopulationFingerprint) -> Option<Arc<Self>> {
+    fn retain(view: &PopulationView<'_>) -> Option<Arc<Self>> {
         if view.vectors.is_empty()
             || view.vectors.len() > MAX_ROWS
             || view.rows.len() != view.vectors.len()
@@ -180,7 +124,6 @@ impl Population {
         }
         let reservation = Reservation::acquire(bytes)?;
         Some(Arc::new(Self {
-            fingerprint,
             context: view.context.to_vec(),
             org: view.org.to_vec(),
             field: view.field,
@@ -198,6 +141,89 @@ impl Population {
             cancelled: AtomicBool::new(false),
             _reservation: reservation,
         }))
+    }
+}
+
+/// The same-scope cache entries one lookup observed under the mutex.
+struct ScopeObservation {
+    ready: Option<Arc<CachedGraph>>,
+    active: Option<Arc<Population>>,
+    pending: Option<Arc<Population>>,
+}
+impl ScopeObservation {
+    /// Selects the newest same-scope entries and refreshes the ready graph's
+    /// LRU position.
+    fn take(state: &mut State, view: &PopulationView<'_>) -> Self {
+        let ready = state
+            .ready
+            .iter()
+            .rposition(|graph| graph.population.same_scope(view))
+            .and_then(|pos| state.ready.remove(pos))
+            .map(|graph| {
+                let cloned = Arc::clone(&graph);
+                state.ready.push_back(graph);
+                cloned
+            });
+        Self {
+            ready,
+            active: Self::active_in_scope(state, view).cloned(),
+            pending: Self::pending_in_scope(state, view).cloned(),
+        }
+    }
+
+    fn ready_in_scope<'s>(
+        state: &'s State,
+        view: &PopulationView<'_>,
+    ) -> Option<&'s Arc<CachedGraph>> {
+        state
+            .ready
+            .iter()
+            .rev()
+            .find(|graph| graph.population.same_scope(view))
+    }
+
+    fn active_in_scope<'s>(
+        state: &'s State,
+        view: &PopulationView<'_>,
+    ) -> Option<&'s Arc<Population>> {
+        state
+            .active
+            .as_ref()
+            .filter(|active| active.same_scope(view))
+    }
+
+    fn pending_in_scope<'s>(
+        state: &'s State,
+        view: &PopulationView<'_>,
+    ) -> Option<&'s Arc<Population>> {
+        state
+            .pending
+            .iter()
+            .rev()
+            .find(|queued| queued.same_scope(view))
+    }
+
+    /// Populations whose graph may still be installed. A cancelled build
+    /// installs nothing, so it does not stand in for this population.
+    fn building(&self) -> impl Iterator<Item = &Arc<Population>> {
+        self.active
+            .iter()
+            .filter(|active| !active.cancelled.load(Ordering::Acquire))
+            .chain(self.pending.iter())
+    }
+
+    /// Whether the same-scope entries are still exactly those observed.
+    fn is_current(&self, state: &State, view: &PopulationView<'_>) -> bool {
+        fn same<T>(current: Option<&Arc<T>>, observed: Option<&Arc<T>>) -> bool {
+            match (current, observed) {
+                (None, None) => true,
+                (Some(current), Some(observed)) => Arc::ptr_eq(current, observed),
+                _ => false,
+            }
+        }
+        same(Self::ready_in_scope(state, view), self.ready.as_ref())
+            && same(Self::active_in_scope(state, view), self.active.as_ref())
+            && same(Self::pending_in_scope(state, view), self.pending.as_ref())
     }
 }
 
@@ -264,69 +290,46 @@ impl NearestGraphCache {
     }
 
     pub(crate) fn lookup_or_offer(&self, view: PopulationView<'_>) -> Option<Arc<CachedGraph>> {
-        // Compute population fingerprint completely outside the cache mutex (P-13).
-        let fingerprint = Population::fingerprint(&view)?;
-        let ready_candidate = {
+        // Offering supersedes every same-scope (org, field, metric) graph and
+        // population, so the cache holds at most one ready graph, one build
+        // and one queued population per scope. Lookup selects them by scope
+        // under the mutex and verifies the population exactly outside it
+        // (ADR-0229 decision 2). No digest of the population is computed:
+        // hashing every admitted key and vector component on every query cost
+        // more than the exact verification it would have screened.
+        let observed = {
             // Busy or poisoned optimization state never delays the exact path.
             let Ok(mut state) = self.shared.state.try_lock() else {
                 return None;
             };
-            if let Some(pos) = state
-                .ready
-                .iter()
-                .position(|graph| graph.population.fingerprint == fingerprint)
-            {
-                let graph = state.ready.remove(pos)?;
-                let cloned = Arc::clone(&graph);
-                state.ready.push_back(graph);
-                Some(cloned)
-            } else if state
-                .active
-                .as_ref()
-                .is_some_and(|p| p.fingerprint == fingerprint)
-                || state.pending.iter().any(|p| p.fingerprint == fingerprint)
-            {
-                return None;
-            } else {
-                None
-            }
+            ScopeObservation::take(&mut state, &view)
         };
-        if let Some(graph) = ready_candidate {
-            // Exact byte-for-byte population verification happens outside the mutex.
-            if graph.population.matches(&view, fingerprint) {
-                return Some(graph);
-            }
+        if let Some(graph) = &observed.ready
+            && graph.population.matches(&view)
+        {
+            return observed.ready;
+        }
+        if observed
+            .building()
+            .any(|population| population.matches(&view))
+        {
+            return None;
         }
         #[cfg(test)]
         if self.shared.refuse.load(Ordering::Relaxed) {
             return None;
         }
         // Retain (and clone vectors/keys) completely outside the cache mutex (P-13).
-        let population = Population::retain(&view, fingerprint)?;
+        let population = Population::retain(&view)?;
         let Ok(mut state) = self.shared.state.try_lock() else {
             return None;
         };
-        if let Some(pos) = state
-            .ready
-            .iter()
-            .position(|graph| graph.population.fingerprint == fingerprint)
-        {
-            let graph = state.ready.remove(pos)?;
-            let cloned = Arc::clone(&graph);
-            state.ready.push_back(graph);
-            drop(state);
-            drop(population);
-            if cloned.population.matches(&view, fingerprint) {
-                return Some(cloned);
-            }
-            return None;
-        }
-        if state
-            .active
-            .as_ref()
-            .is_some_and(|p| p.fingerprint == fingerprint)
-            || state.pending.iter().any(|p| p.fingerprint == fingerprint)
-        {
+        // The same-scope entries were compared with this population outside
+        // the mutex. If any changed meanwhile, a concurrent query offered or a
+        // build finished; skip this offer rather than supersede work it never
+        // compared. `observed` keeps every compared entry alive, so no other
+        // entry can reuse its address.
+        if !observed.is_current(&state, &view) {
             return None;
         }
         // Supersede any stale ready/pending/active work for the SAME (org, field, metric)
@@ -652,6 +655,84 @@ mod tests {
     }
 
     #[test]
+    fn a_ready_graph_serves_only_its_exact_population() {
+        let cache = NearestGraphCache::new();
+        let key = PrimaryKeyBytes::from_entity_key_bytes(vec![1]);
+        let built = CanonicalVector::new(vec![1.0, 0.5]).unwrap();
+        // Same scope, context, key and version; one component's last bit differs.
+        let changed =
+            CanonicalVector::new(vec![1.0, f32::from_bits(0.5_f32.to_bits() + 1)]).unwrap();
+        let rows = vec![(&key, EntityVersion::first())];
+        let built_vectors = vec![&built];
+        let changed_vectors = vec![&changed];
+        let view = |vectors| PopulationView {
+            context: b"ctx",
+            org: b"org",
+            field: FieldId::new(1).unwrap(),
+            metric: DistanceMetric::Cosine,
+            rows: &rows,
+            vectors,
+        };
+        assert!(cache.lookup_or_offer(view(&built_vectors)).is_none());
+        cache.wait_for_idle();
+        assert!(cache.lookup_or_offer(view(&built_vectors)).is_some());
+        assert!(
+            cache.lookup_or_offer(view(&changed_vectors)).is_none(),
+            "a population differing in one vector bit is not served the graph"
+        );
+        cache.wait_for_idle();
+        assert!(cache.lookup_or_offer(view(&changed_vectors)).is_some());
+        assert!(
+            cache.lookup_or_offer(view(&built_vectors)).is_none(),
+            "the superseded population's graph was released"
+        );
+        cache.wait_for_idle();
+        assert_eq!(cache.shared.builds.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn a_cancelled_build_does_not_stand_in_for_its_population() {
+        let cache = NearestGraphCache::new();
+        let (started, start_rx) = mpsc::channel();
+        let (resume_tx, resume) = mpsc::channel();
+        let (finished, finish_rx) = mpsc::channel();
+        *cache.shared.hooks.lock().unwrap() = Some(Arc::new(TestHooks {
+            started,
+            resume: Mutex::new(resume),
+            finished,
+        }));
+        let key = PrimaryKeyBytes::from_entity_key_bytes(vec![1]);
+        let vec0 = CanonicalVector::new(vec![1.0, 2.0]).unwrap();
+        let rows = vec![(&key, EntityVersion::first())];
+        let vectors = vec![&vec0];
+        let view = |context| PopulationView {
+            context,
+            org: b"org",
+            field: FieldId::new(1).unwrap(),
+            metric: DistanceMetric::Cosine,
+            rows: &rows,
+            vectors: &vectors,
+        };
+        assert!(cache.lookup_or_offer(view(b"first")).is_none());
+        start_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        // The second population cancels the paused first build and queues.
+        assert!(cache.lookup_or_offer(view(b"second")).is_none());
+        // The first population returns. Its build is cancelled and will
+        // install nothing, so it is queued again in place of the second.
+        assert!(cache.lookup_or_offer(view(b"first")).is_none());
+        {
+            let state = cache.shared.state.lock().unwrap();
+            assert_eq!(state.pending.len(), 1);
+            assert_eq!(state.pending[0].context, b"first");
+        }
+        resume_tx.send(()).unwrap();
+        start_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        resume_tx.send(()).unwrap();
+        finish_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert!(cache.lookup_or_offer(view(b"first")).is_some());
+    }
+
+    #[test]
     fn multi_org_lru_keeps_distinct_orgs_warm_without_thrashing() {
         let cache = NearestGraphCache::new();
         let key = PrimaryKeyBytes::from_entity_key_bytes(vec![1]);
@@ -696,29 +777,23 @@ mod tests {
         let rows_501: Vec<_> = (0..501).map(|_| (&key, EntityVersion::first())).collect();
         let vecs_501: Vec<_> = (0..501).map(|_| &vec).collect();
 
-        let pop_500 = Population::retain(
-            &PopulationView {
-                context: b"ctx",
-                org: b"org",
-                field: FieldId::new(1).unwrap(),
-                metric: DistanceMetric::Cosine,
-                rows: &rows_500,
-                vectors: &vecs_500,
-            },
-            [1; 32],
-        )
+        let pop_500 = Population::retain(&PopulationView {
+            context: b"ctx",
+            org: b"org",
+            field: FieldId::new(1).unwrap(),
+            metric: DistanceMetric::Cosine,
+            rows: &rows_500,
+            vectors: &vecs_500,
+        })
         .expect("retain 500");
-        let pop_501 = Population::retain(
-            &PopulationView {
-                context: b"ctx",
-                org: b"org",
-                field: FieldId::new(1).unwrap(),
-                metric: DistanceMetric::Cosine,
-                rows: &rows_501,
-                vectors: &vecs_501,
-            },
-            [2; 32],
-        )
+        let pop_501 = Population::retain(&PopulationView {
+            context: b"ctx",
+            org: b"org",
+            field: FieldId::new(1).unwrap(),
+            metric: DistanceMetric::Cosine,
+            rows: &rows_501,
+            vectors: &vecs_501,
+        })
         .expect("retain 501");
 
         assert!(
@@ -754,17 +829,14 @@ mod tests {
                 .map(|key| (key, EntityVersion::first()))
                 .collect();
             let vector_refs: Vec<_> = vectors.iter().collect();
-            let population = Population::retain(
-                &PopulationView {
-                    context: b"ctx",
-                    org: b"org",
-                    field: FieldId::new(1).unwrap(),
-                    metric: DistanceMetric::Euclidean,
-                    rows: &row_refs,
-                    vectors: &vector_refs,
-                },
-                [3; 32],
-            )
+            let population = Population::retain(&PopulationView {
+                context: b"ctx",
+                org: b"org",
+                field: FieldId::new(1).unwrap(),
+                metric: DistanceMetric::Euclidean,
+                rows: &row_refs,
+                vectors: &vector_refs,
+            })
             .expect("retain");
             // The builder's own view of the retained vectors, as in `build_loop_inner`.
             let build_refs = population.vectors.iter().collect::<Vec<_>>();
