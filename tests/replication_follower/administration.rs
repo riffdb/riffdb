@@ -2,7 +2,9 @@
 // req: REP-006, REC-001, STO-012
 use super::support::*;
 use riffdb_client_rust::{BearerCredential, CallMetadata, v1};
-use riffdb_errors::PublicErrorKind;
+use riffdb_errors::{
+    PublicError, PublicErrorKind, ValidationCode, ValidationIssue, ValidationIssues, ValidationPath,
+};
 use riffdb_storage_api::{
     AdministrationAuditReader, AdministrationAuditScan, AdministrationAuditScanRequest,
     ReplicationAdministrationActionV1, StorageScanLimit, StoredAdministrationAuditRecordV1,
@@ -53,18 +55,21 @@ async fn follower_lifecycle_public_retry_and_restart_preserve_exact_audit_linkag
     );
     assert!(!first.replayed);
     // Request IDs name one transport submission; retries need a fresh ID.
+    // A reused request ID is the non-retryable validation refusal with one
+    // root `InvalidValue` issue (ADR-0374 decision 4, ADR-0391 decision 1),
+    // never the retryable `StorageUnavailable`. It stays request-scoped
+    // (ADR-0370, F-109): the primary stays healthy, retains the original
+    // registration, and accepts a fresh-ID retry without restarting.
     let duplicate = client
         .register_follower(register(110, 10), &admin)
         .await
         .unwrap_err();
     assert_eq!(
-        duplicate.public_error().map(|error| error.kind()),
-        Some(PublicErrorKind::StorageUnavailable)
+        duplicate.public_error(),
+        Some(&PublicError::validation(ValidationIssues::one(
+            ValidationIssue::new(ValidationCode::InvalidValue, ValidationPath::root())
+        )))
     );
-    // Under ADR-0370 (F-109), a caller-induced duplicate request ID is a
-    // request-scoped phase conflict rather than a server-fatal audit error:
-    // the primary must stay healthy, retain the original registration, and
-    // accept a fresh-ID retry without restarting.
     assert!(first.administration_sequence > 0 && first.registration_generation > 0);
     let replay = receipt(
         client
