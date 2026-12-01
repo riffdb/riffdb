@@ -693,10 +693,14 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         &["f363333e8c3f073265cf0083da7d050a5898581f8b2c18f57e310332811b59fb"],
     ),
     (
+        // Renewed for WP-1009 (ADR-0413 Amendment 2): the clean close stages
+        // carried follower hold advances, source-only rows, in the same
+        // transaction before its lifecycle record; its one durable commit
+        // and its Source absence are unchanged.
         "store_graceful_close.rs",
         "write_final_clean_close_lifecycle_after_barrier",
         1,
-        &["ada3b4294937af695702fa4f5f671a0900918eaf945255f669bd5122b48080cd"],
+        &["6de72c497468fb2de190424092e52269d700c0f95fd0816c002d53f684c35d16"],
     ),
     (
         "validated_prefix.rs",
@@ -810,9 +814,14 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // proposal's withdrawal; no table recipe changed. Renewed for
         // ADR-0380 Amendment 1: the direct and deferred audit writes admit a
         // primary fence's own audits past the `Proposed` flag; no table
-        // recipe changed.
+        // recipe changed. Renewed for WP-1009 (ADR-0413 Amendment 2): the
+        // barrier drain and a direct write's drain stage carried follower
+        // hold advances in their own transaction, through
+        // `stage_carried_hold_advances`, which reads the history and writes
+        // only source-only `ReplicationSourceHolds` rows; it opens no Source
+        // table and the Fresh guard is unchanged.
         "store.rs",
-        "c93870ebe494fdbd51e84c89a2a1222a1fee028f9a9129e950ab59dab38fac49",
+        "3b6a3ec350c107cbb0b4342c27c042cd45424085361c26cb12301adbedff3679",
     ),
     (
         // Renewed for WP-978 (ADR-0399): `SourceCreation::LegacyFixture`,
@@ -828,8 +837,12 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         "cfecdafaf2b1ff2c0b92b02ab0b1bc6a54456d879fb848441090fa9c255dcf58",
     ),
     (
+        // Renewed for WP-1009 (ADR-0413 Amendment 2): the final clean close
+        // stages carried follower hold advances in its own transaction before
+        // the lifecycle record; they write only source-only
+        // `ReplicationSourceHolds` rows and open no Source table.
         "store_graceful_close.rs",
-        "a4e4146d64e57119c79e3b171166eefea2406aab994dafc71d848dfa52a5ca82",
+        "41a292b6ba0a9a738e7a05c8727a8dacd1c79e4ae9ff65737993e89abcbcd126",
     ),
     (
         "validated_prefix.rs",
