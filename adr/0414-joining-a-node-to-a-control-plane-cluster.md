@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-11-30
 accepted: 2026-11-30
-acceptance: 'maintainer, in session, 2026-11-30: exact text accepted as it stands at bab144c02'
+acceptance: 'maintainer, in session, 2026-11-30: exact text accepted as it stands at bab144c02; Amendment 1 accepted in session, 2026-12-01, exact text as it stands at 049b20302'
 requires: [ADR-0387, ADR-0393, ADR-0410]
 amends:
   - ADR-0387 decision 11 and annex 4.5, by decisions 1, 4 and 5 here.
@@ -168,7 +168,7 @@ its configuration with an empty data directory and peer TLS, and no token.
 9. **Package.** WP-984 owns this record. Its acceptance commit adds
    `CPC-030` and these deliverables to WP-984 by a plan scope edit.
 
-### Amendment 1: the join file names the designated primary (proposed)
+### Amendment 1: the join file names the designated primary (accepted 2026-12-01)
 
 WP-984 found that step 4(f) cannot run as written on an empty directory. A
 learner's control plane authenticates every incoming control RPC with a
