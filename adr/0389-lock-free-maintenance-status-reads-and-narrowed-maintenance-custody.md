@@ -178,6 +178,31 @@ start is admitted.
    immediate start of a new operation is admitted and a repeat of the same
    operation is answered from its receipt, with no retry.
 
+### Amendment 3: every slot writer after a terminal status (proposed)
+
+Amendment 2 decision 2 covers starts only. Other administrative writes that
+take the maintenance slot still fail with `StorageUnavailable` in the same
+window. WP-958 found one: `AcknowledgePromotionReceiptLoss`
+(`maintenance_adapter.rs:1056-1060`) is refused right after an online backup
+reports `Succeeded`, because that backup's task still holds the slot for its
+last steps. On main, 5 of 20 runs of the retired-promotion follower suite fail
+this way. Amendment 2's principle, that a status saying the task finished
+means the next request is admitted, applies to every such writer.
+
+1. **Every slot writer waits only for a finished holder.** An administrative
+   request that takes the maintenance slot for writing, not only a start,
+   waits for the holder's release when it finds the slot held by a task whose
+   own receipt is already terminal on disk. The wait uses Amendment 2 decision
+   2's blocking task, its `terminal_release_wait_ms` bound and its waiter
+   limit. Past the bound, or with every waiter place taken, it returns the
+   request's existing retryable refusal.
+2. **Unchanged.** A writer that finds a non-terminal holder never waits, and
+   status reads take no lock.
+3. **Proof.** `a_runtime_acknowledgement_rejoins_the_ledger_without_lowering_readiness`
+   passes 20 of 20 module runs on four threads, and a daemon test sends
+   `AcknowledgePromotionReceiptLoss` immediately after an online backup
+   reports `Succeeded` and is admitted with no retry.
+
 ## Options considered
 
 1. **A blocking or timed read on the port pool:** rejected. It parks pool workers for a whole backup, and a timed wait only moves the failure.
