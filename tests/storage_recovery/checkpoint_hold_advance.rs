@@ -307,3 +307,50 @@ fn a_direct_write_drain_and_a_clean_close_carry_the_advance_and_an_idle_store_no
         "no hold receipt"
     );
 }
+
+// `ADR-0413` Amendment 2 decision 2 with `ADR-0380` decisions 5 and 8: while
+// the store's cutover flag is set, a drain that materializes the published
+// suffix carries no offered advance, so the hold row stays exactly as it was.
+// Once the flag is released the next carrying commit persists it, still
+// without a receipt.
+#[test]
+fn a_set_cutover_flag_carries_no_hold_advance() {
+    let path = TestDatabasePath::new("hold-advance-cutover-flag");
+    let (registered, registered_bytes, baseline) = prepare(&path.0);
+    let ports = open_operational_completed_fixture(RedbStore::open(&path.0).expect("open"));
+
+    seal(&ports, 2).wait().expect("journal a command");
+    let journaled = history(&ports);
+    offer(&ports, journaled);
+    ports.shared_ports().seal_for_cutover_proposal();
+    ports
+        .shared_ports()
+        .flush_journal_checkpoint_for_online_cutover()
+        .expect("the cutover's own drain");
+    assert_eq!(
+        persisted(&ports),
+        registered,
+        "a drain under the cutover flag carries none"
+    );
+    assert_eq!(hold_receipts_after(&ports, baseline), 0, "no hold receipt");
+    ports.shared_ports().release_cutover_seal();
+    drop(ports);
+    // The flag's drain left the row's exact bytes; the reopen took no offer
+    // with it.
+    assert_eq!(hold_bytes(&path.0), registered_bytes);
+
+    let ports = open_operational_completed_fixture(RedbStore::open(&path.0).expect("reopen"));
+    seal(&ports, 3).wait().expect("journal a command");
+    let later = history(&ports);
+    offer(&ports, later);
+    ports
+        .shared_ports()
+        .flush_journal_checkpoint_for_online_cutover()
+        .expect("drain after the flag");
+    assert_eq!(
+        persisted(&ports),
+        later.tail(),
+        "carried once the flag is released"
+    );
+    assert_eq!(hold_receipts_after(&ports, baseline), 0, "no hold receipt");
+}

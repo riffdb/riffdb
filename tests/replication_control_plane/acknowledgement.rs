@@ -195,27 +195,33 @@ async fn sixty_four_acknowledgements_travel_on_one_stream_and_the_tail_rests() {
 
     // At rest: the follower reopens at its acknowledged position and stays
     // connected. A tail reader on the primary observes the live tail. Once it
-    // has seen the hold receipt recording the follower's acknowledgement of a
-    // probe, the tail is sampled twice, a rest window apart, and must not move.
+    // has seen the probe's application frame, which the follower
+    // acknowledged before the probe was released, the tail is sampled twice,
+    // a rest window apart, and must not move: an acknowledgement appends no
+    // receipt (ADR-0413 Amendment 2).
     let history = primary_history(&fixture);
     let mut primary = fixture.start("primary", None);
     let mut follower = fixture.start("follower", Some("follower"));
-    let (seen, mut hold_seen) = observe_tail(&fixture, &replication, history).await;
+    let (seen, mut application_seen, holds) = observe_tail(&fixture, &replication, history).await;
     await_quorum_acknowledged_probe(&fixture, &application, 0x5c, deadline).await;
-    let first = tokio::time::timeout(GROUP_TIMEOUT, async {
-        loop {
-            hold_seen.changed().await.unwrap();
-            if let Some(sequence) = *hold_seen.borrow_and_update() {
-                return sequence;
-            }
+    tokio::time::timeout(GROUP_TIMEOUT, async {
+        while application_seen.borrow_and_update().is_none() {
+            application_seen.changed().await.unwrap();
         }
     })
     .await
-    .expect("the follower's acknowledgement is recorded as a hold receipt");
-    // The rest window is what is observed, not a synchronization.
+    .expect("the probe's frame reaches the tail reader");
+    // The rest windows are what is observed, not a synchronization.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let first = seen.load(std::sync::atomic::Ordering::SeqCst);
     tokio::time::sleep(Duration::from_secs(2)).await;
     let second = seen.load(std::sync::atomic::Ordering::SeqCst);
     assert_eq!(first, second, "the tail moved at rest");
+    assert_eq!(
+        holds.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "an acknowledgement appends no hold receipt"
+    );
     stop(&mut follower);
     stop(&mut primary);
 }
@@ -231,9 +237,9 @@ fn primary_history(fixture: &support::Fixture) -> riffdb_storage_api::ChangelogH
 }
 
 /// Tails the running primary from `history`'s tail with the replication
-/// credential. Returns the last sequence seen and, once a frame of pure
-/// hold receipts ends the tail after an application frontier advance, that
-/// frame's sequence (`None` while any other frame ends it).
+/// credential. Returns the last sequence seen, the sequence of the last
+/// frame that advanced the application frontier (`None` before one), and
+/// the count of `ReplicationSourceHold` receipts seen.
 async fn observe_tail(
     fixture: &support::Fixture,
     token: &str,
@@ -241,6 +247,7 @@ async fn observe_tail(
 ) -> (
     std::sync::Arc<std::sync::atomic::AtomicU64>,
     tokio::sync::watch::Receiver<Option<u64>>,
+    std::sync::Arc<std::sync::atomic::AtomicU64>,
 ) {
     use riffdb_storage_api::{ChangelogAttributionV3, ChangelogFrameV3};
     let frontier = |value: Option<u64>| {
@@ -284,11 +291,12 @@ async fn observe_tail(
         .unwrap()
         .into_inner();
     let seen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(after.sequence().get()));
-    let (hold, hold_seen) = tokio::sync::watch::channel(None);
+    let (advanced, application_seen) = tokio::sync::watch::channel(None);
     let recorded = std::sync::Arc::clone(&seen);
+    let holds = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let hold_receipts = std::sync::Arc::clone(&holds);
     tokio::spawn(async move {
-        let mut application = after.frontier().application().map(|v| v.get());
-        let mut advanced = false;
+        let application = after.frontier().application().map(|v| v.get());
         while let Ok(Some(message)) = stream.message().await {
             let Some(v1::stream_changelog_response::Item::Frame(bytes)) = message.item else {
                 break;
@@ -296,22 +304,21 @@ async fn observe_tail(
             let frame = ChangelogFrameV3::decode(&bytes).unwrap();
             let last = frame.receipts().last().unwrap().binding();
             recorded.store(last.sequence.get(), std::sync::atomic::Ordering::SeqCst);
-            let covered = last.covered_frontier.application().map(|v| v.get());
-            advanced |= covered != application;
-            application = covered;
-            if advanced
-                && frame
-                    .receipts()
-                    .iter()
-                    .all(|r| r.attribution() == ChangelogAttributionV3::ReplicationSourceHold)
-            {
-                hold.send_replace(Some(last.sequence.get()));
-            } else {
-                hold.send_replace(None);
+            let hold = frame
+                .receipts()
+                .iter()
+                .filter(|r| r.attribution() == ChangelogAttributionV3::ReplicationSourceHold)
+                .count();
+            hold_receipts.fetch_add(
+                u64::try_from(hold).unwrap(),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            if last.covered_frontier.application().map(|v| v.get()) != application {
+                advanced.send_replace(Some(last.sequence.get()));
             }
         }
     });
-    (seen, hold_seen)
+    (seen, application_seen, holds)
 }
 
 /// ADR-0413 decision 1 at the boundary: when the only receipts after the last
