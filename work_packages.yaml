@@ -43491,6 +43491,7 @@ work_packages:
   - crates/riffdb-server/src/cutover_quorum.rs
   - crates/riffdb-server/src/cutover_quorum_tests.rs
   - crates/riffdb-service/src/replication.rs
+  - crates/riffdb-storage-api/src/composite_view.rs
   - crates/riffdb-storage-redb/src/changelog_v3_retained_validation.rs
   - crates/riffdb-storage-redb/src/changelog_follower_acknowledgement.rs
   - crates/riffdb-storage-redb/src/changelog_source_control_transaction.rs
