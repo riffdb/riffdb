@@ -124,6 +124,48 @@ fn readiness_needs_the_threshold_inside_the_lag_bound_and_is_renewed_by_each_ope
     assert!(!unknown.ready(operation(), head, 4, now, &any));
 }
 
+// req: MIG-023
+#[test]
+fn an_acknowledgement_on_the_open_stream_renews_the_latest_report_only() {
+    let quorum = table(1, any_registered(1));
+    let now = Instant::now();
+    let later = now + Duration::from_secs(50);
+    let expired = now + Duration::from_secs(61);
+    let any = |_: ChangelogHistoryPointV3| true;
+    let bound = READINESS_LAG_BOUND_SEQUENCES;
+    let head = point(bound + 2_000, 7);
+    // No report: an acknowledgement records nothing.
+    quorum.renew([1; 16], 4, point(bound + 1_999, 1), now);
+    assert!(!quorum.ready(operation(), head, 4, now, &any));
+    // An open reports ready, lagging beyond the bound.
+    quorum.record([1; 16], 4, point(1_000, 1), ready(), now);
+    assert!(!quorum.ready(operation(), head, 4, now, &any), "lagging");
+    // An acknowledgement under another epoch, or of an older point, does not
+    // move the report.
+    quorum.renew([1; 16], 5, point(bound + 1_999, 1), later);
+    quorum.renew([1; 16], 4, point(999, 1), later);
+    assert!(!quorum.ready(operation(), head, 4, now, &any));
+    assert!(
+        !quorum.ready(operation(), head, 4, expired, &any),
+        "not renewed"
+    );
+    // One on the stream advances the position and renews the lifetime, and
+    // keeps the open's readiness report.
+    quorum.renew([1; 16], 4, point(bound + 1_999, 1), later);
+    assert!(quorum.ready(operation(), head, 4, expired, &any));
+    // A later open without the report leaves readiness; acknowledgements do
+    // not restore it.
+    quorum.record(
+        [1; 16],
+        4,
+        point(bound + 1_999, 1),
+        CutoverStreamReportsV1::NONE,
+        later,
+    );
+    quorum.renew([1; 16], 4, point(bound + 2_000, 1), later);
+    assert!(!quorum.ready(operation(), head, 4, later, &any));
+}
+
 // req: MIG-023, REP-006, CQA-003
 #[test]
 fn held_needs_prepared_members_at_p_for_this_attempt_and_readiness_never_counts() {

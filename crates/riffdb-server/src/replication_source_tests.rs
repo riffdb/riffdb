@@ -352,6 +352,63 @@ async fn production_source_bootstrap_resumes_exact_pages_and_attaches_to_retaine
         assert_eq!(current_history(), at_open);
     }
     drop(stream);
+
+    // ADR-0380 decisions 5 and 8 on the open stream: while a cutover proposal
+    // is frozen an acknowledgement is admitted to no hold advance, is
+    // validated read-only against the stored hold, renews the hold's open
+    // report and commits nothing; a refused point is still refused.
+    let quorum = crate::cutover_quorum::CutoverQuorum::new(
+        crate::cutover_quorum::CutoverQuorumPolicy {
+            k: std::num::NonZeroU32::new(1).unwrap(),
+            quorum_ack_timeout: Duration::from_secs(5),
+            voters: None,
+        },
+        Duration::from_secs(60),
+        Box::new(crate::cutover_quorum::PendingControlPlaneCountingSets),
+    );
+    let freeze = quorum.begin_freeze();
+    let half = |request: ReplicationRequest| PublishedAcknowledgements {
+        jobs: source.bootstrap.clone(),
+        hold,
+        lineage: request_lineage(&request).unwrap(),
+        request,
+        publications: source.publications.clone(),
+        cutover_quorum: Some(Arc::clone(&quorum)),
+        permit: Arc::new(
+            Arc::new(tokio::sync::Semaphore::new(1))
+                .try_acquire_owned()
+                .unwrap(),
+        ),
+    };
+    let mut stale = open.clone();
+    stale.leadership_epoch += 1;
+    assert_eq!(
+        riffdb_service::ReplicationAcknowledgementSink::acknowledge(
+            &mut half(stale),
+            at_open.tail()
+        )
+        .await
+        .err(),
+        Some(ReplicationFailure::Source(
+            riffdb_errors::ReplicationStreamErrorV3::StaleEpoch
+        ))
+    );
+    riffdb_service::ReplicationAcknowledgementSink::acknowledge(
+        &mut half(open.clone()),
+        at_open.tail(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        current_history(),
+        at_open,
+        "a frozen acknowledgement commits nothing"
+    );
+    assert!(
+        quorum.admit_acknowledgement().is_none(),
+        "the freeze still admits no acknowledgement"
+    );
+    drop(freeze);
 }
 
 #[tokio::test]

@@ -362,9 +362,7 @@ impl CutoverQuorum {
             let Some(report) = members.get_mut(&hold) else {
                 return;
             };
-            if report.epoch != epoch
-                || acknowledged.sequence() < report.acknowledged.sequence()
-            {
+            if report.epoch != epoch || acknowledged.sequence() < report.acknowledged.sequence() {
                 return;
             }
             report.acknowledged = acknowledged;
