@@ -1445,8 +1445,9 @@ amend Stage B so the asynchronous tier precedes and does not require consensus.
 - `REP-002`: `riffdbd` MUST offer a follower mode that opens the same database
   format, runs unchanged startup validation including the validated-prefix
   checkpoint, and applies changelog frames through one applier that is the
-  follower's sole writer, one frame per storage transaction in strict sequence
-  order, advancing the applied frontier only after local durability. Every
+  follower's sole writer, one or more consecutive frames already received per
+  storage transaction, at most 32 frames within the byte and transition
+  ceilings of one frame, in strict sequence order, advancing the applied frontier only after local durability. Every
   command, administration, migration, maintenance, and export surface on a
   follower MUST return one typed follower-mode refusal and MUST NOT mutate
   authoritative state.

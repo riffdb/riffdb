@@ -1,11 +1,11 @@
 ---
 adr: "0415"
 title: Followers Make Received Frames Durable In One Transaction Per Batch
-status: proposed
+status: accepted
 tier: guarantee
 date: 2026-11-30
-accepted: null
-acceptance: null
+accepted: 2026-11-30
+acceptance: 'maintainer, in session, 2026-11-30: exact text accepted as it stands at 4f874e439'
 requires: [ADR-0413, ADR-0387, ADR-0337]
 amends:
   - SPEC REP-002, by letting one follower storage transaction apply a bounded run of consecutive received frames (decision 5).

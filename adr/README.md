@@ -447,7 +447,7 @@ record with no front matter.
 | [0412](0412-causal-vector-reads-wait-for-the-token-not-the-head.md) | Causal Vector Reads Wait for the Token, Not the Head | Accepted | guarantee |
 | [0413](0413-followers-acknowledge-every-durable-frame-on-the-open-stream.md) | Followers Acknowledge Every Durable Frame On The Open Stream | Accepted | guarantee |
 | [0414](0414-joining-a-node-to-a-control-plane-cluster.md) | Joining A Node To A Control-Plane Cluster | Accepted | guarantee |
-| [0415](0415-followers-make-received-frames-durable-in-one-transaction-per-batch.md) | Followers Make Received Frames Durable In One Transaction Per Batch | Proposed | guarantee |
+| [0415](0415-followers-make-received-frames-durable-in-one-transaction-per-batch.md) | Followers Make Received Frames Durable In One Transaction Per Batch | Accepted | guarantee |
 <!-- adr-index:end -->
 
 The human architecture review on 2026-07-12 approved the direction represented
