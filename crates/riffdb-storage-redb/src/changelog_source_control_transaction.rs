@@ -189,6 +189,12 @@ impl Barrier {
         }
         let epoch = shared.source_continuation_epoch.load(Ordering::Acquire);
         if !walk.is_complete() || !walk.qualifies(epoch) {
+            #[cfg(feature = "test-fixtures")]
+            qualification_evidence::mark(if walk.is_complete() {
+                qualification_evidence::Branch::Epoch
+            } else {
+                qualification_evidence::Branch::Incomplete
+            });
             return Ok(AdmissionAttempt::Yielded(
                 AdmissionYield::ChangedQualification,
             ));
@@ -200,11 +206,23 @@ impl Barrier {
         walk.release_completed_pin();
         let root = shared.capture_checkpoint_root()?;
         if walk.is_complete() && !walk.continue_on((root).clone(), epoch)? {
+            #[cfg(feature = "test-fixtures")]
+            qualification_evidence::mark(if walk.qualifies(epoch) {
+                qualification_evidence::Branch::Continuation
+            } else {
+                qualification_evidence::Branch::Epoch
+            });
             return Ok(AdmissionAttempt::Yielded(
                 AdmissionYield::ChangedQualification,
             ));
         }
         if !walk.qualifies(epoch) || walk.root_identity() != root.identity() {
+            #[cfg(feature = "test-fixtures")]
+            qualification_evidence::mark(if walk.qualifies(epoch) {
+                qualification_evidence::Branch::Root
+            } else {
+                qualification_evidence::Branch::Epoch
+            });
             return Ok(AdmissionAttempt::Yielded(
                 AdmissionYield::ChangedQualification,
             ));
@@ -213,8 +231,12 @@ impl Barrier {
             return Ok(AdmissionAttempt::Yielded(AdmissionYield::CatchupPageBound));
         }
         Self::finish_validated(shared, lease, root, walk.proof()?).map(|barrier| {
-            barrier.map_or(
-                AdmissionAttempt::Yielded(AdmissionYield::ChangedQualification),
+            barrier.map_or_else(
+                || {
+                    #[cfg(feature = "test-fixtures")]
+                    qualification_evidence::mark(qualification_evidence::Branch::Finish);
+                    AdmissionAttempt::Yielded(AdmissionYield::ChangedQualification)
+                },
                 AdmissionAttempt::Admitted,
             )
         })
@@ -715,6 +737,116 @@ impl Drop for ControlWrite {
                 shared.fence_writes();
             }
         }
+    }
+}
+
+/// Test-only evidence for `ADR-0416` decision 5: why a prepared follower
+/// acknowledgement's submission yielded `ChangedQualification`, by closed
+/// cause. A daemon built with test fixtures and run with
+/// `RIFFDB_TEST_QUALIFICATION_YIELDS=<file>` rewrites that file with the
+/// totals after each yield; nothing else reads it.
+#[cfg(feature = "test-fixtures")]
+pub(crate) mod qualification_evidence {
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// The admission branch that yielded, on this thread.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(crate) enum Branch {
+        /// The validation walk was not complete.
+        Incomplete,
+        /// The qualification epoch moved since the walk was bound.
+        Epoch,
+        /// The walk could not continue onto the current root.
+        Continuation,
+        /// The walk's root is not the captured root.
+        Root,
+        /// The validated barrier could not be finished.
+        Finish,
+    }
+
+    /// The closed causes the totals are kept by.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(crate) enum Cause {
+        WalkIncomplete,
+        EpochMovedWithHistoryReclaimed,
+        EpochMovedWithoutReclamation,
+        OwnReclamationNotRebased,
+        HistoryReplaced,
+        ContinuationRefusedOther,
+        RootChanged,
+        FinishUnvalidated,
+        WalkRetiredBeforeSubmission,
+    }
+
+    const CAUSES: [Cause; 9] = [
+        Cause::WalkIncomplete,
+        Cause::EpochMovedWithHistoryReclaimed,
+        Cause::EpochMovedWithoutReclamation,
+        Cause::OwnReclamationNotRebased,
+        Cause::HistoryReplaced,
+        Cause::ContinuationRefusedOther,
+        Cause::RootChanged,
+        Cause::FinishUnvalidated,
+        Cause::WalkRetiredBeforeSubmission,
+    ];
+
+    static TOTALS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+    thread_local! {
+        static LAST: Cell<Option<Branch>> = const { Cell::new(None) };
+    }
+
+    pub(crate) fn mark(branch: Branch) {
+        LAST.with(|last| last.set(Some(branch)));
+    }
+
+    /// Classifies the yield this thread last marked against the walk's
+    /// history and the current checkpoint history.
+    pub(crate) fn acknowledgement_yielded(
+        walk: Option<riffdb_storage_api::ChangelogHistoryStateV3>,
+        current: Option<riffdb_storage_api::ChangelogHistoryStateV3>,
+    ) {
+        let Some(branch) = LAST.with(Cell::take) else {
+            return;
+        };
+        let reclaimed = match (walk, current) {
+            (Some(walk), Some(current)) => {
+                current.minimum_resume().sequence() > walk.minimum_resume().sequence()
+            }
+            _ => false,
+        };
+        let replaced = match (walk, current) {
+            (Some(walk), Some(current)) => {
+                current.lineage() != walk.lineage() || current.anchor() != walk.anchor()
+            }
+            _ => false,
+        };
+        record(match branch {
+            Branch::Incomplete => Cause::WalkIncomplete,
+            Branch::Epoch if reclaimed => Cause::EpochMovedWithHistoryReclaimed,
+            Branch::Epoch => Cause::EpochMovedWithoutReclamation,
+            Branch::Continuation if replaced => Cause::HistoryReplaced,
+            Branch::Continuation if reclaimed => Cause::OwnReclamationNotRebased,
+            Branch::Continuation => Cause::ContinuationRefusedOther,
+            Branch::Root => Cause::RootChanged,
+            Branch::Finish => Cause::FinishUnvalidated,
+        });
+    }
+
+    pub(crate) fn record(cause: Cause) {
+        let Some(index) = CAUSES.iter().position(|known| *known == cause) else {
+            return;
+        };
+        TOTALS[index].fetch_add(1, Ordering::Relaxed);
+        let Some(path) = std::env::var_os("RIFFDB_TEST_QUALIFICATION_YIELDS") else {
+            return;
+        };
+        let mut lines = String::new();
+        for (cause, total) in CAUSES.iter().zip(&TOTALS) {
+            lines.push_str(&format!("{cause:?}\t{}\n", total.load(Ordering::Relaxed)));
+        }
+        let _ = std::fs::write(path, lines);
     }
 }
 

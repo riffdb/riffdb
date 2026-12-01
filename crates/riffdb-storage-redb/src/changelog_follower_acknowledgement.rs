@@ -160,6 +160,10 @@ impl ReplicationSourceControl {
             return Ok(false);
         }
         let Some(walk) = self.online_validation.as_mut() else {
+            #[cfg(feature = "test-fixtures")]
+            transaction::qualification_evidence::record(
+                transaction::qualification_evidence::Cause::WalkRetiredBeforeSubmission,
+            );
             return Ok(false);
         };
         walk.clear_step_rows();
@@ -171,6 +175,17 @@ impl ReplicationSourceControl {
                 // ticket. It can never become a successful later retry.
                 self.verify_follower_acknowledgement_admission()?;
                 if reason == AdmissionYield::ChangedQualification {
+                    #[cfg(feature = "test-fixtures")]
+                    transaction::qualification_evidence::acknowledgement_yielded(
+                        self.online_validation
+                            .as_ref()
+                            .map(|walk| walk.walk_history()),
+                        self.shared.capture_checkpoint_root().ok().and_then(|root| {
+                            crate::changelog_v3_roots::read_checkpoint_roots(&root)
+                                .ok()
+                                .flatten()
+                        }),
+                    );
                     self.retire_online_validation();
                 }
                 return Ok(false);

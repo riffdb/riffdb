@@ -193,6 +193,12 @@ impl RetainedHistoryValidation {
         self.independent_sequence
     }
 
+    /// The history the walk validated, for test-only yield evidence.
+    #[cfg(feature = "test-fixtures")]
+    pub(crate) fn walk_history(&self) -> ChangelogHistoryStateV3 {
+        self.history
+    }
+
     pub(crate) fn bind_qualification(&mut self, epoch: u64) {
         self.qualification = (epoch != u64::MAX).then_some(epoch);
     }
