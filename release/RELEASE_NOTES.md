@@ -549,6 +549,17 @@ are not part of the `v0.2.5` artifacts.
   the error body is the check operation with its `phase` and `failure`.
   Previously they exited `0` and reported the refused check as a successful
   result, though nothing was applied. See `docs/contracts/MIGRATIONS.md`.
+- **A unified deploy never treats an unloadable locked migration as absent.**
+  `riffdb application deploy --migrate` and `riffdb push --migrate` skip the
+  migration step only when the lock names no migration. When the lock names
+  more than one migration into the contract, they now exit `2` with `ok:
+  false`, `code: deploy_migration_ambiguous` and `recovery_action:
+  apply_exact_migration`; when the one locked migration cannot be loaded, with
+  `code: deploy_migration_unloadable` and `recovery_action:
+  check_and_rewrite_lock`. Nothing is deployed in either case. Previously a
+  load failure was read as "no migration" and the deploy went on to submit the
+  contract without migrating, which the server then refused as
+  `locked_contract_requires_migration`. See `docs/contracts/MIGRATIONS.md`.
 
 ## Product Binaries
 

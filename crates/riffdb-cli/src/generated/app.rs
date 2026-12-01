@@ -267,6 +267,15 @@ struct ApplicationRoleIdentityError<'a> {
     recovery_action: &'static str,
 }
 
+/// A unified `--migrate` deployment refused before any remote mutation
+/// because its locked migration cannot be loaded or selected.
+#[derive(Serialize)]
+struct DeployMigrationRefusal {
+    code: &'static str,
+    message: &'static str,
+    recovery_action: &'static str,
+}
+
 struct PreparedRoleBinding {
     role: CompiledApplicationRole,
     bound_grant: Option<CapabilityGrantV1>,
@@ -3201,16 +3210,47 @@ async fn application_command(
             );
         }
     } else if migrate {
-        let submission_opt = match project_artifacts {
-            Some(selected) => {
-                load_locked_project_migration_submission(Path::new(&source), selected, None).ok()
+        // Only a lock that names no migration means "nothing to migrate". A
+        // locked migration that cannot be loaded or selected refuses the
+        // deployment before any remote mutation; it is never treated as absent.
+        let submission_opt = match locked.lock().migrations().len() {
+            0 => None,
+            1 => {
+                let loaded = match project_artifacts {
+                    Some(selected) => {
+                        load_locked_project_migration_submission(Path::new(&source), selected, None)
+                    }
+                    None => load_locked_migration_submission(
+                        Path::new(&source),
+                        Some(Path::new(&lock)),
+                        None,
+                    ),
+                };
+                match loaded {
+                    Ok(submission) => Some(submission),
+                    Err(error) => {
+                        emit_scaffold_failure(
+                            "riffdb application deploy --migrate failed",
+                            &error,
+                            Some(config.output),
+                        );
+                        let detail = DeployMigrationRefusal {
+                            code: "deploy_migration_unloadable",
+                            message: "the locked migration could not be loaded and nothing was deployed; run `riffdb application check`, then review and write the lock",
+                            recovery_action: "check_and_rewrite_lock",
+                        };
+                        return local_error_with(identity, &detail, detail.code, detail.message, 2);
+                    }
+                }
             }
-            None => load_locked_migration_submission(
-                Path::new(&source),
-                Some(Path::new(&lock)),
-                None,
-            )
-            .ok(),
+            _ => {
+                let detail = DeployMigrationRefusal {
+                    code: "deploy_migration_ambiguous",
+                    message: "the lock names more than one migration into this contract and nothing was deployed; apply the one whose parent is active with `riffdb migration apply --confirm-apply <migration_hash>`, then deploy without --migrate",
+                    recovery_action: "apply_exact_migration",
+                };
+                return local_error_with(identity, &detail, detail.code, detail.message, 2);
+            }
         };
         if let Some(submission) = submission_opt {
             match execute_inline_deploy_migration(

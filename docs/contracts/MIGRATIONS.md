@@ -627,6 +627,21 @@ and `failure: invalid_predecessor`. A standalone `riffdb migration check` still
 reports the refused check as its successful result, with `phase:
 failed_closed` and the same `failure` field.
 
+`riffdb push --migrate` and `riffdb application deploy --migrate` skip the
+migration step only when the lock names no migration. They never read a
+locked migration they cannot use as "nothing to migrate": they deploy nothing,
+exit `2`, and report `ok: false` with a typed `code` and `recovery_action`.
+
+| `code` | Cause | `recovery_action` |
+| --- | --- | --- |
+| `deploy_migration_ambiguous` | The lock names more than one migration into the contract (for example from v1 and from v2). | `apply_exact_migration`: run `riffdb migration apply --confirm-apply <migration_hash>` for the migration whose parent is active, then deploy without `--migrate`. |
+| `deploy_migration_unloadable` | The one locked migration, its parent bundle, or the candidate bundle cannot be read or no longer matches the lock. | `check_and_rewrite_lock`: run `riffdb application check`, then review and write the lock. |
+
+For `riffdb application deploy`, a locked artifact that is already corrupt or
+missing when the command starts fails the earlier exact-lock check instead, as
+`application_lock_inexact`, and is likewise refused before anything is
+deployed.
+
 `pause` and `abort` first stop the background migration worker and wait up to
 10 seconds for it. If the worker is in a step it cannot interrupt for that
 long, the call returns `STORAGE_UNAVAILABLE` and the receipt is unchanged; the

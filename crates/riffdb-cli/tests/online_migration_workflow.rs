@@ -1724,24 +1724,244 @@ async fn unified_deploy_migrates_a_database_holding_aggregate_child_rows() -> Te
     Ok(())
 }
 
+/// `application deploy --migrate` and `push --migrate` must never treat a
+/// locked migration they cannot load as "no migration". Here the lock names
+/// two direct-parent migrations into v3 (from v1 and from v2), which the
+/// unified commands cannot select between, and in a second case a locked
+/// migration artifact is corrupt. Each must exit non-zero with `ok: false`, a
+/// typed code and a recovery action, and must leave the active contract at v2.
+// req: MIG-024
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unified_deploy_and_push_refuse_an_unloadable_locked_migration() -> TestResult<()> {
+    let v2 = DESK_V1_CONTRACT
+        .replace("version 1", "version 2")
+        .replace("    commands (Append)\n", "    commands (Append, Touch)\n");
+    let v3 = v2
+        .replace("version 2", "version 3")
+        .replace(
+            "    field length: u64\n",
+            "    field length: u64\n    field revision: u64\n",
+        )
+        .replace(
+            "    set log.length = 1\n",
+            "    set log.length = 1\n    set log.revision = 0\n",
+        )
+        .replace(
+            "    set log.length = 0\n",
+            "    set log.length = 0\n    set log.revision = 0\n",
+        );
+    assert!(v3.contains("field revision: u64"), "fixture rewrite");
+    let v1_to_v2 = "migration ChildDesk from 1 to 2 {\n  acknowledge role DeskAgent\n}\n";
+    let v1_to_v3 = "migration ChildDesk from 1 to 3 {\n  acknowledge role DeskAgent\n  transform DeskLog { set revision = old.length }\n}\n";
+    let v2_to_v3 =
+        "migration ChildDesk from 2 to 3 {\n  transform DeskLog { set revision = old.length }\n}\n";
+
+    let work = tempfile::Builder::new()
+        .prefix("riffdb-online-mig-unloadable-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let bins = WorkspaceBinaries::resolve(work.path())?;
+    let server_port = reserve_loopback_port()?;
+    let certs = TlsMaterial::copy_from_fixtures(work.path())?;
+    let server_config = write_multi_db_server_config(work.path(), server_port, &certs)?;
+    let mut server = DaemonProcess::spawn(&bins.riffdbd, &server_config)?;
+    server.wait_ready()?;
+
+    let endpoint = format!("https://127.0.0.1:{server_port}");
+    let op_cred = work.path().join("operator-default.credential");
+    bootstrap_operator_with_migration(
+        &bins.riffdb,
+        work.path(),
+        &endpoint,
+        &certs.ca_pem,
+        "default",
+        DESK_LINEAGE,
+        &op_cred,
+    )?;
+    let app_dir = work.path().join("app");
+    for dir in ["riffdb/migrations", "riffdb/parents", "generated"] {
+        fs::create_dir_all(app_dir.join(dir))?;
+    }
+    write_project_toml(&app_dir, server_port, &op_cred, &certs.ca_pem)?;
+    stage_desk_app_version(&app_dir, 1, DESK_V1_CONTRACT, None)?;
+    let app_cred = work.path().join("app.credential");
+    let push = run_cli_json(
+        &bins.riffdb,
+        &app_dir,
+        &[
+            "push",
+            "--provision-role",
+            APP_ROLE,
+            "--credential-output",
+            path_str(&app_cred)?,
+        ],
+    )?;
+    assert_eq!(push["ok"], true, "{push}");
+
+    let connection = [
+        "--output",
+        "json",
+        "--endpoint",
+        &endpoint,
+        "--tls-trust-root",
+        path_str(&certs.ca_pem)?,
+        "--tls-server-name",
+        "127.0.0.1",
+        "--database",
+        "default",
+        "--credential-file",
+        path_str(&op_cred)?,
+    ];
+    let role_flags = [
+        "--provision-role",
+        APP_ROLE,
+        "--replace-role-credential",
+        "--credential-output",
+        path_str(&app_cred)?,
+    ];
+    let deploy = [
+        &connection[..],
+        &["application", "deploy", "--migrate"],
+        &role_flags,
+    ]
+    .concat();
+    let push = [&connection[..], &["push", "--migrate"], &role_flags].concat();
+    let health = [&connection[..], &["server", "health"]].concat();
+
+    stage_desk_app_version(&app_dir, 2, &v2, Some(("0001_v2", v1_to_v2)))?;
+    let lock = run_admin_cli_json(
+        &bins.riffdb,
+        &app_dir,
+        &endpoint,
+        &certs.ca_pem,
+        &op_cred,
+        &["application", "lock", "--write"],
+    )?;
+    assert_eq!(lock["ok"], true, "{lock}");
+    let deploy_v2 = run_cli_json(&bins.riffdb, &app_dir, &deploy)?;
+    assert_eq!(deploy_v2["ok"], true, "{deploy_v2}");
+    assert_eq!(deploy_v2["result"]["contract_version"], "2", "{deploy_v2}");
+
+    fs::copy(
+        app_dir.join("generated/riffdb.contract.bundle"),
+        app_dir.join("riffdb/parents/v2.contract.bundle"),
+    )?;
+    stage_desk_app_with_migrations(
+        &app_dir,
+        3,
+        &v3,
+        &[
+            ("0001_v3", v1_to_v3, "riffdb/parents/v1.contract.bundle"),
+            ("0002_v3", v2_to_v3, "riffdb/parents/v2.contract.bundle"),
+        ],
+    )?;
+    let lock = run_admin_cli_json(
+        &bins.riffdb,
+        &app_dir,
+        &endpoint,
+        &certs.ca_pem,
+        &op_cred,
+        &["application", "lock", "--write"],
+    )?;
+    assert_eq!(lock["ok"], true, "{lock}");
+
+    let assert_refused = |args: &[&str], code: &str| -> TestResult<()> {
+        let out = run_cli(&bins.riffdb, &app_dir, args)?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "{args:?} must exit non-zero for an unloadable locked migration: {stdout} {stderr}"
+        );
+        let body: Value = serde_json::from_slice(&out.stdout)
+            .map_err(|error| err(format!("{args:?}: {error}: {stdout} {stderr}")))?;
+        assert_eq!(body["ok"], false, "{args:?}: {body}");
+        assert_eq!(body["error"]["code"], code, "{args:?}: {body}");
+        assert!(
+            body["error"]["recovery_action"]
+                .as_str()
+                .is_some_and(|action| !action.is_empty()),
+            "{args:?} names a recovery action: {body}"
+        );
+        let active = run_cli_json(&bins.riffdb, &app_dir, &health)?;
+        assert_eq!(
+            active["result"]["active_contract_version"], "2",
+            "{args:?} must deploy nothing: {active}"
+        );
+        Ok(())
+    };
+    for args in [&deploy, &push] {
+        assert_refused(args, "deploy_migration_ambiguous")?;
+    }
+
+    // A locked migration artifact that no longer matches the lock is refused
+    // before anything is deployed.
+    let corrupt = app_dir.join("generated/migrations/2-to-3.riffdb.migration.bundle");
+    let mut bytes = fs::read(&corrupt)?;
+    let last = bytes
+        .last_mut()
+        .ok_or_else(|| err("empty migration bundle"))?;
+    *last ^= 0xff;
+    fs::write(&corrupt, &bytes)?;
+    let out = run_cli(&bins.riffdb, &app_dir, &deploy)?;
+    assert!(
+        !out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let body: Value = serde_json::from_slice(&out.stdout)?;
+    let diagnostic = &body["diagnostics"][0];
+    assert_eq!(diagnostic["code"], "RDB-AL008", "{body}");
+    assert_eq!(diagnostic["cause"], "identity_drift", "{body}");
+    assert!(
+        diagnostic["fixes"]
+            .as_array()
+            .is_some_and(|fixes| !fixes.is_empty()),
+        "the refusal names a remedy: {body}"
+    );
+    let active = run_cli_json(&bins.riffdb, &app_dir, &health)?;
+    assert_eq!(active["result"]["active_contract_version"], "2", "{active}");
+
+    server.stop()?;
+    Ok(())
+}
+
 fn stage_desk_app_version(
     app_dir: &Path,
     version: u64,
     contract_src: &str,
     migration: Option<(&str, &str)>,
 ) -> TestResult<()> {
-    let migrations_json = if let Some((mig_name, mig_src)) = migration {
-        let prev_bundle_rel = format!("riffdb/parents/v{}.contract.bundle", version - 1);
-        fs::copy(
-            app_dir.join("generated/riffdb.contract.bundle"),
-            app_dir.join(&prev_bundle_rel),
-        )?;
+    match migration {
+        Some((mig_name, mig_src)) => {
+            let prev_bundle_rel = format!("riffdb/parents/v{}.contract.bundle", version - 1);
+            fs::copy(
+                app_dir.join("generated/riffdb.contract.bundle"),
+                app_dir.join(&prev_bundle_rel),
+            )?;
+            stage_desk_app_with_migrations(
+                app_dir,
+                version,
+                contract_src,
+                &[(mig_name, mig_src, &prev_bundle_rel)],
+            )
+        }
+        None => stage_desk_app_with_migrations(app_dir, version, contract_src, &[]),
+    }
+}
+
+fn stage_desk_app_with_migrations(
+    app_dir: &Path,
+    version: u64,
+    contract_src: &str,
+    migrations: &[(&str, &str, &str)],
+) -> TestResult<()> {
+    let mut migrations_json = Vec::with_capacity(migrations.len());
+    for (mig_name, mig_src, parent_rel) in migrations {
         let mig_rel = format!("riffdb/migrations/{mig_name}.riffm");
         fs::write(app_dir.join(&mig_rel), mig_src)?;
-        vec![json!({ "source": mig_rel, "parent_bundle": prev_bundle_rel })]
-    } else {
-        Vec::new()
-    };
+        migrations_json.push(json!({ "source": mig_rel, "parent_bundle": parent_rel }));
+    }
     fs::write(app_dir.join("riffdb/contract.riff"), contract_src)?;
     fs::create_dir_all(app_dir.join("riffdb/queries"))?;
     fs::write(
