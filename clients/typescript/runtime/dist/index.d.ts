@@ -1,7 +1,10 @@
 import { DriverApplicationTransport, DriverApplicationError, type DriverApplicationTransportOptions, type DriverBatchResult, type DriverConnectFromEnvOptions, type DriverCompactQueryResult, type DriverInvokeOptions, type DriverPackedQueryResult, type DriverOperation, type DriverResult, type DriverValue, type ResolvedDriverApplicationIdentity } from "./driver.js";
 export type ApplicationValueSchema = {
-    readonly kind: "bool" | "i64" | "u64" | "string" | "uuid" | "bytes" | "date" | "timestamp" | "cursor" | "limit";
+    readonly kind: "bool" | "i64" | "u64" | "string" | "uuid" | "bytes" | "date" | "timestamp" | "cursor";
     readonly maximumBytes?: number;
+} | {
+    readonly kind: "limit";
+    readonly maximum?: number;
 } | {
     readonly kind: "vector";
     readonly dimension: number;

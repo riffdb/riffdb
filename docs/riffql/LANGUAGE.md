@@ -178,7 +178,8 @@ query OpenTickets(
 above 65,534, optional or set wrappers, and defaults outside 1..=`MAX` are
 compile-time errors. At runtime, an omitted parameter uses its compiled default;
 otherwise zero, a wrong type, or a value above `MAX` is rejected before any
-provider or storage work.
+provider or storage work. Generated clients accept every value in 1..=`MAX`
+(1 through 65,534 for a bare `Limit`) and apply no smaller fixed bound.
 
 The compiler charges every binding at its declared `MAX`, never its default or
 submitted value. Charges remain cumulative when a query has several bindings.

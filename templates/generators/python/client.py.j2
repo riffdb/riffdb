@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as _replace_options
 {% if languages.python.sagas is defined %}from datetime import timedelta
 {% endif %}from decimal import Decimal
 from enum import StrEnum
@@ -165,10 +165,10 @@ class {{ outcome.name }}:
         if generated_cursor is not None:
             if options.cursor is not None:
                 raise ValueError("generated cursor conflicts with query options")
-            options = QueryOptions(cursor=generated_cursor, read_after_commit=options.read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, cursor=generated_cursor)
         encoded_parameters.pop({{ query.cursor.wire_name }}, None)
 {% endif %}        if options.read_after_commit is None and self._read_after_commit is not None:
-            options = QueryOptions(cursor=options.cursor, read_after_commit=self._read_after_commit, consistency=options.consistency)
+            options = _replace_options(options, read_after_commit=self._read_after_commit)
         raw = {{ client.await }}self._transport._execute_named_query(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             contract_bundle_hash=CONTRACT_BUNDLE_HASH, module_hash=QUERY_MODULE_HASH,
@@ -184,7 +184,7 @@ class {{ outcome.name }}:
 {% else %}        return raw._map_value(lambda value: decode_variant(outcomes, value))
 
 {% endif %}{% if query.has_after_commit %}    {% if client.async %}async {% endif %}def {{ query.method }}_after_commit(self, parameters: {{ query.name }}Params, commit_sequence: int, options: QueryOptions = QueryOptions()) -> TypedQueryResult[{{ query.name }}Result]:
-        return {{ client.await }}self.{{ query.method }}(parameters, QueryOptions(cursor=options.cursor, read_after_commit=commit_sequence, consistency=options.consistency))
+        return {{ client.await }}self.{{ query.method }}(parameters, _replace_options(options, read_after_commit=commit_sequence))
 
 {% endif %}{% if query.has_pages %}    {% if client.async %}async {% endif %}def {{ query.method }}_pages(self, parameters: {{ query.name }}Params, max_pages: int = 64, options: QueryOptions = QueryOptions()) -> list[TypedQueryResult[{{ query.name }}Result]]:
         if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1 or max_pages > 1024:
@@ -195,7 +195,7 @@ class {{ outcome.name }}:
         pages: list[TypedQueryResult[{{ query.name }}Result]] = []
         for _ in range(max_pages):
             page_parameters = {{ query.name }}Params({% for parameter in query.parameters %}{{ parameter.name }}={% if parameter.name == query.cursor.field %}None{% else %}parameters.{{ parameter.name }}{% endif %}{% if not loop.last %}, {% endif %}{% endfor %})
-            page = {{ client.await }}self.{{ query.method }}(page_parameters, QueryOptions(cursor=cursor, read_after_commit=options.read_after_commit, consistency=options.consistency))
+            page = {{ client.await }}self.{{ query.method }}(page_parameters, _replace_options(options, cursor=cursor))
             pages.append(page)
             if not page.next_cursor:
                 break
@@ -226,7 +226,7 @@ class {{ outcome.name }}:
                     raise ValueError("{{ query.method }}_all exceeded max_pages (1..=1024)")
                 pages_remaining -= 1
                 chunk_parameters = {{ query.name }}Params({% for parameter in query.parameters %}{{ parameter.name }}={% if parameter.name == query.set_chunking.param_field %}chunk{% elif query.cursor and parameter.name == query.cursor.field %}None{% else %}parameters.{{ parameter.name }}{% endif %}{% if not loop.last %}, {% endif %}{% endfor %})
-                page = {{ client.await }}self.{{ query.method }}(chunk_parameters, QueryOptions(cursor=chunk_cursor, read_after_commit=pinned_head, consistency=options.consistency))
+                page = {{ client.await }}self.{{ query.method }}(chunk_parameters, _replace_options(options, cursor=chunk_cursor, read_after_commit=pinned_head))
                 found = page.value
                 if not isinstance(found, {{ query.name }}Found):
                     raise ValueError("expected {{ query.name }} outcome found")

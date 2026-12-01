@@ -1358,7 +1358,7 @@ function encodeDriverValue(value, schema, budgetPath) {
             type: "vector",
             value: { component_bits: encodeVectorBits(value, schema.dimension) },
         };
-        case "limit": return { type: "u64", value: String(boundedInteger(value, 1, 500)) };
+        case "limit": return { type: "u64", value: String(boundedInteger(value, 1, limitMaximum(schema))) };
     }
 }
 function encodeDriverDecimal(value, schema) {
@@ -1592,7 +1592,7 @@ function decodeDriverValue(value, schema) {
             break;
         case "limit":
             if (value.type === "u64")
-                return boundedInteger(Number(value.value), 1, 500);
+                return boundedInteger(Number(value.value), 1, limitMaximum(schema));
             break;
     }
     throw new Error("RiffDB driver result does not match the generated schema");
@@ -1829,7 +1829,7 @@ function encodeValue(value, schema, budgetPath) {
         }
         case "vector": return { $vector: encodeVector(value, schema.dimension) };
         case "limit":
-            if (!Number.isInteger(value) || value < 1 || value > 500) {
+            if (!Number.isInteger(value) || value < 1 || value > limitMaximum(schema)) {
                 throw new Error("invalid limit input");
             }
             return value;
@@ -2140,6 +2140,13 @@ function expectArray(value) {
         throw new Error("invalid RiffDB collection");
     return value;
 }
+// A query page limit has the language's implicit minimum of one. `Limit<MAX>`
+// carries its declared inclusive maximum (1 through 65,534); a bare `Limit`
+// is bounded by the 65,534-row structural page-take ceiling.
+const MAX_QUERY_PAGE_TAKE = 65_534;
+function limitMaximum(schema) {
+    return schema.maximum === undefined ? MAX_QUERY_PAGE_TAKE : boundedInteger(schema.maximum, 1, MAX_QUERY_PAGE_TAKE);
+}
 function boundedInteger(value, minimum, maximum) {
     if (typeof value !== "number" || !Number.isInteger(value) || value < minimum || value > maximum) {
         throw new Error("invalid bounded integer");
@@ -2251,7 +2258,7 @@ function encodeCliReactiveValue(value, schema) {
             components: encodeVector(value, schema.dimension),
         };
         case "limit":
-            return { type: "u64", value: String(boundedInteger(value, 1, 500)) };
+            return { type: "u64", value: String(boundedInteger(value, 1, limitMaximum(schema))) };
         case "optional":
         case "list":
         case "record":

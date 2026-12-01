@@ -27,7 +27,8 @@ const SYMBOL = /^[A-Za-z][A-Za-z0-9_.-]{0,255}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 export type ApplicationValueSchema =
-  | { readonly kind: "bool" | "i64" | "u64" | "string" | "uuid" | "bytes" | "date" | "timestamp" | "cursor" | "limit"; readonly maximumBytes?: number }
+  | { readonly kind: "bool" | "i64" | "u64" | "string" | "uuid" | "bytes" | "date" | "timestamp" | "cursor"; readonly maximumBytes?: number }
+  | { readonly kind: "limit"; readonly maximum?: number }
   | { readonly kind: "vector"; readonly dimension: number }
   | { readonly kind: "decimal"; readonly precision?: number; readonly scale?: number }
   | { readonly kind: "money"; readonly precision?: number; readonly scale?: number; readonly currency?: string }
@@ -1925,7 +1926,7 @@ function encodeDriverValue(value: unknown, schema: ApplicationValueSchema, budge
       type: "vector",
       value: { component_bits: encodeVectorBits(value, schema.dimension) },
     };
-    case "limit": return { type: "u64", value: String(boundedInteger(value, 1, 500)) };
+    case "limit": return { type: "u64", value: String(boundedInteger(value, 1, limitMaximum(schema))) };
   }
 }
 
@@ -2112,7 +2113,7 @@ function decodeDriverValue(value: DriverValue, schema: ApplicationValueSchema): 
     case "decimal": if (value.type === "decimal") return decodeDriverDecimal(value.value, schema); break;
     case "money": if (value.type === "money" && value.value.currency === schema.currency) return attachMoneyToJson({ currency: value.value.currency, amount: decodeDriverDecimal(value.value.amount, schema) }); break;
     case "vector": if (value.type === "vector") return decodeVectorBits(value.value.component_bits, schema.dimension); break;
-    case "limit": if (value.type === "u64") return boundedInteger(Number(value.value), 1, 500); break;
+    case "limit": if (value.type === "u64") return boundedInteger(Number(value.value), 1, limitMaximum(schema)); break;
   }
   throw new Error("RiffDB driver result does not match the generated schema");
 }
@@ -2352,7 +2353,7 @@ function encodeValue(value: unknown, schema: ApplicationValueSchema, budgetPath?
     }
     case "vector": return { $vector: encodeVector(value, schema.dimension) };
     case "limit":
-      if (!Number.isInteger(value) || (value as number) < 1 || (value as number) > 500) {
+      if (!Number.isInteger(value) || (value as number) < 1 || (value as number) > limitMaximum(schema)) {
         throw new Error("invalid limit input");
       }
       return value;
@@ -2647,6 +2648,15 @@ function expectArray(value: unknown): ReadonlyArray<unknown> {
   return value;
 }
 
+// A query page limit has the language's implicit minimum of one. `Limit<MAX>`
+// carries its declared inclusive maximum (1 through 65,534); a bare `Limit`
+// is bounded by the 65,534-row structural page-take ceiling.
+const MAX_QUERY_PAGE_TAKE = 65_534;
+
+function limitMaximum(schema: { readonly maximum?: number }): number {
+  return schema.maximum === undefined ? MAX_QUERY_PAGE_TAKE : boundedInteger(schema.maximum, 1, MAX_QUERY_PAGE_TAKE);
+}
+
 function boundedInteger(value: unknown, minimum: number, maximum: number): number {
   if (typeof value !== "number" || !Number.isInteger(value) || value < minimum || value > maximum) {
     throw new Error("invalid bounded integer");
@@ -2756,7 +2766,7 @@ function encodeCliReactiveValue(value: unknown, schema: ApplicationValueSchema):
       components: encodeVector(value, schema.dimension),
     };
     case "limit":
-      return { type: "u64", value: String(boundedInteger(value, 1, 500)) };
+      return { type: "u64", value: String(boundedInteger(value, 1, limitMaximum(schema))) };
     case "optional":
     case "list":
     case "record":

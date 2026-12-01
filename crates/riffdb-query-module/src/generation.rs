@@ -4018,7 +4018,7 @@ fn generate_typescript_source_base(module: &QueryModule, contract: &ContractBund
          readonly contractVersion: number; readonly planHash: string; readonly replayed: boolean; readonly outcomeUri?: string; \
          readonly workflowRevisions?: ReadonlyArray<WorkflowSuccessorRevision>; }}\n\
          export type QueryConsistency = \"admissionHead\";\n\
-         export interface QueryOptions {{ readonly cursor?: string; readonly readAfterCommit?: bigint; readonly consistency?: QueryConsistency; }}\n\
+         export interface QueryOptions {{ readonly cursor?: string; readonly readAfterCommit?: bigint; readonly consistency?: QueryConsistency; readonly maximumAttempts?: number; }}\n\
          export interface CommandBatchProgress {{ readonly completed: number; readonly total: number; readonly checkpoint: number; }}\n\
          export const MAX_COMMAND_BATCH_CONCURRENCY = 384;\n\
          export const DEFAULT_COMMAND_ATTEMPT_BUDGET = 3;\n\
@@ -6278,7 +6278,8 @@ mod tests {
 
         assert!(python.contains("generated_cursor = parameters.after"));
         assert!(python.contains("encoded_parameters.pop(\"after\", None)"));
-        assert!(python.contains("QueryOptions(cursor=generated_cursor"));
+        assert!(python.contains("_replace_options(options, cursor=generated_cursor)"));
+        assert!(!python.contains("QueryOptions(cursor="));
         assert!(python.contains("if options.cursor is not None:"));
         assert!(!python.contains("list_comments_all"));
     }

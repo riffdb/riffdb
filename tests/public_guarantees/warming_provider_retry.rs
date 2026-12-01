@@ -11,7 +11,12 @@
 //! - the same query with `maximum_attempts = 3` succeeds once the build
 //!   finishes, because the client retries the freshness refusal with backoff;
 //! - the first demand of a cold columnar (vector) source answers with the
-//!   same freshness refusal.
+//!   same freshness refusal;
+//! - every generated SDK keeps the caller's `maximum_attempts` through the
+//!   after-commit helper and the client's default read-after-commit session,
+//!   so one attempt still answers with the freshness refusal there;
+//! - every generated SDK accepts a `Limit<1000>` page of 800, honouring the
+//!   schema's own maximum rather than a fixed runtime bound.
 //!
 //! The fixture daemon holds each exact slot's first build for
 //! [`EXACT_BUILD_HOLD_MS`], a fixed delay longer than the 250 ms server
@@ -51,6 +56,7 @@ contract GuaranteeSuite version 1 {
     field title: string<256>
     field body: string<1024>
     index by_title (org_id, title, doc_id) text_key(title, binary_utf8_v1)
+    index by_doc (org_id, doc_id)
     vector_field embedding(4, cosine, (title, body), staleness_slo 60,
       model "embed-v1", current_version "2026-08-21",
       replay_age_seconds 86400, replay_bytes 1073741824,
@@ -99,6 +105,20 @@ query SearchDocuments($org_id: Document.org_id, $needle: Document.title,
 }
 "#;
 
+const QUERY_RECENT: &str = r#"
+query RecentDocuments($org_id: Document.org_id, $limit: Limit<1000>) {
+  many documents from Document
+    where org_id == $org_id
+    order by doc_id asc
+    take $limit
+  return Found { documents: documents { org_id doc_id title } }
+  outcomes Found
+}
+"#;
+
+/// A `Limit<1000>` value above any fixed 500-row runtime bound.
+const RECENT_LIMIT: u32 = 800;
+
 const QUERY_SIMILAR: &str = r#"
 query SimilarDocuments($org_id: Document.org_id, $query_vector: Document.embedding,
     $k: Limit<100>) {
@@ -124,6 +144,10 @@ fn write_application(ws: &TestWorkspace) -> TestResult<()> {
         ws.app_dir.join("riffdb/queries/similar_documents.riffq"),
         QUERY_SIMILAR,
     )?;
+    fs::write(
+        ws.app_dir.join("riffdb/queries/recent_documents.riffq"),
+        QUERY_RECENT,
+    )?;
     let manifest = serde_json::json!({
         "schema": "riffdb.application-source/v6",
         "application": "public-guarantees-warming",
@@ -146,7 +170,8 @@ fn write_application(ws: &TestWorkspace) -> TestResult<()> {
                 "version": 1,
                 "queries": [
                     { "name": "SearchDocuments", "source": "riffdb/queries/search_documents.riffq" },
-                    { "name": "SimilarDocuments", "source": "riffdb/queries/similar_documents.riffq" }
+                    { "name": "SimilarDocuments", "source": "riffdb/queries/similar_documents.riffq" },
+                    { "name": "RecentDocuments", "source": "riffdb/queries/recent_documents.riffq" }
                 ]
             }
         ],
@@ -156,7 +181,7 @@ fn write_application(ws: &TestWorkspace) -> TestResult<()> {
                 "name": PRIMARY_ROLE,
                 "environment": "development",
                 "tenant_scope": "global",
-                "queries": ["SearchDocuments", "SimilarDocuments"],
+                "queries": ["SearchDocuments", "SimilarDocuments", "RecentDocuments"],
                 "commands": ["CreateDocument"],
                 "event_streams": [],
                 "watch_queries": [],
@@ -477,13 +502,28 @@ fn check_sdk_report(language: Language, report: &Value) -> TestResult<()> {
             report["three"]
         ));
     }
-    if report["one"]["ok"] != false
-        || report["one"]["code"] != FRESHNESS_CODE
-        || report["one"]["recovery"] != "retry"
-    {
+    // One attempt through each helper: the caller's budget must reach the
+    // driver, so the held build answers with the freshness refusal instead of
+    // being retried under the default budget of three.
+    for (key, helper) in [
+        ("one", "the plain query"),
+        ("after_commit_one", "the after-commit helper"),
+        ("session_one", "the default read-after-commit session"),
+    ] {
+        if report[key]["ok"] != false
+            || report[key]["code"] != FRESHNESS_CODE
+            || report[key]["recovery"] != "retry"
+        {
+            problems.push(format!(
+                "maximum_attempts=1 through {helper} did not return {FRESHNESS_CODE} with retry: {}",
+                report[key]
+            ));
+        }
+    }
+    if report["recent"]["ok"] != true || report["recent"]["documents"] != 1 {
         problems.push(format!(
-            "maximum_attempts=1 did not return {FRESHNESS_CODE} with retry: {}",
-            report["one"]
+            "Limit<1000> = {RECENT_LIMIT} was not accepted: {}",
+            report["recent"]
         ));
     }
     if problems.is_empty() {
@@ -617,32 +657,33 @@ pub(crate) async fn run() -> TestResult<()> {
 
     // 5. Go, TypeScript and Python generated clients on riffdb-driverd. Each
     //    cell runs maximum_attempts=3 on one fresh partition, then
-    //    maximum_attempts=1 on another.
+    //    maximum_attempts=1 on three more: the plain query, the after-commit
+    //    helper, and the default read-after-commit session. It then reads the
+    //    first partition with a Limit<1000> page of 800.
     let cells = SdkCells::prepare(&ws)?;
     for (offset, language) in [
         (10_u32, Language::Go),
         (20, Language::TypeScript),
         (30, Language::Python),
     ] {
-        let three = offset + 1;
-        let one = offset + 2;
-        let head_three = create_document(&mut session, three).await?;
-        let head_one = create_document(&mut session, one).await?;
-        let report = cells
-            .run(
-                language,
-                &driver.socket_path,
-                &[
-                    ("PG_ORG_THREE", uuid_str(org(three))),
-                    ("PG_HEAD_THREE", head_three.to_string()),
-                    ("PG_ORG_ONE", uuid_str(org(one))),
-                    ("PG_HEAD_ONE", head_one.to_string()),
-                ],
-            )
-            .await?;
+        let mut variables = vec![("PG_RECENT_LIMIT".to_owned(), RECENT_LIMIT.to_string())];
+        let mut partitions = Vec::new();
+        for (step, case) in (1_u32..).zip(["THREE", "ONE", "AFTER_ONE", "SESSION_ONE"]) {
+            let index = offset + step;
+            let head = create_document(&mut session, index).await?;
+            variables.push((format!("PG_ORG_{case}"), uuid_str(org(index))));
+            variables.push((format!("PG_HEAD_{case}"), head.to_string()));
+            partitions.push((index, head));
+        }
+        let variables = variables
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.clone()))
+            .collect::<Vec<_>>();
+        let report = cells.run(language, &driver.socket_path, &variables).await?;
         record(&mut failures, check_sdk_report(language, &report));
-        settle(&mut session, three, head_three).await?;
-        settle(&mut session, one, head_one).await?;
+        for (index, head) in partitions {
+            settle(&mut session, index, head).await?;
+        }
     }
 
     if failures.is_empty() {
@@ -740,8 +781,13 @@ impl SdkCells {
         let tsc = repo_root.join("clients/typescript/runtime/node_modules/.bin/tsc");
         let ts_dist = cells_root.join("ts-dist");
         fs::create_dir_all(&ts_dist)?;
+        // A typed caller must be able to name every option the runtime
+        // honours on the generated `QueryOptions`.
+        let ts_typed = ws.app_dir.join("generated/typescript/typed_options.ts");
+        fs::write(&ts_typed, TS_TYPED_OPTIONS)?;
         let compiled = Command::new(&tsc)
             .arg(ws.app_dir.join("generated/typescript/client.ts"))
+            .arg(&ts_typed)
             .args([
                 "--target",
                 "ES2022",
@@ -890,24 +936,59 @@ type outcome struct {
 	Error     string `json:"error,omitempty"`
 }
 
-func search(client *generated.Client, org string, head string, attempts uint32) outcome {
+func failure(err error) outcome {
+	var application *riffdb.ApplicationError
+	if errors.As(err, &application) {
+		return outcome{Code: application.Details.Code, Recovery: application.Details.RecoveryAction}
+	}
+	return outcome{Error: err.Error()}
+}
+
+// search runs SearchDocuments with one attempt budget through one helper:
+// "plain" passes ReadAfterCommit in the options, "after_commit" uses the
+// generated after-commit helper, and "session" uses the client's default
+// read-after-commit position.
+func search(client *generated.Client, helper string, org string, head string, attempts uint32) outcome {
 	commit, err := strconv.ParseUint(head, 10, 64)
 	if err != nil {
 		return outcome{Error: err.Error()}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	result, err := client.SearchDocuments(ctx, generated.SearchDocumentsParams{OrgId: org, Needle: "Alpha"}, generated.QueryOptions{MaximumAttempts: attempts, ReadAfterCommit: &commit})
+	parameters := generated.SearchDocumentsParams{OrgId: org, Needle: "Alpha"}
+	var result generated.QueryResult[generated.SearchDocumentsResult]
+	switch helper {
+	case "after_commit":
+		result, err = client.SearchDocumentsAfterCommit(ctx, parameters, commit, generated.QueryOptions{MaximumAttempts: attempts})
+	case "session":
+		result, err = client.WithReadAfterCommit(&commit).SearchDocuments(ctx, parameters, generated.QueryOptions{MaximumAttempts: attempts})
+	default:
+		result, err = client.SearchDocuments(ctx, parameters, generated.QueryOptions{MaximumAttempts: attempts, ReadAfterCommit: &commit})
+	}
 	if err != nil {
-		var application *riffdb.ApplicationError
-		if errors.As(err, &application) {
-			return outcome{Code: application.Details.Code, Recovery: application.Details.RecoveryAction}
-		}
-		return outcome{Error: err.Error()}
+		return failure(err)
 	}
 	found, ok := generated.IsSearchDocumentsFound(result.Value)
 	if !ok {
 		return outcome{Error: "unexpected SearchDocuments outcome"}
+	}
+	return outcome{Ok: true, Documents: len(found.Documents)}
+}
+
+func recent(client *generated.Client, org string, limit string) outcome {
+	parsed, err := strconv.ParseUint(limit, 10, 32)
+	if err != nil {
+		return outcome{Error: err.Error()}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	result, err := client.RecentDocuments(ctx, generated.RecentDocumentsParams{OrgId: org, Limit: uint32(parsed)}, generated.QueryOptions{MaximumAttempts: 3})
+	if err != nil {
+		return failure(err)
+	}
+	found, ok := generated.IsRecentDocumentsFound(result.Value)
+	if !ok {
+		return outcome{Error: "unexpected RecentDocuments outcome"}
 	}
 	return outcome{Ok: true, Documents: len(found.Documents)}
 }
@@ -922,9 +1003,12 @@ func main() {
 	}
 	defer client.Close()
 	report := map[string]outcome{
-		"three": search(client, os.Getenv("PG_ORG_THREE"), os.Getenv("PG_HEAD_THREE"), 3),
+		"three": search(client, "plain", os.Getenv("PG_ORG_THREE"), os.Getenv("PG_HEAD_THREE"), 3),
 	}
-	report["one"] = search(client, os.Getenv("PG_ORG_ONE"), os.Getenv("PG_HEAD_ONE"), 1)
+	report["one"] = search(client, "plain", os.Getenv("PG_ORG_ONE"), os.Getenv("PG_HEAD_ONE"), 1)
+	report["after_commit_one"] = search(client, "after_commit", os.Getenv("PG_ORG_AFTER_ONE"), os.Getenv("PG_HEAD_AFTER_ONE"), 1)
+	report["session_one"] = search(client, "session", os.Getenv("PG_ORG_SESSION_ONE"), os.Getenv("PG_HEAD_SESSION_ONE"), 1)
+	report["recent"] = recent(client, os.Getenv("PG_ORG_THREE"), os.Getenv("PG_RECENT_LIMIT"))
 	encoded, _ := json.Marshal(report)
 	fmt.Printf("pg-warming-report\t%s\n", encoded)
 }
@@ -937,12 +1021,9 @@ const generated = await import(pathToFileURL(process.env.PG_TS_GENERATED).href);
 const { DriverApplicationTransport, DriverGeneratedApplicationTransport } = runtime;
 const { GuaranteeSuiteClient, driverIdentity } = generated;
 
-async function search(client, org, head, attempts) {
+async function outcome(call) {
   try {
-    const result = await client.searchDocuments(
-      { org_id: org, needle: "Alpha", limit: 50, offset: 0n },
-      { readAfterCommit: BigInt(head), maximumAttempts: attempts },
-    );
+    const result = await call();
     if (result.value.outcome !== "Found") return { ok: false, error: `outcome ${result.value.outcome}` };
     return { ok: true, documents: result.value.documents.length };
   } catch (error) {
@@ -953,6 +1034,23 @@ async function search(client, org, head, attempts) {
   }
 }
 
+// "plain" passes readAfterCommit in the options, "afterCommit" uses the
+// generated after-commit helper, and "session" uses the client's default
+// read-after-commit position.
+function search(client, helper, org, head, attempts) {
+  const parameters = { org_id: org, needle: "Alpha", limit: 50, offset: 0n };
+  return outcome(() => {
+    switch (helper) {
+      case "afterCommit":
+        return client.searchDocumentsAfterCommit(parameters, BigInt(head), { maximumAttempts: attempts });
+      case "session":
+        return client.withReadAfterCommit(BigInt(head)).searchDocuments(parameters, { maximumAttempts: attempts });
+      default:
+        return client.searchDocuments(parameters, { readAfterCommit: BigInt(head), maximumAttempts: attempts });
+    }
+  });
+}
+
 const driver = await DriverApplicationTransport.connect({
   socketPath: process.env.PG_DRIVER_SOCKET,
   identity: driverIdentity(process.env.PG_ROLE, "default"),
@@ -960,12 +1058,23 @@ const driver = await DriverApplicationTransport.connect({
 try {
   const client = new GuaranteeSuiteClient(new DriverGeneratedApplicationTransport(driver), 3);
   const report = {};
-  report.three = await search(client, process.env.PG_ORG_THREE, process.env.PG_HEAD_THREE, 3);
-  report.one = await search(client, process.env.PG_ORG_ONE, process.env.PG_HEAD_ONE, 1);
+  report.three = await search(client, "plain", process.env.PG_ORG_THREE, process.env.PG_HEAD_THREE, 3);
+  report.one = await search(client, "plain", process.env.PG_ORG_ONE, process.env.PG_HEAD_ONE, 1);
+  report.after_commit_one = await search(client, "afterCommit", process.env.PG_ORG_AFTER_ONE, process.env.PG_HEAD_AFTER_ONE, 1);
+  report.session_one = await search(client, "session", process.env.PG_ORG_SESSION_ONE, process.env.PG_HEAD_SESSION_ONE, 1);
+  report.recent = await outcome(() => client.recentDocuments(
+    { org_id: process.env.PG_ORG_THREE, limit: Number(process.env.PG_RECENT_LIMIT) },
+    { maximumAttempts: 3 },
+  ));
   console.log(`pg-warming-report\t${JSON.stringify(report)}`);
 } finally {
   await driver.shutdown();
 }
+"#;
+
+const TS_TYPED_OPTIONS: &str = r#"import type { QueryOptions } from "./client.js";
+
+export const typedOptions: QueryOptions = { readAfterCommit: 1n, maximumAttempts: 1 };
 "#;
 
 const PY_CELL: &str = r#"from __future__ import annotations
@@ -974,7 +1083,15 @@ import json
 import os
 from uuid import UUID
 
-from client import GuaranteeSuiteClient, SearchDocumentsFound, SearchDocumentsParams
+from collections.abc import Callable
+
+from client import (
+    GuaranteeSuiteClient,
+    RecentDocumentsFound,
+    RecentDocumentsParams,
+    SearchDocumentsFound,
+    SearchDocumentsParams,
+)
 from riffdb_application import (
     AttemptBudget,
     CallMetadata,
@@ -985,12 +1102,9 @@ from riffdb_application import (
 )
 
 
-def search(client: GuaranteeSuiteClient, org: str, head: str, attempts: int) -> dict[str, object]:
+def outcome(call: Callable[[], object], found: type) -> dict[str, object]:
     try:
-        result = client.search_documents(
-            SearchDocumentsParams(org_id=UUID(org), needle="Alpha"),
-            QueryOptions(read_after_commit=int(head), maximum_attempts=attempts),
-        )
+        result = call()
     except RiffDbApplicationError as error:
         return {
             "ok": False,
@@ -999,9 +1113,29 @@ def search(client: GuaranteeSuiteClient, org: str, head: str, attempts: int) -> 
         }
     except Exception as error:  # noqa: BLE001 - reported to the harness
         return {"ok": False, "error": f"{type(error).__name__}: {error}"}
-    if not isinstance(result.value, SearchDocumentsFound):
+    if not isinstance(result.value, found):
         return {"ok": False, "error": f"outcome {result.value!r}"}
     return {"ok": True, "documents": len(result.value.documents)}
+
+
+def search(client: GuaranteeSuiteClient, helper: str, org: str, head: str, attempts: int) -> dict[str, object]:
+    # "plain" passes read_after_commit in the options, "after_commit" uses the
+    # generated after-commit helper, and "session" uses the client's default
+    # read-after-commit position.
+    parameters = SearchDocumentsParams(org_id=UUID(org), needle="Alpha")
+    if helper == "after_commit":
+        call = lambda: client.search_documents_after_commit(  # noqa: E731
+            parameters, int(head), QueryOptions(maximum_attempts=attempts)
+        )
+    elif helper == "session":
+        call = lambda: client.with_read_after_commit(int(head)).search_documents(  # noqa: E731
+            parameters, QueryOptions(maximum_attempts=attempts)
+        )
+    else:
+        call = lambda: client.search_documents(  # noqa: E731
+            parameters, QueryOptions(read_after_commit=int(head), maximum_attempts=attempts)
+        )
+    return outcome(call, SearchDocumentsFound)
 
 
 def main() -> None:
@@ -1011,9 +1145,19 @@ def main() -> None:
     )
     try:
         client = GuaranteeSuiteClient(transport, AttemptBudget(3))
+        env = os.environ
         report = {
-            "three": search(client, os.environ["PG_ORG_THREE"], os.environ["PG_HEAD_THREE"], 3),
-            "one": search(client, os.environ["PG_ORG_ONE"], os.environ["PG_HEAD_ONE"], 1),
+            "three": search(client, "plain", env["PG_ORG_THREE"], env["PG_HEAD_THREE"], 3),
+            "one": search(client, "plain", env["PG_ORG_ONE"], env["PG_HEAD_ONE"], 1),
+            "after_commit_one": search(client, "after_commit", env["PG_ORG_AFTER_ONE"], env["PG_HEAD_AFTER_ONE"], 1),
+            "session_one": search(client, "session", env["PG_ORG_SESSION_ONE"], env["PG_HEAD_SESSION_ONE"], 1),
+            "recent": outcome(
+                lambda: client.recent_documents(
+                    RecentDocumentsParams(org_id=UUID(env["PG_ORG_THREE"]), limit=int(env["PG_RECENT_LIMIT"])),
+                    QueryOptions(maximum_attempts=3),
+                ),
+                RecentDocumentsFound,
+            ),
         }
         print("pg-warming-report\t" + json.dumps(report), flush=True)
     finally:

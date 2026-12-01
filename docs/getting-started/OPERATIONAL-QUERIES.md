@@ -257,7 +257,11 @@ that same `RDB-PROJECTION-0103`, with `retry` / `retry_later` guidance.
 Generated clients expose these as the same typed application error codes on
 every transport, and the Rust, Python, TypeScript and Go clients retry
 `RDB-PROJECTION-0103` with backoff within the query's `maximum_attempts`
-(default 3) and deadline. A host may retry these lifecycle outcomes with a
+(default 3) and deadline. The generated after-commit helpers
+(`*_after_commit`, `*AfterCommit`) and a client's default read-after-commit
+position change only the commit floor; the caller's `maximum_attempts`
+(`maximumAttempts`, `MaximumAttempts`), cursor and consistency still apply.
+A host may retry these lifecycle outcomes with a
 bounded attempt budget; it must not emulate a scan, retain a stale page, or
 weaken freshness.
 
