@@ -1219,7 +1219,59 @@ async fn a_hardened_local_acknowledgement_primary_with_an_attached_follower_cuts
     local_acknowledgement_first_proposal("local-ack-first-proposal-hardened", true).await;
 }
 
+// ADR-0380 decision 5: reaching a backstop is a request-scoped defect that
+// never stops a lane or fails readiness. Two Hardened primaries with an
+// attached follower and continuous writers each finish an online migration
+// and keep serving: one whose lazy hold worker is still waiting out its
+// persist interval when the predecessor closes for the swap, and one whose
+// hold writes ignore the proposal's hold-row freeze, so one that runs while a
+// proposal is open reaches the coordinator and store backstops and is refused
+// there (whether one runs then depends on timing). Before the fix the
+// waiting worker kept the predecessor's replication artifact inventory
+// locked, the successor generation could not open it, and the daemon exited
+// mid-swap with every parked writer answered `StorageUnavailable`.
+// req: MIG-022, REP-006
+#[cfg(feature = "test-fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hardened_primary_whose_hold_worker_waits_across_the_swap_opens_the_successor_and_keeps_serving()
+ {
+    local_acknowledgement_cutover(
+        "hold-worker-across-swap",
+        true,
+        &[("RIFFDB_TEST_HOLD_PERSIST_INTERVAL_MS", "600000")],
+        true,
+    )
+    .await;
+}
+
+// As above, with Hardened hold writes left to the cutover backstops instead
+// of the freeze; an attempt may be superseded and retried.
+// req: MIG-022, REP-006
+#[cfg(feature = "test-fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hardened_hold_write_refused_by_the_cutover_backstops_leaves_the_daemon_serving() {
+    local_acknowledgement_cutover(
+        "hold-write-backstop",
+        true,
+        &[("RIFFDB_TEST_HOLD_WRITE_IGNORES_FREEZE", "1")],
+        false,
+    )
+    .await;
+}
+
 async fn local_acknowledgement_first_proposal(label: &str, hardened: bool) {
+    local_acknowledgement_cutover(label, hardened, &[], true).await;
+}
+
+/// An online migration on a `local` acknowledgement primary with an attached
+/// follower under continuous writes. `primary_envs` are passed to the
+/// primary daemon; `first_proposal` asserts the first proposal activates.
+async fn local_acknowledgement_cutover(
+    label: &str,
+    hardened: bool,
+    primary_envs: &[(&str, &str)],
+    first_proposal: bool,
+) {
     const SEEDED: u64 = 24;
     const WRITERS: u64 = 3;
     let fixture = ClusterFixture::new(label);
@@ -1252,7 +1304,7 @@ async fn local_acknowledgement_first_proposal(label: &str, hardened: bool) {
     .expect("plan");
 
     // The fixture's configuration names no acknowledgement mode: `local`.
-    let mut primary = fixture.start("primary", None);
+    let mut primary = fixture.start_with_envs("primary", None, primary_envs);
     let mut client = fixture.client("primary").await;
     deploy_contract_source(&mut client, &admin_meta, GATE_A_V1).await;
     let app_meta = create_union_capability(
@@ -1365,16 +1417,20 @@ async fn local_acknowledgement_first_proposal(label: &str, hardened: bool) {
         v1::ContractMigrationPhase::Succeeded as i32,
         "{terminal:?}"
     );
-    assert_eq!(
-        terminal.last_withdrawal,
-        v1::OnlineContractMigrationWithdrawal::Unspecified as i32,
-        "no proposal may be withdrawn, superseded by a commit after P least of all: {terminal:?}"
-    );
-    assert_eq!(
-        terminal.proposal_attempts, 1,
-        "the first proposal activates: {terminal:?}"
-    );
+    if first_proposal {
+        assert_eq!(
+            terminal.last_withdrawal,
+            v1::OnlineContractMigrationWithdrawal::Unspecified as i32,
+            "no proposal may be withdrawn, superseded by a commit after P least of all: {terminal:?}"
+        );
+        assert_eq!(
+            terminal.proposal_attempts, 1,
+            "the first proposal activates: {terminal:?}"
+        );
+    }
     assert_eq!(active_contract_version(&mut client, &app_meta).await, 2);
+    // The successor serves writes after the swap.
+    exec_save_row(&mut client, &app_meta, Some(1), SEEDED + 2, 7).await;
 
     drop(follower_client);
     fixture.stop(&mut follower);
@@ -3660,6 +3716,15 @@ hold_id = "01010101010101010101010101010101"
     }
 
     fn start(&self, role: &str, mode: Option<&str>) -> ChildProcessController {
+        self.start_with_envs(role, mode, &[])
+    }
+
+    fn start_with_envs(
+        &self,
+        role: &str,
+        mode: Option<&str>,
+        envs: &[(&str, &str)],
+    ) -> ChildProcessController {
         let mut spec = ChildProcessSpec::new(env!("CARGO_BIN_EXE_riffdbd"))
             .expect("riffdbd bin")
             .clear_environment()
@@ -3677,6 +3742,9 @@ hold_id = "01010101010101010101010101010101"
         spec = spec
             .env("RIFFDB_TEST_DAEMON_FAILURE_EVIDENCE", "1")
             .expect("failure evidence env");
+        for (key, value) in envs {
+            spec = spec.env(key, value).expect("extra env");
+        }
         let proc = ChildProcessController::spawn(&spec).expect("spawn riffdbd");
         let ready = proc
             .wait_for_readiness("riffdbd-ready-v1\t", STARTUP_TIMEOUT)

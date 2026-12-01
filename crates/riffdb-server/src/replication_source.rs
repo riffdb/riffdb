@@ -195,17 +195,59 @@ struct PersistSlot {
 /// to the next transaction that already materializes the journal suffix or
 /// closes the store, and appends no receipt (`ADR-0413` Amendment 2); see
 /// [`request_hold_advance`].
+///
+/// Each worker holds the source's jobs, and with them the replication
+/// artifact inventory and the store, so every worker ends before the graph
+/// that owns the source releases its storage: [`Self::flush`] closes the
+/// persistence, wakes each worker waiting out its interval, and waits for
+/// them. A refused advance, a backstop's refusal during a cutover proposal
+/// included (`ADR-0380` decision 5), is dropped and stops nothing.
 pub(crate) struct HoldPersistence {
     slots: std::sync::Mutex<std::collections::BTreeMap<HoldId, PersistSlot>>,
     interval: Duration,
-    /// Workers running, so a test can wait until every advance settled.
+    /// Workers running, so close can wait until every advance settled.
     workers: tokio::sync::watch::Sender<usize>,
+    /// Set once at clean close, under the slots lock: no worker starts after
+    /// it, and a running one ends at its next step.
+    closed: tokio::sync::watch::Sender<bool>,
 }
 
 impl Default for HoldPersistence {
     fn default() -> Self {
-        Self::with_interval(HOLD_PERSIST_INTERVAL)
+        Self::with_interval(fixture_persist_interval(HOLD_PERSIST_INTERVAL))
     }
+}
+
+/// Fixture-only hook for the process-level regression: with
+/// `RIFFDB_TEST_HOLD_PERSIST_INTERVAL_MS`, a hold persists at most once per
+/// that many milliseconds, so a worker is still waiting out its interval when
+/// a cutover closes the predecessor. Absent from default builds.
+#[cfg(feature = "test-fixtures")]
+fn fixture_persist_interval(interval: Duration) -> Duration {
+    std::env::var("RIFFDB_TEST_HOLD_PERSIST_INTERVAL_MS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .map_or(interval, Duration::from_millis)
+}
+
+#[cfg(not(feature = "test-fixtures"))]
+const fn fixture_persist_interval(interval: Duration) -> Duration {
+    interval
+}
+
+/// Fixture-only hook for the process-level regression: with
+/// `RIFFDB_TEST_HOLD_WRITE_IGNORES_FREEZE=1`, a Hardened lazy hold write
+/// skips the cutover hold-row freeze, so one may reach the coordinator and
+/// store backstops while a proposal is open (`ADR-0380` decision 5). Absent
+/// from default builds.
+#[cfg(feature = "test-fixtures")]
+fn fixture_hold_write_ignores_freeze() -> bool {
+    std::env::var_os("RIFFDB_TEST_HOLD_WRITE_IGNORES_FREEZE").is_some_and(|value| value == "1")
+}
+
+#[cfg(not(feature = "test-fixtures"))]
+const fn fixture_hold_write_ignores_freeze() -> bool {
+    false
 }
 
 impl HoldPersistence {
@@ -214,7 +256,12 @@ impl HoldPersistence {
             slots: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             interval,
             workers: tokio::sync::watch::channel(0).0,
+            closed: tokio::sync::watch::channel(false).0,
         }
+    }
+
+    fn is_closed(&self) -> bool {
+        *self.closed.borrow()
     }
 
     fn slots(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<HoldId, PersistSlot>> {
@@ -231,6 +278,9 @@ impl HoldPersistence {
         request: PersistRequest,
     ) {
         let mut slots = self.slots();
+        if self.is_closed() {
+            return;
+        }
         if !slots.contains_key(&hold) && slots.len() >= hold_limit() {
             let now = tokio::time::Instant::now();
             let interval = self.interval;
@@ -255,12 +305,17 @@ impl HoldPersistence {
             return;
         }
         slot.running = true;
-        drop(slots);
+        // Counted under the slots lock, so close either sees this worker or
+        // this request sees close.
         self.workers.send_modify(|workers| *workers += 1);
+        drop(slots);
         let persistence = Arc::clone(self);
         let jobs = Arc::clone(jobs);
         tokio::spawn(async move {
             persistence.run(&jobs, hold).await;
+            // The jobs go before the count does: once close sees no worker,
+            // none holds the source's jobs.
+            drop(jobs);
             persistence
                 .workers
                 .send_modify(|workers| *workers = workers.saturating_sub(1));
@@ -268,7 +323,6 @@ impl HoldPersistence {
     }
 
     /// Waits until no worker runs: every requested advance was attempted.
-    #[cfg(test)]
     pub(crate) async fn settled(&self) {
         let mut workers = self.workers.subscribe();
         let _ = workers.wait_for(|workers| *workers == 0).await;
@@ -288,13 +342,22 @@ impl HoldPersistence {
                     .unwrap_or_default()
             };
             if !wait.is_zero() {
-                tokio::time::sleep(wait).await;
+                let mut closed = self.closed.subscribe();
+                tokio::select! {
+                    () = tokio::time::sleep(wait) => {}
+                    _ = closed.wait_for(|closed| *closed) => {}
+                }
             }
             let request = {
                 let mut slots = self.slots();
                 let Some(slot) = slots.get_mut(&hold) else {
                     return;
                 };
+                if self.is_closed() {
+                    // Closed: the clean close persists the pending point.
+                    slot.running = false;
+                    return;
+                }
                 match slot.pending.take() {
                     Some(request) => {
                         slot.last = Some(tokio::time::Instant::now());
@@ -321,8 +384,14 @@ impl HoldPersistence {
         }
     }
 
-    /// Persists every hold's unpersisted point now, at clean close.
+    /// Closes the persistence at clean close: no worker starts, each running
+    /// one ends, and then every hold's unpersisted point persists now.
     pub(crate) async fn flush(&self, jobs: &Arc<BootstrapSourceJobs>) {
+        {
+            let _slots = self.slots();
+            self.closed.send_replace(true);
+        }
+        self.settled().await;
         let pending = {
             let mut slots = self.slots();
             let now = tokio::time::Instant::now();
@@ -382,9 +451,10 @@ fn request_hold_advance(
 /// (`ADR-0380` decisions 5 and 8); a failure is dropped, and the next
 /// acknowledgement asks again.
 async fn persist(jobs: &Arc<BootstrapSourceJobs>, hold: HoldId, request: &PersistRequest) -> bool {
-    let Some(admission) = request.hold_rows.admit_acknowledgement() else {
+    let admission = request.hold_rows.admit_acknowledgement();
+    if admission.is_none() && !fixture_hold_write_ignores_freeze() {
         return false;
-    };
+    }
     let _ = jobs
         .acknowledge_follower(
             hold,
@@ -563,6 +633,12 @@ impl HoldFlush {
         }
         let persistence = Arc::clone(self.0.hold_persistence());
         persistence.flush(&self.0).await;
+    }
+
+    /// Waits until no lazy hold worker runs, so none holds the source's
+    /// artifact inventory or store past the graph that owns them.
+    pub(crate) async fn settled(&self) {
+        self.0.hold_persistence().settled().await;
     }
 }
 

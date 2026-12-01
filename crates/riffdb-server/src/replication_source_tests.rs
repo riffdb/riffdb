@@ -789,6 +789,19 @@ async fn production_source_bootstrap_resumes_exact_pages_and_attaches_to_retaine
         "the clean close persists the pending point in one hold receipt"
     );
     assert!(persistence.slots().get(&hold).unwrap().pending.is_none());
+    // The clean close ends the worker that was waiting out its hour: none
+    // outlives the close holding the source's jobs, and none starts after it.
+    assert_eq!(*persistence.workers.borrow(), 0, "no worker outlives close");
+    assert!(!persistence.slots().get(&hold).unwrap().running);
+    let fourth = write();
+    ask(fourth.tail());
+    assert_eq!(
+        *persistence.workers.borrow(),
+        0,
+        "no worker starts after close"
+    );
+    assert!(persistence.slots().get(&hold).unwrap().pending.is_none());
+    assert_eq!(history_now(), fourth, "nothing persists after close");
 }
 
 #[tokio::test]

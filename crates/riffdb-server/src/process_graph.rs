@@ -1936,6 +1936,16 @@ impl RunningProductionGraph {
         }
     }
 
+    /// Waits, bounded, for any lazy hold worker the flush did not see end:
+    /// once the coordinator has stopped, its refused advance ends it. A
+    /// worker holds the source's artifact inventory and store, which the
+    /// next generation of a cutover opens (`ADR-0380` decision 5).
+    async fn settle_follower_hold_workers(&self) {
+        if let Some(flush) = &self.hold_flush {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), flush.settled()).await;
+        }
+    }
+
     /// Closes admission, drains accepted work, and joins every retained worker.
     ///
     /// The hosted transport must first stop accepting requests and drain every
@@ -2029,6 +2039,7 @@ impl RunningProductionGraph {
             .err();
         self.telemetry_exporter.shutdown_async().await;
         elapsed_us[6] = finish_shutdown_stage(6, started);
+        self.settle_follower_hold_workers().await;
         let started = begin_shutdown_stage(7);
         let checkpoint_close = if shutdown_prerequisites_succeeded([
             exact.is_some(),
@@ -2305,6 +2316,7 @@ impl RunningProductionGraph {
             .err();
         self.telemetry_exporter.shutdown();
         elapsed_us[6] = elapsed_microseconds(started);
+        self.settle_follower_hold_workers().await;
         let started = Instant::now();
         let checkpoint_close = if shutdown_prerequisites_succeeded([
             exact.is_some(),
