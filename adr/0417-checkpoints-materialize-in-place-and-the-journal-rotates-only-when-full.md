@@ -180,7 +180,8 @@ threshold, and one 16 MiB frame sealed at 41,963,520 bytes against 41,951,232.
    rotate the extent, so below it the next frame of up to the profile maximum
    and the footer then indexing every frame both fit the extent file. That is
    about 290 MiB Standard when every frame is one 4 KiB alignment unit, up to
-   about 304 MiB with few large frames, and about 3.8 MiB Compact at most.
+   about 304 MiB with few large frames, and about 3.8 MiB Compact when every
+   frame is one 4 KiB alignment unit, up to about 4 MiB with few large frames.
    Spare-preparation fullness (decision 8) divides by the same threshold. The
    admission capacity check, physical bytes after the frame at most the data
    capacity, gains the same footer term, so a frame past it waits off the
