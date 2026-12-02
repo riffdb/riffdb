@@ -149,6 +149,7 @@ async fn measure_arm(
 
 #[ignore = "measurement: run by hand in the release profile"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+// req: REP-006, REP-008
 async fn measure_follower_write_throughput() {
     let out = std::env::var_os("RIFFDB_FOLLOWER_WRITE_OUT")
         .expect("RIFFDB_FOLLOWER_WRITE_OUT names the output");

@@ -924,9 +924,11 @@ fn journal_audit(ports: &mut riffdb_storage_redb::RedbOperationalPorts, ordinal:
 /// acknowledgement offers its hold advance to the next transaction that
 /// materializes the journal suffix, holding a cutover admission. A cutover
 /// freeze withdraws the untaken offer, so its drain completes, and a carrying
-/// commit during the open proposal, here the cutover's own barrier drain,
-/// leaves the hold row unchanged. After the proposal the next carrying commit
-/// persists the hold and appends no receipt.
+/// commit during the open proposal (the cutover's own barrier drain, a forced
+/// background checkpoint, and a direct write's drain) leaves the hold row
+/// unchanged. After the proposal a background checkpoint takes the next
+/// offer; a freeze begun while it is held before its commit returns from its
+/// drain only once the advance committed, with no receipt.
 async fn a_carrying_commit_during_an_open_proposal_carries_no_hold_advance() {
     carrying_commit_during_an_open_proposal(true).await;
 }
@@ -942,19 +944,54 @@ async fn a_local_acknowledgement_source_freezes_its_hold_rows_for_a_proposal() {
 }
 
 async fn carrying_commit_during_an_open_proposal(quorum_acknowledgement: bool) {
+    use riffdb_storage_redb::RedbCheckpointTestPoint as Point;
     let (_scope, path) = crate::real_storage_support::temporary_database_scope("proposal-carry");
     let key = ReadableDigestKey::v1(DigestKeyId::new(1).unwrap());
-    let startup = crate::startup::open_redb_startup(
-        &path,
-        StartupValidationInputs::new(
-            Timestamp::new(1000, 0).unwrap(),
-            ReadableCapabilityDigestInventory::new(vec![key]).unwrap(),
-            ReadableIdempotencyDigestInventory::new(vec![key]).unwrap(),
-        ),
-        &crate::identifiers::ProductionIdentifierSources::new().database_ids(),
-    )
-    .unwrap();
-    let (_, _, _, _, _, mut ports) = startup.into_parts();
+    drop(
+        crate::startup::open_redb_startup(
+            &path,
+            StartupValidationInputs::new(
+                Timestamp::new(1000, 0).unwrap(),
+                ReadableCapabilityDigestInventory::new(vec![key]).unwrap(),
+                ReadableIdempotencyDigestInventory::new(vec![key]).unwrap(),
+            ),
+            &crate::identifiers::ProductionIdentifierSources::new().database_ids(),
+        )
+        .unwrap(),
+    );
+    // Reopened with a checkpoint schedule, so a background checkpoint can be
+    // forced, and held before its commit.
+    let (controller, schedule) = riffdb_storage_redb::RedbTestController::checkpoint_schedule();
+    let mut ports =
+        crate::replication_bootstrap::projection_recovery_tests::command_support::open_operational(
+            riffdb_storage_redb::RedbStore::open_with_test_controller(&path, controller).unwrap(),
+        );
+    let background_checkpoint = |ports: &mut riffdb_storage_redb::RedbOperationalPorts,
+                                 ordinal: u64| {
+        journal_audit(ports, ordinal);
+        schedule.arm(Point::Materialized);
+        ports.start_background_checkpoint_for_test().unwrap();
+        schedule.wait(Point::Materialized);
+        schedule.release(Point::Materialized);
+    };
+    let direct_write = |ports: &riffdb_storage_redb::RedbOperationalPorts| {
+        let next = ports
+            .published_changelog_snapshot_v3()
+            .unwrap()
+            .authoritative_state_v3()
+            .unwrap()
+            .history()
+            .tail()
+            .frontier()
+            .application()
+            .map_or(1, |sequence| sequence.get() + 1);
+        ports
+            .shared_ports()
+            .record_application_commit_sequence_for_test(
+                riffdb_types::CommitSequence::new(next).unwrap(),
+            )
+            .unwrap();
+    };
     let jobs = BootstrapSourceJobs::from_repository(
         ports
             .bootstrap_repository(&path.parent().unwrap().join("artifacts"))
@@ -1091,22 +1128,84 @@ async fn carrying_commit_during_an_open_proposal(quorum_acknowledgement: bool) {
         registered,
         "nor did a later carrying commit"
     );
-    drop(freeze);
-
-    // After the proposal the next carrying commit persists the hold, and the
-    // advance appends no receipt. An idle store has nothing to materialize,
-    // so the commit follows a journaled write.
-    riffdb_service::ReplicationAcknowledgementSink::acknowledge(&mut half(), written.tail())
-        .await
-        .unwrap();
-    journal_audit(&mut ports, 3);
-    let before = history(&ports);
-    carry(&ports);
+    // A forced background checkpoint and a direct write's drain during the
+    // proposal both commit, and the hold row stays unchanged.
+    background_checkpoint(&mut ports, 3);
     assert_eq!(
         persisted(&ports),
-        written.tail(),
-        "carried after the proposal"
+        registered,
+        "the background checkpoint carried no hold advance"
+    );
+    assert!(drained(), "no offer exists during the proposal");
+    drop(freeze);
+
+    // After the proposal the next carrying commit, a background checkpoint,
+    // takes the offer. A freeze that begins while that commit is held before
+    // it commits withdraws nothing, and its drain returns only once the
+    // advance committed, with no receipt.
+    let acknowledged = history(&ports);
+    publisher.observe_published_snapshot_v3(ports.published_changelog_snapshot_v3().unwrap());
+    riffdb_service::ReplicationAcknowledgementSink::acknowledge(&mut half(), acknowledged.tail())
+        .await
+        .unwrap();
+    journal_audit(&mut ports, 5);
+    let before = history(&ports);
+    schedule.arm(Point::BeforeCheckpointCommit);
+    ports.start_background_checkpoint_for_test().unwrap();
+    schedule.wait(Point::BeforeCheckpointCommit);
+    let freeze = rows.begin_freeze();
+    let drain = rows.drain_acknowledgements();
+    tokio::pin!(drain);
+    assert!(
+        futures_util::FutureExt::now_or_never(drain.as_mut()).is_none(),
+        "the taken offer holds its admission"
+    );
+    assert_eq!(persisted(&ports), registered, "not yet committed");
+    assert_eq!(
+        ports
+            .replication_hold_advance_offers_v3()
+            .unwrap()
+            .carried_counts(),
+        (0, 0),
+        "not yet committed"
+    );
+    schedule.release(Point::BeforeCheckpointCommit);
+    tokio::time::timeout(Duration::from_secs(30), drain)
+        .await
+        .expect("the drain returns once the carrying commit ends");
+    // The carrying commit counts its advance only once committed, and
+    // releases the admission after that; the published snapshot shows the
+    // row once the checkpoint installs (asserted below).
+    assert_eq!(
+        ports
+            .replication_hold_advance_offers_v3()
+            .unwrap()
+            .carried_counts(),
+        (1, 1),
+        "the taken offer committed before the drain returned"
     );
     assert_eq!(history(&ports).tail(), before.tail(), "no hold receipt");
     assert!(drained(), "the carrying commit released the admission");
+
+    // With this proposal open, an acknowledgement makes no offer and a
+    // direct write's drain commits with the hold row unchanged. The fixture's
+    // direct write is last: no journaled write follows it.
+    journal_audit(&mut ports, 6);
+    publisher.observe_published_snapshot_v3(ports.published_changelog_snapshot_v3().unwrap());
+    riffdb_service::ReplicationAcknowledgementSink::acknowledge(
+        &mut half(),
+        history(&ports).tail(),
+    )
+    .await
+    .unwrap();
+    assert!(drained(), "a frozen acknowledgement makes no offer");
+    let before = history(&ports);
+    direct_write(&ports);
+    assert!(history(&ports).tail().sequence() > before.tail().sequence());
+    assert_eq!(
+        persisted(&ports),
+        acknowledged.tail(),
+        "the direct write's drain carried no hold advance"
+    );
+    drop(freeze);
 }
