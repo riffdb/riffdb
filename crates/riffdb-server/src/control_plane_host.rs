@@ -1410,6 +1410,12 @@ pub(crate) fn fork_designee_readiness() -> Result<Option<riffdb_types::Leadershi
     else {
         return Ok(None);
     };
+    // ADR-0414 Amendment 4 decision 2: a designee that does not know its
+    // term's leader, or has not applied that term's designation, serves no
+    // member stream.
+    if !plane.designation_view_current() {
+        return Err(());
+    }
     if !registrations::tenure_started_by_fork(&applied.designation_chain, me) {
         return Ok(None);
     }
@@ -1752,7 +1758,7 @@ pub(crate) fn attach(
     promoter: Option<Arc<crate::promotion_admission::PromotionController>>,
     registrar: Option<Registrar>,
 ) -> Option<ControlGraphBinding> {
-    let settings = active()?;
+    active()?;
     // A primary graph registers every member and learner before it admits
     // anything (ADR-0410 decision 4); its registrar stops with the graph.
     let registrations = registrar.and_then(|registrar| {
@@ -1772,12 +1778,34 @@ pub(crate) fn attach(
             return Some(binding);
         }
     }
-    let Some(store) = STORE.lock().unwrap_or_else(PoisonError::into_inner).take() else {
-        return Some(binding);
+    start_held();
+    Some(binding)
+}
+
+/// Starts the configured plane over the store [`open_store`] opened, once
+/// per process, whether or not a graph has bound yet: the first graph's
+/// [`attach`] starts it, and so does a member that must take part in the
+/// control plane before it has one, such as a member rebuilding its lost
+/// store from the designee. Without a serving generation the plane still
+/// grants votes and acknowledges appends and never campaigns (ADR-0393
+/// Amendment 1 decisions 1 and 6(c)). Without an opened store, or outside a
+/// runtime, this does nothing.
+pub(crate) fn start_held() {
+    let Some(settings) = active() else {
+        return;
     };
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-        return Some(binding);
+        return;
     };
+    // The opened store stays readable here while the plane starts, for the
+    // checks that read it until the plane runs.
+    let Some(store) = STORE.lock().unwrap_or_else(PoisonError::into_inner).clone() else {
+        return;
+    };
+    static STARTED: OnceLock<()> = OnceLock::new();
+    if STARTED.set(()).is_err() {
+        return;
+    }
     runtime.spawn(async move {
         let started = start(settings, store).await;
         #[cfg(feature = "test-fixtures")]
@@ -1787,7 +1815,6 @@ pub(crate) fn attach(
         }
         drop(started);
     });
-    Some(binding)
 }
 
 /// One graph's binding to the control plane, held by that graph. Dropping
@@ -1890,7 +1917,9 @@ async fn start(
     *RUNNING.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(&plane));
     let mut installer = INSTALLER.lock().unwrap_or_else(PoisonError::into_inner);
     installer.running = Some((Arc::downgrade(&plane), tls));
-    installer.install()?;
+    // A plane started before any graph bound has no lifecycle yet; the first
+    // graph's attach installs the endpoint into its own.
+    let _ = installer.install();
     drop(installer);
     Some(plane)
 }
@@ -2089,6 +2118,10 @@ impl ControlPlaneRpcHandler for ControlPlaneEndpoint {
     fn designee_standing(&self) -> DesigneeStanding {
         match self.plane.applied().designation {
             None => DesigneeStanding::NoDesignation,
+            // The Raft known-leader rule: only a member that knows its
+            // term's leader and applied that term's designation says who the
+            // designee is.
+            Some(_) if !self.plane.designation_view_current() => DesigneeStanding::Unsettled,
             Some(designation) if designation.node_id == self.plane.node_id() => {
                 DesigneeStanding::Designee
             }
@@ -2938,6 +2971,35 @@ pub(crate) mod fixture {
         observe("crossing-released");
     }
 
+    /// The test's hold at one bootstrap step, so it can kill the process
+    /// there: while the file named by `RIFFDB_TEST_BOOTSTRAP_HOLD` exists and
+    /// holds `step`, a process reaching `step` reports `bootstrap-held` with
+    /// it and waits for the file to change. The steps are `begun` (the
+    /// source's artifact is built and its bootstrap hold committed),
+    /// `transfer` (the receiver made its
+    /// first page durable), `attach-before` (the source is about to commit
+    /// an attachment) and `attach-after` (it committed one and has not
+    /// answered). It gives up after two minutes, so a lost release cannot
+    /// hold a daemon forever.
+    pub(crate) async fn hold_bootstrap_step(step: &str) {
+        let at = |step: &str| {
+            std::env::var_os("RIFFDB_TEST_BOOTSTRAP_HOLD")
+                .and_then(|path| std::fs::read_to_string(PathBuf::from(path)).ok())
+                .is_some_and(|held| held.trim() == step)
+        };
+        if !at(step) {
+            return;
+        }
+        observe(&format!("bootstrap-held\t{step}"));
+        let mut tick = tokio::time::interval(Duration::from_millis(10));
+        for _ in 0..12_000 {
+            if !at(step) {
+                break;
+            }
+            tick.tick().await;
+        }
+    }
+
     /// The test's foreign answer: while the file named by
     /// `RIFFDB_TEST_FORK_ANSWER_FOREIGN` exists, a ready designee answers
     /// every tail or follower open of another incarnation `FOREIGN_LINEAGE`,
@@ -3015,6 +3077,30 @@ pub(crate) mod fixture {
                 reported = false;
             } else if !reported && plane.held_lease_expired() {
                 observe(&format!("{PREFIX}\tlease-expired"));
+                reported = true;
+            }
+            tick.tick().await;
+        }
+    }
+
+    /// The test's hold on apply: while the file named by
+    /// `RIFFDB_TEST_APPLY_HOLD` exists, committed control entries wait before
+    /// they are applied, so the node's applied designation stays behind its
+    /// log while it votes and appends. The node reports `apply-held` once an
+    /// entry waits, and applies again once the file is removed.
+    async fn watch_apply_hold(plane: Arc<ControlPlane>, observe: fn(&str)) {
+        let Some(path) = std::env::var_os("RIFFDB_TEST_APPLY_HOLD").map(PathBuf::from) else {
+            return;
+        };
+        let mut reported = false;
+        let mut tick = tokio::time::interval(Duration::from_millis(10));
+        loop {
+            let held = path.exists();
+            plane.hold_apply(held);
+            if !held {
+                reported = false;
+            } else if !reported && plane.apply_waiting() {
+                observe(&format!("{PREFIX}\tapply-held"));
                 reported = true;
             }
             tick.tick().await;
@@ -3158,6 +3244,8 @@ pub(crate) mod fixture {
         observe(&format!("{PREFIX}\tstarted\t{id}"));
         let lease_hold = tokio::spawn(watch_lease_hold(Arc::clone(&plane), observe));
         let _lease_hold = AbortOnDrop(lease_hold);
+        let apply_hold = tokio::spawn(watch_apply_hold(Arc::clone(&plane), observe));
+        let _apply_hold = AbortOnDrop(apply_hold);
         let transfer = tokio::spawn(watch_transfer(Arc::clone(&plane), observe));
         let _transfer = AbortOnDrop(transfer);
         // Each designation attempt's outcome, as the driver records it, also

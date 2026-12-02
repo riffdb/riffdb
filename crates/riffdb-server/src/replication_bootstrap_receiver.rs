@@ -202,6 +202,9 @@ impl BootstrapReceiverTransferJob {
         .await?;
         let (owner, progress) = returned.separate();
         self.owner = Some(owner);
+        // A test's kill point once a page is durable, mid-transfer.
+        #[cfg(feature = "test-fixtures")]
+        crate::control_plane_host::fixture::hold_bootstrap_step("transfer").await;
         Ok(progress)
     }
     /// Creates or resumes the fixed managed candidate after complete source EOF.

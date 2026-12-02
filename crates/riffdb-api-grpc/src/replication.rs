@@ -56,6 +56,12 @@ impl ReplicationService for GrpcApplication {
         // admits. One still starting, or with no applied designation, stays
         // unavailable.
         let not_designee = self.answers_not_designee(lifecycle.as_ref());
+        // A member whose designation view is not current answers neither
+        // designee nor not-designee: `UNAVAILABLE`, whatever its own
+        // lifecycle admits (Raft's known-leader rule).
+        if self.answers_unsettled(lifecycle.as_ref()) {
+            return Err(service_not_ready());
+        }
         let service = lifecycle.admit_replication();
         if service.is_none() && !not_designee {
             return Err(service_not_ready());
@@ -254,6 +260,15 @@ impl GrpcApplication {
             && lifecycle
                 .admit_control_plane()
                 .is_some_and(|handler| handler.designee_standing() == DesigneeStanding::NotDesignee)
+    }
+
+    /// Whether this is the cluster listener of a member whose view of the
+    /// designee is not current: it answers a member stream `UNAVAILABLE`.
+    pub(crate) fn answers_unsettled(&self, lifecycle: &dyn GrpcLifecycleRoute) -> bool {
+        self.member_streams == MemberStreams::ClusterListener
+            && lifecycle
+                .admit_control_plane()
+                .is_some_and(|handler| handler.designee_standing() == DesigneeStanding::Unsettled)
     }
 
     /// Binds a stream to the member whose hold it names (ADR-0393 decisions

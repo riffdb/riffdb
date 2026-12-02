@@ -95,6 +95,12 @@ pub enum DesigneeStanding {
     Designee,
     /// The applied designation names another member.
     NotDesignee,
+    /// This node's view is not current by the Raft known-leader rule: it
+    /// knows no leader of its vote's term, or its applied latest designation
+    /// was not made in that term. It says neither who is the designee nor
+    /// that it is not, and answers a member stream `UNAVAILABLE`, which a
+    /// joiner retries.
+    Unsettled,
 }
 
 /// How a replication stream that names a hold stands against the applied

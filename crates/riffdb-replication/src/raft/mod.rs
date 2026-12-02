@@ -5,6 +5,8 @@
 mod authority;
 #[cfg(feature = "test-fixtures")]
 pub(crate) use authority::renewal_hold;
+#[cfg(feature = "test-fixtures")]
+pub(crate) use state_machine::apply_hold;
 mod driver;
 mod inbound;
 mod log_store;
@@ -446,6 +448,16 @@ impl Binding {
             membership,
             metrics.current_leader,
         ))
+    }
+
+    /// Whether this node's view of the designee is current (ADR-0414
+    /// Amendment 4 decision 2): it knows the current leader in its vote's
+    /// term t, as the authority task publishes it, and its applied latest
+    /// designation was made in t. Atomic loads and one clock read.
+    pub(crate) fn designation_view_current(&self) -> bool {
+        self.shared
+            .knows_leader_in_vote_term()
+            .is_some_and(|term| self.shared.designation_made_in(term))
     }
 
     pub(crate) fn is_leader(&self) -> bool {

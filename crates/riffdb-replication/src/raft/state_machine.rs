@@ -107,6 +107,8 @@ impl RaftStateMachine<ControlConfig> for StateMachine {
     {
         while let Some(item) = entries.next().await {
             let (entry, responder) = item?;
+            #[cfg(feature = "test-fixtures")]
+            apply_hold::wait().await;
             let record = entry_to_record(&entry)?;
             let mut state = self.shared.state();
             let outcome = state.apply(&record).map_err(io_error)?;
@@ -156,5 +158,36 @@ impl RaftStateMachine<ControlConfig> for StateMachine {
             .as_ref()
             .map(to_snapshot)
             .transpose()
+    }
+}
+
+/// A test's hold on apply: while held, the next entry waits before it is
+/// applied, so the node keeps voting and appending while its applied state
+/// stays behind its log. Built only with the test fixtures.
+#[cfg(feature = "test-fixtures")]
+pub(crate) mod apply_hold {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    static HELD: AtomicBool = AtomicBool::new(false);
+    /// Whether an entry is waiting on the hold.
+    static WAITING: AtomicBool = AtomicBool::new(false);
+
+    /// Holds or releases apply.
+    pub(crate) fn set(held: bool) {
+        HELD.store(held, Ordering::SeqCst);
+    }
+
+    /// Whether an entry is waiting on the hold now.
+    pub(crate) fn waiting() -> bool {
+        WAITING.load(Ordering::SeqCst)
+    }
+
+    pub(super) async fn wait() {
+        while HELD.load(Ordering::SeqCst) {
+            WAITING.store(true, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        WAITING.store(false, Ordering::SeqCst);
     }
 }

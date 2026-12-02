@@ -249,6 +249,9 @@ impl BootstrapSourceJobs {
         lineage: riffdb_storage_api::ChangelogLineageV3,
         acknowledged: ChangelogHistoryPointV3,
     ) -> Result<(), Refusal> {
+        // A test's kill points on either side of the attachment's commit.
+        #[cfg(feature = "test-fixtures")]
+        crate::control_plane_host::fixture::hold_bootstrap_step("attach-before").await;
         let permit = Arc::clone(&self.capacity)
             .try_acquire_owned()
             .map_err(|_| unavailable())?;
@@ -269,6 +272,8 @@ impl BootstrapSourceJobs {
             },
         )
         .await?;
+        #[cfg(feature = "test-fixtures")]
+        crate::control_plane_host::fixture::hold_bootstrap_step("attach-after").await;
         self.notify_acknowledgement();
         Ok(())
     }
@@ -537,6 +542,10 @@ impl BootstrapSourceJob {
         }
         let owner = self.owner.take().ok_or_else(unavailable)?;
         let owner = run_step(owner, self.deadline, RedbBootstrapSourceBuild::finish).await?;
+        // A test's kill point once the hold's commit, which returns an
+        // anchor registration to awaiting bootstrap, is durable.
+        #[cfg(feature = "test-fixtures")]
+        crate::control_plane_host::fixture::hold_bootstrap_step("begun").await;
         Ok(HeldBootstrapSourceJob {
             owner: Some(owner),
             deadline: self.deadline,

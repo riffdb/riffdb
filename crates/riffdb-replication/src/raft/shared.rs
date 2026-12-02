@@ -1,9 +1,9 @@
 //! State shared by the log store, the state machine and the facade.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
-use riffdb_commit::ControlVoteCell;
+use riffdb_commit::{AuthorityInstant, ControlLeaseClock, ControlVoteCell};
 use riffdb_storage_api::control_store::{
     ControlMembershipV1, ControlNodeIdV1, ControlStateMachineV1,
 };
@@ -30,6 +30,13 @@ pub(crate) struct Shared {
     closed_through: AtomicU64,
     /// The authority cell's writer, until the binding takes it.
     writer: WriterSlot,
+    /// The leader this node knows in its vote's term (ADR-0414 Amendment
+    /// 4): that term and a deadline on the lease clock, published from the
+    /// metrics watch by the authority task; `None` while none is known.
+    known_leader: Mutex<Option<(u64, AuthorityInstant)>>,
+    /// The lease clock the known leader's deadline is on, set by the
+    /// authority task as it starts.
+    lease_clock: Mutex<Option<Arc<dyn ControlLeaseClock>>>,
 }
 
 /// The membership inbound control RPCs bind against.
@@ -86,9 +93,63 @@ impl Shared {
             initial: RwLock::new(initial),
             closed_through: AtomicU64::new(0),
             writer,
+            known_leader: Mutex::new(None),
+            lease_clock: Mutex::new(None),
         };
         shared.publish_vote();
         shared
+    }
+
+    /// Sets the lease clock the known leader's deadline is read on.
+    pub(crate) fn set_lease_clock(&self, clock: Arc<dyn ControlLeaseClock>) {
+        *self
+            .lease_clock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(clock);
+    }
+
+    /// Publishes the leader this node knows: its term and deadline, or none.
+    pub(crate) fn publish_known_leader(&self, known: Option<(u64, AuthorityInstant)>) {
+        *self
+            .known_leader
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = known;
+    }
+
+    /// Whether this node knows the current leader in its persisted vote's
+    /// term now: the published term is that term and its deadline has not
+    /// passed on the lease clock. A clock that cannot be read fails closed.
+    pub(crate) fn knows_leader_in_vote_term(&self) -> Option<u64> {
+        let known = *self
+            .known_leader
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (term, deadline) = known?;
+        if term != self.vote_term.load(Ordering::SeqCst) {
+            return None;
+        }
+        let clock = self
+            .lease_clock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()?;
+        (clock.try_now()? < deadline).then_some(term)
+    }
+
+    /// Whether the applied latest designation was made in `term`: its epoch
+    /// is the epoch base plus `term` (decision 4). `false` without a
+    /// designation or a known base.
+    pub(crate) fn designation_made_in(&self, term: u64) -> bool {
+        let base = self.epoch_base.load(Ordering::SeqCst);
+        if base == UNKNOWN_BASE {
+            return false;
+        }
+        let Some(epoch) = vote_epoch(base, term) else {
+            return false;
+        };
+        self.state()
+            .designation
+            .is_some_and(|designation| designation.epoch == epoch)
     }
 
     /// The vote cell maps the persisted vote's term to an epoch once the

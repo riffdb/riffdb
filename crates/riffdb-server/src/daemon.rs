@@ -1743,6 +1743,18 @@ async fn run_multi_database_server(
                 shutdown_multi_before_ready(&mut transport, graphs).await?;
                 return Err(control_plane_start_error(error));
             }
+            // A member takes part in its control plane before its follower
+            // generation serves: while it resumes, crosses or rebuilds its
+            // store from the designee it still votes and acknowledges appends
+            // on its cluster listener, so a cluster that needs its vote keeps
+            // a leader (ADR-0393 Amendment 1 decisions 1 and 6(c)).
+            if crate::control_plane_host::hosted() {
+                if let Err(source) = bind_transport(&mut transport) {
+                    shutdown_multi_before_ready(&mut transport, graphs).await?;
+                    return Err(source);
+                }
+                crate::control_plane_host::start_held();
+            }
             let (maintenance_triggers, maintenance_receiver) = maintenance_trigger_channel();
             let maintenance = MaintenanceController::new_with_migration_exclusion(
                 shared_maintenance_storage(maintenance_storage),

@@ -511,6 +511,21 @@ impl ControlPlane {
         crate::raft::renewal_hold::set(held);
     }
 
+    /// Holds or releases this process's apply: while held, committed
+    /// entries wait before they are applied, so the applied state stays
+    /// behind the log while the node votes and appends. Test-only.
+    #[cfg(feature = "test-fixtures")]
+    pub fn hold_apply(&self, held: bool) {
+        crate::raft::apply_hold::set(held);
+    }
+
+    /// Whether an entry waits on [`Self::hold_apply`] now. Test-only.
+    #[cfg(feature = "test-fixtures")]
+    #[must_use]
+    pub fn apply_waiting(&self) -> bool {
+        crate::raft::apply_hold::waiting()
+    }
+
     /// Whether the lease held by [`Self::hold_lease_renewal`] has ended on
     /// the lease clock. Test-only.
     #[cfg(feature = "test-fixtures")]
@@ -539,6 +554,17 @@ impl ControlPlane {
     #[must_use]
     pub fn is_leader(&self) -> bool {
         self.binding.is_leader()
+    }
+
+    /// Whether this node may say who the designee is: it knows a current
+    /// leader in its vote's term, and its applied latest designation was
+    /// made in that term (the Raft known-leader rule). A member whose view
+    /// is not current, such as one restarted and not yet heard from a
+    /// leader, or one that has not applied its term's designation, answers
+    /// neither designee nor not-designee.
+    #[must_use]
+    pub fn designation_view_current(&self) -> bool {
+        self.binding.designation_view_current()
     }
 
     /// The effective membership.

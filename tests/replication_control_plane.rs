@@ -24,6 +24,8 @@ mod acknowledgement;
 mod bootstrap;
 #[path = "replication_control_plane/cluster_cli.rs"]
 mod cluster_cli;
+#[path = "replication_control_plane/designee_view.rs"]
+mod designee_view;
 #[path = "replication_control_plane/endpoint.rs"]
 mod endpoint;
 #[path = "replication_control_plane/failover.rs"]
@@ -969,7 +971,11 @@ async fn three_daemons_form_a_control_group_over_verified_tls() {
         )
         .await
         {
+            // Not listening yet, or listening with its plane running before
+            // its generation serves, which refuses a frontier report
+            // (ADR-0393 Amendment 1 decision 4).
             Outcome::Refused => {}
+            outcome if outcome == refused_as(ControlRpcRefusalV1::Unavailable) => {}
             outcome => break outcome,
         }
     };

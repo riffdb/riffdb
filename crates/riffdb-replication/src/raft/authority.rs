@@ -152,6 +152,31 @@ pub(crate) fn authority(
 /// The deadline `window` after the converted send time `sent`. It never
 /// reaches [`AuthorityInstant::UNBOUNDED`], which only a self-quorum leader
 /// holds, and an overflow closes the cell.
+/// The leader this node knows in its vote's term (ADR-0414 Amendment 4
+/// decision 1), as that term and a deadline on the lease clock: itself while
+/// it holds admitting authority, until its lease expiry (`decided`); or the
+/// other node its committed vote names, from OpenRaft's last contact with
+/// that leader, which OpenRaft clears at restart and on every vote change,
+/// until the contact is `lease` old.
+pub(crate) fn known_leader(
+    me: ControlNodeIdV1,
+    metrics: &RaftMetrics<ControlConfig>,
+    decided: Option<(u64, LeadershipEpochV1, AuthorityInstant)>,
+    samples: &OffsetSamples,
+    lease: u64,
+) -> Option<(u64, AuthorityInstant)> {
+    if let Some((term, _, deadline)) = decided {
+        return Some((term, deadline));
+    }
+    let vote = &metrics.vote;
+    if !vote.committed || vote.leader_id.voted_for == me || metrics.state == ServerState::Leader {
+        return None;
+    }
+    let contact = metrics.last_leader_contact.as_ref()?;
+    let deadline = bounded_deadline(samples.convert(**contact)?, lease)?;
+    Some((vote.leader_id.term, deadline))
+}
+
 fn bounded_deadline(sent: u64, window: u64) -> Option<AuthorityInstant> {
     let deadline = sent
         .checked_add(window)?
@@ -195,6 +220,7 @@ pub(crate) async fn run(
     let refresh = refresh.min(lease / 8);
     let mut metrics = raft.metrics();
     let mut samples = OffsetSamples::new(lease);
+    shared.set_lease_clock(Arc::clone(&clock));
     loop {
         // The lease clock is read first, so a suspension between the two
         // reads only shrinks the sample (annex 4.3). A failed read records
@@ -210,6 +236,11 @@ pub(crate) async fn run(
         };
         #[cfg(feature = "test-fixtures")]
         let decided = renewal_hold::cap(decided, reading);
+        let known = {
+            let current = metrics.borrow_watched();
+            known_leader(me, &current, decided, &samples, nanos(lease))
+        };
+        shared.publish_known_leader(known);
         {
             let writer = slot.lock().unwrap_or_else(PoisonError::into_inner);
             let Some(writer) = writer.as_ref() else {
