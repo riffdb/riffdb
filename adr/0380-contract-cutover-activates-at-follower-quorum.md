@@ -10,12 +10,17 @@ requires: [ADR-0352, ADR-0337, ADR-0353, ADR-0387]
 amends: [ADR-0352, ADR-0353]
 supersedes: []
 requirements: [MIG-022, MIG-023, MIG-024, REP-003, REP-004, REP-005, REP-006, REP-010, CQA-001, CQA-002, CQA-003, CQA-004, CQA-005, CQA-006, CQA-007, CQA-008, CQA-009, CQA-010, CQA-011, CQA-012, CQA-013, CQA-014, CQA-015, CQA-016, CQA-017]
-packages: [WP-953, WP-958, WP-959, WP-960, WP-955]
+packages: [WP-953, WP-958, WP-959, WP-960, WP-955, WP-1013]
 # No deferred obligation: no proof exists before building. Each planned proof
 # is a pending requirement CQA-001..CQA-017 owned by the package that was to
 # deliver it, worded in
 # docs/architecture/CONTRACT-CUTOVER-QUORUM-PENDING-REQUIREMENTS.md and added
 # to SPEC.md, this record and the packages by the acceptance commit.
+# Amendment 3's obligations are added at WP-1013 closure, as ADR-0418 did: no
+# proof exists before building. Planned proofs (Amendment 3 item 9):
+# a_slow_attempt_withdraws_and_retries_without_failing_a_parked_write,
+# a_crash_at_the_commit_point_resolves_to_withdrawal_or_completion,
+# exhausted_attempts_pause_with_the_cause_in_status.
 obligations: []
 review_triggers:
   - Any primary or follower surface answers under the successor before the activation threshold has durably prepared the cutover, live or after a restart or promotion.
@@ -30,6 +35,7 @@ review_triggers:
   - The predecessor store is opened as a source while the receipt is Activating, or a withdrawal or marker rule is stated against anything but the exact tail.
   - Any transaction of any kind commits on the primary's predecessor or source stage while a proposal is open, or a frame after P other than C is shipped after the held notice.
   - A mixed-version or mixed-order upgrade path is added for this protocol revision.
+  - Any step before `Activating` runs past the hold deadline without ending the attempt, `Activating` is written after it, or the retry bound, backoff or hold becomes configurable.
   - An acceptance stamp is written by anyone other than the maintainer.
 ---
 # ADR-0380: Contract Cutover Activates At Follower Quorum
@@ -116,6 +122,35 @@ rule are `release/evidence/wp-958/cutover-write-park.json`, checked by
 3. **Requirement.** The acceptance commit restates `CQA-009` in the annex:
    "measured on both bench profiles" becomes "measured on the C3D bench
    profile".
+
+### Amendment 3: an attempt that cannot swap within the hold withdraws (proposed)
+
+WP-1009 found on 2026-12-02 that on a heavily loaded host (load average 15 to
+45) parked writes failed with `StorageUnavailable` during a local-acknowledgement
+cutover, at 974036f75 and 929b1c717 as well: the swap ended 5 to 6.5 s after
+the proposal opened, past the 3 s park ceiling, while the drain took under
+10 ms. Reading **[R]**: decision 11's deadline starts only when the quorum wait
+starts, after the final replay and compose, and is not applied under local
+acknowledgement (`daemon_online_migration.rs`, `settle_on_live_predecessor`);
+after three deferrals the drain runs under the whole 3 s ceiling
+(`MAX_DEFERRED_CUTOVER_ATTEMPTS`, `online_migration_driver.rs:34`); and the
+catch-up worker closes the source stage (`:569`) so the cutover reopens it under
+the hold (`open_stage_or_fail_closed`, about 340 ms per open measured earlier).
+Hold to proposal is the largest measured share of the swap (C3D at most 68.7 of
+125.6 ms; workstation 405.5 of 626.6 ms; `release/evidence/wp-958/cutover-write-park.json`).
+Which step took the time on the loaded host is **[U]**. Maintainer decision,
+2026-12-02: abort and retry, as gh-ost's cut-over lock timeout does; a write
+never fails because of a cutover.
+
+1. **One hold deadline.** Every attempt, under any acknowledgement mode, has one deadline D: the instant the gate enters proposal mode, plus the 3 s park ceiling, minus the swap budget (1,550 ms, Amendment 2). Every write parks at or after that instant, so D leaves each one the whole swap budget. The drain, the final replay, compose and the quorum wait (also bounded by `quorum_ack_timeout_ms` from its start) each stop at D. This D is decision 11's deadline; the 250 ms convergence budget and the escalation to the full ceiling after three deferrals are removed.
+2. **Before the hold.** The catch-up worker hands its open source stage to the cutover instead of closing it, so the hold opens with the stage open and within the readiness bound; a pause or abort in between closes it as the worker does today. P is still read after the journal checkpoint under the hold (decision 5).
+3. **Commit point: `Activating`.** The primary writes `Activating` only if D has not passed, checked in the critical section that already checks for a pause or abort and seals the store, under the receipt lock (`activate_held_cutover`, `seal_for_held_cutover`). Until that write the attempt ends cleanly: before `Proposed` nothing is durable and the receipt stays `CatchingUp`; from `Proposed` decision 12 withdraws it with reason `Deadline`, and the parked writes proceed on the predecessor once the withdrawal commits locally. From `Activating` the swap is committed and finishes (decisions 10 and 16): held notice, quiesce, commit C, close the predecessor, rename, open and build the successor, intents, `Complete`, routes, paced release. The swap budget now bounds that phase alone, which Amendment 2's value, measured from hold to release, over-covers. A committed swap that still overruns the ceiling answers the remaining waiters the typed retryable refusal as today; the budget makes this rare.
+4. **Crash at the commit point.** The check and the `Activating` write are one critical section, so a crash leaves `Proposed` (start-up withdraws, decision 16, and the cutover retries) or `Activating` (start-up completes it); a crash before `Proposed` leaves nothing to resolve.
+5. **Followers.** The held notice is sent only after `Activating` (decision 10), so an attempt ended at D sent none. Followers delete their prepared markers when they apply the withdrawal (decision 12) and report readiness again; the retry waits for readiness, and decision 13's membership freeze ends with the withdrawal as today.
+6. **Retry and stall.** An attempt ended at D, by a prepare refusal or as superseded, before or after `Proposed`, retries after decision 12's backoff (1 s doubling to 60 s). After 10 consecutive such attempts (about four minutes) the driver pauses the migration as `riffdb migrate pause` does, keeping the stage, with `last_withdrawal` set to the last cause; status shows `PAUSED`, `proposal_attempts` and `last_withdrawal`, and `riffdb migrate resume` starts a new count. The count is held in memory and restarts with the process. Nothing is configurable: the bound, backoff, ceiling and budget are constants. This item replaces decision 12's "unbounded".
+7. **SPEC.** The acceptance commit replaces, in `MIG-022`, "a proposal that is not prepared in time MUST be withdrawn with every stage retained and proposed again" with "an attempt that is not prepared, or cannot begin its swap with the swap budget left of the park ceiling, MUST be withdrawn before it activates, with every stage retained, and proposed again after a backoff; after ten consecutive such attempts the migration MUST pause with the cause in its status".
+8. **Interface safety.** No application, CLI, MCP, SDK or configuration surface changes. No caller can extend the hold, activate past D, withdraw after `Activating`, or change the bound; pause and resume remain the only controls. A writer parks at most once per attempt, within the ceiling, and fails only if a committed swap overruns it.
+9. **Proofs (WP-1013).** Real daemons under production durability, written first and RED on main, in `tests/storage_recovery/online_cutover_hold_deadline.rs`: `a_slow_attempt_withdraws_and_retries_without_failing_a_parked_write` (a test-fixtures delay before the commit point on the first two attempts, under local and quorum acknowledgement: no write fails, two `Deadline` withdrawals, the follower's markers deleted, then activation); `a_crash_at_the_commit_point_resolves_to_withdrawal_or_completion` (a process kill just before and just after the `Activating` write); `exhausted_attempts_pause_with_the_cause_in_status` (a persistent delay: ten attempts, then `PAUSED` with `last_withdrawal = DEADLINE` and no failed write; resume cuts over once it is lifted). **[U] Verify first, stop if false:** under the WP-1009 load the committed phase stays within 1,550 ms once the stage opens before the hold.
 
 ## Options considered
 

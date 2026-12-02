@@ -43830,3 +43830,50 @@ work_packages:
     interface_safety: No application, CLI, MCP, SDK or configuration surface changes; no caller can choose a direct or journaled commit, supply an expected hash, skip a precondition, or receive a claim, lease or acknowledgement before it is durable.
     scale: At most 16 outbox rows or one consumer with at most 4,096 delivery rows per frame within the frame byte bound, writer-lease residence limited to in-memory staging and one lane append, one receipt per frame, and the existing suffix, overlay and checkpoint ceilings.
   human_review_triggers: *id001
+- id: WP-1013
+  name: A cutover attempt that cannot swap within the hold withdraws and retries
+  tier: guarantee
+  depends_on: [WP-958, WP-1009]
+  objective: After exact acceptance of ADR-0380 Amendment 3, give every cutover attempt one hold
+    deadline from the gate's proposal mode (item 1), hand the open source stage from catch-up to
+    the cutover (item 2), write Activating only before that deadline and otherwise end the
+    attempt cleanly (items 3 to 5), retry with decision 12's backoff and pause after ten
+    consecutive attempts with the cause in status (item 6), and install item 7's MIG-022 text.
+  requirements: [MIG-022, MIG-024, CQA-009]
+  required_adrs: [ADR-0380, ADR-0352, ADR-0387]
+  allowed_paths:
+  - SPEC.md
+  - work_packages.yaml
+  - adr/0380-contract-cutover-activates-at-follower-quorum.md
+  - crates/riffdb-server/src/daemon.rs
+  - crates/riffdb-server/src/daemon_online_migration.rs
+  - crates/riffdb-server/src/online_migration_driver.rs
+  - crates/riffdb-server/src/online_cutover_proposal.rs
+  - crates/riffdb-server/src/online_cutover_probe.rs
+  - crates/riffdb-server/src/cutover_quorum.rs
+  - crates/riffdb-server/src/cutover_quorum_tests.rs
+  - crates/riffdb-server/src/maintenance_adapter.rs
+  - crates/riffdb-server/src/maintenance_migration.rs
+  - crates/riffdb-storage-redb/src/online_migration.rs
+  - tests/storage_recovery/online_migration_cutover_matrix.rs
+  - tests/storage_recovery/online_cutover_hold_deadline.rs
+  - docs/contracts/MIGRATIONS.md
+  deliverables:
+  - "Item 1: one deadline D per attempt from the gate's proposal mode, applied to the drain, final replay, compose and quorum wait under every acknowledgement mode; CUTOVER_CONVERGENCE_BUDGET and MAX_DEFERRED_CUTOVER_ATTEMPTS removed."
+  - "Item 2: the catch-up worker hands its open source stage to the cutover; pause and abort in between close it."
+  - "Items 3 to 5: Activating written only before D, in the critical section that checks pause and abort; otherwise the attempt ends before Proposed or is withdrawn with reason Deadline."
+  - "Item 6: backoff for every ended attempt, a pause after ten consecutive ones with last_withdrawal set, and the count reset by resume; docs/contracts/MIGRATIONS.md states it."
+  - "Item 7: MIG-022 text installed in SPEC.md."
+  - "Item 9: a_slow_attempt_withdraws_and_retries_without_failing_a_parked_write, a_crash_at_the_commit_point_resolves_to_withdrawal_or_completion and exhausted_attempts_pause_with_the_cause_in_status in tests/storage_recovery/online_cutover_hold_deadline.rs, written first and RED on main; the [U] premise measured under the WP-1009 load before building."
+  - "Closure: Amendment 3's three obligations added to ADR-0380's front matter."
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1013
+  - ./scripts/ci-all
+  exit_gate: Under induced pre-commit slowness no parked write fails, each slow attempt is withdrawn
+    or ended before Activating and retried, and the cutover completes; a kill at the commit point
+    resolves to a withdrawal or a completion; ten slow attempts pause the migration with the cause
+    in status.
+  standing_design_tests:
+    interface_safety: No application, CLI, MCP, SDK or configuration surface changes; no caller can extend the hold, activate past the deadline, withdraw after Activating, or change the retry bound; pause and resume remain the only controls.
+    scale: One deadline and one in-memory attempt count per migration, at most ten attempts before a pause, the existing 4,096 waiters and 3 s park ceiling, and one open stage handed over rather than reopened.
+  human_review_triggers: *id001
