@@ -23,6 +23,7 @@ review_triggers:
   - Recovery accepts a redb frontier that is not a frame boundary of the retained suffix, or replays a frame at or below that frontier.
   - A source drain materializes more than 256 transitions or 1 MiB under the writer lease, or waits for a checkpoint while holding it.
   - A frame is split across extents, or a sealed extent's footer or seal walk exceeds a compiled bound.
+  - Under Amendment 1, a sealed extent's frames and footer exceed its extent file, a seal renames an extent it refused, or the fullness threshold reserves less than the padded footer for the extent's frame count plus one.
 ---
 # ADR-0417: Checkpoints Materialize In Place And The Journal Rotates Only When Full
 
@@ -77,7 +78,9 @@ complementary record drafted separately.
    for the rotation and writes the frame whole into the new extent; a frame
    is never split. A rotation checkpoints its remaining suffix and seals the
    extent as today, completing a missing spare under ADR-0317 Amendment 1
-   item 4 as amended.
+   item 4 as amended. *(Amended by Amendment 1, proposed: the threshold
+   also reserves the padded sealed footer for the extent's frame count plus
+   one.)*
 4. **In-place cut.** A checkpoint takes the published suffix's frames and
    counters as its batch and records the cut: the end position of the batch's
    last frame, its frontier and hash. The runtime keeps its lane, generation
@@ -141,7 +144,9 @@ complementary record drafted separately.
     never fills is never retired, though its space was preallocated anyway.
     Fill writes fall from at least 2.5 times frame bytes to about 1.05 times.
     A footer holds at most capacity over the 4 KiB frame alignment, 77,824
-    entries, against at most 32,768 before. Backup and restore copy and
+    entries, against at most 32,768 before. *(Amended by Amendment 1,
+    proposed: the frames and their footer fit the extent file, so a footer
+    holds at most about 74,340 entries Standard; the reader's bound stands.)* Backup and restore copy and
     validate the same sealed and live extents (ADR-0263 Amendment 1 A5): the
     same bytes in fewer files, and the live extent carries more checkpointed
     frames. Followers have no journal (REP-002), bootstrap from that archive,
@@ -154,6 +159,70 @@ complementary record drafted separately.
     position, frontier and hash, and an anchor followed by frames is the state
     every in-lease drain leaves. No durable encoding, configuration or public
     operation changes.
+
+### Amendment 1: fullness reserves the sealed footer (proposed)
+
+WP-1010's adversarial review found on 2026-12-02 that decision 3 reserves one
+maximum padded frame but not the sealed footer. The seal
+(`seal_extent_with_media`) writes the footer at the frames' tail and sets the
+file length to frames plus footer without comparing it with the extent file,
+while every reader (`read_selected_extent_header`) refuses a file longer than
+its header slots plus data capacity. A footer costs 192 bytes a frame, up to
+about 14 MiB Standard, so an extent of many small frames that then admits one
+large frame below the threshold seals without error and is then refused as
+corrupt by retention, backup and recovery. Reproduced on the test build's
+40 MiB extent: 64 small frames, a filler frame to one page below the
+threshold, and one 16 MiB frame sealed at 41,963,520 bytes against 41,951,232.
+
+1. **Fullness reserves the footer.** Decision 3's threshold becomes the data
+   capacity less one maximum padded frame less the padded sealed footer for
+   the extent's frame count plus one. Physical bytes in use at or past it
+   rotate the extent, so below it the next frame of up to the profile maximum
+   and the footer then indexing every frame both fit the extent file. That is
+   about 290 MiB Standard when every frame is one 4 KiB alignment unit, up to
+   about 304 MiB with few large frames, and about 3.8 MiB Compact at most.
+   Spare-preparation fullness (decision 8) divides by the same threshold. The
+   admission capacity check, physical bytes after the frame at most the data
+   capacity, gains the same footer term, so a frame past it waits off the
+   lease for the rotation as decision 3 says.
+2. **Frame count.** The writer counts each frame it appends to the active
+   extent and restarts the count at zero when a rotation installs a new
+   extent; an in-place checkpoint keeps it, as it keeps the physical byte
+   count (decision 4). Frames already before the tail when the store opens
+   count as their physical bytes over the 4 KiB frame alignment, an upper
+   bound that never undercounts and reads nothing at open; it can rotate a
+   reopened extent of large frames up to about 14 MiB early.
+3. **Seal-time refusal.** Before the seal writes the anchored header or the
+   footer, and when it resumes over a footer already written, it checks that
+   the frames' tail plus the padded footer is at most the extent file size.
+   Otherwise it refuses with a typed capacity error, writes nothing, never
+   renames the extent, and leaves it at the sealing name, where the next seal
+   or rotation refuses it the same way and fences no acknowledged write.
+   Under item 1 it cannot trigger; it is a defence.
+4. **Bounds and format.** A footer now holds at most about 74,340 entries
+   Standard. The reader's 77,824-entry bound, every durable encoding and every
+   reader are unchanged. Decision 10's retention, backup and follower
+   consequences stand with the smaller threshold.
+
+**Interface safety.** No application, CLI, MCP, SDK or configuration surface
+changes. No caller can size, skip or relocate the footer reservation, seal an
+extent past its file, or make a seal rename an extent it refused. Acknowledged
+writes keep their durability and idempotency; a refused seal refuses the next
+rotation's admission typed, never `CommitStatusUnknown`.
+
+**Scale.** One counter per active extent, no read at open, one comparison per
+admission and seal; the footer stays within its compiled bound.
+
+**Checks.** `a_full_extent_of_small_frames_then_a_maximum_frame_seals_and_reads_back`
+(`journal/tests/sealing_tests.rs`) drives the reviewer's scenario through the
+fullness rule, seals, and reads the extent back fully and by index; it was RED
+on the WP-1010 head before this amendment. `a_seal_past_the_extent_file_refuses_and_never_renames`
+(same file) seals an extent whose frames and footer exceed the file and
+asserts the typed refusal, the unrenamed sealing name and unchanged bytes.
+`small_commands_then_a_large_one_fill_seal_retire_and_back_up`
+(`tests/storage_recovery/in_place_checkpoint_crash.rs`) fills an extent
+through a real daemon with many small commands and then a large one, rotates
+it, and reads, backs up, restores and retires the sealed extent.
 
 ## Options considered
 
