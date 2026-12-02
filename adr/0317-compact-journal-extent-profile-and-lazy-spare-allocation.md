@@ -15,14 +15,6 @@ amends:
 supersedes: []
 requirements: [STO-032, REC-001, REC-002, REC-004, PERF-019, PERF-008]
 packages: [WP-877, WP-1010]
-# WP-1010's proofs do not exist on main, so they are not yet obligations. Its
-# closure adds them, each tagged to STO-032, REC-001 or PERF-008:
-# fresh_database_first_deploy_prepares_no_spare_extent,
-# sustained_writes_never_rotate_onto_an_unprepared_spare and
-# crash_during_paced_spare_preparation_recovers_and_reprepares_at_threshold
-# (Amendment 1 item 9); failed_spare_fill_refuses_one_admission_and_keeps_serving
-# and stale_progress_never_delays_spare_preparation (Amendment 2 item 7, as
-# amended by ADR-0417, whose own proofs replace the outbox test).
 obligations:
   - id: OBL-0317-1
     package: WP-877
@@ -32,6 +24,26 @@ obligations:
     package: WP-877
     summary: Compact journal extent profile defers spare extent creation on initial low-volume writes and prepares the spare at 25% utilization or on-demand checkpoint rotation
     proof: compact_extent_profile_defers_spare_until_utilization_threshold_or_checkpoint_rotation
+  - id: OBL-0317-3
+    package: WP-1010
+    summary: A fresh database's bootstrap and first contract deploy prepare no spare extent and never enter extent maintenance, and a write load past a quarter of extent fullness publishes a spare before the next rotation (Amendment 1 item 9)
+    proof: fresh_database_first_deploy_prepares_no_spare_extent
+  - id: OBL-0317-4
+    package: WP-1010
+    summary: Sustained writes through at least four fullness rotations rotate only onto published spares with no rotation wait, and with preparation held a rotation completes its spare synchronously and loses no acknowledged command (Amendment 1 item 9)
+    proof: sustained_writes_never_rotate_onto_an_unprepared_spare
+  - id: OBL-0317-5
+    package: WP-1010
+    summary: A kill during a paced pause, between chunks, before the header write, or between the publishing rename and its directory sync recovers every acknowledged command on each of two reopens, leaves no scratch or spare, and prepares again only past the threshold (Amendment 1 item 9)
+    proof: crash_during_paced_spare_preparation_recovers_and_reprepares_at_threshold
+  - id: OBL-0317-6
+    package: WP-1010
+    summary: A failed in-line fill at a fullness rotation refuses exactly one admission with a typed retryable error, fences nothing, keeps reads and writes serving without reopen, prepares a spare on retry, and every acknowledged command survives a reopen (Amendment 2 items 3 and 7 as amended)
+    proof: failed_spare_fill_refuses_one_admission_and_keeps_serving
+  - id: OBL-0317-7
+    package: WP-1010
+    summary: Progress stored at each frame append starts preparation past a quarter of fullness while a checkpoint is held, before the hold releases (Amendment 2 items 4 and 7)
+    proof: stale_progress_never_delays_spare_preparation
 review_triggers:
   - Changing extent_profile drops uncheckpointed suffix frames or invalidates sealed history-stub locators.
   - Lazy spare allocation permits a checkpoint rotation to proceed without a validated, generation-monotonic replacement active extent.

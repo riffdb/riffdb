@@ -43901,6 +43901,84 @@ work_packages:
     interface_safety: No application, CLI, MCP, SDK or configuration surface changes; no caller can start, place, size or skip a checkpoint, rotation or preparation, move an anchor, or make a drain materialize more under the writer lease.
     scale: One checkpoint in flight and at most one preparation per database, one header write and sync per checkpoint, at most one 2 MiB chunk unsynced, no fill on any drain's path, at most one in-line fill per fullness or reanchor rotation, at most 77,824 footer entries per Standard extent, and no spare below a quarter of extent fullness.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-02'
+    requirements_satisfied: [STO-032, REC-001, REC-002, PERF-008, EFF-002]
+    evidence: RED then GREEN at the public boundary. On a668647b5 with the tests ported -
+      sustained_outbox_delivery_never_rotates_the_journal failed "round 0 - outbox delivery
+      rotated the journal (1 sealed extents)"; journal_rotates_only_when_the_extent_is_full
+      failed "an on-demand checkpoint rotated an extent that was not full";
+      in_place_checkpoint_crash_recovers_every_acknowledged_command failed "abort_before_commit
+      (scheduled) - no in-place checkpoint reached the kill point"; and
+      a_full_extent_retires_and_a_mid_extent_backup_restores failed with the daemon no longer
+      serving under the load (TransportUnavailable). a_mid_extent_backup_restores_and_bootstraps_a_follower
+      passes on a668647b5 (backup, restore and follower bootstrap worked when every checkpoint
+      rotated) and guards them from an anchor in the middle of an extent. The lazy-spare tests
+      were RED on 0753c92a6 and f4b3519bf (86cb6e58e, 0720c2e7a). All pass here - the crash test
+      kills a scheduled (trigger lowered to 512 by a test-fixtures hook) and an on-demand
+      in-place checkpoint at each of four points, each with two reopens. The retirement test
+      retires a whole sealed extent under the online retention lane, backs up a part-full
+      active extent and restores it; the follower test bootstraps a new follower from a
+      restored mid-extent backup to the primary's exact state. riffdb-commit (b280206ed) - a
+      refused command batch open in the transaction-local serial driver kept the first
+      attempt's conflict lease while it re-drove its peers, so every peer on the key waited to
+      its deadline and reported an unknown outcome, which then failed the service's terminal
+      audits and readiness; failed_spare_fill_refuses_one_admission_and_keeps_serving failed 4
+      of 5 with OutcomeUnknown before the fix and passed 4 of 4 after, and
+      refused_batch_open_releases_the_first_lease_before_re_driving_peers was RED (a peer waited
+      5.0 s on the refused lease, at the batch open and, alone, at the first snapshot read) and
+      is GREEN. Perf gate, release profile on the C3D bench host (8 vCPU, AMD EPYC 9B14),
+      perf-surface at 32 clients and 100,000 documents, three interleaved repetitions against
+      a668647b5 - the outbox variant (ordered workspace creates, one event every 200 ms
+      delivered to the durable local spool) ran 5,796 to 5,860 ordered writes/s with 0
+      rotations, 0 rotation waits, 84 to 85 in-place on-demand checkpoints, write maximum 53 to
+      65 ms, ordered p99 37.4 to 38.0 ms and delivery lag at most 210 ms with none over 1 s;
+      a668647b5 ran 1,044 to 1,068/s with 84 to 85 rotations all waiting, write maximum 1,011
+      to 1,014 ms, p99 932 ms and 40 deliveries over 1 s each run. The base variant was not
+      regressed - 6,348 to 6,461 docs/s against 6,116 to 6,176, writer busy 138.4 to 141.3
+      us/doc against 143.4 to 144.0, 1 rotation against 4, none waiting. Fresh-database first
+      deploy 884 to 889 ms on both; lifecycle (open, bootstrap, first deploy, 2,000 writes at 1
+      client, clean close) 4,019 to 4,094 ms against 4,039 to 4,142 over five repetitions, and
+      18,130 to 18,355 against 19,440 to 19,594 ms in the 32-client runs; 1-client writer busy
+      347 to 363 against 363 to 371 us/doc, 0 waits on both.
+    decisions_taken:
+    - The test-fixtures checkpoint request still rotates whatever the fullness, so seal and
+      retention fixtures keep exercising rotation; it travels in a FixtureRotation value whose
+      requesting constructor exists only under test-fixtures and whose requested() is the
+      constant false otherwise, so no production path reaches it.
+    - The scheduled-trigger crash case lowers the 32,768-transition trigger through
+      RIFFDB_TEST_SCHEDULED_CHECKPOINT_TRANSITIONS, read once and accepted only in 1 to 32,768
+      under test-fixtures; release builds keep the constant.
+    - The follower case lives in the replication_follower test binary, which owns the TLS
+      follower fixture; retirement and the restored copy sit beside the fullness test in the
+      in-place crash binary.
+    - The retirement test lets retention catch up before it looks for a retired extent (WP-761
+      keep-up under saturating writes is a fraction of the write rate), writing 8 commands
+      every 2 s to keep checkpoints waking the lane.
+    - The consumer variant of the sustained delivery test stays storage-level
+      (sustained_consumer_delivery_never_rotates_the_journal) - consumer acknowledgement takes
+      the outbox's attributed-write admission, and ADR-0418 (WP-1012) deletes the drain.
+    - The riffdb-service widening (e48ddc3cd) went unused - the readiness failure was the held
+      lease in riffdb-commit. The driver's other early returns were checked; each already
+      drops its attempt or holds no lease.
+    - sealed_full_reader_refuses_footer_tail_beyond_index_limit now sizes its oversized footer
+      from the reader's bound, MAX_SEALED_FOOTER_ENTRIES (77,824), not one checkpoint's suffix.
+    - The perf-surface outbox variant measures ordered writes that emit nothing beside one
+      paced emitter, so each delivery's admission finds a suffix past the 256-transition
+      source bound; ADR-0417 obligations name the boundary tests, with the storage-level
+      identical-contents test proven at the boundary by the fullness test and the non-V3 fence
+      exempt because every store a release opens is Fresh V3.
+    hazards: With an outbox delivering, ordered-write p99 on this build is 37.4 to 38.0 ms
+      against 7.5 to 7.7 ms with none - each delivery's admission still materializes the
+      suffix in place before it proceeds; that is 25 times better than a668647b5's 932 ms, and
+      ADR-0418 (WP-1012) removes the drain and gates p99 against no outbox. The sustained
+      outbox boundary test runs 8 rounds with at least 4 on-demand checkpoints, not the 200
+      drain turns at 2,000/s ADR-0417's Checks describe; the perf gate covers the sustained
+      rate (84 in-place checkpoints per run). Retention keep-up under saturating writes stays
+      low (watermark about 1,000 sequences behind a 63,000-sequence head in the RED-period run),
+      so a full extent retires only once writes slow. The test-fixtures scheduled-trigger hook
+      reads the environment once per process.
 - id: WP-1012
   name: Outbox and event-consumer transitions commit through the journal
   tier: guarantee

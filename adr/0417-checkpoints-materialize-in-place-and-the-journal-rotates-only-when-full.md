@@ -14,9 +14,37 @@ amends:
 supersedes: []
 requirements: [REC-001, REC-002, STO-032, EFF-002]
 packages: [WP-1010]
-# No deferred obligation: no proof exists before building. Each proof named
-# under Checks is tagged with the requirement it proves when WP-1010 closes.
-obligations: []
+obligations:
+  - id: OBL-0417-1
+    package: WP-1010
+    summary: Outbox delivery beside ordered writes checkpoints every oversized suffix in place, delivers every event, and never rotates, prepares or seals an extent; the consumer variant is the storage-level sustained_consumer_delivery_never_rotates_the_journal
+    proof: sustained_outbox_delivery_never_rotates_the_journal
+  - id: OBL-0417-2
+    package: WP-1010
+    summary: A kill before the redb commit, between it and the header sync, during the header write and after it, for a scheduled and an on-demand in-place checkpoint, recovers every acknowledged command on each of two reopens with unchanged results and no rotation
+    proof: in_place_checkpoint_crash_recovers_every_acknowledged_command
+  - id: OBL-0417-3
+    package: WP-1010
+    summary: With writes past every scheduled trigger the journal rotates only at fullness, never on reanchor or wait, with several in-place checkpoints in each extent, and recovers every acknowledged command
+    proof: journal_rotates_only_when_the_extent_is_full
+  - id: OBL-0417-4
+    package: WP-1010
+    summary: Online retention retires a whole sealed extent, and a backup taken while the active extent is part full restores into a fresh directory that recovers and serves every retained command
+    proof: a_full_extent_retires_and_a_mid_extent_backup_restores
+  - id: OBL-0417-5
+    package: WP-1010
+    summary: A mid-extent backup restored over a primary bootstraps a new follower to the primary's exact state, which then streams later writes
+    proof: a_mid_extent_backup_restores_and_bootstraps_a_follower
+  - id: OBL-0417-6
+    package: WP-1010
+    summary: In-place and rotating checkpoints of the same frames leave identical redb contents and source-continuation footprints
+    proof: in_place_and_rotating_checkpoints_leave_identical_redb_contents
+    boundary_proof: journal_rotates_only_when_the_extent_is_full
+  - id: OBL-0417-7
+    package: WP-1010
+    summary: An in-place checkpoint on a store without V3 recovery roots fences instead of writing an anchor recovery could not verify
+    proof: a_store_without_v3_recovery_roots_fences_an_in_place_checkpoint
+    boundary_exempt_reason: Every store a release opens is Fresh V3 (ADR-0399), so a store without V3 recovery roots is reachable only below the public boundary.
 review_triggers:
   - Any checkpoint renames an extent, consumes or prepares a spare, or starts a seal; or the journal rotates for any reason other than fullness or a required reanchor.
   - The active extent's anchor is written before the redb transaction that materializes its batch is durable, or two owners can write the active extent's header at the same time.
