@@ -1276,7 +1276,7 @@ async fn a_primary_whose_acknowledgement_tasks_linger_across_the_swap_opens_the_
     local_acknowledgement_cutover(
         "ack-task-across-swap",
         false,
-        &[("RIFFDB_TEST_ACKNOWLEDGEMENT_LINGER_MS", "2000")],
+        &[("RIFFDB_TEST_ACKNOWLEDGEMENT_LINGER_MS", "400")],
         true,
     )
     .await;
