@@ -9,7 +9,12 @@ use riffdb_storage_api::{
 use tokio::time::Instant;
 
 pub(super) fn storage_failure(error: ChangelogCursorErrorV3) -> ReplicationFailure {
-    ReplicationFailure::Source(error.into())
+    match error {
+        // Typed on the member replication protocol (ADR-0410 Amendment 3
+        // decision 6).
+        ChangelogCursorErrorV3::BootstrapNotPermitted => ReplicationFailure::BootstrapNotPermitted,
+        other => ReplicationFailure::Source(other.into()),
+    }
 }
 fn invalid() -> ReplicationFailure {
     ReplicationFailure::Source(riffdb_errors::ReplicationStreamErrorV3::InvalidPosition)

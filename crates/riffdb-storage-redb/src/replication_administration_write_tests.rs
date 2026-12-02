@@ -902,3 +902,132 @@ fn control_registration_of_a_retired_hold_is_a_conflict() {
     assert_eq!(audit_count(&ports), audits);
     assert_eq!(hold_row(&ports, 0x71), row);
 }
+
+/// ADR-0410 Amendment 3 (CPC-029): a bootstrap hold for an attached
+/// registration still at the anchor returns it to awaiting bootstrap in the
+/// same transaction, keeping its hold and registration point, and it counts
+/// toward nothing; one bootstrap hold per hold id. A registration that
+/// acknowledged past the anchor is refused as not permitted and nothing is
+/// written. A restart validates both and the retained history.
+// req: CPC-029
+#[test]
+fn a_bootstrap_returns_only_an_anchor_registration_to_awaiting_bootstrap() {
+    use riffdb_storage_api::{
+        ChangelogCursorErrorV3, ControlRegistrationOutcomeV1 as Outcome,
+        ControlRegistrationPlacementV1 as Placement, ControlRegistrationPort as _,
+        FollowerRegistrationPhaseV1 as Phase, ReplicationSourceHoldKindV1 as Kind,
+        ReplicationSourceHoldStateV1 as State, ReplicationSourceHoldV1 as Hold,
+    };
+    let (scope, ports, _) = fixture();
+    let at = Timestamp::new(40, 0).unwrap();
+    let mut registered = Vec::new();
+    for hold in [0x51, 0x53] {
+        let Outcome::Registered(record) = ports
+            .register_control_member(control_request(hold, Placement::Anchor), at, &mut |_| true)
+            .unwrap()
+        else {
+            panic!("registered");
+        };
+        registered.push(record.after());
+    }
+    // 0x53 acknowledges past the anchor.
+    let tail = history(&ports).tail();
+    let progressed = registered[1].hold();
+    assert!(
+        ports
+            .replication_source_control()
+            .advance_acknowledgement(Hold::new(
+                progressed.id(),
+                progressed.kind(),
+                progressed.lineage(),
+                tail,
+            ))
+            .unwrap()
+    );
+    let progressed_row = hold_row(&ports, 0x53);
+    let current = history(&ports);
+    let bootstrap =
+        |id: ReplicationSourceHoldIdV1, fence| Hold::new(id, Kind::Bootstrap, current.lineage(), fence);
+
+    // Refused as not permitted: nothing written.
+    let before = history(&ports);
+    assert!(matches!(
+        ports
+            .replication_source_control()
+            .register(bootstrap(progressed.id(), current.tail())),
+        Err(ChangelogCursorErrorV3::BootstrapNotPermitted)
+    ));
+    assert_eq!(history(&ports), before);
+    assert_eq!(hold_row(&ports, 0x53), progressed_row);
+
+    // The anchor registration returns to awaiting bootstrap with its hold.
+    let anchored = registered[0];
+    assert_eq!(anchored.hold().fence(), current.anchor());
+    let cut = current.tail();
+    assert!(
+        ports
+            .replication_source_control()
+            .register(bootstrap(anchored.hold().id(), cut))
+            .unwrap()
+    );
+    let Some(State::Registered(awaiting)) = hold_row(&ports, 0x51) else {
+        panic!("a registration");
+    };
+    assert_eq!(awaiting.phase(), Phase::AwaitingBootstrap);
+    assert_eq!(awaiting.hold(), anchored.hold());
+    assert_eq!(awaiting.registered_at(), anchored.registered_at());
+    assert_eq!(awaiting.generation(), anchored.generation());
+    assert_eq!(awaiting.budget(), anchored.budget());
+    // A resume at the same cut writes nothing; a second begin at another
+    // fence is refused.
+    let resumed = history(&ports);
+    assert!(
+        !ports
+            .replication_source_control()
+            .register(bootstrap(anchored.hold().id(), cut))
+            .unwrap()
+    );
+    assert_eq!(history(&ports), resumed);
+    assert!(
+        ports
+            .replication_source_control()
+            .register(bootstrap(anchored.hold().id(), resumed.tail()))
+            .is_err()
+    );
+    // It counts toward nothing; only the progressed member counts.
+    let observed = ports
+        .published_changelog_snapshot_v3()
+        .unwrap()
+        .replication_source_progress_v3()
+        .unwrap();
+    assert_eq!(observed.follower_count(), 2);
+    assert_eq!(
+        observed.kth_follower_acknowledged(std::num::NonZeroU32::MIN),
+        Some(tail)
+    );
+    assert_eq!(
+        observed.kth_follower_acknowledged(std::num::NonZeroU32::new(2).unwrap()),
+        None
+    );
+    // Its acknowledgements are refused while it awaits bootstrap.
+    assert!(
+        ports
+            .replication_source_control()
+            .advance_acknowledgement(Hold::new(
+                anchored.hold().id(),
+                Kind::FollowerAcknowledgement,
+                anchored.hold().lineage(),
+                resumed.tail(),
+            ))
+            .is_err()
+    );
+
+    // A restart validates the returned registration and the history.
+    drop(ports);
+    let ports = reopen_operational(&scope.0);
+    assert_eq!(hold_row(&ports, 0x51), Some(State::Registered(awaiting)));
+    crate::changelog_v3_roots::validate_retained_history(
+        &ports.shared.database.begin_read().unwrap(),
+    )
+    .unwrap();
+}

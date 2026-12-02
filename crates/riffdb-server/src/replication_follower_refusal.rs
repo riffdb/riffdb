@@ -53,10 +53,13 @@ pub(crate) enum SourceRefusalReason {
     /// A control-plane member that is not the designee (ADR-0414 Amendment
     /// 3); retried against the member the applied designation names.
     NotDesignee,
+    /// A bootstrap of a registration that has acknowledged past its anchor
+    /// (ADR-0410 Amendment 3 decision 6); terminal, never retried.
+    BootstrapNotPermitted,
 }
 
 /// Distinct reasons, the size of the per-reason repeat table.
-const REASONS: usize = 13;
+const REASONS: usize = 14;
 
 impl SourceRefusalReason {
     /// The reason of `failure`. Exhaustive over both closed enums, so a new
@@ -67,6 +70,7 @@ impl SourceRefusalReason {
             ReplicationFailure::Unavailable => Self::TransportUnavailable,
             ReplicationFailure::NotMember => Self::NotMember,
             ReplicationFailure::NotDesignee => Self::NotDesignee,
+            ReplicationFailure::BootstrapNotPermitted => Self::BootstrapNotPermitted,
             ReplicationFailure::Source(source) => match source {
                 ReplicationStreamErrorV3::ForeignLineage => Self::ForeignLineage,
                 ReplicationStreamErrorV3::StaleEpoch => Self::StaleEpoch,
@@ -97,6 +101,7 @@ impl SourceRefusalReason {
             Self::CorruptHistory => "corrupt_history",
             Self::NotMember => "not_member",
             Self::NotDesignee => "not_designee",
+            Self::BootstrapNotPermitted => "bootstrap_not_permitted",
         }
     }
 
@@ -124,6 +129,9 @@ impl SourceRefusalReason {
             Self::CorruptHistory => "inspect_the_source_and_bootstrap_the_follower_again",
             Self::NotMember => "check_cluster_status_that_this_node_is_a_member_or_learner",
             Self::NotDesignee => "check_cluster_status_that_the_cluster_has_a_designated_primary",
+            Self::BootstrapNotPermitted => {
+                "remove_this_member_and_add_it_again_its_store_was_lost_or_replaced"
+            }
         }
     }
 
@@ -142,6 +150,7 @@ impl SourceRefusalReason {
             Self::CorruptHistory => 10,
             Self::NotMember => 11,
             Self::NotDesignee => 12,
+            Self::BootstrapNotPermitted => 13,
         }
     }
 }
@@ -199,12 +208,17 @@ impl SourceRefusalMonitor {
     }
 
     /// Records a refusal that ends the follower's stream for good. An
-    /// authorization refusal is reported at once (`RDB-LOG-0309`,
-    /// `retry=false`) and answers `true`, so the caller degrades replication
-    /// health; other terminal refusals keep their own reporting.
+    /// authorization refusal, and a bootstrap refused as not permitted
+    /// (ADR-0410 Amendment 3 decision 6), is reported at once
+    /// (`RDB-LOG-0309`, `retry=false`) and answers `true`, so the caller
+    /// degrades replication health; other terminal refusals keep their own
+    /// reporting.
     pub(crate) fn refused_terminally(&mut self, failure: ReplicationFailure) -> bool {
         let reason = SourceRefusalReason::of(failure);
-        if reason != SourceRefusalReason::AuthorizationDenied {
+        if !matches!(
+            reason,
+            SourceRefusalReason::AuthorizationDenied | SourceRefusalReason::BootstrapNotPermitted
+        ) {
             return false;
         }
         let now = Instant::now();

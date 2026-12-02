@@ -79,6 +79,45 @@ pub(super) fn permits_bootstrap(prior: Policy, bootstrap: Hold) -> bool {
         && prior.registered_at().precedes_or_equals(bootstrap.fence())
 }
 
+/// Whether an attached registration returns to awaiting bootstrap in the
+/// transaction that writes `bootstrap` (ADR-0410 Amendment 3 decisions 1 and
+/// 3): it has acknowledged nothing past the history's anchor, its persisted
+/// hold being exactly there, and the bootstrap is cut on the store's current
+/// lineage, which the registration's lineage continues into, at or after its
+/// registration. The source decides from its own state alone.
+pub(super) fn returns_to_bootstrap(prior: Policy, bootstrap: Hold, history: History) -> bool {
+    prior.phase() == Phase::Attached
+        && bootstrap.kind() == Kind::Bootstrap
+        && prior.hold().kind() == Kind::FollowerAcknowledgement
+        && prior.hold().id() == bootstrap.id()
+        && prior.hold().fence() == history.anchor()
+        && bootstrap.lineage() == history.lineage()
+        && prior.hold().lineage().continues_into(bootstrap.lineage())
+        && prior.registered_at().precedes_or_equals(bootstrap.fence())
+}
+
+/// Whether an attached registration has acknowledged a point past the
+/// history's anchor, so it is never bootstrapped again and its bootstrap is
+/// refused as `bootstrap_not_permitted` (ADR-0410 Amendment 3 decisions 2
+/// and 6).
+pub(super) fn refuses_bootstrap(prior: Policy, history: History) -> bool {
+    prior.phase() == Phase::Attached && prior.hold().fence() != history.anchor()
+}
+
+/// The registration `prior` returned to awaiting bootstrap: its hold,
+/// registration point, budget, expiry and degradation point kept (ADR-0410
+/// Amendment 3 decision 3).
+pub(super) fn awaiting_bootstrap(prior: Policy) -> Result<Policy, Error> {
+    Policy::new(
+        prior.hold(),
+        prior.registered_at(),
+        prior.budget(),
+        prior.expires_at(),
+        Phase::AwaitingBootstrap,
+        prior.degraded_at(),
+    )
+}
+
 /// Whether a bootstrap fence leads to `follower`, the point at which its
 /// receiver attaches: the same hold, a follower hold, the fence's lineage or
 /// a later epoch of it (`ADR-0403` decision 6), and the fence itself or a

@@ -7869,6 +7869,9 @@ impl DaemonError {
             Self::Replication(riffdb_service::ReplicationFailure::NotDesignee) => {
                 "replication_not_designee"
             }
+            Self::Replication(riffdb_service::ReplicationFailure::BootstrapNotPermitted) => {
+                "replication_bootstrap_not_permitted"
+            }
             Self::Config(_) => "config",
             Self::Runtime(_) => "runtime",
             Self::ProcessClock(_) => "process_clock",

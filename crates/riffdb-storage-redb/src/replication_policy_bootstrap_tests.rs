@@ -115,7 +115,12 @@ fn registered_bootstrap_preserves_policy_and_attaches_only_its_exact_fence() {
         );
         let epoch = ports.shared.durable_commit_epoch();
         assert!(!control.attach_bootstrap(bootstrap).unwrap());
-        assert_eq!(control.register(bootstrap), Err(Refusal::InvalidPosition));
+        // Attached past the anchor: never bootstrapped again (ADR-0410
+        // Amendment 3 decision 6).
+        assert_eq!(
+            control.register(bootstrap),
+            Err(Refusal::BootstrapNotPermitted)
+        );
         assert_eq!(ports.shared.durable_commit_epoch(), epoch);
         assert_eq!(history(&ports), after);
     }
@@ -320,7 +325,12 @@ fn adopted_legacy_follower_keeps_its_exact_older_attachment_retry() {
     let epoch = ports.shared.durable_commit_epoch();
     let artifact = bootstrap(policy, hold.fence());
     assert!(!control.attach_bootstrap(artifact).unwrap());
-    assert_eq!(control.register(artifact), Err(Refusal::InvalidPosition));
+    // Attached past the anchor: never bootstrapped again (ADR-0410
+    // Amendment 3 decision 6).
+    assert_eq!(
+        control.register(artifact),
+        Err(Refusal::BootstrapNotPermitted)
+    );
     assert_eq!(current(&ports, hold), policy);
     assert_eq!(history(&ports), before);
     assert_eq!(ports.shared.durable_commit_epoch(), epoch);

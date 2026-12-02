@@ -16,7 +16,12 @@ impl From<ChangelogCursorErrorV3> for ReplicationStreamErrorV3 {
         match error {
             ChangelogCursorErrorV3::ForeignLineage => Self::ForeignLineage,
             ChangelogCursorErrorV3::StaleEpoch => Self::StaleEpoch,
-            ChangelogCursorErrorV3::InvalidPosition => Self::InvalidPosition,
+            // The shared stream refusal has no member of its own for this;
+            // the replication service carries it typed (ADR-0410 Amendment
+            // 3 decision 6), and any other path fails closed as a position
+            // it will not serve.
+            ChangelogCursorErrorV3::InvalidPosition
+            | ChangelogCursorErrorV3::BootstrapNotPermitted => Self::InvalidPosition,
             ChangelogCursorErrorV3::Storage(error) => match error.kind() {
                 StorageErrorKind::HistoryPruned => Self::HistoryPruned,
                 StorageErrorKind::IncompatibleFormat => Self::UnsupportedFormat,

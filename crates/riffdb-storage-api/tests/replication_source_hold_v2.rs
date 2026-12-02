@@ -125,6 +125,18 @@ fn registration_shape_cannot_forge_budget_exhaustion_or_a_live_bootstrap_fence()
         )
         .is_err()
     );
+    // ADR-0410 Amendment 3 decision 3: a registration returned to awaiting
+    // bootstrap keeps its hold at the anchor, before its registration point.
+    let anchored = Registration::new(
+        hold(point(6, 2)),
+        original.registered_at(),
+        original.budget(),
+        original.expires_at(),
+        Phase::AwaitingBootstrap,
+        None,
+    )
+    .unwrap();
+    assert_eq!(anchored.hold().fence(), point(6, 2));
     for invalid in [point(7, 2), point(11, 5)] {
         assert!(
             Registration::new(

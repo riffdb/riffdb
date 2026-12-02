@@ -341,7 +341,13 @@ fn matches_registration(record: &Record, current: Policy, history: History) -> b
         && original.expires_at() == current.expires_at()
         && fence_order_valid
         && (current.phase() != Phase::AwaitingBootstrap
-            || original.phase() == Phase::AwaitingBootstrap)
+            || original.phase() == Phase::AwaitingBootstrap
+            // An attached registration still at the anchor that a bootstrap
+            // returned to awaiting bootstrap, hold unchanged (ADR-0410
+            // Amendment 3 decision 3).
+            || (original.phase() == Phase::Attached
+                && current.hold() == original.hold()
+                && current.hold().fence() == history.anchor()))
 }
 
 fn corrupt() -> StorageError {

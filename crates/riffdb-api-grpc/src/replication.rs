@@ -620,6 +620,7 @@ fn refusal(error: ReplicationFailure) -> v1::StreamChangelogResponse {
         ReplicationFailure::Unavailable => R::Unavailable,
         ReplicationFailure::NotMember => R::NotMember,
         ReplicationFailure::NotDesignee => R::NotDesignee,
+        ReplicationFailure::BootstrapNotPermitted => R::BootstrapNotPermitted,
         ReplicationFailure::Source(source) => match source {
             S::ForeignLineage => R::ForeignLineage,
             S::StaleEpoch => R::StaleEpoch,

@@ -228,6 +228,16 @@ async fn start_inner(
                     _ => false,
                 };
                 if !retried {
+                    // A member whose registration acknowledged past the
+                    // anchor is never bootstrapped again: reported at once,
+                    // not retried, and its start ends (ADR-0410 Amendment 3
+                    // decision 6).
+                    if let DaemonError::Replication(
+                        failure @ ReplicationFailure::BootstrapNotPermitted,
+                    ) = error
+                    {
+                        refusals.refused_terminally(failure);
+                    }
                     if first_bootstrap
                         && matches!(
                             error,

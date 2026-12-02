@@ -156,6 +156,11 @@ pub enum ReplicationFailure {
     /// (ADR-0414 Amendment 3). A member with a store re-reads its applied
     /// designation; a joiner's first bootstrap refuses start.
     NotDesignee,
+    /// A bootstrap for an attached registration that has acknowledged a point
+    /// past the history's anchor (ADR-0410 Amendment 3 decision 6): the
+    /// member is never bootstrapped again, does not retry, and is removed and
+    /// added again.
+    BootstrapNotPermitted,
     /// Exact source negotiation or history refusal.
     Source(ReplicationStreamErrorV3),
 }

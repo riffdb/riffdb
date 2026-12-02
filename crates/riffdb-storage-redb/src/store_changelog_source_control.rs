@@ -384,6 +384,40 @@ impl RedbOperationalPorts {
         Ok(saw_acknowledged)
     }
 
+    /// Whether `id` names an attached registration that has acknowledged a
+    /// point past the history's anchor and holds no bootstrap: its bootstrap
+    /// is refused as `bootstrap_not_permitted` (ADR-0410 Amendment 3
+    /// decisions 2 and 6). The hold transaction checks it again.
+    pub(crate) fn bootstrap_id_refuses_progressed(
+        &self,
+        id: riffdb_storage_api::ReplicationSourceHoldIdV1,
+    ) -> Result<bool, StorageError> {
+        if self.shared.write_fenced.load(Ordering::Acquire) || self.shared.is_follower_mode() {
+            return Err(storage_error(StorageErrorKind::Unavailable));
+        }
+        let root = self.shared.capture_checkpoint_root()?;
+        let history = crate::changelog_v3_roots::validate_retained_history(&root)?
+            .ok_or_else(|| storage_error(StorageErrorKind::IncompatibleFormat))?;
+        let table = root.open_table(SOURCE_HOLDS).map_err(table_error)?;
+        let bootstrap = Hold::storage_key_for(id, Kind::Bootstrap);
+        if table
+            .get(bootstrap.as_slice())
+            .map_err(precommit_storage_error)?
+            .is_some()
+        {
+            return Ok(false);
+        }
+        let key = Hold::storage_key_for(id, Kind::FollowerAcknowledgement);
+        let Some(row) = table.get(key.as_slice()).map_err(precommit_storage_error)? else {
+            return Ok(false);
+        };
+        let state = *decode_replication_source_hold(row.value())
+            .map_err(crate::error::codec_error)?
+            .value();
+        Ok(matches!(state, State::Registered(policy)
+            if registered_ack::refuses_bootstrap(policy, history)))
+    }
+
     fn bootstrap_id_has_custody(
         &self,
         id: riffdb_storage_api::ReplicationSourceHoldIdV1,
@@ -398,7 +432,7 @@ impl RedbOperationalPorts {
         let root = self.shared.capture_checkpoint_root()?;
         // Excluding a retired policy can permit artifact cleanup. Prove the
         // original registration and exact release from this same pin first.
-        crate::changelog_v3_roots::validate_retained_history(&root)?
+        let history = crate::changelog_v3_roots::validate_retained_history(&root)?
             .ok_or_else(|| storage_error(StorageErrorKind::IncompatibleFormat))?;
         let table = root.open_table(SOURCE_HOLDS).map_err(table_error)?;
         for kind in [
@@ -418,9 +452,15 @@ impl RedbOperationalPorts {
                 if hold.id() != id || hold.kind() != kind {
                     return Err(storage_error(StorageErrorKind::CorruptData));
                 }
+                // A pending registration, or an attached one still at the
+                // anchor that a first bootstrap returns to pending (ADR-0410
+                // Amendment 3), permits its first artifact.
                 if retired
                     || (!include_pending_registration
-                        && matches!(state, State::Registered(policy) if policy.phase() == Phase::AwaitingBootstrap))
+                        && matches!(state, State::Registered(policy)
+                            if policy.phase() == Phase::AwaitingBootstrap
+                                || (policy.phase() == Phase::Attached
+                                    && policy.hold().fence() == history.anchor())))
                 {
                     continue;
                 }
@@ -651,6 +691,9 @@ impl ReplicationSourceControl {
                 (Some(policy.hold()), Some(policy))
             }
         };
+        // An attached registration still at the anchor returns to awaiting
+        // bootstrap in this transaction (ADR-0410 Amendment 3 decision 3).
+        let mut returned: Option<riffdb_storage_api::ReplicationSourceHoldV2> = None;
         if hold.kind() == Kind::Bootstrap {
             let key = Hold::storage_key_for(hold.id(), Kind::FollowerAcknowledgement);
             let follower = table
@@ -662,7 +705,26 @@ impl ReplicationSourceControl {
                         .map_err(crate::error::codec_error)
                 })
                 .transpose()?;
+            let history = barrier.observation().history;
             match follower {
+                // One bootstrap hold per hold id: only a first begin returns
+                // an attached registration; a resume finds it awaiting.
+                Some(State::Registered(policy))
+                    if prior.is_none()
+                        && registered_ack::returns_to_bootstrap(policy, hold, history) =>
+                {
+                    let awaiting =
+                        registered_ack::awaiting_bootstrap(policy).map_err(value_error)?;
+                    if !registered_ack::permits_bootstrap(awaiting, hold) {
+                        return Err(Refusal::InvalidPosition);
+                    }
+                    returned = Some(awaiting);
+                }
+                Some(State::Registered(policy))
+                    if registered_ack::refuses_bootstrap(policy, history) =>
+                {
+                    return Err(Refusal::BootstrapNotPermitted);
+                }
                 Some(State::Registered(policy)) => {
                     // Check even an equal job retry: retirement must never
                     // renew custody or expose an old artifact under this ID.
@@ -712,6 +774,20 @@ impl ReplicationSourceControl {
             .map_err(table_error)?
             .insert(hold.storage_key().as_slice(), encoded.as_bytes())
             .map_err(precommit_storage_error)?;
+        if let Some(awaiting) = returned {
+            let rewritten =
+                encode_replication_source_hold_v2(awaiting).map_err(crate::error::codec_error)?;
+            write
+                .transaction()?
+                .open_table(SOURCE_HOLDS)
+                .map_err(table_error)?
+                .insert(
+                    awaiting.hold().storage_key().as_slice(),
+                    rewritten.as_bytes(),
+                )
+                .map_err(precommit_storage_error)?;
+            crash_edge("hold-returned-to-bootstrap");
+        }
         crash_edge("hold-staged");
         receipt.stage(write.transaction()?)?;
         write.validate()?;

@@ -20,6 +20,8 @@
 
 #[path = "replication_control_plane/acknowledgement.rs"]
 mod acknowledgement;
+#[path = "replication_control_plane/bootstrap.rs"]
+mod bootstrap;
 #[path = "replication_control_plane/cluster_cli.rs"]
 mod cluster_cli;
 #[path = "replication_control_plane/failover.rs"]

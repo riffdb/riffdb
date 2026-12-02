@@ -238,6 +238,9 @@ impl RedbBootstrapRepository {
             }
             ids.retain(|existing| *existing != id);
         }
+        if self.inner.ports.bootstrap_id_refuses_progressed(id)? {
+            return Err(Refusal::BootstrapNotPermitted);
+        }
         if self.inner.ports.bootstrap_id_blocks_new_artifact(id)? {
             return Err(Refusal::InvalidPosition);
         }

@@ -353,6 +353,7 @@ interruption, such as a source restart, logs neither.
 | `authorization_denied` | The source refused the follower's credential, for example because its capability was revoked or lacks `replicate_changelog`. Not retried. | Grant the follower credential `replicate_changelog` on the source, then restart the follower. |
 | `not_member` | A control-plane node's source does not record this node's hold in its applied membership, as for a learner before the primary applies the entry that adds it. | `riffdb cluster status`: that this node is a member or learner of the cluster. |
 | `not_designee` | A control-plane node streamed from a member that is not the designated primary; each retry streams from the member the applied designation names. | `riffdb cluster status`: that the cluster has a designated primary. |
+| `bootstrap_not_permitted` | A control-plane member asked to bootstrap although its registration already acknowledged writes past the designated primary's anchor: its store was lost, replaced or rewound. Not retried: the follower logs `RDB-LOG-0309` at once with `retry` `false` and its start ends. A member that has made progress is never bootstrapped again, because its earlier acknowledgements may have released commits. | Remove the member and add it again (`riffdb cluster member remove`, then `riffdb cluster member add`); it gets a new registration. |
 
 An authorization refusal after the follower's bootstrap is not retried: the
 follower stops replicating, logs one `RDB-LOG-0309` at once with `reason`

@@ -235,6 +235,38 @@ impl Voters {
         self.nodes[usize::try_from(id - 1).unwrap()] = Some(process);
     }
 
+    /// Starts node `id` under the control plane, writing JSON operational
+    /// logs under `<name>-logs` ([`Self::records`]).
+    pub(super) fn start_logged(&mut self, id: u64, environment: &[(&str, &str)]) {
+        let spec = self
+            .spec(id, environment)
+            .arg("--log-format")
+            .unwrap()
+            .arg("json")
+            .unwrap()
+            .arg("--log-directory")
+            .unwrap()
+            .arg(self.fixture.root().join(format!("{}-logs", name(id))))
+            .unwrap();
+        let process = ChildProcessController::spawn(&spec).unwrap();
+        self.nodes[usize::try_from(id - 1).unwrap()] = Some(process);
+    }
+
+    /// Node `id`'s operational records with `code`, as written by
+    /// [`Self::start_logged`], in order.
+    pub(super) fn records(&self, id: u64, code: &str) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(
+            self.fixture
+                .root()
+                .join(format!("{}-logs/riffdb.log", name(id))),
+        )
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|record| record["event_code"] == code)
+        .collect()
+    }
+
     /// The file that holds a pending attachment's open while it exists.
     pub(super) fn attach_hold(&self) -> std::path::PathBuf {
         self.fixture.root().join("attach-hold")

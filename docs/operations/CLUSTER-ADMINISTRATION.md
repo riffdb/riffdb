@@ -196,6 +196,21 @@ failover is released only once the policy's count of members acknowledge
 it under the new primary's epoch, which they do as soon as they re-attach;
 until then it answers `OutcomeUnknown`, like any unreleased write.
 
+A member or learner whose database directory is still empty, such as a
+learner whose first bootstrap had not finished when the primary died,
+bootstraps from the new primary under the registration the new primary wrote
+at its anchor. The primary decides from its own registration: one that has
+acknowledged nothing past the anchor returns to awaiting its bootstrap in the
+transaction that holds the bootstrap's history, and counts toward no release,
+voter-removal barrier, cutover or learner catch-up check until it attaches;
+`cluster member promote` and `cluster member replace` refuse the learner as
+`cluster_learner_behind` until then. A member whose registration has already
+acknowledged writes past the anchor is never bootstrapped again: its store
+was lost, replaced or rewound, and its earlier acknowledgements may have
+released commits. Its bootstrap is refused as `bootstrap_not_permitted`; it
+logs `RDB-LOG-0309` once with `retry` `false` and stops. Remove it and add it
+again (see [Troubleshooting](TROUBLESHOOTING.md)).
+
 > **Release limit.** A follower whose store ends anywhere else (behind the
 > new primary's first entry, or past it) is not re-attached yet: it stops
 > replicating and its database is taken offline until it is rebuilt from

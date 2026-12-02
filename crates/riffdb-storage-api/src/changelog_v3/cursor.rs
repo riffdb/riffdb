@@ -12,6 +12,10 @@ pub enum ChangelogCursorErrorV3 {
     StaleEpoch,
     /// The resume position is beyond the pin or substitutes its hash/frontier.
     InvalidPosition,
+    /// A bootstrap for an attached registration that has acknowledged a point
+    /// past the history's anchor: it is never bootstrapped again (ADR-0410
+    /// Amendment 3 decisions 2 and 6).
+    BootstrapNotPermitted,
     /// Closed backend refusal; pruned history uses `StorageErrorKind::HistoryPruned`.
     Storage(StorageError),
 }
@@ -28,6 +32,7 @@ impl std::fmt::Display for ChangelogCursorErrorV3 {
             Self::ForeignLineage => "foreign changelog lineage",
             Self::StaleEpoch => "stale changelog epoch",
             Self::InvalidPosition => "invalid changelog resume position",
+            Self::BootstrapNotPermitted => "bootstrap not permitted after acknowledged progress",
             Self::Storage(_) => "changelog storage refusal",
         })
     }

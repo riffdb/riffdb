@@ -166,6 +166,7 @@ fn every_refusal_has_its_own_reason() {
         ReplicationFailure::Source(E::CorruptHistory),
         ReplicationFailure::NotMember,
         ReplicationFailure::NotDesignee,
+        ReplicationFailure::BootstrapNotPermitted,
     ];
     assert_eq!(failures.len(), REASONS);
     let mut names = std::collections::BTreeSet::new();
@@ -217,5 +218,29 @@ async fn a_terminal_authorization_refusal_is_reported_at_once_without_retry() {
     assert!(
         records.take().is_empty(),
         "no recovery follows a terminal refusal"
+    );
+}
+
+// ADR-0410 Amendment 3 decision 6: a bootstrap refused as not permitted is
+// terminal and reported at once with `retry=false` and its fix.
+// req: CPC-029
+#[tokio::test(start_paused = true)]
+async fn a_bootstrap_not_permitted_is_reported_at_once_without_retry() {
+    let records = Records::default();
+    let _events =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(records.clone()));
+    let mut monitor = SourceRefusalMonitor::with_period(PERIOD);
+    assert!(monitor.refused_terminally(ReplicationFailure::BootstrapNotPermitted));
+    let reported = records.take();
+    assert_eq!(reported.len(), 1);
+    assert_eq!(reported[0].0, "RDB-LOG-0309");
+    assert_eq!(
+        reported[0].1,
+        serde_json::json!({
+            "reason": "bootstrap_not_permitted",
+            "refusing_for_ms": 0,
+            "retry": false,
+            "fix": "remove_this_member_and_add_it_again_its_store_was_lost_or_replaced",
+        })
     );
 }

@@ -144,6 +144,37 @@ impl ReleaseBarrier {
         .unwrap_or(false)
     }
 
+    /// Whether learner `node` has attached to this primary's lineage and
+    /// acknowledged a position under its epoch: a registration awaiting
+    /// bootstrap, or one still at the anchor, counts toward no learner
+    /// catch-up check (ADR-0410 Amendments 2 and 3). A node that records no
+    /// registration hold is left to the membership checks.
+    fn learner_attached(
+        &self,
+        plane: &riffdb_replication::ControlPlane,
+        node: ControlNodeIdV1,
+    ) -> bool {
+        let Some(hold) = plane
+            .applied()
+            .membership
+            .members()
+            .get(&node)
+            .and_then(|member| member.registration_hold)
+            .and_then(riffdb_storage_api::ReplicationSourceHoldIdV1::new)
+        else {
+            return true;
+        };
+        self.storage
+            .shared_read_ports()
+            .observe_replication_source_progress_for_voters_v3(Some(&[hold]))
+            .ok()
+            .is_some_and(|progress| {
+                progress
+                    .kth_follower_acknowledged(std::num::NonZeroU32::MIN)
+                    .is_some()
+            })
+    }
+
     /// The store's current changelog tail.
     fn tail(&self) -> Option<u64> {
         Some(
@@ -457,16 +488,26 @@ async fn change(
                 },
             }
         }
-        ClusterChange::PromoteLearner(node_id) => ControlMembershipChange::Promote {
-            node: unknown(node(node_id))?,
-        },
+        ClusterChange::PromoteLearner(node_id) => {
+            let node = unknown(node(node_id))?;
+            if !barrier.learner_attached(&plane, node) {
+                return Ok(ClusterResult::Refused(ClusterRefusal::LearnerBehind));
+            }
+            ControlMembershipChange::Promote { node }
+        }
         ClusterChange::RemoveMember(node_id) => ControlMembershipChange::Remove {
             node: unknown(node(node_id))?,
         },
-        ClusterChange::ReplaceVoter { voter, learner } => ControlMembershipChange::Replace {
-            old: unknown(node(voter))?,
-            new: unknown(node(learner))?,
-        },
+        ClusterChange::ReplaceVoter { voter, learner } => {
+            let new = unknown(node(learner))?;
+            if !barrier.learner_attached(&plane, new) {
+                return Ok(ClusterResult::Refused(ClusterRefusal::LearnerBehind));
+            }
+            ControlMembershipChange::Replace {
+                old: unknown(node(voter))?,
+                new,
+            }
+        }
     };
     match plane.change_membership(membership, barrier.as_ref()).await {
         Ok(_) => {

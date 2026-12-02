@@ -52,8 +52,12 @@ impl ReplicationSourceHoldV2 {
         if hold.kind() != ReplicationSourceHoldKindV1::FollowerAcknowledgement
             || (!hold.fence().precedes_or_equals(registered_at)
                 && !registered_at.precedes_or_equals(hold.fence()))
+            // A registration awaits bootstrap at the tail it found, or, once
+            // returned to awaiting bootstrap from an attached registration
+            // still at the history's anchor, at that earlier anchor (ADR-0410
+            // Amendment 3 decision 3). Never past its registration.
             || (phase == FollowerRegistrationPhaseV1::AwaitingBootstrap
-                && hold.fence() != registered_at)
+                && !hold.fence().precedes_or_equals(registered_at))
             || expires_at.is_some_and(|expiry| {
                 expiry.get()
                     <= registered_at

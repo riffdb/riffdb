@@ -1104,6 +1104,7 @@ pub(crate) fn bind_member_source(
     let mut local_lineage = None;
     let mut designated_primary = None;
     let mut own_hold = settings.own.registration_hold;
+    let mut designated_lineage = None;
     if exists || bound.is_none() {
         let owner = riffdb_storage_redb::RedbMaintenanceStorage::acquire_for_startup_recovery(
             &store_path,
@@ -1149,6 +1150,16 @@ pub(crate) fn bind_member_source(
                 if let Some(record) = record {
                     own_hold = own_hold.or(record.registration_hold);
                 }
+                // A member whose store is missing bootstraps under the
+                // lineage its applied designation continues (ADR-0410
+                // Amendment 3): the source decides whether it may.
+                if let (Some(init), Some(designation)) = (state.cluster_init, state.designation)
+                    && designation.kind
+                        == riffdb_storage_api::control_store::ControlDesignationKindV1::Continue
+                {
+                    designated_lineage =
+                        Some((init.database_id, designation.anchor.history_incarnation));
+                }
             }
             // No control store yet: the join file names everything.
             Err(error)
@@ -1174,11 +1185,17 @@ pub(crate) fn bind_member_source(
             let lineage = match local_lineage {
                 Some(lineage) => lineage,
                 None => {
-                    let first = settings.first_bootstrap.ok_or_else(invalid)?;
+                    let (database_id, history_incarnation) = match settings.first_bootstrap {
+                        Some(first) => (
+                            riffdb_types::DatabaseId::from_bytes(first.database_id)
+                                .map_err(|_| invalid())?,
+                            first.history_incarnation,
+                        ),
+                        None => designated_lineage.ok_or_else(invalid)?,
+                    };
                     riffdb_storage_api::ChangelogLineageV3::new_with_catalog(
-                        riffdb_types::DatabaseId::from_bytes(first.database_id)
-                            .map_err(|_| invalid())?,
-                        first.history_incarnation,
+                        database_id,
+                        history_incarnation,
                         riffdb_types::LeadershipEpochV1::new(1).ok_or_else(invalid)?,
                         riffdb_storage_redb::replication_catalog_digest(),
                     )
