@@ -44303,7 +44303,13 @@ work_packages:
       behind a hold ended 1.299 s into a 1 s stream, GREEN DEADLINE_EXCEEDED by 1.004 s
       (a_parked_stream_pull_ends_at_the_streams_own_deadline). No boundary reaches a
       supersession landing as D passes; the Activating section now reads the published tail
-      before deciding D has passed.
+      before deciding D has passed. The final review then found that the gRPC park wrote
+      grpc-timeout from the clamped park deadline, so a request without one gained a 30 s
+      timeout - RED a watch opened without grpc-timeout and parked at setup reached the service
+      with 29.995 s to live, GREEN its own 15 minutes
+      (a_watch_without_a_timeout_parked_at_setup_keeps_its_own_lifetime), with a unit proof of
+      the restatement for an absent, a 10M, a short, an exhausted and a malformed value
+      (a_park_restates_only_the_callers_own_timeout_from_arrival).
     decisions_taken:
     - D counts from the gate's proposal mode and is checked again inside the Activating critical
       section under the receipt lock, after the coordinator seal; past it the attempt seals the
@@ -44347,14 +44353,19 @@ work_packages:
       failed hold or a new swap. Internal keeps its meaning for a real fault.
     - Each request takes its deadline once on arrival - HTTP carries it into its
       RequestContext, the MCP proxy hands it to the service backend as HostedRequestDeadline,
-      gRPC restates grpc-timeout as what is left after a park and a stream pull parks by the
-      stream's own deadline. On a connection not yet authenticated an HTTP or MCP wait also
-      ends 250 ms before the connection's pre-authentication deadline.
+      gRPC restates the caller's own grpc-timeout, unclamped, as arrival plus that value less
+      the release time, leaves an absent one absent, and a stream pull parks by the stream's
+      own deadline. On a connection not yet authenticated an HTTP or MCP wait, health
+      included, also ends 250 ms before the connection's pre-authentication deadline.
+    - Past D, a predecessor tail that cannot be read leaves the ending a Deadline withdrawal
+      rather than failing the hold; the read only classifies an attempt withdrawn either way.
     - The Activating section reads the published predecessor tail before deciding D has
       passed, so a supersession published by then is recorded as superseded.
     - The cutover matrix and the replication follower fixtures reserve ports through one
       directory, so a daemon restarted on its port cannot lose it to a fixture of either
-      binary; the pause proofs keep one test thread and 600 s plus a 10 s grace.
+      binary; the pause proofs keep one test thread and 600 s plus a 10 s grace. Reclaiming a
+      dead process's reservation now runs under one exclusive file lock in that directory, so
+      two reclaimers cannot both judge it stale and one remove the other's fresh claim.
     - In fixture builds RIFFDB_TEST_MAX_BLOCKING_THREADS caps the daemon's blocking pool and
       RIFFDB_TEST_CUTOVER_ENDINGS records each ended attempt's cause; neither exists in
       default builds.
@@ -44368,7 +44379,13 @@ work_packages:
       the pause. A commit not yet published when the Activating section reads the tail past D is
       still recorded as a Deadline withdrawal. A gRPC request parked on a connection that has
       not authenticated is not bounded by that connection's 15 s pre-authentication timer; only
-      a committed swap overrunning that long reaches it, and it ends as a transport error. A saga
+      a committed swap overrunning that long reaches it, and it ends as a transport error; a
+      follow-up should bound that park by the connection's deadline as HTTP and MCP do. The
+      250 ms answer margin before an HTTP or MCP connection's pre-authentication deadline
+      assumes the server can write the 503 in that time; a saturated runtime may miss it and
+      drop the connection instead. A gRPC request without grpc-timeout gets its operation's
+      own default deadline after a park, counted from the release, as before the park existed.
+      A saga
       worker turn spans its claim and every advance of the claimed sagas; a batch of sagas
       whose steps together outlast the hold deadline would end attempts the same way, which no
       test measures. scripts/check-named-artifacts fails on ADR-0384 and ADR-0399 names this
