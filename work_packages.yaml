@@ -43859,15 +43859,19 @@ work_packages:
   - adr/0317-compact-journal-extent-profile-and-lazy-spare-allocation.md
   - adr/0417-checkpoints-materialize-in-place-and-the-journal-rotates-only-when-full.md
   - crates/riffdb-storage-redb/**
-  - crates/riffdb-service/**
   - crates/riffdb-commit/**
   - crates/riffdb-server/Cargo.toml
   - crates/riffdb-server/src/daemon.rs
+  - crates/riffdb-server/src/lib.rs
+  - crates/riffdb-server/src/port_driver.rs
+  - crates/riffdb-server/src/retention_worker.rs
+  - crates/riffdb-server/tests/architecture.rs
   - crates/riffdb-server/src/operational_logging/diagnostics.rs
   - crates/riffdb-storage-redb/Cargo.toml
   - crates/riffdb-sim/src/media.rs
   - tests/storage_recovery/lazy_spare_preparation.rs
   - tests/storage_recovery/in_place_checkpoint_crash.rs
+  - tests/storage_recovery/journal_daemon_support.rs
   - tests/outbox/sustained_delivery_in_place.rs
   - benchmarks/perf-surface/**
   - docs/configuration.md
