@@ -1,0 +1,479 @@
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+#![forbid(unsafe_code)]
+
+//! Real-daemon proof of ADR-0418 decisions 1 to 5 and 9: under production
+//! durability, outbox status transitions and event-consumer transitions
+//! commit as journal frames beside ordered writes. Delivery keeps up with
+//! the ordered-write rate, nothing drains the journal suffix, waits for a
+//! checkpoint or commits directly for either attribution, and the journal
+//! rotates only when an extent is full.
+// req: EFF-002, CON-002, CON-003, CON-004, REC-001
+#[path = "journaled_support.rs"]
+mod journaled_support;
+#[allow(
+    dead_code,
+    reason = "each journal daemon test uses part of the shared harness"
+)]
+#[path = "../storage_recovery/journal_daemon_support.rs"]
+mod support;
+
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use journaled_support::*;
+use riffdb_client_rust::CallMetadata;
+use riffdb_proto::v1;
+use support::*;
+
+/// ADR-0418's Checks: the C3D 32-client rate, here this host's maximum at
+/// 32 unpaced clients, for at least 60 seconds.
+const CLIENTS: u64 = 32;
+const LOAD: Duration = Duration::from_secs(60);
+/// Commit-to-sink lag bounds during the load, and the backlog bound after.
+const MAX_P99_LAG: Duration = Duration::from_secs(1);
+const MAX_LAG: Duration = Duration::from_secs(2);
+const BACKLOG_EMPTIES_WITHIN: Duration = Duration::from_secs(5);
+/// How often the pending delivery count is sampled.
+const SAMPLE_PERIOD: Duration = Duration::from_millis(20);
+/// The consumer's pull bounds.
+const CONSUMER_BATCH: u32 = 64;
+const CONSUMER_DRAIN_DEADLINE: Duration = Duration::from_secs(60);
+/// Each client reconnects this often, as a long-running application would.
+const CONNECTION_LIFETIME: Duration = Duration::from_secs(60);
+/// One acknowledged allocation: its client, ordinal, commit sequence, and
+/// when its request was sent (an upper bound on its commit's start).
+#[derive(Clone, Copy)]
+struct Allocated {
+    client: u64,
+    ordinal: u64,
+    commit_sequence: u64,
+    sent: Instant,
+}
+
+/// Paced only by the daemon: `CLIENTS` clients allocate from their own
+/// budget until `stop` is set.
+async fn allocate_until_stopped(
+    address: SocketAddr,
+    metadata: CallMetadata,
+    stop: Arc<AtomicBool>,
+    acknowledged: Arc<AtomicU64>,
+) -> TestResult<Vec<Allocated>> {
+    let mut tasks = Vec::new();
+    for client_index in 0..CLIENTS {
+        let metadata = metadata.clone();
+        let stop = Arc::clone(&stop);
+        let acknowledged = Arc::clone(&acknowledged);
+        let mut client = connect(address).await?;
+        tasks.push(tokio::spawn(async move {
+            let mut allocated = Vec::new();
+            let mut connected = Instant::now();
+            let mut ordinal = 0;
+            while !stop.load(Ordering::Acquire) {
+                if connected.elapsed() > CONNECTION_LIFETIME {
+                    client = connect(address).await?;
+                    connected = Instant::now();
+                }
+                let sent = Instant::now();
+                let response = execute_raw(
+                    &mut client,
+                    &allocation_for(client_index, ordinal),
+                    &metadata,
+                )
+                .await?;
+                if response.status
+                    != v1::execute_command_response::CompletionStatus::Committed as i32
+                {
+                    return Err(failure(format!(
+                        "allocation {client_index}/{ordinal} completed as {}",
+                        response.status
+                    )));
+                }
+                acknowledged.fetch_add(1, Ordering::AcqRel);
+                allocated.push(Allocated {
+                    client: client_index,
+                    ordinal,
+                    commit_sequence: response.commit_sequence,
+                    sent,
+                });
+                ordinal += 1;
+            }
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(allocated)
+        }));
+    }
+    let mut allocated = Vec::new();
+    for task in tasks {
+        allocated.extend(task.await??);
+    }
+    Ok(allocated)
+}
+
+/// Each event's commit-to-sink lag, conservatively: the outbox delivers in
+/// event order, so the `i`th acknowledged event (in send order) is
+/// delivered no later than the first sample whose delivered count reaches
+/// `i`. An event no sample saw delivered lags until `end`.
+fn lags(allocated: &[Allocated], samples: &[(Instant, u64)], end: Instant) -> Vec<Duration> {
+    let mut sent = allocated.iter().map(|entry| entry.sent).collect::<Vec<_>>();
+    sent.sort_unstable();
+    let mut lags = Vec::with_capacity(sent.len());
+    let mut next = 0;
+    for (index, sent) in sent.into_iter().enumerate() {
+        let wanted = index as u64 + 1;
+        while next < samples.len() && samples[next].1 < wanted {
+            next += 1;
+        }
+        let delivered = samples.get(next).map_or(end, |(at, _)| *at);
+        lags.push(delivered.saturating_duration_since(sent));
+    }
+    lags.sort_unstable();
+    lags
+}
+
+fn percentile(sorted: &[Duration], fraction: f64) -> Duration {
+    if sorted.is_empty() {
+        return Duration::ZERO;
+    }
+    let rank = ((sorted.len() as f64 * fraction).ceil() as usize).clamp(1, sorted.len());
+    sorted[rank - 1]
+}
+
+/// Pulls and acknowledges the consumer's partition until `stop` is set and
+/// the consumer has acknowledged `expected` (read once `stop` is set).
+/// Returns the event ids acknowledged, in order.
+async fn consume(
+    address: SocketAddr,
+    module_hash: Vec<u8>,
+    metadata: CallMetadata,
+    stop: Arc<AtomicBool>,
+    expected: Arc<AtomicU64>,
+) -> TestResult<Vec<u64>> {
+    let mut client = connect(address).await?;
+    let mut acknowledged = Vec::new();
+    let mut progress_cursor = Vec::new();
+    let mut stopped_at = None;
+    loop {
+        if stop.load(Ordering::Acquire) {
+            let stopped = *stopped_at.get_or_insert_with(Instant::now);
+            if acknowledged.len() as u64 >= expected.load(Ordering::Acquire) {
+                return Ok(acknowledged);
+            }
+            if stopped.elapsed() > CONSUMER_DRAIN_DEADLINE {
+                return Err(failure(format!(
+                    "the consumer acknowledged {} of {} events",
+                    acknowledged.len(),
+                    expected.load(Ordering::Acquire)
+                )));
+            }
+        }
+        let response = rpc(
+            "consumer pull",
+            client.consume_event_stream(
+                v1::ConsumeEventStreamRequest {
+                    request_id: request_id()?,
+                    selection: Some(consumer_selection(&module_hash, 0)),
+                    batch_limit: CONSUMER_BATCH,
+                    in_flight_limit: CONSUMER_BATCH,
+                    lease_seconds: 30,
+                    maximum_wait_nanos: 200_000_000,
+                    progress_cursor: progress_cursor.clone(),
+                },
+                &metadata,
+            ),
+        )
+        .await?;
+        if let Some(status) = response.protected_status.as_ref() {
+            progress_cursor.clone_from(&status.progress_cursor);
+        }
+        let history_incarnation = response
+            .status
+            .as_ref()
+            .map_or(0, |status| status.history_incarnation);
+        for consumed in response.events {
+            let event = consumed
+                .event
+                .ok_or_else(|| failure("a consumed event has no body"))?;
+            let event_id = event
+                .event_id
+                .ok_or_else(|| failure("a consumed event has no id"))?;
+            let result = rpc(
+                "consumer acknowledgement",
+                client.acknowledge_event_stream(
+                    v1::AcknowledgeEventStreamRequest {
+                        request_id: request_id()?,
+                        selection: Some(consumer_selection(&module_hash, 0)),
+                        event_id: Some(event_id),
+                        lease_token: consumed.lease_token,
+                        history_incarnation: event.history_incarnation.max(history_incarnation),
+                    },
+                    &metadata,
+                ),
+            )
+            .await?;
+            if result.result != v1::EventConsumerMutationResult::Applied as i32 {
+                return Err(failure(format!(
+                    "acknowledging event {} returned {}",
+                    event_id.commit_sequence, result.result
+                )));
+            }
+            acknowledged.push(event_id.commit_sequence);
+        }
+    }
+}
+
+/// Every allocation's event is in the local archive once, with its own
+/// matter, and the archive holds nothing else.
+fn delivered_exactly_once(
+    database: &Database,
+    incarnation: u64,
+    allocated: &[Allocated],
+) -> TestResult<()> {
+    let (archive, binding) = database.archive()?;
+    let records = archive.observation()?.records();
+    if records != u64::try_from(allocated.len())? {
+        return Err(failure(format!(
+            "the archive holds {records} records for {} allocations",
+            allocated.len()
+        )));
+    }
+    for entry in allocated {
+        let mut key = [0; 36];
+        key[..16].copy_from_slice(binding.as_bytes());
+        key[16..24].copy_from_slice(&incarnation.to_be_bytes());
+        key[24..32].copy_from_slice(&entry.commit_sequence.to_be_bytes());
+        let record = archive.read(&key)?.ok_or_else(|| {
+            failure(format!(
+                "allocation {}/{} at sequence {} was never delivered",
+                entry.client, entry.ordinal, entry.commit_sequence
+            ))
+        })?;
+        let matter_id = matter(entry.client, entry.ordinal);
+        if !record
+            .event()
+            .payload_encoded()
+            .windows(matter_id.len())
+            .any(|window| window == matter_id)
+        {
+            return Err(failure(format!(
+                "the event at sequence {} does not carry its matter",
+                entry.commit_sequence
+            )));
+        }
+    }
+    Ok(())
+}
+
+// req: EFF-002, CON-002, CON-003, CON-004, REC-001
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sustained_delivery_beside_ordered_writes_never_drains() -> TestResult<()> {
+    let mut database = Database::with_outbox("journaled-transitions", Profile::Standard)?;
+    let daemon = database.spawn(None)?;
+    let address = daemon.address()?;
+    database
+        .bootstrap_and_deploy_source(address, STREAMABLE_BUDGET_CONTRACT)
+        .await?;
+    let metadata = database.authenticated()?;
+    let mut client = connect(address).await?;
+    for client_index in 0..CLIENTS {
+        let response = execute_raw(&mut client, &budget_for(client_index), &metadata).await?;
+        if response.status != v1::execute_command_response::CompletionStatus::Committed as i32 {
+            return Err(failure(format!("budget {client_index} was not created")));
+        }
+    }
+    let (module_hash, consumer) = consumer_metadata(&database, address).await?;
+    let status_selection = consumer_selection(&module_hash, 0);
+    let status_metadata = consumer.clone();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let sampling = Arc::new(AtomicBool::new(false));
+    let acknowledged = Arc::new(AtomicU64::new(0));
+    let consumer_expected = Arc::new(AtomicU64::new(u64::MAX));
+    let consuming = tokio::spawn(consume(
+        address,
+        module_hash,
+        consumer,
+        Arc::clone(&stop),
+        Arc::clone(&consumer_expected),
+    ));
+    let samples = Arc::new(Mutex::new(Vec::new()));
+    let sampler = {
+        let sampling = Arc::clone(&sampling);
+        let acknowledged = Arc::clone(&acknowledged);
+        let samples = Arc::clone(&samples);
+        let metadata = database.authenticated()?;
+        let token = database.token.clone();
+        tokio::spawn(async move {
+            let shadow = SamplerDatabase {
+                metadata,
+                _token: token,
+            };
+            let taken = shadow.sample(address, sampling, acknowledged).await?;
+            *samples.lock().map_err(|_| failure("sample lock"))? = taken;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+        })
+    };
+    let writing = tokio::spawn(allocate_until_stopped(
+        address,
+        metadata.clone(),
+        Arc::clone(&stop),
+        Arc::clone(&acknowledged),
+    ));
+    let started = Instant::now();
+    tokio::time::sleep(LOAD).await;
+    stop.store(true, Ordering::Release);
+    let allocated = writing.await??;
+    let load_end = Instant::now();
+    let elapsed = load_end.duration_since(started);
+    let rate = allocated.len() as f64 / elapsed.as_secs_f64();
+    let partition = allocated.iter().filter(|entry| entry.client == 0).count();
+    consumer_expected.store(u64::try_from(partition)?, Ordering::Release);
+
+    // The backlog empties within its bound once the load stops.
+    let drain_started = Instant::now();
+    database.wait_for_outbox_idle(address).await?;
+    let drained = drain_started.elapsed();
+    sampling.store(true, Ordering::Release);
+    sampler.await??;
+    let samples = samples.lock().map_err(|_| failure("sample lock"))?.clone();
+    let lags = lags(&allocated, &samples, Instant::now());
+    let p99 = percentile(&lags, 0.99);
+    let max = lags.last().copied().unwrap_or_default();
+    eprintln!(
+        "journaled-transitions: {} allocations in {elapsed:?} ({rate:.0} per second at \
+         {CLIENTS} clients), lag p99 {p99:?} max {max:?}, backlog empty {drained:?} after \
+         the load",
+        allocated.len()
+    );
+    let consumed = consuming.await??;
+    let expected_partition = {
+        let mut sequences = allocated
+            .iter()
+            .filter(|entry| entry.client == 0)
+            .map(|entry| entry.commit_sequence)
+            .collect::<Vec<_>>();
+        sequences.sort_unstable();
+        sequences
+    };
+    if consumed != expected_partition {
+        return Err(failure(format!(
+            "the consumer acknowledged {} events, not its partition's {} in order",
+            consumed.len(),
+            expected_partition.len()
+        )));
+    }
+    // The consumer checkpoint reaches the partition's head.
+    let mut status_client = connect(address).await?;
+    let status = rpc(
+        "consumer status",
+        status_client.get_event_stream_consumer_status(
+            v1::GetEventStreamConsumerStatusRequest {
+                request_id: request_id()?,
+                selection: Some(status_selection),
+            },
+            &status_metadata,
+        ),
+    )
+    .await?;
+    let head = expected_partition.last().copied();
+    let checkpoint = match status.result {
+        Some(v1::get_event_stream_consumer_status_response::Result::Found(found)) => found
+            .checkpoint
+            .and_then(|checkpoint| checkpoint.position)
+            .and_then(|position| match position {
+                v1::event_consumer_checkpoint::Position::AfterEventId(event_id) => {
+                    Some(event_id.commit_sequence)
+                }
+                v1::event_consumer_checkpoint::Position::BeforeFirst(_) => None,
+            }),
+        other => return Err(failure(format!("the consumer status was {other:?}"))),
+    };
+    if checkpoint != head {
+        return Err(failure(format!(
+            "the consumer checkpoint {checkpoint:?} is not its partition head {head:?}"
+        )));
+    }
+
+    let incarnation = database.stats(address).await?.history_incarnation;
+    let (stdout, stderr) = daemon.shutdown()?;
+    let census = SpareCensus::parse(&stderr)?;
+    let all = stdout
+        .iter()
+        .chain(stderr.iter())
+        .cloned()
+        .collect::<Vec<_>>();
+    let stages = native_stage_counts(&all)?;
+    eprintln!("journaled-transitions: {census:?} {stages:?}");
+    let drains = DRAIN_STAGES
+        .iter()
+        .filter(|stage| stages.get(**stage).copied().unwrap_or(0) != 0)
+        .collect::<Vec<_>>();
+    let sealed = database
+        .sealed_extents_rotated_full(TEST_STANDARD_DATA_BYTES, STANDARD_MAX_PADDED_FRAME)?;
+    let mut defects = Vec::new();
+    if !drains.is_empty() {
+        defects.push(format!(
+            "outbox or consumer transitions drained or committed directly: {drains:?}"
+        ));
+    }
+    if census.get("in_place_on_demand")? != 0 {
+        defects.push("a transition requested an on-demand checkpoint".to_owned());
+    }
+    if census.get("rotations_reanchor")? != 0
+        || census.get("rotation_waits")? != 0
+        || u64::try_from(sealed)? != census.get("rotations_fullness")?
+    {
+        defects.push("the journal rotated before an extent was full".to_owned());
+    }
+    if p99 > MAX_P99_LAG || max > MAX_LAG {
+        defects.push(format!(
+            "delivery lagged the ordered writes: p99 {p99:?}, max {max:?}"
+        ));
+    }
+    if drained > BACKLOG_EMPTIES_WITHIN {
+        defects.push(format!("the backlog took {drained:?} to empty"));
+    }
+    if !defects.is_empty() {
+        return Err(failure(defects.join("; ")));
+    }
+    delivered_exactly_once(&database, incarnation, &allocated)?;
+    Ok(())
+}
+
+/// The sampler's own credentials, so the sampling task owns no `Database`.
+struct SamplerDatabase {
+    metadata: CallMetadata,
+    _token: Option<String>,
+}
+
+impl SamplerDatabase {
+    async fn sample(
+        &self,
+        address: SocketAddr,
+        stop: Arc<AtomicBool>,
+        acknowledged: Arc<AtomicU64>,
+    ) -> TestResult<Vec<(Instant, u64)>> {
+        let mut client = connect(address).await?;
+        let mut samples = Vec::new();
+        let mut tick = tokio::time::interval(SAMPLE_PERIOD);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        while !stop.load(Ordering::Acquire) {
+            tick.tick().await;
+            let emitted = acknowledged.load(Ordering::Acquire);
+            let stats = rpc(
+                "server statistics",
+                client.stats(
+                    v1::StatsRequest {
+                        request_id: request_id()?,
+                    },
+                    &self.metadata,
+                ),
+            )
+            .await?;
+            let pending = stats
+                .pending_outbox_deliveries
+                .ok_or_else(|| failure("the server reports no pending delivery count"))?;
+            samples.push((Instant::now(), emitted.saturating_sub(pending)));
+        }
+        Ok(samples)
+    }
+}

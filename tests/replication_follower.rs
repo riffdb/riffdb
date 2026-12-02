@@ -39,6 +39,10 @@ mod history_oracle;
 mod interrupted_restore;
 #[path = "replication_follower/keep_up.rs"]
 mod keep_up;
+// Journaled outbox and event-consumer transitions replicate (ADR-0418).
+#[cfg(feature = "test-fixtures")]
+#[path = "replication_follower/journaled_outbox_parity.rs"]
+mod journaled_outbox_parity;
 #[path = "replication_follower/live_promotion.rs"]
 mod live_promotion;
 // A backup taken mid-extent restores and bootstraps a follower (ADR-0417).

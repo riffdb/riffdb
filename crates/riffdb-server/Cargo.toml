@@ -181,6 +181,16 @@ path = "../../tests/event_consumers/acknowledgement_prefix.rs"
 required-features = ["test-fixtures"]
 
 [[test]]
+name = "journaled_transitions"
+path = "../../tests/outbox/journaled_transitions.rs"
+required-features = ["test-fixtures"]
+
+[[test]]
+name = "journaled_outbox_crash"
+path = "../../tests/storage_recovery/journaled_outbox_crash.rs"
+required-features = ["test-fixtures"]
+
+[[test]]
 name = "replication_follower"
 path = "../../tests/replication_follower.rs"
 

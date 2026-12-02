@@ -95,6 +95,8 @@ pub(crate) struct Database {
     pub(crate) token: Option<String>,
     pub(crate) next_command: u64,
     pub(crate) next_allocation: u64,
+    /// The activated contract's lineage, version and bundle hash.
+    pub(crate) active_contract: Option<(String, u64, Vec<u8>)>,
 }
 
 impl Database {
@@ -125,7 +127,7 @@ impl Database {
         Self::configured_with(label, profile, true, &retention)
     }
 
-    fn configured_with(
+    pub(crate) fn configured_with(
         label: &str,
         profile: Profile,
         outbox: bool,
@@ -155,6 +157,7 @@ impl Database {
             token: None,
             next_command: 0,
             next_allocation: 0,
+            active_contract: None,
         })
     }
 
@@ -301,6 +304,7 @@ impl Database {
             token: self.token.clone(),
             next_command: self.next_command,
             next_allocation: self.next_allocation,
+            active_contract: self.active_contract.clone(),
         })
     }
 
@@ -468,15 +472,18 @@ impl Database {
         )
         .await?;
         let elapsed = started.elapsed();
-        if !matches!(
-            deployment.result,
-            Some(v1::deploy_contract_response::Result::Activated(_))
-        ) {
+        let Some(v1::deploy_contract_response::Result::Activated(active)) = deployment.result
+        else {
             return Err(failure(format!(
                 "fresh contract deployment did not activate: {:?}",
                 deployment.result
             )));
-        }
+        };
+        self.active_contract = Some((
+            active.contract_lineage,
+            active.contract_version,
+            active.bundle_hash,
+        ));
         self.token = Some(token);
         Ok(elapsed)
     }

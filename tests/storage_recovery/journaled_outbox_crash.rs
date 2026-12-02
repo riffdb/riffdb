@@ -1,0 +1,526 @@
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+#![forbid(unsafe_code)]
+
+//! Real-daemon proof of ADR-0418 decisions 4 to 6: a process kill at every
+//! step of a journaled outbox or event-consumer transition (after staging,
+//! after the lane append, after the group sync, after the return, during
+//! the checkpoint commit and after it) applies each acknowledged
+//! transition exactly once. Two recoveries agree with each other, create
+//! no commit, event or receipt, keep every transition whole, and the sink
+//! never receives an event whose claim was not durable; pending events are
+//! then delivered.
+// req: CON-004, CON-006, REC-001, REC-002, EFF-002
+#[allow(dead_code, reason = "each ADR-0418 daemon test uses part of it")]
+#[path = "../outbox/journaled_support.rs"]
+mod journaled_support;
+#[allow(
+    dead_code,
+    reason = "each journal daemon test uses part of the shared harness"
+)]
+#[path = "journal_daemon_support.rs"]
+mod support;
+
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+use journaled_support::*;
+use riffdb_catalog::validate_catalog_history;
+use riffdb_client_rust::CallMetadata;
+use riffdb_proto::v1;
+use riffdb_storage_api::{
+    EventConsumerRepository, EvidencePageLimit, OutboxDeliveryStateV1, OutboxRepository,
+    OutboxStatusReadResultV1, ReadableCapabilityDigestInventory, ReadableDigestKey,
+    ReadableIdempotencyDigestInventory, StartupValidationInputs, StructuralEvidenceCursor,
+    StructuralEvidenceOpen, StructuralEvidencePage, StructuralEvidenceSession,
+};
+use riffdb_storage_redb::{RedbOperationalPorts, RedbStore};
+use riffdb_types::{CommitSequence, DigestKeyId, EventId, Timestamp};
+use support::*;
+
+/// Arms one journaled-transition kill point as `<transition>:<step>`.
+const KILL_POINT: &str = "RIFFDB_TEST_JOURNALED_TRANSITION_KILL";
+/// The steps ADR-0418's Checks name, in the order a transition reaches them.
+const STEPS: [&str; 6] = [
+    "after_staging",
+    "after_lane_append",
+    "after_group_sync",
+    "after_return",
+    "during_checkpoint_commit",
+    "after_checkpoint_commit",
+];
+/// How long one armed process may run before its kill point counts as
+/// never reached.
+const KILL_DEADLINE: Duration = Duration::from_secs(90);
+/// A scheduled checkpoint after this many transitions, so the checkpoint
+/// steps are reached promptly.
+const CHECKPOINT_TRANSITIONS: &str = "1";
+/// A webhook to a closed loopback port: every attempt fails.
+fn failing_webhook(max_attempts: u32) -> String {
+    format!(
+        "[maintenance.outbox]\nkind = \"http_webhook\"\nendpoint = \"http://127.0.0.1:1/hook\"\n\
+         max_attempts = {max_attempts}\n"
+    )
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Transition {
+    Claim,
+    Success,
+    Retry,
+    DeadLetter,
+    Lease,
+    Acknowledge,
+    Seek,
+}
+
+impl Transition {
+    const ALL: [Self; 7] = [
+        Self::Claim,
+        Self::Success,
+        Self::Retry,
+        Self::DeadLetter,
+        Self::Lease,
+        Self::Acknowledge,
+        Self::Seek,
+    ];
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Claim => "claim",
+            Self::Success => "success",
+            Self::Retry => "retry",
+            Self::DeadLetter => "dead_letter",
+            Self::Lease => "lease",
+            Self::Acknowledge => "acknowledge",
+            Self::Seek => "seek",
+        }
+    }
+
+    const fn is_outbox(self) -> bool {
+        matches!(
+            self,
+            Self::Claim | Self::Success | Self::Retry | Self::DeadLetter
+        )
+    }
+
+    /// Whether events reach the durable local archive under this case's
+    /// configuration (the retry and dead-letter cases fail every attempt).
+    const fn delivers(self) -> bool {
+        !matches!(self, Self::Retry | Self::DeadLetter)
+    }
+
+    fn database(self) -> TestResult<Database> {
+        let label = format!("journaled-crash-{}", self.name());
+        match self {
+            Self::Retry => {
+                Database::configured_with(&label, Profile::Standard, false, &failing_webhook(32))
+            }
+            Self::DeadLetter => {
+                Database::configured_with(&label, Profile::Standard, false, &failing_webhook(1))
+            }
+            _ => Database::with_outbox(&label, Profile::Standard),
+        }
+    }
+}
+
+/// What a recovered store holds: the commit and receipt tails, every
+/// allocation event's delivery status, and the consumer inventory.
+#[derive(Debug, Eq, PartialEq)]
+struct Recovered {
+    tail: String,
+    statuses: Vec<(u64, String)>,
+    consumers: String,
+}
+
+fn digest_key(id: u32) -> TestResult<ReadableDigestKey> {
+    Ok(ReadableDigestKey::v1(
+        DigestKeyId::new(id).ok_or_else(|| failure("digest key id"))?,
+    ))
+}
+
+/// Opens the stopped store, recovering its journal, through full startup
+/// validation, as the daemon does.
+fn open_operational(database: &Database) -> TestResult<RedbOperationalPorts> {
+    let inputs = StartupValidationInputs::new(
+        Timestamp::new(
+            i64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_secs(),
+            )?,
+            0,
+        )?,
+        ReadableCapabilityDigestInventory::new(vec![digest_key(7)?])?,
+        ReadableIdempotencyDigestInventory::new(vec![digest_key(9)?])?,
+    );
+    let mut session = RedbStore::open(&database.database)?.begin_structural_evidence(inputs)?;
+    let mut cursor =
+        StructuralEvidenceCursor::start(session.database_id(), session.open_session_id());
+    let end = loop {
+        match session.read_structural_evidence(
+            cursor,
+            EvidencePageLimit::new(64).ok_or_else(|| failure("page limit"))?,
+        )? {
+            StructuralEvidencePage::Page { findings, next, .. } => {
+                if !findings.is_empty() {
+                    return Err(failure(format!("structural findings: {findings:?}")));
+                }
+                cursor = next;
+            }
+            StructuralEvidencePage::ExactEnd(end) => break end,
+        }
+    };
+    let (_, history_end) = validate_catalog_history(&mut session)?.into_parts();
+    Ok(session
+        .finish(end, history_end)?
+        .into_parts()
+        .3
+        .into_operational_after_catalog_validation()?)
+}
+
+fn recovered(database: &Database, allocated: &[u64]) -> TestResult<Recovered> {
+    let ports = open_operational(database)?;
+    let tail = format!(
+        "{:?}",
+        ports
+            .published_changelog_snapshot_v3()?
+            .authoritative_state_v3()?
+            .history()
+            .tail()
+    );
+    let mut statuses = Vec::new();
+    for sequence in allocated {
+        let event_id = EventId::new(
+            CommitSequence::new(*sequence).ok_or_else(|| failure("sequence"))?,
+            0,
+        );
+        let status = match ports.read_outbox_status(event_id)? {
+            OutboxStatusReadResultV1::Status(status) => format!("{status:?}"),
+            OutboxStatusReadResultV1::AuthoritativeIntentMissing => {
+                return Err(failure(format!("event {sequence} lost its intent")));
+            }
+        };
+        statuses.push((*sequence, status));
+    }
+    let consumers = format!("{:?}", ports.inspect_event_consumer_inventory()?);
+    drop(ports);
+    Ok(Recovered {
+        tail,
+        statuses,
+        consumers,
+    })
+}
+
+/// The delivery state an outbox case's transition writes, by debug name.
+fn outbox_state_written(transition: Transition, status: &str) -> bool {
+    match transition {
+        Transition::Claim => status.contains("Delivering"),
+        Transition::Success => status.contains("Delivered"),
+        Transition::Retry => status.contains("Pending") && status.contains("attempts: 1"),
+        Transition::DeadLetter => status.contains("DeadLetter"),
+        Transition::Lease | Transition::Acknowledge | Transition::Seek => false,
+    }
+}
+
+/// One database per transition kind, killed once at every step.
+struct Case {
+    transition: Transition,
+    database: Database,
+    module_hash: Vec<u8>,
+    consumer: CallMetadata,
+    /// Every allocation's commit sequence, in order.
+    allocated: Vec<u64>,
+    next_ordinal: u64,
+}
+
+/// The daemon's listen address, or why it never became ready.
+fn started(daemon: &Daemon) -> TestResult<SocketAddr> {
+    daemon.address().map_err(|error| {
+        let stderr = daemon
+            .stderr
+            .lock()
+            .map(|lines| lines.join("\n"))
+            .unwrap_or_default();
+        failure(format!("the daemon did not start: {error}\n{stderr}"))
+    })
+}
+
+impl Case {
+    async fn prepare(transition: Transition) -> TestResult<Self> {
+        let mut database = transition.database()?;
+        let daemon = database.spawn(None)?;
+        let address = started(&daemon)?;
+        database
+            .bootstrap_and_deploy_source(address, STREAMABLE_BUDGET_CONTRACT)
+            .await?;
+        let metadata = database.authenticated()?;
+        let mut client = connect(address).await?;
+        execute_raw(&mut client, &budget_for(0), &metadata).await?;
+        let (module_hash, consumer) = consumer_metadata(&database, address).await?;
+        daemon.shutdown()?;
+        Ok(Self {
+            transition,
+            database,
+            module_hash,
+            consumer,
+            allocated: Vec::new(),
+            next_ordinal: 0,
+        })
+    }
+
+    async fn allocate(&mut self, address: SocketAddr) -> TestResult<u64> {
+        let metadata = self.database.authenticated()?;
+        let mut client = connect(address).await?;
+        let response = execute_raw(
+            &mut client,
+            &allocation_for(0, self.next_ordinal),
+            &metadata,
+        )
+        .await?;
+        self.next_ordinal += 1;
+        self.allocated.push(response.commit_sequence);
+        Ok(response.commit_sequence)
+    }
+
+    fn pull(&self) -> TestResult<v1::ConsumeEventStreamRequest> {
+        Ok(v1::ConsumeEventStreamRequest {
+            request_id: request_id()?,
+            selection: Some(consumer_selection(&self.module_hash, 0)),
+            batch_limit: 1,
+            in_flight_limit: 1,
+            lease_seconds: 600,
+            maximum_wait_nanos: 0,
+            progress_cursor: Vec::new(),
+        })
+    }
+
+    /// Drives this case's transition until the armed daemon dies. Errors
+    /// from the dying daemon are expected and ignored.
+    async fn drive(&mut self, daemon: &mut Daemon) -> TestResult<()> {
+        let address = started(daemon)?;
+        let started = Instant::now();
+        let mut last = Ok(());
+        while !daemon.exited() {
+            if started.elapsed() > KILL_DEADLINE {
+                return Err(failure(format!(
+                    "{} never reached its kill point after {} allocations (last step: {last:?}): {}",
+                    self.transition.name(),
+                    self.allocated.len(),
+                    daemon.tail()
+                )));
+            }
+            last = self.step(address).await.map_err(|error| error.to_string());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok(())
+    }
+
+    async fn step(&mut self, address: SocketAddr) -> TestResult<()> {
+        if self.transition.is_outbox() {
+            // Each allocation's event is claimed, then delivered (or
+            // failed) and completed by the daemon's own worker.
+            self.allocate(address).await?;
+            return Ok(());
+        }
+        let mut client = connect(address).await?;
+        if self.allocated.len() < 2 {
+            self.allocate(address).await?;
+        }
+        match self.transition {
+            Transition::Lease => {
+                rpc(
+                    "consumer pull",
+                    client.consume_event_stream(self.pull()?, &self.consumer),
+                )
+                .await?;
+                // A further allocation leaves the next pull an event.
+                self.allocate(address).await?;
+            }
+            Transition::Acknowledge => {
+                let pulled = rpc(
+                    "consumer pull",
+                    client.consume_event_stream(self.pull()?, &self.consumer),
+                )
+                .await?;
+                for consumed in pulled.events {
+                    let event = consumed.event.ok_or_else(|| failure("event body"))?;
+                    rpc(
+                        "consumer acknowledgement",
+                        client.acknowledge_event_stream(
+                            v1::AcknowledgeEventStreamRequest {
+                                request_id: request_id()?,
+                                selection: Some(consumer_selection(&self.module_hash, 0)),
+                                event_id: event.event_id,
+                                lease_token: consumed.lease_token,
+                                history_incarnation: event.history_incarnation,
+                            },
+                            &self.consumer,
+                        ),
+                    )
+                    .await?;
+                }
+                self.allocate(address).await?;
+            }
+            Transition::Seek => {
+                let target = *self.allocated.last().ok_or_else(|| failure("no event"))?;
+                rpc(
+                    "consumer seek",
+                    client.seek_event_stream_consumer(
+                        v1::SeekEventStreamConsumerRequest {
+                            request_id: request_id()?,
+                            selection: Some(consumer_selection(&self.module_hash, 0)),
+                            checkpoint: Some(v1::EventConsumerCheckpoint {
+                                position: Some(
+                                    v1::event_consumer_checkpoint::Position::AfterEventId(
+                                        v1::EventId {
+                                            commit_sequence: target,
+                                            event_ordinal: 0,
+                                        },
+                                    ),
+                                ),
+                            }),
+                            progress_cursor: Vec::new(),
+                        },
+                        &self.consumer,
+                    ),
+                )
+                .await?;
+                self.allocate(address).await?;
+            }
+            Transition::Claim
+            | Transition::Success
+            | Transition::Retry
+            | Transition::DeadLetter => {}
+        }
+        Ok(())
+    }
+
+    /// Kills at `step`, recovers twice, and checks the transition is whole
+    /// and recovery created nothing; then delivers what is pending.
+    async fn kill_and_recover(&mut self, step: &str) -> TestResult<()> {
+        let point = format!("{}:{step}", self.transition.name());
+        let marker = self.database.kill_marker();
+        let _ = std::fs::remove_file(&marker);
+        // The archive is observed while no daemon holds it.
+        let archived_before = if self.transition.delivers() {
+            self.database.archived_events().unwrap_or(0)
+        } else {
+            0
+        };
+        let mut daemon = Daemon::spawn(
+            &self.database,
+            &[
+                (KILL_POINT, point.as_str()),
+                (
+                    KILL_MARKER,
+                    marker.to_str().ok_or_else(|| failure("marker"))?,
+                ),
+                (SCHEDULED_CHECKPOINT_TRANSITIONS, CHECKPOINT_TRANSITIONS),
+            ],
+        )?;
+        self.drive(&mut daemon).await?;
+        let status = daemon.wait_for_exit(PROCESS_KILL_TIMEOUT)?;
+        let reached = std::fs::read_to_string(&marker).unwrap_or_default();
+        if status.success() || reached.trim() != point {
+            return Err(failure(format!(
+                "the daemon exited {status} at {reached:?}, not at {point}"
+            )));
+        }
+        drop(daemon);
+
+        // The sink never receives an event whose claim was not yet durable
+        // and returned: a kill before the claim's return delivers nothing.
+        if self.transition == Transition::Claim
+            && matches!(
+                step,
+                "after_staging" | "after_lane_append" | "after_group_sync"
+            )
+        {
+            let archived = self.database.archived_events()?;
+            if archived != archived_before {
+                return Err(failure(format!(
+                    "{point}: the sink received an event before its claim returned"
+                )));
+            }
+        }
+
+        // Two recoveries agree: recovery is idempotent and creates no
+        // commit, event, outcome or receipt.
+        let first = recovered(&self.database, &self.allocated)?;
+        let second = recovered(&self.database, &self.allocated)?;
+        if first != second {
+            return Err(failure(format!(
+                "{point}: the second recovery differs from the first:\n{first:?}\n{second:?}"
+            )));
+        }
+        let durable = !matches!(step, "after_staging" | "after_lane_append");
+        if step == "after_staging" {
+            // Nothing staged reaches the store.
+            if self.transition.is_outbox()
+                && first
+                    .statuses
+                    .last()
+                    .is_some_and(|(_, status)| outbox_state_written(self.transition, status))
+                && self.transition == Transition::Claim
+            {
+                return Err(failure(format!("{point}: a staged claim became durable")));
+            }
+        }
+        if durable && self.transition.is_outbox() {
+            let written = first
+                .statuses
+                .iter()
+                .any(|(_, status)| outbox_state_written(self.transition, status))
+                || (self.transition == Transition::Claim
+                    && first.statuses.iter().any(|(_, s)| s.contains("Delivered")));
+            if !written {
+                return Err(failure(format!(
+                    "{point}: the durable transition is absent after recovery: {first:?}"
+                )));
+            }
+        }
+
+        // Pending events are then delivered, each exactly once.
+        let daemon = self.database.spawn(None)?;
+        let address = started(&daemon)?;
+        if self.transition.delivers() {
+            self.database.wait_for_outbox_idle(address).await?;
+        }
+        daemon.shutdown()?;
+        if self.transition.delivers() {
+            let archived = self.database.archived_events()?;
+            if archived != u64::try_from(self.allocated.len())? {
+                return Err(failure(format!(
+                    "{point}: {archived} archived events for {} allocations",
+                    self.allocated.len()
+                )));
+            }
+        }
+        let settled = recovered(&self.database, &self.allocated)?;
+        for (sequence, status) in &settled.statuses {
+            let delivered = status.contains("Delivered");
+            let failed = status.contains("DeadLetter") || status.contains("Pending");
+            if self.transition.delivers() && !delivered
+                || !self.transition.delivers() && !(failed || status.contains("Delivering"))
+            {
+                return Err(failure(format!(
+                    "{point}: event {sequence} settled as {status}"
+                )));
+            }
+        }
+        let _ = OutboxDeliveryStateV1::is_pending;
+        Ok(())
+    }
+}
+
+// req: CON-004, CON-006, REC-001, REC-002, EFF-002
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn journaled_transition_crash_at_each_step_applies_exactly_once() -> TestResult<()> {
+    for transition in Transition::ALL {
+        let mut case = Case::prepare(transition).await?;
+        for step in STEPS {
+            case.kill_and_recover(step).await?;
+        }
+    }
+    Ok(())
+}

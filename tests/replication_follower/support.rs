@@ -228,6 +228,13 @@ impl Fixture {
     pub(super) fn endpoint(&self, name: &str) -> String {
         format!("https://127.0.0.1:{}", self.port(name))
     }
+    /// Node `name`'s configuration as the fixture first wrote it: a
+    /// primary with no replication source and no outbox.
+    #[allow(dead_code, reason = "used by the replication follower tests only")]
+    pub(super) fn base_document(&self, name: &str) -> String {
+        self.document(name)
+    }
+
     fn document(&self, name: &str) -> String {
         let root = self.root.path();
         let port = self.port(name);
