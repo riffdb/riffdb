@@ -17,15 +17,15 @@ packages: [WP-1010]
 obligations:
   - id: OBL-0417-1
     package: WP-1010
-    summary: Outbox delivery beside ordered writes checkpoints every oversized suffix in place, delivers every event, and never rotates, prepares or seals an extent; the consumer variant is the storage-level sustained_consumer_delivery_never_rotates_the_journal
+    summary: Outbox delivery beside ordered writes paced at 2,000 per second, for at least 200 drain turns that find an oversized suffix, checkpoints each in place, delivers every event exactly once, and never rotates, waits on or seals an extent; the consumer variant is the storage-level sustained_consumer_delivery_never_rotates_the_journal
     proof: sustained_outbox_delivery_never_rotates_the_journal
   - id: OBL-0417-2
     package: WP-1010
-    summary: A kill before the redb commit, between it and the header sync, during the header write and after it, for a scheduled and an on-demand in-place checkpoint, recovers every acknowledged command on each of two reopens with unchanged results and no rotation
+    summary: A kill before the redb commit, between it and the header sync, during the header write, on a torn header and after it, for a scheduled and an on-demand in-place checkpoint, recovers every acknowledged command on each of two reopens with unchanged receipts, creates no commit, event or outcome, delivers pending outbox events, and does not rotate
     proof: in_place_checkpoint_crash_recovers_every_acknowledged_command
   - id: OBL-0417-3
     package: WP-1010
-    summary: With writes past every scheduled trigger the journal rotates only at fullness, never on reanchor or wait, with several in-place checkpoints in each extent, and recovers every acknowledged command
+    summary: With writes past every scheduled trigger the extent rotates only at the threshold; a frame that would cross capacity lands whole in the new extent; follower and retention checkpoint requests are served in place
     proof: journal_rotates_only_when_the_extent_is_full
   - id: OBL-0417-4
     package: WP-1010
@@ -37,7 +37,7 @@ obligations:
     proof: a_mid_extent_backup_restores_and_bootstraps_a_follower
   - id: OBL-0417-6
     package: WP-1010
-    summary: In-place and rotating checkpoints of the same frames leave identical redb contents and source-continuation footprints
+    summary: In-place and rotating checkpoints of the same frames leave identical redb contents and identical history receipts, with their source-continuation footprints, for the frames both checkpointed
     proof: in_place_and_rotating_checkpoints_leave_identical_redb_contents
     boundary_proof: journal_rotates_only_when_the_extent_is_full
   - id: OBL-0417-7
@@ -45,6 +45,11 @@ obligations:
     summary: An in-place checkpoint on a store without V3 recovery roots fences instead of writing an anchor recovery could not verify
     proof: a_store_without_v3_recovery_roots_fences_an_in_place_checkpoint
     boundary_exempt_reason: Every store a release opens is Fresh V3 (ADR-0399), so a store without V3 recovery roots is reachable only below the public boundary.
+  - id: OBL-0417-8
+    package: WP-1010
+    summary: Amendment 1 - an extent of many small frames that then takes a maximum frame rotates before its frames and footer outgrow the extent file, seals, and reads back; a seal past the file refuses and never renames
+    proof: a_full_extent_of_small_frames_then_a_maximum_frame_seals_and_reads_back
+    boundary_proof: small_commands_then_a_large_one_fill_seal_retire_and_back_up
 review_triggers:
   - Any checkpoint renames an extent, consumes or prepares a spare, or starts a seal; or the journal rotates for any reason other than fullness or a required reanchor.
   - The active extent's anchor is written before the redb transaction that materializes its batch is durable, or two owners can write the active extent's header at the same time.
