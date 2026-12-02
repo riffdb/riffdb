@@ -3,8 +3,8 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use riffdb_api_grpc::{
     CheckedGrpcRestoreRetrySecurityContext, CheckedGrpcSecurityContext, CutoverInFlightGuard,
@@ -485,7 +485,6 @@ impl CutoverHoldGate {
 /// `ActiveGenerationRoutes` slot with a `CutoverHoldGate` (`ADR-0352`, `MIG-022`).
 pub(crate) struct CutoverHoldRoute {
     active: Mutex<Option<ActiveGenerationRoutes>>,
-    active_condvar: Condvar,
     gate: Arc<CutoverHoldGate>,
 }
 
@@ -513,7 +512,6 @@ impl CutoverHoldRoute {
     ) -> Arc<Self> {
         Arc::new(Self {
             active: Mutex::new(Some(active)),
-            active_condvar: Condvar::new(),
             gate,
         })
     }
@@ -521,7 +519,6 @@ impl CutoverHoldRoute {
     pub(crate) fn install_active(&self, next: ActiveGenerationRoutes) {
         let mut slot = self.active.lock().unwrap_or_else(PoisonError::into_inner);
         *slot = Some(next);
-        self.active_condvar.notify_all();
     }
 
     #[must_use]
@@ -543,7 +540,6 @@ impl CutoverHoldRoute {
         {
             let mut slot = self.active.lock().unwrap_or_else(PoisonError::into_inner);
             *slot = Some(next);
-            self.active_condvar.notify_all();
         }
         self.gate.release_hold();
     }
@@ -553,7 +549,6 @@ impl CutoverHoldRoute {
         {
             let mut slot = self.active.lock().unwrap_or_else(PoisonError::into_inner);
             *slot = None;
-            self.active_condvar.notify_all();
         }
         self.gate.fail_hold(PublicError::storage_unavailable());
     }
@@ -566,6 +561,7 @@ impl CutoverHoldRoute {
         let authenticator: Arc<dyn CredentialAuthenticator> = self.clone();
         dependencies.authenticator = authenticator;
         dependencies.service = Arc::new(LifecycleApplicationService::new(route));
+        dependencies.cutover_route = Some(Arc::clone(self));
         dependencies
     }
 
@@ -577,6 +573,7 @@ impl CutoverHoldRoute {
         let authenticator: Arc<dyn CredentialAuthenticator> = self.clone();
         dependencies.authenticator = authenticator;
         dependencies.service = Arc::new(LifecycleApplicationService::new(route));
+        dependencies.cutover_route = Some(Arc::clone(self));
         dependencies
     }
 
@@ -587,50 +584,28 @@ impl CutoverHoldRoute {
             .clone()
     }
 
-    fn wait_active_for_auth(&self) -> Option<ActiveGenerationRoutes> {
-        {
-            let slot = self.active.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(active) = slot.as_ref() {
-                return Some(active.clone());
-            }
-            if !self.gate.is_holding() {
-                return None;
-            }
-        }
-        let deadline = Instant::now() + self.gate.max_hold_duration;
-        let wait_fn = || {
-            let mut slot = self.active.lock().unwrap_or_else(PoisonError::into_inner);
-            loop {
-                if let Some(active) = slot.as_ref() {
-                    return Some(active.clone());
-                }
-                if !self.gate.is_holding() {
-                    return None;
-                }
-                // A committed swap is waited out (`ADR-0380` Amendment 3
-                // item 3): it installs the successor or fails the hold.
-                let now = Instant::now();
-                let rem = match deadline.checked_duration_since(now) {
-                    Some(rem) => rem,
-                    None if self.gate.is_committed() => self.gate.max_hold_duration,
-                    None => return None,
-                };
-                let (next_slot, timeout) = self
-                    .active_condvar
-                    .wait_timeout(slot, rem)
-                    .unwrap_or_else(PoisonError::into_inner);
-                slot = next_slot;
-                if timeout.timed_out() && !self.gate.is_committed() {
-                    return slot.clone();
+    /// Waits, without holding a thread, until a hosted MCP or HTTP request
+    /// can authenticate on this database (`ADR-0380` Amendment 3 item 3).
+    ///
+    /// While the local swap holds every class, the predecessor's routes are
+    /// gone and the successor's not yet installed, so the request parks in
+    /// the gate's FIFO as a read: a committed swap is waited out until it
+    /// releases (installing the successor) or fails, and the wait ends at the
+    /// request's own `deadline`. Outside the swap it returns at once. The
+    /// permit is returned before the caller authenticates, so no request
+    /// holds the swap's drain. Authentication itself never waits
+    /// ([`CredentialAuthenticator::authenticate`] on this route reads the
+    /// installed routes and refuses retryably when none is), so no thread is
+    /// held across a swap.
+    pub(crate) async fn wait_for_authentication(&self, deadline: tokio::time::Instant) {
+        match self.gate.try_acquire(CutoverHoldClassV1::Read) {
+            CutoverPermitAttempt::Immediate(guard) => drop(guard),
+            CutoverPermitAttempt::Rejected(_) => {}
+            CutoverPermitAttempt::Parked(parked) => {
+                if let Ok(Ok(guard)) = tokio::time::timeout_at(deadline, parked).await {
+                    drop(guard);
                 }
             }
-        };
-        if tokio::runtime::Handle::try_current()
-            .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
-        {
-            tokio::task::block_in_place(wait_fn)
-        } else {
-            wait_fn()
         }
     }
 }
@@ -641,7 +616,9 @@ impl CredentialAuthenticator for CutoverHoldRoute {
         credential: OpaqueCredential<'_>,
         context: &AuthenticationContext,
     ) -> Result<AuthenticatedPrincipal, AuthenticationFailure> {
-        let Some(active) = self.wait_active_for_auth() else {
+        // Never waits: a hosted transport waits asynchronously first
+        // (`Self::wait_for_authentication`).
+        let Some(active) = self.current_active() else {
             return Err(AuthenticationFailure::Internal);
         };
         active

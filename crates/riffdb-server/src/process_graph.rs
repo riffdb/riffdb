@@ -1868,6 +1868,7 @@ impl RunningProductionGraph {
             service: Arc::clone(&self.hosted_service),
             request_ids: self.hosted_request_ids.clone(),
             telemetry: Arc::clone(&self.mcp_telemetry),
+            cutover_route: None,
         })
     }
 
@@ -1878,6 +1879,7 @@ impl RunningProductionGraph {
             authentication: self.application_authentication.clone(),
             service: Arc::clone(&self.hosted_service),
             request_ids: self.hosted_request_ids.clone(),
+            cutover_route: None,
         }
     }
 
@@ -2417,6 +2419,10 @@ pub(crate) struct HostedMcpDependencies {
     pub(crate) service: Arc<dyn ApplicationService>,
     pub(crate) request_ids: ServerRequestIdSource,
     pub(crate) telemetry: Arc<dyn McpTelemetry>,
+    /// The database's cutover route, when the transport serves through one:
+    /// a request waits on it asynchronously before it authenticates
+    /// (`ADR-0380` Amendment 3 item 3).
+    pub(crate) cutover_route: Option<Arc<crate::cutover_hold_gate::CutoverHoldRoute>>,
 }
 
 impl fmt::Debug for HostedMcpDependencies {
@@ -2432,6 +2438,10 @@ pub(crate) struct HostedHttpDependencies {
     pub(crate) authentication: AuthenticationContext,
     pub(crate) service: Arc<dyn ApplicationService>,
     pub(crate) request_ids: ServerRequestIdSource,
+    /// The database's cutover route, when the transport serves through one:
+    /// a request waits on it asynchronously before it authenticates
+    /// (`ADR-0380` Amendment 3 item 3).
+    pub(crate) cutover_route: Option<Arc<crate::cutover_hold_gate::CutoverHoldRoute>>,
 }
 
 impl fmt::Debug for HostedHttpDependencies {

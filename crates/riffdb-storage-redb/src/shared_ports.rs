@@ -69,6 +69,9 @@ pub enum CutoverSealOutcome<T> {
     Sealed(T),
     /// The store committed past `P`, or is write-fenced: nothing was set.
     TailMoved,
+    /// The tail was `P`, but the caller's time check refused before
+    /// anything was set (`ADR-0380` Amendment 3 item 3): nothing was set.
+    Late,
 }
 
 impl RedbSharedPorts {
@@ -754,6 +757,20 @@ impl RedbSharedPorts {
         expected: riffdb_storage_api::ChangelogHistoryPointV3,
         under_seal: impl FnOnce() -> Result<T, E>,
     ) -> Result<CutoverSealOutcome<Result<T, E>>, StorageError> {
+        self.seal_for_held_cutover_in_time(expected, || true, under_seal)
+    }
+
+    /// As [`Self::seal_for_held_cutover`], with `in_time` asked under the
+    /// lease once the tail is found at `P` and before anything is set: a
+    /// refusal reports [`CutoverSealOutcome::Late`] with nothing set, so an
+    /// attempt past its hold deadline never raises the store flag to the
+    /// activation's level (`ADR-0380` Amendment 3 item 3).
+    pub fn seal_for_held_cutover_in_time<T, E>(
+        &self,
+        expected: riffdb_storage_api::ChangelogHistoryPointV3,
+        in_time: impl FnOnce() -> bool,
+        under_seal: impl FnOnce() -> Result<T, E>,
+    ) -> Result<CutoverSealOutcome<Result<T, E>>, StorageError> {
         let _lease = self.0.mutation_gate.acquire()?;
         if self
             .0
@@ -766,6 +783,9 @@ impl RedbSharedPorts {
         self.0.checkpoint_published_journal_suffix_for_barrier()?;
         if self.changelog_history_tail_v3()? != expected {
             return Ok(CutoverSealOutcome::TailMoved);
+        }
+        if !in_time() {
+            return Ok(CutoverSealOutcome::Late);
         }
         self.0.cutover_seal.store(
             crate::store::CUTOVER_SEAL_ACTIVATING,

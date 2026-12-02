@@ -127,23 +127,43 @@ struct LocalPrimary {
     primary: ChildProcessController,
     client: RiffDbClient,
     app_meta: CallMetadata,
+    /// The application capability's bearer token, for HTTP ingress.
+    token: String,
+    /// The loopback HTTP ingress port, when the daemon serves one.
+    http_port: Option<u16>,
     operation_id: ContractMigrationOperationId,
 }
 
 impl LocalPrimary {
     async fn start(label: &str, seed: u8, envs: &[(&str, &str)]) -> Self {
+        Self::start_with(label, seed, envs, false).await
+    }
+
+    /// As [`Self::start`], with loopback HTTP ingress on the fixture's
+    /// otherwise unused follower port.
+    async fn start_with_http(label: &str, seed: u8, envs: &[(&str, &str)]) -> Self {
+        Self::start_with(label, seed, envs, true).await
+    }
+
+    async fn start_with(label: &str, seed: u8, envs: &[(&str, &str)], http: bool) -> Self {
         let fixture = ClusterFixture::new(label);
         let barrier_dir = fixture.root.path().join("cutover-barriers");
         fs::create_dir_all(&barrier_dir).expect("create barrier dir");
         let mut boot = fixture.start("primary", None);
         fixture.stop(&mut boot);
         let (_lineage, admin_meta) = fixture.seed_primary_bootstrap();
-        let primary = fixture.start_cutover_fixture(&barrier_dir, envs);
+        let http_port = http.then_some(fixture.follower.port);
+        let listen = http_port.map(|port| format!("127.0.0.1:{port}"));
+        let mut all_envs = envs.to_vec();
+        if let Some(listen) = listen.as_deref() {
+            all_envs.push(("RIFFDB_HTTP_LISTEN", listen));
+        }
+        let primary = fixture.start_cutover_fixture(&barrier_dir, &all_envs);
         let mut client = fixture.client("primary").await;
         deploy_contract_source(&mut client, &admin_meta, GATE_A_V1).await;
         let v1_bundle = compile_contract_source(GATE_A_V1).expect("compile v1");
         let v2_bundle = compile_contract_successor(GATE_A_V2, &v1_bundle).expect("compile v2");
-        let app_meta = create_union_capability(
+        let token = create_union_capability_token(
             &mut client,
             &admin_meta,
             GATE_A_LINEAGE,
@@ -152,6 +172,7 @@ impl LocalPrimary {
             seed,
         )
         .await;
+        let app_meta = CallMetadata::authenticated(BearerCredential::new(&token).expect("bearer"));
         for id in 1..=ROWS {
             exec_save_row(&mut client, &app_meta, Some(1), id, (id * 3) as i64).await;
         }
@@ -161,8 +182,21 @@ impl LocalPrimary {
             primary,
             client,
             app_meta,
+            token,
+            http_port,
             operation_id: operation_id(seed.wrapping_add(1)),
         }
+    }
+
+    /// Saves one row over HTTP ingress; returns the HTTP status and response.
+    async fn http_save_row(&self, id: u64, value: i64) -> (u16, String) {
+        http_save_row(
+            self.http_port.expect("HTTP ingress"),
+            &self.token,
+            id,
+            value,
+        )
+        .await
     }
 
     async fn apply(&mut self) {
@@ -223,6 +257,56 @@ impl LocalPrimary {
             );
         }
     }
+}
+
+/// Saves one row through HTTP ingress over a plain loopback connection;
+/// returns the HTTP status and the whole response.
+async fn http_save_row(port: u16, token: &str, id: u64, value: i64) -> (u16, String) {
+    let body = format!(
+        r#"{{"expected_contract_version":1,"arguments":{{"idempotency_key":"http-{id}","id":{id},"value":{value}}}}}"#
+    );
+    http_exchange(
+        port,
+        format!(
+            "POST /v1/databases/default/commands/SaveRow HTTP/1.1\r\nHost: localhost\r\n\
+             Connection: close\r\nAuthorization: Bearer {token}\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+    .await
+}
+
+/// One HTTP/1.1 exchange over a plain loopback connection.
+async fn http_exchange(port: u16, request: String) -> (u16, String) {
+    tokio::task::spawn_blocking(move || {
+        use std::io::{Read as _, Write as _};
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(90)))
+            .expect("read timeout");
+        stream.write_all(request.as_bytes()).expect("send");
+        let mut response = Vec::new();
+        let _ = stream.read_to_end(&mut response);
+        let text = String::from_utf8_lossy(&response).into_owned();
+        let status = text
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .unwrap_or(0);
+        (status, text)
+    })
+    .await
+    .expect("HTTP request task")
+}
+
+/// The attempt endings a daemon recorded (`RIFFDB_TEST_CUTOVER_ENDINGS`).
+fn recorded_endings(path: &Path) -> Vec<String> {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
 }
 
 async fn operation_status(
@@ -420,13 +504,16 @@ async fn a_slow_attempt_withdraws_and_retries_without_failing_a_parked_write() {
 
 // A committed swap slowed after `Activating` past the 3 s park ceiling
 // delays the parked writes without failing them: each is answered on the
-// successor once it releases. A write whose own deadline passes while it is
-// parked gets the deadline outcome, never `StorageUnavailable`.
+// successor once it releases, over gRPC and over HTTP ingress alike. A
+// write whose own deadline passes while it is parked gets the deadline
+// outcome, never `StorageUnavailable` and never a transport cancellation,
+// whether it is a unary call or an operation on a multiplexed application
+// session, which no transport timer bounds.
 // req: MIG-022
 #[cfg(feature = "test-fixtures")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_overrunning_committed_swap_delays_parked_writes_without_failing_them() {
-    let mut local = LocalPrimary::start(
+    let mut local = LocalPrimary::start_with_http(
         "hold-deadline-overrun",
         0xb5,
         &[
@@ -436,6 +523,35 @@ async fn an_overrunning_committed_swap_delays_parked_writes_without_failing_them
         ],
     )
     .await;
+    let (status, response) = local.http_save_row(8_001, 2).await;
+    assert_eq!(status, 200, "HTTP ingress serves writes: {response}");
+    // A multiplexed session opened before the migration, whose operations
+    // each carry a two-second deadline.
+    let v1_hash = *ValidatedContractBundle::from_compiler_bundle(
+        compile_contract_source(GATE_A_V1).expect("compile v1"),
+    )
+    .expect("validate v1")
+    .bundle_hash()
+    .as_bytes();
+    let mut session = local.fixture.stable_client("primary").await;
+    session
+        .open_bounded_session(
+            riffdb_client_rust::ApplicationSessionIdentity::new(
+                GATE_A_LINEAGE.to_owned(),
+                1,
+                v1_hash,
+                Vec::new(),
+                [0x44; 32],
+                8,
+            )
+            .expect("session identity"),
+            &local
+                .app_meta
+                .clone()
+                .with_request_deadline(std::time::Instant::now() + Duration::from_secs(2)),
+        )
+        .await
+        .expect("open bounded session");
     let writers = Writers::start(&local.fixture, &local.app_meta, 2, WRITE_PACE).await;
     local.apply().await;
     wait_marker(
@@ -444,6 +560,39 @@ async fn an_overrunning_committed_swap_delays_parked_writes_without_failing_them
         STARTUP_TIMEOUT,
     )
     .await;
+    // Parked behind the committed swap: an HTTP write, whose 30 s deadline
+    // outlasts it, and a session operation with a deadline shorter than it.
+    let http_write = {
+        let (port, token) = (local.http_port.expect("HTTP"), local.token.clone());
+        tokio::spawn(async move { http_save_row(port, &token, 8_002, 3).await })
+    };
+    let session_meta = local.app_meta.clone();
+    let session_write = tokio::spawn(async move {
+        let mut fields = std::collections::BTreeMap::new();
+        fields.insert(
+            "idempotency_key".to_owned(),
+            riffdb_client_rust::ApplicationValue::String("deadline-session".to_owned()),
+        );
+        fields.insert(
+            "id".to_owned(),
+            riffdb_client_rust::ApplicationValue::U64(9_002),
+        );
+        fields.insert(
+            "value".to_owned(),
+            riffdb_client_rust::ApplicationValue::I64(1),
+        );
+        let command =
+            riffdb_client_rust::ApplicationCommand::new("SaveRow", Some(1), fields).expect("cmd");
+        let started = std::time::Instant::now();
+        let outcome = session
+            .execute_command(
+                command,
+                riffdb_client_rust::AttemptBudget::new(1).expect("attempts"),
+                &session_meta,
+            )
+            .await;
+        (outcome.map(|_| ()), started.elapsed())
+    });
     // Parked behind the committed swap with a deadline shorter than it.
     let mut short = local.fixture.client("primary").await;
     let short_meta = local
@@ -470,6 +619,26 @@ async fn an_overrunning_committed_swap_delays_parked_writes_without_failing_them
     let terminal =
         wait_for_migration_terminal(&mut local.client, &local.app_meta, local.operation_id).await;
     let longest = writers.stop_without_failures().await;
+    let (http_status, http_response) = http_write.await.expect("HTTP write task");
+    assert_eq!(
+        http_status, 200,
+        "the HTTP write parked behind the committed swap succeeds: {http_response}"
+    );
+    let (session_outcome, session_took) = session_write.await.expect("session write task");
+    match session_outcome {
+        Err(riffdb_client_rust::ApplicationClientError::Client(
+            riffdb_client_rust::ClientError::DetailsFree(
+                riffdb_client_rust::DetailsFreeStatus::DeadlineExceeded,
+            ),
+        )) => assert!(
+            session_took >= Duration::from_millis(1_900),
+            "the session operation was answered at its own deadline: {session_took:?}"
+        ),
+        other => panic!(
+            "the parked session operation whose own deadline passed gets the deadline \
+             outcome, after {session_took:?}: {other:?}"
+        ),
+    }
     assert_eq!(
         terminal.phase,
         v1::ContractMigrationPhase::Succeeded as i32,
@@ -491,7 +660,6 @@ async fn an_overrunning_committed_swap_delays_parked_writes_without_failing_them
                     error,
                     riffdb_client_rust::ClientError::DetailsFree(
                         riffdb_client_rust::DetailsFreeStatus::DeadlineExceeded
-                            | riffdb_client_rust::DetailsFreeStatus::TransportUnavailable
                     )
                 ),
                 "the parked write whose own deadline passed gets the deadline outcome: {error:?}"
@@ -506,10 +674,11 @@ async fn an_overrunning_committed_swap_delays_parked_writes_without_failing_them
     local.fixture.stop(&mut local.primary);
 }
 
-// The deadline check and the `Activating` write are one critical section.
-// The first attempt, slowed inside it past D, is withdrawn there with reason
-// Deadline and a write parked behind it succeeds on the predecessor. A
-// process killed just before the `Activating` write of the second attempt
+// The deadline check and the `Activating` write are one critical section,
+// and D is checked before the predecessor is raised to the activation's
+// seal. The first attempt, slowed there past D, is withdrawn with reason
+// Deadline, never sealed for `Activating`, and a write parked behind it
+// succeeds on the predecessor. A process killed just before the `Activating` write of the second attempt
 // restarts `Proposed`: start-up withdraws it with the stage kept and the
 // cutover retries. Killed just after the `Activating` write of the third
 // attempt, it restarts and completes the swap.
@@ -521,17 +690,17 @@ async fn a_crash_at_the_commit_point_resolves_to_withdrawal_or_completion() {
         "hold-deadline-crash",
         0xb7,
         &[
-            ("RIFFDB_CUTOVER_DELAY_AT", "SealedBeforeActivating"),
+            ("RIFFDB_CUTOVER_DELAY_AT", "ActivationDeadlineCheck"),
             ("RIFFDB_CUTOVER_DELAY_MS", SLOW_STEP_MS),
             ("RIFFDB_CUTOVER_DELAY_TIMES", "1"),
-            ("RIFFDB_CUTOVER_PARK_AT", "SealedBeforeActivating@2"),
+            ("RIFFDB_CUTOVER_PARK_AT", "SealedBeforeActivating@1"),
         ],
     )
     .await;
     local.apply().await;
     wait_marker(
         &local.barrier_dir,
-        "delaying.SealedBeforeActivating@1",
+        "delaying.ActivationDeadlineCheck@1",
         STARTUP_TIMEOUT,
     )
     .await;
@@ -545,7 +714,7 @@ async fn a_crash_at_the_commit_point_resolves_to_withdrawal_or_completion() {
     );
     wait_marker(
         &local.barrier_dir,
-        "parked.SealedBeforeActivating@2",
+        "parked.SealedBeforeActivating@1",
         STARTUP_TIMEOUT,
     )
     .await;
@@ -646,7 +815,7 @@ async fn exhausted_attempts_pause_with_the_cause_in_status() {
     local.apply().await;
     // Ten attempts with nine backoffs (1 + 2 + 4 + 8 + 16 + 32 + 60 + 60 +
     // 60 s), about four and a half minutes.
-    let deadline = std::time::Instant::now() + Duration::from_secs(600);
+    let deadline = std::time::Instant::now() + Duration::from_secs(400);
     let paused = loop {
         let status = local.status().await;
         assert_ne!(
@@ -711,6 +880,215 @@ async fn exhausted_attempts_pause_with_the_cause_in_status() {
         "{terminal:?}"
     );
     assert_eq!(terminal.proposal_attempts, 11, "{terminal:?}");
+    local.assert_successor_serves().await;
+    local.fixture.stop(&mut local.primary);
+}
+
+// Requests that arrive while a committed swap has taken the predecessor's
+// routes down wait for the successor without holding a thread (`ADR-0380`
+// Amendment 3 item 3). The swap is slowed after `C` committed on the stage,
+// when neither generation can authenticate, and the daemon's blocking pool
+// is capped at 3 threads, while seven HTTP writes wait to authenticate, more
+// than twice the cap. The swap still needs the blocking pool to rename and
+// open the successor: it completes, and every write is served on the
+// successor within its own deadline. Released together, the writes are
+// admitted by the ingress's rate limiter within their burst.
+// req: MIG-022
+#[cfg(feature = "test-fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn requests_waiting_out_a_committed_swap_hold_no_thread() {
+    const REQUESTS: u64 = 7;
+    let mut local = LocalPrimary::start_with_http(
+        "hold-deadline-threads",
+        0xbb,
+        &[
+            ("RIFFDB_CUTOVER_DELAY_AT", "CutoverCommittedBeforeRename"),
+            ("RIFFDB_CUTOVER_DELAY_MS", OVERRUN_MS),
+            ("RIFFDB_CUTOVER_DELAY_TIMES", "1"),
+            ("RIFFDB_TEST_MAX_BLOCKING_THREADS", "3"),
+        ],
+    )
+    .await;
+    let (status, response) = local.http_save_row(8_001, 2).await;
+    assert_eq!(status, 200, "HTTP ingress serves writes: {response}");
+    local.apply().await;
+    wait_marker(
+        &local.barrier_dir,
+        "delaying.CutoverCommittedBeforeRename@1",
+        STARTUP_TIMEOUT,
+    )
+    .await;
+    let port = local.http_port.expect("HTTP");
+    let waiting: Vec<_> = (0..REQUESTS)
+        .map(|n| {
+            let token = local.token.clone();
+            tokio::spawn(async move { http_save_row(port, &token, 8_100 + n, 4).await })
+        })
+        .collect();
+    let terminal = tokio::time::timeout(
+        Duration::from_secs(60),
+        wait_for_migration_terminal(&mut local.client, &local.app_meta, local.operation_id),
+    )
+    .await
+    .expect("the swap completed while requests waited for it");
+    assert_eq!(
+        terminal.phase,
+        v1::ContractMigrationPhase::Succeeded as i32,
+        "{terminal:?}"
+    );
+    for (n, request) in waiting.into_iter().enumerate() {
+        let (status, response) = request.await.expect("HTTP request task");
+        assert_eq!(
+            status, 200,
+            "HTTP write {n} waited out the swap and was served: {response}"
+        );
+    }
+    local.assert_successor_serves().await;
+    local.fixture.stop(&mut local.primary);
+}
+
+// Work after the hold deadline is bounded before `Proposed` too (`ADR-0380`
+// Amendment 3 items 1 and 3), under local acknowledgement. The first
+// attempt is slowed once `C` is composed, before the sidecar and `Proposed`
+// are written: it ends there with nothing durable, the parked writes
+// proceed on the predecessor, and the next attempt, after the backoff, is
+// the only one proposed. `proposal_attempts` counts proposed attempts only;
+// the ended one shows only in the daemon's record of endings.
+// req: MIG-022
+#[cfg(feature = "test-fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_compose_ends_the_attempt_before_proposed_at_its_deadline() {
+    let endings_dir = ScratchDir::new("hold-deadline-compose-endings").expect("scratch");
+    let endings = endings_dir.path().join("endings");
+    let endings_env = endings.to_str().expect("utf-8").to_owned();
+    let mut local = LocalPrimary::start(
+        "hold-deadline-compose",
+        0xbd,
+        &[
+            ("RIFFDB_CUTOVER_DELAY_AT", "ComposedBeforeProposal"),
+            ("RIFFDB_CUTOVER_DELAY_MS", SLOW_STEP_MS),
+            ("RIFFDB_CUTOVER_DELAY_TIMES", "1"),
+            ("RIFFDB_TEST_CUTOVER_ENDINGS", &endings_env),
+        ],
+    )
+    .await;
+    let writers = Writers::start(&local.fixture, &local.app_meta, 2, WRITE_PACE).await;
+    local.apply().await;
+    let terminal =
+        wait_for_migration_terminal(&mut local.client, &local.app_meta, local.operation_id).await;
+    writers.stop_without_failures().await;
+    assert!(
+        local
+            .barrier_dir
+            .join("delayed.ComposedBeforeProposal@1")
+            .exists(),
+        "the first attempt was slowed after compose"
+    );
+    assert_eq!(
+        terminal.phase,
+        v1::ContractMigrationPhase::Succeeded as i32,
+        "{terminal:?}"
+    );
+    assert_eq!(
+        (terminal.proposal_attempts, terminal.last_withdrawal),
+        (1, v1::OnlineContractMigrationWithdrawal::Unspecified as i32),
+        "the slowed attempt ended before Proposed; only the next was proposed: {terminal:?}"
+    );
+    assert_eq!(
+        recorded_endings(&endings),
+        vec!["deadline_before_proposal".to_owned()],
+        "one attempt ended at its deadline before Proposed"
+    );
+    local.assert_successor_serves().await;
+    local.fixture.stop(&mut local.primary);
+}
+
+// Ten consecutive attempts that each end at their deadline before
+// `Proposed` pause the migration as ten withdrawals do (`ADR-0380`
+// Amendment 3 item 6): status shows `PAUSED` with `last_withdrawal =
+// DEADLINE` and no proposed attempt, and no write fails. A resume, with the
+// slowness lifted, cuts over.
+// req: MIG-022, MIG-024
+#[cfg(feature = "test-fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attempts_ending_before_proposed_pause_with_the_cause_in_status() {
+    let mut local = LocalPrimary::start(
+        "hold-deadline-unproposed",
+        0xbf,
+        &[
+            ("RIFFDB_CUTOVER_DELAY_AT", "ComposedBeforeProposal"),
+            ("RIFFDB_CUTOVER_DELAY_MS", SLOW_STEP_MS),
+        ],
+    )
+    .await;
+    let writers = Writers::start(&local.fixture, &local.app_meta, 1, LIGHT_WRITE_PACE).await;
+    local.apply().await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(400);
+    let paused = loop {
+        let status = local.status().await;
+        assert_ne!(
+            status.phase,
+            v1::ContractMigrationPhase::Succeeded as i32,
+            "a slowed attempt activated: {status:?}"
+        );
+        if status.online_phase == v1::OnlineContractMigrationPhase::Paused as i32 {
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the migration never paused: {status:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(
+        (paused.proposal_attempts, paused.last_withdrawal),
+        (0, v1::OnlineContractMigrationWithdrawal::Deadline as i32),
+        "paused after ten attempts ended before Proposed, with the cause: {paused:?}"
+    );
+    assert!(
+        local
+            .barrier_dir
+            .join("delayed.ComposedBeforeProposal@10")
+            .exists()
+            && !local
+                .barrier_dir
+                .join("delaying.ComposedBeforeProposal@11")
+                .exists(),
+        "exactly ten attempts were made before the pause"
+    );
+    let receipt = local.receipt();
+    assert_eq!(
+        (
+            receipt.current_phase(),
+            receipt.proposal_attempts(),
+            receipt.last_withdrawal()
+        ),
+        (
+            OnlineMigrationPhaseV1::Paused,
+            0,
+            Some(riffdb_storage_api::OnlineMigrationWithdrawalReasonV1::Deadline)
+        )
+    );
+    release_barrier_file(&local.barrier_dir, "lift.Delay");
+    local
+        .client
+        .resume_contract_migration(
+            v1::ResumeContractMigrationRequest {
+                request_id: next_request_id(),
+                operation_id: local.operation_id.as_bytes().to_vec(),
+            },
+            &local.app_meta,
+        )
+        .await
+        .expect("resume the paused migration");
+    let terminal =
+        wait_for_migration_terminal(&mut local.client, &local.app_meta, local.operation_id).await;
+    writers.stop_without_failures().await;
+    assert_eq!(
+        (terminal.phase, terminal.proposal_attempts),
+        (v1::ContractMigrationPhase::Succeeded as i32, 1),
+        "{terminal:?}"
+    );
     local.assert_successor_serves().await;
     local.fixture.stop(&mut local.primary);
 }

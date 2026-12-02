@@ -44255,7 +44255,38 @@ work_packages:
       saga worker inside a writer turn for 60 s per claim, which a drain bounded by the hold
       deadline cannot pass (on main it passed only because back-to-back deferrals caught the gap
       between parks). Its barrier now stops the saga between steps outside the turn; the campaign
-      passes on this branch (71.8 s) and with main's implementation (44.0 s).
+      passes on this branch (71.8 s) and with main's implementation (44.0 s). The adversarial
+      review's findings were then fixed, each RED first at a real daemon where one is reachable
+      (RED is the reviewed implementation with only the new fixture hooks) - with 7 HTTP
+      writes waiting out a swap slowed after C committed and the blocking pool capped at 3, the
+      node wedged and status calls failed TransportUnavailable at 30 s; GREEN the swap completes
+      and all 7 are served (requests_waiting_out_a_committed_swap_hold_no_thread). Its loaded
+      runs then found that writes released together were refused 429 by the hosted rate
+      limiter, which read its clock before taking its lock and so took a concurrent
+      admission's later reading for a clock regression; it now reads the clock under the lock,
+      and the proof passes three loaded runs in a row. A session
+      operation with a 2 s deadline parked behind a 3.5 s committed swap was answered Ok after
+      3.57 s; GREEN DeadlineExceeded at its deadline, a parked HTTP write succeeds, and the
+      unary proof no longer accepts TransportUnavailable
+      (an_overrunning_committed_swap_delays_parked_writes_without_failing_them). An attempt
+      slowed once C is composed was proposed and withdrawn, (2, DEADLINE); GREEN it ends before
+      Proposed, (1, none), recorded deadline_before_proposal
+      (a_slow_compose_ends_the_attempt_before_proposed_at_its_deadline). A receipt with no
+      proposed attempt and a cause other than Deadline was built and decoded; GREEN refused both
+      ways, with a frozen vector of the paused unproposed receipt
+      (only_the_deadline_stands_as_a_cause_with_no_proposed_attempt). The CLI progress line hid
+      last_withdrawal at zero attempts; GREEN shown
+      (a_paused_progress_line_shows_the_cause_with_no_attempt_proposed). Ten attempts ended
+      before Proposed pause with (0, DEADLINE) and resume to success
+      (attempts_ending_before_proposed_pause_with_the_cause_in_status); its first run found that
+      the public wire validation refused that very status, so GetContractMigrationOperation
+      failed MissingPublicErrorDetails once the migration paused, and the validation now admits
+      Deadline, and only Deadline, with no attempt proposed, as the receipt does. The
+      first-proposal guard again fails on any Superseded or other non-deadline ending, read from
+      the daemon's per-cause record of endings. No public boundary reaches the remaining fixes -
+      the gate is committed before the Activating write inside the lease, D is checked before
+      the activation's seal is raised, and the handed stage is dropped on a blocking thread;
+      the crash proof now slows the deadline check itself and still resolves both kills.
     decisions_taken:
     - D counts from the gate's proposal mode and is checked again inside the Activating critical
       section under the receipt lock, after the coordinator seal; past it the attempt seals the
@@ -44272,15 +44303,40 @@ work_packages:
     - A writer outside the gate that holds its turn past the hold deadline ends every attempt,
       and the migration pauses after ten; the coexistence campaign's saga barrier, which modelled
       no real saga, was reworked rather than the drain left unbounded (coordinator ruling).
-    - A receipt may carry last_withdrawal with zero proposal attempts (an exhausted run that ended
-      every attempt before Proposed); the decode invariant that rejected it is removed.
+    - A receipt may carry last_withdrawal with zero proposal attempts only when the cause is
+      Deadline (an exhausted run that ended every attempt before Proposed); every other cause
+      names a withdrawn proposal, and both the builder and the decoder refuse it otherwise.
+    - D is checked before each final-replay batch (at most 64 commits), after the replay, inside
+      the receipt lock before the proposal seal, once C is composed before the sidecar and
+      Proposed are written (both backstops come off and nothing is durable), and in the
+      Activating section before the activation seal is raised; work past D is at most the one
+      step already running.
+    - The gate is committed inside the writer lease before the Activating write, so no release
+      can answer a parked write with the ceiling once Activating may be durable; a failed
+      Activating write, whose durability is then unknown, leaves the daemon failing closed as
+      before, and its parked writes end at their own deadline or the shutdown rather than be
+      answered on a predecessor that may already be committed away.
+    - Requests that find no active route during a swap wait in the gate's FIFO asynchronously
+      before authenticating, bounded by their own deadline (gRPC's grpc-timeout, 30 s for
+      HTTP and MCP ingress), and hold no thread. A parked write is ended at its own deadline in
+      the service layer for every transport, and on gRPC 5 ms early so the server's deadline
+      outcome wins the transport timer's cancellation.
+    - The hosted rate limiter's clock regression check is kept; only the reading moves under
+      its lock, so concurrent admissions are ordered by the lock rather than refused.
+    - In fixture builds RIFFDB_TEST_MAX_BLOCKING_THREADS caps the daemon's blocking pool and
+      RIFFDB_TEST_CUTOVER_ENDINGS records each ended attempt's cause; neither exists in
+      default builds.
     hazards: The quorum arm uses the scripted follower of the quorum proposal tests; a real
       follower's prepared-marker deletion after a Deadline withdrawal is not exercised here (WP-959).
-      The CLI progress line omits last_withdrawal while proposal_attempts is 0. Catch-up under
+      Catch-up under
       unthrottled writers on a loaded host may never converge, so the proofs pace their writers;
       that is a catch-up throughput limit, not a hold-deadline one. WP-1009's first-proposal test
-      now accepts a Deadline withdrawal before the activating attempt. wait_active_for_auth keeps
-      a blocking thread waiting in ceiling-length slices while a committed swap runs. A saga
+      accepts Deadline endings, before or after Proposed, before the activating attempt. A
+      request that passes the pre-authentication wait just as a swap takes the routes down is
+      answered Internal, as the existing route-clone race is. Attempts ended before Proposed are
+      visible to operators only as a stay in CatchingUp until the pause. The public wire
+      validation now admits last_withdrawal = DEADLINE with proposal_attempts = 0; a client
+      built before this change refuses that status as inconsistent. A saga
       worker turn spans its claim and every advance of the claimed sagas; a batch of sagas
       whose steps together outlast the hold deadline would end attempts the same way, which no
       test measures. scripts/check-named-artifacts fails on ADR-0384 and ADR-0399 names this

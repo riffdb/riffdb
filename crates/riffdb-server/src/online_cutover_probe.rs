@@ -16,6 +16,10 @@ pub enum OnlineCutoverTestPoint {
     HoldBegunBeforeDrain,
     /// Immediately after `propose_online_stage_under_cutover_hold` captures `final_point`.
     AfterFinalTailCapture,
+    /// `C` is composed on the stage and the hold deadline D is about to be
+    /// checked, before the sidecar and `Proposed` are written (`ADR-0380`
+    /// Amendment 3 items 1 and 3). No gate.
+    ComposedBeforeProposal,
     /// After the receipt is durably `Proposed` (sidecar synced) and its
     /// write-ahead audit log is open, before the driver decides between
     /// activation and withdrawal. No gate.
@@ -23,9 +27,15 @@ pub enum OnlineCutoverTestPoint {
     /// A quorum proposal's wait for `Held(C)` ended (held, deadline, refusal
     /// or an operator's request), before it withdraws or activates. No gate.
     ProposalWaitEnded,
-    /// Inside the `Activating` critical section: the tail equals `P`, the
-    /// store flag and the coordinator backstop are set, and `Activating` is
-    /// not written yet; the gate still admits controls. No gate.
+    /// Inside the `Activating` critical section, under the predecessor's
+    /// writer lease: the tail equals `P` and the hold deadline D is about to
+    /// be checked; nothing is raised to the activation's level yet
+    /// (`ADR-0380` Amendment 3 item 3). No gate.
+    ActivationDeadlineCheck,
+    /// Inside the `Activating` critical section: the tail equals `P`, D has
+    /// not passed, the store flag and the coordinator backstop are set, and
+    /// `Activating` is not written yet; the gate still admits controls. No
+    /// gate.
     SealedBeforeActivating,
     /// After the receipt is durably `Activating`, before `C` commits on the
     /// stage. No gate.
@@ -121,6 +131,27 @@ pub fn credit_cutover_park(parked: Duration) {
 /// The barrier time credited so far.
 pub(crate) fn credited_parks() -> Duration {
     Duration::from_micros(CREDITED_PARK_MICROS.load(Ordering::Acquire))
+}
+
+/// Records how a cutover attempt ended before activating (`ADR-0380`
+/// Amendment 3 item 6), one line per attempt, when
+/// `RIFFDB_TEST_CUTOVER_ENDINGS=<file>` names a file: `deadline_before_proposal`,
+/// or the withdrawal's cause (`deadline`, `superseded`, `prepare_refused`,
+/// `pause`, `abort`), or `fenced`. A daemon test reads it to tell the causes
+/// apart, which status, holding only the last, cannot. Absent from default
+/// builds.
+pub(crate) fn record_ended_attempt(ending: &str) {
+    use std::io::Write as _;
+    let Some(path) = std::env::var_os("RIFFDB_TEST_CUTOVER_ENDINGS") else {
+        return;
+    };
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = file.write_all(format!("{ending}\n").as_bytes());
+    }
 }
 
 pub(crate) fn observe(point: OnlineCutoverTestPoint, gate: Option<&Arc<CutoverHoldGate>>) {

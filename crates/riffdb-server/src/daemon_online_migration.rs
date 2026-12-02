@@ -330,6 +330,18 @@ async fn after_ended_attempt(
     swap: CutoverSwap,
     ended_before: u32,
 ) -> AfterEndedAttempt {
+    #[cfg(feature = "test-fixtures")]
+    crate::online_cutover_probe::record_ended_attempt(match swap {
+        CutoverSwap::KeepV1(KeepV1Reason::DeadlineBeforeProposal) => "deadline_before_proposal",
+        CutoverSwap::Withdrawn(CutoverWithdrawalCause::Deadline) => "deadline",
+        CutoverSwap::Withdrawn(CutoverWithdrawalCause::Superseded) => "superseded",
+        CutoverSwap::Withdrawn(CutoverWithdrawalCause::PrepareRefused) => "prepare_refused",
+        CutoverSwap::Withdrawn(CutoverWithdrawalCause::Pause) => "pause",
+        CutoverSwap::Withdrawn(CutoverWithdrawalCause::Abort) => "abort",
+        CutoverSwap::KeepV1(KeepV1Reason::Fenced) => "fenced",
+        CutoverSwap::KeepV1(KeepV1Reason::Paused | KeepV1Reason::Terminal)
+        | CutoverSwap::Activated => "none",
+    });
     let cause = match swap {
         CutoverSwap::KeepV1(KeepV1Reason::DeadlineBeforeProposal) => {
             CutoverWithdrawalCause::Deadline
@@ -686,7 +698,9 @@ pub(crate) async fn execute_single_db_online_cutover(
     {
         drop(hold_row_freeze);
         drop(audit_freeze);
-        drop(prepared);
+        // The handed stage closes off the async runtime (a redb close can
+        // sync and wait on I/O).
+        let _ = tokio::task::spawn_blocking(move || drop(prepared)).await;
         holds.resume();
         let _ = graph.end_cutover_idle_drain();
         cutover_route.gate().release_hold();
@@ -1264,7 +1278,8 @@ pub(crate) async fn execute_multi_db_online_cutover(
         }
     } else {
         drop(hold_row_freeze);
-        drop(prepared);
+        // The handed stage closes off the async runtime.
+        let _ = tokio::task::spawn_blocking(move || drop(prepared)).await;
         Err(CutoverSwap::KeepV1(KeepV1Reason::DeadlineBeforeProposal))
     };
     let activating = match settled {

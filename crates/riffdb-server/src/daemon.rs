@@ -781,11 +781,20 @@ fn run_from_process(
     if let Some(refusal) = format_refusal {
         return Err(DaemonError::Startup(refusal));
     }
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(RUNTIME_WORKER_THREADS)
-        .enable_all()
-        .build()
-        .map_err(DaemonError::Runtime)?;
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    runtime.worker_threads(RUNTIME_WORKER_THREADS).enable_all();
+    // Fixture builds only: `RIFFDB_TEST_MAX_BLOCKING_THREADS=<n>` lowers the
+    // blocking pool's cap, so a test can show that no request holds a
+    // blocking thread across a cutover swap (`ADR-0380` Amendment 3 item 3).
+    #[cfg(feature = "test-fixtures")]
+    if let Some(cap) = std::env::var("RIFFDB_TEST_MAX_BLOCKING_THREADS")
+        .ok()
+        .and_then(|cap| cap.parse::<usize>().ok())
+        .filter(|cap| *cap > 0)
+    {
+        runtime.max_blocking_threads(cap);
+    }
+    let runtime = runtime.build().map_err(DaemonError::Runtime)?;
     let result = runtime.block_on(run_server(config, recovery));
     let deadline = std::time::Instant::now() + RUNTIME_DRAIN_LIMIT;
     if let Some(logging) = logging.as_mut() {

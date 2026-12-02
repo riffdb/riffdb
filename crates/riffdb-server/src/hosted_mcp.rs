@@ -37,11 +37,15 @@ use tokio::time::{Instant, MissedTickBehavior};
 use tokio_stream::Stream as _;
 use tower_service::Service;
 
+use crate::cutover_hold_gate::CutoverHoldRoute;
 use crate::lifecycle_service::SwappableApplicationService;
 use crate::process_graph::HostedMcpDependencies;
 
 const SESSION_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(5);
 const HOSTED_MCP_DRAIN_LIMIT: Duration = Duration::from_secs(35);
+/// A hosted MCP request's own deadline, the MCP service's call timeout: the
+/// longest it waits for a cutover swap before it authenticates.
+const HOSTED_MCP_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const SESSION_KEY_PREFIX: &str = "riffdb-http-";
 
 type HostedMcpService = RiffDbMcpServer<HostedServiceMcpBackend>;
@@ -50,17 +54,29 @@ type HostedMcpRegistration = HostedMcpHttpRegistration<HostedMcpService>;
 struct SwappableHostedMcpSlot {
     authenticator: RwLock<Option<Arc<dyn riffdb_auth::CredentialAuthenticator>>>,
     service: Arc<SwappableApplicationService>,
+    /// The database's cutover route, which a request waits on before it
+    /// authenticates (`ADR-0380` Amendment 3 item 3).
+    cutover_route: RwLock<Option<Arc<CutoverHoldRoute>>>,
 }
 
 impl SwappableHostedMcpSlot {
     fn new(
         authenticator: Arc<dyn riffdb_auth::CredentialAuthenticator>,
         service: Arc<dyn riffdb_service::ApplicationService>,
+        cutover_route: Option<Arc<CutoverHoldRoute>>,
     ) -> Self {
         Self {
             authenticator: RwLock::new(Some(authenticator)),
             service: Arc::new(SwappableApplicationService::new(service)),
+            cutover_route: RwLock::new(cutover_route),
         }
+    }
+
+    fn cutover_route(&self) -> Option<Arc<CutoverHoldRoute>> {
+        self.cutover_route
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
     }
 
     fn service(&self) -> Arc<dyn riffdb_service::ApplicationService> {
@@ -71,15 +87,22 @@ impl SwappableHostedMcpSlot {
         &self,
         authenticator: Arc<dyn riffdb_auth::CredentialAuthenticator>,
         service: Arc<dyn riffdb_service::ApplicationService>,
+        cutover_route: Option<Arc<CutoverHoldRoute>>,
     ) {
         if let Ok(mut guard) = self.authenticator.write() {
             *guard = Some(authenticator);
+        }
+        if let Ok(mut guard) = self.cutover_route.write() {
+            *guard = cutover_route;
         }
         self.service.replace(service);
     }
 
     fn clear(&self) {
         if let Ok(mut guard) = self.authenticator.write() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = self.cutover_route.write() {
             *guard = None;
         }
         self.service.clear();
@@ -166,6 +189,7 @@ impl HostedMcpRegistrationFactory {
         let slot = Arc::new(SwappableHostedMcpSlot::new(
             dependencies.authenticator,
             dependencies.service,
+            dependencies.cutover_route,
         ));
         let swappable_service = slot.service();
         let swappable_authenticator: Arc<dyn riffdb_auth::CredentialAuthenticator> =
@@ -697,9 +721,11 @@ impl HostedMcp {
             .write()
             .map_err(|_| HostedMcpStartError::Routes)?;
         if let Some(existing) = routes.get(alias) {
-            existing
-                .slot
-                .replace(dependencies.authenticator, dependencies.service);
+            existing.slot.replace(
+                dependencies.authenticator,
+                dependencies.service,
+                dependencies.cutover_route,
+            );
             existing.registration.set_suspended(false);
             return Ok(());
         }
@@ -827,24 +853,32 @@ async fn proxy(
         .configured
         .read()
         .is_ok_and(|configured| configured.len() == 1);
+    let selected_entry =
+        |entry: &HostedMcpRouteEntry| (entry.registration.clone(), entry.slot.cutover_route());
     let registration = match routes.active.read() {
         Ok(routes) => match selected {
             Some(value) => value
                 .to_str()
                 .ok()
                 .and_then(|value| DatabaseAlias::new(value).ok())
-                .and_then(|alias| routes.get(&alias).map(|entry| entry.registration.clone())),
-            None if singleton => routes
-                .values()
-                .next()
-                .map(|entry| entry.registration.clone()),
+                .and_then(|alias| routes.get(&alias).map(selected_entry)),
+            None if singleton => routes.values().next().map(selected_entry),
             None => None,
         },
         Err(_) => None,
     };
-    let Some(registration) = registration else {
+    let Some((registration, cutover_route)) = registration else {
         return database_route_rejection();
     };
+    // While a committed cutover swaps this database's generation the request
+    // waits here, without holding a thread, at most until its own deadline;
+    // authentication inside the MCP service never waits (`ADR-0380`
+    // Amendment 3 item 3).
+    if let Some(route) = cutover_route {
+        route
+            .wait_for_authentication(Instant::now() + HOSTED_MCP_CALL_TIMEOUT)
+            .await;
+    }
     let Ok(mut connection) = registration.service_for_peer(peer) else {
         return Response::builder()
             .status(StatusCode::FORBIDDEN)

@@ -296,14 +296,15 @@ where
         &self,
         trusted_peer_ip: IpAddr,
     ) -> Option<Result<(), McpRateLimitError>> {
-        let now = match self.clock.now() {
-            Ok(now) => now,
-            Err(_) => return Some(Err(McpRateLimitError::ClockUnavailable)),
-        };
         let mut registry = self
             .registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Under the lock, as in `admit`.
+        let now = match self.clock.now() {
+            Ok(now) => now,
+            Err(_) => return Some(Err(McpRateLimitError::ClockUnavailable)),
+        };
         if registry
             .last_observed_time
             .is_some_and(|previous| now < previous)
@@ -417,14 +418,17 @@ where
         refill_per_second: u32,
         authenticated: bool,
     ) -> Result<(), McpRateLimitError> {
-        let now = self
-            .clock
-            .now()
-            .map_err(|_| McpRateLimitError::ClockUnavailable)?;
         let mut registry = self
             .registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Read under the lock: a reading taken before it could be older than
+        // one a concurrent admission recorded first, which would look like a
+        // clock regression and refuse a request that is within its budget.
+        let now = self
+            .clock
+            .now()
+            .map_err(|_| McpRateLimitError::ClockUnavailable)?;
         if registry
             .last_observed_time
             .is_some_and(|previous| now < previous)

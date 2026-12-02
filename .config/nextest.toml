@@ -94,6 +94,20 @@ priority = 100
 slow-timeout = { period = "30s", terminate-after = 8, grace-period = "10s" }
 
 [[profile.ci.overrides]]
+# ADR-0380 Amendment 3 item 6: ten cutover attempts, each slowed past its hold
+# deadline (after `Proposed` in one campaign, before it in the other), with the
+# retry backoff between them (1 s doubling to 60 s, about 243 s in all) before
+# the migration pauses, then a resume that cuts over. About 280 s alone; keep
+# every attempt and assertion with a bounded margin. Listed before the
+# binary-wide override below, so these mostly idle campaigns take one test
+# thread rather than the whole runner for five minutes: neither restarts its
+# daemon or releases its ports, and every attempt is slowed past its deadline
+# whatever the load.
+filter = 'binary_id(=riffdb-server::online_migration_cutover_matrix) & (test(=hold_deadline::exhausted_attempts_pause_with_the_cause_in_status) | test(=hold_deadline::attempts_ending_before_proposed_pause_with_the_cause_in_status))'
+threads-required = 1
+slow-timeout = { period = "30s", terminate-after = 20, grace-period = "10s" }
+
+[[profile.ci.overrides]]
 # The remaining follower and CLI online-lifecycle campaigns also restart durable
 # daemons and temporarily release their TCP ports. Concurrent storage campaigns
 # exhausted their existing readiness/120s limits; isolated reruns preserve those
@@ -102,14 +116,6 @@ slow-timeout = { period = "30s", terminate-after = 8, grace-period = "10s" }
 filter = 'binary_id(=riffdb-server::replication_follower) | binary_id(=riffdb-server::online_migration_cutover_matrix) | binary_id(=riffdb-cli::online_migration_workflow)'
 threads-required = "num-test-threads"
 priority = 90
-
-[[profile.ci.overrides]]
-# ADR-0380 Amendment 3 item 6: ten cutover attempts, each slowed past its hold
-# deadline, with the retry backoff between them (1 s doubling to 60 s, about
-# 243 s in all) before the migration pauses, then a resume that cuts over.
-# About 280 s alone; keep every attempt and assertion with a bounded margin.
-filter = 'binary_id(=riffdb-server::online_migration_cutover_matrix) & test(=hold_deadline::exhausted_attempts_pause_with_the_cause_in_status)'
-slow-timeout = { period = "30s", terminate-after = 20, grace-period = "10s" }
 
 [[profile.ci.overrides]]
 # These promotion and bootstrap campaigns repeatedly kill processes at durable

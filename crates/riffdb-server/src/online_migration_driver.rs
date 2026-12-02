@@ -730,6 +730,14 @@ pub(crate) fn propose_online_stage_under_cutover_hold(
             final_point = live_point;
             break;
         }
+        // Amendment 3 item 1: no batch, the last one included, starts at or
+        // after D, so the work past D is at most the one bounded batch
+        // (<= 64 commits) already applying when it passes.
+        if deadline.passed() {
+            drop(projections);
+            drop(stage);
+            return Ok(OnlineCutoverStageOutcome::DeadlineBeforeProposal);
+        }
         match MigrationDeltaCatchUpApplier::apply_slice_with_projection_builder(
             &plan,
             &mut stage,
@@ -804,6 +812,10 @@ pub(crate) fn propose_online_stage_under_cutover_hold(
         crate::online_cutover_probe::OnlineCutoverTestPoint::AfterFinalTailCapture,
         None,
     );
+    if deadline.passed() {
+        drop(stage);
+        return Ok(OnlineCutoverStageOutcome::DeadlineBeforeProposal);
+    }
     let cutover = match MigrationDeltaCatchUpApplier::converged_cutover(
         &plan,
         &mut stage,
@@ -847,6 +859,10 @@ pub(crate) fn propose_online_stage_under_cutover_hold(
             }
             _ => {}
         }
+        if deadline.passed() {
+            drop(stage);
+            return Ok(OnlineCutoverStageOutcome::DeadlineBeforeProposal);
+        }
         // Decision 5: from the moment the receipt is `Proposed` the store
         // flag and the coordinator backstop refuse every authoritative write
         // but a primary fence and this attempt's withdrawal. They are set
@@ -855,13 +871,30 @@ pub(crate) fn propose_online_stage_under_cutover_hold(
         v1_shared_ports.seal_for_cutover_proposal();
         let coordinator_seal = coordinator_seal.ok_or(())?;
         coordinator_seal.seal_proposal();
-        let (proposed, composed) = RedbOnlineMigrationController::propose_cutover(
+        // Amendment 3 items 1 and 3: D is checked again once C is composed,
+        // before the sidecar and `Proposed` are written. Past it nothing is
+        // durable and both backstops come off.
+        let Some((proposed, composed)) = RedbOnlineMigrationController::propose_cutover_in_time(
             maintenance,
             &stage,
             operation_id,
             &cutover,
+            || {
+                #[cfg(feature = "test-fixtures")]
+                crate::online_cutover_probe::observe(
+                    crate::online_cutover_probe::OnlineCutoverTestPoint::ComposedBeforeProposal,
+                    None,
+                );
+                !deadline.passed()
+            },
         )
-        .map_err(|_| ())?;
+        .map_err(|_| ())?
+        else {
+            v1_shared_ports.release_cutover_seal();
+            coordinator_seal.unseal();
+            drop(stage);
+            return Ok(OnlineCutoverStageOutcome::DeadlineBeforeProposal);
+        };
         (
             proposed.proposal_attempt().ok_or(())?,
             composed.predecessor(),

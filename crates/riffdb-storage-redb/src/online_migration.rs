@@ -606,6 +606,22 @@ impl RedbOnlineMigrationController {
         operation_id: ContractMigrationOperationId,
         cutover: &MigrationCutover,
     ) -> Result<(OnlineContractMigrationReceiptV1, ComposedCutoverV1), StorageError> {
+        Self::propose_cutover_in_time(maintenance, stage, operation_id, cutover, || true)?
+            .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))
+    }
+
+    /// As [`Self::propose_cutover`], with `in_time` asked once `C` is
+    /// composed and before the sidecar or the receipt is written: a refusal
+    /// returns `None` with nothing written, so an attempt whose hold deadline
+    /// passed during compose ends before `Proposed` (`ADR-0380` Amendment 3
+    /// items 1 and 3).
+    pub fn propose_cutover_in_time(
+        maintenance: &RedbMaintenanceStorage,
+        stage: &RedbContractMigrationStage,
+        operation_id: ContractMigrationOperationId,
+        cutover: &MigrationCutover,
+        in_time: impl FnOnce() -> bool,
+    ) -> Result<Option<(OnlineContractMigrationReceiptV1, ComposedCutoverV1)>, StorageError> {
         let current = maintenance
             .read_online_contract_migration_receipt(operation_id)?
             .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
@@ -627,6 +643,9 @@ impl RedbOnlineMigrationController {
         let composed = stage
             .compose_cutover(cutover)
             .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
+        if !in_time() {
+            return Ok(None);
+        }
         let sidecar = OnlineMigrationProposalSidecarV1::new(
             current.database_id(),
             operation_id,
@@ -641,7 +660,7 @@ impl RedbOnlineMigrationController {
         cutover_edge(CutoverEdge::SidecarDurable);
         maintenance.replace_online_contract_migration_receipt(&proposed, &current)?;
         cutover_edge(CutoverEdge::ReceiptProposed);
-        Ok((proposed, composed))
+        Ok(Some((proposed, composed)))
     }
 
     /// Durably moves a `Proposed` receipt to `Activating` once its caller

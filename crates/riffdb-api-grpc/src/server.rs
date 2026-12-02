@@ -276,6 +276,47 @@ impl Drop for CutoverInFlightGuard {
     }
 }
 
+/// How much earlier than a request's own deadline its cutover park ends, so
+/// the deadline outcome reaches the caller before the transport's timer for
+/// the same deadline, started on arrival, cancels the call.
+const PARKED_CUTOVER_DEADLINE_LEAD: Duration = Duration::from_millis(5);
+
+/// A parked caller's wait for the cutover gate, ended at `deadline` with the
+/// deadline outcome (`ADR-0380` Amendment 3 item 3): a write parked behind a
+/// committed swap waits for the release or its own deadline, on every
+/// transport alike.
+async fn park_within_deadline(
+    parked: std::pin::Pin<
+        Box<dyn Future<Output = Result<CutoverInFlightGuard, PublicError>> + Send>,
+    >,
+    deadline: Instant,
+) -> Result<CutoverInFlightGuard, ParkedCutoverEnd> {
+    match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), parked).await {
+        Ok(Ok(guard)) => Ok(guard),
+        Ok(Err(error)) => Err(ParkedCutoverEnd::Refused(error)),
+        Err(_elapsed) => Err(ParkedCutoverEnd::DeadlineExceeded),
+    }
+}
+
+/// Why a parked cutover wait ended without a permit.
+enum ParkedCutoverEnd {
+    /// The gate refused the caller.
+    Refused(PublicError),
+    /// The caller's own deadline passed while it was parked.
+    DeadlineExceeded,
+}
+
+impl ParkedCutoverEnd {
+    fn status(&self, refused: impl FnOnce(&PublicError) -> Status) -> Status {
+        match self {
+            Self::Refused(error) => refused(error),
+            Self::DeadlineExceeded => {
+                status_from_service_failure(&ServiceFailure::DeadlineExceeded)
+            }
+        }
+    }
+}
+
 /// Fast-path vs parked outcome of `GrpcLifecycleRoute::try_acquire_cutover_permit`.
 pub enum CutoverPermitAttempt {
     /// Gate is open; caller proceeds immediately on the fast path.
@@ -608,6 +649,25 @@ impl GrpcRequestLimits {
     #[must_use]
     pub const fn max_concurrent_requests(self) -> usize {
         self.maximum_concurrent_requests
+    }
+
+    /// The end of a request's wait parked behind a cutover gate: its own
+    /// deadline (`ADR-0380` Amendment 3 item 3), [`PARKED_CUTOVER_DEADLINE_LEAD`]
+    /// early so the server answers with the deadline outcome before the
+    /// transport's own timer, which started when the request arrived, cancels
+    /// the call. The wait precedes authentication, so `grpc-timeout` is read
+    /// leniently here (`ADR-0391` decision 4): a malformed value bounds the
+    /// wait by the request duration limit and is refused, as always, after
+    /// authentication.
+    fn parked_cutover_deadline(self, metadata: &MetadataMap) -> Instant {
+        let requested = grpc_timeout(metadata)
+            .ok()
+            .flatten()
+            .unwrap_or(self.maximum_request_duration)
+            .min(self.maximum_request_duration)
+            .saturating_sub(PARKED_CUTOVER_DEADLINE_LEAD);
+        let now = Instant::now();
+        now.checked_add(requested).unwrap_or(now)
     }
 
     fn deadline(self, metadata: &MetadataMap) -> Result<Instant, Status> {
@@ -1668,12 +1728,14 @@ where
                     let app = self.application.clone();
                     let clone = self.inner.clone();
                     let mut inner = std::mem::replace(&mut self.inner, clone);
+                    let deadline = app.limits.parked_cutover_deadline(&metadata);
                     return Box::pin(async move {
                         let _permit = permit;
-                        let guard = match parked_fut.await {
+                        let guard = match park_within_deadline(parked_fut, deadline).await {
                             Ok(guard) => guard,
-                            Err(err) => {
-                                let status = cutover_rejection_status(req.uri().path(), &err);
+                            Err(end) => {
+                                let status = end
+                                    .status(|err| cutover_rejection_status(req.uri().path(), err));
                                 return Ok(status.into_http());
                             }
                         };
@@ -2563,15 +2625,31 @@ fn application_session_operation(
         {
             None => Ok(None),
             Some(CutoverPermitAttempt::Immediate(guard)) => Ok(Some(guard)),
-            Some(CutoverPermitAttempt::Rejected(err)) => Err(err),
-            Some(CutoverPermitAttempt::Parked(parked_fut)) => match parked_fut.await {
-                Ok(guard) => Ok(Some(guard)),
-                Err(err) => Err(err),
-            },
+            Some(CutoverPermitAttempt::Rejected(err)) => Err(ParkedCutoverEnd::Refused(err)),
+            Some(CutoverPermitAttempt::Parked(parked_fut)) => {
+                let deadline = application.limits.parked_cutover_deadline(&op_metadata);
+                park_within_deadline(parked_fut, deadline).await.map(Some)
+            }
         };
         let _cutover_guard = match cutover_guard {
             Ok(guard) => guard,
-            Err(err) => return application_session_public_error(correlation_id, kind, err),
+            Err(ParkedCutoverEnd::Refused(err)) => {
+                return application_session_public_error(correlation_id, kind, err);
+            }
+            Err(ParkedCutoverEnd::DeadlineExceeded) => {
+                let status = match kind {
+                    SessionOperationKind::Command => {
+                        status_from_service_failure(&ServiceFailure::DeadlineExceeded)
+                    }
+                    SessionOperationKind::Query => status_from_application_failure(
+                        &ServiceFailure::DeadlineExceeded,
+                        &ApplicationErrorContextBuilder::without_trace(
+                            ApplicationOperation::ExecuteQuery,
+                        ),
+                    ),
+                };
+                return application_session_failure(correlation_id, kind, status);
+            }
         };
         let result = match request {
             v1::application_session_request::Request::Command(command) => {
@@ -4454,9 +4532,12 @@ impl EventService for GrpcApplication {
                     return Err(status_from_public_error(&err));
                 }
                 Some(CutoverPermitAttempt::Parked(parked_fut)) => Some(
-                    parked_fut
-                        .await
-                        .map_err(|err| status_from_public_error(&err))?,
+                    park_within_deadline(
+                        parked_fut,
+                        self.limits.parked_cutover_deadline(&metadata),
+                    )
+                    .await
+                    .map_err(|end| end.status(status_from_public_error))?,
                 ),
             };
             let _direct_guard = direct_guard;
@@ -4503,12 +4584,18 @@ impl EventService for GrpcApplication {
                         Some(CutoverPermitAttempt::Rejected(err)) => {
                             break Err(status_from_public_error(&err));
                         }
-                        Some(CutoverPermitAttempt::Parked(parked_fut)) => match parked_fut.await {
-                            Ok(guard) => Some(guard),
-                            Err(err) => {
-                                break Err(status_from_public_error(&err));
+                        Some(CutoverPermitAttempt::Parked(parked_fut)) => {
+                            let deadline = state
+                                .application
+                                .limits
+                                .parked_cutover_deadline(&state.metadata);
+                            match park_within_deadline(parked_fut, deadline).await {
+                                Ok(guard) => Some(guard),
+                                Err(end) => {
+                                    break Err(end.status(status_from_public_error));
+                                }
                             }
-                        },
+                        }
                     },
                     Err(status) => {
                         break Err(status);

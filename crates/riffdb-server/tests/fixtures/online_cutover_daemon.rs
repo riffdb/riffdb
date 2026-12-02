@@ -236,8 +236,10 @@ fn main() -> std::process::ExitCode {
                 // ADR-0380 proposal edges: each is reported, and the one
                 // `RIFFDB_CUTOVER_PARK_AT` names parks until released or
                 // until the test kills the process there.
-                Point::ProposalDurable
+                Point::ComposedBeforeProposal
+                | Point::ProposalDurable
                 | Point::ProposalWaitEnded
+                | Point::ActivationDeadlineCheck
                 | Point::SealedBeforeActivating
                 | Point::ActivatingDurable
                 | Point::CutoverCommittedBeforeRename

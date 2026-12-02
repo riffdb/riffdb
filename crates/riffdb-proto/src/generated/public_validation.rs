@@ -4439,8 +4439,14 @@ fn validate_contract_migration_operation(
     }
     let withdrawal = v1::OnlineContractMigrationWithdrawal::try_from(operation.last_withdrawal)
         .map_err(|_| PublicWireError::InvalidEnum)?;
-    if withdrawal != v1::OnlineContractMigrationWithdrawal::Unspecified
-        && operation.proposal_attempts == 0
+    // Only the hold deadline stands as a cause with no attempt proposed: a
+    // migration paused after its attempts all ended at their deadline before
+    // `Proposed` (`ADR-0380` Amendment 3 item 6).
+    if !matches!(
+        withdrawal,
+        v1::OnlineContractMigrationWithdrawal::Unspecified
+            | v1::OnlineContractMigrationWithdrawal::Deadline
+    ) && operation.proposal_attempts == 0
     {
         return Err(PublicWireError::InconsistentFields);
     }

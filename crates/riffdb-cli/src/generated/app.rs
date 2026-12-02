@@ -5067,6 +5067,18 @@ fn maybe_emit_migration_progress_stderr(
     }
     *last_sig = Some(sig);
     *emitted_lines += 1;
+    let _ = writeln!(io::stderr(), "{}", migration_progress_line(operation_id, op));
+}
+
+/// One human progress line for a migration operation. Once a cutover was
+/// attempted it shows the proposal counters and the last ended attempt's
+/// cause, which a migration paused after ten attempts that all ended before
+/// `Proposed` carries with `proposal_attempts=0` (`ADR-0380` Amendment 3
+/// item 6).
+fn migration_progress_line(
+    operation_id: ContractMigrationOperationId,
+    op: &v1::ContractMigrationOperation,
+) -> String {
     let phase = v1::ContractMigrationPhase::try_from(op.phase)
         .map(contract_migration_phase_name)
         .unwrap_or("unknown");
@@ -5091,6 +5103,7 @@ fn maybe_emit_migration_progress_stderr(
             v1::OnlineContractMigrationPhase::Proposed
                 | v1::OnlineContractMigrationPhase::Activating
         ) || op.proposal_attempts != 0
+            || op.last_withdrawal != v1::OnlineContractMigrationWithdrawal::Unspecified as i32
         {
             let withdrawal = match v1::OnlineContractMigrationWithdrawal::try_from(
                 op.last_withdrawal,
@@ -5110,8 +5123,7 @@ fn maybe_emit_migration_progress_stderr(
                 }
                 Ok(v1::OnlineContractMigrationWithdrawal::Unspecified) | Err(_) => "",
             };
-            let _ = writeln!(
-                io::stderr(),
+            return format!(
                 "migration {operation_id}: online_phase={online_label} proposal_attempts={} followers_stage_ready={}/{} followers_prepared={}/{}{withdrawal}",
                 op.proposal_attempts,
                 op.followers_stage_ready,
@@ -5119,23 +5131,21 @@ fn maybe_emit_migration_progress_stderr(
                 op.followers_prepared,
                 op.followers_required,
             );
-            return;
         }
         let lag_note = if op.catch_up_lagging {
             " [catch_up_lagging]"
         } else {
             ""
         };
-        let _ = writeln!(
-            io::stderr(),
+        format!(
             "migration {operation_id}: online_phase={online_label} checked_rows={} changed_rows={} delta_commits={} lag_commits={}{lag_note}",
             op.checked_rows,
             op.changed_rows,
             op.delta_commits_applied,
             op.lag_commits,
-        );
+        )
     } else {
-        let _ = writeln!(io::stderr(), "migration {operation_id}: phase={phase}");
+        format!("migration {operation_id}: phase={phase}")
     }
 }
 
@@ -18776,6 +18786,45 @@ mod tests {
             )
             .is_err(),
             "a successful but inexact operation cannot advance the campaign"
+        );
+    }
+
+    // A migration paused after ten cutover attempts that all ended at their
+    // deadline before `Proposed` shows the cause with no attempt proposed
+    // (`ADR-0380` Amendment 3 item 6).
+    // req: MIG-024
+    #[test]
+    fn a_paused_progress_line_shows_the_cause_with_no_attempt_proposed() {
+        let operation_id = ContractMigrationOperationId::from_bytes(
+            ApplicationInstallationCampaignId::from_unix_milliseconds_and_random(21, [0x21; 10])
+                .expect("campaign ID")
+                .into_bytes(),
+        )
+        .expect("operation");
+        let mut op = v1::ContractMigrationOperation {
+            phase: v1::ContractMigrationPhase::Transforming as i32,
+            online_phase: v1::OnlineContractMigrationPhase::Paused as i32,
+            last_withdrawal: v1::OnlineContractMigrationWithdrawal::Deadline as i32,
+            ..Default::default()
+        };
+        let line = migration_progress_line(operation_id, &op);
+        assert!(
+            line.contains("online_phase=paused proposal_attempts=0")
+                && line.ends_with(" last_withdrawal=deadline"),
+            "{line}"
+        );
+        op.last_withdrawal = v1::OnlineContractMigrationWithdrawal::Unspecified as i32;
+        let line = migration_progress_line(operation_id, &op);
+        assert!(
+            line.contains("online_phase=paused checked_rows=0") && !line.contains("withdrawal"),
+            "{line}"
+        );
+        op.proposal_attempts = 2;
+        op.last_withdrawal = v1::OnlineContractMigrationWithdrawal::Superseded as i32;
+        let line = migration_progress_line(operation_id, &op);
+        assert!(
+            line.contains("proposal_attempts=2") && line.ends_with(" last_withdrawal=superseded"),
+            "{line}"
         );
     }
 

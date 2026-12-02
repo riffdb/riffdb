@@ -346,6 +346,7 @@ impl RunningFollowerService {
             authentication: application_authentication,
             service: Arc::new(LifecycleApplicationService::new(lifecycle.clone())),
             request_ids: identifiers.request_ids(),
+            cutover_route: None,
         };
         let hosted = mcp_audience.map(|audience| HostedMcpDependencies {
             authenticator,
@@ -353,6 +354,7 @@ impl RunningFollowerService {
             service: Arc::new(LifecycleApplicationService::new(lifecycle.clone())),
             request_ids: identifiers.request_ids(),
             telemetry: observability.clone(),
+            cutover_route: None,
         });
         let blocking = BlockingPortDriver::new(runtime.clone())
             .map_err(ProductionGraphBuildError::BlockingDriver)?;

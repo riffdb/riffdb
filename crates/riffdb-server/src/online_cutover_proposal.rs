@@ -186,10 +186,16 @@ pub(crate) struct ActivatingOnlineCutover {
 /// nothing is activated; one that reaches the coordinator after it is refused
 /// retryably and completes on the successor.
 ///
-/// D is checked last inside the critical section, immediately before the
-/// `Activating` write, so a crash leaves either `Proposed` or `Activating`
-/// (Amendment 3 item 4). An attempt past D has its backstops put back to the
-/// proposal's, and is withdrawn with reason `Deadline`.
+/// D is checked twice (Amendment 3 items 3 and 4): before the lease, so an
+/// attempt already past it publishes and checkpoints nothing, and under the
+/// lease once the tail is found at `P`, before the store flag or the
+/// coordinator backstop is raised to the activation's level. Past D nothing
+/// is raised, so a fence is never refused for an attempt that then
+/// withdraws, and the attempt is withdrawn with reason `Deadline`. In time,
+/// the gate is committed to the swap immediately before the `Activating`
+/// write, so no parked writer can reach the park ceiling between the durable
+/// phase and the commitment; a failed write fails the hold. A crash leaves
+/// either `Proposed` or `Activating`.
 pub(crate) fn activate_held_cutover(
     maintenance_storage: &SharedMaintenanceStorage,
     signal: &CutoverProposalSignal,
@@ -212,48 +218,59 @@ pub(crate) fn activate_held_cutover(
         if let Some(cause) = signal.requested() {
             return Ok(ActivationDecision::Withdraw(cause));
         }
+        if deadline.passed() {
+            return Ok(ActivationDecision::Withdraw(
+                CutoverWithdrawalCause::Deadline,
+            ));
+        }
         predecessor_ports
-            .seal_for_held_cutover(predecessor, || -> Result<bool, ()> {
-                let slot = maintenance_storage.read().map_err(|_| ())?;
-                let maintenance = slot.ordinary_ref().map_err(|_| ())?;
-                let current = maintenance
-                    .read_online_contract_migration_receipt(operation_id)
-                    .map_err(|_| ())?
-                    .ok_or(())?;
-                if current.current_phase() != OnlineMigrationPhaseV1::Proposed
-                    || current.proposal_attempt() != Some(attempt)
-                {
-                    return Err(());
-                }
-                coordinator.seal();
-                #[cfg(feature = "test-fixtures")]
-                crate::online_cutover_probe::observe(
-                    crate::online_cutover_probe::OnlineCutoverTestPoint::SealedBeforeActivating,
-                    None,
-                );
-                if deadline.passed() {
-                    // Nothing is written: back to the proposal's backstops,
-                    // which admit a fence and the withdrawal.
-                    predecessor_ports.seal_for_cutover_proposal();
-                    coordinator.seal_proposal();
-                    return Ok(false);
-                }
-                let _ = RedbOnlineMigrationController::activate_cutover(maintenance, operation_id)
-                    .map_err(|_| ())?;
-                Ok(true)
-            })
+            .seal_for_held_cutover_in_time(
+                predecessor,
+                || {
+                    #[cfg(feature = "test-fixtures")]
+                    crate::online_cutover_probe::observe(
+                        crate::online_cutover_probe::OnlineCutoverTestPoint::ActivationDeadlineCheck,
+                        None,
+                    );
+                    !deadline.passed()
+                },
+                || -> Result<(), ()> {
+                    let slot = maintenance_storage.read().map_err(|_| ())?;
+                    let maintenance = slot.ordinary_ref().map_err(|_| ())?;
+                    let current = maintenance
+                        .read_online_contract_migration_receipt(operation_id)
+                        .map_err(|_| ())?
+                        .ok_or(())?;
+                    if current.current_phase() != OnlineMigrationPhaseV1::Proposed
+                        || current.proposal_attempt() != Some(attempt)
+                    {
+                        return Err(());
+                    }
+                    coordinator.seal();
+                    #[cfg(feature = "test-fixtures")]
+                    crate::online_cutover_probe::observe(
+                        crate::online_cutover_probe::OnlineCutoverTestPoint::SealedBeforeActivating,
+                        None,
+                    );
+                    // Amendment 3 item 3: the swap is committed from the
+                    // `Activating` write on, so parked callers wait for the
+                    // release, not the park ceiling.
+                    gate.commit_hold();
+                    let _ =
+                        RedbOnlineMigrationController::activate_cutover(maintenance, operation_id)
+                            .map_err(|_| ())?;
+                    Ok(())
+                },
+            )
             .map_err(|_| ())?
     };
     match sealed {
         CutoverSealOutcome::TailMoved => Ok(ActivationDecision::Ended),
-        CutoverSealOutcome::Sealed(Err(())) => Err(()),
-        CutoverSealOutcome::Sealed(Ok(false)) => Ok(ActivationDecision::Withdraw(
+        CutoverSealOutcome::Late => Ok(ActivationDecision::Withdraw(
             CutoverWithdrawalCause::Deadline,
         )),
-        CutoverSealOutcome::Sealed(Ok(true)) => {
-            // Amendment 3 item 3: the swap is committed, so the parked
-            // callers wait for the release, not the park ceiling.
-            gate.commit_hold();
+        CutoverSealOutcome::Sealed(Err(())) => Err(()),
+        CutoverSealOutcome::Sealed(Ok(())) => {
             #[cfg(feature = "test-fixtures")]
             crate::online_cutover_probe::observe(
                 crate::online_cutover_probe::OnlineCutoverTestPoint::ActivatingDurable,

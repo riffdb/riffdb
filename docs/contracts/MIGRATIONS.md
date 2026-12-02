@@ -115,18 +115,28 @@ Every cutover attempt, under local or quorum acknowledgement, has one hold
 deadline: 1,450 ms after the gate starts parking writes, which is the 3 s park
 ceiling less the 1,550 ms swap budget (`ADR-0380` Amendment 3). The drain of
 admitted writes, the final replay, composing the cutover and, under quorum
-acknowledgement, the wait for followers each stop at the deadline. The
-primary records `Activating` only before the deadline, in the same critical
-section that checks for a pause or abort. Until then the attempt ends
-cleanly: before `Proposed` nothing is durable and the operation stays
-`CatchingUp`; from `Proposed` it is withdrawn with reason `deadline`. Either
-way the parked writes proceed on the predecessor, and no write fails.
+acknowledgement, the wait for followers each stop at the deadline: the
+deadline is checked before each replay batch of at most 64 commits, after
+the replay, once the cutover is composed and before `Proposed` is written,
+and before the predecessor is sealed for `Activating`. A step already
+running when the deadline passes finishes first, so an attempt can end up
+to one replay batch, or one compose, after it. The primary records
+`Activating` only before the deadline, in the same critical section that
+checks for a pause or abort. Until then the attempt ends cleanly: before
+`Proposed` nothing is durable and the operation stays `CatchingUp`; from
+`Proposed` it is withdrawn with reason `deadline`. Either way the parked
+writes proceed on the predecessor. The attempt fails none of them; a parked
+write still fails on its own request deadline or when the 4,096-waiter cap
+is full, as at any other time.
 
 Once `Activating` is durable the swap is committed and finishes. Parked
 writes then wait for the successor instead of the park ceiling, so a swap
 that runs past 3 s delays them and refuses none; a write whose own request
-deadline passes while it waits gets the deadline outcome. The 4,096-waiter
-cap still bounds the park. A process that stops at the commit point restarts
+deadline passes while it waits gets the deadline outcome, over gRPC, on an
+application session, and over HTTP and MCP ingress. A request that arrives
+while the swap has the predecessor's routes down waits for the successor
+the same way, without holding a server thread. The 4,096-waiter cap still
+bounds the park. A process that stops at the commit point restarts
 either `Proposed`, which start-up withdraws before the cutover is tried
 again, or `Activating`, which start-up completes.
 
@@ -135,7 +145,13 @@ predecessor moved past its tail is tried again after a backoff of 1 s,
 doubling to 60 s. After ten such attempts in a row (about four minutes) the
 migration pauses as `riffdb migrate pause` does: the stage is kept, the
 predecessor keeps serving, and status shows `PAUSED` with `proposal_attempts`
-and `last_withdrawal` naming the last cause. `riffdb migrate resume` starts a
+and `last_withdrawal` naming the last cause. `proposal_attempts` counts only
+the attempts that reached `Proposed`; an attempt that ended at its deadline
+before `Proposed` wrote nothing and is not counted. A migration whose ten
+attempts all ended that way therefore pauses with `proposal_attempts=0` and
+`last_withdrawal=deadline`, and the CLI's progress line shows both. While
+the attempts are still retrying, such endings are visible only as the
+operation staying `CatchingUp` past convergence. `riffdb migrate resume` starts a
 new count once the cause, typically a host too loaded to swap within the
 hold, is addressed. The count is kept in memory and restarts with the
 process. None of these bounds is configurable.
@@ -205,7 +221,8 @@ withdrawal, start-up fails retryably with the graph-build class
 attempt. `superseded` means the predecessor committed a transaction after the
 proposal's tail that the proposal did not hold, so the attempt could no
 longer activate. The CLI's progress
-line prints them while a proposal is open, for example
+line prints them while a proposal is open, and whenever an attempt was
+proposed or a cause is recorded, for example
 `online_phase=proposed proposal_attempts=2 followers_stage_ready=1/1 followers_prepared=0/1 last_withdrawal=deadline`.
 
 Current release limit: followers do not yet prepare a proposed cutover. Until

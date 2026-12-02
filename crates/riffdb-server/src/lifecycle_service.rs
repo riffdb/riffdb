@@ -117,12 +117,35 @@ fn unavailable<T>() -> ServiceFuture<'static, T> {
     Box::pin(async { Err(PublicError::storage_unavailable().into()) })
 }
 
+/// A parked request's wait for the cutover gate, ended at the request's own
+/// deadline with the deadline outcome (`ADR-0380` Amendment 3 item 3), so
+/// every transport answers a write parked behind a committed swap the same
+/// way, whether or not it drops the future at that deadline.
+async fn park_within_deadline(
+    parked: std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<riffdb_api_grpc::CutoverInFlightGuard, PublicError>,
+                > + Send
+                + 'static,
+        >,
+    >,
+    deadline: std::time::Instant,
+) -> riffdb_service::ServiceResult<riffdb_api_grpc::CutoverInFlightGuard> {
+    match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), parked).await {
+        Ok(Ok(guard)) => Ok(guard),
+        Ok(Err(error)) => Err(error.into()),
+        Err(_elapsed) => Err(riffdb_service::ServiceFailure::DeadlineExceeded),
+    }
+}
+
 macro_rules! delegate_operation {
     (
         $trait_name:ident {
             $(
                 $method:ident(
-                    $( $arg:ident: $arg_type:ty ),* $(,)?
+                    $context:ident: RequestContext
+                    $(, $arg:ident: $arg_type:ty )* $(,)?
                 ) -> $result_type:ty => $operation:ident;
             )*
         }
@@ -131,6 +154,7 @@ macro_rules! delegate_operation {
             $(
                 fn $method(
                     &self,
+                    $context: RequestContext,
                     $( $arg: $arg_type, )*
                 ) -> ServiceFuture<'_, $result_type> {
                     match self.route.try_acquire_cutover_permit(ServiceOperationV1::$operation.cutover_hold_class()) {
@@ -138,7 +162,7 @@ macro_rules! delegate_operation {
                             let Some(service) = self.admit(ServiceOperationV1::$operation) else {
                                 return unavailable();
                             };
-                            Box::pin(async move { service.$method($( $arg ),*).await })
+                            Box::pin(async move { service.$method($context $(, $arg )*).await })
                         }
                         Some(CutoverPermitAttempt::Immediate(guard)) => {
                             let Some(service) = self.admit(ServiceOperationV1::$operation) else {
@@ -147,7 +171,7 @@ macro_rules! delegate_operation {
                             };
                             Box::pin(async move {
                                 let _guard = guard;
-                                service.$method($( $arg ),*).await
+                                service.$method($context $(, $arg )*).await
                             })
                         }
                         Some(CutoverPermitAttempt::Rejected(err)) => {
@@ -156,16 +180,14 @@ macro_rules! delegate_operation {
                         Some(CutoverPermitAttempt::Parked(parked_fut)) => {
                             let route = Arc::clone(&self.route);
                             Box::pin(async move {
-                                let _guard = match parked_fut.await {
-                                    Ok(guard) => guard,
-                                    Err(err) => return Err(err.into()),
-                                };
+                                let _guard =
+                                    park_within_deadline(parked_fut, $context.control().deadline()).await?;
                                 let Some(service) =
                                     route.admit_authenticated(ServiceOperationV1::$operation)
                                 else {
                                     return Err(PublicError::storage_unavailable().into());
                                 };
-                                service.$method($( $arg ),*).await
+                                service.$method($context $(, $arg )*).await
                             })
                         }
                     }
@@ -205,7 +227,8 @@ impl ContractApplication for LifecycleApplicationService {
             Some(CutoverPermitAttempt::Parked(parked_fut)) => {
                 let route = Arc::clone(&self.route);
                 Box::pin(async move {
-                    let _guard = parked_fut.await?;
+                    let _guard =
+                        park_within_deadline(parked_fut, context.control().deadline()).await?;
                     let Some(service) =
                         route.admit_authenticated(ServiceOperationV1::ValidateContract)
                     else {
@@ -246,7 +269,8 @@ impl ContractApplication for LifecycleApplicationService {
             Some(CutoverPermitAttempt::Parked(parked_fut)) => {
                 let route = Arc::clone(&self.route);
                 Box::pin(async move {
-                    let _guard = parked_fut.await?;
+                    let _guard =
+                        park_within_deadline(parked_fut, context.control().deadline()).await?;
                     let Some(service) =
                         route.admit_authenticated(ServiceOperationV1::ExplainCommand)
                     else {
@@ -297,7 +321,8 @@ impl ContractApplication for LifecycleApplicationService {
             Some(CutoverPermitAttempt::Parked(parked_fut)) => {
                 let route = Arc::clone(&self.route);
                 Box::pin(async move {
-                    let _guard = parked_fut.await?;
+                    let _guard =
+                        park_within_deadline(parked_fut, context.control().deadline()).await?;
                     let Some(service) =
                         route.admit_authenticated(ServiceOperationV1::DeployContract)
                     else {
@@ -341,7 +366,8 @@ impl ContractApplication for LifecycleApplicationService {
             Some(CutoverPermitAttempt::Parked(parked_fut)) => {
                 let route = Arc::clone(&self.route);
                 Box::pin(async move {
-                    let _guard = parked_fut.await?;
+                    let _guard =
+                        park_within_deadline(parked_fut, context.control().deadline()).await?;
                     let Some(service) =
                         route.admit_authenticated(ServiceOperationV1::GetActiveContract)
                     else {
@@ -382,7 +408,8 @@ impl ContractApplication for LifecycleApplicationService {
             Some(CutoverPermitAttempt::Parked(parked_fut)) => {
                 let route = Arc::clone(&self.route);
                 Box::pin(async move {
-                    let _guard = parked_fut.await?;
+                    let _guard =
+                        park_within_deadline(parked_fut, context.control().deadline()).await?;
                     let Some(service) =
                         route.admit_authenticated(ServiceOperationV1::GetContractVersion)
                     else {
@@ -580,7 +607,8 @@ impl AdministrationApplication for LifecycleApplicationService {
             Some(CutoverPermitAttempt::Parked(parked_fut)) => {
                 let route = Arc::clone(&self.route);
                 Box::pin(async move {
-                    let _guard = parked_fut.await?;
+                    let _guard =
+                        park_within_deadline(parked_fut, context.control().deadline()).await?;
                     let Some(service) = route.admit_authenticated(OPERATION) else {
                         return Err(PublicError::storage_unavailable().into());
                     };
@@ -621,7 +649,8 @@ impl AdministrationApplication for LifecycleApplicationService {
             Some(CutoverPermitAttempt::Parked(parked_fut)) => {
                 let route = Arc::clone(&self.route);
                 Box::pin(async move {
-                    let _guard = parked_fut.await?;
+                    let _guard =
+                        park_within_deadline(parked_fut, context.control().deadline()).await?;
                     let Some(service) = route.admit_authenticated(ServiceOperationV1::AbandonSaga)
                     else {
                         return Err(PublicError::storage_unavailable().into());
@@ -672,7 +701,8 @@ impl AdministrationApplication for LifecycleApplicationService {
             Some(CutoverPermitAttempt::Parked(parked_fut)) => {
                 let route = Arc::clone(&self.route);
                 Box::pin(async move {
-                    let _guard = parked_fut.await?;
+                    let _guard =
+                        park_within_deadline(parked_fut, context.control().deadline()).await?;
                     let Some(service) =
                         route.admit_authenticated(ServiceOperationV1::GetStatistics)
                     else {
@@ -714,8 +744,16 @@ impl AdministrationApplication for LifecycleApplicationService {
             Some(CutoverPermitAttempt::Rejected(err)) => Box::pin(async move { Err(err.into()) }),
             Some(CutoverPermitAttempt::Parked(parked_fut)) => {
                 let route = Arc::clone(&self.route);
+                let deadline = match &invocation {
+                    CreateCapabilityInvocation::Normal { context, .. } => {
+                        context.control().deadline()
+                    }
+                    CreateCapabilityInvocation::Bootstrap { context, .. } => {
+                        context.control().deadline()
+                    }
+                };
                 Box::pin(async move {
-                    let _guard = parked_fut.await?;
+                    let _guard = park_within_deadline(parked_fut, deadline).await?;
                     let Some(service) =
                         route.admit_authenticated(ServiceOperationV1::CreateCapability)
                     else {
@@ -755,7 +793,8 @@ impl AdministrationApplication for LifecycleApplicationService {
             Some(CutoverPermitAttempt::Parked(parked_fut)) => {
                 let route = Arc::clone(&self.route);
                 Box::pin(async move {
-                    let _guard = parked_fut.await?;
+                    let _guard =
+                        park_within_deadline(parked_fut, context.control().deadline()).await?;
                     let Some(service) =
                         route.admit_authenticated(ServiceOperationV1::FenceReplicationPrimary)
                     else {
@@ -796,7 +835,8 @@ impl AdministrationApplication for LifecycleApplicationService {
             Some(CutoverPermitAttempt::Parked(parked_fut)) => {
                 let route = Arc::clone(&self.route);
                 Box::pin(async move {
-                    let _guard = parked_fut.await?;
+                    let _guard =
+                        park_within_deadline(parked_fut, context.control().deadline()).await?;
                     let Some(service) =
                         route.admit_authenticated(ServiceOperationV1::RegisterFollower)
                     else {
@@ -837,7 +877,8 @@ impl AdministrationApplication for LifecycleApplicationService {
             Some(CutoverPermitAttempt::Parked(parked_fut)) => {
                 let route = Arc::clone(&self.route);
                 Box::pin(async move {
-                    let _guard = parked_fut.await?;
+                    let _guard =
+                        park_within_deadline(parked_fut, context.control().deadline()).await?;
                     let Some(service) =
                         route.admit_authenticated(ServiceOperationV1::RetireFollower)
                     else {
@@ -878,7 +919,8 @@ impl AdministrationApplication for LifecycleApplicationService {
             Some(CutoverPermitAttempt::Parked(parked_fut)) => {
                 let route = Arc::clone(&self.route);
                 Box::pin(async move {
-                    let _guard = parked_fut.await?;
+                    let _guard =
+                        park_within_deadline(parked_fut, context.control().deadline()).await?;
                     let Some(service) =
                         route.admit_authenticated(ServiceOperationV1::RevokeCapability)
                     else {
@@ -926,7 +968,8 @@ impl AdministrationApplication for LifecycleApplicationService {
             Some(CutoverPermitAttempt::Parked(parked_fut)) => {
                 let route = Arc::clone(&self.route);
                 Box::pin(async move {
-                    let _guard = parked_fut.await?;
+                    let _guard =
+                        park_within_deadline(parked_fut, context.control().deadline()).await?;
                     let Some(service) =
                         route.admit_authenticated(ServiceOperationV1::ListPendingOutboxDeliveries)
                     else {

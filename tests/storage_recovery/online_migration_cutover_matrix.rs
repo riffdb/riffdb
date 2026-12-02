@@ -1363,6 +1363,11 @@ async fn local_acknowledgement_cutover_with(
     if stranded_bootstrap {
         envs.push(("RIFFDB_TEST_BOOTSTRAP_STEP_ACROSS_CLOSE", flag_env.as_str()));
     }
+    // Every attempt that ends before activating is recorded with its cause,
+    // which status, holding only the last, cannot tell apart.
+    let endings = fixture.root.path().join("cutover-endings");
+    let endings_env = endings.to_str().expect("utf-8 path").to_owned();
+    envs.push(("RIFFDB_TEST_CUTOVER_ENDINGS", endings_env.as_str()));
     // The fixture's configuration names no acknowledgement mode: `local`.
     let mut primary = fixture.start_with_envs("primary", None, &envs);
     let mut client = fixture.client("primary").await;
@@ -1481,17 +1486,31 @@ async fn local_acknowledgement_cutover_with(
         "{terminal:?}"
     );
     if first_proposal {
-        // No proposal is superseded by a commit after P. An attempt that a
-        // loaded host keeps from activating by its hold deadline withdraws
-        // and retries (`ADR-0380` Amendment 3); every one before the last
-        // ended so, and none failed a write.
+        // No attempt is superseded by a commit after P, or ended for any
+        // cause but its hold deadline. An attempt that a loaded host keeps
+        // from activating by that deadline ends, before or after `Proposed`,
+        // and retries (`ADR-0380` Amendment 3); none failed a write.
+        let ended = fs::read_to_string(&endings).unwrap_or_default();
+        let ended: Vec<&str> = ended.lines().collect();
         assert!(
-            terminal.last_withdrawal == v1::OnlineContractMigrationWithdrawal::Unspecified as i32
-                && terminal.proposal_attempts == 1
-                || terminal.last_withdrawal
-                    == v1::OnlineContractMigrationWithdrawal::Deadline as i32,
-            "the first proposal activates, or each earlier one ended at its deadline: {terminal:?}"
+            ended
+                .iter()
+                .all(|ending| matches!(*ending, "deadline" | "deadline_before_proposal")),
+            "only the hold deadline ends an attempt here, never a commit after P: {ended:?}"
         );
+        let withdrawn = ended.iter().filter(|ending| **ending == "deadline").count();
+        assert_eq!(
+            terminal.proposal_attempts,
+            u64::try_from(withdrawn).expect("count") + 1,
+            "every proposal but the activated one was withdrawn at its deadline: {terminal:?}, {ended:?}"
+        );
+        if withdrawn == 0 {
+            assert_eq!(
+                terminal.last_withdrawal,
+                v1::OnlineContractMigrationWithdrawal::Unspecified as i32,
+                "the first proposal activates: {terminal:?}"
+            );
+        }
     }
     assert_eq!(active_contract_version(&mut client, &app_meta).await, 2);
     // The successor serves writes after the swap.
@@ -4215,6 +4234,28 @@ async fn create_union_capability(
     candidate_bundle: &riffdb_contract_ir::ContractBundle,
     seed: u8,
 ) -> CallMetadata {
+    let token = create_union_capability_token(
+        client,
+        admin,
+        lineage,
+        parent_bundle,
+        candidate_bundle,
+        seed,
+    )
+    .await;
+    CallMetadata::authenticated(BearerCredential::new(&token).expect("bearer"))
+}
+
+/// As [`create_union_capability`], returning the bearer token itself, for a
+/// transport other than gRPC.
+async fn create_union_capability_token(
+    client: &mut RiffDbClient,
+    admin: &CallMetadata,
+    lineage: &str,
+    parent_bundle: &riffdb_contract_ir::ContractBundle,
+    candidate_bundle: &riffdb_contract_ir::ContractBundle,
+    seed: u8,
+) -> String {
     let mut cmd_ids = std::collections::BTreeSet::new();
     for b in [parent_bundle, candidate_bundle] {
         for c in b.commands() {
@@ -4343,7 +4384,7 @@ async fn create_union_capability(
     let Some(v1::normal_create_capability_result::Result::Created(created)) = normal.result else {
         panic!("expected created capability");
     };
-    CallMetadata::authenticated(BearerCredential::new(&created.token).expect("bearer"))
+    created.token
 }
 
 fn u64_val(v: u64) -> v1::Value {

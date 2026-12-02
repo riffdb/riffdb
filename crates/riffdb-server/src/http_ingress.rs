@@ -847,6 +847,7 @@ async fn admit_and_authenticate_database_request(
         return unauthorized_response();
     };
     let deps = route.deps;
+    wait_for_cutover_before_authentication(&deps).await;
     let Ok(principal) = deps
         .authenticator
         .authenticate(retained.borrow(), &deps.authentication)
@@ -921,6 +922,17 @@ async fn admit_and_authenticate_database_request(
     next.run(Request::from_parts(parts, Body::empty())).await
 }
 
+/// Waits, without holding a thread, while a committed cutover swaps this
+/// database's generation, at most until the request's own deadline
+/// (`ADR-0380` Amendment 3 item 3); authentication itself never waits.
+async fn wait_for_cutover_before_authentication(deps: &HostedHttpDependencies) {
+    if let Some(route) = deps.cutover_route.as_ref() {
+        route
+            .wait_for_authentication(tokio::time::Instant::now() + HOSTED_HTTP_CALL_TIMEOUT)
+            .await;
+    }
+}
+
 enum DeclaredHttpBodyLengthError {
     Invalid,
     TooLarge,
@@ -979,6 +991,7 @@ async fn handle_health(
         return unauthorized_response();
     };
     let deps = route.deps;
+    wait_for_cutover_before_authentication(&deps).await;
 
     let Ok(principal) = deps
         .authenticator
