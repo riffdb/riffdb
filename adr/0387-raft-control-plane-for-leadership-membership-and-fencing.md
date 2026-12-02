@@ -15,6 +15,11 @@ packages: [WP-980, WP-981, WP-982, WP-983, WP-984, WP-985, WP-987]
 # pending requirement CPC-001..CPC-020 owned by one package, worded in
 # docs/architecture/CONTROL-PLANE-CONSENSUS-PENDING-REQUIREMENTS.md and added
 # to SPEC.md, this record and the packages by the acceptance commit.
+# Amendment 1's proofs, listed in its item 9 and tagged CPC-005, become
+# obligations once they exist:
+# a_primary_without_admission_refuses_audited_requests_and_keeps_serving and
+# the riffdb-service test that a closed writer refuses exactly the audited
+# operations.
 obligations: []
 review_triggers:
   - An OpenRaft type, error or feature flag is named outside the private modules of riffdb-replication, or the pin, feature set or leader-id mode changes beyond a 0.10.x patch.
@@ -27,6 +32,7 @@ review_triggers:
   - Leadership transfer or a campaign is sent before write and read admission is closed.
   - A linearizable read or local-acknowledgement release is answered on the lease alone, without a quorum heartbeat round broadcast after its snapshot or durability.
   - A deployment without a control plane gains a control store, a Raft task or an admission check.
+  - Under Amendment 1, a node whose admission is closed starts an audited operation or its audit, or that refusal counts toward or resets the consecutive audit-failure count.
 ---
 # ADR-0387: Raft Control Plane For Leadership Membership And Fencing
 
@@ -192,6 +198,78 @@ annex sections 4 and 5 are normative parts of this record.
     option 2 and ADR-0093 section 8. The acceptance commit follows the annex's
     mechanics, retiring OBL-0337-2 and OBL-0337-3 and applying section 2 to
     SPEC verbatim. ADR-0380 builds on this record without amending it (4.10).
+
+### Amendment 1: a primary whose admission is closed refuses audited requests before their audit (proposed)
+
+WP-984 found on 2026-12-02 that a restarted primary that is not designated
+keeps its admission closed (decision 5), and its writer refuses every audit
+then as transient storage unavailability. The service still admitted audited
+requests. Each member `StreamChangelog` open reached the writer, its audit
+was refused, and the service counted a request-scoped audit failure. After
+`MAX_CONSECUTIVE_AUDIT_FAILURES` (8) in a row the runtime stopped
+(`RDB-LOG-0005`, `AuditUnavailable`), and the cluster lost a node to a closed
+admission. etcd answers a request it cannot serve as a non-leader with "not
+leader" before doing any work; this does the same.
+
+1. **Audited operations.** On a primary the service appends a service audit,
+   through `AdministrationAuditExecutor`, for every `ServiceOperationV1` that a
+   follower refuses (`requires_primary`, `follower_admission.rs`) and for
+   `GetStatistics`. No other operation appends one. The classification is an
+   exhaustive match with no wildcard, so a new operation needs a decision. A
+   member runs a follower lifecycle: it refuses every one of these as
+   `FOLLOWER_MODE` before any audit, as today, and audits none through a writer.
+2. **Closed.** Admission is closed while the node's writer has a bound
+   control admission whose check under decision 5 refuses: not leader at term
+   t, its own designation at base + t not applied, its vote cell not at that
+   epoch, or its data lease expired. `AdministrationAuditExecutor::admits_audits()`
+   returns that same check, as atomic loads and one clock read. A deployment
+   without a control plane binds none, so it is never closed (decision 13).
+3. **Where it is checked.** `RiffDbServiceInner::admit_operation`, the shared
+   admission that gRPC, MCP, CLI and SDK requests all pass, calls
+   `admits_audits()` after follower admission and before resource admission.
+   This runs before the operation future, its authorization or its audit
+   starts. A closed node refuses an audited operation there as retryable
+   `UNAVAILABLE` (`storage_unavailable`). It records the terminal telemetry
+   and writes nothing.
+4. **Failure accounting is unchanged.** The refusal runs no audit, so it is
+   no audit failure. It neither counts toward nor resets ADR-0070's
+   consecutive count, and a closed node never stops itself for a request it
+   refused. The writer's own refusal under decision 5 stays. An audit that
+   passed the check and whose append is refused because admission closed in
+   between is still a request-scoped failure and still counts.
+5. **The cost.** A denial the closed node would give is answered
+   `UNAVAILABLE`, because the audit is its only durable record and the node
+   cannot write it. The caller gets the real answer from the open primary.
+   Transport authentication writes no audit and is unchanged.
+6. **`PromoteFollower` and `CPC-013`.** The lifecycle's promotion owner admits
+   `PromoteFollower`; this admission does not. A primary already answers it
+   `UNAVAILABLE` (`service_not_ready`). A member writes its denial, including
+   ADR-0405 decision 9's `AUTHORIZATION_DENIED` with
+   `use_control_plane_promotion`, as a promotion receipt in its own
+   maintenance store, which no control admission gates. So it keeps that typed
+   answer. `CPC-013` and its tests do not change.
+7. **Text.** The acceptance commit appends to SPEC `CPC-005`: "While its
+   admission is closed under this requirement, a primary MUST refuse every
+   operation that appends a service audit as retryable `UNAVAILABLE` before
+   the operation or its audit begins, writing nothing, and that refusal MUST
+   NOT count as an audit failure."
+8. **Design tests.** Interface safety: no surface, field, error code or
+   setting is added. Existing operations gain an existing retryable error.
+   No caller can skip the check or choose whether a request is audited. A
+   refused request has no effect, so a retry under the same idempotency key
+   is safe. The refusal names nothing. Scale: atomic loads and one clock read
+   per audited request.
+9. **Package and proofs.** WP-984 implements this amendment. The proofs are
+   tagged `CPC-005`:
+   - `a_primary_without_admission_refuses_audited_requests_and_keeps_serving`
+     in `tests/replication_control_plane/failover.rs`. With the seed's lease
+     held, its writes are refused retryably, and a restarted voter retries its
+     member stream for longer than eight backoff intervals. The seed logs no
+     `ServiceAuditUnavailable` and no `RDB-LOG-0005`, and it releases a write
+     once renewal resumes. RED: 8 x `ServiceAuditUnavailable`, then
+     `RDB-LOG-0005` `AuditUnavailable` and a stopped runtime.
+   - A riffdb-service test that a closed writer refuses exactly the operations
+     of item 1, and none other, before any audit append.
 
 ## Options considered
 
