@@ -1,11 +1,11 @@
 ---
 adr: "0418"
 title: Outbox And Event Consumer Transitions Commit Through The Journal
-status: proposed
+status: accepted
 tier: guarantee
 date: 2026-12-02
-accepted: null
-acceptance: null
+accepted: 2026-12-02
+acceptance: 'maintainer, in session, 2026-12-02: exact text accepted as it stands at 89ae39464'
 requires: [ADR-0263, ADR-0271, ADR-0284, ADR-0354, ADR-0399, ADR-0416, ADR-0417]
 amends:
   - ADR-0263 Amendment 1, which lists consumer and outbox transitions among the direct lanes; under Standard they become journaled history (decision 1).
@@ -15,19 +15,9 @@ amends:
 supersedes: []
 requirements: [EFF-002, CON-002, CON-003, CON-004, CON-006, REC-001, REC-002, REP-002]
 packages: [WP-1012]
-obligations:
-  - id: delivery-beside-ordered-writes-never-drains
-    description: Outbox delivery and consumer acknowledgement keep up beside ordered writes at the C3D 32-client rate through a real daemon under production durability, with commit-to-sink delivery lag p99 at most 1 s and maximum at most 2 s, and no transition drains the journal, waits for a checkpoint or commits directly.
-    package: WP-1012
-    proof: sustained_delivery_beside_ordered_writes_never_drains
-  - id: crash-at-each-step-applies-exactly-once
-    description: A kill at each step of a journaled outbox or consumer transition leaves every acknowledged transition applied once with one receipt, no unacknowledged transition partly applied, no new commit, event or outcome, and no delivery before durable acknowledgement.
-    package: WP-1012
-    proof: journaled_transition_crash_at_each_step_applies_exactly_once
-  - id: follower-applies-journaled-transitions
-    description: A follower applies journaled outbox and consumer transitions as ordinary history, matching the primary's rows and receipts without moving the qualification epoch, and a promoted follower delivers the remaining events.
-    package: WP-1012
-    proof: follower_applies_journaled_transitions_as_ordinary_history
+# Obligations are added at WP-1012 closure, as ADR-0317 and ADR-0410 did:
+# no proof exists before building. Planned proofs (Checks): sustained_delivery_beside_ordered_writes_never_drains, journaled_transition_crash_at_each_step_applies_exactly_once, follower_applies_journaled_transitions_as_ordinary_history.
+obligations: []
 review_triggers:
   - A Standard outbox or event-consumer transition commits directly to redb, materializes journal frames, or waits for a checkpoint, under the writer lease or otherwise.
   - A claim, lease, acknowledgement or status change is returned, or an event is delivered, before the frame carrying it is durable and published.

@@ -63,7 +63,10 @@ complementary record drafted separately.
    suffix transitions, 128 MiB of encoded frames, 128 MiB of overlay charge)
    and the on-demand ones (an outbox or consumer admission that finds an
    oversized suffix; a source checkpoint request from retention source
-   reclamation or a follower) only start an in-place checkpoint. The 65,536
+   reclamation or a follower) only start an in-place checkpoint. *(Amended by
+   ADR-0418, effective with WP-1012: outbox and consumer transitions are
+   journaled and no longer drain, so the on-demand triggers are retention
+   source reclamation and follower checkpoint requests only.)* The 65,536
    transition and 256 MiB suffix admission ceilings are unchanged.
 3. **Fullness.** The rotation threshold is the data capacity less one maximum
    padded frame: about 304 MiB Standard, and about 4 MiB for Compact's 8 MiB
@@ -124,7 +127,10 @@ complementary record drafted separately.
    excludes in steady state. A drain progresses while ordered writes add at
    most 256 transitions during one checkpoint `C`: about 4,500 to 8,000 per
    second at the prototype's 30 to 55 ms. The complementary journaling
-   record removes this bound for outbox and consumer transitions.
+   record removes this bound for outbox and consumer transitions. *(Amended
+   by ADR-0418, effective with WP-1012: this bound no longer applies to outbox
+   and consumer transitions; it remains for retention source reclamation and
+   follower checkpoint requests.)*
 10. **Retention, backup and followers.** Logical pruning already works inside
     an extent (ADR-0263 Amendment 4) and its step boundaries still recover
     (STO-032). Physical reclamation retires whole sealed extents, so a sealed
@@ -200,6 +206,9 @@ WP-1010 writes each test first, runs it RED on its paused head (a668647b5), and 
   writes at 2,000 transitions per second for at least 200 drain turns that
   find an oversized suffix. Every event is delivered once, and no extent
   rotates, is prepared or is sealed before fullness; a consumer variant too.
+  *(Amended by ADR-0418: deleted with WP-1012, whose drains no longer exist;
+  `journal_rotates_only_when_the_extent_is_full` still covers in-place
+  follower and retention requests.)*
 - `in_place_checkpoint_crash_recovers_every_acknowledged_command`
   (`tests/storage_recovery/in_place_checkpoint_crash.rs`): kills before the
   redb commit, between it and the header sync, during the header write and
@@ -219,4 +228,6 @@ WP-1010 writes each test first, runs it RED on its paused head (a668647b5), and 
   (WP-1010 paused head): the perf-surface outbox variant sustains delivery with ordered
   writes at least 2,000 per second, no admission waits over 1 s, ordered-write
   p99 is within host spread, rotation waits are 0, and the base variant's
-  throughput and writer busy per document are not regressed.
+  throughput and writer busy per document are not regressed. *(Amended by
+  ADR-0418: its outbox variant is replaced by ADR-0418's perf gate once
+  WP-1012 lands.)*
