@@ -5,14 +5,14 @@ status: accepted
 tier: guarantee
 date: 2026-11-29
 accepted: 2026-11-30
-acceptance: 'maintainer, in session, 2026-11-30: exact text, with its annex text, accepted as it stands at 0281d6d80; Amendment 1 accepted in session, 2026-11-30, exact text as it stands at f5dd582c8; Amendment 2 accepted in session, 2026-11-30, exact text as it stands at c4c8ed9af; Amendment 3 accepted in session, 2026-12-02, exact text as it stands at 8e67050c6; Amendment 4 accepted in session, 2026-12-02, exact text as it stands at 8c420c50a'
+acceptance: 'maintainer, in session, 2026-11-30: exact text, with its annex text, accepted as it stands at 0281d6d80; Amendment 1 accepted in session, 2026-11-30, exact text as it stands at f5dd582c8; Amendment 2 accepted in session, 2026-11-30, exact text as it stands at c4c8ed9af; Amendment 3 accepted in session, 2026-12-02, exact text as it stands at 8e67050c6; Amendment 4 accepted in session, 2026-12-02, exact text as it stands at 8c420c50a; Amendment 5 accepted in session, 2026-12-02, exact text as it stands at b7a328a95'
 requires: [ADR-0387, ADR-0326, ADR-0403, ADR-0405, ADR-0408]
 amends:
   - ADR-0387 decision 8, by meeting its registration rule with fresh audited registrations at the new primary's lineage; decision 10, by replacing premise U6 with decisions 1 to 3 here; decision 11 and annex 4.5, by admitting decision 3's rebuild beside truncation; and annex 4.6 and section 6, by the annex text decision 5 names.
   - SPEC CPC-011, CPC-012 and CPC-018, and new CPC-029 (decision 5).
   - SPEC CPC-029, and the replication refusal enum by `REPLICATION_REFUSAL_BOOTSTRAP_NOT_PERMITTED` (Amendment 3 decisions 6 and 8).
   - ADR-0414 Amendment 1 decision 2, Amendment 2 decision 3 and Amendment 3 decision 2, and SPEC CPC-029 (Amendment 4 decisions 4, 6 and 8).
-  - SPEC CPC-029, and the replication refusal enum by `REPLICATION_REFUSAL_BEHIND_FORK_ANCHOR` (Amendment 5 decisions 2 and 6, proposed).
+  - SPEC CPC-029, and the replication refusal enum by `REPLICATION_REFUSAL_BEHIND_FORK_ANCHOR` (Amendment 5 decisions 2 and 6, accepted 2026-12-02).
 supersedes: []
 requirements: [CPC-011, CPC-012, CPC-018, CPC-029]
 packages: [WP-984]
@@ -480,7 +480,7 @@ only has to rule out another database or history.
       answering `NOT_DESIGNEE`, from a file that lacks the designee, start is
       refused as `JoinFileStale`.
 
-### Amendment 5: a designee tells a member to retry, cross or rebuild (proposed)
+### Amendment 5: a designee tells a member to retry, cross or rebuild (accepted 2026-12-02)
 
 WP-984 found at 00106e9c0 that a member behind a `Fork` anchor never
 rebuilds. Its follower open of the predecessor lineage is refused

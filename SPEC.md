@@ -1839,16 +1839,27 @@ amend Stage B so the asynchronous tier precedes and does not require consensus.
   acknowledgement until re-attached, and completing or resuming after a kill at
   any step with the old store intact until the swap; a node holding a frame past
   its fork point MUST NOT be rebuilt except by suffix truncation after its
-  receipt. A registration whose hold has acknowledged nothing past the designee's
-  anchor MUST be returned to awaiting bootstrap in the transaction that writes
-  its bootstrap hold, and MUST count toward no release, barrier, cutover or
-  catch-up check until it attaches again; a registration that acknowledged a
-  point past the anchor MUST NOT be bootstrapped again, and its bootstrap MUST
-  be refused as `bootstrap_not_permitted`. A bootstrap request MUST be admitted only
-  for a lineage of the source's database and catalog that continues into its
-  current lineage or into the predecessor its current incarnation's
-  inheritance fact names; the artifact MUST be cut on the source's current
-  lineage, and any other request lineage MUST be refused as
+  receipt. A registration whose hold has acknowledged nothing past the
+  designee's anchor MUST be returned to awaiting bootstrap in the transaction
+  that writes its bootstrap hold, and MUST count toward no release, barrier,
+  cutover or catch-up check until it attaches again; a registration that
+  acknowledged a point past the anchor MUST NOT be bootstrapped again, and its
+  bootstrap MUST be refused as `bootstrap_not_permitted`. A bootstrap request
+  MUST be admitted only for a lineage of the source's database and catalog that
+  continues into its current lineage or into the predecessor its current
+  incarnation's inheritance fact names; the artifact MUST be cut on the source's
+  current lineage, and any other request lineage MUST be refused as
+  `FOREIGN_LINEAGE`. Until its applied latest designation names it, its
+  promotion has succeeded, its published lineage is that designation's and its
+  registrations under `CPC-012` have committed, a `Fork` designee MUST answer
+  every member stream `UNAVAILABLE`. A ready designee MUST answer a tail or
+  follower open of the predecessor lineage its minting inheritance fact names
+  with that anchor alone at exactly the fact's predecessor tail, and as
+  `BEHIND_FORK_ANCHOR` below it. It MUST answer any other tail or follower open
+  of an incarnation other than its own as `FOREIGN_LINEAGE`, writing nothing for
+  any of these. A member MUST rebuild under this requirement on
+  `BEHIND_FORK_ANCHOR`, MUST retry `UNAVAILABLE` with bounded backoff without
+  crossing or rebuilding, and MUST neither cross nor rebuild on
   `FOREIGN_LINEAGE`.
 - `CPC-030`: A node MUST join a control-plane cluster only by starting with the
   join file that `member add` or `cluster status` wrote. `member add` MUST mint
