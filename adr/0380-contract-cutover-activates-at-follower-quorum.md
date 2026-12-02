@@ -16,13 +16,24 @@ packages: [WP-953, WP-958, WP-959, WP-960, WP-955, WP-1013]
 # deliver it, worded in
 # docs/architecture/CONTRACT-CUTOVER-QUORUM-PENDING-REQUIREMENTS.md and added
 # to SPEC.md, this record and the packages by the acceptance commit.
-# Amendment 3's obligations are added at WP-1013 closure, as ADR-0418 did: no
-# proof exists before building. Planned proofs (Amendment 3 item 9):
-# a_slow_attempt_withdraws_and_retries_without_failing_a_parked_write,
-# an_overrunning_committed_swap_delays_parked_writes_without_failing_them,
-# a_crash_at_the_commit_point_resolves_to_withdrawal_or_completion,
-# exhausted_attempts_pause_with_the_cause_in_status.
-obligations: []
+# Amendment 3's obligations were added at WP-1013 closure (item 9's proofs).
+obligations:
+  - id: OBL-0380-1
+    package: WP-1013
+    proof: a_slow_attempt_withdraws_and_retries_without_failing_a_parked_write
+    says: Under local and quorum acknowledgement an attempt slowed before the commit point past its hold deadline is withdrawn with reason Deadline and sends no held notice, the writes parked behind it succeed on the predecessor, and a later attempt activates.
+  - id: OBL-0380-2
+    package: WP-1013
+    proof: an_overrunning_committed_swap_delays_parked_writes_without_failing_them
+    says: A swap slowed after Activating past the 3 s park ceiling fails no parked write, each succeeding on the successor, and a write whose own deadline passes while parked gets the deadline outcome.
+  - id: OBL-0380-3
+    package: WP-1013
+    proof: a_crash_at_the_commit_point_resolves_to_withdrawal_or_completion
+    says: The deadline check and the Activating write are one critical section; a process killed just before the write restarts Proposed and is withdrawn and retried, and one killed just after it completes the swap.
+  - id: OBL-0380-4
+    package: WP-1013
+    proof: exhausted_attempts_pause_with_the_cause_in_status
+    says: Ten consecutive attempts ended at their deadline pause the migration with the stage kept and last_withdrawal DEADLINE in status, no write fails meanwhile, and a resume starts a new count that cuts over.
 review_triggers:
   - Any primary or follower surface answers under the successor before the activation threshold has durably prepared the cutover, live or after a restart or promotion.
   - The predecessor store is closed or renamed over before the durable activating phase, or any stage contains the cutover or loses its journal row before it.

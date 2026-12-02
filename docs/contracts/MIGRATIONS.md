@@ -87,8 +87,10 @@ while ordinary read and write admission on the target database remains `Ready`:
    added uniqueness), the stage aborts fail-closed into `FailedClosed` while the
    live predecessor database continues serving uninterrupted.
 4. **`CuttingOver`** — Once `lag_commits` converges within the cutover threshold,
-   acquires the bounded `CutoverHoldGate` (`<= 4,096` queued waiters and a `3s`
-   outer waiter safety ceiling before retryable `StorageUnavailable`), drains
+   acquires the bounded `CutoverHoldGate` (`<= 4,096` queued waiters; a parked
+   write waits at most the `3s` park ceiling before retryable
+   `StorageUnavailable` until the cutover activates, then until it is released
+   or its own request deadline passes), drains
    in-flight `v1` requests and quiesces every authoritative and background writer
    on the target database, folds the tiny final tail `(S_caught_up, S_freeze]`,
    verifies required projection generation parity, atomically swaps the stage
@@ -100,13 +102,43 @@ while ordinary read and write admission on the target database remains `Ready`:
    immediately so `StreamEventConsumer` releases its retiring-generation permit and
    rebinds across `CutoverHoldGate` onto the successor generation (while unary
    long-poll reads complete early with `wait_timed_out` / empty page) rather than
-   holding a permit through a multi-second `maximum_wait` window. Pre-finalization
-   drain and multi-slice tail convergence enforce a `250ms` default hold budget: if
-   in-flight drain or delta catch-up exceeds `250ms` (for up to `3` bounded
-   deferral passes), `CuttingOver` releases `CutoverHoldGate` back onto live `v1`
-   and returns automatically to `CatchingUp` with zero failed live requests; on a
-   subsequent pass under sustained saturation, `CuttingOver` uses the full `3s`
-   hold ceiling so convergence remains guaranteed.
+   holding a permit through a multi-second `maximum_wait` window. The catch-up
+   worker hands its converged stage to the cutover open, so the hold starts
+   with the stage open and its journal checkpointed. Each attempt has one hold
+   deadline, described below; an attempt that cannot activate by it releases
+   `CutoverHoldGate` back onto live `v1` and returns to `CatchingUp` with zero
+   failed live requests, then tries again after a backoff.
+
+### Cutover holds, deadlines and retries
+
+Every cutover attempt, under local or quorum acknowledgement, has one hold
+deadline: 1,450 ms after the gate starts parking writes, which is the 3 s park
+ceiling less the 1,550 ms swap budget (`ADR-0380` Amendment 3). The drain of
+admitted writes, the final replay, composing the cutover and, under quorum
+acknowledgement, the wait for followers each stop at the deadline. The
+primary records `Activating` only before the deadline, in the same critical
+section that checks for a pause or abort. Until then the attempt ends
+cleanly: before `Proposed` nothing is durable and the operation stays
+`CatchingUp`; from `Proposed` it is withdrawn with reason `deadline`. Either
+way the parked writes proceed on the predecessor, and no write fails.
+
+Once `Activating` is durable the swap is committed and finishes. Parked
+writes then wait for the successor instead of the park ceiling, so a swap
+that runs past 3 s delays them and refuses none; a write whose own request
+deadline passes while it waits gets the deadline outcome. The 4,096-waiter
+cap still bounds the park. A process that stops at the commit point restarts
+either `Proposed`, which start-up withdraws before the cutover is tried
+again, or `Activating`, which start-up completes.
+
+An attempt that ends at its deadline, by a follower's refusal or because the
+predecessor moved past its tail is tried again after a backoff of 1 s,
+doubling to 60 s. After ten such attempts in a row (about four minutes) the
+migration pauses as `riffdb migrate pause` does: the stage is kept, the
+predecessor keeps serving, and status shows `PAUSED` with `proposal_attempts`
+and `last_withdrawal` naming the last cause. `riffdb migrate resume` starts a
+new count once the cause, typically a host too loaded to swap within the
+hold, is addressed. The count is kept in memory and restarts with the
+process. None of these bounds is configurable.
 
 ### Quorum cutover: `Proposed` and `Activating`
 
@@ -143,8 +175,9 @@ then:
 The bounds are measured, not configured (`ADR-0380` decisions 2 and 11). A
 follower counts as ready only while its acknowledged position trails the
 primary's head by at most 400 changelog transactions and 8 MiB of frames.
-The swap budget is 1,550 ms, so the proposal deadline is the 3 s park
-ceiling less that, 1,450 ms, and never more than `quorum_ack_timeout_ms`.
+The swap budget is 1,550 ms, so a proposal waits for followers at most until
+the attempt's hold deadline, and never more than `quorum_ack_timeout_ms` from
+the start of its wait.
 The values and their measurements are in
 `release/evidence/wp-958/cutover-write-park.json`. They were measured on a
 development workstation and on the C3D bench profile (8 vCPU AMD EPYC 9B14,
@@ -155,7 +188,8 @@ or that is interrupted by a pause, abort or restart, is withdrawn. The
 withdrawal is a replicated record committed before the operation returns to
 `CatchingUp`. The stage is kept, the predecessor keeps serving, and the
 primary proposes again once followers are ready, after a backoff from 1 s to
-60 s. A primary restarted while `Proposed` commits the withdrawal and the
+60 s. No attempt that ended before `Activating` sent a held notice. A primary
+restarted while `Proposed` commits the withdrawal and the
 written-ahead audits as soon as its store opens, before any background writer
 (consumer and outbox recovery, columnar projections, sagas, outbox delivery,
 retention) starts and before it serves any request. If the store refuses the

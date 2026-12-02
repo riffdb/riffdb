@@ -219,9 +219,14 @@ starts in the background; `--offline` explicitly selects the drained offline
 path). Before cutover, operators with `MigrateContract` authority may run
 `riffdb migrate pause`, `riffdb migrate resume`, or `riffdb migrate abort`, and
 `riffdb migrate status` (`migration operation`) observes bounded progress and
-terminal receipts across restarts. See
-[Contract Migrations](../contracts/MIGRATIONS.md) for the online catch-up,
-multi-version serving window, and compatibility model.
+terminal receipts across restarts. A cutover holds writes for at most 3 s
+before it commits to the swap; an attempt that cannot reach that point in
+time ends without failing a write and is retried after a backoff. If ten
+attempts in a row end this way, the migration pauses by itself: `status`
+shows `PAUSED` with `proposal_attempts` and the last cause in
+`last_withdrawal`, and `riffdb migrate resume` tries again with a new count.
+See [Contract Migrations](../contracts/MIGRATIONS.md) for the online catch-up,
+cutover holds, multi-version serving window, and compatibility model.
 
 ## Operational requirements
 
