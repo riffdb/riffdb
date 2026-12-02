@@ -109,6 +109,8 @@ impl SourceUsageFootprint {
                 | T::AuditByRequestLocators
                 | T::HistoryTombstones
                 | T::OutboxStatus
+                | T::EventConsumers
+                | T::EventConsumerDeliveries
                 | T::ApplicationInstallationCampaigns => {}
             }
         }

@@ -145,7 +145,11 @@ pub(super) fn admit_physical_recovery<'a>(
     }
     match read_u16(logical, 8).map_err(|_| corrupt())? {
         FRAME_VERSION_V2 => return Ok(None),
-        FRAME_VERSION_V3 | FRAME_VERSION_V4 | FRAME_VERSION_V5 | SAGA_JOURNAL_FRAME_VERSION => (),
+        FRAME_VERSION_V3
+        | FRAME_VERSION_V4
+        | FRAME_VERSION_V5
+        | SAGA_JOURNAL_FRAME_VERSION
+        | TRANSITION_JOURNAL_FRAME_VERSION => (),
         _ => return Err(corrupt()),
     }
     if logical.len() < FRAME_HEADER_BYTES + FRAME_FOOTER_BYTES {

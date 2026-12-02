@@ -410,6 +410,8 @@ const fn composite_table_namespace(table: T) -> Option<N> {
         T::AuditByRequestLocators => N::AuditByRequestLocators,
         T::HistoryTombstones => N::HistoryTombstones,
         T::OutboxStatus => N::OutboxStatus,
+        T::EventConsumers => N::EventConsumers,
+        T::EventConsumerDeliveries => N::EventConsumerDeliveries,
         T::ApplicationInstallationCampaigns => N::ApplicationInstallationCampaigns,
     })
 }

@@ -231,6 +231,10 @@ fn render_fixture_inventory(
         "fixtures/compatibility/journal-frame-v5-source-reclamation.hex",
         "fixtures/compatibility/journal-frame-v6-saga.hex",
         "fixtures/compatibility/journal-frame-v6-saga-catalog-v3.hex",
+        // `ADR-0418` decision 2: the frozen outbox and event-consumer
+        // transition frames.
+        "fixtures/compatibility/journal-frame-v7-outbox-transition.hex",
+        "fixtures/compatibility/journal-frame-v7-event-consumer-transition.hex",
         "fixtures/storage/writer-3-native-commands-and-backup.sparsehex",
         // `ADR-0381` decision 11: the frozen V2 saga rows and the V1 row kept
         // as conversion input.

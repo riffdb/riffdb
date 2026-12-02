@@ -1082,6 +1082,29 @@ fn validate_canonical_entry(
                 return Err(StorageValueError::InvalidShape);
             }
         }
+        CompositeTableV1::EventConsumers => {
+            let identity = crate::keys::decode_event_consumer_key(key).map_err(invalid_shape)?;
+            if let Some(value) = value {
+                let row = riffdb_storage_api::proto_codec::decode_event_consumer_v1(value)
+                    .map_err(invalid_shape)?;
+                if row.value().identity().identity_hash() != identity {
+                    return Err(StorageValueError::IdentityMismatch);
+                }
+            }
+        }
+        CompositeTableV1::EventConsumerDeliveries => {
+            let (identity, event) =
+                crate::keys::decode_event_consumer_delivery_key(key).map_err(invalid_shape)?;
+            if let Some(value) = value {
+                let row = riffdb_storage_api::proto_codec::decode_event_consumer_delivery_v1(value)
+                    .map_err(invalid_shape)?;
+                if row.value().consumer_identity_hash() != identity
+                    || row.value().event_id() != event
+                {
+                    return Err(StorageValueError::IdentityMismatch);
+                }
+            }
+        }
         CompositeTableV1::OutboxStatus => {
             let event = decode_event_key(key).map_err(invalid_shape)?;
             if let Some(value) = value {
@@ -1312,6 +1335,10 @@ const fn journal_table(table: CompositeTableV1) -> crate::journal::JournalTable 
     match table {
         CompositeTableV1::HistoryTombstones => crate::journal::JournalTable::HistoryTombstones,
         CompositeTableV1::OutboxStatus => crate::journal::JournalTable::OutboxStatus,
+        CompositeTableV1::EventConsumers => crate::journal::JournalTable::EventConsumers,
+        CompositeTableV1::EventConsumerDeliveries => {
+            crate::journal::JournalTable::EventConsumerDeliveries
+        }
         CompositeTableV1::ApplicationInstallationCampaigns => {
             crate::journal::JournalTable::ApplicationInstallationCampaigns
         }
@@ -1465,6 +1492,11 @@ mod tests {
                 Some("history_tombstones"),
             ),
             (CompositeTableV1::OutboxStatus, Some("outbox_status")),
+            (CompositeTableV1::EventConsumers, Some("event_consumers")),
+            (
+                CompositeTableV1::EventConsumerDeliveries,
+                Some("event_consumer_deliveries"),
+            ),
             (
                 CompositeTableV1::ApplicationInstallationCampaigns,
                 Some("application_installation_campaigns"),
@@ -1525,7 +1557,7 @@ mod tests {
 
         // Every variant is pinned above, so no table can silently acquire a
         // mapping without also acquiring a pin.
-        assert_eq!(CompositeTableV1::ALL.len(), 23);
+        assert_eq!(CompositeTableV1::ALL.len(), 25);
     }
 
     /// The cached frontier belongs to one published view, so a successor that

@@ -130,6 +130,12 @@ impl SharedRedb {
                     crate::journal::JournalFrameKind::SagaTransition => {
                         ChangelogAttributionV3::ApplicationInstallationCampaign
                     }
+                    crate::journal::JournalFrameKind::OutboxTransition => {
+                        ChangelogAttributionV3::OutboxTransition
+                    }
+                    crate::journal::JournalFrameKind::EventConsumerTransition => {
+                        ChangelogAttributionV3::EventConsumerTransition
+                    }
                     crate::journal::JournalFrameKind::RetentionPrune => {
                         ChangelogAttributionV3::RetentionPrune
                     }

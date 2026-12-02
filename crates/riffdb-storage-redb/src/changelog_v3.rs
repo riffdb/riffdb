@@ -693,6 +693,10 @@ fn check_journal_frame_binding(
         JournalFrameKind::RetentionPrune => ChangelogAttributionV3::RetentionPrune,
         JournalFrameKind::SourceReclamation => ChangelogAttributionV3::HistoryReclamation,
         JournalFrameKind::SagaTransition => ChangelogAttributionV3::ApplicationInstallationCampaign,
+        JournalFrameKind::OutboxTransition => ChangelogAttributionV3::OutboxTransition,
+        JournalFrameKind::EventConsumerTransition => {
+            ChangelogAttributionV3::EventConsumerTransition
+        }
     })
 }
 

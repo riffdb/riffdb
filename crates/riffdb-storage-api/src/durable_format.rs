@@ -18,6 +18,9 @@ use crate::{
 pub const DURABILITY_JOURNAL_FRAME_VERSION: u16 = 5;
 /// Journal frame version for Standard saga transitions.
 pub const SAGA_JOURNAL_FRAME_VERSION: u16 = 6;
+/// Journal frame version for Standard outbox and event-consumer transitions
+/// (ADR-0418 decision 2).
+pub const TRANSITION_JOURNAL_FRAME_VERSION: u16 = 7;
 /// Reader version required after the first Standard saga frame is enabled.
 pub const SAGA_JOURNAL_MIN_READER_VERSION: DurableFormatReaderVersion =
     DurableFormatReaderVersion(NonZeroU32::MIN.saturating_add(1));
@@ -88,9 +91,13 @@ const READABLE_JOURNAL_FRAME_VERSIONS: &[u16] = &[
     DURABILITY_JOURNAL_FRAME_VERSION_V4,
     DURABILITY_JOURNAL_FRAME_VERSION,
     SAGA_JOURNAL_FRAME_VERSION,
+    TRANSITION_JOURNAL_FRAME_VERSION,
 ];
-const WRITABLE_JOURNAL_FRAME_VERSIONS: &[u16] =
-    &[DURABILITY_JOURNAL_FRAME_VERSION, SAGA_JOURNAL_FRAME_VERSION];
+const WRITABLE_JOURNAL_FRAME_VERSIONS: &[u16] = &[
+    DURABILITY_JOURNAL_FRAME_VERSION,
+    SAGA_JOURNAL_FRAME_VERSION,
+    TRANSITION_JOURNAL_FRAME_VERSION,
+];
 const READABLE_JOURNAL_EXTENT_VERSIONS: &[u16] = &[
     DURABILITY_JOURNAL_EXTENT_VERSION_V3,
     DURABILITY_JOURNAL_EXTENT_VERSION,
