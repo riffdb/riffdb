@@ -13,6 +13,7 @@ amends:
   - SPEC CPC-029, and the replication refusal enum by `REPLICATION_REFUSAL_BOOTSTRAP_NOT_PERMITTED` (Amendment 3 decisions 6 and 8).
   - ADR-0414 Amendment 1 decision 2, Amendment 2 decision 3 and Amendment 3 decision 2, and SPEC CPC-029 (Amendment 4 decisions 4, 6 and 8).
   - SPEC CPC-029, and the replication refusal enum by `REPLICATION_REFUSAL_BEHIND_FORK_ANCHOR` (Amendment 5 decisions 2 and 6, accepted 2026-12-02).
+  - SPEC CPC-029, the replication stream response by `sender_lineage` (field 10) and the replication protocol revision to 3 (Amendment 6 decisions 1, 2 and 8, proposed).
 supersedes: []
 requirements: [CPC-011, CPC-012, CPC-018, CPC-029]
 packages: [WP-984]
@@ -22,6 +23,10 @@ packages: [WP-984]
 # exist: a_member_behind_minimum_resume_bootstraps_under_its_anchor_registration,
 # a_member_at_the_tail_crosses_in_place_after_a_slow_promotion and
 # a_foreign_lineage_is_refused_and_neither_crossed_nor_rebuilt.
+# Amendment 6's proofs, listed in its decision 10, become obligations once they
+# exist: a_bootstrap_resumed_across_an_epoch_step_completes,
+# a_bootstrap_from_a_sender_the_vote_does_not_admit_writes_nothing and
+# a_sender_statement_the_artifact_does_not_continue_into_is_refused.
 obligations: []
 review_triggers:
   - A member's store is replaced, wiped or rewound while it holds a frame past its fork point, other than by decision 10's truncation after its receipt.
@@ -33,6 +38,7 @@ review_triggers:
   - Under Amendment 3, a registration that acknowledged a point past the anchor is bootstrapped again, one awaiting bootstrap counts toward a release, barrier, cutover or catch-up check, or a hold id holds two bootstrap holds or both stream and bootstrap custody.
   - Under Amendment 4, a bootstrap is admitted for a request lineage other than the source's current lineage or the one predecessor its minting fact names, or an artifact is cut on any lineage but the source's current one; or an empty node opens to anything but the members its join file records, or is admitted by one that is not the applied designee.
   - Under Amendment 5, a designee answers `BEHIND_FORK_ANCHOR` or `FOREIGN_LINEAGE` before it is ready, a member rebuilds on any other answer or swaps in a store its own tail is not a prefix of, or `FOREIGN_LINEAGE` starts a crossing or a rebuild.
+  - Under Amendment 6, a receiver judges a bootstrap artifact by its own epoch instead of the stated sender lineage, accepts a sender its vote does not admit or an artifact that does not continue into the stated lineage, persists a statement, or discards a sibling on any answer but the one decision 6 names.
 ---
 # ADR-0410: A New Primary Registers Every Member And Rebuilds One It Cannot Stream
 
@@ -635,6 +641,159 @@ that is not yet serving as leader answers nothing a follower acts on.
    neither the designee's own nor the one its fact names, answered
    `FOREIGN_LINEAGE`, and another database and another catalog, answered by
    their earlier refusals.
+
+### Amendment 6: a bootstrap receiver judges the sender, not the artifact (proposed)
+
+WP-984 found on 2026-12-02, confirmed by trace, that a bootstrap cannot
+complete across an epoch step. A source killed at "begun" restarts and is
+designated `Continue` at epoch 4. The joiner's vote moves to 4. The source
+resumes its existing artifact, cut at epoch 3, as Amendment 3 decision 5
+requires. The receiver's `validate_manifest`
+(`replication_receiver_connection.rs`, `vote.admits_frame_epoch`) judges the
+manifest's own epoch and refuses it as terminal `STALE_EPOCH`. The rebuild
+swap (`replication_bootstrap_receiver.rs`) compares the same epoch. Amendment 3
+decision 5 and Amendment 4 decision 7 require this case to complete. Decision
+3 requires a sibling from a deposed source to be discarded. A manifest carries
+no sender epoch, so the receiver cannot tell the two cases apart. Raft's
+`InstallSnapshot` carries the leader's current term. The follower judges the
+sender by that term, not by the snapshot's age.
+
+1. **The statement.** `riffdb.v1` gains `message ReplicationSenderLineage {
+   bytes database_id = 1; uint64 history_incarnation = 2; uint64
+   leadership_epoch = 3; bytes catalog_digest = 4; }`. The fields have the
+   encodings and bounds of `StreamChangelogRequest` fields 2, 3, 4 and 6.
+   `StreamChangelogResponse` gains `ReplicationSenderLineage sender_lineage =
+   10`, which is present on a `bootstrap_manifest` item and on no other item.
+   The source sets it in `BootstrapItems::next_item` when it emits the
+   manifest. Its value is the lineage of the published snapshot that item's
+   `check_current` read, which is the sender's current lineage, as a V3 frame
+   header's epoch is (ADR-0403 decision 6). The service item becomes
+   `ReplicationItem::BootstrapManifest { manifest, sender }`. Every bootstrap
+   open, begin or resume, sends the manifest first, so every stream states
+   the lineage. The manifest (`replication_bootstrap_receipt/v1`) keeps its
+   bytes. A resume still echoes it exactly, and it still records the lineage
+   the artifact was cut on.
+2. **No shim.** `REPLICATION_PROTOCOL_REVISION` becomes 3, and `REP-010`
+   applies. A source refuses an open whose revision is not 3 as
+   `UNSUPPORTED_FORMAT`, after authentication and authorisation and before
+   any lineage read or write. A receiver refuses a first response whose
+   revision is not 3, or a manifest item without `sender_lineage`, as
+   `UNSUPPORTED_FORMAT`. It refuses `sender_lineage` on any other item as
+   `CORRUPT_HISTORY`, as it refuses `source_head` off a frame today. Stores
+   and ADR-0380 decision 19's offline upgrade are unchanged.
+3. **Receiver order.** The receiver checks the manifest item of every
+   bootstrap stream after the transport has authenticated the member
+   (ADR-0393), in this order. This is Amendment 5 item 9's order:
+   authentication, then catalog, then lineage. A failure writes nothing: no
+   stage is created, no page is appended, and a recovered transfer is left
+   unchanged.
+   1. Format, under decision 2.
+   2. Catalog: the stated digest is this binary's catalog V3. Otherwise
+      `UNSUPPORTED_CATALOG`.
+   3. Database: the stated database id is the request's. Otherwise
+      `FOREIGN_LINEAGE`.
+   4. Sender: under a control plane, the vote admits the stated epoch
+      (`admits_frame_epoch`). Otherwise `STALE_EPOCH`. This check is not
+      terminal. The receiver keeps its transfer and treats the answer as
+      `UNAVAILABLE`: it moves to the next member (Amendment 4 decision 4) or
+      retries with backoff (Amendment 5 decision 3).
+   5. Request and manifest: Amendment 4 decision 2's checks and the hold id,
+      as today. The test of the manifest's own epoch against the vote is
+      removed. Within one incarnation the request epoch must still be at or
+      below the manifest's.
+   6. Manifest and sender: the manifest's lineage continues into the stated
+      lineage (ADR-0403 decision 6). Otherwise `CORRUPT_HISTORY`. Custody
+      cuts and keeps an artifact only on a lineage that continues into the
+      source's current one (Amendment 3 decision 5), so a statement that
+      fails this check comes from a faulty source.
+   7. On a resume, the manifest equals the recovered one. Otherwise
+      `CORRUPT_HISTORY`, as today.
+4. **An epoch that moves during a stream.** A statement holds for one stream
+   and is never persisted. On the source, `check_current` also requires the
+   published lineage to equal the stated one. If it does not, the source
+   ends the stream as `UNAVAILABLE` before the next item, writing nothing.
+   On the receiver, before it appends each page, it repeats step 4 against
+   the stream's statement. If the vote has moved above the stated epoch, it
+   ends the stream and keeps its durable pages. In either case it resumes
+   from its durable page. The resume's manifest item states the lineage
+   again, and steps 1 to 7 run again. Raft likewise checks the term on every
+   `InstallSnapshot` chunk.
+5. **Swap and attachment.** In decision 3 and `CPC-029`, "while its vote
+   maps to the source's epoch" means the epoch the latest stream stated,
+   checked under the 4.1 report lock. If the vote is above that epoch, the
+   receiver does not swap. It resumes at its final page (`after_page` equal
+   to the page count, which returns the manifest and then the end of the
+   stream) to get a fresh statement. A restart does the same. It then
+   attaches at the fence, or at the later point its vote tailed to
+   (Amendment 3 decision 5, Amendment 4 decision 7). ADR-0403 decision 6
+   judges the frames of that attachment.
+6. **Discard.** The pre-contact check of a recovered transfer in
+   `connect_inner` (F-196) no longer discards by epoch. It runs only step 5.
+   A source that does not hold the artifact a resume names answers the
+   resume `INVALID_POSITION`, writing nothing. The receiver discards its
+   sibling, writing nothing else, when a member serving the bootstrap gives
+   that answer, and begins again under Amendment 3 decision 1. After a
+   `Fork` this is the new designee's answer (Amendment 3 decision 5). A
+   sender refused at step 4, including a deposed source, never causes a
+   discard.
+7. **Outcome.** A resume from the same source across an epoch step
+   completes. A `Fork` sibling, or any sender whose epoch the vote does not
+   admit, is refused at step 4 with nothing written. A sender whose stated
+   lineage the artifact does not continue into is refused at step 6. The
+   receiver adopts nothing a current designee does not hold: the artifact is
+   a prefix of the sender's current lineage, and the receiver tails to the
+   vote-admitted point before it attaches. The statement has the same trust
+   as a frame header: it comes from an authenticated member that serves as
+   designee.
+8. **Text.** The acceptance commit appends to SPEC `CPC-029`: "Every
+   bootstrap stream, at its begin and at each resume, MUST state the
+   sender's current lineage with its manifest. A receiver MUST accept the
+   artifact only when its vote admits the stated epoch and the manifest's
+   lineage continues into the stated lineage, MUST NOT refuse an artifact
+   because the artifact's own epoch is below its vote, and MUST NOT persist a
+   statement; the source's epoch under which a rebuilt store is swapped in is
+   the epoch the latest stream stated."
+9. **Design tests.** Interface safety: no application, CLI, MCP, SDK or
+   configuration surface changes. The change is one output-only field on
+   the member replication protocol and its revision. The source sets the
+   field from its own state, never from a request. No caller, member or
+   setting chooses the epoch an artifact is judged by, and the statement
+   only lets a receiver finish an artifact that continues into a lineage its
+   vote admits. Scale: at most 72 bytes per bootstrap stream, one atomic load
+   per page and one comparison per `check_current`.
+10. **Package and checks.** WP-984 implements this amendment within its
+    allowed paths. The fixtures commit regenerates, for human fixture review,
+    the `riffdb.v1` descriptor sets, `public-schema-hashes.txt`,
+    `schema-inventory.txt` and `public-validation-v1.rs.in` under
+    `fixtures/proto/` and `crates/riffdb-proto/fixtures/`, and the generated
+    `riffdb-proto` sources. No golden vector changes. The manifest, page and
+    frame vectors and the durable registries keep their bytes, and
+    `public-client-vectors.txt` gains no enum value. The proofs are each RED
+    on the unpatched build first and tagged `CPC-029`:
+    - `a_bootstrap_resumed_across_an_epoch_step_completes`, in
+      `tests/replication_control_plane/` and also tagged `CPC-011`. This is
+      the crash-matrix step. The source is killed after the begin commits,
+      restarts and is designated `Continue` at E+1, and the joiner's vote
+      moves to E+1. The joiner resumes the artifact cut at E with a
+      byte-identical manifest and one bootstrap hold. The stream states
+      E+1. The joiner completes, attaches at the fence or a later point, and
+      reads every quorum-acknowledged commit. RED: terminal `STALE_EPOCH`.
+    - `a_bootstrap_from_a_sender_the_vote_does_not_admit_writes_nothing`, in
+      `tests/replication_control_plane/`. A joiner has transferred part of
+      an artifact from the primary at E. A `Fork` designates another voter
+      at E' while the old primary, cut off from the control plane, still
+      serves the joiner. Its resume there is refused at step 4, and the
+      stage bytes and page count are unchanged. The new designee answers the
+      resume `INVALID_POSITION`. The joiner discards the sibling, bootstraps
+      from the new designee and attaches. RED: `STALE_EPOCH` ends start.
+    - `a_sender_statement_the_artifact_does_not_continue_into_is_refused`, in
+      `tests/replication_follower/`. The test relay rewrites a real
+      primary's `sender_lineage` to an epoch below the manifest's, to
+      another incarnation, and to absent. The follower refuses each with
+      `CORRUPT_HISTORY`, or `UNSUPPORTED_FORMAT` when the field is absent,
+      and writes no stage or page. With the statement unchanged, the
+      bootstrap completes. RED: the unpatched receiver ignores the field and
+      completes.
 
 ## Options considered
 
