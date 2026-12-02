@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-12-01
 accepted: 2026-12-01
-acceptance: 'maintainer, in session, 2026-12-01: exact text accepted as it stands at fcb545adf; Amendment 1 accepted in session, 2026-12-01, exact text as it stands at f28fae810'
+acceptance: 'maintainer, in session, 2026-12-01: exact text accepted as it stands at fcb545adf; Amendment 1 accepted in session, 2026-12-01, exact text as it stands at f28fae810; Amendment 2 accepted in session, 2026-12-02, exact text as it stands at e3fd39681'
 requires: [ADR-0413, ADR-0296, ADR-0380, ADR-0387]
 amends:
   - ADR-0413 decisions 2 and 3, by applying an open's acknowledgement as the stream's first on-stream acknowledgement and by bounding only a stream's establishment with the request deadline.
@@ -272,7 +272,7 @@ reclamation behind it, would stop advancing.
    `ChangedQualification` yields whose window holds only `Independent` writes,
    with its cause counts, in the closure.
 
-### Amendment 2: a namespace that every continuation re-validates may be Independent (proposed)
+### Amendment 2: a namespace that every continuation re-validates may be Independent (accepted 2026-12-02)
 
 Amendment 1 decision 1 states the rule as "`RetainedHistory` when source
 validation reads it", and its review trigger fires on a namespace that is
