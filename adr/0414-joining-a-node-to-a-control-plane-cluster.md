@@ -275,7 +275,7 @@ same. This applies that rule.
 1. **Knows the leader.** A member knows the current leader in its vote's term
    t when either of these holds:
    - It is that leader: OpenRaft state `Leader` with a committed vote of term
-     t.
+     t, and its data lease unexpired (ADR-0387 decision 7).
    - Its committed vote of term t names another node, and OpenRaft
      `last_leader_contact` [R] (0.10.1) is set. OpenRaft clears it at
      restart and on every vote change, and sets it when the node accepts an
@@ -284,8 +284,8 @@ same. This applies that rule.
      L/4 apart.
    The binding publishes this from OpenRaft's metrics watch, as the authority
    cell does (ADR-0387 decision 5). It stores the leader's node id, t, and a
-   deadline: contact time plus L on `CLOCK_BOOTTIME`, unbounded for the
-   leader itself. The check is atomic loads and one clock read.
+   deadline: contact time plus L on `CLOCK_BOOTTIME`, or its lease expiry
+   for the leader itself. The check is atomic loads and one clock read.
 2. **The rule.** A member answers a member stream on its cluster listener
    from its applied designation, as the designee or `NOT_DESIGNEE`, only
    while (a) it knows the current leader in its vote's term t, and (b) its
@@ -333,9 +333,9 @@ same. This applies that rule.
    regenerate the file. No timer, count or give-up is added.
 7. **Text.** The acceptance commit appends to SPEC `CPC-030`: "A member MUST
    answer a member stream as the designee or as `NOT_DESIGNEE` only while it
-   knows the current leader in its persisted vote's term, as that leader or
-   from that leader's contact within the lease duration since its last
-   restart and vote change, and its applied latest designation was made in
+   knows the current leader in its persisted vote's term, as that leader
+   while its data lease is unexpired or from that leader's contact within the
+   lease duration since its last restart and vote change, and its applied latest designation was made in
    that term; otherwise it MUST answer `UNAVAILABLE`. A joiner MUST NOT treat
    a round with any `UNAVAILABLE` answer as showing its join file stale."
 8. **Design tests.** Interface safety: no application, CLI, MCP, SDK,

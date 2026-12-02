@@ -248,7 +248,8 @@ leader" before doing any work; this does the same.
    `AuditFailureCause::AdmissionClosed`, which `note_audit_failure_with_cause`
    ignores as it does `ProposalRefused`. Neither is public. The count and
    `RDB-LOG-0005` remain for audit storage that fails, and a closed node never
-   stops itself.
+   stops itself. An `AdmissionClosed` refusal records no `AuditUnavailable`
+   telemetry event, as the refusal in item 3 records none.
 5. **The cost.** A denial the closed node would give is answered
    `UNAVAILABLE`, because the audit is its only durable record and the node
    cannot write it. The caller gets the real answer from the open primary.
@@ -287,8 +288,8 @@ leader" before doing any work; this does the same.
      for each one parked. Twelve audited requests are parked. Then the lease
      is held until the seed prints `lease-expired`, and the hook releases them.
      Each is answered retryable `UNAVAILABLE`. The seed logs no
-     `RDB-LOG-0005`, its runtime keeps running, and it releases a write once
-     renewal resumes. RED: the seed stops with `RDB-LOG-0005`
+     `ServiceAuditUnavailable` and no `RDB-LOG-0005`, its runtime keeps
+     running, and it releases a write once renewal resumes. RED: the seed stops with `RDB-LOG-0005`
      `AuditUnavailable`.
    - A riffdb-service test that a closed writer refuses exactly the operations
      of item 1, and none other, before any audit append.
