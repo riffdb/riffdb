@@ -133,10 +133,18 @@ Once `Activating` is durable the swap is committed and finishes. Parked
 writes then wait for the successor instead of the park ceiling, so a swap
 that runs past 3 s delays them and refuses none; a write whose own request
 deadline passes while it waits gets the deadline outcome, over gRPC, on an
-application session, and over HTTP and MCP ingress. A request that arrives
+application session, and over HTTP and MCP ingress. A request's deadline is
+taken once, on its arrival: time spent parked counts against it, and the
+service call after the park gets only what is left. A request that arrives
 while the swap has the predecessor's routes down waits for the successor
-the same way, without holding a server thread. The 4,096-waiter cap still
-bounds the park. A process that stops at the commit point restarts
+the same way, without holding a server thread. If its deadline passes
+first, or on a connection that has not authenticated yet shortly before the
+connection's 15 s pre-authentication limit, it is answered as retryable
+storage unavailability: HTTP `503` with code `storage_unavailable`, MCP
+`503` without charging the pre-authentication rate limit, and gRPC
+`UNAVAILABLE`. A valid credential is never refused with `401` for it. The
+4,096-waiter cap still bounds the park, and a request refused by a full cap
+gets the same retryable answer. A process that stops at the commit point restarts
 either `Proposed`, which start-up withdraws before the cutover is tried
 again, or `Activating`, which start-up completes.
 
@@ -155,6 +163,13 @@ operation staying `CatchingUp` past convergence. `riffdb migrate resume` starts 
 new count once the cause, typically a host too loaded to swap within the
 hold, is addressed. The count is kept in memory and restarts with the
 process. None of these bounds is configurable.
+
+A CLI or SDK built before these status fields could carry
+`proposal_attempts=0` with `last_withdrawal=deadline` refuses such a status
+as inconsistent (`InconsistentFields`), because it required a withdrawal
+reason to follow at least one proposed attempt. Upgrade the CLI and SDKs
+with the server before a migration can pause this way; the server's answer
+is unchanged for a migration whose attempts reached `Proposed`.
 
 ### Quorum cutover: `Proposed` and `Activating`
 

@@ -513,6 +513,22 @@ are not part of the `v0.2.5` artifacts.
   withdrew the proposal as `superseded` and retried it, often several times.
   Every primary that serves a registered follower now freezes hold advances
   for the proposal, so it activates on its first attempt.
+- **Every online cutover attempt has one hold deadline (ADR-0380
+  Amendment 3).** An attempt that cannot record `Activating` within 1,450 ms
+  of parking writes ends cleanly, lets the parked writes proceed on the
+  predecessor, and is tried again after a backoff of 1 s doubling to 60 s.
+  After ten such attempts in a row the migration pauses with
+  `proposal_attempts` and `last_withdrawal` naming the cause. Once
+  `Activating` is durable, parked writes wait for the successor until their
+  own deadline, taken once on arrival, instead of failing at the park
+  ceiling. A hosted HTTP or MCP request that cannot authenticate because the
+  swap has the routes down by its deadline, or by shortly before its
+  connection's pre-authentication limit, is answered as retryable storage
+  unavailability (HTTP and MCP `503`, gRPC `UNAVAILABLE`), never `401`.
+  **Compatibility:** status can now report `proposal_attempts=0` with
+  `last_withdrawal=deadline`; a CLI or SDK built before this change refuses
+  that status as `InconsistentFields`, so upgrade them with the server. See
+  `docs/contracts/MIGRATIONS.md`.
 - **Followers make received frames durable in one transaction per batch
   (ADR-0415).** A follower used to spend two durable storage transactions on
   every frame it received, one to apply it and one to record its local
