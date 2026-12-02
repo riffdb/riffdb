@@ -42,6 +42,10 @@ pub(crate) const CHECKPOINT_CENSUS_PREFIX: &str = "riffdb-writer-checkpoint-cens
 pub(crate) const FAILPOINT: &str = "RIFFDB_TEST_SPARE_PREPARATION_FAILPOINT";
 /// Arms one kill point around an in-place checkpoint's anchored header.
 pub(crate) const IN_PLACE_ANCHOR_FAILPOINT: &str = "RIFFDB_TEST_IN_PLACE_ANCHOR_FAILPOINT";
+/// Lowers the scheduled checkpoint's 32,768-transition trigger in a
+/// `test-fixtures` daemon.
+pub(crate) const SCHEDULED_CHECKPOINT_TRANSITIONS: &str =
+    "RIFFDB_TEST_SCHEDULED_CHECKPOINT_TRANSITIONS";
 pub(crate) const MAX_RETAINED_LINES: usize = 4_096;
 pub(crate) const PROCESS_START_TIMEOUT: Duration = Duration::from_secs(120);
 pub(crate) const PROCESS_STOP_TIMEOUT: Duration = Duration::from_secs(120);
@@ -103,6 +107,28 @@ impl Database {
     }
 
     pub(crate) fn configured(label: &str, profile: Profile, outbox: bool) -> TestResult<Self> {
+        Self::configured_with(label, profile, outbox, "")
+    }
+
+    /// As [`Self::with_outbox`], with the online retention lane keeping
+    /// `retained_sequences` below the head.
+    pub(crate) fn with_outbox_and_retention(
+        label: &str,
+        profile: Profile,
+        retained_sequences: u64,
+    ) -> TestResult<Self> {
+        let retention = format!(
+            "[maintenance.retention]\nretained_sequences = {retained_sequences}\nsequences_per_epoch = 2\n"
+        );
+        Self::configured_with(label, profile, true, &retention)
+    }
+
+    fn configured_with(
+        label: &str,
+        profile: Profile,
+        outbox: bool,
+        extra: &str,
+    ) -> TestResult<Self> {
         let scratch = riffdb_testkit::scratch::ScratchDir::new(label)?;
         let root = scratch.path().to_path_buf();
         write_protected_file(&root.join("capability.keys"), CAPABILITY_KEY_DOCUMENT)?;
@@ -114,6 +140,7 @@ impl Database {
         if outbox {
             configuration.push_str(OUTBOX_CONFIGURATION);
         }
+        configuration.push_str(extra);
         let configured = !configuration.is_empty();
         if configured {
             write_protected_file(&root.join("riffdbd.toml"), configuration.as_bytes())?;
@@ -130,12 +157,150 @@ impl Database {
     }
 
     pub(crate) fn spawn(&self, failpoint: Option<&str>) -> TestResult<Daemon> {
-        Daemon::spawn(self, failpoint.map(|point| (FAILPOINT, point)))
+        let environment = failpoint.map(|point| (FAILPOINT, point));
+        Daemon::spawn(self, environment.as_slice())
     }
 
     /// Spawns the daemon with an in-place anchor kill point armed.
     pub(crate) fn spawn_killing_in_place_anchor(&self, point: &str) -> TestResult<Daemon> {
-        Daemon::spawn(self, Some((IN_PLACE_ANCHOR_FAILPOINT, point)))
+        Daemon::spawn(self, &[(IN_PLACE_ANCHOR_FAILPOINT, point)])
+    }
+
+    /// Spawns the daemon with an in-place anchor kill point armed and the
+    /// scheduled checkpoint's transition trigger lowered to `transitions`,
+    /// so a scheduled checkpoint starts long before the extent fills.
+    pub(crate) fn spawn_killing_scheduled_anchor(
+        &self,
+        point: &str,
+        transitions: u64,
+    ) -> TestResult<Daemon> {
+        let transitions = transitions.to_string();
+        Daemon::spawn(
+            self,
+            &[
+                (IN_PLACE_ANCHOR_FAILPOINT, point),
+                (SCHEDULED_CHECKPOINT_TRANSITIONS, &transitions),
+            ],
+        )
+    }
+
+    /// Takes the online backup `name` through the public offline
+    /// maintenance API and returns its directory once it has succeeded.
+    pub(crate) async fn backup(&self, address: SocketAddr, name: &str) -> TestResult<PathBuf> {
+        let metadata = self.authenticated()?;
+        let mut client = connect(address).await?;
+        let operation = request_id()?;
+        let started = rpc(
+            "CreateOfflineBackup",
+            client.create_offline_backup(
+                v1::CreateOfflineBackupRequest {
+                    request_id: request_id()?,
+                    operation_id: operation.clone(),
+                    backup_name: name.to_owned(),
+                },
+                &metadata,
+            ),
+        )
+        .await?;
+        if started.disposition != v1::OfflineMaintenanceStartDisposition::Accepted as i32 {
+            return Err(failure(format!(
+                "the backup was not accepted: {}",
+                started.disposition
+            )));
+        }
+        let deadline = Instant::now() + RPC_TIMEOUT;
+        loop {
+            if Instant::now() > deadline {
+                return Err(failure("the backup never succeeded"));
+            }
+            let observed = rpc(
+                "GetOfflineMaintenanceOperation",
+                client.get_offline_maintenance_operation(
+                    v1::GetOfflineMaintenanceOperationRequest {
+                        request_id: request_id()?,
+                        operation_id: operation.clone(),
+                    },
+                    &metadata,
+                ),
+            )
+            .await?;
+            if let Some(v1::get_offline_maintenance_operation_response::Result::Found(receipt)) =
+                observed.result
+            {
+                if receipt.phase == v1::OfflineMaintenancePhase::FailedClosed as i32 {
+                    return Err(failure(format!("the backup failed closed: {receipt:?}")));
+                }
+                if receipt.phase == v1::OfflineMaintenancePhase::Succeeded as i32 {
+                    return Ok(self.root.join("backups").join(name));
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Restores the offline backup at `backup` into a fresh directory with
+    /// this database's keys, configuration and credential, through the
+    /// offline storage restore. The result serves the same commands.
+    pub(crate) fn restored_from(&self, backup: &Path, label: &str) -> TestResult<Self> {
+        let scratch = riffdb_testkit::scratch::ScratchDir::new(label)?;
+        let root = scratch.path().to_path_buf();
+        for name in ["capability.keys", "idempotency.keys"] {
+            write_protected_file(&root.join(name), &std::fs::read(self.root.join(name))?)?;
+        }
+        if self.configured {
+            write_protected_file(
+                &root.join("riffdbd.toml"),
+                &std::fs::read(self.root.join("riffdbd.toml"))?,
+            )?;
+        }
+        let target = root.join("restored");
+        std::fs::create_dir_all(&target)?;
+        use riffdb_storage_api::OfflineRestorePersistencePort as _;
+        let restored = riffdb_storage_redb::RedbOfflineRestore::bind(backup, &target)
+            .restore_offline_backup(
+                riffdb_storage_api::OfflineRestoreOverwritePolicyV1::RefuseNonEmpty,
+            )
+            .map_err(|error| failure(format!("offline restore refused: {error:?}")))?;
+        if !matches!(
+            restored,
+            riffdb_storage_api::OfflineRestoreResultV1::Restored { .. }
+        ) {
+            return Err(failure(format!(
+                "offline restore did not restore: {restored:?}"
+            )));
+        }
+        Ok(Self {
+            _scratch: scratch,
+            database: target.join("database.redb"),
+            root,
+            configured: self.configured,
+            token: self.token.clone(),
+            next_command: self.next_command,
+            next_allocation: self.next_allocation,
+        })
+    }
+
+    /// The names of the sealed extents on disk now.
+    pub(crate) fn sealed_extent_names(&self) -> TestResult<std::collections::BTreeSet<String>> {
+        let name = self
+            .database
+            .file_name()
+            .ok_or_else(|| failure("database name"))?
+            .to_string_lossy()
+            .into_owned();
+        let prefix = format!("{name}.riffjournal.sealed.");
+        let directory = self
+            .database
+            .parent()
+            .ok_or_else(|| failure("database parent"))?;
+        let mut sealed = std::collections::BTreeSet::new();
+        for entry in std::fs::read_dir(directory)? {
+            let file = entry?.file_name().to_string_lossy().into_owned();
+            if file.starts_with(&prefix) {
+                sealed.insert(file);
+            }
+        }
+        Ok(sealed)
     }
 
     /// The active journal extent.
@@ -826,7 +991,7 @@ pub(crate) struct Daemon {
 }
 
 impl Daemon {
-    pub(crate) fn spawn(database: &Database, failpoint: Option<(&str, &str)>) -> TestResult<Self> {
+    pub(crate) fn spawn(database: &Database, environment: &[(&str, &str)]) -> TestResult<Self> {
         let root = &database.root;
         let mut command = Command::new(env!("CARGO_BIN_EXE_riffdbd"));
         if database.configured {
@@ -851,11 +1016,12 @@ impl Daemon {
             .arg(root.join("idempotency.keys"))
             .env_remove(FAILPOINT)
             .env_remove(IN_PLACE_ANCHOR_FAILPOINT)
+            .env_remove(SCHEDULED_CHECKPOINT_TRANSITIONS)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if let Some((variable, point)) = failpoint {
-            command.env(variable, point);
+        for (variable, value) in environment {
+            command.env(variable, value);
         }
         let mut child = command.spawn()?;
         let stdin = child.stdin.take();

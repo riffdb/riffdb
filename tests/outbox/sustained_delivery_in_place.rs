@@ -7,7 +7,18 @@
 //! place. The journal rotates only when its extent is full, so sustained
 //! delivery never seals an extent, never fills a spare, and loses no
 //! acknowledged command.
-// req: STO-032, REC-001, OUT-001
+//!
+//! The consumer variant ADR-0417's Checks name stays lib-level
+//! (`sustained_consumer_delivery_never_rotates_the_journal` in
+//! `riffdb-storage-redb`). An event-consumer transition reaches the store
+//! through the same attributed-write admission as the outbox transition this
+//! test drives, and the drain's choice (materialize under the lease, or yield
+//! to an in-place checkpoint) depends only on that admission and the suffix
+//! it finds, never on which daemon lane called it. A daemon-level consumer
+//! would add a client-paced acknowledgement loop over gRPC and reach no other
+//! storage path. ADR-0418 (WP-1012) journals both transitions and removes
+//! this drain.
+// req: STO-032, REC-001, OUT-001, EFF-002
 #[allow(
     dead_code,
     reason = "each journal daemon test uses part of the shared harness"
@@ -26,7 +37,7 @@ const ALLOCATIONS_PER_ROUND: u64 = 64;
 /// Load rounds: each forces at least one on-demand checkpoint.
 const ROUNDS: usize = 8;
 
-// req: STO-032, REC-001, OUT-001
+// req: STO-032, REC-001, OUT-001, EFF-002
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sustained_outbox_delivery_never_rotates_the_journal() -> TestResult<()> {
     let mut database = Database::with_outbox("in-place-outbox", Profile::Standard)?;

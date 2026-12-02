@@ -2164,6 +2164,30 @@ impl JournalCapacityCharge {
 
 const JOURNAL_CHECKPOINT_START_TRANSITIONS: usize =
     crate::journal::MAX_JOURNAL_SUFFIX_TRANSITIONS / 2;
+
+/// The scheduled checkpoint's suffix-transition trigger (ADR-0263 decision 7).
+/// A `test-fixtures` build may lower it with
+/// `RIFFDB_TEST_SCHEDULED_CHECKPOINT_TRANSITIONS` (1 to the compiled value),
+/// read once per process, so a real-daemon crash test reaches a scheduled
+/// in-place checkpoint before the extent fills. It cannot be raised, and no
+/// other build reads it.
+fn journal_checkpoint_start_transitions() -> usize {
+    #[cfg(feature = "test-fixtures")]
+    {
+        static LOWERED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *LOWERED.get_or_init(|| {
+            std::env::var("RIFFDB_TEST_SCHEDULED_CHECKPOINT_TRANSITIONS")
+                .ok()
+                .and_then(|value| value.parse::<usize>().ok())
+                .filter(|value| (1..=JOURNAL_CHECKPOINT_START_TRANSITIONS).contains(value))
+                .unwrap_or(JOURNAL_CHECKPOINT_START_TRANSITIONS)
+        })
+    }
+    #[cfg(not(feature = "test-fixtures"))]
+    {
+        JOURNAL_CHECKPOINT_START_TRANSITIONS
+    }
+}
 const JOURNAL_CHECKPOINT_START_BYTES: usize = crate::journal::MAX_JOURNAL_SUFFIX_BYTES / 2;
 const JOURNAL_CHECKPOINT_START_OVERLAY_BYTES: usize =
     riffdb_storage_api::MAX_COMPOSITE_OVERLAY_BYTES / 2;
@@ -6633,7 +6657,7 @@ impl SharedRedb {
         };
         if !force
             && !current.reanchor_required
-            && current.suffix_transitions < JOURNAL_CHECKPOINT_START_TRANSITIONS
+            && current.suffix_transitions < journal_checkpoint_start_transitions()
             && current.suffix_bytes < JOURNAL_CHECKPOINT_START_BYTES
             && overlay_bytes < JOURNAL_CHECKPOINT_START_OVERLAY_BYTES
         {

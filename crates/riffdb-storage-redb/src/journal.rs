@@ -8108,7 +8108,10 @@ mod tests {
             .expect("sealed path");
         assert!(read_sealed_extent_with_media(&RealJournalMedia, &sealed, database_id).is_ok());
         assert!(read_sealed_index_with_media(&RealJournalMedia, &sealed, database_id).is_ok());
-        let maximum = SealedExtentFooter::encoded_len(MAX_JOURNAL_SUFFIX_TRANSITIONS)
+        // A sealed extent now holds every frame since its rotation, so the
+        // reader's bound is the per-extent footer entry ceiling (ADR-0417
+        // decision 3), not one checkpoint's suffix.
+        let maximum = SealedExtentFooter::encoded_len(MAX_SEALED_FOOTER_ENTRIES)
             .and_then(|bytes| align_up(bytes, EXTENT_FRAME_ALIGNMENT))
             .expect("bounded footer ceiling");
         let oversized = EXTENT_DATA_OFFSET + maximum + EXTENT_FRAME_ALIGNMENT;

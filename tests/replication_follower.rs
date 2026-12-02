@@ -41,6 +41,9 @@ mod interrupted_restore;
 mod keep_up;
 #[path = "replication_follower/live_promotion.rs"]
 mod live_promotion;
+// A backup taken mid-extent restores and bootstraps a follower (ADR-0417).
+#[path = "replication_follower/mid_extent_backup.rs"]
+mod mid_extent_backup;
 #[path = "replication_follower/oracle.rs"]
 mod oracle;
 #[path = "replication_follower/primary_fence.rs"]

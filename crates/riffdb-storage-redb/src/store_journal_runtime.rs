@@ -19,7 +19,38 @@ pub(super) enum CheckpointStart {
     /// A fullness or reanchor rotation completed its missing spare before
     /// taking the runtime; it rotates on its next attempt. Carries whether
     /// the rotation was forced by a test fixture.
-    SpareCompleted(bool),
+    SpareCompleted(FixtureRotation),
+}
+
+/// A test-fixtures checkpoint request that rotates whatever the fullness,
+/// carried from the attempt that consumed it to the retry. Outside
+/// `test-fixtures` builds it has no field and reads false, so no production
+/// path can rotate an extent that is neither full nor reanchoring
+/// (ADR-0417 decision 1).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct FixtureRotation {
+    #[cfg(feature = "test-fixtures")]
+    requested: bool,
+}
+
+impl FixtureRotation {
+    /// Whether a test fixture forced this rotation; always false outside
+    /// `test-fixtures` builds.
+    pub(super) const fn requested(self) -> bool {
+        #[cfg(feature = "test-fixtures")]
+        {
+            self.requested
+        }
+        #[cfg(not(feature = "test-fixtures"))]
+        {
+            false
+        }
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    const fn from_request(requested: bool) -> Self {
+        Self { requested }
+    }
 }
 
 /// Whether an asynchronous checkpoint start may rotate the active extent.
@@ -360,7 +391,7 @@ impl SharedRedb {
                 false
             } else {
                 runtime.reanchor_required
-                    || runtime.suffix_transitions >= JOURNAL_CHECKPOINT_START_TRANSITIONS
+                    || runtime.suffix_transitions >= journal_checkpoint_start_transitions()
                     || runtime.suffix_bytes >= JOURNAL_CHECKPOINT_START_BYTES
                     || runtime.suffix_physical_bytes >= start_physical_bytes
                     || (runtime.suffix_transitions != 0
@@ -429,7 +460,7 @@ impl SharedRedb {
         direct_write: bool,
         rule: RotationRule,
     ) -> Result<CheckpointStart, StorageError> {
-        match self.start_async_checkpoint_once(direct_write, rule, false)? {
+        match self.start_async_checkpoint_once(direct_write, rule, FixtureRotation::default())? {
             // The rotation completed its missing spare before taking the
             // runtime; it now finds it published.
             CheckpointStart::SpareCompleted(forced) => {
@@ -491,14 +522,15 @@ impl SharedRedb {
         Err(storage_error(StorageErrorKind::Unavailable))
     }
 
-    /// One attempt to start a checkpoint. `forced` carries a test-fixtures
+    /// One attempt to start a checkpoint. `fixture` carries a test-fixtures
     /// checkpoint request that an earlier attempt consumed.
     fn start_async_checkpoint_once(
         self: &Arc<Self>,
         direct_write: bool,
         rule: RotationRule,
-        forced: bool,
+        fixture: FixtureRotation,
     ) -> Result<CheckpointStart, StorageError> {
+        let forced = fixture.requested();
         if self.mutation_gate.source_publication_requested()? {
             // The ordinary writer owns this lease. Complete only its existing
             // submitted FIFO prefix, retaining results for original owners.
@@ -542,7 +574,7 @@ impl SharedRedb {
         } else {
             self.published_overlay_charged_bytes()?
         };
-        let scheduled = runtime.suffix_transitions >= JOURNAL_CHECKPOINT_START_TRANSITIONS
+        let scheduled = runtime.suffix_transitions >= journal_checkpoint_start_transitions()
             || runtime.suffix_bytes >= JOURNAL_CHECKPOINT_START_BYTES
             || overlay_bytes >= JOURNAL_CHECKPOINT_START_OVERLAY_BYTES;
         let full = runtime.suffix_physical_bytes >= rotation_threshold;
@@ -575,7 +607,7 @@ impl SharedRedb {
             return Ok(CheckpointStart::Unchanged);
         }
         let checkpoint_triggers = [
-            runtime.suffix_transitions >= JOURNAL_CHECKPOINT_START_TRANSITIONS,
+            runtime.suffix_transitions >= journal_checkpoint_start_transitions(),
             runtime.suffix_bytes >= JOURNAL_CHECKPOINT_START_BYTES
                 || overlay_bytes >= JOURNAL_CHECKPOINT_START_OVERLAY_BYTES,
             full,
@@ -596,7 +628,9 @@ impl SharedRedb {
                 drop(runtime_guard);
                 drop(checkpoint_guard);
                 self.complete_spare_for_rotation(&spare_header, trigger)?;
-                return Ok(CheckpointStart::SpareCompleted(forced));
+                #[cfg(feature = "test-fixtures")]
+                let fixture = FixtureRotation::from_request(forced);
+                return Ok(CheckpointStart::SpareCompleted(fixture));
             }
         } else if runtime.suffix_transitions == 0 {
             return Ok(CheckpointStart::Unchanged);

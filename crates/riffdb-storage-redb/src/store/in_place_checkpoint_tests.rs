@@ -159,6 +159,11 @@ fn a_store_without_v3_recovery_roots_fences_an_in_place_checkpoint() {
     assert!(ports.shared.journal_checkpoint.lock().unwrap().is_none());
 }
 
+/// The consumer variant of the real-daemon
+/// `sustained_outbox_delivery_never_rotates_the_journal`, at the storage
+/// boundary: the consumer transition takes the same attributed-write
+/// admission and drain as the outbox one, so a daemon would add only a
+/// client-paced acknowledgement loop.
 // req: STO-032, REC-001, REC-002
 #[test]
 fn sustained_consumer_delivery_never_rotates_the_journal() {
