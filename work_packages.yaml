@@ -43760,7 +43760,26 @@ work_packages:
       failing current_view, GREEN 3/3). The reclamation quorum test runs on production
       defaults with the compact extent profile and observes each acknowledgement as the
       in-memory point - 1,098 writes over 86 s, 10 reclamations, 0 acknowledged late
-      (slowest 216 ms), 0 hold receipts.
+      (slowest 216 ms), 0 hold receipts. Adversarial review fixes (2026-12-02) - a graph's
+      close also takes every bootstrap job permit, so a bootstrap step whose stream the
+      transport dropped, or an acknowledgement custodian whose waiter ended, holds no
+      artifact inventory across the swap
+      (a_primary_whose_bootstrap_step_runs_across_the_swap_opens_the_successor_and_keeps_serving
+      RED with three parked writers StorageUnavailable and the daemon gone, GREEN after); an
+      expired 5 s close bound now logs a warning; a failed carried-advance rebase leaves the
+      walk qualified for no epoch and the follower acknowledgement's admission retires it
+      (a_failed_rebase_leaves_the_walk_qualified_for_no_epoch_and_the_owner_retires_it RED,
+      GREEN after; unit, no public boundary reaches the error); a direct write records its
+      carried advances right after the engine commit (no public boundary reaches the
+      post-commit failure); a Standard offer runs as a bounded read off the async worker (a
+      scheduling property, no observable RED). New tests - a stuck follower whose in-memory
+      point falls past its budget is degraded by health and recorded degraded_at by the
+      maintenance step
+      (a_stuck_follower_past_its_budget_is_degraded_by_health_and_registration_maintenance);
+      the caught-up health test always asserts Healthy at a fully caught-up observation; the
+      caught-up maintenance test asserts degraded_at is None from the registration row; and
+      a separate epoch move between the carrying commit and the owner's rebase revokes
+      (an_epoch_move_between_the_carrying_commit_and_the_rebase_revokes_the_validation).
     decisions_taken:
     - The carried advance's footprint is its own - the commit moves the epoch once, and the
       move is recorded for the owner's rebase only when the commit's other mutations alone
@@ -43775,8 +43794,13 @@ work_packages:
       persisted hold. The registration maintenance step and its worker use the same judged
       hold, from points the server binds to the store when it composes the source.
     - The graph's close takes every permit of the source's stream capacity, which every
-      stream, detached acknowledgement and bounded read holds until it dropped the jobs, so
-      no task holds the artifact inventory when a cutover opens the successor.
+      stream, detached acknowledgement and bounded read holds until it dropped the jobs, and
+      then every permit of the source's job capacity, which every bootstrap step and
+      acknowledgement custodian holds inside its blocking job, closing both, so no task
+      holds the artifact inventory when a cutover opens the successor.
+    - A failed carried-advance rebase leaves the walk qualified for no epoch rather than
+      restoring its bound epoch, since its evidence may be partly rebound; every caller then
+      retires it.
     - A switchover handoff point cannot be counted without its hash - an attached hold comes
       only from exact-checked acknowledgements or bootstrap attach, and a demoted primary's
       re-attach runs open_exact's hash check before any count.
@@ -43789,9 +43813,16 @@ work_packages:
       Standard local-acknowledgement cutover tests fail in about half their runs - three
       attempts defer on the 250 ms budget, and the fourth, under the 3 s ceiling, released
       its parked writers 5 to 6.5 s after its proposal opened, so they are answered
-      StorageUnavailable; they failed so at 929b1c717 and 974036f75 too. Whether the
-      driver should defer rather than swap past the ceiling is an ADR-0380 question. A daemon-level count of background checkpoints during the release test is not
-      observable - the shutdown census line is consumed by the test kit without its content.
+      StorageUnavailable; they failed so at 929b1c717 and 974036f75 too. That linger and
+      first-proposal flake under heavy load is the ADR-0380 cutover deadline problem; the maintainer
+      accepted ADR-0380 Amendment 3 on 2026-12-02 (an attempt that cannot swap within the
+      hold withdraws, and parked writes wait out a committed swap), implemented by WP-1013,
+      and it is not worked around here. After a crash restart health briefly judges a
+      follower from its persisted hold, which may trail the point it last acknowledged, until
+      it re-acknowledges under the new process; a follower can read as lagging, or degraded
+      past a small budget, for that window. A daemon-level count of background checkpoints
+      during the release test is not observable - the shutdown census line is consumed by the
+      test kit without its content.
 - id: WP-1010
   name: In-place journal checkpoints, fullness-only rotation, and lazy paced spare preparation
   tier: guarantee
