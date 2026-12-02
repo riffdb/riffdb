@@ -39,7 +39,12 @@ impl ReplicationRegistrationMaintenancePort for RedbOperationalPorts {
         }
         let barrier = Barrier::acquire(Arc::clone(&self.shared))?;
         let history = barrier.observation().history;
-        let selected = select(&barrier.root, history)?;
+        // Budget exhaustion is judged as health judges it (`ADR-0413`
+        // Amendment 1 decision 5): a lazily persisted hold trailing past its
+        // budget records no degradation for a follower whose in-memory point
+        // is within it.
+        let acknowledged = self.shared.hold_advance_offers.counted();
+        let selected = select(&barrier.root, history, &acknowledged)?;
         let Some((prior, expires)) = selected else {
             return Ok(ResultV1::Idle);
         };
@@ -120,7 +125,10 @@ impl ReplicationRegistrationMaintenancePort for RedbOperationalPorts {
 fn select(
     root: &crate::checkpoint_root::CheckpointRoot,
     history: History,
+    acknowledged: &[crate::changelog_v3_cursor::progress::CountedAcknowledgementV3],
 ) -> Result<Option<(Policy, bool)>, StorageError> {
+    use crate::changelog_v3_cursor::progress::{Counting, budget_judged_hold};
+    let counting = Counting::InMemoryElsePersisted(acknowledged);
     let holds = root.open_table(SOURCE_HOLDS).map_err(table_error)?;
     if holds.len().map_err(precommit_storage_error)? > MAX_REPLICATION_SOURCE_HOLDS_V1 {
         return Err(storage_error(StorageErrorKind::LimitExceeded));
@@ -136,9 +144,15 @@ fn select(
         if policy.phase() == Phase::Retired {
             continue;
         }
+        let hold = policy.hold();
+        let memory = (hold.kind()
+            == riffdb_storage_api::ReplicationSourceHoldKindV1::FollowerAcknowledgement
+            && policy.phase() == Phase::Attached)
+            .then(|| counting.counted(hold.id(), history))
+            .flatten();
         let exhausted = policy
             .budget()
-            .observe(policy.hold(), history)
+            .observe(budget_judged_hold(counting, hold, memory, history), history)
             .map_err(value_error)?
             .is_exhausted();
         let expired = policy

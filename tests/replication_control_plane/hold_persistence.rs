@@ -206,6 +206,53 @@ async fn a_caught_up_follower_is_never_degraded_by_its_lazily_persisted_hold() {
     stop(&mut primary);
 }
 
+/// Amendment 1 decision 5 with Amendment 2, for the registration
+/// maintenance worker: it judges a follower's budget from the point the
+/// follower acknowledged to this process, as health does. Writes far past a
+/// budget of two sequences, each released by the follower's
+/// acknowledgement, leave the persisted hold trailing past its budget until
+/// a carrying commit, while the follower stays caught up. Over an
+/// observation window of several maintenance passes (one a second) the
+/// worker records no degradation for it: the source commits no hold receipt,
+/// which that record would append, moving the qualification epoch.
+// req: REP-006
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn registration_maintenance_records_no_degradation_for_a_caught_up_follower() {
+    /// Several passes of the maintenance worker, which observes once a
+    /// second; an observation window for a property that must not occur,
+    /// not a synchronization.
+    const WINDOW: Duration = Duration::from_secs(4);
+    let (fixture, _admin, application) = quorum_of_one_with_budget(0x54, 2).await;
+    let deadline = Instant::now() + GROUP_TIMEOUT;
+    let mut primary = fixture.start("primary", None);
+    let mut follower = fixture.start("follower", Some("follower"));
+    await_quorum_acknowledged_write(&fixture, &application, deadline).await;
+    stop(&mut follower);
+    stop(&mut primary);
+    let (_, before) = persisted_hold(&fixture);
+
+    let mut primary = fixture.start("primary", None);
+    let mut follower = fixture.start("follower", Some("follower"));
+    let window = Instant::now();
+    let mut probe = 0x60_u8;
+    while window.elapsed() < WINDOW || probe < 0x6c {
+        await_quorum_acknowledged_probe(&fixture, &application, probe, deadline).await;
+        probe = probe.checked_add(1).expect("bounded probes");
+    }
+    stop(&mut follower);
+    stop(&mut primary);
+
+    let attributions = attributions_after(&fixture, before);
+    assert!(
+        !attributions.is_empty(),
+        "the retained history after the released writes"
+    );
+    assert!(
+        !attributions.contains(&riffdb_storage_api::ChangelogAttributionV3::ReplicationSourceHold),
+        "a caught-up follower is recorded degraded by no maintenance step: {attributions:?}"
+    );
+}
+
 /// Amendment 1 decisions 1, 2 and 4: after a primary restart the persisted
 /// hold is retention only. With the follower down, a write is not released
 /// on the hold the earlier process persisted, and the history at and above

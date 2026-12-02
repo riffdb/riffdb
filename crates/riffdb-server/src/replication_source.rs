@@ -168,6 +168,14 @@ impl AcknowledgedPoints {
     }
 }
 
+/// The store's registration maintenance step judges a follower's budget
+/// from these points, as health does (`ADR-0413` Amendment 1 decision 5).
+impl riffdb_storage_redb::CountedAcknowledgementSource for AcknowledgedPoints {
+    fn counted(&self) -> Vec<(HoldId, ChangelogLineageV3, ChangelogHistoryPointV3)> {
+        AcknowledgedPoints::counted(self)
+    }
+}
+
 /// Test-only evidence for `ADR-0413` Amendment 1 decision 1: with
 /// `RIFFDB_TEST_ACKNOWLEDGED_POINTS=<file>`, each change of a counted point
 /// replaces that file with one `<hold hex>\t<sequence>` line per counted

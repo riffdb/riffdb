@@ -62,11 +62,31 @@ struct Rebase {
     moved: Option<(u64, std::sync::Arc<[HoldAdvanceOutcome]>)>,
 }
 
+/// The points a primary process's replication source counted in memory for
+/// its follower holds (`ADR-0413` Amendment 1 decisions 1 and 2): each hold,
+/// the source lineage it was received under, and the point. Health, the
+/// registration maintenance step included, judges a follower from these
+/// (Amendment 1 decision 5); retention never reads them (decision 4).
+pub trait CountedAcknowledgementSource: Send + Sync {
+    /// Every counted point, at most one per hold.
+    fn counted(
+        &self,
+    ) -> Vec<(
+        HoldId,
+        riffdb_storage_api::ChangelogLineageV3,
+        riffdb_storage_api::ChangelogHistoryPointV3,
+    )>;
+}
+
 /// The offer slots, one per hold, at most the source's hold limit.
 #[derive(Default)]
 pub(crate) struct HoldAdvanceOffers {
     slots: Mutex<std::collections::BTreeMap<HoldId, Slot>>,
     rebase: Mutex<Rebase>,
+    /// The in-memory points of the replication source composed over this
+    /// store most recently; none before, when every follower is judged from
+    /// its persisted hold.
+    counted: Mutex<Option<std::sync::Arc<dyn CountedAcknowledgementSource>>>,
     /// Makes the next carrying commit also write another `RetainedHistory`
     /// row, as a drained frame that is not an append would.
     #[cfg(test)]
@@ -229,6 +249,31 @@ impl HoldAdvanceOffers {
             self.carried.load(Ordering::Acquire),
             self.advances.load(Ordering::Acquire),
         )
+    }
+
+    /// Binds the in-memory points of the replication source composed over
+    /// this store, replacing an earlier composition's.
+    pub(crate) fn bind_counted(&self, source: std::sync::Arc<dyn CountedAcknowledgementSource>) {
+        *self
+            .counted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(source);
+    }
+
+    /// The in-memory points counted now; empty before a source is bound.
+    pub(crate) fn counted(
+        &self,
+    ) -> Vec<(
+        HoldId,
+        riffdb_storage_api::ChangelogLineageV3,
+        riffdb_storage_api::ChangelogHistoryPointV3,
+    )> {
+        let source = self
+            .counted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        source.map(|source| source.counted()).unwrap_or_default()
     }
 }
 

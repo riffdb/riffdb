@@ -525,6 +525,7 @@ pub use startup::{
     RedbBackgroundScrubSession, RedbCompletionAuthority, RedbHistoricalEvidenceEnd,
     RedbOfflineIntegrityScrub, RedbStructuralEvidenceEnd, RedbStructuralEvidenceSession,
 };
+pub use store::changelog_source_control::hold_advance::CountedAcknowledgementSource;
 #[cfg(any(test, feature = "test-fixtures"))]
 #[doc(hidden)]
 pub use store::fixture_store_instance_id;

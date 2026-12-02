@@ -62,8 +62,13 @@ pub(crate) struct RunningRegistrationMaintenance {
     hold: Arc<crate::writer_hold::WriterHold>,
 }
 impl RunningRegistrationMaintenance {
+    /// `counting` is the store's shared read handle once its replication
+    /// source counts acknowledgements in memory: the worker's hint then
+    /// judges each follower's budget as health does (`ADR-0413` Amendment 1
+    /// decision 5).
     pub(crate) fn start(
         publications: Option<ReplicationPublishedSnapshots>,
+        counting: Option<riffdb_storage_redb::RedbSharedPorts>,
         executor: ControlPlaneExecutor,
     ) -> Self {
         let cancellation = Arc::new(Cancellation::new());
@@ -77,7 +82,7 @@ impl RunningRegistrationMaintenance {
                 .stack_size(crate::PRODUCTION_THREAD_STACK_BYTES)
                 .spawn(move || {
                     let result = runtime.block_on(pump(
-                        || observe(&mut publications),
+                        || observe(&mut publications, counting.as_ref()),
                         || async {
                             // A held worker submits nothing; the turn spans
                             // the submission and its completion.
@@ -162,10 +167,23 @@ impl Drop for RunningRegistrationMaintenance {
     }
 }
 
-fn observe(publications: &mut ReplicationPublishedSnapshots) -> Result<bool, ()> {
+fn observe(
+    publications: &mut ReplicationPublishedSnapshots,
+    counting: Option<&riffdb_storage_redb::RedbSharedPorts>,
+) -> Result<bool, ()> {
     let Some(pin) = publications.latest().map_err(|_| ())? else {
         return Ok(false);
     };
+    if let Some(shared) = counting {
+        drop(pin);
+        // A follower that acknowledged to this process is judged from its
+        // in-memory point, so a lazily persisted hold trailing past its
+        // budget submits no step for a caught-up follower. Still a hint:
+        // the step revalidates under its barrier.
+        return shared
+            .observe_registration_maintenance_pending_v3()
+            .map_err(|_| ());
+    }
     let progress = pin.replication_source_progress_v3().map_err(|_| ())?;
     // The pin and watch guard are gone before coordinator capacity is reserved.
     // This hint is not authority: the coordinator revalidates under its barrier.

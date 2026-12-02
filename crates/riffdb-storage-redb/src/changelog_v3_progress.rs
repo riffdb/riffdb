@@ -54,10 +54,37 @@ pub(crate) enum Counting<'a> {
     InMemoryElsePersisted(&'a [CountedAcknowledgementV3]),
 }
 
+/// The hold a follower's budget is judged against. Health judges the budget
+/// from the follower's in-memory point `memory` once it acknowledged to this
+/// process past its persisted hold (`ADR-0413` Amendment 1 decision 5), so a
+/// hold persisted lazily (decisions 3 and 4, Amendment 2) never degrades a
+/// caught-up follower; otherwise, and for every other counting, the
+/// persisted `hold`. Retention keeps the persisted hold.
+pub(crate) fn budget_judged_hold(
+    counting: Counting<'_>,
+    hold: riffdb_storage_api::ReplicationSourceHoldV1,
+    memory: Option<ChangelogHistoryPointV3>,
+    history: riffdb_storage_api::ChangelogHistoryStateV3,
+) -> riffdb_storage_api::ReplicationSourceHoldV1 {
+    match (counting, memory) {
+        (Counting::InMemoryElsePersisted(_), Some(point))
+            if point.sequence() > hold.fence().sequence() =>
+        {
+            riffdb_storage_api::ReplicationSourceHoldV1::new(
+                hold.id(),
+                hold.kind(),
+                history.lineage(),
+                point,
+            )
+        }
+        _ => hold,
+    }
+}
+
 impl Counting<'_> {
     /// The in-memory point of `hold` that counts on `history`: received
     /// under exactly its lineage and epoch, and on its retained range.
-    fn counted(
+    pub(crate) fn counted(
         self,
         hold: riffdb_storage_api::ReplicationSourceHoldIdV1,
         history: riffdb_storage_api::ChangelogHistoryStateV3,
@@ -170,27 +197,9 @@ pub(crate) fn observe_counting(
             if policy.phase() == riffdb_storage_api::FollowerRegistrationPhaseV1::Retired {
                 continue;
             }
-            // Health judges the budget from the follower's in-memory point
-            // once it acknowledged to this process (`ADR-0413` Amendment 1
-            // decision 5), so a hold persisted lazily (decisions 3 and 4,
-            // Amendment 2) never degrades a caught-up follower. Retention
-            // and the durable degradation record keep the persisted hold.
-            let judged = match (counting, memory) {
-                (Counting::InMemoryElsePersisted(_), Some(point))
-                    if point.sequence() > hold.fence().sequence() =>
-                {
-                    riffdb_storage_api::ReplicationSourceHoldV1::new(
-                        hold.id(),
-                        hold.kind(),
-                        history.lineage(),
-                        point,
-                    )
-                }
-                _ => hold,
-            };
             let exhausted = policy
                 .budget()
-                .observe(judged, history)
+                .observe(budget_judged_hold(counting, hold, memory, history), history)
                 .map_err(value_error)?
                 .is_exhausted();
             let expired = policy

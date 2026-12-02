@@ -418,6 +418,36 @@ impl RedbSharedPorts {
         )
     }
 
+    /// Binds the points this store's replication source counts in memory
+    /// (`ADR-0413` Amendment 1 decisions 1 and 2), so the registration
+    /// maintenance step judges a follower's budget as health does (decision
+    /// 5). A later composition over the same store replaces the binding;
+    /// before any, every follower is judged from its persisted hold.
+    pub fn bind_counted_acknowledgements(
+        &self,
+        source: Arc<dyn crate::CountedAcknowledgementSource>,
+    ) {
+        self.0.hold_advance_offers.bind_counted(source);
+    }
+
+    /// Whether a registration maintenance step is pending, judged as health
+    /// is (`ADR-0413` Amendment 1 decision 5): from each follower's bound
+    /// in-memory point once it has acknowledged to this process, its
+    /// persisted hold before that. A hint only; the step revalidates under
+    /// its own barrier.
+    pub fn observe_registration_maintenance_pending_v3(
+        &self,
+    ) -> Result<bool, riffdb_storage_api::ChangelogCursorErrorV3> {
+        let acknowledged = self.0.hold_advance_offers.counted();
+        let access = self.operational().begin_composite_read()?;
+        crate::changelog_v3_cursor::progress::observe_counting(
+            &access,
+            None,
+            crate::changelog_v3_cursor::progress::Counting::InMemoryElsePersisted(&acknowledged),
+        )
+        .map(|progress| progress.registration_maintenance_pending())
+    }
+
     /// Observes whether the target follower is registered and how many other
     /// registered followers of `voters` remain, in a single composite read for
     /// retirement gating (`D-09`).

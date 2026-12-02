@@ -856,6 +856,13 @@ impl ProductionGraphBuilder {
         if let (Some(quorum), Some(points)) = (&cutover_quorum, &acknowledged_points) {
             quorum.bind_acknowledged_points(Arc::clone(points));
         }
+        // The registration maintenance step judges budgets from the same
+        // points health does (`ADR-0413` Amendment 1 decision 5).
+        let registration_counting = acknowledged_points.as_ref().map(|points| {
+            let shared = storage.shared_read_ports();
+            shared.bind_counted_acknowledgements(Arc::clone(points) as _);
+            shared
+        });
         // `ADR-0380` decisions 5 and 8: a proposal freezes the hold rows of
         // every acknowledgement mode, not only a quorum primary's.
         let hold_rows = replication_source
@@ -1367,6 +1374,7 @@ impl ProductionGraphBuilder {
         let mut registration_worker =
             crate::replication_registration_worker::RunningRegistrationMaintenance::start(
                 registration_publications,
+                registration_counting,
                 coordinator.control_plane_executor(),
             );
         // ADR-0182 Decision 3: after readiness the server starts one
