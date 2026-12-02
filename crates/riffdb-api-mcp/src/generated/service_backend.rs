@@ -178,9 +178,14 @@ impl HostedServiceMcpBackend {
                 Result::<_, RequestIdSourceError>::Ok,
             )
             .map_err(|_| McpBackendError::InvalidResponse)?;
-        let deadline = Instant::now()
+        let own_deadline = Instant::now()
             .checked_add(HOSTED_SERVICE_CALL_TIMEOUT)
             .ok_or(McpBackendError::InvalidResponse)?;
+        // The HTTP request's deadline from its arrival bounds every service
+        // call it makes, a wait for a cutover swap included.
+        let deadline = invocation
+            .arrival_deadline
+            .map_or(own_deadline, |arrival| arrival.min(own_deadline));
         let (control, cancellation) = RequestControl::new(deadline);
         if invocation
             .cancellation
@@ -2304,6 +2309,7 @@ pub struct HostedServiceInvocation {
     initial_request_id: Mutex<Option<McpRequestId>>,
     cancellation: Option<McpCancellationSignal>,
     span_parent: Option<riffdb_service::RequestSpanParent>,
+    arrival_deadline: Option<Instant>,
 }
 
 impl HostedServiceInvocation {
@@ -2317,6 +2323,7 @@ impl HostedServiceInvocation {
             initial_request_id: Mutex::new(None),
             cancellation: None,
             span_parent: None,
+            arrival_deadline: None,
         }
     }
 }
@@ -2376,6 +2383,10 @@ impl McpBackend for HostedServiceMcpBackend {
             initial_request_id: Mutex::new(Some(request.request_id())),
             cancellation: request.cancellation().cloned(),
             span_parent: parts.extensions.get::<riffdb_service::RequestSpanParent>().cloned(),
+            arrival_deadline: parts
+                .extensions
+                .get::<super::hosted_http::HostedRequestDeadline>()
+                .map(super::hosted_http::HostedRequestDeadline::instant),
         })
     }
 
