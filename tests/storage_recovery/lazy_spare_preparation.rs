@@ -1,10 +1,13 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 #![forbid(unsafe_code)]
 
-//! Real-daemon proof of ADR-0317 Amendment 1: a journal spare extent is
-//! prepared only once the active extent's checkpoint progress reaches a
+//! Real-daemon proof of ADR-0317 Amendments 1 and 2: a journal spare extent
+//! is prepared only once the active extent's checkpoint progress reaches a
 //! quarter, is paced to be ready before the rotation that consumes it, and a
-//! crash anywhere in a paced preparation loses no acknowledged command.
+//! crash anywhere in a paced preparation loses no acknowledged command. An
+//! on-demand rotation never fills a spare under the writer lease, a failed
+//! fill refuses one admission instead of fencing the store, and preparation
+//! never waits for an in-flight checkpoint to read progress.
 // req: STO-032, REC-001, PERF-008
 
 use std::collections::BTreeMap;
@@ -26,11 +29,13 @@ use riffdb_auth::bootstrap_secret::{
     BootstrapCredential as RetainedBootstrapCredential, SystemEntropy,
     generate_bootstrap_credential, load_bootstrap_credential_file,
 };
-use riffdb_client_rust::generated::legal_spend::{Amount, CONTRACT_LINEAGE, CreateBudget};
+use riffdb_client_rust::generated::legal_spend::{
+    AllocateBudget, Amount, CONTRACT_LINEAGE, CreateBudget,
+};
 use riffdb_client_rust::{
-    AttemptBudget, BearerCredential, BootstrapCallMetadata,
-    BootstrapCredential as TransportBootstrapCredential, CallMetadata, RiffDbClient,
-    generate_request_id,
+    ApplicationErrorCode, AttemptBudget, BearerCredential, BootstrapCallMetadata,
+    BootstrapCredential as TransportBootstrapCredential, CallMetadata, ClientError,
+    GeneratedExecutionError, PublicErrorKind, RiffDbClient, generate_request_id,
 };
 use riffdb_proto::v1;
 use tokio::time::timeout;
@@ -42,6 +47,7 @@ const READY_PREFIX: &str = "riffdbd-ready-v1\t";
 const SPARE_CENSUS_PREFIX: &str = "riffdb-journal-spare-census-v1\t";
 const CHECKPOINT_CENSUS_PREFIX: &str = "riffdb-writer-checkpoint-census-v1\t";
 const FAILPOINT: &str = "RIFFDB_TEST_SPARE_PREPARATION_FAILPOINT";
+const SOURCE_DRAIN_LAG: &str = "RIFFDB_TEST_SOURCE_DRAIN_LAG";
 const MAX_RETAINED_LINES: usize = 4_096;
 const PROCESS_START_TIMEOUT: Duration = Duration::from_secs(120);
 const PROCESS_STOP_TIMEOUT: Duration = Duration::from_secs(120);
@@ -61,6 +67,15 @@ const ROUND_COMMANDS: u64 = 64;
 const MAX_LOAD_COMMANDS: u64 = 60_000;
 /// A quarter of checkpoint progress, in the census's millionths.
 const QUARTER_PROGRESS: u64 = 250_000;
+/// Compact extent file: 8 MiB of data behind the 8 KiB dual-slot header.
+const COMPACT_EXTENT_FILE_BYTES: u64 = 8 * 1024 * 1024 + 8 * 1024;
+/// Compact extents, so rotations come quickly.
+const COMPACT_CONFIGURATION: &str = "[maintenance.limits]\nextent_profile = \"compact\"\n";
+/// Delivery of emitted events to the daemon's durable local outbox spool, so
+/// outbox transitions drain the journal suffix on demand.
+const OUTBOX_CONFIGURATION: &str = "[maintenance.outbox]\nkind = \"durable_local\"\n";
+/// Commands per load round while an outbox drains beside the writers.
+const OUTBOX_ROUND_COMMANDS: u64 = 256;
 
 type TestResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -75,30 +90,51 @@ struct Database {
     _scratch: riffdb_testkit::scratch::ScratchDir,
     root: PathBuf,
     database: PathBuf,
-    profile: Profile,
+    configured: bool,
+    /// The outbox drains only a suffix past the 256-transition source bound,
+    /// as an outbox behind its ordered writers does.
+    lagging_outbox: bool,
     token: Option<String>,
     next_command: u64,
+    next_allocation: u64,
 }
 
 impl Database {
     fn new(label: &str, profile: Profile) -> TestResult<Self> {
+        Self::configured(label, profile, false)
+    }
+
+    /// A compact database whose emitted events are delivered to the durable
+    /// local outbox spool.
+    fn with_outbox(label: &str) -> TestResult<Self> {
+        Self::configured(label, Profile::Compact, true)
+    }
+
+    fn configured(label: &str, profile: Profile, outbox: bool) -> TestResult<Self> {
         let scratch = riffdb_testkit::scratch::ScratchDir::new(label)?;
         let root = scratch.path().to_path_buf();
         write_protected_file(&root.join("capability.keys"), CAPABILITY_KEY_DOCUMENT)?;
         write_protected_file(&root.join("idempotency.keys"), IDEMPOTENCY_KEY_DOCUMENT)?;
+        let mut configuration = String::new();
         if profile == Profile::Compact {
-            write_protected_file(
-                &root.join("riffdbd.toml"),
-                b"[maintenance.limits]\nextent_profile = \"compact\"\n",
-            )?;
+            configuration.push_str(COMPACT_CONFIGURATION);
+        }
+        if outbox {
+            configuration.push_str(OUTBOX_CONFIGURATION);
+        }
+        let configured = !configuration.is_empty();
+        if configured {
+            write_protected_file(&root.join("riffdbd.toml"), configuration.as_bytes())?;
         }
         Ok(Self {
             _scratch: scratch,
             database: root.join("riffdb.redb"),
             root,
-            profile,
+            configured,
+            lagging_outbox: outbox,
             token: None,
             next_command: 0,
+            next_allocation: 0,
         })
     }
 
@@ -118,6 +154,17 @@ impl Database {
 
     fn scratch_spare(&self) -> PathBuf {
         self.sibling(".riffjournal.next.prep")
+    }
+
+    /// The extent an in-flight checkpoint covers, until it installs.
+    fn checkpoint_extent(&self) -> PathBuf {
+        self.sibling(".riffjournal.checkpoint")
+    }
+
+    /// Creating this file releases the checkpoint that the
+    /// `hold_first_checkpoint` test-fixtures hook holds.
+    fn checkpoint_release(&self) -> PathBuf {
+        self.sibling(".test-release-checkpoint")
     }
 
     /// Sealed extents: one per completed rotation.
@@ -144,6 +191,32 @@ impl Database {
                 "{moment}: a spare ({}) or scratch spare ({}) exists",
                 self.spare().exists(),
                 self.scratch_spare().exists()
+            )));
+        }
+        Ok(())
+    }
+
+    /// The extent files a kill at `point` leaves behind: before publication
+    /// only the scratch name exists, partially filled until the header point
+    /// and wholly filled at it; after the publishing rename only the spare.
+    fn assert_killed_at(&self, point: &str) -> TestResult<()> {
+        let scratch = file_length(&self.scratch_spare())?;
+        let spare = file_length(&self.spare())?;
+        let expected = match point {
+            "abort_in_pause" | "abort_between_chunks" => {
+                spare.is_none()
+                    && scratch
+                        .is_some_and(|length| length > 0 && length < COMPACT_EXTENT_FILE_BYTES)
+            }
+            "abort_before_header" => spare.is_none() && scratch == Some(COMPACT_EXTENT_FILE_BYTES),
+            "abort_before_publication_sync" => {
+                scratch.is_none() && spare == Some(COMPACT_EXTENT_FILE_BYTES)
+            }
+            _ => return Err(failure(format!("unknown kill point {point}"))),
+        };
+        if !expected {
+            return Err(failure(format!(
+                "the kill left scratch {scratch:?} and spare {spare:?} bytes"
             )));
         }
         Ok(())
@@ -211,64 +284,122 @@ impl Database {
         count: u64,
         tolerate_failure: bool,
     ) -> TestResult<Vec<Acknowledged>> {
-        let metadata = self.authenticated()?;
         let first = self.next_command;
         self.next_command += count;
+        let mode = if tolerate_failure {
+            Refusals::EndWriter
+        } else {
+            Refusals::Fail
+        };
+        Ok(self
+            .submit(address, Workload::Create, first, count, mode)
+            .await?
+            .acknowledged)
+    }
+
+    /// Allocates from the [`WRITERS`] budgets created first, one budget per
+    /// writer so no two writers conflict. Each allocation emits an event the
+    /// outbox delivers.
+    async fn allocate(&mut self, address: SocketAddr, count: u64) -> TestResult<Vec<Acknowledged>> {
+        let first = self.next_allocation;
+        self.next_allocation += count;
+        Ok(self
+            .submit(address, Workload::Allocate, first, count, Refusals::Fail)
+            .await?
+            .acknowledged)
+    }
+
+    /// Writes `count` new budgets, retrying each refused command with its
+    /// own idempotency key until it commits, and returns every refusal seen.
+    async fn write_retrying_refusals(
+        &mut self,
+        address: SocketAddr,
+        count: u64,
+    ) -> TestResult<Submitted> {
+        let first = self.next_command;
+        self.next_command += count;
+        self.submit(address, Workload::Create, first, count, Refusals::Retry)
+            .await
+    }
+
+    async fn submit(
+        &self,
+        address: SocketAddr,
+        workload: Workload,
+        first: u64,
+        count: u64,
+        refusals: Refusals,
+    ) -> TestResult<Submitted> {
+        let metadata = self.authenticated()?;
         let mut tasks = Vec::with_capacity(WRITERS);
         for writer in 0..WRITERS {
             let metadata = metadata.clone();
             tasks.push(tokio::spawn(async move {
-                let mut acknowledged = Vec::new();
+                let mut submitted = Submitted::default();
                 let mut client = match connect(address).await {
                     Ok(client) => client,
-                    Err(_) if tolerate_failure => return Ok(acknowledged),
+                    Err(_) if refusals == Refusals::EndWriter => return Ok(submitted),
                     Err(error) => return Err(error),
                 };
                 let mut index = first + u64::try_from(writer).unwrap_or(0);
                 while index < first + count {
-                    let command = budget(index);
                     match timeout(
                         RPC_TIMEOUT,
-                        client.execute_generated(&command, one_attempt(), &metadata),
+                        execute(&mut client, workload, index, one_attempt(), &metadata),
                     )
                     .await
                     {
-                        Ok(Ok(execution)) => {
-                            let response = execution.response();
-                            if response.status
+                        Ok(Ok((status, commit_sequence))) => {
+                            if status
                                 != v1::execute_command_response::CompletionStatus::Committed as i32
                             {
                                 return Err(failure(format!(
-                                    "new command {index} completed as {}",
-                                    response.status
+                                    "new {workload:?} command {index} completed as {status}"
                                 )));
                             }
-                            acknowledged.push(Acknowledged {
+                            submitted.acknowledged.push(Acknowledged {
+                                workload,
                                 index,
-                                commit_sequence: response.commit_sequence,
+                                commit_sequence,
                             });
                         }
-                        Ok(Err(error)) if tolerate_failure => {
-                            let _ = error;
-                            break;
+                        Ok(Err(_)) if refusals == Refusals::EndWriter => break,
+                        Ok(Err(error)) if refusals == Refusals::Retry => {
+                            // A refused command was never accepted: its
+                            // retry under the same key must commit it afresh,
+                            // not replay it.
+                            submitted.refusals.push(refusal_kind(&error));
+                            if submitted.refusals.len() > 64 {
+                                return Err(failure(format!(
+                                    "the store kept refusing: {:?}",
+                                    submitted.refusals
+                                )));
+                            }
+                            continue;
                         }
                         Ok(Err(error)) => {
-                            return Err(failure(format!("command {index} failed: {error:?}")));
+                            return Err(failure(format!(
+                                "{workload:?} command {index} failed: {error:?}"
+                            )));
                         }
-                        Err(_) if tolerate_failure => break,
+                        Err(_) if refusals == Refusals::EndWriter => break,
                         Err(_) => return Err(failure(format!("command {index} timed out"))),
                     }
                     index += u64::try_from(WRITERS).unwrap_or(1);
                 }
-                Ok::<_, Box<dyn Error + Send + Sync>>(acknowledged)
+                Ok::<_, Box<dyn Error + Send + Sync>>(submitted)
             }));
         }
-        let mut acknowledged = Vec::new();
+        let mut submitted = Submitted::default();
         for task in tasks {
-            acknowledged.extend(task.await??);
+            let writer = task.await??;
+            submitted.acknowledged.extend(writer.acknowledged);
+            submitted.refusals.extend(writer.refusals);
         }
-        acknowledged.sort_by_key(|entry| entry.index);
-        Ok(acknowledged)
+        submitted
+            .acknowledged
+            .sort_by_key(|entry| (entry.workload, entry.index));
+        Ok(submitted)
     }
 
     /// Every acknowledged command replays its original durable result.
@@ -286,22 +417,17 @@ impl Database {
             let mut client = connect(address).await?;
             tasks.push(tokio::spawn(async move {
                 for entry in chunk {
-                    let execution = rpc(
+                    let (status, commit_sequence) = rpc(
                         "acknowledged command replay",
-                        client.execute_generated(&budget(entry.index), retries(), &metadata),
+                        execute(&mut client, entry.workload, entry.index, retries(), &metadata),
                     )
                     .await?;
-                    let response = execution.response();
-                    if response.status
-                        != v1::execute_command_response::CompletionStatus::Replayed as i32
-                        || response.commit_sequence != entry.commit_sequence
+                    if status != v1::execute_command_response::CompletionStatus::Replayed as i32
+                        || commit_sequence != entry.commit_sequence
                     {
                         return Err(failure(format!(
-                            "acknowledged command {} at sequence {} was lost: it completed as {} at {}",
-                            entry.index,
-                            entry.commit_sequence,
-                            response.status,
-                            response.commit_sequence
+                            "acknowledged {:?} command {} at sequence {} was lost: it completed as {status} at {commit_sequence}",
+                            entry.workload, entry.index, entry.commit_sequence,
                         )));
                     }
                 }
@@ -335,10 +461,49 @@ impl Database {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Workload {
+    /// `CreateBudget`, one new budget per index.
+    Create,
+    /// `AllocateBudget` from the budget of the writer's own index class.
+    Allocate,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Refusals {
+    /// Any failure fails the test.
+    Fail,
+    /// A failure ends that writer (the daemon is expected to die).
+    EndWriter,
+    /// A failure is recorded and the same command retried.
+    Retry,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Acknowledged {
+    workload: Workload,
     index: u64,
     commit_sequence: u64,
+}
+
+#[derive(Debug, Default)]
+struct Submitted {
+    acknowledged: Vec<Acknowledged>,
+    /// Each refused submission.
+    refusals: Vec<Refusal>,
+}
+
+/// How a one-attempt submission was refused.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Refusal {
+    /// The server's typed retryable storage refusal, as a public error or as
+    /// the generated command's application error.
+    StorageUnavailable,
+    /// The server's refusal carried commit uncertainty, so the SDK reports
+    /// the outcome as unknown: the defect a failed fill must never produce.
+    OutcomeUnknown,
+    /// Anything else.
+    Other(String),
 }
 
 fn budget(index: u64) -> CreateBudget {
@@ -350,6 +515,63 @@ fn budget(index: u64) -> CreateBudget {
         fiscal_year: 2027,
         approved_amount: Amount::from_minor_units(10_000)
             .expect("the fixed amount fits the generated decimal"),
+    }
+}
+
+/// One cent from budget `index % WRITERS`, which [`budget`] created first.
+fn allocation(index: u64) -> AllocateBudget {
+    let mut organization_id = [0x5c_u8; 16];
+    organization_id[..8].copy_from_slice(&(index % WRITERS as u64).to_be_bytes());
+    let mut matter_id = [0x3a_u8; 16];
+    matter_id[..8].copy_from_slice(&index.to_be_bytes());
+    AllocateBudget {
+        idempotency_key: format!("lazy-spare-allocation-{index}"),
+        organization_id,
+        fiscal_year: 2027,
+        matter_id,
+        amount: Amount::from_minor_units(1).expect("one cent fits the generated decimal"),
+    }
+}
+
+/// Submits one command and returns its completion status and sequence.
+async fn execute(
+    client: &mut RiffDbClient,
+    workload: Workload,
+    index: u64,
+    attempts: AttemptBudget,
+    metadata: &CallMetadata,
+) -> Result<(i32, u64), GeneratedExecutionError> {
+    let response = match workload {
+        Workload::Create => client
+            .execute_generated(&budget(index), attempts, metadata)
+            .await?
+            .response()
+            .clone(),
+        Workload::Allocate => client
+            .execute_generated(&allocation(index), attempts, metadata)
+            .await?
+            .response()
+            .clone(),
+    };
+    Ok((response.status, response.commit_sequence))
+}
+
+fn refusal_kind(error: &GeneratedExecutionError) -> Refusal {
+    match error {
+        GeneratedExecutionError::Client(ClientError::OutcomeUnknown(_)) => Refusal::OutcomeUnknown,
+        GeneratedExecutionError::Client(ClientError::Application(application))
+            if application.code() == ApplicationErrorCode::StorageUnavailable =>
+        {
+            Refusal::StorageUnavailable
+        }
+        GeneratedExecutionError::Client(client)
+            if client
+                .public_error()
+                .is_some_and(|public| public.kind() == PublicErrorKind::StorageUnavailable) =>
+        {
+            Refusal::StorageUnavailable
+        }
+        _ => Refusal::Other(format!("{error:?}")),
     }
 }
 
@@ -380,7 +602,7 @@ impl SpareCensus {
         self.values
             .get(name)
             .copied()
-            .ok_or_else(|| failure(format!("spare census has no {name}")))
+            .ok_or_else(|| failure(format!("spare census has no {name}: {self:?}")))
     }
 }
 
@@ -559,6 +781,7 @@ async fn crash_at(point: &str) -> TestResult<()> {
     if acknowledged.is_empty() {
         return Err(failure("no command was acknowledged before the crash"));
     }
+    database.assert_killed_at(point)?;
 
     for reopen in 1..=2 {
         let daemon = database.spawn(None)?;
@@ -583,6 +806,239 @@ async fn crash_at(point: &str) -> TestResult<()> {
             )));
         }
     }
+    Ok(())
+}
+
+/// Every rotation that completed a spare on its own path waited; for each
+/// trigger the count must be zero.
+fn assert_no_rotation_waited(census: &SpareCensus, moment: &str) -> TestResult<()> {
+    if census.get("rotation_waits")? != 0 {
+        return Err(failure(format!(
+            "{moment}: a rotation filled a spare under the writer lease: {census:?}"
+        )));
+    }
+    for trigger in ["waits_ceiling", "waits_reanchor", "waits_on_demand"] {
+        if census.get(trigger)? != 0 {
+            return Err(failure(format!(
+                "{moment}: {trigger} is not zero: {census:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The client side of one failed fill: at least one refused submission, each
+/// a typed retryable storage refusal, never an unknown outcome. Every
+/// refused command then committed afresh under its own key.
+fn assert_retryable_refusals(refusals: &[Refusal]) -> TestResult<()> {
+    if refusals.is_empty() {
+        return Err(failure("the failed fill refused no admission"));
+    }
+    if let Some(refusal) = refusals
+        .iter()
+        .find(|refusal| **refusal != Refusal::StorageUnavailable)
+    {
+        return Err(failure(format!(
+            "a failed fill was refused as {refusal:?}, not a retryable storage refusal: \
+             {refusals:?}"
+        )));
+    }
+    Ok(())
+}
+
+// req: STO-032, REC-001, PERF-008
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn outbox_load_never_fills_a_spare_under_the_writer_lease() -> TestResult<()> {
+    // Each allocation emits an event the outbox delivers. An outbox
+    // transition drains at most 256 suffix transitions under the writer
+    // lease, so while it runs the store rotates on demand about every 256
+    // ordered transitions, far below a quarter of checkpoint progress.
+    let mut database = Database::with_outbox("lazy-spare-outbox")?;
+    let daemon = database.spawn(None)?;
+    let address = daemon.address()?;
+    database.bootstrap_and_deploy(address).await?;
+    let mut acknowledged = database.write(address, WRITERS as u64, false).await?;
+    let mut written = 0;
+    while database.sealed_extents()? < 5 {
+        if written >= MAX_LOAD_COMMANDS {
+            return Err(failure(format!(
+                "five rotations not reached after {written} allocations"
+            )));
+        }
+        acknowledged.extend(database.allocate(address, OUTBOX_ROUND_COMMANDS).await?);
+        written += OUTBOX_ROUND_COMMANDS;
+    }
+    database.verify_recovered(address, &acknowledged).await?;
+    let (stdout, stderr) = daemon.shutdown()?;
+    let census = SpareCensus::parse(&stderr)?;
+    // No rotation, of any trigger, completed a spare under the lease: every
+    // one consumed a published spare, so no ordered admission queued behind
+    // a fill.
+    assert_no_rotation_waited(&census, "outbox load")?;
+    let on_demand = census.get("on_demand_rotations")?;
+    if on_demand < 4
+        || checkpoint_starts(&stdout)? < on_demand
+        || census.get("prepared")? < on_demand
+        || census.get("fill_refusals")? != 0
+    {
+        return Err(failure(format!(
+            "the outbox did not rotate on demand onto published spares: {census:?}"
+        )));
+    }
+    // Deferrals are counted, whether or not a preparation was still running
+    // when its rotation came.
+    census.get("on_demand_deferrals")?;
+    let daemon = database.spawn(None)?;
+    let address = daemon.address()?;
+    database.verify_recovered(address, &acknowledged).await?;
+    daemon.shutdown()?;
+    Ok(())
+}
+
+// req: STO-032, REC-001, PERF-008
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_spare_fill_refuses_one_admission_and_keeps_serving() -> TestResult<()> {
+    // In line: the threshold preparation is held until a ceiling-driven
+    // rotation needs it, then fails, and the rotation's own unpaced fill
+    // fails once too. The rotation refuses that one admission with a typed
+    // retryable error; the store is not fenced.
+    let mut database = Database::new("lazy-spare-inline-failure", Profile::Compact)?;
+    let daemon = database.spawn(Some("hold_first_fail_inline"))?;
+    let address = daemon.address()?;
+    database.bootstrap_and_deploy(address).await?;
+    let mut acknowledged = Vec::new();
+    let mut refusals = Vec::new();
+    let mut written = 0;
+    while database.sealed_extents()? < 2 {
+        if written >= MAX_LOAD_COMMANDS {
+            return Err(failure(format!(
+                "two rotations not reached after {written} commands: {refusals:?}"
+            )));
+        }
+        let submitted = database
+            .write_retrying_refusals(address, ROUND_COMMANDS)
+            .await?;
+        acknowledged.extend(submitted.acknowledged);
+        refusals.extend(submitted.refusals);
+        written += ROUND_COMMANDS;
+    }
+    assert_retryable_refusals(&refusals)?;
+    // Reads still serve: every acknowledged command replays without reopen.
+    database.verify_recovered(address, &acknowledged).await?;
+    let (_, stderr) = daemon.shutdown()?;
+    let census = SpareCensus::parse(&stderr)?;
+    if census.get("fill_refusals")? != 1
+        || census.get("failed")? < 2
+        || census.get("prepared")? < 1
+        || census.get("waits_ceiling")? < 1
+    {
+        return Err(failure(format!(
+            "an in-line fill failure did not refuse exactly one admission: {census:?}"
+        )));
+    }
+    let daemon = database.spawn(None)?;
+    let address = daemon.address()?;
+    database.verify_recovered(address, &acknowledged).await?;
+    daemon.shutdown()?;
+
+    // Awaited: the first on-demand rotation defers to a preparation that
+    // fails. The outbox admission waiting for it is refused, ordered writes
+    // never are, and the next outbox admission prepares a spare afresh.
+    let mut database = Database::with_outbox("lazy-spare-awaited-failure")?;
+    let daemon = database.spawn(Some("fail_first_awaited"))?;
+    let address = daemon.address()?;
+    database.bootstrap_and_deploy(address).await?;
+    let mut acknowledged = database.write(address, WRITERS as u64, false).await?;
+    let mut written = 0;
+    while database.sealed_extents()? < 3 {
+        if written >= MAX_LOAD_COMMANDS {
+            return Err(failure(format!(
+                "three rotations not reached after {written} allocations"
+            )));
+        }
+        acknowledged.extend(database.allocate(address, OUTBOX_ROUND_COMMANDS).await?);
+        written += OUTBOX_ROUND_COMMANDS;
+    }
+    database.verify_recovered(address, &acknowledged).await?;
+    let (_, stderr) = daemon.shutdown()?;
+    let census = SpareCensus::parse(&stderr)?;
+    assert_no_rotation_waited(&census, "awaited failure")?;
+    if census.get("fill_refusals")? != 1
+        || census.get("failed")? < 1
+        || census.get("on_demand_rotations")? < 2
+    {
+        return Err(failure(format!(
+            "an awaited fill failure did not refuse exactly one admission: {census:?}"
+        )));
+    }
+    let daemon = database.spawn(None)?;
+    let address = daemon.address()?;
+    database.verify_recovered(address, &acknowledged).await?;
+    daemon.shutdown()?;
+    Ok(())
+}
+
+// req: STO-032, REC-001, PERF-008
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_progress_never_delays_spare_preparation() -> TestResult<()> {
+    // The first checkpoint is held at a test-fixtures hook, so its extent
+    // stays at the checkpoint name until the test releases it.
+    let mut database = Database::new("lazy-spare-stale-progress", Profile::Compact)?;
+    let daemon = database.spawn(Some("hold_first_checkpoint"))?;
+    let address = daemon.address()?;
+    database.bootstrap_and_deploy(address).await?;
+    let mut acknowledged = Vec::new();
+    let mut to_rotation = 0;
+    while !database.checkpoint_extent().is_file() {
+        if to_rotation >= MAX_LOAD_COMMANDS {
+            return Err(failure("the first rotation never came"));
+        }
+        acknowledged.extend(database.write(address, ROUND_COMMANDS, false).await?);
+        to_rotation += ROUND_COMMANDS;
+    }
+    // Writes now fill the new active extent while the checkpoint is in
+    // flight. Past a quarter of its progress, and well before its ceiling,
+    // preparation must start without waiting for the checkpoint.
+    let bound = to_rotation * 3 / 4;
+    let mut written = 0;
+    while !database.spare().exists() && !database.scratch_spare().exists() {
+        if !database.checkpoint_extent().is_file() {
+            return Err(failure("the held checkpoint installed"));
+        }
+        if written >= bound {
+            return Err(failure(format!(
+                "no preparation started in {written} commands (three quarters of the \
+                 {to_rotation} that rotated) while the checkpoint was held"
+            )));
+        }
+        acknowledged.extend(database.write(address, ROUND_COMMANDS, false).await?);
+        written += ROUND_COMMANDS;
+    }
+    if !database.checkpoint_extent().is_file() {
+        return Err(failure(
+            "preparation started only once the checkpoint was no longer held",
+        ));
+    }
+    write_protected_file(&database.checkpoint_release(), b"release\n")?;
+    database
+        .load_until(
+            address,
+            |database| Ok(database.sealed_extents()? >= 1),
+            &mut acknowledged,
+        )
+        .await?;
+    database.verify_recovered(address, &acknowledged).await?;
+    let (_, stderr) = daemon.shutdown()?;
+    let census = SpareCensus::parse(&stderr)?;
+    if census.get("started")? < 2 || census.get("min_start_progress_ppm")? < QUARTER_PROGRESS {
+        return Err(failure(format!(
+            "preparation started below a quarter of progress: {census:?}"
+        )));
+    }
+    let daemon = database.spawn(None)?;
+    let address = daemon.address()?;
+    database.verify_recovered(address, &acknowledged).await?;
+    daemon.shutdown()?;
     Ok(())
 }
 
@@ -636,6 +1092,9 @@ fn bootstrap_request(
                     permission: Some(Permission::InvokeCommand(scoped(1))),
                 },
                 v1::CapabilityPermission {
+                    permission: Some(Permission::InvokeCommand(scoped(2))),
+                },
+                v1::CapabilityPermission {
                     permission: Some(Permission::ReadHealth(v1::Unit {})),
                 },
                 v1::CapabilityPermission {
@@ -685,6 +1144,14 @@ fn write_protected_file(path: &Path, document: &[u8]) -> io::Result<()> {
     .sync_all()
 }
 
+fn file_length(path: &Path) -> TestResult<Option<u64>> {
+    match std::fs::metadata(path) {
+        Ok(metadata) => Ok(Some(metadata.len())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn failure(message: impl Into<String>) -> Box<dyn Error + Send + Sync> {
     Box::new(io::Error::other(message.into()))
 }
@@ -710,7 +1177,7 @@ impl Daemon {
     fn spawn(database: &Database, failpoint: Option<&str>) -> TestResult<Self> {
         let root = &database.root;
         let mut command = Command::new(env!("CARGO_BIN_EXE_riffdbd"));
-        if database.profile == Profile::Compact {
+        if database.configured {
             command.arg("--config").arg(root.join("riffdbd.toml"));
         }
         command
@@ -731,11 +1198,15 @@ impl Daemon {
             .arg("--idempotency-keys")
             .arg(root.join("idempotency.keys"))
             .env_remove(FAILPOINT)
+            .env_remove(SOURCE_DRAIN_LAG)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         if let Some(point) = failpoint {
             command.env(FAILPOINT, point);
+        }
+        if database.lagging_outbox {
+            command.env(SOURCE_DRAIN_LAG, "1");
         }
         let mut child = command.spawn()?;
         let stdin = child.stdin.take();

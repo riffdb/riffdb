@@ -8,6 +8,23 @@ enum JournalRuntimePurpose {
     GracefulClose,
 }
 
+/// What one asynchronous checkpoint start did.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum CheckpointStart {
+    /// No rotation was due or possible now.
+    Unchanged,
+    /// The active extent rotated onto a published spare; its checkpoint is in
+    /// flight.
+    Started,
+    /// An on-demand rotation found no published spare and deferred to a
+    /// preparation in the background (ADR-0317 Amendment 2 item 1).
+    Deferred,
+    /// A ceiling-driven or reanchor rotation completed its missing spare
+    /// before taking the runtime; it rotates on its next attempt. Carries
+    /// whether a test-fixtures checkpoint request forced it.
+    SpareCompleted(bool),
+}
+
 struct JournalRotationFailureFence<'a>(Option<&'a SharedRedb>);
 
 impl Drop for JournalRotationFailureFence<'_> {
@@ -207,6 +224,7 @@ impl SharedRedb {
                         self.extent_profile.extent_data_bytes(),
                     )
                     .map_err(journal_io_error)?;
+                    self.journal_spare_ready.store(true, Ordering::Release);
                     drop(spare_guard);
                 } else {
                     drop(spare_guard);
@@ -242,9 +260,13 @@ impl SharedRedb {
         Ok(runtime)
     }
 
-    /// The active extent's checkpoint progress from its counters (ADR-0317
-    /// Amendment 1 item 1): each over the start value that rotates it.
-    fn journal_checkpoint_progress(
+    /// The active extent's spare-preparation progress from its counters:
+    /// checkpoint progress, each counter over the start value that rotates it
+    /// (ADR-0317 Amendment 1 item 1), and, after the store's first on-demand
+    /// rotation, also the source ratios, suffix transitions over 256 and
+    /// encoded bytes over 1 MiB (Amendment 2 item 2). Rotation decisions never
+    /// read it.
+    pub(super) fn journal_checkpoint_progress(
         &self,
         transitions: usize,
         encoded_bytes: usize,
@@ -255,12 +277,58 @@ impl SharedRedb {
             .extent_profile
             .checkpoint_start_physical_bytes()
             .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
-        Ok(crate::journal::CheckpointProgress::of([
+        let checkpoint = [
             (transitions, JOURNAL_CHECKPOINT_START_TRANSITIONS),
             (encoded_bytes, JOURNAL_CHECKPOINT_START_BYTES),
             (physical_bytes, start_physical_bytes),
             (overlay_bytes, JOURNAL_CHECKPOINT_START_OVERLAY_BYTES),
-        ]))
+            (transitions, crate::journal::SOURCE_SUFFIX_TRANSITIONS),
+            (encoded_bytes, crate::journal::SOURCE_SUFFIX_BYTES),
+        ];
+        let counted = if self.journal_rotated_on_demand.load(Ordering::Acquire) {
+            &checkpoint[..]
+        } else {
+            &checkpoint[..4]
+        };
+        Ok(crate::journal::CheckpointProgress::of(counted))
+    }
+
+    /// The progress to note after a frame append or a publication, from the
+    /// runtime's suffix counters it reads under the runtime lock and, at
+    /// publication, the overlay charge of the active extent's own frames
+    /// (ADR-0317 Amendment 2 item 4). Noted with
+    /// [`Self::note_journal_progress`] once that lock is released, it starts
+    /// a preparation past the threshold even while a checkpoint is in flight
+    /// or a suffix is unpublished. A failure to start one is not the
+    /// admission's failure: the next note retries it.
+    pub(super) fn journal_progress_note(
+        &self,
+        runtime: &JournalRuntime,
+        published_overlay: Option<usize>,
+    ) -> Option<(
+        crate::journal::CheckpointProgress,
+        crate::journal::JournalFileHeader,
+    )> {
+        let overlay = published_overlay.map_or(0, |charge| {
+            charge.saturating_sub(self.journal_covered_overlay.load(Ordering::Acquire))
+        });
+        let progress = self
+            .journal_checkpoint_progress(
+                runtime.suffix_transitions,
+                runtime.suffix_bytes,
+                runtime.suffix_physical_bytes,
+                overlay,
+            )
+            .ok()?;
+        Some((
+            progress,
+            crate::journal::JournalFileHeader::with_frontiers(
+                runtime.database_id,
+                runtime.last_sequence,
+                runtime.last_administration_sequence,
+                runtime.last_hash,
+            ),
+        ))
     }
 
     pub(super) fn published_overlay_charged_bytes(&self) -> Result<usize, StorageError> {
@@ -356,16 +424,43 @@ impl SharedRedb {
     }
 
     pub(super) fn maybe_start_async_checkpoint(self: &Arc<Self>) -> Result<(), StorageError> {
-        self.start_async_checkpoint(false)
+        self.start_async_checkpoint(false).map(drop)
     }
 
+    /// The rotation a bounded source drain asks for. It defers when no spare
+    /// is published (ADR-0317 Amendment 2 item 1).
     pub(super) fn start_async_checkpoint_for_direct_write(
         self: &Arc<Self>,
-    ) -> Result<(), StorageError> {
+    ) -> Result<CheckpointStart, StorageError> {
         self.start_async_checkpoint(true)
     }
 
-    fn start_async_checkpoint(self: &Arc<Self>, direct_write: bool) -> Result<(), StorageError> {
+    fn start_async_checkpoint(
+        self: &Arc<Self>,
+        direct_write: bool,
+    ) -> Result<CheckpointStart, StorageError> {
+        match self.start_async_checkpoint_once(direct_write, false)? {
+            // The rotation completed its missing spare before taking the
+            // runtime; it now finds it published.
+            CheckpointStart::SpareCompleted(forced) => {
+                match self.start_async_checkpoint_once(direct_write, forced)? {
+                    CheckpointStart::SpareCompleted(_) => {
+                        Err(storage_error(StorageErrorKind::Unavailable))
+                    }
+                    started => Ok(started),
+                }
+            }
+            started => Ok(started),
+        }
+    }
+
+    /// One attempt to rotate. `forced` carries a test-fixtures checkpoint
+    /// request that an earlier attempt consumed.
+    fn start_async_checkpoint_once(
+        self: &Arc<Self>,
+        direct_write: bool,
+        forced: bool,
+    ) -> Result<CheckpointStart, StorageError> {
         if self.mutation_gate.source_publication_requested()? {
             // The ordinary writer owns this lease. Complete only its existing
             // submitted FIFO prefix, retaining results for original owners.
@@ -381,30 +476,29 @@ impl SharedRedb {
             .lock()
             .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
         if checkpoint_guard.is_some() {
-            return Ok(());
+            return Ok(CheckpointStart::Unchanged);
         }
         let mut runtime_guard = self
             .journal_runtime
             .lock()
             .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
         let Some(runtime) = runtime_guard.as_ref() else {
-            return Ok(());
+            return Ok(CheckpointStart::Unchanged);
         };
         if runtime.unpublished_transitions != 0 || runtime.unpublished_bytes != 0 {
-            return Ok(());
+            return Ok(CheckpointStart::Unchanged);
         }
         #[cfg(feature = "test-fixtures")]
-        let requested = runtime.suffix_transitions != 0
-            && self
-                .test_controller
-                .as_ref()
-                .is_some_and(RedbTestController::take_checkpoint_test_request);
-        #[cfg(not(feature = "test-fixtures"))]
-        let requested = false;
-        let requested = requested
-            || (direct_write && runtime.suffix_transitions != 0)
+        let forced = forced
+            || (runtime.suffix_transitions != 0
+                && self
+                    .test_controller
+                    .as_ref()
+                    .is_some_and(RedbTestController::take_checkpoint_test_request));
+        let on_demand = (direct_write && runtime.suffix_transitions != 0)
             || (runtime.suffix_transitions != 0
                 && self.mutation_gate.source_checkpoint_requested()?);
+        let requested = forced || on_demand;
         let overlay_bytes = if runtime.suffix_transitions == 0 {
             0
         } else {
@@ -431,7 +525,8 @@ impl SharedRedb {
             );
             drop(runtime_guard);
             drop(checkpoint_guard);
-            return self.note_journal_progress(progress, spare_header);
+            self.note_journal_progress(progress, spare_header)?;
+            return Ok(CheckpointStart::Unchanged);
         }
         let checkpoint_triggers = [
             runtime.suffix_transitions >= JOURNAL_CHECKPOINT_START_TRANSITIONS,
@@ -440,6 +535,42 @@ impl SharedRedb {
             runtime.suffix_physical_bytes >= start_physical_bytes,
             runtime.reanchor_required,
         ];
+        // A test-fixtures checkpoint request rotates as a ceiling does.
+        let trigger = if runtime.reanchor_required {
+            crate::journal::RotationTrigger::Reanchor
+        } else if forced || checkpoint_triggers[..3].contains(&true) {
+            crate::journal::RotationTrigger::Ceiling
+        } else {
+            crate::journal::RotationTrigger::OnDemand
+        };
+        if trigger == crate::journal::RotationTrigger::OnDemand {
+            self.journal_rotated_on_demand
+                .store(true, Ordering::Release);
+        }
+        // A rotation takes the runtime only once a spare is published
+        // (ADR-0317 Amendment 2 item 3). An on-demand rotation defers to a
+        // background preparation (item 1); a ceiling-driven or reanchor one
+        // completes the spare first, unpaced (Amendment 1 item 4). Either
+        // refuses this admission if the fill failed, and fences nothing.
+        if !self.journal_spare_published()? {
+            let spare_header = crate::journal::JournalFileHeader::with_frontiers(
+                runtime.database_id,
+                runtime.last_sequence,
+                runtime.last_administration_sequence,
+                runtime.last_hash,
+            );
+            drop(runtime_guard);
+            drop(checkpoint_guard);
+            if trigger == crate::journal::RotationTrigger::OnDemand {
+                self.defer_on_demand_rotation(spare_header)?;
+                return Ok(CheckpointStart::Deferred);
+            }
+            self.complete_spare_for_rotation(&spare_header, trigger)?;
+            return Ok(CheckpointStart::SpareCompleted(forced));
+        }
+        if trigger == crate::journal::RotationTrigger::OnDemand {
+            crate::journal::record_on_demand_rotation();
+        }
         let covered_view = self
             .composite_publication
             .read()
@@ -479,7 +610,7 @@ impl SharedRedb {
         if Arc::strong_count(&runtime.lane) != 1 {
             self.restore_journal_runtime(runtime)?;
             failure_fence.0 = None;
-            return Ok(());
+            return Ok(CheckpointStart::Unchanged);
         }
         drop(runtime.lane);
 
@@ -522,16 +653,6 @@ impl SharedRedb {
             runtime.last_administration_sequence,
             runtime.last_hash,
         );
-        // A rotation that finds no published spare waits for one: it marks any
-        // in-flight preparation urgent and joins it below, or creates the spare
-        // itself at the unpaced rate (ADR-0317 Amendment 1 items 4 and 5).
-        if !self
-            .journal_media
-            .try_exists(&spare_path)
-            .map_err(|_| storage_error(StorageErrorKind::Unavailable))?
-        {
-            crate::journal::record_spare_rotation_wait();
-        }
         // The previous checkpoint extent must have left the checkpoint name.
         self.free_checkpoint_name(runtime.database_id)?;
         let media = self.journal_media.as_ref();
@@ -557,6 +678,7 @@ impl SharedRedb {
         // complete checkpoint extent authoritative and no active suffix.
         crate::journal::sync_parent_directory_with_media(media, &active_path)
             .map_err(journal_io_error)?;
+        self.journal_spare_ready.store(false, Ordering::Release);
         media
             .rename(&spare_path, &active_path)
             .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
@@ -614,6 +736,10 @@ impl SharedRedb {
             result: None,
         });
         crate::checkpoint_census::overlay_charge(overlay_charge);
+        // Until it installs, the published overlay still carries this
+        // suffix; the new extent's progress excludes it.
+        self.journal_covered_overlay
+            .store(overlay_charge, Ordering::Release);
         crate::checkpoint_census::CHECKPOINTS.started(
             batch.transition_count,
             batch.command_count,
@@ -626,6 +752,11 @@ impl SharedRedb {
             .name("riffdb-checkpoint".to_string())
             .stack_size(crate::PRODUCTION_THREAD_STACK_BYTES)
             .spawn(move || {
+                #[cfg(feature = "test-fixtures")]
+                crate::journal::hold_first_checkpoint(
+                    worker_shared.journal_media.as_ref(),
+                    &worker_shared.path,
+                );
                 let result = worker_shared
                     .materialize_checkpoint_batch_with_locator(&worker_batch, locator_capability);
                 if result.is_ok() {
@@ -655,6 +786,6 @@ impl SharedRedb {
         }
         self.mutation_gate.clear_source_checkpoint_request()?;
         failure_fence.0 = None;
-        Ok(())
+        Ok(CheckpointStart::Started)
     }
 }

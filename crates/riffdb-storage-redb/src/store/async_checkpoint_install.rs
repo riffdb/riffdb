@@ -98,6 +98,9 @@ impl SharedRedb {
                 successor
             };
             *private = Some(successor.clone());
+            // The rebased overlay no longer carries the covered suffix.
+            self.journal_covered_overlay
+                .store(0, std::sync::atomic::Ordering::Release);
             *self
                 .durable_read_frontier
                 .write()
@@ -114,14 +117,16 @@ impl SharedRedb {
             // It prepares no spare: the next one is started by an admission
             // once the new active extent's progress reaches a quarter
             // (ADR-0317 Amendment 1 item 2).
-            self.start_journal_sealer_with_spare(
+            // A preparation already started for the new active extent stays
+            // paced behind this seal-only job (ADR-0317 Amendment 2 item 4).
+            self.start_journal_sealer_job(
                 crate::journal::JournalFileHeader::with_frontiers(
                     runtime.database_id,
                     runtime.last_sequence,
                     runtime.last_administration_sequence,
                     runtime.last_hash,
                 ),
-                false,
+                super::SealerJob::Seal,
             )?;
             #[cfg(feature = "test-fixtures")]
             if let Some(controller) = &self.test_controller {

@@ -265,6 +265,7 @@ impl RedbWriteAccess {
             predecessor_sequence,
             predecessor_administration_sequence,
             composite_successor,
+            progress_note,
         ) = {
             let (checkpoint_transitions, checkpoint_bytes) =
                 self.shared.async_checkpoint_charge()?;
@@ -538,8 +539,14 @@ impl RedbWriteAccess {
                 predecessor_sequence,
                 predecessor_administration_sequence,
                 composite_successor,
+                self.shared.journal_progress_note(runtime, None),
             )
         };
+        // Progress is published at each frame append (ADR-0317 Amendment 2
+        // item 4); starting a preparation never fails the admission.
+        if let Some((progress, spare_header)) = progress_note {
+            let _ = self.shared.note_journal_progress(progress, spare_header);
+        }
         if let Err(error) = self
             .shared
             .install_private_composite_successor(&composite_predecessor, &composite_successor)

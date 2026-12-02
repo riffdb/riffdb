@@ -148,6 +148,7 @@ mod journal_checkpoint;
 
 #[path = "store_journal_runtime.rs"]
 mod journal_runtime;
+use journal_runtime::CheckpointStart;
 
 #[path = "store_journal_source.rs"]
 mod journal_source;
@@ -434,9 +435,55 @@ pub(crate) struct JournalSealer {
     pub(super) handle: std::thread::JoinHandle<()>,
     pub(super) publication_complete: Arc<AtomicBool>,
     finished: Arc<CheckpointCompletion>,
-    /// Present when this job prepares a spare: its pacing, which a joiner
-    /// marks urgent (ADR-0317 Amendment 1 item 4).
+    /// Present when this job, or the job it is chained behind, prepares a
+    /// spare: that preparation's pacing, which a joiner marks urgent
+    /// (ADR-0317 Amendment 1 item 4) and an on-demand deferral awaits
+    /// (Amendment 2 item 1).
     pub(super) pacing: Option<Arc<crate::media::ExtentPreparationPacing>>,
+}
+
+/// The work of one background extent-maintenance job.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum SealerJob {
+    /// Retire the installed checkpoint extent and seal it, at checkpoint
+    /// install. It prepares no spare (ADR-0317 Amendment 1 item 2).
+    Seal,
+    /// Retire and seal, then prepare a paced spare.
+    #[cfg(test)]
+    SealAndPrepare,
+    /// Prepare a paced spare once checkpoint progress reaches a quarter. It
+    /// never retires, since a checkpoint may still be in flight.
+    Preparation,
+    /// Prepare a spare unpaced for an on-demand rotation that deferred to it
+    /// (ADR-0317 Amendment 2 item 1).
+    AwaitedPreparation,
+}
+
+impl SealerJob {
+    const fn seals(self) -> bool {
+        match self {
+            Self::Seal => true,
+            #[cfg(test)]
+            Self::SealAndPrepare => true,
+            Self::Preparation | Self::AwaitedPreparation => false,
+        }
+    }
+
+    const fn prepares(self) -> bool {
+        !matches!(self, Self::Seal)
+    }
+}
+
+/// The typed, retryable refusal of an admission whose spare failed to
+/// prepare (ADR-0317 Amendment 2 item 3): capacity exhaustion is
+/// `LimitExceeded`, any other failure `Unavailable`, never
+/// `CommitStatusUnknown`, since no command was accepted and the journal
+/// runtime is untouched.
+fn spare_fill_refusal(failure: crate::journal::JournalIoError) -> StorageError {
+    match failure {
+        crate::journal::JournalIoError::Capacity => storage_error(StorageErrorKind::LimitExceeded),
+        _ => storage_error(StorageErrorKind::Unavailable),
+    }
 }
 
 /// The cutover store flag is clear (`ADR-0380` decision 5).
@@ -576,6 +623,20 @@ pub(crate) struct SharedRedb {
     /// writer at open and at each admission and read by a paced spare
     /// preparation (ADR-0317 Amendment 1). In memory only.
     journal_progress: Arc<std::sync::atomic::AtomicU32>,
+    /// Set at the store's first on-demand rotation and held until it closes:
+    /// preparation progress then also counts the source ratios (ADR-0317
+    /// Amendment 2 item 2). In memory only.
+    journal_rotated_on_demand: AtomicBool,
+    /// Set when a preparation publishes a spare and cleared when a rotation
+    /// consumes it, so progress notes past the threshold skip the spare-name
+    /// check while one is ready. In memory only; rotations still check the
+    /// name itself.
+    journal_spare_ready: Arc<AtomicBool>,
+    /// The overlay charge of the suffix an in-flight checkpoint covers, which
+    /// the published overlay still carries until it installs; zero otherwise.
+    /// Publication subtracts it, so the new active extent's progress counts
+    /// only its own frames.
+    journal_covered_overlay: std::sync::atomic::AtomicUsize,
     /// The background job sealing the last installed extent and preparing the
     /// next spare (ADR-0263). At most one runs; it is joined before the next
     /// install and when the store drops.
@@ -3758,16 +3819,30 @@ impl RedbOperationalPorts {
         );
         if bounded_background {
             self.shared.poll_async_checkpoint_locked(false)?;
-            let oversized = self
+            let (oversized, suffix_transitions) = self
                 .shared
                 .journal_runtime
                 .lock()
                 .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?
                 .as_ref()
-                .is_some_and(|runtime| {
-                    runtime.suffix_transitions > crate::journal::SOURCE_SUFFIX_TRANSITIONS
-                        || runtime.suffix_bytes > crate::journal::SOURCE_SUFFIX_BYTES
+                .map_or((false, 0), |runtime| {
+                    (
+                        runtime.suffix_transitions > crate::journal::SOURCE_SUFFIX_TRANSITIONS
+                            || runtime.suffix_bytes > crate::journal::SOURCE_SUFFIX_BYTES,
+                        runtime.suffix_transitions,
+                    )
                 });
+            // A lagging source drain (test-fixtures load shaper): admit only
+            // a suffix past the source bound, as an outbox that falls behind
+            // its ordered writers does.
+            #[cfg(feature = "test-fixtures")]
+            if !oversized && suffix_transitions != 0 && crate::journal::source_drain_lags() {
+                drop(lease);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                return Ok(None);
+            }
+            #[cfg(not(feature = "test-fixtures"))]
+            let _ = suffix_transitions;
             if oversized {
                 #[cfg(feature = "test-fixtures")]
                 if let Some(controller) = &self.shared.test_controller {
@@ -3777,7 +3852,8 @@ impl RedbOperationalPorts {
                 }
                 // Rotation reuses the existing sealer/spare protocol. Joining
                 // an unfinished job here would move its I/O under this lease,
-                // so it is only hastened: a paced preparation stops pausing.
+                // so this admission waits for it off the lease instead; a
+                // preparation in it is awaited and stops pausing.
                 if self
                     .shared
                     .journal_sealer
@@ -3790,7 +3866,16 @@ impl RedbOperationalPorts {
                     drop(lease);
                     return Ok(None);
                 }
-                self.shared.start_async_checkpoint_for_direct_write()?;
+                // With no published spare the rotation defers to a
+                // preparation it starts, which this admission waits for off
+                // the lease and then retries (ADR-0317 Amendment 2 item 1). A
+                // deferral is not a failed rotation.
+                if self.shared.start_async_checkpoint_for_direct_write()?
+                    == CheckpointStart::Deferred
+                {
+                    drop(lease);
+                    return Ok(None);
+                }
             }
             if self.shared.async_checkpoint_in_flight()? {
                 drop(lease);
@@ -5102,6 +5187,7 @@ impl RedbDurabilityEpoch {
             .composite_stage
             .take()
             .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
+        let progress_note;
         let (
             receipt,
             encoded_bytes,
@@ -5320,6 +5406,7 @@ impl RedbDurabilityEpoch {
                 runtime.unpublished_commands = next_unpublished_commands;
                 runtime.unpublished_audits = next_unpublished_audits;
                 runtime.unpublished_bytes = next_unpublished_bytes;
+                progress_note = self.shared.journal_progress_note(runtime, None);
                 (
                     Some(receipt),
                     encoded_bytes,
@@ -5330,6 +5417,11 @@ impl RedbDurabilityEpoch {
                 )
             }
         };
+        // Progress is published at each frame append (ADR-0317 Amendment 2
+        // item 4); starting a preparation never fails the admission.
+        if let Some((progress, spare_header)) = progress_note {
+            let _ = self.shared.note_journal_progress(progress, spare_header);
+        }
         if let Some(composite_successor) = composite_successor.as_ref()
             && let Err(error) = self.shared.install_private_composite_successor(
                 &self.composite_predecessor,
@@ -5808,6 +5900,7 @@ impl SharedRedb {
         drop(transient);
 
         let predecessor_application;
+        let progress_note;
         {
             let mut runtime_guard = self.journal_runtime()?;
             let runtime = runtime_guard
@@ -5842,6 +5935,13 @@ impl SharedRedb {
                 self.fence_writes();
                 return Err(storage_error(StorageErrorKind::InvariantViolation));
             }
+            progress_note = self
+                .journal_progress_note(runtime, Some(published_snapshot.overlay().charged_bytes()));
+        }
+        // Progress is published at each publication from the overlay charge
+        // it publishes (ADR-0317 Amendment 2 item 4).
+        if let Some((progress, spare_header)) = progress_note {
+            let _ = self.note_journal_progress(progress, spare_header);
         }
         self.observe_changelog_publication(
             riffdb_types::DualFrontier::new(
@@ -6198,48 +6298,138 @@ impl SharedRedb {
         }
     }
 
-    /// Marks an in-flight spare preparation urgent without joining it, for a
-    /// rotation that must not wait for it under its lease.
+    /// For an on-demand rotation that yields to an unfinished background job:
+    /// when no spare is published, the preparation in that job's chain is
+    /// awaited, which ends its pacing (ADR-0317 Amendment 2 item 1).
     pub(super) fn hasten_journal_spare(&self) -> Result<(), StorageError> {
+        if self.journal_spare_published()? {
+            return Ok(());
+        }
         if let Some(pacing) = self
             .journal_sealer
             .lock()
             .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?
             .as_ref()
             .and_then(|job| job.pacing.as_ref())
+            .filter(|pacing| pacing.failure().is_none())
+            && pacing.mark_awaited()
         {
-            pacing.mark_urgent();
+            crate::journal::record_on_demand_deferral();
         }
         Ok(())
+    }
+
+    /// Whether a spare extent is published at the spare name.
+    pub(super) fn journal_spare_published(&self) -> Result<bool, StorageError> {
+        let spare_path = crate::journal::spare_journal_path(&self.path);
+        let _spare_guard = self
+            .journal_spare
+            .lock()
+            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
+        self.journal_media
+            .try_exists(&spare_path)
+            .map_err(|_| storage_error(StorageErrorKind::Unavailable))
     }
 
     /// Publishes the active extent's checkpoint progress and, once it reaches
     /// a quarter with no spare published or being prepared, starts the paced
     /// preparation of the next spare (ADR-0317 Amendment 1 items 1 and 2).
+    /// Progress only grows within one active extent; the rotation that
+    /// installs the next one resets it.
     pub(super) fn note_journal_progress(
         &self,
         progress: crate::journal::CheckpointProgress,
         spare_header: crate::journal::JournalFileHeader,
     ) -> Result<(), StorageError> {
         self.journal_progress
-            .store(progress.millionths(), Ordering::Release);
-        if !progress.reaches_spare_preparation() {
-            return Ok(());
-        }
-        let spare_path = crate::journal::spare_journal_path(&self.path);
-        let has_spare = {
-            let _spare_guard = self
-                .journal_spare
-                .lock()
-                .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
-            self.journal_media
-                .try_exists(&spare_path)
-                .map_err(|_| storage_error(StorageErrorKind::Unavailable))?
-        };
-        if has_spare {
+            .fetch_max(progress.millionths(), Ordering::AcqRel);
+        if !progress.reaches_spare_preparation()
+            || self.journal_spare_ready.load(Ordering::Acquire)
+            || self.journal_spare_published()?
+        {
             return Ok(());
         }
         self.ensure_journal_spare(spare_header)
+    }
+
+    /// An on-demand rotation that finds no published spare fills nothing on
+    /// its path (ADR-0317 Amendment 2 item 1). It hastens the preparation in
+    /// flight, or starts one unpaced, and defers; the caller's admission waits
+    /// for it off the writer lease and retries. A preparation that an
+    /// earlier deferral awaited and that failed refuses this admission
+    /// instead (item 3), and is cleared, so the next one starts afresh.
+    pub(super) fn defer_on_demand_rotation(
+        &self,
+        spare_header: crate::journal::JournalFileHeader,
+    ) -> Result<(), StorageError> {
+        let mut sealer = self
+            .journal_sealer
+            .lock()
+            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
+        if let Some(job) = sealer.as_ref() {
+            let failure = job.pacing.as_ref().and_then(|pacing| pacing.failure());
+            if !job.handle.is_finished() {
+                // A preparation in the chain that has not failed: hasten it
+                // and wait for it. A seal-only job, or one behind a failed
+                // preparation, is followed by a fresh preparation below.
+                if let Some(pacing) = job.pacing.as_ref().filter(|_| failure.is_none()) {
+                    if pacing.mark_awaited() {
+                        crate::journal::record_on_demand_deferral();
+                    }
+                    return Ok(());
+                }
+            } else if let Some(failure) = failure.filter(|_| {
+                job.pacing
+                    .as_ref()
+                    .is_some_and(|pacing| pacing.is_awaited())
+            }) {
+                if let Some(job) = sealer.take() {
+                    let _ = job.handle.join();
+                }
+                crate::journal::record_spare_fill_refusal();
+                return Err(spare_fill_refusal(failure));
+            }
+        }
+        crate::journal::record_on_demand_deferral();
+        self.start_journal_sealer_locked(spare_header, SealerJob::AwaitedPreparation, sealer)
+    }
+
+    /// A ceiling-driven or reanchor rotation that finds no published spare
+    /// completes one before it takes the journal runtime (ADR-0317 Amendment
+    /// 1 item 4, Amendment 2 item 3): it marks the preparation in flight
+    /// urgent and joins it, then, if no spare was published, prepares one by
+    /// the same scratch-name preparation, unpaced. A failed fill refuses this
+    /// admission with a typed retryable error; the runtime is untouched.
+    pub(super) fn complete_spare_for_rotation(
+        &self,
+        spare_header: &crate::journal::JournalFileHeader,
+        trigger: crate::journal::RotationTrigger,
+    ) -> Result<(), StorageError> {
+        crate::journal::record_spare_rotation_wait(trigger);
+        self.join_journal_sealer();
+        if self.journal_spare_published()? {
+            return Ok(());
+        }
+        let outcome = crate::journal::prepare_spare_extent_with_media_and_capacity(
+            self.journal_media.as_ref(),
+            &self.path,
+            spare_header,
+            &self.journal_spare,
+            self.extent_profile.extent_data_bytes(),
+            None,
+        );
+        crate::journal::record_spare_outcome(outcome.clone());
+        match outcome {
+            Ok(_) if self.journal_spare_published()? => {
+                self.journal_spare_ready.store(true, Ordering::Release);
+                Ok(())
+            }
+            Ok(_) => Err(storage_error(StorageErrorKind::Unavailable)),
+            Err(failure) => {
+                crate::journal::record_spare_fill_refusal();
+                Err(spare_fill_refusal(failure))
+            }
+        }
     }
 
     /// Retires the installed checkpoint extent, if any, seals the extent
@@ -6253,27 +6443,27 @@ impl SharedRedb {
         &self,
         spare_header: crate::journal::JournalFileHeader,
     ) -> Result<(), StorageError> {
-        self.start_journal_sealer_with_spare(spare_header, true)
+        self.start_journal_sealer_job(spare_header, SealerJob::SealAndPrepare)
     }
 
-    pub(super) fn start_journal_sealer_with_spare(
+    pub(super) fn start_journal_sealer_job(
         &self,
         spare_header: crate::journal::JournalFileHeader,
-        prepare_spare: bool,
+        job: SealerJob,
     ) -> Result<(), StorageError> {
         let sealer = self
             .journal_sealer
             .lock()
             .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
-        self.start_journal_sealer_locked(spare_header, prepare_spare, sealer)
+        self.start_journal_sealer_locked(spare_header, job, sealer)
     }
 
     /// Preparation demand creates no new extent-publication obligation. Reuse
-    /// an unfinished preparing job instead of growing a chain of threads
-    /// waiting for it; an unfinished job that only seals is followed by one
-    /// preparing job. Rotation resets a completed spare to its actual
-    /// successor header before consuming it, so repeated demand need not queue
-    /// intermediate headers.
+    /// an unfinished job with a preparation in its chain instead of growing a
+    /// chain of threads waiting for it; an unfinished job that only seals is
+    /// followed by one preparing job. Rotation resets a completed spare to
+    /// its actual successor header before consuming it, so repeated demand
+    /// need not queue intermediate headers.
     pub(super) fn ensure_journal_spare(
         &self,
         spare_header: crate::journal::JournalFileHeader,
@@ -6288,18 +6478,21 @@ impl SharedRedb {
         {
             return Ok(());
         }
-        self.start_journal_sealer_locked(spare_header, true, sealer)
+        self.start_journal_sealer_locked(spare_header, SealerJob::Preparation, sealer)
     }
 
     fn start_journal_sealer_locked(
         &self,
         spare_header: crate::journal::JournalFileHeader,
-        prepare_spare: bool,
+        job: SealerJob,
         mut sealer: std::sync::MutexGuard<'_, Option<JournalSealer>>,
     ) -> Result<(), StorageError> {
+        let prepare_spare = job.prepares();
+        let seals = job.seals();
         let media = Arc::clone(&self.journal_media);
         let path = self.path.clone();
         let spare_lock = Arc::clone(&self.journal_spare);
+        let spare_ready = Arc::clone(&self.journal_spare_ready);
         let database_id = spare_header.database_id();
         let extent_data_bytes = self.extent_profile.extent_data_bytes();
         #[cfg(feature = "test-fixtures")]
@@ -6311,21 +6504,36 @@ impl SharedRedb {
         #[cfg(not(feature = "test-fixtures"))]
         let maintenance = Some(crate::journal::ExtentMaintenanceGuard::enter());
         crate::journal::record_extent_maintenance_job();
-        let pacing = prepare_spare.then(|| {
+        let own_pacing = prepare_spare.then(|| {
             let pacing = Arc::new(crate::media::ExtentPreparationPacing::new(Arc::clone(
                 &self.journal_progress,
             )));
             crate::journal::record_spare_preparation_start(pacing.start_progress());
+            if job == SealerJob::AwaitedPreparation {
+                // Unpaced from its first chunk: an admission waits for it.
+                pacing.mark_awaited();
+            }
             pacing
         });
-        let job_pacing = pacing.clone();
+        let job_pacing = own_pacing.clone();
         let previous = sealer.take();
-        // The new job waits for the previous one; a paced preparation it
-        // carries stops pausing.
-        if let Some(previous_pacing) = previous.as_ref().and_then(|job| job.pacing.as_ref()) {
+        // A job chained behind a preparation keeps it reachable, so a later
+        // joiner or deferral can hasten it. Only a preparing successor ends
+        // its pacing; a seal-only job behind it does not (ADR-0317 Amendment
+        // 2 item 4).
+        let previous_pacing = previous.as_ref().and_then(|job| job.pacing.clone());
+        if prepare_spare && let Some(previous_pacing) = &previous_pacing {
             previous_pacing.mark_urgent();
         }
-        let publication_complete = Arc::new(AtomicBool::new(false));
+        let pacing = own_pacing.or(previous_pacing);
+        // A job that does not seal publishes no extent of its own: its seal
+        // publication is the previous job's.
+        let publication_complete = Arc::new(AtomicBool::new(
+            !seals
+                && previous
+                    .as_ref()
+                    .is_none_or(|job| job.publication_complete.load(Ordering::Acquire)),
+        ));
         let published = Arc::clone(&publication_complete);
         let finished = Arc::new(CheckpointCompletion::default());
         let completion = CheckpointPublisher(Arc::clone(&finished));
@@ -6334,27 +6542,35 @@ impl SharedRedb {
             .stack_size(crate::PRODUCTION_THREAD_STACK_BYTES)
             .spawn(move || {
                 let _maintenance = maintenance;
-                if let Some(previous) = previous {
+                let previous_published = previous.is_none_or(|previous| {
                     let _ = previous.handle.join();
-                }
-                #[cfg(feature = "test-fixtures")]
-                if let Some(controller) = &controller {
-                    controller.checkpoint_test_pause(
-                        crate::hooks::RedbCheckpointTestPoint::BeforeSealPublication,
-                    );
-                }
-                let outcome = crate::journal::retire_checkpoint_extent_with_media(
-                    media.as_ref(),
-                    &path,
-                    database_id,
-                )
-                .and_then(|()| {
-                    crate::journal::seal_extent_with_media(media.as_ref(), &path, database_id)
+                    previous.publication_complete.load(Ordering::Acquire)
                 });
-                if outcome.is_ok() {
-                    published.store(true, Ordering::Release);
+                if seals {
+                    #[cfg(feature = "test-fixtures")]
+                    if let Some(controller) = &controller {
+                        controller.checkpoint_test_pause(
+                            crate::hooks::RedbCheckpointTestPoint::BeforeSealPublication,
+                        );
+                    }
+                    let outcome = crate::journal::retire_checkpoint_extent_with_media(
+                        media.as_ref(),
+                        &path,
+                        database_id,
+                    )
+                    .and_then(|()| {
+                        crate::journal::seal_extent_with_media(media.as_ref(), &path, database_id)
+                    });
+                    if outcome.is_ok() {
+                        published.store(true, Ordering::Release);
+                    }
+                    crate::journal::record_seal_outcome(outcome);
+                } else {
+                    // A preparation never retires: the extent at the
+                    // checkpoint name may belong to a checkpoint still in
+                    // flight, which only its installation retires.
+                    published.store(previous_published, Ordering::Release);
                 }
-                crate::journal::record_seal_outcome(outcome);
                 #[cfg(feature = "test-fixtures")]
                 if let Some(controller) = &controller {
                     controller.checkpoint_test_pause(
@@ -6362,16 +6578,19 @@ impl SharedRedb {
                     );
                 }
                 if let Some(pacing) = &job_pacing {
-                    crate::journal::record_spare_outcome(
-                        crate::journal::prepare_spare_extent_with_media_and_capacity(
-                            media.as_ref(),
-                            &path,
-                            &spare_header,
-                            &spare_lock,
-                            extent_data_bytes,
-                            Some(pacing),
-                        ),
+                    let outcome = crate::journal::prepare_spare_extent_with_media_and_capacity(
+                        media.as_ref(),
+                        &path,
+                        &spare_header,
+                        &spare_lock,
+                        extent_data_bytes,
+                        Some(pacing),
                     );
+                    if outcome.is_ok() {
+                        spare_ready.store(true, Ordering::Release);
+                    }
+                    pacing.finish(outcome.clone().map(drop));
+                    crate::journal::record_spare_outcome(outcome);
                 }
                 drop(_maintenance);
                 completion.publish(Ok(()));

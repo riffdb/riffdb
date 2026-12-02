@@ -145,11 +145,12 @@ impl CheckpointProgress {
 
     /// The largest `count / start` ratio, saturating at four rotations' worth
     /// so it always fits; a zero start value counts as reached.
-    pub(crate) fn of(ratios: [(usize, usize); 4]) -> Self {
+    pub(crate) fn of(ratios: &[(usize, usize)]) -> Self {
         let scale = u128::from(crate::media::CHECKPOINT_PROGRESS_SCALE);
         let ceiling = scale * 4;
         let largest = ratios
-            .into_iter()
+            .iter()
+            .copied()
             .map(
                 |(count, start)| match (u128::try_from(count), u128::try_from(start)) {
                     (Ok(_), Ok(0)) | (Err(_), _) | (_, Err(_)) => ceiling,
@@ -3742,6 +3743,11 @@ pub(crate) fn record_seal_outcome(outcome: Result<Option<PathBuf>, JournalIoErro
 
 static SPARE_PREPARATIONS_STARTED: AtomicU64 = AtomicU64::new(0);
 static SPARE_ROTATION_WAITS: AtomicU64 = AtomicU64::new(0);
+static SPARE_ROTATION_WAITS_BY_TRIGGER: [AtomicU64; 3] =
+    [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static ON_DEMAND_DEFERRALS: AtomicU64 = AtomicU64::new(0);
+static ON_DEMAND_ROTATIONS: AtomicU64 = AtomicU64::new(0);
+static SPARE_FILL_REFUSALS: AtomicU64 = AtomicU64::new(0);
 static SPARE_PACED_PAUSES: AtomicU64 = AtomicU64::new(0);
 static SPARE_MIN_START_PROGRESS: AtomicU64 = AtomicU64::new(u64::MAX);
 static EXTENT_MAINTENANCE_JOBS: AtomicU64 = AtomicU64::new(0);
@@ -3765,10 +3771,53 @@ pub(crate) fn record_spare_preparation_start(progress: u32) {
     SPARE_MIN_START_PROGRESS.fetch_min(u64::from(progress), Ordering::Relaxed);
 }
 
-/// Counts one rotation that found no published spare and waited for one
-/// (ADR-0317 Amendment 1 item 5).
-pub(crate) fn record_spare_rotation_wait() {
+/// What made the writer rotate the active extent (ADR-0317 Amendment 2
+/// item 5).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RotationTrigger {
+    /// A checkpoint start value: transitions, encoded bytes, physical bytes
+    /// or overlay charge.
+    Ceiling,
+    /// The active extent must be re-anchored.
+    Reanchor,
+    /// A source drain (outbox, event consumer, retention reclamation, a
+    /// follower's checkpoint request) needs the suffix checkpointed.
+    OnDemand,
+}
+
+impl RotationTrigger {
+    const fn slot(self) -> usize {
+        match self {
+            Self::Ceiling => 0,
+            Self::Reanchor => 1,
+            Self::OnDemand => 2,
+        }
+    }
+}
+
+/// Counts one rotation that found no published spare and completed one on
+/// its own path, by trigger (ADR-0317 Amendment 1 item 5, Amendment 2 item
+/// 5). An on-demand rotation never does, so its count stays zero.
+pub(crate) fn record_spare_rotation_wait(trigger: RotationTrigger) {
     SPARE_ROTATION_WAITS.fetch_add(1, Ordering::Relaxed);
+    SPARE_ROTATION_WAITS_BY_TRIGGER[trigger.slot()].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Counts one on-demand rotation that found no published spare and deferred
+/// to a preparation it started or hastened (ADR-0317 Amendment 2 item 5).
+pub(crate) fn record_on_demand_deferral() {
+    ON_DEMAND_DEFERRALS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Counts one on-demand rotation that took a published spare.
+pub(crate) fn record_on_demand_rotation() {
+    ON_DEMAND_ROTATIONS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Counts one admission refused because the spare it needed failed to
+/// prepare (ADR-0317 Amendment 2 item 3).
+pub(crate) fn record_spare_fill_refusal() {
+    SPARE_FILL_REFUSALS.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Counts one background extent-maintenance job (sealing and, when asked,
@@ -3778,28 +3827,48 @@ pub(crate) fn record_extent_maintenance_job() {
 }
 
 /// See `riffdb_storage_redb::writer_spare_census_v1`.
-pub(crate) fn spare_census() -> [u64; 7] {
+pub(crate) fn spare_census() -> [u64; 13] {
     let started = SPARE_PREPARATIONS_STARTED.load(Ordering::Relaxed);
     let min_start = SPARE_MIN_START_PROGRESS.load(Ordering::Relaxed);
+    let [ceiling, reanchor, on_demand] =
+        std::array::from_fn(|slot| SPARE_ROTATION_WAITS_BY_TRIGGER[slot].load(Ordering::Relaxed));
     [
         started,
         PREPARED_SPARES.load(Ordering::Relaxed),
         SPARE_FAILURES.load(Ordering::Relaxed),
         SPARE_ROTATION_WAITS.load(Ordering::Relaxed),
+        ceiling,
+        reanchor,
+        on_demand,
+        ON_DEMAND_DEFERRALS.load(Ordering::Relaxed),
+        ON_DEMAND_ROTATIONS.load(Ordering::Relaxed),
+        SPARE_FILL_REFUSALS.load(Ordering::Relaxed),
         SPARE_PACED_PAUSES.load(Ordering::Relaxed),
         if started == 0 { 0 } else { min_start },
         EXTENT_MAINTENANCE_JOBS.load(Ordering::Relaxed),
     ]
 }
 
-/// Test-fixture kill and hold points inside a paced spare preparation
+/// Test-fixture kill, hold and failure points inside a spare preparation
 /// (`RIFFDB_TEST_SPARE_PREPARATION_FAILPOINT`), read once per process. They
 /// never exist outside `test-fixtures` builds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SparePreparationPoint {
     /// The first preparation of the process waits, before its first chunk,
     /// until a rotation or another joiner marks it urgent.
+    #[cfg(feature = "test-fixtures")]
     HoldFirst,
+    /// As [`Self::HoldFirst`], and the held preparation then fails; the
+    /// first unpaced fill at a spare name fails once too.
+    #[cfg(feature = "test-fixtures")]
+    HoldFirstFailInline,
+    /// The first unpaced or awaited fill at a spare name fails once.
+    #[cfg(feature = "test-fixtures")]
+    FailFirstAwaited,
+    /// The first asynchronous checkpoint waits, before materializing, until
+    /// the database's `.test-release-checkpoint` sibling exists.
+    #[cfg(feature = "test-fixtures")]
+    HoldFirstCheckpoint,
     /// Abort as the first paced pause begins.
     AbortInPause,
     /// Abort after the first synced chunk, before the next chunk's write.
@@ -3816,6 +3885,9 @@ fn armed_spare_preparation_point() -> Option<SparePreparationPoint> {
     *ARMED.get_or_init(|| {
         match std::env::var("RIFFDB_TEST_SPARE_PREPARATION_FAILPOINT").as_deref() {
             Ok("hold_first") => Some(SparePreparationPoint::HoldFirst),
+            Ok("hold_first_fail_inline") => Some(SparePreparationPoint::HoldFirstFailInline),
+            Ok("fail_first_awaited") => Some(SparePreparationPoint::FailFirstAwaited),
+            Ok("hold_first_checkpoint") => Some(SparePreparationPoint::HoldFirstCheckpoint),
             Ok("abort_in_pause") => Some(SparePreparationPoint::AbortInPause),
             Ok("abort_between_chunks") => Some(SparePreparationPoint::AbortBetweenChunks),
             Ok("abort_before_header") => Some(SparePreparationPoint::AbortBeforeHeader),
@@ -3827,33 +3899,104 @@ fn armed_spare_preparation_point() -> Option<SparePreparationPoint> {
     })
 }
 
-/// Reaches one paced-preparation point. Without `test-fixtures` it does
+/// Reaches one paced-preparation kill point. Without `test-fixtures` it does
 /// nothing.
 fn reach_spare_preparation_point(
     point: SparePreparationPoint,
     pacing: Option<&crate::media::ExtentPreparationPacing>,
 ) {
     #[cfg(feature = "test-fixtures")]
-    {
-        let Some(pacing) = pacing else {
-            return;
-        };
-        if armed_spare_preparation_point() != Some(point) {
-            return;
-        }
-        if point == SparePreparationPoint::HoldFirst {
-            static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            if !HELD.swap(true, Ordering::AcqRel) {
-                while !pacing.is_urgent() {
-                    pacing.wait_unless_urgent(Duration::from_millis(100));
-                }
-            }
-            return;
-        }
+    if pacing.is_some() && armed_spare_preparation_point() == Some(point) {
         crate::hooks::abort_without_core_dump();
     }
     #[cfg(not(feature = "test-fixtures"))]
     let _ = (point, pacing);
+}
+
+/// The hold and failure points a fill at `path` reaches before its first
+/// chunk. Without `test-fixtures` it does nothing.
+fn reach_spare_fill_points(
+    path: &Path,
+    pacing: Option<&crate::media::ExtentPreparationPacing>,
+) -> Result<(), JournalIoError> {
+    #[cfg(feature = "test-fixtures")]
+    {
+        use std::sync::atomic::AtomicBool;
+        let armed = armed_spare_preparation_point();
+        if let (
+            Some(SparePreparationPoint::HoldFirst | SparePreparationPoint::HoldFirstFailInline),
+            Some(pacing),
+        ) = (armed, pacing)
+        {
+            static HELD: AtomicBool = AtomicBool::new(false);
+            if !HELD.swap(true, Ordering::AcqRel) {
+                while !pacing.is_urgent() {
+                    pacing.wait_unless_urgent(Duration::from_millis(100));
+                }
+                if armed == Some(SparePreparationPoint::HoldFirstFailInline) {
+                    return Err(JournalIoError::Io);
+                }
+            }
+        }
+        let at_spare_name = path.file_name().is_some_and(|name| {
+            let name = name.to_string_lossy();
+            name.ends_with(".riffjournal.next") || name.ends_with(".riffjournal.next.prep")
+        });
+        let waited = pacing.is_none_or(crate::media::ExtentPreparationPacing::is_awaited);
+        if at_spare_name
+            && waited
+            && matches!(
+                armed,
+                Some(
+                    SparePreparationPoint::HoldFirstFailInline
+                        | SparePreparationPoint::FailFirstAwaited
+                )
+            )
+        {
+            static FAILED: AtomicBool = AtomicBool::new(false);
+            if !FAILED.swap(true, Ordering::AcqRel) {
+                return Err(JournalIoError::Io);
+            }
+        }
+    }
+    #[cfg(not(feature = "test-fixtures"))]
+    let _ = (path, pacing);
+    Ok(())
+}
+
+/// Whether outbox and event-consumer admissions wait for a suffix past the
+/// source bound before draining it (`RIFFDB_TEST_SOURCE_DRAIN_LAG=1`), so a
+/// test drives the on-demand rotations of a source that falls behind its
+/// ordered writers. Read once per process; test-fixtures builds only.
+#[cfg(feature = "test-fixtures")]
+pub(crate) fn source_drain_lags() -> bool {
+    static LAGS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LAGS.get_or_init(|| {
+        std::env::var("RIFFDB_TEST_SOURCE_DRAIN_LAG").is_ok_and(|value| value == "1")
+    })
+}
+
+/// Holds the process's first asynchronous checkpoint, before it
+/// materializes, until the database's `.test-release-checkpoint` sibling
+/// exists or two minutes pass (`hold_first_checkpoint`).
+#[cfg(feature = "test-fixtures")]
+pub(crate) fn hold_first_checkpoint(media: &dyn JournalMedia, database_path: &Path) {
+    use std::sync::atomic::AtomicBool;
+    static HELD: AtomicBool = AtomicBool::new(false);
+    if armed_spare_preparation_point() != Some(SparePreparationPoint::HoldFirstCheckpoint)
+        || HELD.swap(true, Ordering::AcqRel)
+    {
+        return;
+    }
+    let mut release = database_path.as_os_str().to_os_string();
+    release.push(".test-release-checkpoint");
+    let release = PathBuf::from(release);
+    for _ in 0..1_200 {
+        if media.try_exists(&release).unwrap_or(true) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// Paces one extent preparation's synced zero-fill chunks against checkpoint
@@ -3869,21 +4012,22 @@ struct PreparationPace<'a> {
 impl<'a> PreparationPace<'a> {
     fn begin(
         media: &'a dyn JournalMedia,
+        path: &Path,
         pacing: Option<&'a crate::media::ExtentPreparationPacing>,
         total: usize,
-    ) -> Self {
-        reach_spare_preparation_point(SparePreparationPoint::HoldFirst, pacing);
+    ) -> Result<Self, JournalIoError> {
+        reach_spare_fill_points(path, pacing)?;
         let chunk_started = if pacing.is_some() {
             media.extent_preparation_clock()
         } else {
             Duration::ZERO
         };
-        Self {
+        Ok(Self {
             media,
             pacing,
             chunk_started,
             total,
-        }
+        })
     }
 
     /// Called after a chunk's sync, with `filled` bytes now synced. While on
@@ -4488,7 +4632,7 @@ fn prepare_recycled_extent_with_media_and_capacity(
     let zeros = [0_u8; 64 * 1024];
     let mut offset = length.min(full);
     let first = offset;
-    let mut pace = PreparationPace::begin(media, pacing, full - first);
+    let mut pace = PreparationPace::begin(media, path, pacing, full - first)?;
     let mut unsynced = 0_usize;
     while offset < full {
         let bytes = zeros.len().min(full - offset);
@@ -4635,7 +4779,7 @@ fn create_extent_file_with_media(
     let zeroes = vec![0_u8; 1024 * 1024];
     let total = extent_file_bytes(header.data_bytes);
     let mut remaining = total;
-    let mut pace = PreparationPace::begin(media, pacing, total);
+    let mut pace = PreparationPace::begin(media, path, pacing, total)?;
     let mut unsynced = 0_usize;
     while remaining != 0 {
         let count = remaining.min(zeroes.len());

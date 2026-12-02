@@ -163,6 +163,7 @@ path = "../../tests/writer_fail_fast.rs"
 [[test]]
 name = "lazy_spare_preparation"
 path = "../../tests/storage_recovery/lazy_spare_preparation.rs"
+required-features = ["test-fixtures"]
 
 [[test]]
 name = "replication_follower"

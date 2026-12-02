@@ -21,7 +21,10 @@ impl RedbOperationalPorts {
         self.shared.publish_pending_journal_prefix()?;
         // Direct materialization only advances the active anchor. Exercise
         // the real asynchronous rotation/installation/sealing protocol instead.
-        self.shared.start_async_checkpoint_for_direct_write()?;
+        // Without a published spare the rotation defers to its preparation.
+        while self.shared.start_async_checkpoint_for_direct_write()? == CheckpointStart::Deferred {
+            self.shared.join_journal_sealer();
+        }
         let completion = self
             .shared
             .journal_checkpoint
