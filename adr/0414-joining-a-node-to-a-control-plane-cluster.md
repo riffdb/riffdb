@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-11-30
 accepted: 2026-11-30
-acceptance: 'maintainer, in session, 2026-11-30: exact text accepted as it stands at bab144c02; Amendment 1 accepted in session, 2026-12-01, exact text as it stands at 049b20302; Amendment 2 accepted in session, 2026-12-01, exact text as it stands at b5c70bf27; Amendment 3 accepted in session, 2026-12-01, exact text as it stands at 7c412ae7e'
+acceptance: 'maintainer, in session, 2026-11-30: exact text accepted as it stands at bab144c02; Amendment 1 accepted in session, 2026-12-01, exact text as it stands at 049b20302; Amendment 2 accepted in session, 2026-12-01, exact text as it stands at b5c70bf27; Amendment 3 accepted in session, 2026-12-01, exact text as it stands at 7c412ae7e; Amendment 4 accepted in session, 2026-12-02, exact text as it stands at 5db490ea4'
 requires: [ADR-0387, ADR-0393, ADR-0410]
 amends:
   - ADR-0387 decision 11 and annex 4.5, by decisions 1, 4 and 5 here.
@@ -259,7 +259,7 @@ names a former designee retries forever. Raft followers answer a client with
    number at implementation. Clients that do not know it treat it as an
    unknown refusal, which fails closed.
 
-### Amendment 4: a member answers from its designation only while it knows the leader (proposed)
+### Amendment 4: a member answers from its designation only while it knows the leader (accepted 2026-12-02)
 
 WP-984 found on 2026-12-02 that an empty joiner refused start as
 `JoinFileStale` (ADR-0410 Amendment 4 decision 6) from answers it got about

@@ -1621,7 +1621,11 @@ amend Stage B so the asynchronous tier precedes and does not require consensus.
   unexpired data lease, checked for a read after its snapshot is taken; it MUST
   close write and read admission before it sends a leadership transfer or a vote
   request; a release whose check fails MUST return `OutcomeUnknown` and keep
-  same-key recovery.
+  same-key recovery. While its admission is closed under this requirement, a
+  primary MUST refuse every operation that appends a service audit as retryable
+  `UNAVAILABLE` before the operation or its audit begins, writing nothing, and
+  neither that refusal nor a writer's refusal of an audit because admission is
+  closed MAY count as an audit failure.
 - `CPC-006`: A member MUST NOT apply a newly received changelog frame of an
   epoch lower than its persisted vote, but MAY drain frames durably received
   before that vote, and a designee MUST drain them, including a prepared cutover
@@ -1870,7 +1874,13 @@ amend Stage B so the asynchronous tier precedes and does not require consensus.
   MUST complete or resume after a kill at any start step with the same identity,
   and MUST refuse start with a primary store or with a store or marker of
   another identity. A join MUST be authorized only by `member add` and the
-  member leaf, never by the join file.
+  member leaf, never by the join file. A member MUST answer a member stream as
+  the designee or as `NOT_DESIGNEE` only while it knows the current leader in
+  its persisted vote's term, as that leader while its data lease is unexpired or
+  from that leader's contact within the lease duration since its last restart
+  and vote change, and its applied latest designation was made in that term;
+  otherwise it MUST answer `UNAVAILABLE`. A joiner MUST NOT treat a round with
+  any `UNAVAILABLE` answer as showing its join file stale.
 - `CPC-031`: A control-plane member MUST serve control RPCs from an endpoint its
   process holds, authorised only by `CPC-021`'s member binding under `CPC-022`'s
   checks, whether its data generation is serving, quarantined, restarting,
