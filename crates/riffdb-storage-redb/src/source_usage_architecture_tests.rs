@@ -834,9 +834,12 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // extent's rotation; no table recipe changed. Renewed for WP-1010
         // (ADR-0417 Checks): the scheduled transition trigger is read through
         // a function a `test-fixtures` build may lower; no table recipe
-        // changed.
+        // changed. Renewed for ADR-0417 Amendment 1: fullness counts the
+        // active extent's frames and reserves the sealed footer, and the
+        // epoch admission waits for checkpoints in a bounded loop; no table
+        // recipe changed.
         "store.rs",
-        "d7961dcba215268e92c06f2cd76183c2cbaf3e4cb0fa1f021cffcf39dc1a16a5",
+        "88d667043249410f09f2dd24d575694adf133e8a6d7d526f256ca459ea71dc15",
     ),
     (
         // Renewed for WP-978 (ADR-0399): `SourceCreation::LegacyFixture`,
