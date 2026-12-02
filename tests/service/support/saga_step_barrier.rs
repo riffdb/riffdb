@@ -73,6 +73,14 @@ fn observe(dir: &Path, event: &SagaStepProbeEvent) -> SagaStepProbeAction {
     let step = step_key(&saga_hex, event.direction, event.step_index);
     match event.point {
         SagaStepTestPoint::BeforeStepExecution => {
+            // A deferred step ends each executor's pass before it executes,
+            // outside any writer turn, until the deferral is released.
+            if dir.join(format!("defer.{step}")).exists()
+                && !dir.join(format!("release-defer.{step}")).exists()
+            {
+                publish_marker(dir, &format!("deferred.{step}"));
+                return SagaStepProbeAction::DeferStep;
+            }
             // Every executor that reaches an armed step is held until it is
             // released, including one that claims the saga after a lease
             // expired during the hold.
@@ -194,6 +202,46 @@ impl SagaStepBarrier {
     ) -> Result<(), String> {
         self.wait_for(&format!("reached.{}", Self::forward(saga_id, step_index)))
             .await
+    }
+
+    /// Arms a deferral of the forward step: every executor that reaches it
+    /// ends its pass before the step executes, leaving the prepared
+    /// invocation pending, until [`Self::release_deferred_forward_step`].
+    #[allow(
+        dead_code,
+        reason = "only the multi-version coexistence campaign defers a step"
+    )]
+    pub(crate) fn defer_forward_step(&self, saga_id: &str, step_index: u16) {
+        publish_marker(
+            &self.dir,
+            &format!("defer.{}", Self::forward(saga_id, step_index)),
+        );
+    }
+
+    /// Waits until an executor has deferred the armed forward step.
+    #[allow(
+        dead_code,
+        reason = "only the multi-version coexistence campaign defers a step"
+    )]
+    pub(crate) async fn wait_forward_step_deferred(
+        &self,
+        saga_id: &str,
+        step_index: u16,
+    ) -> Result<(), String> {
+        self.wait_for(&format!("deferred.{}", Self::forward(saga_id, step_index)))
+            .await
+    }
+
+    /// Ends the deferral: the next executor to claim the saga drives the step.
+    #[allow(
+        dead_code,
+        reason = "only the multi-version coexistence campaign defers a step"
+    )]
+    pub(crate) fn release_deferred_forward_step(&self, saga_id: &str, step_index: u16) {
+        publish_marker(
+            &self.dir,
+            &format!("release-defer.{}", Self::forward(saga_id, step_index)),
+        );
     }
 
     /// Lets the held forward step proceed.

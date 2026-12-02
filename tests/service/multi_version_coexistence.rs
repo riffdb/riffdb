@@ -32,7 +32,7 @@
 mod support;
 
 // The saga authority scenarios that drive most of the barrier run in
-// `saga_authority_boundary`; this binary uses only its hold.
+// `saga_authority_boundary`; this binary uses only its hold and its deferral.
 #[allow(dead_code)]
 #[path = "support/saga_step_barrier.rs"]
 mod saga_step_barrier;
@@ -760,11 +760,14 @@ async fn run_multi_version_coexistence_in(
     }
 
     // An in-flight v1 saga for the full-lifecycle run: step 1 (`org_a`) commits
-    // under v1, and the executor is held immediately before step 2 (`org_b`)
-    // executes, so its persisted v1 invocation is still pending across cutover.
+    // under v1, and every executor stops between the steps, with step 2's
+    // (`org_b`) v1 invocation persisted and pending, until the deferral is
+    // released. The executor's pass, and its writer turn, end at the deferral,
+    // as when a saga worker stops between two steps, so the cutover drains
+    // and lands while the saga is in flight.
     let in_flight_saga_id = uuid_str(501);
     if !with_blocked_sagas {
-        saga_barrier.hold_forward_step(&in_flight_saga_id, 1);
+        saga_barrier.defer_forward_step(&in_flight_saga_id, 1);
         let started_in_flight = raw_client
             .start_saga(
                 "CrossOrgCredit",
@@ -799,7 +802,7 @@ async fn run_multi_version_coexistence_in(
             ClientSagaDisposition::Admitted
         );
         saga_barrier
-            .wait_forward_step_held(&in_flight_saga_id, 1)
+            .wait_forward_step_deferred(&in_flight_saga_id, 1)
             .await?;
         let held = raw_client
             .get_saga(
@@ -903,16 +906,26 @@ async fn run_multi_version_coexistence_in(
             (ClientSagaStatus::RunningForward, 1),
             "the v1 saga must still be in flight on step 2 after the cutover: {across_cutover:?}"
         );
-        saga_barrier.release_forward_step(&in_flight_saga_id, 1);
-        let terminal_saga = raw_client
-            .await_saga(
-                &in_flight_saga_id,
-                Duration::from_secs(10),
-                AttemptBudget::new(3).expect("nonzero budget"),
-                &meta_v1,
-            )
-            .await?
-            .ok_or("awaited in-flight v1 saga not found")?;
+        saga_barrier.release_deferred_forward_step(&in_flight_saga_id, 1);
+        // The deferring executor's 30 s lease must expire before the
+        // successor's worker claims the saga; wait for it, bounded.
+        let awaiting_until = std::time::Instant::now() + Duration::from_secs(90);
+        let terminal_saga = loop {
+            let awaited = raw_client
+                .await_saga(
+                    &in_flight_saga_id,
+                    Duration::from_secs(10),
+                    AttemptBudget::new(3).expect("nonzero budget"),
+                    &meta_v1,
+                )
+                .await?
+                .ok_or("awaited in-flight v1 saga not found")?;
+            if awaited.status != ClientSagaStatus::RunningForward
+                || std::time::Instant::now() >= awaiting_until
+            {
+                break awaited;
+            }
+        };
         if terminal_saga.status != ClientSagaStatus::Completed {
             return Err(format!(
                 "in-flight v1 saga must complete across Gate A cutover: {terminal_saga:?}"

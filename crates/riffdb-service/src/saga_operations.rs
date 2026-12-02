@@ -1901,11 +1901,14 @@ async fn advance_saga_loop_with_catalog(
         };
 
         #[cfg(feature = "test-fixtures")]
-        crate::saga_test_probe::observe(
+        if crate::saga_test_probe::observe(
             crate::saga_test_probe::SagaStepTestPoint::BeforeStepExecution,
             current.saga_id(),
             &invocation,
-        );
+        ) == crate::saga_test_probe::SagaStepProbeAction::DeferStep
+        {
+            break;
+        }
         let step_outcome = execute_or_resolve_saga_step(
             service,
             control,

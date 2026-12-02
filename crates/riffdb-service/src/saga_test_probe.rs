@@ -14,7 +14,8 @@ use riffdb_types::{PendingStepInvocationV1, SagaId, SagaStepDirectionV1};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SagaStepTestPoint {
     /// The executor holds the saga and its persisted pending invocation and is
-    /// about to execute or resolve it. Blocking here holds the step in flight.
+    /// about to execute or resolve it. Blocking here holds the step in flight
+    /// inside the executor's pass. Honours [`SagaStepProbeAction::DeferStep`].
     BeforeStepExecution,
     /// A freshly prepared forward step command committed and `AdvanceSagaStep`
     /// has not been written. Honours
@@ -70,6 +71,11 @@ pub enum SagaStepProbeAction {
     /// This is the durable state two executors sharing one fencing token
     /// leave when one is denied while the other's command is still queued.
     DetachSubmission,
+    /// End the executor's pass before the step executes, writing nothing: the
+    /// prepared invocation stays pending and the saga stays claimed until its
+    /// lease expires, as when an executor stops between two steps. The pass,
+    /// and any writer turn around it, ends; a later claim drives the step.
+    DeferStep,
 }
 
 /// Result class of one submitted step command.
