@@ -11,7 +11,7 @@ amends:
   - ADR-0387 decision 8, by meeting its registration rule with fresh audited registrations at the new primary's lineage; decision 10, by replacing premise U6 with decisions 1 to 3 here; decision 11 and annex 4.5, by admitting decision 3's rebuild beside truncation; and annex 4.6 and section 6, by the annex text decision 5 names.
   - SPEC CPC-011, CPC-012 and CPC-018, and new CPC-029 (decision 5).
   - SPEC CPC-029, and the replication refusal enum by `REPLICATION_REFUSAL_BOOTSTRAP_NOT_PERMITTED` (Amendment 3 decisions 6 and 8).
-  - ADR-0414 Amendment 2 decision 3, and SPEC CPC-029 (Amendment 4 decisions 5 and 7, proposed).
+  - ADR-0414 Amendment 1 decision 2, Amendment 2 decision 3 and Amendment 3 decision 2, and SPEC CPC-029 (Amendment 4 decisions 4, 6 and 8, proposed).
 supersedes: []
 requirements: [CPC-011, CPC-012, CPC-018, CPC-029]
 packages: [WP-984]
@@ -26,7 +26,7 @@ review_triggers:
   - Position on the designee's lineage is decided other than from points and retained inheritance facts, or a second writer can write within one history incarnation.
   - A rebuild bypasses the bootstrap transfer limits, or a node runs two at once.
   - Under Amendment 3, a registration that acknowledged a point past the anchor is bootstrapped again, one awaiting bootstrap counts toward a release, barrier, cutover or catch-up check, or a hold id holds two bootstrap holds or both stream and bootstrap custody.
-  - Under Amendment 4, a bootstrap is admitted for a request lineage other than the source's current lineage or the one predecessor its minting fact names, or an artifact is cut on any lineage but the source's current one.
+  - Under Amendment 4, a bootstrap is admitted for a request lineage other than the source's current lineage or the one predecessor its minting fact names, or an artifact is cut on any lineage but the source's current one; or an empty node opens to anything but the members its join file records, or is admitted by one that is not the applied designee.
 ---
 # ADR-0410: A New Primary Registers Every Member And Rebuilds One It Cannot Stream
 
@@ -377,7 +377,42 @@ only has to rule out another database or history.
    incarnation when its control store holds one. For a `Fork` this is the
    predecessor, which decision 1 admits. Otherwise it names its join file's,
    at epoch 1, as today. No field, RPC or setting is added.
-4. **What still refuses.**
+4. **Finding the designee.** Before its first bootstrap an empty node cannot
+   apply the new designation: its control endpoint is installed only when a
+   database graph attaches (`control_plane_host.rs:1553-1565`), and control
+   RPCs are authorized against a capability store it lacks (`:1908`).
+   A join file that names a dead former designee would therefore leave it
+   retrying forever. Like an etcd or Raft client with an endpoint list, it
+   tries the members it already has. The join file lists every member's
+   endpoint and TLS identity in node id order (`ClusterJoinFileV1.members`,
+   `riffdb-types/src/cluster_join.rs:23-42`; `control_plane_host/join.rs:50-66`).
+   - **Order.** A round opens first to the designee the file names, then to
+     every other member except itself, in node id order. Each open verifies
+     that member's leaf for its recorded TLS identity, as it does for the
+     designee today. A round makes at most `MAX_CONTROL_MEMBERS_V1 - 1`
+     opens. Rounds repeat until one is admitted or the process stops, with
+     the existing open backoff between them: 100 ms doubling to 2 s
+     (`daemon_follower.rs:15-16`).
+   - **Who admits.** Only the applied designee serves a member bootstrap.
+     Every other member answers `NOT_DESIGNEE` (ADR-0414 Amendment 3), or
+     `UNAVAILABLE` if it has no designation yet. Either answer moves the
+     node to the next member. The source binds the stream to the hold its
+     applied membership records (ADR-0393 decision 8), so finding a member
+     grants nothing.
+   - **Giving up.** A round where every other member answers `NOT_DESIGNEE`
+     means the file lacks the designee, and start is refused as
+     `JoinFileStale`. So is a `FOREIGN_LINEAGE` from a member that admits it
+     as designee. Otherwise a refusal lasting `STALL_PERIOD` (20 s) writes
+     `RDB-LOG-0309` with `retry=true` and the latest refusal's existing
+     reason, `unavailable` or `not_designee`, repeated every 60 s
+     (`replication_follower_refusal.rs`).
+   - **ADR-0414.** This amends ADR-0414 Amendment 1 decision 2 and Amendment
+     3 decision 2, under which `NOT_DESIGNEE` on a first bootstrap ended
+     start. ADR-0414's review trigger on join address lists is answered
+     explicitly: no list or field is added, since the file already records
+     every member, and no membership is pulled. Once a store exists the node
+     follows its applied designation, as today.
+5. **What still refuses.**
    - `FOREIGN_LINEAGE`, with nothing written because the check precedes the
      hold: another database or catalog; an epoch above the lineage L is
      matched against; and any incarnation that is neither the source's own
@@ -388,12 +423,13 @@ only has to rule out another database or history.
      Amendment 3). One deposed but not yet aware of it is write-fenced or
      retired and refuses the hold (Amendment 3 decision 5).
    - A registration with progress past the anchor gets `bootstrap_not_permitted`.
-5. **A stale join file.** ADR-0414 Amendment 2 decision 3 now reads: a file
-   is stale when its source answers `NOT_DESIGNEE`, or `FOREIGN_LINEAGE`
-   under decision 1. A file naming the current designee and the incarnation
-   it forked from is current. A foreign, sibling or older file is still
-   `JoinFileStale` with the same remedy.
-6. **Safety.** The request lineage only gates the open. It never becomes
+6. **A stale join file.** ADR-0414 Amendment 2 decision 3 now reads: a file
+   is stale when every other member it records answers `NOT_DESIGNEE` in one
+   round, or the designee answers `FOREIGN_LINEAGE` under decision 1. A file
+   that records the current designee and the incarnation it forked from is
+   current, whichever member it names as designee. A foreign, sibling or
+   older file is still `JoinFileStale` with the same remedy.
+7. **Safety.** The request lineage only gates the open. It never becomes
    the artifact's lineage, a registration's lineage or a hold, so custody is
    Amendment 3 decision 5's: one bootstrap hold per hold id, one phase per
    registration, one rebuild per node. A predecessor names one history: a
@@ -408,28 +444,35 @@ only has to rule out another database or history.
    with the lineage decision 3 here gives it. For a joiner whose file was one
    `Fork` old, that lineage is now two `Fork`s back, so it is refused as
    stale. This fails closed.
-7. **Text.** The acceptance commit appends to SPEC `CPC-029`: "A bootstrap
+8. **Text.** The acceptance commit appends to SPEC `CPC-029`: "A bootstrap
    request MUST be admitted only for a lineage of the source's database and
    catalog that continues into its current lineage or into the predecessor
    its current incarnation's inheritance fact names; the artifact MUST be cut
    on the source's current lineage, and any other request lineage MUST be
    refused as `FOREIGN_LINEAGE`."
-8. **Design tests.** Interface safety: no application, CLI, MCP, SDK,
+9. **Design tests.** Interface safety: no application, CLI, MCP, SDK,
    protocol or configuration surface changes. No caller chooses the lineage
    an artifact is cut on, and nothing lets a request name a history the
    source did not continue. Scale: one audit-row read per bootstrap open.
-9. **Package and checks.** WP-984 implements this amendment within its
-   allowed paths. The proofs are real-daemon tests in
-   `tests/replication_control_plane/`, RED on the unpatched build first and
-   tagged `CPC-029`:
-   - `a_fork_with_an_empty_learner_bootstraps_it_and_then_counts_it`
-     (Amendment 3), asserting also that the request named the predecessor
-     incarnation and the learner's store holds the designee's.
-   - `a_bootstrap_naming_a_lineage_the_source_does_not_continue_is_refused`:
-     an empty joiner whose file names a sibling incarnation, one two `Fork`s
-     old, or another database is refused `FOREIGN_LINEAGE` and refuses start
-     as `JoinFileStale`. The source writes no bootstrap hold, and the
-     registration bytes are unchanged.
+10. **Package and checks.** WP-984 implements this amendment within its
+    allowed paths. The proofs are real-daemon tests in
+    `tests/replication_control_plane/`, RED on the unpatched build first and
+    tagged `CPC-029`:
+    - `a_fork_with_an_empty_learner_bootstraps_it_and_then_counts_it`
+      (Amendment 3), asserting also that the request named the predecessor
+      incarnation and the learner's store holds the designee's.
+    - `a_bootstrap_naming_a_lineage_the_source_does_not_continue_is_refused`:
+      an empty joiner whose file names a sibling incarnation, one two `Fork`s
+      old, or another database is refused `FOREIGN_LINEAGE` and refuses start
+      as `JoinFileStale`. The source writes no bootstrap hold, and the
+      registration bytes are unchanged.
+    - `an_empty_joiner_whose_named_designee_is_dead_bootstraps_from_the_new_designee`:
+      after a `Fork`, a joiner starts from a file naming the killed former
+      designee. It bootstraps from the new designee, found among the file's
+      members, and attaches. A member that is not the designee admits nothing
+      and writes no bootstrap hold. With every member but the dead one
+      answering `NOT_DESIGNEE`, from a file that lacks the designee, start is
+      refused as `JoinFileStale`.
 
 ## Options considered
 
