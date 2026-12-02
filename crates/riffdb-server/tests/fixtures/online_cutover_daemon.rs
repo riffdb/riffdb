@@ -113,6 +113,24 @@ fn main() -> std::process::ExitCode {
             })
             .unwrap_or_default();
         let occurrences = Mutex::new(std::collections::BTreeMap::<String, u32>::new());
+        // Induced slowness at one schedule point (`ADR-0380` Amendment 3):
+        // `RIFFDB_CUTOVER_DELAY_AT=<Point>` holds that point's thread for
+        // `RIFFDB_CUTOVER_DELAY_MS`, on its first `RIFFDB_CUTOVER_DELAY_TIMES`
+        // occurrences, or on every one until `lift.Delay` exists when no
+        // count is given. Each delayed occurrence `n` publishes
+        // `delaying.<Point>@<n>` before it waits and `delayed.<Point>@<n>`
+        // after. The delay simulates a step slowed by a loaded host; it
+        // synchronizes nothing, and the deadline counts it.
+        let delay_at = std::env::var("RIFFDB_CUTOVER_DELAY_AT").ok();
+        let delay_for = Duration::from_millis(
+            std::env::var("RIFFDB_CUTOVER_DELAY_MS")
+                .ok()
+                .map_or(0, |ms| ms.parse().expect("delay milliseconds")),
+        );
+        let delay_times: Option<u32> = std::env::var("RIFFDB_CUTOVER_DELAY_TIMES")
+            .ok()
+            .map(|times| times.parse().expect("delay count"));
+        let delayed = std::sync::atomic::AtomicU32::new(0);
         // With `RIFFDB_CUTOVER_EDGE_LOG=<file>`, every point is appended as
         // `<point> <unix micros>` for the write-park measurement (`CQA-009`),
         // with the readiness lag's sequences and bytes after it.
@@ -149,6 +167,17 @@ fn main() -> std::process::ExitCode {
                 file.write_all(line.as_bytes())
                     .expect("append the edge log");
                 file.flush().expect("flush the edge log");
+            }
+            if let Some(at) = &delay_at
+                && format!("{point:?}") == *at
+                && !dir.join("lift.Delay").exists()
+            {
+                let occurrence = delayed.fetch_add(1, Ordering::AcqRel) + 1;
+                if delay_times.is_none_or(|times| occurrence <= times) {
+                    write_marker(&dir, &format!("delaying.{at}@{occurrence}"));
+                    thread::sleep(delay_for);
+                    write_marker(&dir, &format!("delayed.{at}@{occurrence}"));
+                }
             }
             if let (Point::BeforeHoldBegin, Some(gate)) = (point, gate) {
                 *captured_gate.lock().expect("captured gate lock") = Some(Arc::clone(gate));

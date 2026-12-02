@@ -378,6 +378,9 @@ mod proposal_driver;
 #[cfg(feature = "test-fixtures")]
 #[path = "online_cutover_quorum_proposal.rs"]
 mod quorum_proposal;
+#[cfg(feature = "test-fixtures")]
+#[path = "online_cutover_hold_deadline.rs"]
+mod hold_deadline;
 
 #[cfg(feature = "test-fixtures")]
 #[path = "online_cutover_write_park.rs"]

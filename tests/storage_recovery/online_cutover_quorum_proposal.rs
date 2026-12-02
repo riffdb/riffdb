@@ -13,7 +13,7 @@ use riffdb_storage_api::{
 };
 
 /// The hold `ClusterFixture::configure_follower` names.
-const FOLLOWER: [u8; 16] = [1; 16];
+pub(super) const FOLLOWER: [u8; 16] = [1; 16];
 const ROWS: u64 = 12;
 /// The proposal deadline is `min(park ceiling - swap budget, this)`.
 const QUORUM_ACK_TIMEOUT_MS: u64 = 2_000;
@@ -38,16 +38,16 @@ fn position(point: ChangelogHistoryPointV3) -> v1::ReplicationPosition {
 
 /// What one scripted open reports.
 #[derive(Clone, Default)]
-struct Reports {
-    stage_ready: Option<ContractMigrationOperationId>,
-    prepared: Option<v1::CutoverAttempt>,
-    refused: Option<v1::CutoverPrepareRefusal>,
+pub(super) struct Reports {
+    pub(super) stage_ready: Option<ContractMigrationOperationId>,
+    pub(super) prepared: Option<v1::CutoverAttempt>,
+    pub(super) refused: Option<v1::CutoverPrepareRefusal>,
 }
 
 /// A registered follower hold driven by the test over raw gRPC. It follows
 /// the frames it receives, as a follower applies them, and opens after the
 /// last of them.
-struct ScriptedFollower {
+pub(super) struct ScriptedFollower {
     channel: tonic::transport::Channel,
     token: String,
     history: Arc<std::sync::Mutex<ChangelogHistoryStateV3>>,
@@ -56,7 +56,7 @@ struct ScriptedFollower {
 }
 
 /// One open stream, drained in the background while it is held.
-struct OpenStream {
+pub(super) struct OpenStream {
     reader: tokio::task::JoinHandle<()>,
 }
 
@@ -96,12 +96,12 @@ impl ScriptedFollower {
     }
 
     /// The follower's applied tail.
-    fn tail(&self) -> ChangelogHistoryPointV3 {
+    pub(super) fn tail(&self) -> ChangelogHistoryPointV3 {
         self.history.lock().expect("history").tail()
     }
 
     /// The held notices received so far.
-    fn held(&self) -> Vec<v1::CutoverAttempt> {
+    pub(super) fn held(&self) -> Vec<v1::CutoverAttempt> {
         self.held.lock().expect("held notices").clone()
     }
 
@@ -110,7 +110,7 @@ impl ScriptedFollower {
     /// reconnects; each open renews the report. Every frame it applies is
     /// acknowledged on the open stream (`ADR-0413` decision 2), which renews
     /// the report's position.
-    fn open(&self, reports: Reports) -> OpenStream {
+    pub(super) fn open(&self, reports: Reports) -> OpenStream {
         self.spawn(reports, Arc::clone(&self.history), false)
     }
 
@@ -239,14 +239,14 @@ impl ScriptedFollower {
     }
 }
 
-struct QuorumProposal {
-    fixture: ClusterFixture,
-    barrier_dir: PathBuf,
-    primary: ChildProcessController,
-    client: RiffDbClient,
-    app_meta: CallMetadata,
-    operation_id: ContractMigrationOperationId,
-    follower: ScriptedFollower,
+pub(super) struct QuorumProposal {
+    pub(super) fixture: ClusterFixture,
+    pub(super) barrier_dir: PathBuf,
+    pub(super) primary: ChildProcessController,
+    pub(super) client: RiffDbClient,
+    pub(super) app_meta: CallMetadata,
+    pub(super) operation_id: ContractMigrationOperationId,
+    pub(super) follower: ScriptedFollower,
     /// A fence capability, the registered follower's target and its
     /// registration generation, for `FenceReplicationPrimary`.
     fence: (CallMetadata, v1::ReplicationFollowerTarget, u64),
@@ -260,6 +260,18 @@ impl QuorumProposal {
     /// As [`Self::start`], with the primary under the Hardened commit
     /// profile when `hardened`.
     async fn start_profile(label: &str, seed: u8, park_at: &[&str], hardened: bool) -> Self {
+        Self::start_profile_with_env(label, seed, park_at, hardened, &[]).await
+    }
+
+    /// As [`Self::start_profile`], with the primary's cutover fixture given
+    /// `env` as well.
+    pub(super) async fn start_profile_with_env(
+        label: &str,
+        seed: u8,
+        park_at: &[&str],
+        hardened: bool,
+        env: &[(&str, &str)],
+    ) -> Self {
         let fixture = ClusterFixture::new(label);
         if hardened {
             let document = fs::read_to_string(fixture.config("primary")).expect("read config");
@@ -386,8 +398,9 @@ impl QuorumProposal {
         fs::write(fixture.config("primary"), document).expect("write config");
 
         let park = park_at.join(",");
-        let primary = fixture
-            .start_cutover_fixture(&barrier_dir, &[("RIFFDB_CUTOVER_PARK_AT", park.as_str())]);
+        let mut envs = vec![("RIFFDB_CUTOVER_PARK_AT", park.as_str())];
+        envs.extend_from_slice(env);
+        let primary = fixture.start_cutover_fixture(&barrier_dir, &envs);
         let mut client = fixture.client("primary").await;
         let follower = ScriptedFollower::connect(&fixture, token, history).await;
         let operation_id = operation_id(seed.wrapping_add(1));
@@ -450,7 +463,7 @@ impl QuorumProposal {
         panic!("no directory for the operation");
     }
 
-    fn receipt(&self) -> OnlineContractMigrationReceiptV1 {
+    pub(super) fn receipt(&self) -> OnlineContractMigrationReceiptV1 {
         OnlineContractMigrationReceiptV1::decode_canonical(
             &fs::read(self.operation_directory().join("online-receipt-v1"))
                 .expect("read the receipt"),
@@ -459,7 +472,7 @@ impl QuorumProposal {
     }
 
     /// The durable proposal: its attempt, `P` and `C`, from the sidecar.
-    fn proposal(&self) -> (v1::CutoverAttempt, ChangelogHistoryPointV3) {
+    pub(super) fn proposal(&self) -> (v1::CutoverAttempt, ChangelogHistoryPointV3) {
         let path = self.operation_directory().join("online-proposal-v1");
         let sidecar = OnlineMigrationProposalSidecarV1::decode_recovering(
             &fs::read(path).expect("read the proposal sidecar"),
@@ -502,14 +515,14 @@ impl QuorumProposal {
     }
 
     /// Releases the parked edge `entry` (`Edge` or `Edge@n`).
-    fn release(&self, entry: &str) {
+    pub(super) fn release(&self, entry: &str) {
         release_barrier_file(&self.barrier_dir, &format!("release.{entry}"));
     }
 
     /// Waits until the follower has applied every frame through `point`. A
     /// follower past `P` means a transaction committed after `P` while the
     /// attempt was proposed, which ends the attempt (`ADR-0380` decision 1).
-    async fn wait_follower_at(&self, point: ChangelogHistoryPointV3) {
+    pub(super) async fn wait_follower_at(&self, point: ChangelogHistoryPointV3) {
         let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
         loop {
             let tail = self.follower.tail();
@@ -535,7 +548,7 @@ impl QuorumProposal {
 
     /// Waits for the barrier marker `name` (`reached.<edge>` or
     /// `parked.<entry>`) without consuming it.
-    async fn wait_marker(&self, name: &str) {
+    pub(super) async fn wait_marker(&self, name: &str) {
         self.wait_any_marker(&[name]).await;
     }
 
