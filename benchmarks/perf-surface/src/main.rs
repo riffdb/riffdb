@@ -5,8 +5,8 @@
 use std::path::PathBuf;
 
 use riffdb_perf_surface::daemon::riffdbd_binary;
-use riffdb_perf_surface::measure::{VariantMeasurement, measure_variant};
-use riffdb_perf_surface::{contract_source, variants};
+use riffdb_perf_surface::measure::{VariantMeasurement, measure_variant_delivering};
+use riffdb_perf_surface::{OUTBOX_VARIANT, contract_source, variants};
 
 fn main() -> std::process::ExitCode {
     let documents: u64 = std::env::var("PERF_SURFACE_DOCUMENTS")
@@ -61,13 +61,14 @@ fn main() -> std::process::ExitCode {
         }
         let run_dir = root.join(&name);
         let source = contract_source(&mechanisms);
-        match runtime.block_on(measure_variant(
+        match runtime.block_on(measure_variant_delivering(
             &binary,
             &run_dir,
             &name,
             &source,
             documents,
             concurrency,
+            name == OUTBOX_VARIANT,
         )) {
             Ok(measurement) => {
                 report_row(&measurement);
@@ -96,9 +97,11 @@ fn report_row(measurement: &VariantMeasurement) {
          writer_busy_us_per_doc={busy:.1} \
          rotations={rotations} \
          rotation_waits={waits} \
-         first_deploy_ms={deploy:.0} \
+         first_deploy_ms={deploy:.0} lifecycle_ms={lifecycle:.0} \
+         in_place_on_demand={in_place} \
+         write_p50_ms={p50:.2} write_p99_ms={p99:.2} write_max_ms={max:.1} \
          commit_us_per_doc={commit:.1} \
-         final_apply_us_per_doc={apply:.1}",
+         final_apply_us_per_doc={apply:.1}{outbox}",
         name = measurement.name,
         documents = measurement.documents,
         clients = measurement.concurrency,
@@ -116,6 +119,29 @@ fn report_row(measurement: &VariantMeasurement) {
             .rotation_waits
             .map_or_else(|| "none".to_owned(), |waits| waits.to_string()),
         deploy = measurement.first_deploy.as_secs_f64() * 1000.0,
+        lifecycle = measurement.lifecycle.as_secs_f64() * 1000.0,
+        in_place = measurement
+            .in_place_on_demand
+            .map_or_else(|| "none".to_owned(), |count| count.to_string()),
+        p50 = measurement.write_p50.as_secs_f64() * 1000.0,
+        p99 = measurement.write_p99.as_secs_f64() * 1000.0,
+        max = measurement.write_max.as_secs_f64() * 1000.0,
+        outbox = measurement
+            .outbox
+            .as_ref()
+            .map_or_else(String::new, |outbox| {
+                format!(
+                    " outbox_events={events} outbox_delivered_in_window={delivered} \
+                 outbox_lag_max_ms={max:.0} outbox_lag_p99_ms={p99:.0} \
+                 outbox_lags_over_1s={over} outbox_idle_after_ms={idle:.0}",
+                    events = outbox.events,
+                    delivered = outbox.delivered_in_window,
+                    max = outbox.max_lag.as_secs_f64() * 1000.0,
+                    p99 = outbox.p99_lag.as_secs_f64() * 1000.0,
+                    over = outbox.lags_over_one_second,
+                    idle = outbox.idle_after.as_secs_f64() * 1000.0,
+                )
+            }),
         commit = measurement.commit_us_per_document(),
         apply = measurement.final_apply_us_per_document(),
     );

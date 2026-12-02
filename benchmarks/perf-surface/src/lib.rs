@@ -46,8 +46,12 @@ impl Mechanism {
     }
 }
 
+/// The variant measured with outbox delivery beside ordered writes.
+pub const OUTBOX_VARIANT: &str = "outbox";
+
 /// The variants a run measures: a baseline carrying none of the mechanisms,
-/// then the baseline plus exactly one of them.
+/// then the baseline plus exactly one of them, all of them together, and
+/// the baseline contract under outbox delivery.
 #[must_use]
 pub fn variants() -> Vec<(String, Vec<Mechanism>)> {
     let mut all = vec![("base".to_owned(), Vec::new())];
@@ -55,6 +59,9 @@ pub fn variants() -> Vec<(String, Vec<Mechanism>)> {
         all.push((mechanism.as_str().to_owned(), vec![mechanism]));
     }
     all.push(("all".to_owned(), Mechanism::ALL.to_vec()));
+    // The base contract, measured with outbox delivery beside ordered writes
+    // (ADR-0417's perf gate); the harness keys the delivery off this name.
+    all.push((OUTBOX_VARIANT.to_owned(), Vec::new()));
     all
 }
 

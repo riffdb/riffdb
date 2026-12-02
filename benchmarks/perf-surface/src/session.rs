@@ -513,6 +513,93 @@ pub async fn issue_command_capability(
     }
 }
 
+/// Mints a capability that may only read server statistics, which carry the
+/// pending outbox delivery count the outbox variant samples.
+pub async fn issue_statistics_capability(
+    endpoint: &str,
+    bootstrap_token: &str,
+) -> Result<String, SessionError> {
+    use riffdb_client_rust::generate_capability_id;
+    use v1::capability_permission::Permission;
+
+    let mut client = admin_client(endpoint).await?;
+    let admin = bearer(bootstrap_token)?;
+    let capability_id = generate_capability_id()
+        .map_err(|_| SessionError::Bootstrap("capability id".to_owned()))?;
+    let created = client
+        .create_capability(
+            v1::CreateCapabilityRequest {
+                request_id: request_id_bytes()?,
+                mode: v1::CapabilityCreateMode::Normal as i32,
+                capability_id: capability_id.into_bytes().to_vec(),
+                principal_id: "perf-surface-statistics".to_owned(),
+                actor_kind: v1::ActorKind::Service as i32,
+                requested_lifetime_seconds: CAPABILITY_LIFETIME_SECONDS,
+                audiences: vec![AUDIENCE.to_owned()],
+                grant: Some(v1::CapabilityGrant {
+                    tenant_scope: Some(v1::TenantScope {
+                        scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),
+                    }),
+                    partition_scope: Some(v1::PartitionScope {
+                        scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
+                    }),
+                    permissions: vec![v1::CapabilityPermission {
+                        permission: Some(Permission::ReadStatistics(v1::Unit {})),
+                    }],
+                    field_visibility: Vec::new(),
+                    max_scan_rows: 1,
+                    approval_required: Vec::new(),
+                    row_policy: None,
+                    export: None,
+                    reimport: None,
+                    vector_inspection: None,
+                }),
+            },
+            &admin,
+        )
+        .await
+        .map_err(|error| SessionError::Rpc(format!("create_capability: {error:?}")))?;
+    match created.result {
+        Some(v1::create_capability_response::Result::Normal(normal)) => match normal.result {
+            Some(v1::normal_create_capability_result::Result::Created(created)) => {
+                Ok(created.token)
+            }
+            other => Err(SessionError::Rpc(format!(
+                "statistics capability was not newly created: {other:?}"
+            ))),
+        },
+        other => Err(SessionError::Rpc(format!(
+            "create_capability returned an unexpected shape: {other:?}"
+        ))),
+    }
+}
+
+/// The server's pending outbox delivery count.
+pub async fn pending_outbox_deliveries(
+    client: &mut RiffDbClient,
+    metadata: &CallMetadata,
+) -> Result<u64, SessionError> {
+    let stats = client
+        .stats(
+            v1::StatsRequest {
+                request_id: request_id_bytes()?,
+            },
+            metadata,
+        )
+        .await
+        .map_err(|error| SessionError::Rpc(format!("stats: {error:?}")))?;
+    stats
+        .pending_outbox_deliveries
+        .ok_or_else(|| SessionError::Rpc("stats carry no outbox pending count".to_owned()))
+}
+
+/// A client for administrative and statistics calls.
+pub async fn admin_client(endpoint: &str) -> Result<RiffDbClient, SessionError> {
+    RiffDbClient::connect(transport_endpoint(endpoint)?)
+        .await
+        .map_err(|error| SessionError::Connect(format!("{error:?}")))
+}
+
 /// Metadata for a bearer token.
 pub fn bearer(token: &str) -> Result<CallMetadata, SessionError> {
     Ok(CallMetadata::authenticated(

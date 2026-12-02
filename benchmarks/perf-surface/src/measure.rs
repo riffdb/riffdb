@@ -18,15 +18,50 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use riffdb_client_rust::{ApplicationUuid, ApplicationValue};
 
 use crate::daemon::Daemon;
 use crate::session::{
-    SessionError, application_client, attempts, bearer, bootstrap_and_deploy, command,
-    drain_projection, issue_command_capability, publish_document_input,
+    SessionError, admin_client, application_client, attempts, bearer, bootstrap_and_deploy,
+    command, drain_projection, issue_command_capability, issue_statistics_capability,
+    pending_outbox_deliveries, publish_document_input,
 };
+
+/// The outbox variant's daemon configuration: delivery to the durable local
+/// spool beside the database.
+pub const OUTBOX_CONFIGURATION: &str = "[maintenance.outbox]\nkind = \"durable_local\"\n";
+
+/// The outbox variant's pause between event-emitting commands. At the
+/// 2,000 ordered writes per second the gate asks for, each delivery's
+/// admission then finds a suffix of about 400 transitions, past the
+/// 256-transition bound a source drain may materialize under the writer
+/// lease, so every delivery takes the in-place checkpoint path (ADR-0417
+/// decision 9). `PERF_SURFACE_OUTBOX_PACE_MS` overrides it.
+const OUTBOX_PACE: Duration = Duration::from_millis(200);
+
+/// How often the outbox variant samples the pending delivery count.
+const OUTBOX_SAMPLE: Duration = Duration::from_millis(10);
+
+/// The outbox variant's delivery figures, over the timed window.
+#[derive(Clone, Debug)]
+pub struct OutboxDelivery {
+    /// Event-emitting commands committed in the window.
+    pub events: u64,
+    /// Of those, events delivered before the window closed.
+    pub delivered_in_window: u64,
+    /// Largest commit-to-delivery lag, at the sampling resolution.
+    pub max_lag: Duration,
+    /// 99th percentile commit-to-delivery lag.
+    pub p99_lag: Duration,
+    /// Events whose delivery took more than one second.
+    pub lags_over_one_second: u64,
+    /// Time after the window until nothing was pending.
+    pub idle_after: Duration,
+}
 
 /// What one variant cost.
 #[derive(Clone, Debug)]
@@ -44,6 +79,10 @@ pub struct VariantMeasurement {
     /// database. Spare-extent preparation at open used to land here
     /// (ADR-0317 Amendment 1); it is reported so a regression shows.
     pub first_deploy: Duration,
+    /// Wall time of the fresh database's whole lifecycle: open, bootstrap,
+    /// first deploy, the writes and a clean close. A spare fill a clean close
+    /// has to join lands here (ADR-0317 Amendment 2).
+    pub lifecycle: Duration,
     /// Rotations that found no published spare extent and waited for one,
     /// from the daemon's journal spare census. Zero when the spare is
     /// prepared in time (ADR-0317 Amendment 1 item 5). `None` only for a
@@ -56,6 +95,18 @@ pub struct VariantMeasurement {
     /// in-place checkpoints, every asynchronous checkpoint start rotated, so
     /// the writer checkpoint census's start count is read instead.
     pub rotations: Option<u64>,
+    /// In-place checkpoints an outbox or other source admission started,
+    /// from the journal spare census. `None` for a daemon without them.
+    pub in_place_on_demand: Option<u64>,
+    /// Median and 99th percentile latency of the timed writes.
+    pub write_p50: Duration,
+    /// See [`Self::write_p50`].
+    pub write_p99: Duration,
+    /// The slowest timed write: an admission that waited, for a rotation or
+    /// anything else, shows here.
+    pub write_max: Duration,
+    /// Delivery figures of the outbox variant; `None` for the others.
+    pub outbox: Option<OutboxDelivery>,
     /// Wall time spent waiting for the projection to reach the authoritative
     /// head after the publish phase. Zero for a variant that declares none.
     /// Reported rather than folded into `elapsed`, so a throughput figure and
@@ -173,8 +224,25 @@ pub async fn measure_variant(
     documents: u64,
     concurrency: usize,
 ) -> Result<VariantMeasurement, SessionError> {
+    measure_variant_delivering(binary, run_dir, name, source, documents, concurrency, false).await
+}
+
+/// As [`measure_variant`]; with `outbox`, the outbox variant: the daemon
+/// delivers to its durable local spool, the timed writers create workspaces,
+/// which emit nothing, and one paced emitter publishes documents whose
+/// events the outbox delivers beside them.
+pub async fn measure_variant_delivering(
+    binary: &Path,
+    run_dir: &Path,
+    name: &str,
+    source: &str,
+    documents: u64,
+    concurrency: usize,
+    outbox: bool,
+) -> Result<VariantMeasurement, SessionError> {
     let concurrency = concurrency.max(1);
-    let daemon = Daemon::start(binary, run_dir)
+    let opened = Instant::now();
+    let daemon = Daemon::start_configured(binary, run_dir, outbox.then_some(OUTBOX_CONFIGURATION))
         .map_err(|error| SessionError::Rpc(format!("daemon start: {error}")))?;
     let endpoint = daemon.endpoint();
     // The shutdown census lines on stderr are written after `shutdown`
@@ -239,6 +307,69 @@ pub async fn measure_variant(
     let busy_before = daemon
         .writer_busy_us()
         .map_err(|error| SessionError::Rpc(format!("writer busy before: {error}")))?;
+    // The outbox variant's ordered writers create workspaces, which emit
+    // nothing; one paced emitter publishes documents, whose events the
+    // outbox delivers, and a sampler reads the pending delivery count.
+    let window_closed = Arc::new(AtomicBool::new(false));
+    let emitted = Arc::new(AtomicU64::new(0));
+    let outbox_tasks = if outbox {
+        let statistics = bearer(&issue_statistics_capability(&endpoint, &bootstrap_token).await?)?;
+        let mut sampler_client = admin_client(&endpoint).await?;
+        let mut emitter = application_client(&endpoint).await?;
+        let pace = std::env::var("PERF_SURFACE_OUTBOX_PACE_MS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .map_or(OUTBOX_PACE, Duration::from_millis);
+        let closed = Arc::clone(&window_closed);
+        let count = Arc::clone(&emitted);
+        let metadata = metadata.clone();
+        let body = body.clone();
+        let embedding = embedding.clone();
+        let emitter = tokio::spawn(async move {
+            let mut committed = Vec::new();
+            let mut index = 0_u64;
+            while !closed.load(Ordering::Acquire) {
+                tokio::time::sleep(pace).await;
+                let mut document = [0_u8; 16];
+                document[..8].copy_from_slice(&index.to_be_bytes());
+                document[8] = 0xE7;
+                let input = publish_document_input(
+                    workspace,
+                    document,
+                    format!("emitted-{index}"),
+                    title.to_owned(),
+                    body.clone(),
+                    body.len() as i64,
+                    embedding.clone(),
+                );
+                emitter
+                    .execute_command(command("PublishDocument", input)?, attempts(), &metadata)
+                    .await
+                    .map_err(|error| SessionError::Rpc(format!("emit {index}: {error:?}")))?;
+                committed.push(Instant::now());
+                count.fetch_add(1, Ordering::AcqRel);
+                index += 1;
+            }
+            Ok::<_, SessionError>(committed)
+        });
+        let closed = Arc::clone(&window_closed);
+        let count = Arc::clone(&emitted);
+        let sampler = tokio::spawn(async move {
+            // (instant, events delivered so far): emitted less pending.
+            let mut samples = Vec::new();
+            while !closed.load(Ordering::Acquire) {
+                let before = count.load(Ordering::Acquire);
+                let pending = pending_outbox_deliveries(&mut sampler_client, &statistics).await?;
+                samples.push((Instant::now(), before.saturating_sub(pending)));
+                tokio::time::sleep(OUTBOX_SAMPLE).await;
+            }
+            Ok::<_, SessionError>((samples, sampler_client, statistics))
+        });
+        Some((emitter, sampler))
+    } else {
+        None
+    };
+
     let started = Instant::now();
     let mut tasks = Vec::with_capacity(concurrency);
     for (slot, mut publisher) in publishers.into_iter().enumerate() {
@@ -250,7 +381,36 @@ pub async fn measure_variant(
         let start = u64::try_from(slot).unwrap_or(0);
         tasks.push(tokio::spawn(async move {
             let mut index = start;
+            let mut latencies = Vec::new();
             while index < documents {
+                if outbox {
+                    let mut created = [0_u8; 16];
+                    created[..8].copy_from_slice(&index.to_be_bytes());
+                    created[8] = 0x0B;
+                    let mut input = BTreeMap::new();
+                    input.insert(
+                        "idempotency_key".to_owned(),
+                        ApplicationValue::String(format!("workspace-{index}")),
+                    );
+                    input.insert(
+                        "workspace_id".to_owned(),
+                        ApplicationValue::Uuid(ApplicationUuid::from_bytes(created)),
+                    );
+                    input.insert(
+                        "name".to_owned(),
+                        ApplicationValue::String("ordered".to_owned()),
+                    );
+                    let sent = Instant::now();
+                    publisher
+                        .execute_command(command("CreateWorkspace", input)?, attempts(), &metadata)
+                        .await
+                        .map_err(|error| {
+                            SessionError::Rpc(format!("CreateWorkspace {index}: {error:?}"))
+                        })?;
+                    latencies.push(sent.elapsed());
+                    index += stride;
+                    continue;
+                }
                 let mut document = [0_u8; 16];
                 document[..8].copy_from_slice(&index.to_be_bytes());
                 document[8] = 0x5A;
@@ -263,22 +423,71 @@ pub async fn measure_variant(
                     body.len() as i64,
                     embedding.clone(),
                 );
+                let sent = Instant::now();
                 publisher
                     .execute_command(command("PublishDocument", input)?, attempts(), &metadata)
                     .await
                     .map_err(|error| {
                         SessionError::Rpc(format!("PublishDocument {index}: {error:?}"))
                     })?;
+                latencies.push(sent.elapsed());
                 index += stride;
             }
-            Ok::<(), SessionError>(())
+            Ok::<Vec<Duration>, SessionError>(latencies)
         }));
     }
+    let mut latencies = Vec::new();
     for task in tasks {
-        task.await
-            .map_err(|error| SessionError::Rpc(format!("publisher panicked: {error}")))??;
+        latencies.extend(
+            task.await
+                .map_err(|error| SessionError::Rpc(format!("publisher panicked: {error}")))??,
+        );
     }
     let elapsed = started.elapsed();
+    window_closed.store(true, Ordering::Release);
+    latencies.sort_unstable();
+    let percentile = |fraction: f64| -> Duration {
+        if latencies.is_empty() {
+            return Duration::ZERO;
+        }
+        let rank = ((latencies.len() as f64 * fraction).ceil() as usize).clamp(1, latencies.len());
+        latencies[rank - 1]
+    };
+    let (write_p50, write_p99, write_max) = (percentile(0.50), percentile(0.99), percentile(1.0));
+    let outbox = match outbox_tasks {
+        Some((emitter, sampler)) => {
+            let committed = emitter
+                .await
+                .map_err(|error| SessionError::Rpc(format!("emitter panicked: {error}")))??;
+            let (samples, mut client, statistics) = sampler
+                .await
+                .map_err(|error| SessionError::Rpc(format!("sampler panicked: {error}")))??;
+            let window_end = started + elapsed;
+            let idle_started = Instant::now();
+            let idle_deadline = idle_started + Duration::from_secs(120);
+            let mut tail = Vec::new();
+            loop {
+                let pending = pending_outbox_deliveries(&mut client, &statistics).await?;
+                let now = Instant::now();
+                tail.push((now, (committed.len() as u64).saturating_sub(pending)));
+                if pending == 0 {
+                    break;
+                }
+                if now > idle_deadline {
+                    return Err(SessionError::Rpc(format!(
+                        "the outbox kept {pending} deliveries pending"
+                    )));
+                }
+                tokio::time::sleep(OUTBOX_SAMPLE).await;
+            }
+            let idle_after = idle_started.elapsed();
+            let samples = samples.into_iter().chain(tail).collect::<Vec<_>>();
+            Some(outbox_delivery(
+                &committed, &samples, window_end, idle_after,
+            ))
+        }
+        None => None,
+    };
     // A unit's busy time is counted when the unit completes, which can trail
     // its last acknowledgement slightly; at most one group lands outside the
     // window, against the thousands of documents a run publishes.
@@ -323,6 +532,7 @@ pub async fn measure_variant(
     let stdout = daemon
         .shutdown()
         .map_err(|error| SessionError::Rpc(format!("shutdown: {error}")))?;
+    let lifecycle = opened.elapsed();
     let census = parse_frame_census(&stdout)
         .ok_or_else(|| SessionError::Rpc("shutdown emitted no writer frame census".to_owned()))?;
 
@@ -331,6 +541,7 @@ pub async fn measure_variant(
     let stderr = stderr.lock().map(|lines| lines.clone()).unwrap_or_default();
     let rotation_waits = parse_rotation_waits(&stderr);
     let rotations = parse_rotations(&stderr).or_else(|| parse_checkpoint_starts(&stdout));
+    let in_place_on_demand = parse_spare_census_field(&stderr, "in_place_on_demand");
 
     Ok(VariantMeasurement {
         name: name.to_owned(),
@@ -339,8 +550,14 @@ pub async fn measure_variant(
         concurrency,
         elapsed,
         first_deploy,
+        lifecycle,
         rotation_waits,
         rotations,
+        in_place_on_demand,
+        write_p50,
+        write_p99,
+        write_max,
+        outbox,
         committed_commands: census.0,
         frame_bytes: census.1,
         segment_bytes: census.2,
@@ -353,6 +570,65 @@ pub async fn measure_variant(
             .cloned()
             .collect(),
     })
+}
+
+/// Each event's commit-to-delivery lag: event `i` (from 1) is delivered at
+/// the first sample whose delivered count reaches `i`.
+fn outbox_delivery(
+    committed: &[Instant],
+    samples: &[(Instant, u64)],
+    window_end: Instant,
+    idle_after: Duration,
+) -> OutboxDelivery {
+    let mut lags = Vec::with_capacity(committed.len());
+    let mut next = 0;
+    for (ordinal, commit) in committed.iter().enumerate() {
+        let wanted = ordinal as u64 + 1;
+        while next < samples.len() && samples[next].1 < wanted {
+            next += 1;
+        }
+        let delivered = samples
+            .get(next)
+            .map_or(window_end + idle_after, |(at, _)| *at);
+        lags.push(delivered.saturating_duration_since(*commit));
+    }
+    let delivered_in_window = samples
+        .iter()
+        .filter(|(at, _)| *at <= window_end)
+        .map(|(_, delivered)| *delivered)
+        .max()
+        .unwrap_or(0);
+    let lags_over_one_second = lags
+        .iter()
+        .filter(|lag| **lag > Duration::from_secs(1))
+        .count() as u64;
+    let max_lag = lags.iter().copied().max().unwrap_or_default();
+    lags.sort_unstable();
+    let p99_lag = if lags.is_empty() {
+        Duration::ZERO
+    } else {
+        lags[((lags.len() as f64 * 0.99).ceil() as usize).clamp(1, lags.len()) - 1]
+    };
+    OutboxDelivery {
+        events: committed.len() as u64,
+        delivered_in_window,
+        max_lag,
+        p99_lag,
+        lags_over_one_second,
+        idle_after,
+    }
+}
+
+/// Reads one numeric field of the journal spare census on stderr.
+fn parse_spare_census_field(stderr: &[String], name: &str) -> Option<u64> {
+    stderr
+        .iter()
+        .rev()
+        .find_map(|line| line.strip_prefix("riffdb-journal-spare-census-v1\t"))?
+        .split('\t')
+        .find_map(|field| field.strip_prefix(name)?.strip_prefix('='))?
+        .parse()
+        .ok()
 }
 
 /// Reads (commands, frame bytes, segment bytes) from the writer frame census.

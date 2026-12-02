@@ -73,8 +73,22 @@ pub struct Daemon {
 impl Daemon {
     /// Starts one daemon against a fresh database under `run_dir`.
     pub fn start(binary: &Path, run_dir: &Path) -> Result<Self, DaemonError> {
+        Self::start_configured(binary, run_dir, None)
+    }
+
+    /// As [`Self::start`], with `configuration` as the daemon's TOML
+    /// configuration file when it is given.
+    pub fn start_configured(
+        binary: &Path,
+        run_dir: &Path,
+        configuration: Option<&str>,
+    ) -> Result<Self, DaemonError> {
         let io = |error: std::io::Error| DaemonError::Io(error.to_string());
         std::fs::create_dir_all(run_dir).map_err(io)?;
+        let config_path = run_dir.join("riffdbd.toml");
+        if let Some(configuration) = configuration {
+            write_protected(&config_path, configuration.as_bytes()).map_err(io)?;
+        }
         let database = run_dir.join("riffdb.redb");
         let backups = run_dir.join("backups");
         std::fs::create_dir_all(&backups).map_err(io)?;
@@ -92,7 +106,11 @@ impl Daemon {
             .and_then(|listener| listener.local_addr())
             .map_err(io)?;
 
-        let mut child = Command::new(binary)
+        let mut command = Command::new(binary);
+        if configuration.is_some() {
+            command.arg("--config").arg(&config_path);
+        }
+        let mut child = command
             .arg("--database")
             .arg(&database)
             .arg("--backup-root")
