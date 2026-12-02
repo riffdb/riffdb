@@ -207,7 +207,8 @@ impl Barrier {
         let root = shared.capture_checkpoint_root()?;
         // `ADR-0413` Amendment 2 decision 4: the drain above may have carried
         // hold advances whose commit alone moved the epoch. The owner's other
-        // evidence is rebased by its next turn.
+        // evidence is rebased by its next turn. A failed rebase leaves the
+        // walk qualified for no epoch, and the caller retires it.
         if walk.is_complete()
             && !walk.qualifies(epoch)
             && let Some(outcomes) = shared.hold_advance_offers.rebase_at(epoch)

@@ -251,6 +251,12 @@ impl RetainedHistoryValidation {
         if !self.qualifies(epoch) || !self.is_complete() {
             return Ok(false);
         }
+        self.continue_qualified_source(root)
+    }
+
+    /// [`Self::continue_source`] once the caller checked the walk is complete
+    /// and qualified for the root's epoch. False before any change.
+    fn continue_qualified_source(&mut self, root: ValidationSource) -> Result<bool, StorageError> {
         if root.publication() == self.source_identity {
             self.root = Some(root);
             return Ok(true);
@@ -281,6 +287,10 @@ impl RetainedHistoryValidation {
         root: &ValidationSource,
         history: ChangelogHistoryStateV3,
     ) -> Result<(), StorageError> {
+        #[cfg(test)]
+        if rebind_fault::take() {
+            return Err(corrupt());
+        }
         self.registrations.rebind_unchanged(history)?;
         if let Some(fence) = &mut self.fence {
             let meta = root.open_table(META).map_err(table_error)?;
@@ -407,7 +417,10 @@ impl RetainedHistoryValidation {
     /// only by them. On `root`, each advanced hold must hold exactly its
     /// outcome's bytes and every hold must validate against its receipt;
     /// ordinary continuation then validates the appended receipts. False
-    /// leaves the walk unqualified, so its caller revokes it.
+    /// leaves the walk unqualified, so its caller revokes it. The walk is
+    /// qualified for `epoch` only once the continuation succeeded; an error
+    /// can leave its evidence partly rebound, so it leaves the walk qualified
+    /// for no epoch, and its caller retires it.
     pub(crate) fn rebase_carried_hold_advance(
         &mut self,
         root: ValidationSource,
@@ -438,12 +451,17 @@ impl RetainedHistoryValidation {
             }
             crate::changelog_v3_roots::validate_source_holds(&holds, history, &root)?;
         }
-        self.qualification = Some(epoch);
-        if self.continue_source(root, epoch)? {
-            return Ok(true);
+        match self.continue_qualified_source(root) {
+            Ok(true) => {
+                self.bind_qualification(epoch);
+                Ok(true)
+            }
+            Ok(false) => Ok(false),
+            Err(error) => {
+                self.qualification = None;
+                Err(error)
+            }
         }
-        self.qualification = Some(epoch - 1);
-        Ok(false)
     }
 
     pub(crate) fn advance(&mut self, limit: EvidencePageLimit) -> Result<bool, StorageError> {
@@ -642,6 +660,23 @@ impl RetainedHistoryValidation {
 
 fn corrupt() -> StorageError {
     storage_error(StorageErrorKind::CorruptData)
+}
+
+/// A test-only fault: the next rebind of native evidence on this thread
+/// fails, after the walk's rebase or continuation was admitted.
+#[cfg(test)]
+pub(crate) mod rebind_fault {
+    thread_local! {
+        static NEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    pub(crate) fn arm() {
+        NEXT.with(|next| next.set(true));
+    }
+
+    pub(super) fn take() -> bool {
+        NEXT.with(std::cell::Cell::take)
+    }
 }
 
 #[cfg(test)]

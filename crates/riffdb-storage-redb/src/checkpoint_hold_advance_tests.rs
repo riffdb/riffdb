@@ -663,3 +663,106 @@ fn the_owner_rebases_across_each_carried_advance_unless_another_write_moved_the_
         }
     }
 }
+
+// ADR-0413 Amendment 2 decision 4: the walk is qualified for the carried
+// epoch only once its rebase succeeded. A rebase whose continuation fails
+// after it began rebinding the walk's evidence leaves the walk qualified for
+// no epoch, so no admission uses the partly rebound state, and the owner
+// retires it.
+#[test]
+// req: REP-006
+fn a_failed_rebase_leaves_the_walk_qualified_for_no_epoch_and_the_owner_retires_it() {
+    for through_owner in [false, true] {
+        let (_scope, mut ports, _) = attached();
+        let mut control = ports.replication_source_control();
+        let acknowledged = journal(&mut ports, 0, 3);
+        validated(&mut control, &ports);
+        let bound = epoch(&ports);
+        assert!(offer(&ports, acknowledged.tail()));
+        barrier_drain(&ports);
+        assert_eq!(
+            epoch(&ports),
+            bound + 1,
+            "the carried advance moves the epoch"
+        );
+        crate::changelog_v3_retained_validation::rebind_fault::arm();
+        if through_owner {
+            assert!(
+                control.advance_source_proof_off_gate().is_err(),
+                "the owner's turn fails with its rebase"
+            );
+            assert!(
+                control.online_validation.is_none(),
+                "the owner retires a walk whose rebase failed"
+            );
+            continue;
+        }
+        let outcomes = ports
+            .shared
+            .hold_advance_offers
+            .rebase_at(bound + 1)
+            .expect("the carrying commit recorded its advances");
+        let walk = control.online_validation.as_mut().unwrap();
+        walk.release_completed_pin();
+        let source = ports.shared.capture_source_validation_pin().unwrap();
+        assert!(
+            walk.rebase_carried_hold_advance(source, &outcomes, bound + 1)
+                .is_err()
+        );
+        assert!(
+            !walk.qualifies(bound + 1),
+            "a failed rebase is not qualified for the carried epoch"
+        );
+        assert!(
+            !walk.qualifies(bound),
+            "a failed rebase is not qualified for its bound epoch either"
+        );
+    }
+}
+
+// ADR-0413 Amendment 2 decision 4: the owner rebases only across a carried
+// advance whose commit alone moved the epoch to the current one. When a
+// separate source-control write moves the epoch again between the carrying
+// commit and the owner's rebase, the recorded advances are stale, and the
+// owner revokes its validation instead of rebasing across both moves.
+#[test]
+// req: REP-006
+fn an_epoch_move_between_the_carrying_commit_and_the_rebase_revokes_the_validation() {
+    let (_scope, mut ports, at) = attached();
+    let mut control = ports.replication_source_control();
+    let acknowledged = journal(&mut ports, 0, 3);
+    validated(&mut control, &ports);
+    let bound = epoch(&ports);
+    assert!(offer(&ports, acknowledged.tail()));
+    barrier_drain(&ports);
+    assert_eq!(
+        epoch(&ports),
+        bound + 1,
+        "the carried advance moves the epoch"
+    );
+    assert!(
+        ports
+            .shared
+            .hold_advance_offers
+            .rebase_at(bound + 1)
+            .is_some(),
+        "the carrying commit alone moved the epoch"
+    );
+    // A separate source-control write lands before the owner's next turn.
+    attach_second(&ports, at);
+    let moved = epoch(&ports);
+    assert!(moved > bound + 1, "the separate write moves the epoch");
+    assert!(
+        ports.shared.hold_advance_offers.rebase_at(moved).is_none(),
+        "no carried advance alone moved the epoch to the current one"
+    );
+    let retired = control.advance_source_proof_off_gate().unwrap()[2];
+    assert_eq!(retired, 1, "the owner revokes its validation");
+    assert!(
+        !control
+            .online_validation
+            .as_ref()
+            .is_some_and(|walk| walk.qualifies(bound + 1) || walk.qualifies(moved)),
+        "no validation survives a move the owner cannot rebase across"
+    );
+}

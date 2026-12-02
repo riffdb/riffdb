@@ -170,8 +170,19 @@ impl ReplicationSourceControl {
             return Ok(false);
         };
         walk.clear_step_rows();
-        let barrier = match Barrier::try_from_continuation_observed(Arc::clone(&self.shared), walk)?
-        {
+        // An admission error (a failed carried-advance rebase among them)
+        // can leave the walk partly rebound: it is retired, as the owner's
+        // own admission does.
+        let admission =
+            match Barrier::try_from_continuation_observed(Arc::clone(&self.shared), walk) {
+                Ok(admission) => admission,
+                Err(error) => {
+                    self.online_validation = None;
+                    self.online_license = None;
+                    return Err(error.into());
+                }
+            };
+        let barrier = match admission {
             AdmissionAttempt::Admitted(barrier) => barrier,
             AdmissionAttempt::Yielded(reason) => {
                 // Retirement may race the preflight or cancel an existing
