@@ -43668,3 +43668,52 @@ work_packages:
     interface_safety: No application, CLI, MCP, SDK or configuration surface changes; no caller can start, skip or hasten a preparation, or make a rotation proceed without a validated, generation-monotonic empty extent.
     scale: At most one preparation per database, at most one 2 MiB chunk unsynced, pauses bounded by one chunk's duration, a synchronous fill bounded by one extent and only on a ceiling-driven or reanchor rotation, no fill on an on-demand rotation's path, and no spare on disk below a quarter of checkpoint progress.
   human_review_triggers: *id001
+- id: WP-1011
+  name: On-demand journal checkpoints advance the anchor in place
+  tier: guarantee
+  depends_on: [WP-1010]
+  objective: After exact acceptance of ADR-0417, serve every on-demand checkpoint (an outbox
+    or event-consumer admission that finds an oversized suffix, a retention source reclamation
+    or a follower's checkpoint request) by materializing the published suffix off the writer
+    lease and advancing the active extent's anchor in place after the durable redb commit
+    (decisions 1 to 5), keep rotation for ADR-0317 Amendment 1's rotating triggers and
+    reanchor only, and remove ADR-0317 Amendment 2's on-demand deferral and source-ratio
+    progress (decision 8).
+  requirements: [REC-001, REC-002, STO-032, EFF-002]
+  required_adrs: [ADR-0417, ADR-0263, ADR-0271, ADR-0317, ADR-0280, ADR-0416]
+  allowed_paths:
+  - work_packages.yaml
+  - adr/0417-source-drains-checkpoint-in-place-without-rotating-the-journal.md
+  - crates/riffdb-storage-redb/**
+  - crates/riffdb-server/Cargo.toml
+  - crates/riffdb-server/src/daemon.rs
+  - crates/riffdb-server/src/operational_logging/diagnostics.rs
+  - tests/outbox/sustained_delivery_in_place.rs
+  - tests/storage_recovery/in_place_checkpoint_crash.rs
+  - benchmarks/perf-surface/**
+  - docs/backup-restore.md
+  - release/RELEASE_NOTES.md
+  deliverables:
+  - "Decisions 1 and 2: start_async_checkpoint rotates only when a rotating trigger (progress p >= 1) or a required reanchor holds; any other start cuts the published suffix in place, recording the batch's end position, frontier and hash, keeping the lane, generation and physical byte count, and taking, preparing or sealing no extent."
+  - "Decision 3: the checkpoint worker commits the unchanged materialization with immediate durability, then reads back the batch's last frame, checks it against the cut, writes the anchored header to the inactive slot and syncs it before publishing completion; installation of an in-place checkpoint starts no sealer."
+  - "Decision 4: the active header has one writer at a time, the checkpoint-slot owner, with no overlap with rotation, recovery or seal; decision 6: an on-demand checkpoint on a store without V3 recovery roots is an invariant violation that fences."
+  - "Decision 8: ADR-0317 Amendment 2 items 1 and 2 and the on-demand rotation-wait count are removed; the oversized-suffix branch waits off the lease for the in-place checkpoint and retries; the checkpoint census counts in-place checkpoints beside rotations."
+  - sustained_outbox_delivery_never_rotates_the_journal in tests/outbox/sustained_delivery_in_place.rs, with its event-consumer variant, through a real daemon under production durability, written first and RED on the WP-1010 head.
+  - in_place_checkpoint_crash_recovers_every_acknowledged_command and follower_and_retention_checkpoint_requests_do_not_rotate in tests/storage_recovery/in_place_checkpoint_crash.rs, written first and RED on the WP-1010 head.
+  - Storage tests showing an in-place and a rotating checkpoint of the same frames produce identical redb contents and source-continuation footprints, the ADR-0416 Amendment 1 checkpoint-materialization epoch case passing for both, and the refusal without V3 recovery roots.
+  - At closure, ADR-0417 front-matter obligations owned by WP-1011 for the three named public-boundary tests, each tagged to REC-001, REC-002, STO-032 or EFF-002.
+  - "Perf gate: release profile on the C3D bench host, the perf-surface outbox variant at 1 and 32 clients against the WP-1010 head, with delivery paced so the suffix exceeds the bound, recording outbox transitions per second, the longest admission wait, ordered-write p99, in-place checkpoints, rotations and rotation waits; recorded in the closure."
+  - docs/backup-restore.md extent text for in-place checkpoints and rotation only on rotating triggers, and a release-notes entry.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1011
+  - ./scripts/ci-all
+  exit_gate: Sustained outbox and consumer delivery beside ordered writes seals, renames and
+    prepares no extent below a quarter of checkpoint progress, a crash at every in-place
+    checkpoint step recovers every acknowledged command exactly once, and on the C3D bench
+    host outbox transitions per second are at least ten times the WP-1010 head's, no
+    admission waits longer than one second, and ordered-write p99 is no worse within host
+    spread.
+  standing_design_tests:
+    interface_safety: No application, CLI, MCP, SDK or configuration surface changes; no caller can start, place, size or skip a checkpoint, choose whether it rotates, move an anchor, or make a drain materialize more under the writer lease.
+    scale: At most one checkpoint in flight per database, one header write and sync per checkpoint, no extent fill or file operation on a drain's path, and the unchanged 256-transition and 1 MiB in-lease bound.
+  human_review_triggers: *id001

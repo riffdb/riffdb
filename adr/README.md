@@ -449,6 +449,7 @@ record with no front matter.
 | [0414](0414-joining-a-node-to-a-control-plane-cluster.md) | Joining A Node To A Control-Plane Cluster | Accepted | guarantee |
 | [0415](0415-followers-make-received-frames-durable-in-one-transaction-per-batch.md) | Followers Make Received Frames Durable In One Transaction Per Batch | Accepted | guarantee |
 | [0416](0416-replication-delivery-never-waits-on-an-acknowledgement.md) | Replication Delivery Never Waits On An Acknowledgement | Accepted | guarantee |
+| [0417](0417-source-drains-checkpoint-in-place-without-rotating-the-journal.md) | Source Drains Checkpoint In Place Without Rotating The Journal | Proposed | guarantee |
 <!-- adr-index:end -->
 
 The human architecture review on 2026-07-12 approved the direction represented
