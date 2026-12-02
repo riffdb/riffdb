@@ -837,9 +837,10 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // changed. Renewed for ADR-0417 Amendment 1: fullness counts the
         // active extent's frames and reserves the sealed footer, and the
         // epoch admission waits for checkpoints in a bounded loop; no table
-        // recipe changed.
+        // recipe changed. Renewed again: an in-lease drain's idle lane keeps
+        // the extent's frame count; no table recipe changed.
         "store.rs",
-        "88d667043249410f09f2dd24d575694adf133e8a6d7d526f256ca459ea71dc15",
+        "3b5595c335402e9cb0a0aaefbc330b2807dd57eacf7100656bf12e2df49f505b",
     ),
     (
         // Renewed for WP-978 (ADR-0399): `SourceCreation::LegacyFixture`,
