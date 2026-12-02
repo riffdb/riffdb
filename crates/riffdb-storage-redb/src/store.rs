@@ -2004,6 +2004,11 @@ struct JournalRuntime {
     /// Physical bytes the active extent holds: retained frames before its
     /// anchor plus the padded suffix frames after it.
     suffix_physical_bytes: usize,
+    /// Frames the active extent holds, retained and suffix: counted at each
+    /// append, bounded by bytes for those present at open, kept by an
+    /// in-place checkpoint and reset by a rotation. Fullness reserves the
+    /// sealed footer that indexes them (ADR-0417 Amendment 1).
+    extent_frames: usize,
     suffix_frames: Vec<ValidatedCheckpointFrame>,
     unpublished_transitions: usize,
     unpublished_commands: usize,
@@ -2120,6 +2125,7 @@ struct JournalCapacityCharge {
     suffix_transitions: usize,
     suffix_bytes: usize,
     suffix_physical_bytes: usize,
+    extent_frames: usize,
     unpublished_transitions: usize,
     unpublished_bytes: usize,
 }
@@ -2154,13 +2160,24 @@ impl JournalCapacityCharge {
                 .saturating_add(self.suffix_bytes)
                 .saturating_add(bytes)
                 <= crate::journal::MAX_JOURNAL_SUFFIX_BYTES
-            && self.suffix_physical_bytes.saturating_add(physical_bytes)
-                <= profile.extent_data_bytes()
+            && crate::journal::frame_and_footer_fit(
+                profile,
+                self.suffix_physical_bytes,
+                self.extent_frames,
+                physical_bytes,
+            )
             && self.unpublished_transitions.saturating_add(transitions)
                 <= crate::journal::MAX_JOURNAL_TRANSITIONS
             && self.unpublished_bytes.saturating_add(bytes) <= profile.max_frame_bytes()
     }
 }
+
+/// The most times one admission releases the writer lease to wait for an
+/// in-flight checkpoint before a full extent's rotation (ADR-0417 decision
+/// 3). Each wait outlasts one checkpoint, after which the admission starts
+/// the rotation itself under the lease, so two suffice; past the bound the
+/// admission is refused retryable `Unavailable`, before any frame is staged.
+const MAX_ROTATION_CHECKPOINT_WAITS: usize = 8;
 
 const JOURNAL_CHECKPOINT_START_TRANSITIONS: usize =
     crate::journal::MAX_JOURNAL_SUFFIX_TRANSITIONS / 2;
@@ -4000,6 +4017,7 @@ impl RedbOperationalPorts {
     }
 
     pub(crate) fn begin_deferred_epoch(&self) -> Result<RedbDurabilityEpoch, StorageError> {
+        let mut checkpoint_waits = 0;
         let lease = loop {
             let lease = self.shared.mutation_gate.acquire()?;
             if self.shared.write_fenced.load(Ordering::Acquire)
@@ -4017,6 +4035,10 @@ impl RedbOperationalPorts {
             // installs; its frame waits off the lease (ADR-0417 decision 3).
             if let Some(completion) = self.shared.rotation_wait_for_checkpoint()? {
                 drop(lease);
+                checkpoint_waits += 1;
+                if checkpoint_waits > MAX_ROTATION_CHECKPOINT_WAITS {
+                    return Err(storage_error(StorageErrorKind::Unavailable));
+                }
                 let _ = completion.poll(true);
                 continue;
             }
@@ -4104,42 +4126,47 @@ impl RedbOperationalPorts {
         yield_pending: bool,
         admits_proposed: bool,
     ) -> Result<Option<RedbWriteAccess>, StorageError> {
-        let waiting = Instant::now();
-        let lease = self.shared.mutation_gate.acquire()?;
-        let acquired = Instant::now();
-        timing.gate_wait_us = elapsed_us(waiting, acquired);
-        let sealed = if admits_proposed {
-            self.shared.cutover_activating()
-        } else {
-            self.shared.cutover_sealed()
+        let mut checkpoint_waits = 0;
+        let (lease, acquired) = loop {
+            let waiting = Instant::now();
+            let lease = self.shared.mutation_gate.acquire()?;
+            let acquired = Instant::now();
+            timing.gate_wait_us = elapsed_us(waiting, acquired);
+            let sealed = if admits_proposed {
+                self.shared.cutover_activating()
+            } else {
+                self.shared.cutover_sealed()
+            };
+            if self.shared.write_fenced.load(Ordering::Acquire)
+                || sealed
+                || self.shared.application_commit_profile != RedbCommitProfile::Standard
+            {
+                return Err(storage_error(StorageErrorKind::Unavailable));
+            }
+            if yield_pending && self.shared.retention_native_dependency_pending()? {
+                timing.drain_us = elapsed_us(acquired, Instant::now());
+                return Ok(None);
+            }
+            self.shared
+                .ensure_command_derived_indexes_ready_under_mutation_lease()?;
+            self.shared
+                .drain_pending_prefix_for_checkpoint_if_needed()?;
+            self.shared.poll_async_checkpoint_locked(false)?;
+            // A full extent rotates only once the in-flight checkpoint
+            // installs; the frame waits off the lease and retries, a bounded
+            // number of times (ADR-0417 decision 3).
+            match self.shared.rotation_wait_for_checkpoint()? {
+                Some(completion) => {
+                    drop(lease);
+                    checkpoint_waits += 1;
+                    if checkpoint_waits > MAX_ROTATION_CHECKPOINT_WAITS {
+                        return Err(storage_error(StorageErrorKind::Unavailable));
+                    }
+                    let _ = completion.poll(true);
+                }
+                None => break (lease, acquired),
+            }
         };
-        if self.shared.write_fenced.load(Ordering::Acquire)
-            || sealed
-            || self.shared.application_commit_profile != RedbCommitProfile::Standard
-        {
-            return Err(storage_error(StorageErrorKind::Unavailable));
-        }
-        if yield_pending && self.shared.retention_native_dependency_pending()? {
-            timing.drain_us = elapsed_us(acquired, Instant::now());
-            return Ok(None);
-        }
-        self.shared
-            .ensure_command_derived_indexes_ready_under_mutation_lease()?;
-        self.shared
-            .drain_pending_prefix_for_checkpoint_if_needed()?;
-        self.shared.poll_async_checkpoint_locked(false)?;
-        // A full extent rotates only once the in-flight checkpoint installs;
-        // the frame waits off the lease and the caller retries (ADR-0417
-        // decision 3).
-        if let Some(completion) = self.shared.rotation_wait_for_checkpoint()? {
-            drop(lease);
-            let _ = completion.poll(true);
-            return self.begin_deferred_maintenance_write_inner(
-                timing,
-                yield_pending,
-                admits_proposed,
-            );
-        }
         self.shared.maybe_start_async_checkpoint()?;
         self.shared.ensure_overlay_stage_headroom()?;
         let mut frontier = self
@@ -5303,7 +5330,12 @@ impl RedbDurabilityEpoch {
                 > crate::journal::MAX_JOURNAL_SUFFIX_TRANSITIONS
                 || checkpoint_bytes.saturating_add(next_bytes)
                     > crate::journal::MAX_JOURNAL_SUFFIX_BYTES
-                || next_physical_bytes > self.shared.extent_profile.extent_data_bytes()
+                || !crate::journal::frame_and_footer_fit(
+                    self.shared.extent_profile,
+                    runtime.suffix_physical_bytes,
+                    runtime.extent_frames,
+                    physical_bytes,
+                )
                 || next_unpublished_transitions > crate::journal::MAX_JOURNAL_TRANSITIONS
                 || next_unpublished_bytes > self.shared.extent_profile.max_frame_bytes()
             {
@@ -5389,6 +5421,7 @@ impl RedbDurabilityEpoch {
                 runtime.suffix_audits = next_audits;
                 runtime.suffix_bytes = next_bytes;
                 runtime.suffix_physical_bytes = next_physical_bytes;
+                runtime.extent_frames = runtime.extent_frames.saturating_add(1);
                 runtime.suffix_frames.push(ValidatedCheckpointFrame {
                     source_reclamation: None,
                     segment_summaries: Arc::from(segment_summaries),
@@ -6160,6 +6193,7 @@ impl SharedRedb {
                     suffix_transitions: runtime.suffix_transitions,
                     suffix_bytes: runtime.suffix_bytes,
                     suffix_physical_bytes: runtime.suffix_physical_bytes,
+                    extent_frames: runtime.extent_frames,
                     unpublished_transitions: runtime.unpublished_transitions,
                     unpublished_bytes: runtime.unpublished_bytes,
                 }

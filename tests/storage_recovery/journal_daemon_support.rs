@@ -400,6 +400,17 @@ impl Database {
         &mut self,
         address: SocketAddr,
     ) -> TestResult<Duration> {
+        self.bootstrap_and_deploy_source(address, BUDGET_CONTRACT)
+            .await
+    }
+
+    /// As [`Self::bootstrap_and_deploy`], deploying `source` instead of the
+    /// budget contract.
+    pub(crate) async fn bootstrap_and_deploy_source(
+        &mut self,
+        address: SocketAddr,
+        source: &str,
+    ) -> TestResult<Duration> {
         let path = self.root.join("bootstrap.credential");
         let generated = generate_bootstrap_credential(BOOTSTRAP_UNIX_MILLISECONDS, &SystemEntropy)?;
         write_protected_file(&path, generated.render_document().expose_secret())?;
@@ -422,7 +433,7 @@ impl Database {
             client.deploy_contract(
                 v1::DeployContractRequest {
                     request_id: request_id()?,
-                    source: BUDGET_CONTRACT.to_owned(),
+                    source: source.to_owned(),
                     expected_active_version: None,
                     expected_active_bundle_hash: Vec::new(),
                     expected_candidate_bundle_hash: Vec::new(),
@@ -437,7 +448,10 @@ impl Database {
             deployment.result,
             Some(v1::deploy_contract_response::Result::Activated(_))
         ) {
-            return Err(failure("fresh contract deployment did not activate"));
+            return Err(failure(format!(
+                "fresh contract deployment did not activate: {:?}",
+                deployment.result
+            )));
         }
         self.token = Some(token);
         Ok(elapsed)

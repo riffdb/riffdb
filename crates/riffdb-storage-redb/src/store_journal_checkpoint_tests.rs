@@ -159,6 +159,7 @@ fn live_checkpoint_materializes_the_original_v3_receipt_with_one_existing_commit
         suffix_bytes: encoded.as_bytes().len(),
         suffix_physical_bytes: crate::journal::extent_frame_bytes(encoded.as_bytes().len())
             .unwrap(),
+        extent_frames: batch.frames.len(),
         suffix_frames: batch.frames.clone(),
         unpublished_transitions: 0,
         unpublished_commands: 0,
@@ -787,6 +788,7 @@ fn published_suffix_drain_validates_roots_once_per_transaction_and_matches_seque
             .iter()
             .map(|frame| frame.placement.padded_len)
             .sum(),
+        extent_frames: batch.frames.len(),
         suffix_frames: batch.frames.clone(),
         unpublished_transitions: 0,
         unpublished_commands: 0,
@@ -943,6 +945,7 @@ fn published_suffix_drain_carries_a_source_cut_floor_into_later_audit_frames() {
             .iter()
             .map(|frame| frame.placement.padded_len)
             .sum(),
+        extent_frames: batch.frames.len(),
         suffix_frames: batch.frames.clone(),
         unpublished_transitions: 0,
         unpublished_commands: 0,

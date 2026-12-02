@@ -133,7 +133,7 @@ fn cross_spare_preparation_threshold(ports: &RedbOperationalPorts) {
     let quarter = ports
         .shared
         .extent_profile
-        .rotation_threshold_bytes()
+        .rotation_threshold_bytes(0)
         .unwrap()
         / 4;
     ports
@@ -439,7 +439,7 @@ fn compact_extent_profile_defers_spare_until_utilization_threshold_or_checkpoint
         let threshold = ports
             .shared
             .extent_profile
-            .rotation_threshold_bytes()
+            .rotation_threshold_bytes(0)
             .unwrap();
         let mut runtime = ports.shared.journal_runtime.lock().unwrap();
         runtime.as_mut().unwrap().suffix_physical_bytes = threshold;

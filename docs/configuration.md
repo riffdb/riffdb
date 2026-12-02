@@ -498,7 +498,11 @@ protocol has released every receipt reference. The retained source resume anchor
 older pinned snapshots, and an active background scrub keep the file alive. The
 lane never creates a source acknowledgement or discards a receipt to free space.
 One retired file can supply the next preallocated journal spare; excess eligible
-files are deleted. File work runs outside the ordered writer gate.
+files are deleted. Only sealed extents are reclaimed: history pruned inside the
+active extent keeps its bytes until that extent fills and rotates (or is
+re-anchored) and is then sealed and retired, so a database whose active extent
+never fills holds up to one extent of pruned history on disk, within the space
+the extent preallocated. File work runs outside the ordered writer gate.
 Repeated requests for a missing spare share the unfinished preparation job and
 its completion signal. They do not queue additional waiting sealer threads or
 create new extent-publication obligations. Each actual extent publication keeps
@@ -857,10 +861,14 @@ idle_hibernate_seconds = 300
   `"compact"` uses `8 MiB` extents. Every checkpoint, scheduled or requested by
   an outbox, event consumer, retention or follower drain, writes its frames
   into the database and then advances the active extent's anchor in place; the
-  journal moves to a new extent only when the active one is full (its capacity
-  less one maximum frame: about `304 MiB` standard, `4 MiB` compact) or must be
-  re-anchored. A write that would not fit waits for that rotation and lands
-  whole in the new extent. Both profiles preallocate only the active extent at
+  journal moves to a new extent only when the active one is full or must be
+  re-anchored. Full means its capacity less one maximum frame and less the
+  sealed index (192 bytes a frame) that the extent will carry once it rotates:
+  about `290 MiB` to `304 MiB` standard and up to `4 MiB` compact, lower for
+  many small frames. A write that would not fit waits for that rotation and
+  lands whole in the new extent; a waiting write is counted as
+  `checkpoint_rotation_waits` in the `riffdb-journal-spare-census-v1` shutdown
+  line when it waited for an in-flight checkpoint first. Both profiles preallocate only the active extent at
   first. The next (spare) extent is zero-filled in the background only once the
   active extent is a quarter full (for `"compact"`, `1 MiB`), so opening,
   waking, bootstrapping, or deploying a contract on a lightly written database

@@ -1337,6 +1337,7 @@ fn runtime(path: &std::path::Path, value_bytes: usize) -> JournalRuntime {
         suffix_audits: 0,
         suffix_bytes: length,
         suffix_physical_bytes: physical,
+        extent_frames: 1,
         suffix_frames: vec![frame],
         unpublished_transitions: 0,
         unpublished_commands: 0,

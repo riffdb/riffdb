@@ -98,6 +98,11 @@ pub struct VariantMeasurement {
     /// In-place checkpoints an outbox or other source admission started,
     /// from the journal spare census. `None` for a daemon without them.
     pub in_place_on_demand: Option<u64>,
+    /// Admissions that found the extent full while a checkpoint owned the
+    /// slot and waited for it off the writer lease before the rotation
+    /// (ADR-0417 decisions 3 and 6), from the journal spare census. `None`
+    /// for a daemon that does not report them.
+    pub checkpoint_rotation_waits: Option<u64>,
     /// Median and 99th percentile latency of the timed writes.
     pub write_p50: Duration,
     /// See [`Self::write_p50`].
@@ -542,6 +547,8 @@ pub async fn measure_variant_delivering(
     let rotation_waits = parse_rotation_waits(&stderr);
     let rotations = parse_rotations(&stderr).or_else(|| parse_checkpoint_starts(&stdout));
     let in_place_on_demand = parse_spare_census_field(&stderr, "in_place_on_demand");
+    let checkpoint_rotation_waits =
+        parse_spare_census_field(&stderr, "checkpoint_rotation_waits");
 
     Ok(VariantMeasurement {
         name: name.to_owned(),
@@ -554,6 +561,7 @@ pub async fn measure_variant_delivering(
         rotation_waits,
         rotations,
         in_place_on_demand,
+        checkpoint_rotation_waits,
         write_p50,
         write_p99,
         write_max,

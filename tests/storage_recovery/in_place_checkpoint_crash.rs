@@ -297,3 +297,441 @@ async fn a_full_extent_retires_and_a_mid_extent_backup_restores() -> TestResult<
     daemon.shutdown()?;
     Ok(())
 }
+
+/// A contract whose commands store notes of caller-chosen size, so a test
+/// can write many small frames and then one close to the compact profile's
+/// 4 MiB frame bound: one request is bounded to 1 MiB, so the wide command
+/// writes its text into four notes on one shelf, the text once as input and
+/// four times as after-images. It takes the budget contract's lineage name,
+/// which the harness's bootstrap capability is scoped to, in a database of
+/// its own.
+const NOTE_CONTRACT: &str = r#"contract LegalSpend version 1 {
+  entity Note {
+    key (shelf: string<64>, slot: i64)
+    field text: string<1048576>
+    field blob: bytes<1048576>
+  }
+
+  aggregate Notes {
+    root Note
+    partition_by shelf
+    conflict_key (shelf, slot)
+  }
+
+  command PutNote {
+    input req_key: string<128>
+    input shelf: string<64>
+    input slot: i64
+    input text: string<1048576>
+    input blob: bytes<1048576>
+    idempotency_key req_key
+    create Note(shelf, slot) as note
+      else NoteExists {}
+    set note.text = text
+    set note.blob = blob
+    return NoteStored {}
+  }
+
+  command PutWideNotes {
+    input req_key: string<128>
+    input shelf: string<64>
+    input first: i64
+    input second: i64
+    input third: i64
+    input fourth: i64
+    input text: string<1048576>
+    input tag: bytes<1048576>
+    idempotency_key req_key
+    create Note(shelf, first) as one
+      else NoteExists {}
+    create Note(shelf, second) as two
+      else NoteExists {}
+    create Note(shelf, third) as three
+      else NoteExists {}
+    create Note(shelf, fourth) as four
+      else NoteExists {}
+    set one.text = text
+    set two.text = text
+    set three.text = text
+    set four.text = text
+    set one.blob = tag
+    set two.blob = tag
+    set three.blob = tag
+    set four.blob = tag
+    return NoteStored {}
+  }
+}
+"#;
+/// The compact extent's data capacity and its header slots before the data.
+const COMPACT_DATA_BYTES: usize = 8 * 1024 * 1024;
+const EXTENT_DATA_OFFSET: usize = 8 * 1024;
+const FRAME_ALIGNMENT: usize = 4 * 1024;
+/// A sealed footer's fixed bytes and per-frame entry (ADR-0263 decision 3).
+const FOOTER_FIXED_BYTES: usize = 112;
+const FOOTER_ENTRY_BYTES: usize = 192;
+/// The compact profile's largest padded frame: 4 MiB of frame bytes plus its
+/// physical header and footer, aligned.
+const COMPACT_MAX_PADDED_FRAME: usize = 4 * 1024 * 1024 + FRAME_ALIGNMENT;
+/// One request is bounded to 1 MiB, so the large frame is one command that
+/// writes its text into four notes: the text once as input and four times
+/// as after-images. Two probe sizes fit the text size to the target frame.
+const WIDE_PROBE_BYTES: [usize; 2] = [100_000, 200_000];
+const WIDE_TEXT_LIMIT: usize = 1_000_000;
+/// The large frame aimed for: two pages under the compact maximum.
+const WIDE_FRAME_TARGET: usize = COMPACT_MAX_PADDED_FRAME - 2 * FRAME_ALIGNMENT;
+/// How far below the profile's former threshold (capacity less one maximum
+/// frame) the small notes fill before the large frame.
+const FILL_MARGIN: usize = 2 * FRAME_ALIGNMENT;
+/// Notes replayed after load: fewer than the retained sequences.
+const RECENT_NOTES: usize = 256;
+/// Bound on the small notes one phase writes.
+const MAX_SMALL_NOTES: u64 = 4_000;
+
+/// The padded bytes of a sealed footer indexing `entries` frames.
+fn footer_bytes(entries: usize) -> usize {
+    (FOOTER_FIXED_BYTES + FOOTER_ENTRY_BYTES * entries).div_ceil(FRAME_ALIGNMENT) * FRAME_ALIGNMENT
+}
+
+/// The data bytes, frame count and largest frame's padded length of the
+/// extent at `path`, read from the physical frame headers of its
+/// generation (a test reads the file; the daemon is the only writer).
+fn extent_frames(path: &std::path::Path) -> TestResult<(usize, usize, usize)> {
+    let bytes = std::fs::read(path)?;
+    let mut position = EXTENT_DATA_OFFSET;
+    let (mut frames, mut largest, mut generation) = (0, 0, None);
+    while let Some(header) = bytes.get(position..position + 36) {
+        if &header[..8] != b"RDBJPF03" {
+            break;
+        }
+        let frame_generation = u64::from_be_bytes(header[12..20].try_into()?);
+        if *generation.get_or_insert(frame_generation) != frame_generation {
+            break;
+        }
+        let padded = usize::try_from(u32::from_be_bytes(header[32..36].try_into()?))?;
+        if padded == 0 || padded % FRAME_ALIGNMENT != 0 {
+            return Err(failure(format!("frame at {position} pads to {padded}")));
+        }
+        frames += 1;
+        largest = largest.max(padded);
+        position += padded;
+    }
+    Ok((position - EXTENT_DATA_OFFSET, frames, largest))
+}
+
+/// A note command written through the public application client: its
+/// index, whether it is a four-note wide command, its text size, and the
+/// commit it made.
+type Written = (u64, bool, usize, u64);
+
+/// Notes written through the public application client, replayed later.
+struct Notes {
+    client: riffdb_client_rust::StableApplicationClient,
+    metadata: riffdb_client_rust::CallMetadata,
+    written: Vec<Written>,
+}
+
+impl Notes {
+    fn command(
+        index: u64,
+        wide: bool,
+        size: usize,
+    ) -> TestResult<riffdb_client_rust::ApplicationCommand> {
+        use riffdb_client_rust::ApplicationValue;
+        let size = size.max(1);
+        let key = format!("note-{index:08}");
+        let mut inputs = std::collections::BTreeMap::from([
+            ("req_key".to_owned(), ApplicationValue::String(key.clone())),
+            (
+                "text".to_owned(),
+                ApplicationValue::String("n".repeat(size)),
+            ),
+        ]);
+        inputs.insert("shelf".to_owned(), ApplicationValue::String(key));
+        if wide {
+            for (slot, name) in (0_i64..).zip(["first", "second", "third", "fourth"]) {
+                inputs.insert(name.to_owned(), ApplicationValue::I64(slot));
+            }
+            inputs.insert(
+                "tag".to_owned(),
+                ApplicationValue::Bytes(vec![u8::try_from(index % 251)?]),
+            );
+        } else {
+            inputs.insert("slot".to_owned(), ApplicationValue::I64(0));
+            inputs.insert(
+                "blob".to_owned(),
+                ApplicationValue::Bytes(vec![u8::try_from(index % 251)?; size]),
+            );
+        }
+        let name = if wide { "PutWideNotes" } else { "PutNote" };
+        Ok(riffdb_client_rust::ApplicationCommand::new(
+            name,
+            Some(1),
+            inputs,
+        )?)
+    }
+
+    async fn connect(database: &Database, address: std::net::SocketAddr) -> TestResult<Self> {
+        let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{address}"))?
+            .connect_timeout(RPC_TIMEOUT)
+            .timeout(RPC_TIMEOUT);
+        Ok(Self {
+            client: rpc(
+                "application connection",
+                riffdb_client_rust::StableApplicationClient::connect(endpoint),
+            )
+            .await?,
+            metadata: database.authenticated()?,
+            written: Vec::new(),
+        })
+    }
+
+    async fn write(&mut self, wide: bool, size: usize) -> TestResult<()> {
+        let index = u64::try_from(self.written.len())?;
+        let result = rpc(
+            "note command",
+            self.client.execute_command(
+                Self::command(index, wide, size)?,
+                one_attempt(),
+                &self.metadata,
+            ),
+        )
+        .await?;
+        let sequence = result
+            .commit_sequence
+            .ok_or_else(|| failure("a stored note has no commit sequence"))?;
+        self.written.push((index, wide, size, sequence));
+        Ok(())
+    }
+
+    /// Writes one note of `size` text and `size` blob bytes.
+    async fn put(&mut self, size: usize) -> TestResult<()> {
+        self.write(false, size).await
+    }
+
+    /// Writes four notes of `size` text bytes in one command.
+    async fn put_wide(&mut self, size: usize) -> TestResult<()> {
+        self.write(true, size).await
+    }
+
+    /// Every command in `written` replays its original commit.
+    async fn verify(&mut self, written: &[Written]) -> TestResult<()> {
+        for &(index, wide, size, sequence) in written {
+            let result = rpc(
+                "note replay",
+                self.client.execute_command(
+                    Self::command(index, wide, size)?,
+                    retries(),
+                    &self.metadata,
+                ),
+            )
+            .await?;
+            if !result.replayed || result.commit_sequence != Some(sequence) {
+                return Err(failure(format!(
+                    "note {index} at sequence {sequence} replayed as {:?} (replayed {})",
+                    result.commit_sequence, result.replayed
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The newest notes, well inside the retained history.
+fn recent(written: &[Written]) -> Vec<Written> {
+    written[written.len().saturating_sub(RECENT_NOTES)..].to_vec()
+}
+
+/// Fails unless every sealed extent fits the compact extent file.
+fn sealed_extents_fit(database: &Database) -> TestResult<()> {
+    let directory = database
+        .database
+        .parent()
+        .ok_or_else(|| failure("database parent"))?;
+    for name in database.sealed_extent_names()? {
+        let length = std::fs::metadata(directory.join(&name))?.len();
+        if length > COMPACT_EXTENT_FILE_BYTES {
+            return Err(failure(format!(
+                "sealed extent {name} is {length} bytes, past the \
+                 {COMPACT_EXTENT_FILE_BYTES}-byte extent file every reader admits"
+            )));
+        }
+    }
+    Ok(())
+}
+
+// req: STO-032, REC-001, REC-002
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn small_commands_then_a_large_one_fill_seal_retire_and_back_up() -> TestResult<()> {
+    // ADR-0417 Amendment 1: each footer entry costs 192 bytes, so an extent
+    // of many small frames that then admits one frame near the maximum must
+    // rotate before frames plus footer outgrow the extent file.
+    let mut database = Database::with_outbox_and_retention(
+        "footer-reserve",
+        Profile::Compact,
+        RETAINED_SEQUENCES,
+    )?;
+    let daemon = database.spawn(None)?;
+    let address = daemon.address()?;
+    database
+        .bootstrap_and_deploy_source(address, NOTE_CONTRACT)
+        .await?;
+    let mut notes = Notes::connect(&database, address).await?;
+    let active = database.active_extent();
+    // Fit the wide command's text size to a frame just under the maximum:
+    // its frame grows linearly with the text.
+    let mut probes = [0; 2];
+    for (probe, size) in probes.iter_mut().zip(WIDE_PROBE_BYTES) {
+        notes.put_wide(size).await?;
+        *probe = extent_frames(&active)?.2;
+    }
+    let slope = probes[1]
+        .checked_sub(probes[0])
+        .filter(|slope| *slope != 0)
+        .ok_or_else(|| failure("a larger wide command did not make a larger frame"))?;
+    let wide_size = (WIDE_PROBE_BYTES[1]
+        + (WIDE_FRAME_TARGET - probes[1]) * (WIDE_PROBE_BYTES[1] - WIDE_PROBE_BYTES[0]) / slope)
+        .min(WIDE_TEXT_LIMIT);
+    // Small notes until the extent holding the probes rotates, so the fill
+    // starts in a fresh extent.
+    let mut small = 0;
+    let mut previous = extent_frames(&active)?.0;
+    loop {
+        notes.put(1).await?;
+        small += 1;
+        let used = extent_frames(&active)?.0;
+        if used < previous {
+            previous = used;
+            break;
+        }
+        previous = used;
+        if small >= MAX_SMALL_NOTES {
+            return Err(failure("the probe extent never rotated"));
+        }
+    }
+    // Many small notes, until the extent is a page or two below where it
+    // was full before ADR-0417 Amendment 1 (capacity less one maximum
+    // frame), or until it rotates first: with the footer reserved it is
+    // full, and rotates, before that.
+    let mut filled = (previous, 0);
+    let rotated = loop {
+        let (used, frames, _) = extent_frames(&active)?;
+        if used < previous {
+            break true;
+        }
+        previous = used;
+        filled = (used, frames);
+        if used + COMPACT_MAX_PADDED_FRAME + FILL_MARGIN >= COMPACT_DATA_BYTES {
+            break false;
+        }
+        if small >= 2 * MAX_SMALL_NOTES {
+            return Err(failure("the small notes never filled the extent"));
+        }
+        notes.put(1).await?;
+        small += 1;
+    };
+    let (used, frames) = filled;
+    // Then the large frame. After the filled extent's frames and beside a
+    // footer indexing them all it would cross the extent file, so it must
+    // land whole in a fresh extent: the full extent rotated before it.
+    let sealed_before = database.sealed_extent_names()?.len();
+    let before = extent_frames(&active)?;
+    notes.put_wide(wide_size).await?;
+    let (after, after_frames, wide_frame) = extent_frames(&active)?;
+    eprintln!(
+        "footer-reserve: {small} small notes filled {used} bytes in {frames} frames \
+         (footer {}, rotated {rotated}); a {wide_size}-byte wide command made a \
+         {wide_frame}-byte frame, leaving the active extent at {after} bytes in \
+         {after_frames} frames",
+        footer_bytes(frames + 1),
+    );
+    // Without the rotation, the frame after the filled extent's frames and
+    // beside their footer must cross the extent file, or the test proves
+    // nothing.
+    if !rotated && used + wide_frame + footer_bytes(frames + 1) <= COMPACT_DATA_BYTES {
+        return Err(failure(format!(
+            "the {wide_frame}-byte frame after {used} bytes in {frames} frames fits \
+             beside its footer, so the scenario proves nothing"
+        )));
+    }
+    // Background maintenance may add a frame of its own beside it.
+    let landed_whole_in_a_fresh_extent = after >= wide_frame && after < used + wide_frame;
+    if !landed_whole_in_a_fresh_extent {
+        return Err(failure(format!(
+            "the {wide_frame}-byte frame did not land whole in a fresh extent: the \
+             active extent went from {before:?} to ({after}, {after_frames})"
+        )));
+    }
+    // More small notes until the extent holding the large frame seals too.
+    while database.sealed_extent_names()?.len() < sealed_before + 2 {
+        if small >= 2 * MAX_SMALL_NOTES {
+            return Err(failure("the extent holding the large note never sealed"));
+        }
+        notes.put(1).await?;
+        small += 1;
+    }
+    sealed_extents_fit(&database)?;
+    // The newest notes replay; retention keeps only the recent history.
+    let written = recent(&notes.written);
+    if let Err(error) = notes.verify(&written).await {
+        eprintln!("footer-reserve: replay failed: {}", daemon.tail());
+        return Err(error);
+    }
+    // The backup copies and validates every sealed extent.
+    let backup = database.backup(address, "footer-reserve").await?;
+    // Retention retires the sealed extents holding the small notes and the
+    // large one.
+    let targets = database.sealed_extent_names()?;
+    let deadline = std::time::Instant::now() + RETIREMENT_TIMEOUT;
+    while database
+        .sealed_extent_names()?
+        .intersection(&targets)
+        .next()
+        .is_some()
+    {
+        if std::time::Instant::now() > deadline {
+            let (_, stderr) = daemon.shutdown()?;
+            return Err(failure(format!(
+                "retention never retired {targets:?}: {:?}",
+                SpareCensus::parse(&stderr)?
+            )));
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        for _ in 0..IDLE_ROUND {
+            notes.put(1).await?;
+        }
+    }
+    let (_, stderr) = daemon.shutdown()?;
+    let census = SpareCensus::parse(&stderr)?;
+    if census.get("rotations_fullness")? == 0 || census.get("rotations_reanchor")? != 0 {
+        return Err(failure(format!(
+            "the journal rotated other than at fullness: {census:?}"
+        )));
+    }
+    // The backup restores and replays every note written before it.
+    let restored = database.restored_from(&backup, "footer-reserve-restored")?;
+    let daemon = restored.spawn(None)?;
+    let address = daemon.address()?;
+    if let Err(error) = Notes::connect(&restored, address)
+        .await?
+        .verify(&written)
+        .await
+    {
+        eprintln!("footer-reserve: restored replay failed: {}", daemon.tail());
+        return Err(error);
+    }
+    daemon.shutdown()?;
+    // The source, its sealed extents retired, still replays its newest notes.
+    let daemon = database.spawn(None)?;
+    let address = daemon.address()?;
+    let latest = recent(&notes.written);
+    if let Err(error) = Notes::connect(&database, address)
+        .await?
+        .verify(&latest)
+        .await
+    {
+        eprintln!("footer-reserve: reopened replay failed: {}", daemon.tail());
+        return Err(error);
+    }
+    daemon.shutdown()?;
+    Ok(())
+}

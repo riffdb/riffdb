@@ -147,7 +147,10 @@ fn journal_capacity_turns_checkpoint_headroom_into_backpressure_boundary() {
         checkpoint_bytes: 128 * 1024 * 1024,
         suffix_transitions: 32_767,
         suffix_bytes: 128 * 1024 * 1024 - 1,
-        suffix_physical_bytes: crate::journal::EXTENT_DATA_BYTES - 4_096,
+        // One 4 KiB frame and the one-page footer then indexing it fit
+        // exactly (ADR-0417 Amendment 1).
+        suffix_physical_bytes: crate::journal::EXTENT_DATA_BYTES - 2 * 4_096,
+        extent_frames: 0,
         unpublished_transitions: 0,
         unpublished_bytes: 0,
     };
@@ -162,6 +165,7 @@ fn journal_capacity_turns_checkpoint_headroom_into_backpressure_boundary() {
         suffix_transitions: 0,
         suffix_bytes: 0,
         suffix_physical_bytes: 0,
+        extent_frames: 0,
         unpublished_transitions: crate::journal::MAX_JOURNAL_TRANSITIONS,
         unpublished_bytes: crate::journal::MAX_JOURNAL_FRAME_BYTES,
     };

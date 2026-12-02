@@ -405,7 +405,12 @@ impl RedbWriteAccess {
                 > crate::journal::MAX_JOURNAL_SUFFIX_TRANSITIONS
                 || checkpoint_bytes.saturating_add(next_bytes)
                     > crate::journal::MAX_JOURNAL_SUFFIX_BYTES
-                || next_physical_bytes > self.shared.extent_profile.extent_data_bytes()
+                || !crate::journal::frame_and_footer_fit(
+                    self.shared.extent_profile,
+                    runtime.suffix_physical_bytes,
+                    runtime.extent_frames,
+                    physical_bytes,
+                )
                 || next_unpublished_transitions > crate::journal::MAX_JOURNAL_TRANSITIONS
                 || next_unpublished_bytes > self.shared.extent_profile.max_frame_bytes()
             {
@@ -505,6 +510,7 @@ impl RedbWriteAccess {
             runtime.suffix_audits = next_audits;
             runtime.suffix_bytes = next_bytes;
             runtime.suffix_physical_bytes = next_physical_bytes;
+            runtime.extent_frames = runtime.extent_frames.saturating_add(1);
             let placement = crate::journal::frame_placement_after(
                 next_physical_bytes - physical_bytes,
                 &retained_frame,
@@ -697,6 +703,7 @@ impl SharedRedb {
             suffix_transitions: runtime.suffix_transitions,
             suffix_bytes: runtime.suffix_bytes,
             suffix_physical_bytes: runtime.suffix_physical_bytes,
+            extent_frames: runtime.extent_frames,
             unpublished_transitions: runtime.unpublished_transitions,
             unpublished_bytes: runtime.unpublished_bytes,
         }

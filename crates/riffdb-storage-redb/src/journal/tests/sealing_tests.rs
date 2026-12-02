@@ -460,3 +460,160 @@ fn sealing_never_overwrites_an_existing_sealed_extent() {
         b"occupied"
     );
 }
+
+/// A chained one-mutation frame whose padded extent footprint is exactly
+/// `padded` bytes (a multiple of the 4 KiB alignment, at most one maximum
+/// padded frame).
+fn frame_with_padded_len(
+    database_id: DatabaseId,
+    ordinal: u64,
+    previous_hash: [u8; HASH_BYTES],
+    padded: usize,
+) -> EncodedJournalFrame {
+    let build = |value_len: usize| {
+        JournalFrame::new(
+            database_id,
+            sequence(ordinal),
+            sequence(ordinal),
+            1,
+            previous_hash,
+            vec![
+                JournalMutation::put(
+                    JournalTable::Commits,
+                    crate::keys::encode_application_sequence_key(sequence(ordinal)).to_vec(),
+                    vec![0x5a; value_len],
+                )
+                .expect("commit mutation"),
+            ],
+        )
+        .expect("bounded frame")
+        .encode()
+        .expect("encoded frame")
+    };
+    let overhead = build(1).as_bytes().len() - 1;
+    let target = (padded - EXTENT_FRAME_HEADER_BYTES - EXTENT_FRAME_FOOTER_BYTES)
+        .min(MAX_JOURNAL_FRAME_BYTES);
+    let frame = build(target - overhead);
+    assert_eq!(frame_physical_bytes(&frame), padded, "exact padded frame");
+    frame
+}
+
+// req: STO-032, REC-005
+#[test]
+fn a_full_extent_of_small_frames_then_a_maximum_frame_seals_and_reads_back() {
+    // The review's scenario (ADR-0417 Amendment 1): many small frames, then
+    // fillers to one page below the fullness threshold, then one maximum
+    // frame, each admitted only while the extent is not full. Every footer
+    // entry costs 192 bytes, so a threshold that reserved only one maximum
+    // frame let the seal outgrow the extent file and every reader refused it.
+    let database_path = TestPath::new("seal-footer-reserve");
+    let database_id = database_id(41);
+    let profile = JournalExtentProfile::Standard;
+    let maximum = extent_frame_bytes(profile.max_frame_bytes()).expect("maximum frame");
+    let first = recovery_frame(database_id).encode().expect("first frame");
+    write_recovery_journal(&database_path.0, database_id, &first, None);
+    let active = journal_path(&database_path.0);
+    let mut used = frame_physical_bytes(&first);
+    let mut frames = 1_usize;
+    let mut previous = first.frame_hash();
+    let mut ordinal = 2_u64;
+    let mut admit = |padded: usize, used: &mut usize, frames: &mut usize| {
+        assert!(
+            !profile.extent_is_full(*used, *frames),
+            "frame {ordinal} is admitted only below fullness"
+        );
+        let frame = frame_with_padded_len(database_id, ordinal, previous, padded);
+        write_physical_frame(&active, &frame, false);
+        *used += frame_physical_bytes(&frame);
+        *frames += 1;
+        previous = frame.frame_hash();
+        ordinal += 1;
+    };
+    while frames < 64 {
+        admit(EXTENT_FRAME_ALIGNMENT, &mut used, &mut frames);
+    }
+    loop {
+        // One page below the threshold the extent has once this filler is in.
+        let target = profile
+            .rotation_threshold_bytes(frames + 1)
+            .expect("threshold")
+            - EXTENT_FRAME_ALIGNMENT;
+        if used >= target {
+            break;
+        }
+        admit((target - used).min(maximum), &mut used, &mut frames);
+    }
+    admit(maximum, &mut used, &mut frames);
+    assert!(
+        profile.extent_is_full(used, frames),
+        "the maximum frame fills it"
+    );
+    std::fs::rename(&active, sealing_journal_path(&database_path.0))
+        .expect("installed checkpoint extent");
+    let sealed = seal_extent_with_media(&RealJournalMedia, &database_path.0, database_id)
+        .expect("a full extent seals")
+        .expect("sealed extent");
+    let length =
+        usize::try_from(std::fs::metadata(&sealed).expect("metadata").len()).expect("length");
+    assert!(
+        length <= extent_file_bytes(profile.extent_data_bytes()),
+        "sealed length {length} within the extent file"
+    );
+    let footer = read_sealed_extent_with_media(&RealJournalMedia, &sealed, database_id)
+        .expect("every frame and the footer read back");
+    assert_eq!(footer.entries.len(), frames);
+    assert_eq!(
+        footer.entries.last().expect("last").placement.padded_len,
+        maximum
+    );
+    assert_eq!(
+        read_sealed_index_with_media(&RealJournalMedia, &sealed, database_id)
+            .expect("the index reads back"),
+        footer
+    );
+}
+
+// req: STO-032, REC-005
+#[test]
+fn a_seal_past_the_extent_file_refuses_and_never_renames() {
+    // Written below the fullness rule: frames to one page below capacity, so
+    // a footer of more than one page cannot fit. The seal refuses typed,
+    // writes nothing and keeps the sealing name (ADR-0417 Amendment 1 item 3).
+    let database_path = TestPath::new("seal-past-file");
+    let database_id = database_id(42);
+    let maximum = extent_frame_bytes(MAX_JOURNAL_FRAME_BYTES).expect("maximum frame");
+    let first = recovery_frame(database_id).encode().expect("first frame");
+    write_recovery_journal(&database_path.0, database_id, &first, None);
+    let active = journal_path(&database_path.0);
+    let mut used = frame_physical_bytes(&first);
+    let mut previous = first.frame_hash();
+    let mut ordinal = 2_u64;
+    let target = EXTENT_DATA_BYTES - EXTENT_FRAME_ALIGNMENT;
+    while used < target {
+        let padded = if ordinal <= 64 {
+            EXTENT_FRAME_ALIGNMENT
+        } else {
+            (target - used).min(maximum)
+        };
+        let frame = frame_with_padded_len(database_id, ordinal, previous, padded);
+        write_physical_frame(&active, &frame, false);
+        used += frame_physical_bytes(&frame);
+        previous = frame.frame_hash();
+        ordinal += 1;
+    }
+    let sealing = sealing_journal_path(&database_path.0);
+    std::fs::rename(&active, &sealing).expect("sealing name");
+    let before = std::fs::read(&sealing).expect("bytes before");
+    for _ in 0..2 {
+        assert_eq!(
+            seal_extent_with_media(&RealJournalMedia, &database_path.0, database_id),
+            Err(JournalIoError::Capacity)
+        );
+        assert_eq!(std::fs::read(&sealing).expect("bytes after"), before);
+    }
+    let generation = inspect_extent(&sealing)
+        .expect("still an extent")
+        .header
+        .generation;
+    assert!(!sealed_journal_path(&database_path.0, generation).exists());
+}

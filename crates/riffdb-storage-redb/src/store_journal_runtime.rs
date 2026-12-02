@@ -266,7 +266,10 @@ impl SharedRedb {
                     drop(spare_guard);
                 } else {
                     drop(spare_guard);
-                    let progress = self.journal_checkpoint_progress(physical_bytes)?;
+                    let progress = self.journal_checkpoint_progress(
+                        physical_bytes,
+                        crate::journal::extent_frames_upper_bound(physical_bytes),
+                    )?;
                     self.note_journal_progress(progress, spare_header)?;
                 }
             }
@@ -286,7 +289,10 @@ impl SharedRedb {
                 suffix_bytes: 0,
                 // Frames before the anchor stay in the extent (ADR-0263), so
                 // physical capacity starts from the retained prefix.
-                suffix_physical_bytes: crate::journal::extent_used_bytes(tail.complete_bytes),
+                suffix_physical_bytes: physical_bytes,
+                // Frames already in the extent are bounded by their bytes,
+                // read nothing at open (ADR-0417 Amendment 1 item 2).
+                extent_frames: crate::journal::extent_frames_upper_bound(physical_bytes),
                 suffix_frames: Vec::new(),
                 unpublished_transitions: 0,
                 unpublished_commands: 0,
@@ -304,10 +310,11 @@ impl SharedRedb {
     pub(super) fn journal_checkpoint_progress(
         &self,
         physical_bytes: usize,
+        frames: usize,
     ) -> Result<crate::journal::CheckpointProgress, StorageError> {
         let threshold = self
             .extent_profile
-            .rotation_threshold_bytes()
+            .rotation_threshold_bytes(frames)
             .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
         Ok(crate::journal::CheckpointProgress::of(
             physical_bytes,
@@ -329,7 +336,7 @@ impl SharedRedb {
         crate::journal::JournalFileHeader,
     )> {
         let progress = self
-            .journal_checkpoint_progress(runtime.suffix_physical_bytes)
+            .journal_checkpoint_progress(runtime.suffix_physical_bytes, runtime.extent_frames)
             .ok()?;
         Some((
             progress,
@@ -368,10 +375,7 @@ impl SharedRedb {
     pub(super) fn drain_pending_prefix_for_checkpoint_if_needed(
         self: &Arc<Self>,
     ) -> Result<(), StorageError> {
-        let start_physical_bytes = self
-            .extent_profile
-            .rotation_threshold_bytes()
-            .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
+        let profile = self.extent_profile;
         let overlay_bytes = self.private_overlay_charged_bytes()?;
         let should_drain = {
             let checkpoint = self
@@ -393,7 +397,7 @@ impl SharedRedb {
                 runtime.reanchor_required
                     || runtime.suffix_transitions >= journal_checkpoint_start_transitions()
                     || runtime.suffix_bytes >= JOURNAL_CHECKPOINT_START_BYTES
-                    || runtime.suffix_physical_bytes >= start_physical_bytes
+                    || profile.extent_is_full(runtime.suffix_physical_bytes, runtime.extent_frames)
                     || (runtime.suffix_transitions != 0
                         && self.mutation_gate.source_checkpoint_requested()?)
                     || overlay_bytes >= JOURNAL_CHECKPOINT_START_OVERLAY_BYTES
@@ -485,10 +489,7 @@ impl SharedRedb {
     pub(super) fn rotation_wait_for_checkpoint(
         self: &Arc<Self>,
     ) -> Result<Option<Arc<CheckpointCompletion>>, StorageError> {
-        let threshold = self
-            .extent_profile
-            .rotation_threshold_bytes()
-            .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
+        let profile = self.extent_profile;
         for _ in 0..2 {
             let completion = {
                 let checkpoint = self
@@ -504,7 +505,11 @@ impl SharedRedb {
                     .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?
                     .as_ref()
                     .is_some_and(|runtime| {
-                        runtime.reanchor_required || runtime.suffix_physical_bytes >= threshold
+                        runtime.reanchor_required
+                            || profile.extent_is_full(
+                                runtime.suffix_physical_bytes,
+                                runtime.extent_frames,
+                            )
                     });
                 if !rotation_due {
                     return Ok(None);
@@ -512,6 +517,7 @@ impl SharedRedb {
                 state.completion.clone()
             };
             if completion.is_some() {
+                crate::journal::record_checkpoint_rotation_wait();
                 return Ok(completion);
             }
             // Finished but not installed: installation waits for the pending
@@ -536,11 +542,6 @@ impl SharedRedb {
             // submitted FIFO prefix, retaining results for original owners.
             self.publish_pending_journal_prefix()?;
         }
-        let rotation_threshold = self
-            .extent_profile
-            .rotation_threshold_bytes()
-            .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
-
         let mut checkpoint_guard = self
             .journal_checkpoint
             .lock()
@@ -577,7 +578,9 @@ impl SharedRedb {
         let scheduled = runtime.suffix_transitions >= journal_checkpoint_start_transitions()
             || runtime.suffix_bytes >= JOURNAL_CHECKPOINT_START_BYTES
             || overlay_bytes >= JOURNAL_CHECKPOINT_START_OVERLAY_BYTES;
-        let full = runtime.suffix_physical_bytes >= rotation_threshold;
+        let full = self
+            .extent_profile
+            .extent_is_full(runtime.suffix_physical_bytes, runtime.extent_frames);
         let rotation = if runtime.reanchor_required {
             Some(crate::journal::RotationTrigger::Reanchor)
         } else if full || (forced && runtime.suffix_transitions != 0) {
@@ -594,7 +597,10 @@ impl SharedRedb {
             }
         };
         if rotation.is_none() && !scheduled && !on_demand && !forced {
-            let progress = self.journal_checkpoint_progress(runtime.suffix_physical_bytes)?;
+            let progress = self.journal_checkpoint_progress(
+                runtime.suffix_physical_bytes,
+                runtime.extent_frames,
+            )?;
             let spare_header = crate::journal::JournalFileHeader::with_frontiers(
                 runtime.database_id,
                 runtime.last_sequence,
@@ -814,6 +820,7 @@ impl SharedRedb {
                 suffix_audits: 0,
                 suffix_bytes: 0,
                 suffix_physical_bytes: 0,
+                extent_frames: 0,
                 suffix_frames: Vec::new(),
                 unpublished_transitions: 0,
                 unpublished_commands: 0,

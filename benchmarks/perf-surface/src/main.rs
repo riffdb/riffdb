@@ -97,6 +97,7 @@ fn report_row(measurement: &VariantMeasurement) {
          writer_busy_us_per_doc={busy:.1} \
          rotations={rotations} \
          rotation_waits={waits} \
+         checkpoint_rotation_waits={checkpoint_waits} \
          first_deploy_ms={deploy:.0} lifecycle_ms={lifecycle:.0} \
          in_place_on_demand={in_place} \
          write_p50_ms={p50:.2} write_p99_ms={p99:.2} write_max_ms={max:.1} \
@@ -117,6 +118,9 @@ fn report_row(measurement: &VariantMeasurement) {
             .map_or_else(|| "none".to_owned(), |rotations| rotations.to_string()),
         waits = measurement
             .rotation_waits
+            .map_or_else(|| "none".to_owned(), |waits| waits.to_string()),
+        checkpoint_waits = measurement
+            .checkpoint_rotation_waits
             .map_or_else(|| "none".to_owned(), |waits| waits.to_string()),
         deploy = measurement.first_deploy.as_secs_f64() * 1000.0,
         lifecycle = measurement.lifecycle.as_secs_f64() * 1000.0,

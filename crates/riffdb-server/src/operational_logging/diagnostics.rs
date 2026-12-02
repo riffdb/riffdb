@@ -8,7 +8,7 @@ pub(crate) enum Diagnostic<'a> {
     ProcessBaseline,
     Shutdown,
     Extents,
-    JournalSpares([u64; 14]),
+    JournalSpares([u64; 15]),
     Receipts,
     SourceValidation,
     SourceAdmission,

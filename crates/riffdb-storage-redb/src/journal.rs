@@ -122,13 +122,57 @@ impl JournalExtentProfile {
         }
     }
 
-    /// Physical bytes in use at or past which the active extent is full and
-    /// rotates (ADR-0417 decision 3): the data capacity less one maximum
-    /// padded frame, so any admitted frame below it still fits whole.
-    pub(crate) fn rotation_threshold_bytes(self) -> Option<usize> {
+    /// Physical bytes in use at or past which the active extent, holding
+    /// `frames` frames, is full and rotates (ADR-0417 decision 3 and
+    /// Amendment 1): the data capacity less one maximum padded frame and the
+    /// padded sealed footer for `frames + 1` entries, so below it any admitted
+    /// frame fits whole and the seal's footer then indexing every frame still
+    /// fits the extent file.
+    pub(crate) fn rotation_threshold_bytes(self, frames: usize) -> Option<usize> {
         self.extent_data_bytes()
-            .checked_sub(extent_frame_bytes(self.max_frame_bytes())?)
+            .checked_sub(extent_frame_bytes(self.max_frame_bytes())?)?
+            .checked_sub(sealed_footer_padded_bytes(frames.checked_add(1)?)?)
     }
+
+    /// Whether an active extent with `used_bytes` physical bytes in `frames`
+    /// frames is full: at or past its rotation threshold.
+    pub(crate) fn extent_is_full(self, used_bytes: usize, frames: usize) -> bool {
+        self.rotation_threshold_bytes(frames)
+            .is_none_or(|threshold| used_bytes >= threshold)
+    }
+}
+
+/// An upper bound on the frames an extent holds when `used_bytes` data bytes
+/// are in use: every padded frame is at least one 4 KiB alignment unit
+/// (ADR-0417 Amendment 1 item 2). The writer counts frames it appends
+/// exactly; this bounds those already in the extent when it opens.
+pub(crate) const fn extent_frames_upper_bound(used_bytes: usize) -> usize {
+    used_bytes / EXTENT_FRAME_ALIGNMENT
+}
+
+/// Whether a frame of `physical_bytes` padded bytes appended to an extent
+/// holding `frames` frames in `used_bytes` still fits its data capacity
+/// together with the padded sealed footer that would then index every frame
+/// (ADR-0417 Amendment 1).
+pub(crate) fn frame_and_footer_fit(
+    profile: JournalExtentProfile,
+    used_bytes: usize,
+    frames: usize,
+    physical_bytes: usize,
+) -> bool {
+    frames
+        .checked_add(1)
+        .and_then(sealed_footer_padded_bytes)
+        .and_then(|footer| used_bytes.checked_add(physical_bytes)?.checked_add(footer))
+        .is_some_and(|end| end <= profile.extent_data_bytes())
+}
+
+/// The padded bytes a sealed footer indexing `entries` frames occupies.
+pub(crate) fn sealed_footer_padded_bytes(entries: usize) -> Option<usize> {
+    align_up(
+        SealedExtentFooter::encoded_len(entries)?,
+        EXTENT_FRAME_ALIGNMENT,
+    )
 }
 
 /// The active extent's fullness (ADR-0317 Amendment 1 item 1 as amended by
@@ -3741,6 +3785,7 @@ static SPARE_FILL_REFUSALS: AtomicU64 = AtomicU64::new(0);
 static SPARE_PACED_PAUSES: AtomicU64 = AtomicU64::new(0);
 static SPARE_MIN_START_PROGRESS: AtomicU64 = AtomicU64::new(u64::MAX);
 static EXTENT_MAINTENANCE_JOBS: AtomicU64 = AtomicU64::new(0);
+static CHECKPOINT_ROTATION_WAITS: AtomicU64 = AtomicU64::new(0);
 
 /// Counts one background spare preparation's outcome.
 pub(crate) fn record_spare_outcome(outcome: Result<bool, JournalIoError>) {
@@ -3822,6 +3867,14 @@ pub(crate) fn record_spare_fill_refusal() {
     SPARE_FILL_REFUSALS.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Counts one admission that found the active extent full, or due to
+/// reanchor, while a checkpoint still owned the slot, and so released the
+/// writer lease to wait for that checkpoint before the rotation could start
+/// (ADR-0417 decisions 3 and 6).
+pub(crate) fn record_checkpoint_rotation_wait() {
+    CHECKPOINT_ROTATION_WAITS.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Counts one background extent-maintenance job (sealing and, when asked,
 /// spare preparation).
 pub(crate) fn record_extent_maintenance_job() {
@@ -3829,7 +3882,7 @@ pub(crate) fn record_extent_maintenance_job() {
 }
 
 /// See `riffdb_storage_redb::writer_spare_census_v1`.
-pub(crate) fn spare_census() -> [u64; 14] {
+pub(crate) fn spare_census() -> [u64; 15] {
     let started = SPARE_PREPARATIONS_STARTED.load(Ordering::Relaxed);
     let min_start = SPARE_MIN_START_PROGRESS.load(Ordering::Relaxed);
     let load = |counters: &[AtomicU64; 2]| -> [u64; 2] {
@@ -3853,6 +3906,7 @@ pub(crate) fn spare_census() -> [u64; 14] {
         SPARE_PACED_PAUSES.load(Ordering::Relaxed),
         if started == 0 { 0 } else { min_start },
         EXTENT_MAINTENANCE_JOBS.load(Ordering::Relaxed),
+        CHECKPOINT_ROTATION_WAITS.load(Ordering::Relaxed),
     ]
 }
 
@@ -4361,6 +4415,15 @@ pub(crate) fn seal_extent_with_media(
         entries,
     };
     let encoded = footer.encode()?;
+    let end = tail
+        .checked_add(encoded.len())
+        .ok_or(JournalIoError::Corrupt)?;
+    // ADR-0417 Amendment 1 item 3: frames plus footer must fit the extent
+    // file every reader admits. Fullness reserves the footer, so this cannot
+    // trigger; it refuses before any write and never renames.
+    if end > extent_file_bytes(extent.data_bytes) {
+        return Err(JournalIoError::Capacity);
+    }
     if extent.anchor_position != tail {
         let anchored = extent.anchored(
             JournalFileHeader::with_frontiers(
@@ -4394,9 +4457,6 @@ pub(crate) fn seal_extent_with_media(
             .and_then(|()| file.sync_data())
             .map_err(|_| JournalIoError::Io)?;
     }
-    let end = tail
-        .checked_add(encoded.len())
-        .ok_or(JournalIoError::Corrupt)?;
     if file_len != end {
         file.set_len(u64::try_from(end).map_err(|_| JournalIoError::Corrupt)?)
             .map_err(|_| JournalIoError::Io)?;
@@ -4424,16 +4484,30 @@ type SealedExtentShaCacheKey = (
     usize,
 );
 
+/// Verified footers, bounded by their total frame entries as well as by
+/// count. A footer now indexes up to 77,824 frames (ADR-0417 decision 10),
+/// so 64 of the largest would hold 2.4 times the budget 64 footers of at
+/// most 32,768 frames held before; the entry bound keeps that budget.
 struct BoundedSealedFooterCache<K> {
     entries: std::collections::VecDeque<(K, SealedExtentFooter)>,
+    frame_entries: usize,
+    frame_entry_budget: usize,
 }
 
 impl<K: Eq> BoundedSealedFooterCache<K> {
     const CAPACITY: usize = 64;
+    /// The frame entries 64 footers of the former 32,768-frame bound held.
+    const FRAME_ENTRY_BUDGET: usize = 64 * 32_768;
 
     const fn new() -> Self {
+        Self::with_frame_entry_budget(Self::FRAME_ENTRY_BUDGET)
+    }
+
+    const fn with_frame_entry_budget(frame_entry_budget: usize) -> Self {
         Self {
             entries: std::collections::VecDeque::new(),
+            frame_entries: 0,
+            frame_entry_budget,
         }
     }
 
@@ -4445,15 +4519,26 @@ impl<K: Eq> BoundedSealedFooterCache<K> {
     }
 
     fn insert(&mut self, key: K, footer: SealedExtentFooter) {
+        if footer.entries.len() > self.frame_entry_budget {
+            return;
+        }
         if let Some(pos) = self
             .entries
             .iter()
             .position(|(candidate, _)| candidate == &key)
+            && let Some((_, removed)) = self.entries.remove(pos)
         {
-            self.entries.remove(pos);
-        } else if self.entries.len() >= Self::CAPACITY {
-            self.entries.pop_front();
+            self.frame_entries -= removed.entries.len();
         }
+        while self.entries.len() >= Self::CAPACITY
+            || self.frame_entries + footer.entries.len() > self.frame_entry_budget
+        {
+            let Some((_, evicted)) = self.entries.pop_front() else {
+                break;
+            };
+            self.frame_entries -= evicted.entries.len();
+        }
+        self.frame_entries += footer.entries.len();
         self.entries.push_back((key, footer));
     }
 }
@@ -8938,7 +9023,7 @@ mod tests {
             .div_ceil(EXTENT_FRAME_ALIGNMENT);
         assert!(standard <= MAX_SEALED_FOOTER_ENTRIES);
         let compact = JournalExtentProfile::Compact
-            .rotation_threshold_bytes()
+            .rotation_threshold_bytes(0)
             .unwrap();
         assert!(compact.div_ceil(EXTENT_FRAME_ALIGNMENT) <= MAX_SEALED_FOOTER_ENTRIES);
         // The largest footer passes the reader's preflight bound, and an
@@ -9713,6 +9798,55 @@ mod tests {
         assert_eq!(cache.entries.len(), 64);
         assert_eq!(cache.get(&(sha2.clone(), db, 0, 4096, 512 * 1024)), None);
         assert_eq!(cache.get(&(sha2, db, 79, 4096, 512 * 1024)), Some(footer));
+    }
+
+    #[test]
+    fn sealed_extent_verified_sha_cache_bounds_its_total_frame_entries() {
+        // The budget is the frame entries 64 footers of 32,768 held; larger
+        // footers evict by entries, not only by count.
+        assert_eq!(
+            BoundedSealedFooterCache::<u64>::FRAME_ENTRY_BUDGET,
+            64 * 32_768
+        );
+        let footer = |entries: usize| SealedExtentFooter {
+            generation: 7,
+            origin: (None, None, [0; 32]),
+            entries: vec![
+                SealedFrameEntry::from_frame(
+                    &recovery_frame(database_id(43)),
+                    FramePlacement {
+                        position: EXTENT_DATA_OFFSET,
+                        padded_len: EXTENT_FRAME_ALIGNMENT,
+                        frame_hash: [0x31; HASH_BYTES],
+                    },
+                );
+                entries
+            ],
+        };
+        let mut cache = BoundedSealedFooterCache::<u64>::with_frame_entry_budget(100);
+        for key in 0..10_u64 {
+            cache.insert(key, footer(30));
+            assert!(cache.frame_entries <= 100);
+            assert_eq!(
+                cache.frame_entries,
+                cache
+                    .entries
+                    .iter()
+                    .map(|(_, f)| f.entries.len())
+                    .sum::<usize>()
+            );
+        }
+        // Three 30-entry footers fit a 100-entry budget; the oldest went.
+        assert_eq!(cache.entries.len(), 3);
+        assert_eq!(cache.get(&6), None);
+        assert!(cache.get(&9).is_some());
+        // Re-inserting a key replaces its entries rather than adding them.
+        cache.insert(9, footer(10));
+        assert_eq!(cache.frame_entries, 70);
+        // A footer larger than the whole budget is never cached.
+        cache.insert(11, footer(101));
+        assert_eq!(cache.get(&11), None);
+        assert_eq!(cache.frame_entries, 70);
     }
 }
 

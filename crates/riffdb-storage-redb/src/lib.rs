@@ -288,11 +288,13 @@ pub fn writer_overlay_census_v1() -> u64 {
 /// reanchor), in-place checkpoints by trigger (scheduled, on-demand),
 /// admissions refused by a failed fill, paced pauses, the least extent
 /// fullness (millionths of the rotation threshold) at which a preparation
-/// started (zero when none started), and background extent-maintenance jobs
-/// started. Process generation totals.
+/// started (zero when none started), background extent-maintenance jobs
+/// started, and admissions that found the extent due to rotate while a
+/// checkpoint owned the slot and waited for it off the writer lease. Process
+/// generation totals.
 #[doc(hidden)]
 #[must_use]
-pub fn writer_spare_census_v1() -> [u64; 14] {
+pub fn writer_spare_census_v1() -> [u64; 15] {
     journal::spare_census()
 }
 
@@ -300,7 +302,7 @@ pub fn writer_spare_census_v1() -> [u64; 14] {
 /// [`writer_spare_census_v1`] values.
 #[doc(hidden)]
 #[must_use]
-pub fn render_writer_spare_census_v1(values: [u64; 14]) -> String {
+pub fn render_writer_spare_census_v1(values: [u64; 15]) -> String {
     let [
         started,
         prepared,
@@ -316,9 +318,10 @@ pub fn render_writer_spare_census_v1(values: [u64; 14]) -> String {
         paced_pauses,
         min_start,
         maintenance_jobs,
+        checkpoint_waits,
     ] = values;
     format!(
-        "riffdb-journal-spare-census-v1\tstarted={started}\tprepared={prepared}\tfailed={failed}\trotation_waits={rotation_waits}\twaits_fullness={waits_fullness}\twaits_reanchor={waits_reanchor}\trotations_fullness={rotations_fullness}\trotations_reanchor={rotations_reanchor}\tin_place_scheduled={in_place_scheduled}\tin_place_on_demand={in_place_on_demand}\tfill_refusals={fill_refusals}\tpaced_pauses={paced_pauses}\tmin_start_progress_ppm={min_start}\tmaintenance_jobs={maintenance_jobs}"
+        "riffdb-journal-spare-census-v1\tstarted={started}\tprepared={prepared}\tfailed={failed}\trotation_waits={rotation_waits}\twaits_fullness={waits_fullness}\twaits_reanchor={waits_reanchor}\trotations_fullness={rotations_fullness}\trotations_reanchor={rotations_reanchor}\tin_place_scheduled={in_place_scheduled}\tin_place_on_demand={in_place_on_demand}\tfill_refusals={fill_refusals}\tpaced_pauses={paced_pauses}\tmin_start_progress_ppm={min_start}\tmaintenance_jobs={maintenance_jobs}\tcheckpoint_rotation_waits={checkpoint_waits}"
     )
 }
 
