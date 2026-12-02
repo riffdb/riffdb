@@ -150,7 +150,11 @@ impl AcknowledgedPoints {
             .points
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        merge_point(&mut points, hold, received_under, point)
+        let changed = merge_point(&mut points, hold, received_under, point);
+        if changed {
+            fixture_counted_points(&points);
+        }
+        changed
     }
 
     /// Every counted point, for one release or health observation.
@@ -163,6 +167,37 @@ impl AcknowledgedPoints {
             .collect()
     }
 }
+
+/// Test-only evidence for `ADR-0413` Amendment 1 decision 1: with
+/// `RIFFDB_TEST_ACKNOWLEDGED_POINTS=<file>`, each change of a counted point
+/// replaces that file with one `<hold hex>\t<sequence>` line per counted
+/// hold, so a real-daemon test can observe when the in-memory acknowledged
+/// point reached a receipt. Written under the points lock, so the file never
+/// goes backwards; replaced by rename, so a reader never sees a partial
+/// file. Absent from default builds.
+#[cfg(feature = "test-fixtures")]
+fn fixture_counted_points(points: &CountedMap) {
+    use std::fmt::Write as _;
+    let Some(path) = std::env::var_os("RIFFDB_TEST_ACKNOWLEDGED_POINTS") else {
+        return;
+    };
+    let mut text = String::new();
+    for (hold, (_, point)) in points {
+        for byte in hold.as_bytes() {
+            let _ = write!(text, "{byte:02x}");
+        }
+        let _ = writeln!(text, "\t{}", point.sequence().get());
+    }
+    let path = std::path::PathBuf::from(path);
+    let mut staged = path.clone().into_os_string();
+    staged.push(".staged");
+    if std::fs::write(&staged, text).is_ok() {
+        let _ = std::fs::rename(&staged, &path);
+    }
+}
+
+#[cfg(not(feature = "test-fixtures"))]
+const fn fixture_counted_points(_points: &CountedMap) {}
 
 /// One hold's latest unpersisted acknowledgement and where to persist it.
 #[derive(Clone)]

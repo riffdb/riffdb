@@ -499,24 +499,6 @@ type Served = std::sync::Arc<
     std::sync::Mutex<Vec<(Instant, u64, riffdb_storage_api::ChangelogAttributionV3)>>,
 >;
 
-/// The acknowledged position each follower acknowledgement persisted, by
-/// the sequence of its hold receipt, from the daemon's test-only record
-/// (`RIFFDB_TEST_HOLD_ADVANCES`). A hold receipt carries no mutation, since
-/// `ReplicationSourceHolds` is source-only, so its position is read here.
-/// The record must exist and be complete.
-fn hold_advances(path: &std::path::Path) -> std::collections::BTreeMap<u64, u64> {
-    let text = std::fs::read_to_string(path).unwrap_or_else(|error| {
-        panic!("the daemon wrote no hold-advance record at {path:?}: {error}")
-    });
-    text.lines()
-        .map(|line| {
-            assert_ne!(line, "truncated", "the hold-advance record was truncated");
-            let (receipt, acknowledged) = line.split_once('\t').expect("receipt\tacknowledged");
-            (receipt.parse().unwrap(), acknowledged.parse().unwrap())
-        })
-        .collect()
-}
-
 /// Tails the running primary from `history`'s tail with the replication
 /// credential and records every receipt it serves.
 async fn record_tail(
@@ -624,14 +606,50 @@ async fn record_applies(
     })
 }
 
+/// Samples the primary's in-memory acknowledged point for `hold`, which the
+/// daemon's test-only probe writes to `path` on every change, until `stop`
+/// is set, and returns each time it advanced.
+fn record_acknowledged_points(
+    path: std::path::PathBuf,
+    hold: String,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> tokio::task::JoinHandle<Vec<(Instant, u64)>> {
+    tokio::spawn(async move {
+        let mut points = Vec::new();
+        let mut last = None;
+        while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+            let point = std::fs::read_to_string(&path)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| line.split_once('\t'))
+                .find(|(id, _)| *id == hold)
+                .and_then(|(_, sequence)| sequence.trim().parse::<u64>().ok());
+            if point.is_some() && point > last {
+                last = point;
+                points.push((Instant::now(), point.unwrap_or_default()));
+            }
+            // The sampling period of the acknowledgement-lag measurement; it
+            // synchronizes nothing.
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        points
+    })
+}
+
 /// ADR-0416's quorum check, with reclamation active: a production-durability
 /// primary under `commit_acknowledgement = "quorum"` with one attached
 /// follower and an online retention target of a few sequences, so the source
-/// reclaims history below the follower's hold throughout. Under continuous
-/// application writes every result is released, none `OutcomeUnknown`; no
-/// acknowledgement yields `ChangedQualification`; every receipt the follower
-/// makes durable is acknowledged, as a hold receipt on the primary, within a
-/// second; and the follower's applied frontier never pauses for more than a
+/// reclaims history below the follower's hold throughout. Under the standard
+/// profile the hold persists only through a transaction that already
+/// materializes the journal (`ADR-0413` Amendment 2), here the compact
+/// extent profile's background checkpoint, so retention follows it once the
+/// first one ran. Under continuous application writes, for a minute and until
+/// the source reclaimed history ten times, every result is released, none
+/// `OutcomeUnknown`; no acknowledgement yields `ChangedQualification`;
+/// every receipt the follower makes durable is counted in the primary's
+/// in-memory acknowledged point within a second (Amendment 1 decision 1),
+/// and appends no hold receipt; and the follower's applied frontier never
+/// pauses for more than a
 /// second while writes flow. A journaled reclamation whose cut met a moved
 /// epoch still drops the shared walk (ADR-0416 Amendment 1 decision 4), so
 /// paced rests are reported, not forbidden: retention keeps the revalidated
@@ -641,19 +659,32 @@ async fn record_applies(
 async fn quorum_releases_every_write_while_the_source_reclaims_history() {
     use riffdb_storage_api::ChangelogAttributionV3 as Attribution;
     use riffdb_ticketdesk::*;
+    /// The least workload; it continues until the source reclaimed history
+    /// [`RECLAMATIONS`] times while it ran, within [`MAXIMUM_WORKLOAD`].
     const WORKLOAD: Duration = Duration::from_secs(60);
+    const RECLAMATIONS: usize = 10;
+    /// About 1,000 writes reach the compact profile's first background
+    /// checkpoint, the first transaction that carries the follower's hold
+    /// advance; this bounds the workload on a slow host.
+    const MAXIMUM_WORKLOAD: Duration = Duration::from_secs(300);
     const BOUND: Duration = Duration::from_secs(1);
     const QUORUM_TIMEOUT_MS: u64 = 5_000;
 
     let fixture = Fixture::new();
     let deadline = Instant::now() + GROUP_TIMEOUT;
-    // Production durability: the standard commit profile.
+    // Production durability: the standard commit profile. The compact
+    // journal extent profile rotates its checkpoint every 4 MiB, so the
+    // background checkpoint, a transaction that already materializes the
+    // journal, carries the follower's hold advance often enough for the
+    // retention lane to reclaim behind it throughout the workload
+    // (Amendment 2 decision 1).
     let path = fixture.config("primary");
-    let document = std::fs::read_to_string(&path).unwrap().replacen(
+    let mut document = std::fs::read_to_string(&path).unwrap().replacen(
         "[server]\n",
         "[server]\nredb_commit_profile = \"standard\"\n",
         1,
     );
+    document.push_str("\n[maintenance.limits]\nextent_profile = \"compact\"\n");
     std::fs::write(path, document).unwrap();
     let mut primary = fixture.start("primary", None);
     stop(&mut primary);
@@ -695,14 +726,14 @@ async fn quorum_releases_every_write_while_the_source_reclaims_history() {
     let history = primary_history(&fixture);
     let yields = fixture.root().join("qualification-yields.tsv");
     let rests = fixture.root().join("ack-paced-rests.txt");
-    let advances = fixture.root().join("hold-advances.tsv");
+    let points = fixture.root().join("acknowledged-points.tsv");
     let mut primary = fixture.start_with_env(
         "primary",
         None,
         &[
             ("RIFFDB_TEST_QUALIFICATION_YIELDS", yields.to_str().unwrap()),
             ("RIFFDB_TEST_ACK_PACED_RESTS", rests.to_str().unwrap()),
-            ("RIFFDB_TEST_HOLD_ADVANCES", advances.to_str().unwrap()),
+            ("RIFFDB_TEST_ACKNOWLEDGED_POINTS", points.to_str().unwrap()),
         ],
     );
     let (served, reader) = record_tail(&fixture, &replication, history).await;
@@ -719,6 +750,11 @@ async fn quorum_releases_every_write_while_the_source_reclaims_history() {
 
     let stop_sampling = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let sampler = record_applies(&fixture, &admin, std::sync::Arc::clone(&stop_sampling)).await;
+    let acknowledged = record_acknowledged_points(
+        points.clone(),
+        hex(&VOTER),
+        std::sync::Arc::clone(&stop_sampling),
+    );
     let mut writer = TicketDeskClient::new(
         fixture.application_client().await,
         application.clone(),
@@ -727,7 +763,23 @@ async fn quorum_releases_every_write_while_the_source_reclaims_history() {
     let workload = Instant::now();
     let mut released = 0_u32;
     let mut slowest = Duration::ZERO;
-    while workload.elapsed() < WORKLOAD {
+    let reclaimed_during_workload = || {
+        served
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(arrived, _, attribution)| {
+                *arrived >= workload
+                    && matches!(
+                        attribution,
+                        Attribution::RetentionPrune | Attribution::HistoryReclamation
+                    )
+            })
+            .count()
+    };
+    while workload.elapsed() < WORKLOAD
+        || (reclaimed_during_workload() < RECLAMATIONS && workload.elapsed() < MAXIMUM_WORKLOAD)
+    {
         let mut organization = [0x6a; 16];
         organization[12..].copy_from_slice(&released.to_be_bytes());
         let began = Instant::now();
@@ -754,6 +806,7 @@ async fn quorum_releases_every_write_while_the_source_reclaims_history() {
     tokio::time::sleep(2 * BOUND).await;
     stop_sampling.store(true, std::sync::atomic::Ordering::SeqCst);
     let applies = sampler.await.unwrap();
+    let acknowledged = acknowledged.await.unwrap();
     assert!(!reader.is_finished(), "the tail stream ended");
     reader.abort();
     let yields_after = changed_qualification_yields(&yields);
@@ -775,25 +828,32 @@ async fn quorum_releases_every_write_while_the_source_reclaims_history() {
             )
         })
         .count();
-    // A receipt is acknowledged at the first later hold receipt whose
-    // acknowledgement persisted a position at or above its sequence; a hold
-    // receipt with no recorded advance (a health record) acknowledges
-    // nothing.
-    let advances = hold_advances(&advances);
+    // The retention lag Amendment 2 leaves: no reclamation passes the
+    // follower's hold until a transaction carries its advance.
+    let first_reclamation = measured
+        .iter()
+        .find(|(_, _, attribution)| {
+            matches!(
+                attribution,
+                Attribution::RetentionPrune | Attribution::HistoryReclamation
+            )
+        })
+        .map(|(arrived, sequence, _)| (arrived.saturating_duration_since(workload), *sequence));
+    // Each served receipt's acknowledgement: the first time the primary's
+    // in-memory acknowledged point for the follower's hold reached it
+    // (`ADR-0413` Amendment 1 decision 1). Under the standard profile no
+    // acknowledgement appends a hold receipt (Amendment 2 decision 3).
+    let hold_receipts = measured
+        .iter()
+        .filter(|(_, _, attribution)| *attribution == Attribution::ReplicationSourceHold)
+        .count();
     let lags: Vec<_> = measured
         .iter()
-        .filter(|(_, _, attribution)| *attribution != Attribution::ReplicationSourceHold)
         .map(|(arrived, sequence, _)| {
-            served
+            acknowledged
                 .iter()
-                .find(|(_, later, attribution)| {
-                    *attribution == Attribution::ReplicationSourceHold
-                        && later > sequence
-                        && advances
-                            .get(later)
-                            .is_some_and(|acknowledged| acknowledged >= sequence)
-                })
-                .map(|(recorded, _, _)| recorded.saturating_duration_since(*arrived))
+                .find(|(_, point)| point >= sequence)
+                .map(|(counted, _)| counted.saturating_duration_since(*arrived))
         })
         .collect();
     let late = lags
@@ -812,19 +872,23 @@ async fn quorum_releases_every_write_while_the_source_reclaims_history() {
         .unwrap_or(WORKLOAD);
     let minimum_resume = primary_history(&fixture).minimum_resume().sequence().get();
     eprintln!(
-        "{released} quorum writes over {WORKLOAD:?}: slowest release {slowest:?}; \
-         {reclamations} reclamation receipts served, minimum_resume {} -> {minimum_resume}; \
+        "{released} quorum writes over {:?}: slowest release {slowest:?}; \
+         {reclamations} reclamation receipts served, the first (time, sequence) \
+         {first_reclamation:?}, minimum_resume {} -> {minimum_resume}; \
          ChangedQualification yields {yields_before} -> {yields_after}, paced rests \
          {rests_before} -> {rests_after}; {} receipts, {late} acknowledged late, slowest \
-         {slowest_acknowledgement:?}; {} follower applies, largest apply gap {apply_gap:?}\n{}",
+         {slowest_acknowledgement:?}, {} in-memory point changes, {hold_receipts} hold \
+         receipts; {} follower applies, largest apply gap {apply_gap:?}\n{}",
+        ended.saturating_duration_since(workload),
         history.minimum_resume().sequence().get(),
         lags.len(),
+        acknowledged.len(),
         applied.len(),
         std::fs::read_to_string(&yields).unwrap_or_default(),
     );
     assert!(released >= 50, "only {released} writes were released");
     assert!(
-        reclamations >= 10,
+        reclamations >= RECLAMATIONS,
         "the source reclaimed history only {reclamations} times during the workload"
     );
     assert!(
@@ -838,6 +902,10 @@ async fn quorum_releases_every_write_while_the_source_reclaims_history() {
     assert_eq!(
         late, 0,
         "{late} receipts were not acknowledged within {BOUND:?}; slowest {slowest_acknowledgement:?}"
+    );
+    assert_eq!(
+        hold_receipts, 0,
+        "an acknowledgement appended a hold receipt under the standard profile"
     );
     assert!(
         apply_gap <= BOUND,
