@@ -396,6 +396,12 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
     ),
     (
         "changelog_source_continuation_tests.rs",
+        "a_changed_source_allocator_is_revalidated_by_every_continuation",
+        2,
+        &["d2ecd335689ba3799fffca3497e968fdc6c6b85a2b49651387d7b6b1503c209c"],
+    ),
+    (
+        "changelog_source_continuation_tests.rs",
         "changed_receipt_preimages_and_gaps_refuse_continuation_and_release_failed_pins",
         1,
         &["c69fa68c0ab729d52363a0d0c60b279827ccb9da34cfa26809d0070ce98815b2"],
@@ -422,7 +428,7 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         // saga row with no mutation inventory, so unknown() moves the epoch.
         "on_the_prepared_immediate_receipt",
         1,
-        &["f33f36083af4cf9060bfdd8783f3657fae39b8d320efd66b99438675d9ffc474"],
+        &["ebe5fa1ccec7b7e69a510c66d2aa9671fef406666ae9962fdedf8d164dcbb25d"],
     ),
     (
         "changelog_source_continuation_tests.rs",
