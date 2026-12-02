@@ -621,7 +621,9 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         "startup/query_module_retention_tests.rs",
         "cold_query_module_read_still_refuses_substituted_activation_audit",
         1,
-        &["f43524f00edd2a8938a0f1c4b7411fcb80a5e2cacfab00656b943e60b0455421"],
+        // Renewed for ADR-0418: the fixture refreshes the durable read
+        // frontier after its raw commit; no write recipe changed.
+        &["f4a78f83bcaf42badef901e4b10c3f08996651cd56e6e4a18593162888c7caff"],
     ),
     (
         "startup/tests.rs",
@@ -841,9 +843,12 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // the extent's frame count; no table recipe changed. Renewed for
         // ADR-0417 Amendment 1 item 3: a rotation frees the checkpoint and
         // sealing names before it takes the runtime and refuses typed when a
-        // seal is refused; no table recipe changed.
+        // seal is refused; no table recipe changed. Renewed for ADR-0418
+        // decisions 1 and 4: the service-audit publication applies a
+        // journaled outbox transition's transient delta and its fence wait
+        // reaches the transition kill points; no table recipe changed.
         "store.rs",
-        "6f477073318517154998b71b04223217e0dd53d50b8cf7a742db46b863824657",
+        "b4a9f0cd97779b2279902b291fa7804b5b1fb9fa18ee25f9d1e296d135d52f52",
     ),
     (
         // Renewed for WP-978 (ADR-0399): `SourceCreation::LegacyFixture`,
