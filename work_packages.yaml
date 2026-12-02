@@ -43533,56 +43533,72 @@ work_packages:
     status: complete
     completed_at: '2026-12-01'
     requirements_satisfied: [REP-003, REP-004, REP-006]
-    evidence: RED then GREEN at the public boundary. Decisions 1 to 3 (9bbef5895 and its
-      review fixes) - a_sparse_database_keeps_tracking_while_an_acknowledgement_turn_is_in_flight,
+    evidence: RED then GREEN at the public boundary. Decisions 1 to 3 (9bbef5895 and its review
+      fixes) - a_sparse_database_keeps_tracking_while_an_acknowledgement_turn_is_in_flight,
       a_busy_stream_outlives_the_request_deadline and
       an_acknowledging_open_serves_frames_while_its_turn_rests were RED on main and pass, every
-      write applied within 5 s through a held turn and one stream carrying writes past 90 s
-      with one Started and Succeeded pair. Amendment 1 - one exhaustive namespace
-      classification with no wildcard arm (c3325d89c); an_independent_write_keeps_the_qualification_epoch
-      on the captured Immediate write, prepared Immediate receipt, group-commit journal,
-      journaled maintenance writer and journal checkpoint materialization, RED on the
-      classification before 618badfc0 (a saga write moved the epoch 1 to 3, materialization
-      1 to 2). a_saga_workload_keeps_a_completed_acknowledgement_validation (60 s, one
-      transition every 500 ms, standard profile) was RED with 109 ChangedQualification yields,
-      all EpochMovedWithoutReclamation, 270 paced rests and 183 of 342 receipts acknowledged
-      late (slowest 28.8 s), and is GREEN with 0 yields, 0 paced rests after warm-up and 0 of
-      342 late (slowest 237 ms). Decision 5's per-database windows - on the RED run 57 of 95
-      yields held only Independent writes, the other 38 closed before the moving receipt was
-      published; on this head no yield. Quorum run with reclamation active -
+      write applied within 5 s through a held turn and one stream carrying writes past 90 s with
+      one Started and Succeeded pair. Amendment 1 - one exhaustive namespace classification with
+      no wildcard arm (deb3e5107); an_independent_write_keeps_the_qualification_epoch on the
+      captured Immediate write, prepared Immediate receipt, group-commit journal, journaled
+      maintenance writer and journal checkpoint materialization, RED on the classification
+      before deb3e5107 (a saga write moved the epoch 1 to 3, materialization 1 to 2). The
+      classification test now walks all 70 catalog-V3 namespaces against a hand-reviewed
+      RETAINED_HISTORY table kept apart from source_dependence (16 namespaces, each with where
+      source validation reads it), and the prepared Immediate receipt test covers every
+      RetainedHistory namespace - the 7 a receipt can carry each move the epoch, the other 9 are
+      refused by the receipt's mutation constructor (InvalidNamespace). The composite path's
+      metadata arm classified ProjectionSourceAllocator by its V1 meta name and moved the epoch
+      (the_composite_path_classifies_every_metadata_key_as_captured_does RED, left false right
+      true); it now resolves the full catalog namespace and is GREEN. Amendment 2 (proposed,
+      f7ac31971) - a_changed_source_allocator_is_revalidated_by_every_continuation shows a
+      canonical allocator change keeps the epoch and the next continuation re-reads and reuses
+      the walk, while a foreign-incarnation, undecodable or missing allocator fails that
+      continuation with CorruptData.
+      a_saga_workload_keeps_a_completed_acknowledgement_validation (60 s, one transition every
+      500 ms, standard profile) was RED with 109 ChangedQualification yields, all
+      EpochMovedWithoutReclamation, 270 paced rests and 183 of 342 receipts acknowledged late
+      (slowest 28.8 s). Both real-daemon acknowledgement tests now count a receipt acknowledged
+      only at a later hold receipt whose recorded acknowledged position
+      (RIFFDB_TEST_HOLD_ADVANCES, test-fixtures) is at or above it -
+      an_acknowledgement_counts_only_at_a_hold_position_at_or_above_the_receipt shows the old
+      first-later-hold rule accepting at 100 ms a receipt the exact rule accepts at 900 ms - and
+      the yield and rest counters are written with zeros at the first acknowledgement and must
+      exist. On this head the saga run is GREEN with 0 yields, no paced rest after warm-up and 0
+      of 345 late (slowest 131 ms). Decision 5's per-database windows (bounded at 1,024 entries
+      and 64 databases, overflow counted) - on the RED run 57 of 95 yields held only Independent
+      writes, the other 38 closed before the moving receipt was published; on this head no
+      yield. Quorum run with reclamation active -
       quorum_releases_every_write_while_the_source_reclaims_history (quorum K = 1, 5 s timeout,
       retained_sequences = 8) was RED, the primary aborting with "thread 'riffdb-retention' has
-      overflowed its stack" on its first journaled online source cut in a debug build; after the
-      stack fix it released 624 writes in 60 s, slowest 248 ms, with 218 reclamation receipts
-      served, minimum_resume 1 to 1532, 0 yields, paced rests 2 to 2, 0 of 842 receipts
-      acknowledged late (slowest 237 ms) and a largest apply gap of 305 ms. The stack fix's own
-      regression an_online_source_cut_fits_the_retention_lane_stack was RED (child aborted on
-      the 384 KiB lane thread) and is GREEN; the cut's minimum stack fell from 417 KiB to 93 KiB
-      in debug and was 93 KiB in release, where the quorum run passed before the fix (64 s).
-      Endurance campaign (wp973-c2's 180 s shake-down, release, follower attached, Rust, Go,
-      TypeScript, Python and MCP workers) - three runs with no ChangedQualification yield (so
-      no Independent-only window), 2 paced rests each (the two databases' initial
+      overflowed its stack" on its first journaled online source cut in a debug build; on this
+      head it released 572 writes in 60 s, slowest 224 ms, with 178 reclamation receipts served,
+      minimum_resume 1 to 1386, 0 yields, paced rests 1 to 2, 0 of 750 receipts acknowledged
+      late by the exact rule (slowest 225 ms) and a largest apply gap of 249 ms. The stack fix's
+      own regression an_online_source_cut_fits_the_retention_lane_stack was RED (child aborted
+      on the 384 KiB lane thread) and is GREEN; the cut's minimum stack fell from 417 KiB to 93
+      KiB in debug and was 93 KiB in release.
+      the_overlay_node_plan_charge_is_its_worst_case_memory pins the admission charge to the
+      plan's real worst case. Endurance campaign (wp973-c2's 180 s shake-down, release, follower
+      attached, Rust, Go, TypeScript, Python and MCP workers) on the dedicated 8 vCPU AMD EPYC
+      bench host (load average 2 to 5 during the runs) - two runs on this head, each with no
+      ChangedQualification yield, 2 paced rests per node (the two databases' initial
       validations), no refused or unknown operation, no RDB-PROJECTION-0103 refusal and no
-      OutcomeUnknown release. With apply delay measured from the primary's head to the
-      follower's first frontier at or past it, run 3 gave desk at most 130 ms (p99 74 ms) and
-      orders at most 34 ms (p99 26 ms). The orders interval of 1.26 to 1.29 s between follower
-      applies is the database's own write cadence (largest interval between primary heads
-      1.30 s in the same run) - a sparse saga database, not a stall - and the earlier 1.26 s
-      "apply delay" was a sampler artifact - the follower records a sample only on change, so
-      a head the follower reached before the primary's poll saw it was matched to the next
-      change. Run 1 had one primary-side stall at about 115 s (desk apply delay 1.65 s,
-      operation max 1957 ms; the primary's Stats polls stalled up to 1.05 s while the
-      follower's stayed at 32 ms) on a host shared with other sessions' test suites (load
-      average about 16 minutes later); no
-      online retention step ran in any campaign (online_retention_steps=0) and runs 2 and 3
-      did not repeat it (operation max 329 and 153 ms). ./scripts/acceptance --wp WP-1008
-      --range b7fb24a78..HEAD (the range after both scope widenings, so allowed_paths are read
-      with them) passes 18 of 20 steps - nextest runs 6920 tests across 23 crates and all
-      pass, check-generated, handbook check, check-allowed-paths, fmt, clippy -D warnings and
-      check-adr-obligations pass. The two failures are outside the package -
-      check-requirement-coverage flags ABC-1000 in scripts/check-governance-id-widths (the
-      four-digit identifier self-test from f5dd1b556 on main), and check-container-startup
-      needs release binaries under target/release.
+      OutcomeUnknown release. Apply delay, measured from the primary's head to the follower's
+      first frontier at or past it - desk at most 29.0 and 29.3 ms (p99 18.5 and 19.7 ms),
+      orders at most 25.7 and 26.8 ms (p99 21.5 and 20.1 ms); operation max 128 and 35 ms. The
+      orders interval of about 1.25 s between follower applies is the database's own write
+      cadence (largest interval between primary heads 1.26 s in the same runs), not a stall. The
+      1.65 s desk delay seen once on the shared workstation earlier did not recur on the
+      dedicated host. ./scripts/acceptance --wp WP-1008 --range 631217444..HEAD (the range after
+      both scope widenings, so allowed_paths are read with them) passes 20 of 22 steps - fmt,
+      clippy -D warnings, check-generated, handbook check, check-requirement-coverage,
+      check-adr-obligations, check-allowed-paths, check-container-startup on release binaries
+      and check-helm-render pass; nextest ran 6925 tests across 23 crates with 6923 passing -
+      public_guarantees needed the Python native module built in the isolated target dir and
+      passes once it is, and the raw-writer inventory now admits the allocator re-validation
+      test's two raw writes (8dd00da4b, passing). check-named-artifacts fails identically on
+      main (ADR-0384 and ADR-0399 name scripts that open packages owe).
     decisions_taken:
     - ReplicationPrimaryAdmission is RetainedHistory - source validation reads it with the
       history it validates (rebind_native_evidence), which keeps today's behaviour.
@@ -43597,15 +43613,25 @@ work_packages:
       before its receipt is published is labelled and never counted as Independent-only.
     - The composite overlay's node admission holds its planned members in a heap Vec instead
       of a 528-member inline array (with the coordinator's scope widening). No thread's stack
-      size changed; OVERLAY_NODE_PLAN_BYTES now charges the members' worst-case heap capacity
-      beside the struct, the same bound as before.
+      size changed; OVERLAY_NODE_PLAN_BYTES now charges the plan's real worst-case memory, the
+      struct and the members' heap capacity (12,704 bytes on 64-bit), where the inline array
+      was charged 16,912.
+    - ProjectionSourceAllocator, NextApplicationSequence and NextAdministrationSequence stay
+      Independent although source validation reads them, because every continuation re-reads
+      and re-validates them from the successor root (ADR-0416 Amendment 2, proposed).
+    - A hold receipt carries no mutation, so the real-daemon tests read each acknowledgement's
+      persisted position from a test-fixtures record (RIFFDB_TEST_HOLD_ADVANCES) rather than
+      from the stream.
     hazards: A journaled reclamation whose cut meets a moved epoch still drops the shared walk,
       so a paced rest can follow a reclamation (observed 1 to 4 in one quorum run before the
       fix); rests are reported, not forbidden. The endurance campaign does not reclaim
       history, so the quorum test is the only real-daemon evidence of acknowledgement under
       reclamation. The production lanes run at 384 KiB (the locator reaper and ANN builder at
       256 KiB); only the retention lane's cut was measured, and that lane still names
-      384 * 1024 instead of PRODUCTION_THREAD_STACK_BYTES.
+      384 * 1024 instead of PRODUCTION_THREAD_STACK_BYTES. ADR-0416 Amendment 2 is proposed;
+      until its exact text is accepted, the three Independent namespaces source validation
+      reads rest on the maintainer's 2026-12-02 decision. The campaign evidence ran on
+      wp973-c2 with scratch instrumentation that is not on main.
 - id: WP-1009
   name: Release counts follower acknowledgements in memory and the hold persists lazily
   tier: guarantee
