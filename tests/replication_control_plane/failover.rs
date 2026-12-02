@@ -1371,9 +1371,15 @@ fn files_under(root: &std::path::Path) -> std::collections::BTreeMap<PathBuf, Ve
     while let Some(directory) = pending.pop() {
         for entry in std::fs::read_dir(&directory).unwrap() {
             let path = entry.unwrap().path();
+            // The test kit's own bounded daemon log (and its rotated sibling)
+            // records every start, refused or not; it is not the node's.
+            let kit_log = path
+                .file_name()
+                .and_then(|file| file.to_str())
+                .is_some_and(|file| file.contains(".stderr.log"));
             if std::fs::symlink_metadata(&path).unwrap().is_dir() {
                 pending.push(path);
-            } else {
+            } else if !kit_log {
                 files.insert(path.clone(), std::fs::read(&path).unwrap());
             }
         }
