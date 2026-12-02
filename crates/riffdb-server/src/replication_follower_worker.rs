@@ -141,6 +141,7 @@ async fn run(
                 refused_behind_a_step = 0;
                 receiver.report_source_stall(false);
                 refusals.accepted();
+                crate::replication_follower_refusal::SourceRefusalMonitor::reattached();
                 continue;
             }
             Ok(None) => {
@@ -163,22 +164,32 @@ async fn run(
                     receiver.report_source_refusal();
                 }
             }
-            // A designee in another incarnation refuses this follower's
-            // lineage as foreign, whatever its vote: the receiver ends so its generation
-            // restarts and crosses the designee's `Fork` anchor in place
-            // before it reopens (ADR-0410 decision 2).
-            Err(error)
-                if receiver.under_control_plane()
-                    && error
-                        == Failure::Source(
-                            riffdb_service::ReplicationStreamErrorV3::ForeignLineage,
-                        ) =>
-            {
+            // A ready designee in another incarnation sent its `Fork` anchor
+            // alone at this store's tail: that frame alone starts a crossing.
+            // The receiver ends so its generation restarts and crosses the
+            // anchor in place before it reopens (ADR-0410 decision 2,
+            // Amendment 5 decision 3).
+            Err(error) if receiver.under_control_plane() && receiver.take_fork_anchor_offered() => {
                 // A test's hold before the generation ends to cross: the
                 // follower keeps serving reads and acknowledges nothing.
                 #[cfg(feature = "test-fixtures")]
                 crate::control_plane_host::fixture::hold_fork_crossing().await;
                 let _ = crate::control_plane_host::request_fork_crossing();
+                break Err(error);
+            }
+            // Behind the designee's `Fork` anchor: the open is not retried.
+            // The refusal is reported once (`RDB-LOG-0309`, `retry=false`),
+            // and the generation restarts to rebuild this store from the
+            // designee under its anchor registration, with no operator step
+            // (Amendment 5 decision 3).
+            Err(error @ Failure::BehindForkAnchor) if receiver.under_control_plane() => {
+                if refusals.refused_terminally(error) {
+                    receiver.report_source_refusal();
+                }
+                // A test's hold before the generation ends to rebuild.
+                #[cfg(feature = "test-fixtures")]
+                crate::control_plane_host::fixture::hold_fork_crossing().await;
+                crate::control_plane_host::request_rebuild();
                 break Err(error);
             }
             // Fenced by the control plane's vote: paused, not failed. The
@@ -201,8 +212,19 @@ async fn run(
             }
             // An authorization refusal stays terminal; it is reported once
             // (RDB-LOG-0309, retry=false) and degrades replication health.
+            // Under a control plane a foreign lineage is terminal too: the
+            // member keeps its store, neither crosses nor rebuilds, and
+            // reports it at once (ADR-0410 Amendment 5 decision 3).
             Err(error) => {
-                if refusals.refused_terminally(error) {
+                let reported = if receiver.under_control_plane()
+                    && error
+                        == Failure::Source(riffdb_service::ReplicationStreamErrorV3::ForeignLineage)
+                {
+                    refusals.refused_as_foreign()
+                } else {
+                    refusals.refused_terminally(error)
+                };
+                if reported {
                     receiver.report_source_refusal();
                 }
                 break Err(error);

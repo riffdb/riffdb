@@ -7997,6 +7997,9 @@ impl DaemonError {
             Self::Replication(riffdb_service::ReplicationFailure::BootstrapNotPermitted) => {
                 "replication_bootstrap_not_permitted"
             }
+            Self::Replication(riffdb_service::ReplicationFailure::BehindForkAnchor) => {
+                "replication_behind_fork_anchor"
+            }
             Self::Config(_) => "config",
             Self::Runtime(_) => "runtime",
             Self::ProcessClock(_) => "process_clock",

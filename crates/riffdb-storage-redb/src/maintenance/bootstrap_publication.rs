@@ -60,6 +60,17 @@ impl RedbValidatedBootstrapCandidate {
     pub fn minting_predecessor(
         &self,
     ) -> Result<Option<riffdb_storage_api::ChangelogLineageV3>, StorageError> {
+        Ok(self
+            .minting_predecessor_history()?
+            .map(|history| history.lineage()))
+    }
+
+    /// As [`Self::minting_predecessor`], with the exact predecessor tail the
+    /// minting fact binds: a store of that lineage at or below it is a prefix
+    /// of this candidate's history (ADR-0410 decision 1).
+    pub fn minting_predecessor_history(
+        &self,
+    ) -> Result<Option<riffdb_storage_api::ChangelogHistoryStateV3>, StorageError> {
         self.owner.verify()?;
         let database = Database::builder()
             .set_cache_size(CACHE_BYTES)
@@ -77,11 +88,12 @@ impl RedbValidatedBootstrapCandidate {
                 .ok_or_else(corrupt)
         };
         let budget = riffdb_types::ProjectionSourceWorkingBudgetV1::new();
-        let predecessor = crate::native_source_fresh::inheritance::read_minting_predecessor(
-            &row,
-            self.manifest().fence().history().anchor(),
-            &budget,
-        )?;
+        let predecessor =
+            crate::native_source_fresh::inheritance::read_minting_predecessor_history(
+                &row,
+                self.manifest().fence().history().anchor(),
+                &budget,
+            )?;
         drop(audit);
         drop(read);
         drop(database);

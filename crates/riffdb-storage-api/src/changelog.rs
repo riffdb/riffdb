@@ -891,23 +891,23 @@ pub trait PublishedDurableSnapshot: Send + Sync {
         Err(crate::StorageError::new(crate::StorageErrorKind::IncompatibleFormat, None).into())
     }
 
-    /// The `Fork` anchor of this snapshot's history for a receiver of the
-    /// predecessor incarnation exactly at `after` (ADR-0410 decision 2): the
-    /// anchor is retained, is a `Promotion` that starts this incarnation, and
-    /// its inheritance fact names `predecessor`'s database and incarnation
-    /// with `after` as the predecessor tail. Returns this history's lineage
-    /// and the anchor receipt; `None` for any other receiver. The receiver
-    /// checks the fact again against its own applied point before it installs
-    /// the anchor. Legacy backends serve none.
-    fn fork_anchor_v3(
+    /// A `Fork` designee's answer, from this snapshot alone, to a tail or
+    /// follower open at `after` on `lineage`, an incarnation other than this
+    /// snapshot's (ADR-0410 Amendment 5 decision 2), with this snapshot's
+    /// own lineage. The inheritance fact that minted this incarnation names a
+    /// predecessor lineage P and its tail T: an open whose lineage continues
+    /// into P is answered with this history's `Fork` anchor alone at exactly
+    /// T, and as behind the anchor below T's sequence; any other open is
+    /// foreign. A snapshot that cannot read its anchor or minting fact
+    /// answers that it cannot answer yet. The receiver checks the anchor's
+    /// fact again against its own applied point before it installs it.
+    /// Writes nothing. Legacy backends refuse.
+    fn fork_answer_v3(
         &self,
-        _predecessor: crate::ChangelogLineageV3,
+        _lineage: crate::ChangelogLineageV3,
         _after: crate::ChangelogHistoryPointV3,
-    ) -> Result<
-        Option<(crate::ChangelogLineageV3, crate::AuthoritativeTransactionV3)>,
-        crate::ChangelogCursorErrorV3,
-    > {
-        Ok(None)
+    ) -> Result<(crate::ChangelogLineageV3, ForkOpenAnswerV3), crate::ChangelogCursorErrorV3> {
+        Err(crate::StorageError::new(crate::StorageErrorKind::IncompatibleFormat, None).into())
     }
 
     /// The predecessor lineage named by the inheritance fact that minted this
@@ -1207,6 +1207,27 @@ fn read_hash(bytes: &[u8], offset: usize) -> Result<[u8; HASH_BYTES], ChangelogF
         .get(offset..offset + HASH_BYTES)
         .and_then(|slice| slice.try_into().ok())
         .ok_or(ChangelogFrameError::Truncated)
+}
+
+/// A `Fork` designee's answer to a tail or follower open of an incarnation
+/// other than its own (ADR-0410 Amendment 5 decision 2). None of them writes
+/// anything.
+pub enum ForkOpenAnswerV3 {
+    /// The open is exactly at the predecessor tail the minting fact names:
+    /// this history's `Fork` anchor receipt, sent alone so the member crosses
+    /// in place.
+    Anchor(crate::AuthoritativeTransactionV3),
+    /// The open continues into the predecessor lineage the minting fact
+    /// names, below its tail: the member is a prefix of this history and
+    /// rebuilds from it.
+    BehindAnchor,
+    /// Any other open: another database or catalog, an incarnation that is
+    /// neither this one nor the named predecessor, or a point on the
+    /// predecessor at or past its tail other than the tail itself.
+    Foreign,
+    /// This snapshot cannot read its anchor or minting fact, so it cannot
+    /// answer yet; the open is retried.
+    Unreadable,
 }
 
 #[cfg(test)]

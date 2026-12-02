@@ -436,9 +436,10 @@ pub(crate) struct MintingFactV1 {
     /// keeps them under a later epoch.
     pub(crate) database_id: riffdb_types::DatabaseId,
     pub(crate) history_incarnation: u64,
-    /// The predecessor lineage an inheritance fact names (a `Fork`, or a
-    /// restore stamp); `None` for an incarnation a catalog origin minted.
-    pub(crate) predecessor: Option<ChangelogLineageV3>,
+    /// The exact predecessor history, lineage and tail, an inheritance fact
+    /// names (a `Fork`, or a restore stamp); `None` for an incarnation a
+    /// catalog origin minted.
+    pub(crate) predecessor_history: Option<ChangelogHistoryStateV3>,
 }
 
 /// Resolves the minting fact of `anchor`'s incarnation with at most four point
@@ -471,6 +472,17 @@ pub(crate) fn read_minting_predecessor(
     anchor: ChangelogHistoryPointV3,
     budget: &ProjectionSourceWorkingBudgetV1,
 ) -> Result<Option<ChangelogLineageV3>, StorageError> {
+    Ok(read_minting_predecessor_history(row, anchor, budget)?.map(|history| history.lineage()))
+}
+
+/// As [`read_minting_predecessor`], with the predecessor's exact tail: the
+/// point a store of that lineage must not pass to be a prefix of the
+/// minted incarnation (ADR-0410 decision 1).
+pub(crate) fn read_minting_predecessor_history(
+    row: &dyn Fn(AdministrationSequence) -> Result<Vec<u8>, StorageError>,
+    anchor: ChangelogHistoryPointV3,
+    budget: &ProjectionSourceWorkingBudgetV1,
+) -> Result<Option<ChangelogHistoryStateV3>, StorageError> {
     let administration = anchor
         .frontier()
         .administration()
@@ -488,7 +500,7 @@ pub(crate) fn read_minting_predecessor(
         budget,
     )
     .map_err(source_decode_error)?;
-    Ok(fact.predecessor)
+    Ok(fact.predecessor_history)
 }
 
 /// One Audit row read by `row`, refused above `cap` bytes.
@@ -620,7 +632,7 @@ fn minting_fact_at(
                 ),
                 database_id: parts.database_id,
                 history_incarnation: parts.publication_binding.history_incarnation,
-                predecessor: None,
+                predecessor_history: None,
             }
         }
         StoredAdministrationAuditRecordV1::SourceInheritance(inheritance) => {
@@ -633,7 +645,7 @@ fn minting_fact_at(
                 original_origin: parts.original_origin,
                 database_id: parts.successor_lineage.database_id(),
                 history_incarnation: parts.successor_lineage.history_incarnation(),
-                predecessor: Some(parts.predecessor_history.lineage()),
+                predecessor_history: Some(parts.predecessor_history),
             }
         }
         _ => return Err(value_error(())),

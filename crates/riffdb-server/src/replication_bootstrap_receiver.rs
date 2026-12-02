@@ -226,6 +226,7 @@ impl BootstrapReceiverTransferJob {
             inputs,
             store_instance,
             requested: self.requested,
+            rebuilding: None,
         })
     }
     /// Transfers complete durable pages into a private physical candidate. Resume
@@ -258,6 +259,7 @@ impl BootstrapReceiverTransferJob {
             inputs,
             store_instance,
             requested: self.requested,
+            rebuilding: None,
         })
     }
 }
@@ -275,8 +277,76 @@ pub struct BootstrapReceiverBuildJob {
     inputs: StartupValidationInputs,
     store_instance: StoreInstanceId,
     requested: Option<riffdb_storage_api::ChangelogLineageV3>,
+    /// The history of the store this candidate rebuilds, when it replaces
+    /// one (ADR-0410 decision 3): publication requires that store to be a
+    /// prefix of the candidate's history and the vote to map to its epoch.
+    rebuilding: Option<riffdb_storage_api::ChangelogHistoryStateV3>,
 }
+
+/// Whether a store whose history is `old` is a prefix of `new`, a candidate
+/// history whose minting fact names `predecessor` (ADR-0410 decision 1): on
+/// `new`'s own incarnation, at or before its tail; or on the predecessor's
+/// incarnation, at no later epoch, and below its exact tail or at it.
+pub(crate) fn rebuilds_a_prefix(
+    old: riffdb_storage_api::ChangelogHistoryStateV3,
+    new: riffdb_storage_api::ChangelogHistoryStateV3,
+    predecessor: Option<riffdb_storage_api::ChangelogHistoryStateV3>,
+) -> bool {
+    let (before, after) = (old.lineage(), new.lineage());
+    if before.database_id() != after.database_id()
+        || before.catalog_digest() != after.catalog_digest()
+    {
+        return false;
+    }
+    if before.history_incarnation() == after.history_incarnation() {
+        return before.leadership_epoch() <= after.leadership_epoch()
+            && old.tail().precedes_or_equals(new.tail());
+    }
+    let Some(predecessor) = predecessor else {
+        return false;
+    };
+    let named = predecessor.lineage();
+    named.database_id() == before.database_id()
+        && named.history_incarnation() == before.history_incarnation()
+        && before.leadership_epoch() <= named.leadership_epoch()
+        && (old.tail().sequence().get() < predecessor.tail().sequence().get()
+            || old.tail() == predecessor.tail())
+}
+
 impl BootstrapReceiverBuildJob {
+    /// Marks this candidate as the rebuild of the store whose history is
+    /// `old` (ADR-0410 decision 3, CPC-029).
+    #[must_use]
+    pub fn rebuilding_over(mut self, old: riffdb_storage_api::ChangelogHistoryStateV3) -> Self {
+        self.rebuilding = Some(old);
+        self
+    }
+
+    /// Whether the fully rebuilt candidate may replace the store it
+    /// rebuilds: true when it rebuilds none, or that store is a prefix of the
+    /// candidate's history. A store holding a frame past its fork point is
+    /// never rebuilt (CPC-029); only suffix truncation may remove it.
+    pub async fn rebuilds_a_prefix(&mut self) -> Result<bool, StorageError> {
+        let Some(old) = self.rebuilding else {
+            return Ok(true);
+        };
+        let owner = self.owner.take().ok_or_else(unavailable)?;
+        let returned = run_step(owner, move |state, _| {
+            let Build::Ready(candidate) = &state else {
+                return Err(StorageError::new(StorageErrorKind::CorruptData, None));
+            };
+            let prefix = rebuilds_a_prefix(
+                old,
+                candidate.manifest().fence().history(),
+                candidate.minting_predecessor_history()?,
+            );
+            Ok((state, prefix))
+        })
+        .await?;
+        let (owner, prefix) = returned.separate();
+        self.owner = Some(owner);
+        Ok(prefix)
+    }
     /// Copies one page, advances one replay step, or performs a complete seal or
     /// validation pass. All filesystem/engine work runs outside the async runtime.
     /// Catalog/replay checks observe cancellation between bounded evidence reads.
@@ -334,6 +404,7 @@ impl BootstrapReceiverBuildJob {
         let owner = self.owner.take().ok_or_else(unavailable)?;
         let inputs = self.inputs;
         let requested = self.requested;
+        let rebuilding = self.rebuilding;
         let returned = run_step(owner, move |state, cancellation| {
             let Build::Ready(candidate) = state else {
                 return Err(StorageError::new(StorageErrorKind::CorruptData, None));
@@ -351,7 +422,33 @@ impl BootstrapReceiverBuildJob {
             {
                 return Err(StorageError::new(StorageErrorKind::CorruptData, None));
             }
-            let published = candidate.publish(&path)?;
+            let published = match rebuilding {
+                None => candidate.publish(&path)?,
+                Some(old) => {
+                    // A rebuild replaces only a prefix of the candidate's
+                    // history: a store holding a frame past its fork point is
+                    // never rebuilt (ADR-0410 decision 3, CPC-029).
+                    let history = manifest.fence().history();
+                    if !rebuilds_a_prefix(old, history, candidate.minting_predecessor_history()?) {
+                        return Err(StorageError::new(StorageErrorKind::CorruptData, None));
+                    }
+                    // Swapped in under the report lock only while the vote
+                    // maps to the source's epoch; otherwise the sibling is
+                    // not published and the next open follows the newer
+                    // designee.
+                    let epoch = history.lineage().leadership_epoch();
+                    match crate::control_plane_host::vote_cell() {
+                        Some(vote) => vote
+                            .under_report_lock(|voted| {
+                                voted
+                                    .is_none_or(|voted| voted <= epoch)
+                                    .then(|| candidate.publish(&path))
+                            })
+                            .ok_or_else(unavailable)??,
+                        None => candidate.publish(&path)?,
+                    }
+                }
+            };
             check_cancel(cancellation)?;
             let applier = published.activate_cancellable(inputs, Arc::clone(cancellation))?;
             Ok((applier, manifest))

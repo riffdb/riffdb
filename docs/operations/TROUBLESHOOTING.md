@@ -353,6 +353,7 @@ interruption, such as a source restart, logs neither.
 | `authorization_denied` | The source refused the follower's credential, for example because its capability was revoked or lacks `replicate_changelog`. Not retried. | Grant the follower credential `replicate_changelog` on the source, then restart the follower. |
 | `not_member` | A control-plane node's source does not record this node's hold in its applied membership, as for a learner before the primary applies the entry that adds it. | `riffdb cluster status`: that this node is a member or learner of the cluster. |
 | `not_designee` | A control-plane node streamed from a member that is not the designated primary; each retry streams from the member the applied designation names. | `riffdb cluster status`: that the cluster has a designated primary. |
+| `behind_fork_anchor` | After a failover that started a new history, a control-plane member's store ends before the point the new primary's history forked from. Not retried: the follower logs `RDB-LOG-0309` once with `retry` `false`, then rebuilds itself from the new primary with no operator step, and logs `RDB-LOG-0310` once it re-attaches. | `riffdb cluster status`: that the rebuild from the designated primary completes. |
 | `bootstrap_not_permitted` | A control-plane member asked to bootstrap although its registration already acknowledged writes past the designated primary's anchor: its store was lost, replaced or rewound. Not retried: the follower logs `RDB-LOG-0309` at once with `retry` `false` and its start ends. A member that has made progress is never bootstrapped again, because its earlier acknowledgements may have released commits. | Remove the member and add it again (`riffdb cluster member remove`, then `riffdb cluster member add`); it gets a new registration. |
 
 An authorization refusal after the follower's bootstrap is not retried: the
@@ -368,9 +369,15 @@ join file is stale.
 `reason` takes one value for each typed refusal of the replication protocol
 (`foreign_lineage`, `stale_epoch`, `history_pruned`, `unsupported_format`,
 `unsupported_catalog`, `unsupported_bounds`, `invalid_position`,
-`corrupt_history`) besides the five above. In this release only the five
-above are reported; the others end the follower's stream as described in
-[follower administration](FOLLOWER-ADMINISTRATION.md). Being refused as
+`corrupt_history`) besides the seven above. Of these, only
+`foreign_lineage` is reported, and only by a control-plane member: a new
+primary's answer that the member's store is of another history of the
+database, or past the point the new history forked from. It is not retried:
+the member keeps its store, stops replicating and logs `RDB-LOG-0309` at once
+with `retry` `false` and fix
+`check_the_follower_source_configuration_or_bootstrap_the_follower_again`;
+remove it and add it again. The others end the follower's stream as described
+in [follower administration](FOLLOWER-ADMINISTRATION.md). Being refused as
 behind an epoch step is reported separately, as `RDB-LOG-0308` above.
 
 ## Writes are refused for storage capacity

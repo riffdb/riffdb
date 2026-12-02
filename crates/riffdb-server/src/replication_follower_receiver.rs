@@ -172,6 +172,9 @@ pub struct FollowerReceiver {
     /// stream since: a repeat is paced, so a source with no acknowledgement
     /// half cannot make the worker spin.
     reopened_promptly: bool,
+    /// The stream just ended on a designee's `Fork` anchor sent alone: the
+    /// only answer that starts a crossing (ADR-0410 Amendment 5 decision 3).
+    fork_anchor_offered: bool,
     /// The header epoch of the last frame applied: the first frame of
     /// another header epoch is applied alone (ADR-0415 decision 2).
     applied_header_epoch: Option<u64>,
@@ -292,6 +295,7 @@ impl FollowerReceiver {
             attachment,
             reopen_to_acknowledge: false,
             reopened_promptly: false,
+            fork_anchor_offered: false,
             applied_header_epoch: None,
             projection: Some(FollowerProjectionTail::default()),
             reads: reads::Publication::new(),
@@ -367,6 +371,13 @@ impl FollowerReceiver {
         if self.lineage.continues_into(applied) {
             self.lineage = applied;
         }
+    }
+
+    /// Whether the stream that just ended carried a designee's `Fork` anchor
+    /// alone, which the generation crosses in place (ADR-0410 Amendment 5
+    /// decision 3). Taken once.
+    pub(crate) fn take_fork_anchor_offered(&mut self) -> bool {
+        std::mem::take(&mut self.fork_anchor_offered)
     }
 
     pub(crate) fn has_pending_cutover(&self) -> bool {
@@ -737,13 +748,15 @@ impl FollowerReceiver {
         refuse_reserved_catalog(&bytes).map_err(storage)?;
         // A control-plane designee in another incarnation answers this
         // follower's position with its `Fork` anchor alone (ADR-0410
-        // decision 2): nothing of it is applied here. The stream ends as a
-        // foreign lineage, with the store kept, so the generation restarts
-        // and crosses the anchor in place before it reopens.
+        // decision 2): nothing of it is applied here. The stream ends, with
+        // the store kept, and that frame alone starts a crossing: the
+        // generation restarts and crosses the anchor in place before it
+        // reopens (Amendment 5 decision 3).
         if self.under_control_plane()
             && ChangelogFrameV3::peek_history_incarnation(&bytes)
                 .is_some_and(|incarnation| incarnation != self.lineage.history_incarnation())
         {
+            self.fork_anchor_offered = true;
             self.owner = Some(owner);
             publication_attempt.complete();
             return Err(Failure::Source(

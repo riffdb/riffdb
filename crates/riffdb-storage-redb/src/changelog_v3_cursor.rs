@@ -1161,12 +1161,65 @@ pub(crate) fn open_admitted_v1(
     Ok(Box::new(cursor))
 }
 
-/// This history's `Fork` anchor for a receiver of the predecessor
-/// incarnation exactly at its predecessor tail `after` (ADR-0410 decision 2):
-/// `None` unless the history starts its own incarnation at a retained anchor
-/// at sequence 1 whose inheritance fact names `predecessor`'s database and
-/// incarnation and exactly `after`.
-pub(crate) fn fork_anchor(
+/// A `Fork` designee's answer, from this snapshot alone, to a tail or
+/// follower open at `after` on `lineage`, an incarnation other than its own
+/// (ADR-0410 Amendment 5 decision 2): the anchor alone exactly at the
+/// predecessor tail its minting fact names, behind the anchor below that
+/// tail on a lineage continuing into the predecessor, unreadable when the
+/// fact or anchor cannot be read, and foreign otherwise. One bounded walk of
+/// Audit rows from the anchor and, at the tail, one anchor receipt read.
+pub(crate) fn fork_answer(
+    access: &RedbReadAccess,
+    lineage: ChangelogLineageV3,
+    after: ChangelogHistoryPointV3,
+) -> Result<(ChangelogLineageV3, riffdb_storage_api::ForkOpenAnswerV3), ChangelogCursorErrorV3> {
+    use riffdb_storage_api::ForkOpenAnswerV3 as Answer;
+    let history = history(access)?;
+    let row = |sequence: riffdb_types::AdministrationSequence| {
+        access
+            .read_value(
+                crate::journal::JournalTable::Audit,
+                crate::keys::encode_audit_key(sequence).as_slice(),
+            )?
+            .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))
+    };
+    let budget = riffdb_types::ProjectionSourceWorkingBudgetV1::new();
+    // A minting fact this snapshot cannot read gives no answer yet.
+    let Ok(predecessor) = crate::native_source_fresh::inheritance::read_minting_predecessor_history(
+        &row,
+        history.anchor(),
+        &budget,
+    ) else {
+        return Ok((history.lineage(), Answer::Unreadable));
+    };
+    // An incarnation a catalog origin minted has no predecessor to answer.
+    let Some(predecessor) = predecessor else {
+        return Ok((history.lineage(), Answer::Foreign));
+    };
+    if !lineage.continues_into(predecessor.lineage()) {
+        return Ok((history.lineage(), Answer::Foreign));
+    }
+    let answer = if after == predecessor.tail() {
+        match fork_anchor(access, lineage, after) {
+            Ok(Some((_, anchor))) => Answer::Anchor(anchor),
+            Ok(None) | Err(_) => Answer::Unreadable,
+        }
+    } else if after.sequence().get() < predecessor.tail().sequence().get() {
+        Answer::BehindAnchor
+    } else {
+        // Past the fork point: only suffix truncation may answer it
+        // (Amendment 5 decision 2, decision 10).
+        Answer::Foreign
+    };
+    Ok((history.lineage(), answer))
+}
+
+/// The `Fork` anchor of this snapshot's history for a receiver of the
+/// predecessor incarnation exactly at `after` (ADR-0410 decision 2): the
+/// anchor is retained, is a `Promotion` that starts this incarnation, and its
+/// inheritance fact names `predecessor`'s database and incarnation with
+/// `after` as the predecessor tail. `None` for any other receiver.
+fn fork_anchor(
     access: &RedbReadAccess,
     predecessor: ChangelogLineageV3,
     after: ChangelogHistoryPointV3,

@@ -129,6 +129,17 @@ static WAKE: std::sync::LazyLock<tokio::sync::Notify> =
 static ROUND: std::sync::LazyLock<tokio::sync::watch::Sender<u64>> =
     std::sync::LazyLock::new(|| tokio::sync::watch::channel(0).0);
 
+/// The latest epoch at which this process's registrar registered every
+/// member and learner and opened admission; zero before any.
+static REGISTERED_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether this process's registrar has registered every member and learner
+/// at `epoch` (ADR-0410 decision 4), as a `Fork` designee's readiness
+/// requires (Amendment 5 decision 1).
+pub(crate) fn registered_at(epoch: LeadershipEpochV1) -> bool {
+    REGISTERED_EPOCH.load(std::sync::atomic::Ordering::SeqCst) == epoch.get()
+}
+
 /// Waits, at most `timeout`, until the registrar has registered `hold` at
 /// this node's current epoch. Wakes it first.
 pub(crate) async fn registered(hold: ReplicationSourceHoldIdV1, timeout: Duration) -> bool {
@@ -188,6 +199,10 @@ async fn round(registrar: &Registrar) {
         return;
     }
     let first = registrar.admission.registered_epoch() != Some(epoch);
+    #[cfg(feature = "test-fixtures")]
+    if first && super::fixture::registration_held() {
+        return;
+    }
     let pending = {
         let mut confirmed = CONFIRMED.lock().unwrap_or_else(PoisonError::into_inner);
         if confirmed.epoch != Some(epoch) {
@@ -243,6 +258,7 @@ async fn round(registrar: &Registrar) {
     }
     if complete && first {
         registrar.admission.mark_registered(epoch);
+        REGISTERED_EPOCH.store(epoch.get(), std::sync::atomic::Ordering::SeqCst);
         #[cfg(feature = "test-fixtures")]
         super::fixture::observe(&format!("registered\t{}", epoch.get()));
     }

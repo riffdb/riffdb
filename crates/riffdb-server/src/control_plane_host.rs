@@ -1245,28 +1245,37 @@ pub(crate) fn bind_member_source(
     Ok(())
 }
 
-/// The follower's `Fork` crossing (ADR-0410 decision 2): requested by its
-/// receiver when the designee refuses its lineage as foreign, taken by the
-/// next start of its follower generation, which asks the designee for the
-/// anchor at its tail before it reopens the store.
+/// The follower's answer from a `Fork` designee (ADR-0410 decisions 2 and 3,
+/// Amendment 5 decision 3): a crossing, requested by its receiver when the
+/// designee sent its anchor alone, or a rebuild, requested when the designee
+/// answered `BEHIND_FORK_ANCHOR`. Either is taken by the next start of its
+/// follower generation before it reopens the store.
 static FORK_CROSSING: Mutex<ForkCrossing> = Mutex::new(ForkCrossing::Idle);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ForkCrossing {
     Idle,
+    /// The designee sent its anchor alone: the next start crosses it in
+    /// place.
     Requested,
-    /// The designee offered no anchor this store can cross in place; the
-    /// store needs a rebuild (ADR-0410 decision 3), so its receiver ends as
-    /// any foreign lineage does instead of restarting again.
+    /// The designee answered `BEHIND_FORK_ANCHOR`: each start rebuilds the
+    /// store from the designee until the rebuilt store is swapped in.
+    Rebuild,
+    /// The designee refused the crossing as foreign, or the rebuild found the
+    /// store holding a frame past its fork point, which only suffix
+    /// truncation may remove (CPC-029): nothing more is requested, and the
+    /// store is kept.
     Refused,
 }
 
 /// Requests a `Fork` crossing at the next start of the follower generation.
-/// False, and nothing is requested, once a crossing was refused.
+/// False, and nothing is requested, once a crossing or rebuild was refused;
+/// a pending rebuild stays one.
 pub(crate) fn request_fork_crossing() -> bool {
     let mut state = FORK_CROSSING.lock().unwrap_or_else(PoisonError::into_inner);
     match *state {
         ForkCrossing::Refused => false,
+        ForkCrossing::Rebuild => true,
         ForkCrossing::Idle | ForkCrossing::Requested => {
             *state = ForkCrossing::Requested;
             true
@@ -1274,9 +1283,22 @@ pub(crate) fn request_fork_crossing() -> bool {
     }
 }
 
-/// Whether a follower generation's receiver ended to cross a `Fork`.
+/// Requests a rebuild from the designee at the next start of the follower
+/// generation (ADR-0410 Amendment 5 decision 3), unless one was refused.
+pub(crate) fn request_rebuild() {
+    let mut state = FORK_CROSSING.lock().unwrap_or_else(PoisonError::into_inner);
+    if *state != ForkCrossing::Refused {
+        *state = ForkCrossing::Rebuild;
+    }
+}
+
+/// Whether a follower generation's receiver ended to cross a `Fork` or to
+/// rebuild its store.
 pub(crate) fn fork_crossing_requested() -> bool {
-    *FORK_CROSSING.lock().unwrap_or_else(PoisonError::into_inner) == ForkCrossing::Requested
+    matches!(
+        *FORK_CROSSING.lock().unwrap_or_else(PoisonError::into_inner),
+        ForkCrossing::Requested | ForkCrossing::Rebuild
+    )
 }
 
 /// Takes a requested crossing for the start that will attempt it.
@@ -1289,14 +1311,47 @@ pub(crate) fn take_fork_crossing() -> bool {
     requested
 }
 
-/// Records the taken crossing's outcome: installed (`Some(true)`), refused
-/// because the designee offered no anchor this store can cross
-/// (`Some(false)`), or not attempted because the designee could not be
-/// reached (`None`), which the next foreign-lineage refusal requests again.
-pub(crate) fn fork_crossing_done(crossed: Option<bool>) {
-    *FORK_CROSSING.lock().unwrap_or_else(PoisonError::into_inner) = match crossed {
+/// The designee's answer to a taken crossing (ADR-0410 Amendment 5 decision
+/// 3).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CrossingOutcome {
+    /// The anchor was installed.
+    Crossed,
+    /// `BEHIND_FORK_ANCHOR`: this and every later start rebuilds the store
+    /// until it is swapped in.
+    Behind,
+    /// `FOREIGN_LINEAGE`, or an anchor this store cannot cross: terminal,
+    /// with the store kept.
+    Foreign,
+    /// `UNAVAILABLE`, a typed refusal or the transport's: nothing is decided,
+    /// and the next anchor sent alone requests the crossing again.
+    Unavailable,
+}
+
+/// Records a taken crossing's outcome.
+pub(crate) fn fork_crossing_done(outcome: CrossingOutcome) {
+    *FORK_CROSSING.lock().unwrap_or_else(PoisonError::into_inner) = match outcome {
+        CrossingOutcome::Behind => ForkCrossing::Rebuild,
+        CrossingOutcome::Foreign => ForkCrossing::Refused,
+        CrossingOutcome::Crossed | CrossingOutcome::Unavailable => ForkCrossing::Idle,
+    };
+}
+
+/// Whether this start rebuilds its store from the designee (ADR-0410
+/// decision 3) instead of reopening it.
+pub(crate) fn rebuild_pending() -> bool {
+    *FORK_CROSSING.lock().unwrap_or_else(PoisonError::into_inner) == ForkCrossing::Rebuild
+}
+
+/// Records a rebuild's outcome: swapped in (`Some(true)`), refused because
+/// the store is not a prefix of the designee's history (`Some(false)`),
+/// which is terminal, or not completed (`None`), which the next start
+/// resumes.
+pub(crate) fn rebuild_done(rebuilt: Option<bool>) {
+    *FORK_CROSSING.lock().unwrap_or_else(PoisonError::into_inner) = match rebuilt {
+        Some(true) => ForkCrossing::Idle,
         Some(false) => ForkCrossing::Refused,
-        Some(true) | None => ForkCrossing::Idle,
+        None => ForkCrossing::Rebuild,
     };
 }
 
@@ -1333,6 +1388,36 @@ pub(crate) fn bootstrap_round() -> Vec<String> {
         }
     }
     round
+}
+
+/// Whether this node may answer member streams (ADR-0410 Amendment 5
+/// decision 1). A `Fork` designee, one whose latest applied designation
+/// names it in a run of its own designations begun by a `Fork`, is ready at
+/// its designated epoch E once its promotion has succeeded and it has
+/// registered every member and learner at E: `Ok(Some(E))`, and the caller
+/// also requires its published lineage to be at E. Before that it is not
+/// ready (`Err`), and answers every member stream `UNAVAILABLE`. Any other
+/// node, or one whose plane does not run, is not gated (`Ok(None)`).
+pub(crate) fn fork_designee_readiness() -> Result<Option<riffdb_types::LeadershipEpochV1>, ()> {
+    let Some(plane) = running() else {
+        return Ok(None);
+    };
+    let applied = plane.applied();
+    let me = plane.node_id();
+    let Some(designation) = applied
+        .designation
+        .filter(|designation| designation.node_id == me)
+    else {
+        return Ok(None);
+    };
+    if !registrations::tenure_started_by_fork(&applied.designation_chain, me) {
+        return Ok(None);
+    }
+    if registrations::registered_at(designation.epoch) {
+        Ok(Some(designation.epoch))
+    } else {
+        Err(())
+    }
 }
 
 /// The cluster listener endpoint of the member this node streams from: the
@@ -2723,6 +2808,7 @@ pub(crate) mod fixture {
 
     static CUT_REPORTED: AtomicBool = AtomicBool::new(false);
     static PUBLICATION_REPORTED: AtomicBool = AtomicBool::new(false);
+    static REGISTRATION_REPORTED: AtomicBool = AtomicBool::new(false);
     /// The test's cut of this node's control traffic: while the file named by
     /// `RIFFDB_TEST_CONTROL_CUT` exists, every control RPC this node sends
     /// fails as unreachable and every one it receives is refused as
@@ -2850,6 +2936,17 @@ pub(crate) mod fixture {
             tick.tick().await;
         }
         observe("crossing-released");
+    }
+
+    /// The test's hold on a designee's registrations: while the file named by
+    /// `RIFFDB_TEST_REGISTRATION_HOLD` exists, a primary whose store already
+    /// writes at its designated epoch registers nothing, so its cutover has
+    /// committed and it is not yet ready (ADR-0410 Amendment 5 decision 1).
+    /// Reports `registration-held` once per hold.
+    pub(crate) fn registration_held() -> bool {
+        let held = held("RIFFDB_TEST_REGISTRATION_HOLD");
+        report_once(&REGISTRATION_REPORTED, held, "registration-held");
+        held
     }
 
     /// The test's hold on a follower's read publication: while the file named

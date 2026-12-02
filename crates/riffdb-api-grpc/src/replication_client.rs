@@ -301,10 +301,7 @@ fn refusal(code: i32) -> Failure {
         Ok(R::NotMember) => return Failure::NotMember,
         Ok(R::NotDesignee) => return Failure::NotDesignee,
         Ok(R::BootstrapNotPermitted) => return Failure::BootstrapNotPermitted,
-        // ADR-0410 Amendment 5 decision 2; typed by the service once it
-        // carries the refusal. Until then it fails closed as a position the
-        // source will not serve.
-        Ok(R::BehindForkAnchor) => E::InvalidPosition,
+        Ok(R::BehindForkAnchor) => return Failure::BehindForkAnchor,
         Ok(R::ForeignLineage) => E::ForeignLineage,
         Ok(R::StaleEpoch) => E::StaleEpoch,
         Ok(R::HistoryPruned) => E::HistoryPruned,

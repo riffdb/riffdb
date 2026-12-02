@@ -167,6 +167,7 @@ fn every_refusal_has_its_own_reason() {
         ReplicationFailure::NotMember,
         ReplicationFailure::NotDesignee,
         ReplicationFailure::BootstrapNotPermitted,
+        ReplicationFailure::BehindForkAnchor,
     ];
     assert_eq!(failures.len(), REASONS);
     let mut names = std::collections::BTreeSet::new();
@@ -243,4 +244,50 @@ async fn a_bootstrap_not_permitted_is_reported_at_once_without_retry() {
             "fix": "remove_this_member_and_add_it_again_its_store_was_lost_or_replaced",
         })
     );
+}
+
+// ADR-0410 Amendment 5 decision 3: behind a `Fork` designee's anchor is
+// reported at once with `retry=false` and its fix; the rebuilt member's first
+// accepted stream, in a later monitor of the same process, writes one
+// `RDB-LOG-0310`. A control-plane member's foreign lineage is terminal and
+// reported at once.
+// req: CPC-029
+#[tokio::test(start_paused = true)]
+async fn behind_the_fork_anchor_is_reported_at_once_and_recovered_after_the_rebuild() {
+    let records = Records::default();
+    let _events =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(records.clone()));
+    let mut monitor = SourceRefusalMonitor::with_period(PERIOD);
+    assert!(monitor.refused_terminally(ReplicationFailure::BehindForkAnchor));
+    let reported = records.take();
+    assert_eq!(reported.len(), 1);
+    assert_eq!(reported[0].0, "RDB-LOG-0309");
+    assert_eq!(
+        reported[0].1,
+        serde_json::json!({
+            "reason": "behind_fork_anchor",
+            "refusing_for_ms": 0,
+            "retry": false,
+            "fix": "check_cluster_status_for_the_rebuild_from_the_designee",
+        })
+    );
+    tokio::time::advance(Duration::from_secs(3)).await;
+    let mut rebuilt = SourceRefusalMonitor::with_period(PERIOD);
+    rebuilt.accepted();
+    SourceRefusalMonitor::reattached();
+    let recovered = records.take();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].0, "RDB-LOG-0310");
+    assert_eq!(
+        recovered[0].1,
+        serde_json::json!({"reason": "behind_fork_anchor", "refused_for_ms": 3_000})
+    );
+    SourceRefusalMonitor::reattached();
+    assert!(records.take().is_empty(), "one recovery record");
+
+    assert!(rebuilt.refused_as_foreign());
+    let reported = records.take();
+    assert_eq!(reported.len(), 1);
+    assert_eq!(reported[0].1["reason"], "foreign_lineage");
+    assert_eq!(reported[0].1["retry"], false);
 }

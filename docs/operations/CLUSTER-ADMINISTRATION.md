@@ -179,11 +179,10 @@ An operator `follower retire` of a current member's or learner's
 registration is refused with `registration_conflict` and changes nothing.
 Remove the member from the cluster first.
 
-> **Release limit.** Until every member is registered at the designated
-> epoch, the primary admits nothing at that epoch, so a registration that
-> cannot be written (the 4,096-entry hold limit, or a hold id an operator
-> already retired) keeps the primary closed. A rebuild of a follower
-> behind its anchor is not available yet.
+Until every member is registered at the designated epoch, the primary
+admits nothing at that epoch, so a registration that cannot be written (the
+4,096-entry hold limit, or a hold id an operator already retired) keeps the
+primary closed.
 
 ## Re-attachment after a failover
 
@@ -218,11 +217,34 @@ released commits. Its bootstrap is refused as `bootstrap_not_permitted`; it
 logs `RDB-LOG-0309` once with `retry` `false` and stops. Remove it and add it
 again (see [Troubleshooting](TROUBLESHOOTING.md)).
 
-> **Release limit.** A follower whose store ends anywhere else (behind the
-> new primary's first entry, or past it) is not re-attached yet: it stops
-> replicating and its database is taken offline until it is rebuilt from
-> the new primary, which is not available yet. Under a quorum policy with
-> too few re-attached members, writes are admitted but not released.
+A new primary answers its members only once it is ready: its applied
+designation names it, its promotion has succeeded, it serves the new
+history, and it has registered every member. Until then every member stream
+is answered `unavailable`, and each member keeps its store and retries at
+the bounded replication backoff; it neither crosses nor rebuilds. A ready
+primary then answers each member from its own history:
+
+- A member whose store ends exactly where the new history begins is sent
+  that first entry alone, and crosses in place as described above.
+- A member whose store ends earlier in the history the new primary forked
+  from, such as a voter that was stopped behind its peers, is answered
+  `behind_fork_anchor`. It logs `RDB-LOG-0309` once with `retry` `false`,
+  then rebuilds itself from the new primary under the registration the
+  primary wrote at its anchor, with no operator step: the rebuild is
+  transferred into a sibling store and swapped in only after it validates
+  and the member checks that its old store is a prefix of the new history.
+  It logs `RDB-LOG-0310` once it re-attaches. A rebuild that is interrupted
+  resumes at the next start.
+- A member whose store is of another history of this database, or past the
+  point the new history forked from, is answered `foreign_lineage`. (A store
+  of another database is refused `authorization_denied` by the
+  database-scoped replication credential, and one of another catalog
+  `unsupported_catalog`, before any history is compared.) It keeps its store, stops replicating and logs
+  `RDB-LOG-0309` at once with `retry` `false`; it neither crosses nor
+  rebuilds. Remove it and add it again.
+
+Under a quorum policy with too few re-attached members, writes are admitted
+but not released.
 
 ## Elections and a database that does not serve
 

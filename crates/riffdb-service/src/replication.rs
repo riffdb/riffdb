@@ -161,6 +161,12 @@ pub enum ReplicationFailure {
     /// member is never bootstrapped again, does not retry, and is removed and
     /// added again.
     BootstrapNotPermitted,
+    /// A ready `Fork` designee's answer to a tail or follower open of the
+    /// predecessor lineage its minting inheritance fact names, below that
+    /// fact's predecessor tail (ADR-0410 Amendment 5 decision 2): the member
+    /// is a prefix of the designee's history; it does not retry the open,
+    /// and rebuilds from the designee.
+    BehindForkAnchor,
     /// Exact source negotiation or history refusal.
     Source(ReplicationStreamErrorV3),
 }

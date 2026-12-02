@@ -841,6 +841,11 @@ impl ReplicationSourcePort for PublishedReplicationSource {
                 ReplicationFailure::Source(riffdb_errors::ReplicationStreamErrorV3::InvalidPosition)
             };
             let lineage = request_lineage(&request)?;
+            // ADR-0410 Amendment 5 decision 1: a `Fork` designee answers
+            // every member stream `UNAVAILABLE` until it is ready, writing
+            // nothing; it never answers a lineage before then.
+            let ready_at = crate::control_plane_host::fork_designee_readiness()
+                .map_err(|()| ReplicationFailure::Unavailable)?;
             let permit = Arc::new(
                 Arc::clone(&self.capacity)
                     .try_acquire_owned()
@@ -893,8 +898,15 @@ impl ReplicationSourcePort for PublishedReplicationSource {
                 riffdb_service::ReplicationPhase::Follower { .. }
                     | riffdb_service::ReplicationPhase::Attach { .. }
             );
-            let tail = matches!(request.phase, riffdb_service::ReplicationPhase::Tail);
-            let anchor_pin = tail.then(|| pin.clone());
+            // A tail or follower open of another incarnation is answered
+            // from the designee's own retained state (ADR-0410 Amendment 5
+            // decision 2).
+            let answerable = matches!(
+                request.phase,
+                riffdb_service::ReplicationPhase::Tail
+                    | riffdb_service::ReplicationPhase::Follower { .. }
+            );
+            let anchor_pin = answerable.then(|| pin.clone());
             let opened = bounded_read(Arc::clone(&permit), move || {
                 let cursor = ChangelogFrameCursorV3::open(pin.as_ref(), handshake)?;
                 let received_under = if acknowledging {
@@ -912,25 +924,46 @@ impl ReplicationSourcePort for PublishedReplicationSource {
             .map_err(|_| ReplicationFailure::Unavailable)?;
             let (cursor, received_under) = match (opened, anchor_pin) {
                 (Ok(opened), _) => opened,
-                // A `Tail` receiver of the predecessor incarnation exactly at
-                // the predecessor tail this history's `Fork` anchor inherits
-                // is sent that anchor alone, to cross in place (ADR-0410
-                // decision 2); any other foreign lineage stays refused.
+                // ADR-0410 Amendment 5 decision 2: a receiver on the
+                // predecessor lineage this history's minting fact names is
+                // sent the `Fork` anchor alone exactly at that fact's tail,
+                // with no acknowledgement half, and is answered
+                // `BEHIND_FORK_ANCHOR` below it; any other incarnation is
+                // `FOREIGN_LINEAGE`. Nothing is written, and the answer comes
+                // before any hold check. A snapshot that cannot answer yet,
+                // or that a ready designee has not yet published at its
+                // designated epoch, answers `UNAVAILABLE`.
                 (Err(riffdb_errors::ReplicationStreamErrorV3::ForeignLineage), Some(pin)) => {
-                    let anchor = bounded_read(Arc::clone(&permit), move || {
-                        pin.fork_anchor_v3(lineage, after)
+                    use riffdb_storage_api::ForkOpenAnswerV3 as Answer;
+                    let (published, answer) = bounded_read(Arc::clone(&permit), move || {
+                        pin.fork_answer_v3(lineage, after)
                     })
                     .await
                     .map_err(|_| ReplicationFailure::Unavailable)?
-                    .map_err(|error| {
-                        ReplicationFailure::Source(riffdb_errors::ReplicationStreamErrorV3::from(
-                            error,
-                        ))
-                    })?
-                    .ok_or(ReplicationFailure::Source(
-                        riffdb_errors::ReplicationStreamErrorV3::ForeignLineage,
-                    ))?;
-                    return fork_anchor_items(anchor, publications, expires, permit);
+                    .map_err(|_| ReplicationFailure::Unavailable)?;
+                    #[cfg(feature = "test-fixtures")]
+                    crate::control_plane_host::fixture::observe(&format!(
+                        "fork-answer\t{}",
+                        match &answer {
+                            Answer::Anchor(_) => "anchor",
+                            Answer::BehindAnchor => "behind",
+                            Answer::Foreign => "foreign",
+                            Answer::Unreadable => "unreadable",
+                        }
+                    ));
+                    if ready_at.is_some_and(|epoch| published.leadership_epoch() != epoch) {
+                        return Err(ReplicationFailure::Unavailable);
+                    }
+                    return match answer {
+                        Answer::Anchor(anchor) => {
+                            fork_anchor_items((published, anchor), publications, expires, permit)
+                        }
+                        Answer::BehindAnchor => Err(ReplicationFailure::BehindForkAnchor),
+                        Answer::Foreign => Err(ReplicationFailure::Source(
+                            riffdb_errors::ReplicationStreamErrorV3::ForeignLineage,
+                        )),
+                        Answer::Unreadable => Err(ReplicationFailure::Unavailable),
+                    };
                 }
                 (Err(error), _) => return Err(ReplicationFailure::Source(error)),
             };
@@ -1066,7 +1099,8 @@ impl ReplicationItemSource for ForkAnchorItems {
     fn take_acknowledgements(
         &mut self,
     ) -> Option<Box<dyn riffdb_service::ReplicationAcknowledgementSink>> {
-        // A `Tail` stream carries no acknowledgement half.
+        // An anchor sent alone carries no acknowledgement half (ADR-0410
+        // Amendment 5 decision 2).
         None
     }
 

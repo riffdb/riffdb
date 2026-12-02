@@ -75,18 +75,18 @@ impl PublishedDurableSnapshot for RedbPublishedSnapshot {
         crate::changelog_v3_cursor::open(&self.access, lineage, after)
     }
 
-    fn fork_anchor_v3(
+    fn fork_answer_v3(
         &self,
-        predecessor: riffdb_storage_api::ChangelogLineageV3,
+        lineage: riffdb_storage_api::ChangelogLineageV3,
         after: riffdb_storage_api::ChangelogHistoryPointV3,
     ) -> Result<
-        Option<(
+        (
             riffdb_storage_api::ChangelogLineageV3,
-            riffdb_storage_api::AuthoritativeTransactionV3,
-        )>,
+            riffdb_storage_api::ForkOpenAnswerV3,
+        ),
         riffdb_storage_api::ChangelogCursorErrorV3,
     > {
-        crate::changelog_v3_cursor::fork_anchor(&self.access, predecessor, after)
+        crate::changelog_v3_cursor::fork_answer(&self.access, lineage, after)
     }
 
     fn fork_predecessor_v3(

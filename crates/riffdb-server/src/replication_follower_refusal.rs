@@ -56,10 +56,14 @@ pub(crate) enum SourceRefusalReason {
     /// A bootstrap of a registration that has acknowledged past its anchor
     /// (ADR-0410 Amendment 3 decision 6); terminal, never retried.
     BootstrapNotPermitted,
+    /// A control-plane member behind a `Fork` designee's anchor (ADR-0410
+    /// Amendment 5 decision 3); not retried: the member rebuilds from the
+    /// designee.
+    BehindForkAnchor,
 }
 
 /// Distinct reasons, the size of the per-reason repeat table.
-const REASONS: usize = 14;
+const REASONS: usize = 15;
 
 impl SourceRefusalReason {
     /// The reason of `failure`. Exhaustive over both closed enums, so a new
@@ -71,6 +75,7 @@ impl SourceRefusalReason {
             ReplicationFailure::NotMember => Self::NotMember,
             ReplicationFailure::NotDesignee => Self::NotDesignee,
             ReplicationFailure::BootstrapNotPermitted => Self::BootstrapNotPermitted,
+            ReplicationFailure::BehindForkAnchor => Self::BehindForkAnchor,
             ReplicationFailure::Source(source) => match source {
                 ReplicationStreamErrorV3::ForeignLineage => Self::ForeignLineage,
                 ReplicationStreamErrorV3::StaleEpoch => Self::StaleEpoch,
@@ -102,6 +107,7 @@ impl SourceRefusalReason {
             Self::NotMember => "not_member",
             Self::NotDesignee => "not_designee",
             Self::BootstrapNotPermitted => "bootstrap_not_permitted",
+            Self::BehindForkAnchor => "behind_fork_anchor",
         }
     }
 
@@ -132,6 +138,7 @@ impl SourceRefusalReason {
             Self::BootstrapNotPermitted => {
                 "remove_this_member_and_add_it_again_its_store_was_lost_or_replaced"
             }
+            Self::BehindForkAnchor => "check_cluster_status_for_the_rebuild_from_the_designee",
         }
     }
 
@@ -151,6 +158,7 @@ impl SourceRefusalReason {
             Self::NotMember => 11,
             Self::NotDesignee => 12,
             Self::BootstrapNotPermitted => 13,
+            Self::BehindForkAnchor => 14,
         }
     }
 }
@@ -208,19 +216,35 @@ impl SourceRefusalMonitor {
     }
 
     /// Records a refusal that ends the follower's stream for good. An
-    /// authorization refusal, and a bootstrap refused as not permitted
-    /// (ADR-0410 Amendment 3 decision 6), is reported at once
-    /// (`RDB-LOG-0309`, `retry=false`) and answers `true`, so the caller
-    /// degrades replication health; other terminal refusals keep their own
-    /// reporting.
+    /// authorization refusal, a bootstrap refused as not permitted (ADR-0410
+    /// Amendment 3 decision 6), and an open answered behind a `Fork` anchor
+    /// (Amendment 5 decision 3) are reported at once (`RDB-LOG-0309`,
+    /// `retry=false`) and answer `true`, so the caller degrades replication
+    /// health; other terminal refusals keep their own reporting. The member
+    /// behind a `Fork` anchor rebuilds without an operator step, so its first
+    /// accepted attempt afterwards, in any generation of this process,
+    /// writes `RDB-LOG-0310`.
     pub(crate) fn refused_terminally(&mut self, failure: ReplicationFailure) -> bool {
         let reason = SourceRefusalReason::of(failure);
         if !matches!(
             reason,
-            SourceRefusalReason::AuthorizationDenied | SourceRefusalReason::BootstrapNotPermitted
+            SourceRefusalReason::AuthorizationDenied
+                | SourceRefusalReason::BootstrapNotPermitted
+                | SourceRefusalReason::BehindForkAnchor
         ) {
             return false;
         }
+        self.report_terminal(reason)
+    }
+
+    /// Records a control-plane member's foreign lineage (ADR-0410 Amendment 5
+    /// decision 3): terminal, reported at once (`RDB-LOG-0309`,
+    /// `retry=false`). Answers `true`.
+    pub(crate) fn refused_as_foreign(&mut self) -> bool {
+        self.report_terminal(SourceRefusalReason::ForeignLineage)
+    }
+
+    fn report_terminal(&mut self, reason: SourceRefusalReason) -> bool {
         let now = Instant::now();
         let since = self.since.take().unwrap_or(now);
         self.reported = None;
@@ -231,7 +255,30 @@ impl SourceRefusalMonitor {
                 retry: false,
             },
         );
+        if reason == SourceRefusalReason::BehindForkAnchor {
+            *REBUILDING_SINCE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(since);
+        }
         true
+    }
+
+    /// Records an attached follower's accepted stream after a rebuild: if
+    /// this process reported its store behind a `Fork` anchor, writes
+    /// `RDB-LOG-0310` once for it (ADR-0410 Amendment 5 decision 3).
+    pub(crate) fn reattached() {
+        let rebuilt = REBUILDING_SINCE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(since) = rebuilt {
+            crate::operational_logging::emit(
+                crate::operational_logging::OperationalEvent::FollowerSourceAccepted {
+                    reason: SourceRefusalReason::BehindForkAnchor,
+                    refused_for: Instant::now().saturating_duration_since(since),
+                },
+            );
+        }
     }
 
     /// Records an accepted attempt: ends the refusal period, and writes
@@ -256,6 +303,12 @@ impl SourceRefusalMonitor {
         self.reported.is_some()
     }
 }
+
+/// When this process reported its store behind a `Fork` anchor, until the
+/// rebuild's first accepted attempt writes `RDB-LOG-0310` (ADR-0410
+/// Amendment 5 decision 3). The rebuild restarts the follower generation, so
+/// this outlives one monitor.
+static REBUILDING_SINCE: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
 
 /// [`STALL_PERIOD`], or a test daemon's `RIFFDB_TEST_FOLLOWER_REFUSAL_STALL_MS`.
 fn configured_period() -> Duration {
