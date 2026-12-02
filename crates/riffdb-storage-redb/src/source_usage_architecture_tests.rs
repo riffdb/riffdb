@@ -822,9 +822,11 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // table and the Fresh guard is unchanged. Renewed again for WP-1009
         // (Amendment 2 decision 4): those drains add the carried advance's
         // own footprint, so the owner may rebase across it; no table recipe
-        // changed.
+        // changed. Renewed again for WP-1009's review: a direct write
+        // records its carried advances right after the engine commit, before
+        // its post-commit steps; no table recipe changed.
         "store.rs",
-        "e64224f41fa0347280b6c995637f0c85382e07bfc13d789faaad058e0afaf9c3",
+        "d7961dcba215268e92c06f2cd76183c2cbaf3e4cb0fa1f021cffcf39dc1a16a5",
     ),
     (
         // Renewed for WP-978 (ADR-0399): `SourceCreation::LegacyFixture`,

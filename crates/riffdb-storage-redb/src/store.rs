@@ -4757,6 +4757,13 @@ impl RedbWriteAccess {
             // not have landed.
             return Err(error);
         }
+        // The engine committed the carried hold advances: they are recorded
+        // now, before any post-commit step that can fail, so the offers'
+        // persisted bytes match the store even when a later step fences
+        // writes (`ADR-0413` Amendment 2).
+        if let Some(carried) = self.carried_holds.take() {
+            carried.committed_now(&self.shared.hold_advance_offers);
+        }
         if let Err(error) = self.shared.refresh_durable_read_frontier() {
             self.shared.fence_writes();
             self.invalidate_transient_indexes();
@@ -4768,9 +4775,6 @@ impl RedbWriteAccess {
             self.shared.fence_writes();
             self.invalidate_transient_indexes();
             return Err(error);
-        }
-        if let Some(carried) = self.carried_holds.take() {
-            carried.committed_now(&self.shared.hold_advance_offers);
         }
         for _ in 0..execution_failure_rows {
             self.shared.note_terminal_execution_failure_row();
