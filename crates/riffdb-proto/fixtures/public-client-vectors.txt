@@ -532,6 +532,7 @@ enum-value riffdb.v1.ReplicationRefusal 1 REPLICATION_REFUSAL_FOREIGN_LINEAGE
 enum-value riffdb.v1.ReplicationRefusal 10 REPLICATION_REFUSAL_AUTHORIZATION_DENIED
 enum-value riffdb.v1.ReplicationRefusal 11 REPLICATION_REFUSAL_NOT_MEMBER
 enum-value riffdb.v1.ReplicationRefusal 12 REPLICATION_REFUSAL_NOT_DESIGNEE
+enum-value riffdb.v1.ReplicationRefusal 13 REPLICATION_REFUSAL_BOOTSTRAP_NOT_PERMITTED
 enum-value riffdb.v1.ReplicationRefusal 2 REPLICATION_REFUSAL_STALE_EPOCH
 enum-value riffdb.v1.ReplicationRefusal 3 REPLICATION_REFUSAL_HISTORY_PRUNED
 enum-value riffdb.v1.ReplicationRefusal 4 REPLICATION_REFUSAL_UNSUPPORTED_FORMAT

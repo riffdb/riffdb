@@ -154,6 +154,11 @@ enum ReplicationRefusal {
   // bound stream on its cluster listener is not the designated primary its
   // plane applied. It names no other node and no endpoint.
   REPLICATION_REFUSAL_NOT_DESIGNEE = 12;
+  // Under a control plane (ADR-0410 Amendment 3 decision 6): a bootstrap for
+  // an attached registration that has acknowledged a point past the
+  // history's anchor. Such a member is never bootstrapped again; it does not
+  // retry, and is removed and added again.
+  REPLICATION_REFUSAL_BOOTSTRAP_NOT_PERMITTED = 13;
 }
 
 // Non-durable source progress in the frame's immutable publication pin.

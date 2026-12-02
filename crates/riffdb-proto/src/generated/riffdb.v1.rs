@@ -7052,6 +7052,7 @@ pub enum ReplicationRefusal {
     AuthorizationDenied = 10,
     NotMember = 11,
     NotDesignee = 12,
+    BootstrapNotPermitted = 13,
 }
 impl ReplicationRefusal {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -7073,6 +7074,7 @@ impl ReplicationRefusal {
             Self::AuthorizationDenied => "REPLICATION_REFUSAL_AUTHORIZATION_DENIED",
             Self::NotMember => "REPLICATION_REFUSAL_NOT_MEMBER",
             Self::NotDesignee => "REPLICATION_REFUSAL_NOT_DESIGNEE",
+            Self::BootstrapNotPermitted => "REPLICATION_REFUSAL_BOOTSTRAP_NOT_PERMITTED",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -7091,6 +7093,9 @@ impl ReplicationRefusal {
             "REPLICATION_REFUSAL_AUTHORIZATION_DENIED" => Some(Self::AuthorizationDenied),
             "REPLICATION_REFUSAL_NOT_MEMBER" => Some(Self::NotMember),
             "REPLICATION_REFUSAL_NOT_DESIGNEE" => Some(Self::NotDesignee),
+            "REPLICATION_REFUSAL_BOOTSTRAP_NOT_PERMITTED" => {
+                Some(Self::BootstrapNotPermitted)
+            }
             _ => None,
         }
     }
