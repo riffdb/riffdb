@@ -5,13 +5,13 @@ status: accepted
 tier: guarantee
 date: 2026-10-18
 accepted: 2026-10-18
-acceptance: 'user, in session, 2026-10-18: "I accept"; Amendment 1 accepted in session, 2026-12-01, exact text as it stands at 96f5b1878'
+acceptance: 'user, in session, 2026-10-18: "I accept"; Amendment 1 accepted in session, 2026-12-01, exact text as it stands at 96f5b1878; Amendment 2 accepted in session, 2026-12-02, exact text as it stands at 006dd96c8'
 requires: [ADR-0103, ADR-0157, ADR-0263, ADR-0271, ADR-0316]
 amends:
   - ADR-0263
   - ADR-0316
   - ADR-0280 decision 1, by pacing extent preparation against checkpoint progress between its synced chunks (Amendment 1).
-  - ADR-0263's checkpoint rotation, by deferring an on-demand rotation that finds no published spare instead of filling one under the writer lease, and by refusing rather than fencing on a failed fill before the active extent is renamed (Amendment 2, proposed).
+  - ADR-0263's checkpoint rotation, by deferring an on-demand rotation that finds no published spare instead of filling one under the writer lease, and by refusing rather than fencing on a failed fill before the active extent is renamed (Amendment 2).
 supersedes: []
 requirements: [STO-032, REC-001, REC-002, REC-004, PERF-019, PERF-008]
 packages: [WP-877, WP-1010]
@@ -182,7 +182,7 @@ Amendment 2 narrows to ceiling-driven and reanchor rotations.
    time, the timed-window writer busy per document, and the wait counter at
    1 and 32 clients.
 
-### Amendment 2: on-demand rotations prepare off the writer lease (proposed)
+### Amendment 2: on-demand rotations prepare off the writer lease (accepted 2026-12-02)
 
 WP-1010's review found that Amendment 1 moved extent fills under the writer lease. A source drain (an outbox or event-consumer transition, retention reclamation, or a follower's checkpoint request) bounds the suffix it materializes under the lease to 256 transitions or 1 MiB, so while one is active the store rotates on demand about every 256 transitions, far below `p = 1/4`. Main started a fill at every install, so the outbox path found a spare or yielded off the lease to the unfinished sealer. Under Amendment 1 no spare exists at those rotations: the path fills 320 MiB under the lease, about 1 s with every ordered writer queued, never from a recycled extent, and a failed fill fences the store until reopen. Item 5 analysed only ceiling-driven rotations, and the A/B had no outbox. PostgreSQL keeps WAL segment creation off the commit path, and so does this amendment. It also corrects, in place and marked, the context's measurement, items 4 and 5, and options 1 and 4.
 
