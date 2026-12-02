@@ -50,8 +50,14 @@ pub(crate) enum CutoverSettlement {
 pub(crate) type CutoverSettler = Arc<dyn Fn() -> Option<CutoverSettlement> + Send + Sync>;
 
 /// The primary's side of a membership change over its own releases.
+///
+/// Every count it takes ranks only the points this primary process counted
+/// in memory under its current epoch, as a release does: a persisted hold is
+/// retention only and counts toward no barrier target, coverage or learner
+/// catch-up check (ADR-0410 Amendments 2 and 3, ADR-0413 Amendment 1).
 pub(crate) struct ReleaseBarrier {
     storage: SharedRedbOperationalPorts,
+    points: Arc<crate::replication_source::AcknowledgedPoints>,
     acknowledgements: Option<tokio::sync::watch::Receiver<u64>>,
     timeout: Duration,
     settler: CutoverSettler,
@@ -60,12 +66,14 @@ pub(crate) struct ReleaseBarrier {
 impl ReleaseBarrier {
     pub(crate) fn new(
         storage: SharedRedbOperationalPorts,
+        points: Arc<crate::replication_source::AcknowledgedPoints>,
         acknowledgements: Option<tokio::sync::watch::Receiver<u64>>,
         timeout: Duration,
         settler: CutoverSettler,
     ) -> Self {
         Self {
             storage,
+            points,
             acknowledgements,
             timeout,
             settler,
@@ -85,6 +93,18 @@ impl ReleaseBarrier {
         })
     }
 
+    /// The progress of `holds` as a release counts it: only points this
+    /// process counted in memory under its current epoch rank.
+    fn release_progress(
+        &self,
+        holds: &[riffdb_storage_api::ReplicationSourceHoldIdV1],
+    ) -> Option<riffdb_storage_api::ReplicationSourceProgressV3> {
+        self.storage
+            .shared_read_ports()
+            .observe_replication_source_release_progress_v3(Some(holds), &self.points.counted())
+            .ok()
+    }
+
     /// The highest changelog sequence `configuration` alone has
     /// quorum-acknowledged under K, or 0 when it has none.
     fn acknowledged_by(
@@ -92,11 +112,7 @@ impl ReleaseBarrier {
         configuration: &VoterConfiguration,
         k: std::num::NonZeroU32,
     ) -> Option<u64> {
-        let progress = self
-            .storage
-            .shared_read_ports()
-            .observe_replication_source_progress_for_voters_v3(Some(&configuration.holds))
-            .ok()?;
+        let progress = self.release_progress(&configuration.holds)?;
         Some(
             progress
                 .kth_follower_acknowledged(configuration.required_acknowledgements(k))
@@ -164,15 +180,11 @@ impl ReleaseBarrier {
         else {
             return true;
         };
-        self.storage
-            .shared_read_ports()
-            .observe_replication_source_progress_for_voters_v3(Some(&[hold]))
-            .ok()
-            .is_some_and(|progress| {
-                progress
-                    .kth_follower_acknowledged(std::num::NonZeroU32::MIN)
-                    .is_some()
-            })
+        self.release_progress(&[hold]).is_some_and(|progress| {
+            progress
+                .kth_follower_acknowledged(std::num::NonZeroU32::MIN)
+                .is_some()
+        })
     }
 
     /// The store's current changelog tail.

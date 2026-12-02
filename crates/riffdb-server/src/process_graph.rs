@@ -1157,6 +1157,7 @@ impl ProductionGraphBuilder {
                     crate::cluster_administration::ClusterAdministration::new(
                         crate::cluster_administration::ReleaseBarrier::new(
                             storage.clone(),
+                            source.acknowledged_points(),
                             Some(source.subscribe_acknowledgements()),
                             replication_quorum.quorum_ack_timeout(),
                             maintenance.membership_cutover_settler(storage.clone()),
