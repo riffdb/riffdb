@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-11-22
 accepted: 2026-11-23
-acceptance: 'maintainer, in session, 2026-11-23: exact text and annex accepted as they stand at 375786247'
+acceptance: 'maintainer, in session, 2026-11-23: exact text and annex accepted as they stand at 375786247; Amendment 1 accepted in session, 2026-12-02, exact text as it stands at e6ef17720'
 requires: [ADR-0387, ADR-0331, ADR-0178, ADR-0018]
 amends:
   - ADR-0387 and ADR-0331, by the decisions above.
@@ -198,7 +198,7 @@ short-lived certificates and an optional CRL.
     `docs/architecture/CONTROL-PLANE-MEMBER-AUTHENTICATION-PENDING-REQUIREMENTS.md`,
     part of this record at its accepted revision, with its acceptance steps.
 
-### Amendment 1: a process-held control endpoint (proposed)
+### Amendment 1: a process-held control endpoint (accepted 2026-12-02)
 
 WP-984 found on 2026-12-02 (also WP-982 review F2) that a member serves
 control RPCs only while its data generation is admitted. In

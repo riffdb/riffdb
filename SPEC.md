@@ -1736,13 +1736,12 @@ amend Stage B so the asynchronous tier precedes and does not require consensus.
   identity for it (a wildcard entry counts), or when the recorded identity is
   not a canonical DNS name or IP literal.
 - `CPC-022`: A control RPC's checks MUST run in the order confidentiality,
-  deadline, authentication, authorisation, member binding. A request past its
-  deadline MUST be refused before authentication. An absent leaf, or a leaf
-  outside its validity period at the request, MUST be refused at authentication
-  with the same outcome as an absent credential, before the replication
-  permission is evaluated. A credential without the administrative replication
-  permission MUST be refused as `AUTHORIZATION_DENIED` whatever leaf it
-  presents. A refusal MUST NOT carry an identity or a name from the leaf.
+  deadline, authentication, member binding. A request past its deadline MUST be
+  refused before authentication. An absent leaf, or a leaf outside its validity
+  period at the request, MUST be refused at authentication as `UNAUTHENTICATED`.
+  A control RPC MUST NOT read a bearer credential or the capability store, and a
+  presented credential MUST NOT change its outcome. A refusal MUST NOT carry an
+  identity or a name from the leaf.
 - `CPC-023`: A control plane MUST serve control RPCs only on a dedicated cluster
   listener, never on the application listener, and that listener MUST refuse a
   handshake without a client leaf chaining to the member CA. A node MUST refuse
@@ -1861,6 +1860,18 @@ amend Stage B so the asynchronous tier precedes and does not require consensus.
   and MUST refuse start with a primary store or with a store or marker of
   another identity. A join MUST be authorized only by `member add` and the
   member leaf, never by the join file.
+- `CPC-031`: A control-plane member MUST serve control RPCs from an endpoint its
+  process holds, authorised only by `CPC-021`'s member binding under `CPC-022`'s
+  checks, whether its data generation is serving, quarantined, restarting,
+  rebuilding, promoting or demoting. It MUST refuse a removed member as
+  `NOT_MEMBER`, and a leaf that is expired, listed in a configured revocation
+  list or not chained to the member CA, whatever the generation's state. Every
+  other surface, including `StreamChangelog`, bootstrap, registration and
+  administration, MUST keep `NET-004`'s credential checks. A member without a
+  serving generation MUST start no election and MUST refuse a leadership
+  transfer; a leader MUST transfer only to a voter that reported a frontier in
+  its term, and a leader whose generation has not served for L MUST transfer to
+  one if any reported.
 
 ### Follower columnar views (ADR-0178 amendment accepted 2026-09-15)
 
@@ -9623,7 +9634,12 @@ expressiveness shape. Classification does not substitute for execution.
 - `NET-004`: Proxies and optional client certificates MUST NOT assert a RiffDB
   principal, tenant, database, role, or permission. Every protected operation
   MUST still authenticate the opaque RiffDB credential and repeat current
-  service authorization.
+  service authorization. The sole exception is a control-plane RPC between
+  members of a control-plane cluster (Append, Vote, PreVote, InstallSnapshot,
+  FrontierReport and TransferLeader), which MUST be authorised only by a member
+  leaf bound to a member of the applied or initial membership under `CPC-021`,
+  MUST NOT read an opaque RiffDB credential, and grants no principal, role or
+  permission (`CPC-031`).
 - `NET-005`: Production TLS MUST use exactly one human-reviewed, version-pinned
   Rust TLS/provider dependency closure, default-disabled for the loopback
   profile. Alternate providers, native trust discovery, compression, or a
