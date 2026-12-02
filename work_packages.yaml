@@ -43970,7 +43970,38 @@ work_packages:
       all full, 0 reanchor rotations, 0 spare waits, 0 fill refusals, preparation from 250,000
       ppm, every event delivered once and replayed after reopen. Release run at the 384 KiB stack -
       71,680 ordered writes at 1,170 per second, 204 in-place on-demand checkpoints, 7 fullness
-      rotations and 7 sealed extents all full, the same zeros, no overflow.
+      rotations and 7 sealed extents all full, the same zeros, no overflow. Re-review fixes
+      (wp1010-c6, range from d9be73756's rebased successor). ADR-0417 Amendment 1 item 3 - a
+      refused seal left its extent at the sealing name, but the next rotation went ahead
+      (retirement returned early on a free checkpoint name), its background seal failed, and the
+      rotation after that took the runtime, armed the rotation fence and failed CorruptData;
+      a_refused_seal_refuses_the_next_rotations_typed_and_never_fences (test-fixtures
+      refuse_first_seals - a process's first three seals refuse) was RED on the unpatched head
+      as "the store kept refusing - [StorageUnavailable, OutcomeUnknown, OutcomeUnknown, ...]"
+      and is GREEN - a rotation checks the checkpoint and sealing names before it takes the
+      runtime, retires and seals what is there, and a refused seal refuses that admission typed
+      (exactly [ResourceLimit, ResourceLimit] for the two rotations after the refused seal), arms
+      no fence, and the same daemon then commits every retried command and rotates again. Reopen
+      over an extent whose seal is refused fails startup typed and changes no extent - riffdbd
+      exits 1 after "RDB-LOG-0004 [server] server lifecycle failed
+      {"cause":"startup","class":"LimitExceeded"}", the extents stay byte-identical, and the next
+      open whose seal succeeds recovers every acknowledged command. OBL-0417-2 - an armed kill
+      point writes point:trigger to RIFFDB_TEST_KILL_MARKER before it aborts, and the crash test
+      requires SIGABRT and that marker; the first reopen opens at exactly the last acknowledged
+      or durable in-flight sequence (each in-flight command resolved by replay), and each reopen's
+      archive holds exactly one event per committed allocation; all ten kills GREEN.
+      OBL-0417-6 - past the first checkpoint both stores hold receipt rows under the same keys and
+      count. OBL-0417-3 - the fullness test lowers the scheduled transition trigger to 600 and
+      checks every checkpoint start is a scheduled or on-demand in-place cut or a fullness
+      rotation (7 starts - 1 scheduled, 4 on-demand, 2 rotations). Release stack margin, workstation,
+      RELEASE_THREAD_STACK_BYTES lowered for the run only - at 192 KiB (the 2x line) and at 160 KiB
+      every release path passed, among them the daemon's retention reclamation, the rotation,
+      retirement, backup and refused-seal cases, a mid-extent backup bootstrapping a follower, and
+      the sustained outbox; a scratch probe on a 2,000,000-row store (583 MB redb) ran the in-lease
+      drain a follower checkpoint request takes, retention source reclamation, an outbox drain and
+      a 32,768-transition in-place checkpoint on that stack at 192 and 128 KiB, and passed. At
+      128 KiB the daemon's riffdb-retention thread overflows at startup even on a small store, so
+      the release peak lies between 128 and 160 KiB, a margin of 2.4x to 3x under 384 KiB.
     decisions_taken:
     - The test-fixtures checkpoint request still rotates whatever the fullness, so seal and
       retention fixtures keep exercising rotation; it travels in a FixtureRotation value whose
@@ -44011,6 +44042,15 @@ work_packages:
       architecture test now checks its invariants in the ADR-0417 shape (one locator capture
       before both the in-place start and the worker spawn); nextest's ci profile gives the
       ADR-0417 and ADR-0317 daemon binaries 600 s and 240 s.
+    - A rotation frees the checkpoint and sealing names before it takes the runtime, through the
+      same retry that completes a missing spare (RotationPrepared); a refused seal reuses ADR-0317
+      Amendment 2's refusal mapping (rotation_preparation_refusal - capacity LimitExceeded,
+      otherwise Unavailable, a corrupt extent CorruptData) and records a seal failure. The
+      refuse_first_seals fixture lives under RIFFDB_TEST_SPARE_PREPARATION_FAILPOINT, and the kill
+      marker under RIFFDB_TEST_KILL_MARKER, both test-fixtures only.
+    - The refused-open check compares the journal extents byte for byte; redb's own open
+      protocol writes its file before recovery reaches the seal, so the database file is checked
+      by the next open recovering every command.
     - The perf-surface outbox variant measures ordered writes that emit nothing beside one
       paced emitter, so each delivery's admission finds a suffix past the 256-transition
       source bound; ADR-0417 obligations name the boundary tests, with the storage-level
@@ -44028,7 +44068,15 @@ work_packages:
       reclamation and follower checkpoint requests. Retention keep-up under saturating writes stays
       low (watermark about 1,000 sequences behind a 63,000-sequence head in the RED-period run),
       so a full extent retires only once writes slow. The test-fixtures scheduled-trigger hook
-      reads the environment once per process.
+      reads the environment once per process. The deep-store stack probe drove retention
+      reclamation from its own thread and did not reach the daemon riffdb-retention thread's
+      deepest frame (only that thread overflowed at 128 KiB), so that thread's margin is measured
+      on daemon-sized stores, not on 2,000,000 rows. small_commands_then_a_large_one_fill_seal_retire_and_back_up
+      once timed out waiting for retention under four-way test load in debug and passed alone
+      (110.8 s) and in release; it rides the same retention keep-up. A refused open writes
+      nothing to the journal extents, but redb's own open protocol may rewrite its file header
+      before recovery reaches the seal. The Application-path ResourceLimit refusal mapping in the
+      daemon support is exercised only when the public detail is absent.
 - id: WP-1012
   name: Outbox and event-consumer transitions commit through the journal
   tier: guarantee
