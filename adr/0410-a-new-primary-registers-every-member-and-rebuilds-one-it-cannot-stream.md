@@ -5,12 +5,12 @@ status: accepted
 tier: guarantee
 date: 2026-11-29
 accepted: 2026-11-30
-acceptance: 'maintainer, in session, 2026-11-30: exact text, with its annex text, accepted as it stands at 0281d6d80; Amendment 1 accepted in session, 2026-11-30, exact text as it stands at f5dd582c8; Amendment 2 accepted in session, 2026-11-30, exact text as it stands at c4c8ed9af'
+acceptance: 'maintainer, in session, 2026-11-30: exact text, with its annex text, accepted as it stands at 0281d6d80; Amendment 1 accepted in session, 2026-11-30, exact text as it stands at f5dd582c8; Amendment 2 accepted in session, 2026-11-30, exact text as it stands at c4c8ed9af; Amendment 3 accepted in session, 2026-12-02, exact text as it stands at 8e67050c6'
 requires: [ADR-0387, ADR-0326, ADR-0403, ADR-0405, ADR-0408]
 amends:
   - ADR-0387 decision 8, by meeting its registration rule with fresh audited registrations at the new primary's lineage; decision 10, by replacing premise U6 with decisions 1 to 3 here; decision 11 and annex 4.5, by admitting decision 3's rebuild beside truncation; and annex 4.6 and section 6, by the annex text decision 5 names.
   - SPEC CPC-011, CPC-012 and CPC-018, and new CPC-029 (decision 5).
-  - SPEC CPC-029, and the replication refusal enum by `REPLICATION_REFUSAL_BOOTSTRAP_NOT_PERMITTED` (Amendment 3 decisions 6 and 8, proposed).
+  - SPEC CPC-029, and the replication refusal enum by `REPLICATION_REFUSAL_BOOTSTRAP_NOT_PERMITTED` (Amendment 3 decisions 6 and 8).
 supersedes: []
 requirements: [CPC-011, CPC-012, CPC-018, CPC-029]
 packages: [WP-984]
@@ -174,7 +174,7 @@ counts only replies received in the new term.
    released once they do; the failover tests' retried commands are released
    only after those acknowledgements.
 
-### Amendment 3: a registration still at the anchor may bootstrap (proposed)
+### Amendment 3: a registration still at the anchor may bootstrap (accepted 2026-12-02)
 
 WP-984 found that decision 3 cannot run. At a `Fork` designation the first
 registration round places every member and learner at the anchor
