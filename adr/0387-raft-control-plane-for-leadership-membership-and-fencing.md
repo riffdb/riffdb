@@ -287,9 +287,9 @@ leader" before doing any work; this does the same.
      for each one parked. Twelve audited requests are parked. Then the lease
      is held until the seed prints `lease-expired`, and the hook releases them.
      Each is answered retryable `UNAVAILABLE`. The seed logs no
-     `ServiceAuditUnavailable` and no `RDB-LOG-0005`, its runtime keeps
-     running, and it releases a write once renewal resumes. RED: the seed
-     stops with `RDB-LOG-0005` `AuditUnavailable`.
+     `RDB-LOG-0005`, its runtime keeps running, and it releases a write once
+     renewal resumes. RED: the seed stops with `RDB-LOG-0005`
+     `AuditUnavailable`.
    - A riffdb-service test that a closed writer refuses exactly the operations
      of item 1, and none other, before any audit append.
 
