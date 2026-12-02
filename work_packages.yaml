@@ -44287,6 +44287,23 @@ work_packages:
       the gate is committed before the Activating write inside the lease, D is checked before
       the activation's seal is raised, and the handed stage is dropped on a blocking thread;
       the crash proof now slows the deadline check itself and still resolves both kills.
+      Under load (WP-1010's acceptance had three matrix tests time out waiting for a terminal
+      phase at load average 16 to 18) the whole cutover matrix ran five rounds at load average
+      about 6 to 30, 65 of 65 each round, the three named tests passing every round, and no
+      writer refused StorageUnavailable or TransportUnavailable. The re-review's findings were
+      then fixed RED first - the hosted limiter's pre-authentication check still read its clock
+      before its lock, (Err(ClockUnavailable), Ok(())) under a two-thread stepped clock, GREEN
+      both admitted (concurrent_admissions_never_see_their_own_readings_regress); an HTTP write
+      outwaited by a swap held 32 s with a valid credential got (0, 401), the fresh connection
+      dropped at 15.0 s by its pre-authentication timer and the authenticated one refused 401 at
+      30.0 s, GREEN both 503 storage_unavailable, before 15 s and at 30 s from arrival, and both
+      served on retry (a_request_outwaited_by_a_committed_swap_is_answered_retryably); a gRPC
+      request parked 1 s of its 2 s reached the service with 1.9997 s left, GREEN under 1.1 s
+      (a_unary_request_released_from_a_park_keeps_its_arrival_deadline); a stream pull parked
+      behind a hold ended 1.299 s into a 1 s stream, GREEN DEADLINE_EXCEEDED by 1.004 s
+      (a_parked_stream_pull_ends_at_the_streams_own_deadline). No boundary reaches a
+      supersession landing as D passes; the Activating section now reads the published tail
+      before deciding D has passed.
     decisions_taken:
     - D counts from the gate's proposal mode and is checked again inside the Activating critical
       section under the receipt lock, after the coordinator seal; past it the attempt seals the
@@ -44323,6 +44340,21 @@ work_packages:
       outcome wins the transport timer's cancellation.
     - The hosted rate limiter's clock regression check is kept; only the reading moves under
       its lock, so concurrent admissions are ordered by the lock rather than refused.
+    - A request that cannot authenticate because no route is installed is refused with a new
+      AuthenticationFailure::Unavailable, answered as retryable storage unavailability on every
+      transport (HTTP 503 storage_unavailable, MCP 503 without a pre-authentication charge,
+      gRPC UNAVAILABLE), whatever ended its wait - release, its deadline, a full waiter cap, a
+      failed hold or a new swap. Internal keeps its meaning for a real fault.
+    - Each request takes its deadline once on arrival - HTTP carries it into its
+      RequestContext, the MCP proxy hands it to the service backend as HostedRequestDeadline,
+      gRPC restates grpc-timeout as what is left after a park and a stream pull parks by the
+      stream's own deadline. On a connection not yet authenticated an HTTP or MCP wait also
+      ends 250 ms before the connection's pre-authentication deadline.
+    - The Activating section reads the published predecessor tail before deciding D has
+      passed, so a supersession published by then is recorded as superseded.
+    - The cutover matrix and the replication follower fixtures reserve ports through one
+      directory, so a daemon restarted on its port cannot lose it to a fixture of either
+      binary; the pause proofs keep one test thread and 600 s plus a 10 s grace.
     - In fixture builds RIFFDB_TEST_MAX_BLOCKING_THREADS caps the daemon's blocking pool and
       RIFFDB_TEST_CUTOVER_ENDINGS records each ended attempt's cause; neither exists in
       default builds.
@@ -44331,13 +44363,19 @@ work_packages:
       Catch-up under
       unthrottled writers on a loaded host may never converge, so the proofs pace their writers;
       that is a catch-up throughput limit, not a hold-deadline one. WP-1009's first-proposal test
-      accepts Deadline endings, before or after Proposed, before the activating attempt. A
-      request that passes the pre-authentication wait just as a swap takes the routes down is
-      answered Internal, as the existing route-clone race is. Attempts ended before Proposed are
-      visible to operators only as a stay in CatchingUp until the pause. The public wire
-      validation now admits last_withdrawal = DEADLINE with proposal_attempts = 0; a client
-      built before this change refuses that status as inconsistent. A saga
+      accepts Deadline endings, before or after Proposed, before the activating attempt.
+      Attempts ended before Proposed are visible to operators only as a stay in CatchingUp until
+      the pause. A commit not yet published when the Activating section reads the tail past D is
+      still recorded as a Deadline withdrawal. A gRPC request parked on a connection that has
+      not authenticated is not bounded by that connection's 15 s pre-authentication timer; only
+      a committed swap overrunning that long reaches it, and it ends as a transport error. A saga
       worker turn spans its claim and every advance of the claimed sagas; a batch of sagas
       whose steps together outlast the hold deadline would end attempts the same way, which no
       test measures. scripts/check-named-artifacts fails on ADR-0384 and ADR-0399 names this
       package does not touch.
+    compatibility: Status can now report last_withdrawal = DEADLINE with proposal_attempts = 0,
+      which the public wire validation admits; a CLI or SDK built before this change refuses that
+      status as InconsistentFields, so they must be upgraded with the server
+      (docs/contracts/MIGRATIONS.md, release/RELEASE_NOTES.md). A hosted HTTP or MCP request
+      outwaited by a swap is now answered 503 storage_unavailable where it was 401 or a dropped
+      connection. No storage, Protobuf or configuration change.
