@@ -2421,7 +2421,21 @@ pub(crate) async fn own_member_leaf_usable() -> bool {
 /// none can be read.
 fn recorded_members() -> Option<Vec<(ControlNodeIdV1, ControlMemberV1)>> {
     let membership = match running() {
-        Some(plane) => plane.applied().membership,
+        // A plane started before its node's first graph (`start_held`) has
+        // applied no membership recording it while it joins: like the
+        // opened store, it reads its initial membership until then.
+        Some(plane) => {
+            let applied = plane.applied();
+            let recorded = applied.membership_log_id.is_some()
+                && applied.membership.members().contains_key(&plane.node_id());
+            match SETTINGS
+                .get()
+                .and_then(|settings| settings.initial.as_ref())
+            {
+                Some(initial) if !recorded => initial.membership.clone(),
+                _ => applied.membership,
+            }
+        }
         None => {
             let store = STORE
                 .lock()
