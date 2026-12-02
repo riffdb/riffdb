@@ -1864,7 +1864,13 @@ amend Stage B so the asynchronous tier precedes and does not require consensus.
   any of these. A member MUST rebuild under this requirement on
   `BEHIND_FORK_ANCHOR`, MUST retry `UNAVAILABLE` with bounded backoff without
   crossing or rebuilding, and MUST neither cross nor rebuild on
-  `FOREIGN_LINEAGE`.
+  `FOREIGN_LINEAGE`. Every bootstrap stream, at its begin and at each resume,
+  MUST state the sender's current lineage with its manifest. A receiver MUST
+  accept the artifact only when its vote admits the stated epoch and the
+  manifest's lineage continues into the stated lineage, MUST NOT refuse an
+  artifact because the artifact's own epoch is below its vote, and MUST NOT
+  persist a statement; the source's epoch under which a rebuilt store is swapped
+  in is the epoch the latest stream stated.
 - `CPC-030`: A node MUST join a control-plane cluster only by starting with the
   join file that `member add` or `cluster status` wrote. `member add` MUST mint
   the joiner's node id and registration hold on the designated primary from
