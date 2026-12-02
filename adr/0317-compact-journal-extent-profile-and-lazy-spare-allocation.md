@@ -10,10 +10,19 @@ requires: [ADR-0103, ADR-0157, ADR-0263, ADR-0271, ADR-0316]
 amends:
   - ADR-0263
   - ADR-0316
-  - ADR-0280 decision 1, by pacing extent preparation against checkpoint progress between its synced chunks (Amendment 1, proposed).
+  - ADR-0280 decision 1, by pacing extent preparation against checkpoint progress between its synced chunks (Amendment 1).
+  - ADR-0263's checkpoint rotation, by deferring an on-demand rotation that finds no published spare instead of filling one under the writer lease, and by refusing rather than fencing on a failed fill before the active extent is renamed (Amendment 2, proposed).
 supersedes: []
 requirements: [STO-032, REC-001, REC-002, REC-004, PERF-019, PERF-008]
 packages: [WP-877, WP-1010]
+# WP-1010's proofs do not exist on main, so they are not yet obligations. Its
+# closure adds them, each tagged to STO-032, REC-001 or PERF-008:
+# fresh_database_first_deploy_prepares_no_spare_extent,
+# sustained_writes_never_rotate_onto_an_unprepared_spare and
+# crash_during_paced_spare_preparation_recovers_and_reprepares_at_threshold
+# (Amendment 1 item 9); outbox_load_never_fills_a_spare_under_the_writer_lease,
+# failed_spare_fill_refuses_one_admission_and_keeps_serving and
+# stale_progress_never_delays_spare_preparation (Amendment 2 item 7).
 obligations:
   - id: OBL-0317-1
     package: WP-877
@@ -27,6 +36,7 @@ review_triggers:
   - Changing extent_profile drops uncheckpointed suffix frames or invalidates sealed history-stub locators.
   - Lazy spare allocation permits a checkpoint rotation to proceed without a validated, generation-monotonic replacement active extent.
   - Under Amendment 1, a writer starts spare preparation below the progress threshold, including at open or at checkpoint install; a ceiling-driven rotation waits on a spare in a sustained-write run on a reference host; a preparation leaves more than one 2 MiB chunk unsynced or pauses while a rotation waits; or a spare is published before its final sync, header write, and directory sync.
+  - Under Amendment 2, an on-demand rotation completes a spare under the writer lease; a yielding admission waits for more than one preparation; a failed preparation before the active extent's first rename fences the store or reports a commit status unknown; or preparation reads progress older than the last frame append.
 ---
 # ADR-0317: Compact Journal Extent Profile and Lazy Spare Allocation
 
@@ -57,18 +67,19 @@ at once, and every checkpoint install starts the next one. Recovery deletes any
 spare on every open (`recover_durability_journal`), so every open, restart and
 ADR-0318 wake of a Standard database fills 320 MiB, whether or not it then
 writes. The fill is 160 back-to-back 2 MiB chunk syncs (ADR-0280 decision 1).
-On one shared disk every foreground sync queues behind the current chunk. On
-the workstation (consumer NVMe), the first contract deploy on a fresh database
-took about 800 ms longer, and kernel CPU for that run rose from 60 to 204 ms. A
-2 MiB-chunked 320 MiB fill alone takes 0.96 s on that disk (335 MB/s). The
-regression was hidden while the perf-surface baseline was built with
-test-fixtures, which use 40 MiB extents (WP-978, fe8c5dc9e). PostgreSQL
+On one shared disk every foreground sync queues behind the current chunk. A
+2 MiB-chunked 320 MiB fill takes 0.96 s on the workstation's consumer NVMe
+(335 MB/s). Corrected by Amendment 2: WP-1010's release A/B left the first
+deploy RPC unchanged (C3D bench host 891 to 887 ms). The fill's cost was in a
+fresh database's open, bootstrap, first deploy, write and clean close (2,180
+to 1,261 ms), because clean close joined the fill. PostgreSQL
 pre-allocates the next WAL segment only once the current one is 75% used
 (`PreallocXlogFiles`), and it paces checkpoint writes against progress toward
 the next checkpoint (`checkpoint_completion_target`). This amendment applies
 both patterns to spare preparation in both profiles. It replaces Decision 1's
 "eager spare preparation on writer initialization" and Decision 2's two
-thresholds. Decision 2's on-demand preparation at rotation stands, as item 4.
+thresholds. Decision 2's preparation at rotation stands as item 4, which
+Amendment 2 narrows to ceiling-driven and reanchor rotations.
 
 1. **Checkpoint progress.** The active extent's progress `p` is the largest of
    four ratios, each a counter over the start value that rotates it today:
@@ -103,21 +114,15 @@ thresholds. Decision 2's on-demand preparation at rotation stands, as item 4.
    measurement stands, and no tuning knob is added.
 4. **Rotation without a ready spare.** Correctness is unchanged: a rotation
    always installs a validated, generation-monotonic, empty extent of the
-   configured capacity before it renames anything. This holds for a
-   ceiling-driven rotation and for an on-demand one (a source checkpoint
-   request, a direct write, a reanchor, or an oversized outbox suffix). A
-   rotation that finds no published spare completes one synchronously, as
-   `start_async_checkpoint` does today. It marks any in-flight preparation
-   urgent, which then makes no further pauses, and joins it. With none in
-   flight, it creates the spare itself at the unpaced rate. The cost is at
-   most one extent fill at the device's unpaced rate on the rotating path:
-   0.96 s for 320 MiB and about 25 ms for 8 MiB on the workstation. Rotation
-   runs before the next admission. Acknowledged commands never wait on it,
-   since acknowledgement is the group sync (ADR-0263 decision 5), but queued
-   admissions do. The outbox path's existing refusal to join an unfinished
-   sealer under its lease stays. A failed preparation is retried here. A
-   capacity failure refuses that admission with today's typed error, before
-   any command is accepted.
+   configured capacity before it renames anything. Corrected by Amendment 2:
+   only a ceiling-driven or reanchor rotation completes a missing spare on
+   the rotating path, marking any in-flight preparation urgent (it then makes
+   no further pauses) and joining it, or creating the spare unpaced. That
+   costs at most one extent fill: 0.96 s for 320 MiB and about 25 ms for
+   8 MiB on the workstation. Acknowledged commands never wait on it, since
+   acknowledgement is the group sync (ADR-0263 decision 5), but queued
+   admissions do. An on-demand rotation defers (Amendment 2 item 1), and a
+   failed fill refuses one admission (Amendment 2 item 3).
 5. **Steady state.** A rotation waits only if the spare is still unfinished
    when `p` reaches 1. From `p = 1/4` to `p = 7/8` the preparation has 5/8 of
    the extent's rotation interval `T`, and behind schedule it runs unpaced.
@@ -130,8 +135,8 @@ thresholds. Decision 2's on-demand preparation at rotation stands, as item 4.
    of 2.6 times on bytes and 4.6 times on commands. The device bounds
    sustained `J` near 91 MiB/s in any case, because each 128 MiB of frames
    already costs a 320 MiB fill. A
-   threshold of 1/2 would lower the bound to 50 MiB/s. Each rotation that
-   waits is counted, and the counter is reported beside the census.
+   threshold of 1/2 would lower the bound to 50 MiB/s. This bound covers
+   ceiling-driven rotations; Amendment 2 items 1, 2 and 5 cover the rest.
 6. **Crash behaviour.** Preparation writes only `.riffjournal.next.prep`, and
    publishes it as `.riffjournal.spare` by rename and directory sync. That
    happens only after the final sync and header write (ADR-0280). A crash
@@ -177,28 +182,47 @@ thresholds. Decision 2's on-demand preparation at rotation stands, as item 4.
    time, the timed-window writer busy per document, and the wait counter at
    1 and 32 clients.
 
+### Amendment 2: on-demand rotations prepare off the writer lease (proposed)
+
+WP-1010's review found that Amendment 1 moved extent fills under the writer lease. A source drain (an outbox or event-consumer transition, retention reclamation, or a follower's checkpoint request) bounds the suffix it materializes under the lease to 256 transitions or 1 MiB, so while one is active the store rotates on demand about every 256 transitions, far below `p = 1/4`. Main started a fill at every install, so the outbox path found a spare or yielded off the lease to the unfinished sealer. Under Amendment 1 no spare exists at those rotations: the path fills 320 MiB under the lease, about 1 s with every ordered writer queued, never from a recycled extent, and a failed fill fences the store until reopen. Item 5 analysed only ceiling-driven rotations, and the A/B had no outbox. PostgreSQL keeps WAL segment creation off the commit path, and so does this amendment. It also corrects, in place and marked, the context's measurement, items 4 and 5, and options 1 and 4.
+
+1. **On-demand rotations defer.** An on-demand rotation that finds no published spare fills nothing on its path. It starts the preparation unpaced, or marks the running one urgent, and defers. An outbox or consumer admission releases the lease, waits off it for that preparation, and retries, as it already does for an unfinished sealer. A source checkpoint request stays set and is served by the first admission after publication, as today. A yielding admission waits for at most the job ahead of it (a seal, which no longer fills), one unpaced fill `F`, and the checkpoint of another rotation that took the spare first; it then admits, or refuses under item 3. Ordered writers keep admitting meanwhile. A ceiling-driven or reanchor rotation keeps item 4.
+2. **Preparation counts the source bound.** After a store's first on-demand rotation, until it closes, preparation progress is the larger of `p` and the source ratios, suffix transitions over 256 and encoded bytes over 1 MiB; rotation decisions still use `p`. Under outbox load the fill therefore starts 64 transitions after an install and, behind schedule, runs unpaced, as main's eager fill did. Each on-demand rotation still costs one fill, as on main, but off the lease and from a recycled extent when one exists. A sustained outbox therefore drains at most about 256 suffix transitions per `F` (about 270 per second on the workstation), the same bound as main. A store that never rotates on demand keeps item 2, so a fresh database still prepares nothing. No knob is added.
+3. **A failed fill refuses; it does not fence.** A rotation takes the runtime only once a spare is published: a ceiling-driven or reanchor rotation first completes a missing one by the same scratch-name preparation, unpaced. A failed preparation, in-line or awaited, refuses that admission with a typed retryable error (`LimitExceeded` for capacity, otherwise `Unavailable`, never `CommitStatusUnknown`) before any command is accepted. The runtime is untouched, the store keeps serving, and the next admission that needs a spare starts a fresh preparation. From the active name's first rename on, a failure still fences until reopen: the names on disk no longer match the runtime, and only recovery decides which extent owns the suffix.
+4. **Progress is published where it changes.** The writer stores progress, and checks the threshold, after each frame append from the suffix counters it has just updated, and at each publication from the overlay charge it publishes. That covers the windows with a checkpoint in flight or an unpublished suffix, in which Amendment 1 stored nothing and so could start and pace preparation late. A seal-only job chained behind a preparation does not mark it urgent.
+5. **Waits by trigger.** The census counts a rotation that completes a spare on its own path by trigger (ceiling, reanchor, on-demand), and counts on-demand deferrals separately. The on-demand count is 0 by construction.
+6. **Design tests.** Interface safety is as item 8. Scale: no fill on an on-demand rotation's path, at most one awaited preparation per yielding admission, and at most one in-line fill per ceiling-driven or reanchor rotation, as before.
+7. **Checks.** WP-1010 writes each test first in `tests/storage_recovery/lazy_spare_preparation.rs`, runs it RED on the `wp1010` head (f4b3519bf), and tags it. `outbox_load_never_fills_a_spare_under_the_writer_lease` drives outbox delivery beside ordered writes through at least four on-demand rotations: each consumes a published spare, waits are 0 for every trigger, deferrals are counted, and no ordered admission waits on a fill. `failed_spare_fill_refuses_one_admission_and_keeps_serving` injects one fill failure at a test-fixtures hook, once in-line at a ceiling-driven rotation with preparation held and once in an awaited on-demand preparation. Each refuses exactly one admission with the typed error; reads and later writes succeed without reopen, a spare is prepared on retry, and every acknowledged command survives a reopen. `stale_progress_never_delays_spare_preparation` holds a checkpoint at a test-fixtures hook while writes take the new active extent past `p = 1/4`, and shows preparation starting before the hold releases. `SimJournalMedia` must override the preparation clock and pause, as item 3 already requires; it does not yet. The release A/B adds a perf-surface outbox variant on the C3D bench host at 1 and 32 clients, recording outbox transitions per second, ordered-write p99 latency, and waits by trigger, against main and f4b3519bf.
+
 ## Options considered
 
 These are for Amendment 1.
 
 1. **Eager preparation (Decision 1):** fills 320 MiB on every open and
-   checkpoint install, and costs the first deploy about 800 ms on one disk.
-   Replaced.
+   checkpoint install, and (corrected by Amendment 2) costs a fresh
+   database's open-to-close lifecycle about 0.9 s on one disk. Replaced.
 2. **Pacing alone, eager start:** still fills 320 MiB on every open and wake,
    and a paced fill still adds one chunk to each setup sync. Rejected.
 3. **Threshold of 1/2:** lowers the workstation's no-wait bound from 83 to
    50 MiB/s, below the device bound, for no gain in the first-deploy case.
    Rejected.
-4. **Defer an on-demand or early rotation until the spare is ready:** the
-   suffix ceilings allow twice the start values, so a rotation could wait for
-   a later admission instead of filling synchronously. This changes when
-   checkpoints start, and an idle database would need a retry driver. Not
-   adopted; see item 4.
+4. **Defer a rotation until the spare is ready:** for a ceiling-driven
+   rotation this changes when checkpoints start, and an idle database would
+   need a retry driver. Not adopted for those. Corrected by Amendment 2: an
+   on-demand rotation defers, since its source turn is the retry driver.
 5. **`fallocate` or `FALLOC_FL_ZERO_RANGE`:** still deferred, for ADR-0280's
    reasons.
 6. **Progress threshold of 1/4, paced against checkpoint progress
    (selected):** the WAL-segment pre-allocation pattern, using counters that
    already exist.
+
+For Amendment 2:
+
+7. **Fill on the rotating path (Amendment 1 item 4):** about 1 s under the writer lease per on-demand rotation, with every ordered writer queued, and a fence on failure. Rejected.
+8. **Prepare at every install again:** restores main's outbox path, but starts an unpaced fill at every install, joined by clean close, on stores whose next rotation may never come. Rejected.
+9. **Source ratios alone:** starts the fill earlier, but a fill outlasts the remaining 192 transitions at almost any outbox rate, so the rotation would still fill under the lease. Rejected alone.
+10. **Deferral alone:** correct, but the outbox then waits a full `F` at every rotation instead of overlapping the fill with the next 256 transitions. Rejected alone.
+11. **Defer, and count the source bound after the first on-demand rotation (selected):** keeps segment creation off the commit path, with two existing limits and one in-memory flag.
 
 ## Standing design tests
 

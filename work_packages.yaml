@@ -43616,8 +43616,12 @@ work_packages:
   objective: After exact acceptance of ADR-0317 Amendment 1, start journal spare preparation
     in both extent profiles only once the active extent's checkpoint progress reaches 1/4
     (items 1 and 2), pace its synced 2 MiB chunks against that progress so the spare is due
-    at 7/8 (item 3), complete a missing spare synchronously and unpaced at rotation (item 4),
-    count rotations that wait (item 5), and keep the crash and recovery behaviour of item 6.
+    at 7/8 (item 3), complete a missing spare synchronously and unpaced at a ceiling-driven or
+    reanchor rotation (item 4), count rotations that wait (item 5), and keep the crash and
+    recovery behaviour of item 6. After exact acceptance of Amendment 2, defer an on-demand
+    rotation that finds no spare instead of filling under the writer lease, count the source
+    bound in preparation progress after the first on-demand rotation, refuse rather than fence
+    on a failed fill, publish progress at each frame append, and count waits by trigger.
   requirements: [STO-032, REC-001, PERF-008]
   required_adrs: [ADR-0317, ADR-0263, ADR-0280, ADR-0113, ADR-0318]
   allowed_paths:
@@ -43625,7 +43629,10 @@ work_packages:
   - adr/0317-compact-journal-extent-profile-and-lazy-spare-allocation.md
   - crates/riffdb-storage-redb/**
   - crates/riffdb-server/Cargo.toml
+  - crates/riffdb-server/src/daemon.rs
+  - crates/riffdb-server/src/operational_logging/diagnostics.rs
   - crates/riffdb-storage-redb/Cargo.toml
+  - crates/riffdb-sim/src/media.rs
   - tests/storage_recovery/lazy_spare_preparation.rs
   - benchmarks/perf-surface/**
   - docs/configuration.md
@@ -43634,20 +43641,29 @@ work_packages:
   deliverables:
   - Checkpoint progress, the 1/4 preparation threshold at open and admission, and no preparation at checkpoint install, for both JournalExtentProfile values in crates/riffdb-storage-redb (Amendment 1 items 1 and 2).
   - Progress-paced extent preparation that keeps ADR-0280's 2 MiB synced chunks and publication order, pauses through the journal media port for one chunk's duration while on schedule, and drops pacing when a rotation waits (items 3 and 4).
-  - A rotation that finds no published spare marks any in-flight preparation urgent and joins it, or creates the spare unpaced, and a rotation-wait counter reported beside the writer census (items 4 and 5).
+  - A ceiling-driven or reanchor rotation that finds no published spare marks any in-flight preparation urgent and joins it, or creates the spare unpaced, before it takes the journal runtime, and a rotation-wait counter by trigger (ceiling, reanchor, on-demand) with on-demand deferrals counted separately, reported beside the writer census (Amendment 1 items 4 and 5, Amendment 2 items 3 and 5).
+  - "Amendment 2 item 1: an on-demand rotation (outbox or event-consumer oversized suffix, source checkpoint request) that finds no published spare starts or hastens the background preparation and defers; an outbox or consumer admission releases the writer lease, waits off it for that one preparation, and retries, and the oversized-suffix branch no longer treats a deferral as a failed rotation."
+  - "Amendment 2 item 2: after a store's first on-demand rotation, until close, preparation progress is the larger of checkpoint progress and the source ratios (suffix transitions over 256, encoded bytes over 1 MiB), held in memory only."
+  - "Amendment 2 item 3: a failed preparation, in-line or awaited, refuses one admission with LimitExceeded (capacity) or Unavailable, never CommitStatusUnknown, with the journal runtime untouched and no fence; only failures from the active extent's first rename on fence."
+  - "Amendment 2 item 4: progress stored, and the threshold checked, after each frame append and at each overlay publication, including with a checkpoint in flight or an unpublished suffix; a seal-only job chained behind a preparation does not mark it urgent."
+  - SimJournalMedia in crates/riffdb-sim/src/media.rs overrides the extent-preparation clock and pause so ADR-0113 simulation schedules the paced pause (Amendment 1 item 3).
+  - outbox_load_never_fills_a_spare_under_the_writer_lease, failed_spare_fill_refuses_one_admission_and_keeps_serving and stale_progress_never_delays_spare_preparation in tests/storage_recovery/lazy_spare_preparation.rs, written first and RED on the wp1010 head f4b3519bf, as Amendment 2 item 7 specifies.
+  - At closure, ADR-0317 front-matter obligations owned by WP-1010 for the three Amendment 1 item 9 tests and the three Amendment 2 item 7 tests, each proof tagged to STO-032, REC-001 or PERF-008, replacing the front-matter comment that names them.
   - fresh_database_first_deploy_prepares_no_spare_extent in tests/storage_recovery/lazy_spare_preparation.rs, written first and RED on main, showing through a real daemon that bootstrap and the first contract deploy leave no .riffjournal.spare or .riffjournal.next.prep and never enter extent maintenance, and that load past the threshold publishes a spare before the next rotation.
   - sustained_writes_never_rotate_onto_an_unprepared_spare in the same file, through at least four rotations with every rotation consuming a published spare and the wait counter at 0, plus a control with preparation held at a test-fixtures hook in which the rotation completes synchronously, the counter reads 1, and no acknowledged command is lost.
   - crash_during_paced_spare_preparation_recovers_and_reprepares_at_threshold in the same file, killing the process during a pause, between chunks, before the header write, and between the publishing rename and the directory sync; each of two reopens recovers every acknowledged command, holds no scratch or spare file, and prepares again only past the threshold.
   - Updated Compact deferral test (compact_extent_profile_defers_spare_until_utilization_threshold_or_checkpoint_rotation) for the 1 MiB physical threshold, and the ADR-0280 zero-fill tests extended to the paced path with at most one 2 MiB chunk unsynced.
-  - 'Perf regression check: perf-surface reports first-deploy wall time on a fresh database and the rotation-wait counter beside the timed-window writer_busy_us_per_doc; a release-profile A/B (no test-fixtures) against the pre-change main at 1 and 32 clients, recorded in the closure, shows the first deploy no slower than main with spare preparation removed (about 800 ms faster on the workstation), writer_busy_us_per_doc within host spread, and zero rotation waits. The same A/B and the sustained-write no-wait margin are also shown on the C3D bench host (plan scope edit approved by the coordinator under delegated authority).'
-  - docs/configuration.md extent_profile text and docs/backup-restore.md extent-creation text for lazy spare preparation, and a release-notes entry.
+  - 'Perf regression check: perf-surface reports first-deploy wall time on a fresh database and the rotation-wait counter beside the timed-window writer_busy_us_per_doc; a release-profile A/B (no test-fixtures) against the pre-change main at 1 and 32 clients, recorded in the closure, shows the first deploy no slower than main and the fresh-database lifecycle (open, bootstrap, first deploy, one write, clean close) faster with spare preparation removed, writer_busy_us_per_doc within host spread, and zero rotation waits. The same A/B and the sustained-write no-wait margin are also shown on the C3D bench host (plan scope edit approved by the coordinator under delegated authority). Under Amendment 2 the A/B adds a perf-surface outbox variant on the C3D bench host at 1 and 32 clients, recording outbox transitions per second, ordered-write p99 latency and waits by trigger, against main and the wp1010 head.'
+  - docs/configuration.md extent_profile text and docs/backup-restore.md extent-creation text for lazy spare preparation, including Amendment 2's on-demand deferral and the typed, non-fencing refusal of a failed fill, and a release-notes entry.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-1010
   - ./scripts/ci-all
   exit_gate: A fresh Standard database's first deploy prepares no spare, sustained writes rotate
-    only onto published spares with the wait counter at 0, a crash during paced preparation
-    recovers every acknowledged command, and the release-profile A/B shows no regression.
+    only onto published spares with the wait counter at 0, an outbox workload never fills a
+    spare under the writer lease, a failed fill refuses one admission without fencing, a crash
+    during paced preparation recovers every acknowledged command, and the release-profile A/B,
+    including the outbox variant, shows no regression.
   standing_design_tests:
     interface_safety: No application, CLI, MCP, SDK or configuration surface changes; no caller can start, skip or hasten a preparation, or make a rotation proceed without a validated, generation-monotonic empty extent.
-    scale: At most one preparation per database, at most one 2 MiB chunk unsynced, pauses bounded by one chunk's duration, a synchronous fill bounded by one extent, and no spare on disk below a quarter of checkpoint progress.
+    scale: At most one preparation per database, at most one 2 MiB chunk unsynced, pauses bounded by one chunk's duration, a synchronous fill bounded by one extent and only on a ceiling-driven or reanchor rotation, no fill on an on-demand rotation's path, and no spare on disk below a quarter of checkpoint progress.
   human_review_triggers: *id001
