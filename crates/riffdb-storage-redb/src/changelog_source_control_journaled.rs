@@ -351,6 +351,12 @@ impl ReplicationSourceControl {
             .shared
             .source_continuation_epoch
             .load(Ordering::Acquire);
+        // `ADR-0413` Amendment 2 decision 4: the drain this admission ran
+        // may have carried hold advances; their commit alone moved the epoch.
+        if let Some(outcomes) = self.shared.hold_advance_offers.rebase_at(epoch) {
+            self.rebase_carried_hold_advance_on(source.clone(), &outcomes, epoch)?;
+            prepared.license.rebase_carried_hold_advance(epoch);
+        }
         let walk = self.online_validation.as_mut().ok_or_else(invariant)?;
         if !walk.qualifies(epoch) {
             return self.journaled_yield(AdmissionYield::ChangedQualification);

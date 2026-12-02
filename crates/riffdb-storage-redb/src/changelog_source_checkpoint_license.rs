@@ -104,6 +104,15 @@ impl CheckpointLicense {
         Ok(true)
     }
 
+    /// A carried follower hold advance that alone moved the epoch to `epoch`
+    /// appends no receipt and changes no checkpoint, so it leaves this
+    /// finite ceiling and resume exact (`ADR-0413` Amendment 2 decision 4).
+    pub(super) fn rebase_carried_hold_advance(&mut self, epoch: u64) {
+        if epoch != u64::MAX && self.qualification.checked_add(1) == Some(epoch) {
+            self.qualification = epoch;
+        }
+    }
+
     /// Only this owner's acknowledged, predecessor-checked cut can move resume.
     pub(super) fn consume(&mut self, resume: Point, qualification: u64) -> bool {
         if qualification == u64::MAX

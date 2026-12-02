@@ -13,25 +13,57 @@ use riffdb_types::{AdministrationSequence, CommitSequence};
 /// of source changes is established from their complete actual mutation set.
 #[derive(Clone, Copy)]
 pub(crate) struct SourceContinuationFootprint {
+    /// Every other mutation keeps the epoch.
     append_only: bool,
+    /// The commit carries a follower hold advance (`ADR-0413` Amendment 2).
+    hold_advance: bool,
 }
 
 impl SourceContinuationFootprint {
     pub(crate) const fn unknown() -> Self {
-        Self { append_only: false }
+        Self {
+            append_only: false,
+            hold_advance: false,
+        }
     }
 
     /// A fresh, exclusively owned transaction with no earlier raw writes.
     pub(crate) const fn fresh() -> Self {
-        Self { append_only: true }
+        Self {
+            append_only: true,
+            hold_advance: false,
+        }
+    }
+
+    /// Carried follower hold advances (`ADR-0413` Amendment 2 decision 4).
+    /// A hold write is `RetainedHistory`, so the commit moves the epoch once;
+    /// only when the commit's other mutations alone would have kept it may
+    /// the source-control owner rebase across that move.
+    pub(crate) const fn carried_hold_advance() -> Self {
+        Self {
+            append_only: true,
+            hold_advance: true,
+        }
     }
 
     pub(crate) fn combine(&mut self, other: Self) {
         self.append_only &= other.append_only;
+        self.hold_advance |= other.hold_advance;
     }
 
+    /// Whether the commit keeps the epoch: a carried hold advance never does.
     pub(crate) const fn is_append_only(self) -> bool {
-        self.append_only
+        self.append_only && !self.hold_advance
+    }
+
+    /// Whether the commit carries a hold advance.
+    pub(crate) const fn carries_hold_advance(self) -> bool {
+        self.hold_advance
+    }
+
+    /// Whether the carried hold advance is the commit's only epoch move.
+    pub(crate) const fn rebasable_hold_advance(self) -> bool {
+        self.append_only && self.hold_advance
     }
 
     pub(crate) fn captured(
@@ -39,6 +71,7 @@ impl SourceContinuationFootprint {
         mutations: &[AuthoritativeMutationV3],
     ) -> Self {
         Self {
+            hold_advance: false,
             append_only: mutations.iter().all(|mutation| {
                 unchanged_source_or_append(
                     mutation.namespace(),
@@ -58,6 +91,7 @@ impl SourceContinuationFootprint {
         mutations: &[CompositeMutationV1],
     ) -> Self {
         Self {
+            hold_advance: false,
             append_only: mutations.iter().all(|mutation| {
                 match mutation.table() {
                     T::Meta => {

@@ -495,3 +495,171 @@ fn an_offer_under_the_lineage_before_an_epoch_step_is_carried() {
     barrier_drain(&ports);
     assert_eq!(persisted(&ports).1, later.tail());
 }
+
+const SECOND: [u8; 16] = [0x5e; 16];
+
+fn second() -> HoldId {
+    HoldId::new(SECOND).unwrap()
+}
+
+/// Attaches a second follower hold at `at`.
+fn attach_second(ports: &RedbOperationalPorts, at: History) {
+    let bootstrap = Hold::new(second(), Kind::Bootstrap, at.lineage(), at.tail());
+    let mut control = ports.replication_source_control();
+    control.register(bootstrap).unwrap();
+    control.attach_bootstrap(bootstrap).unwrap();
+}
+
+/// Offers both followers' advance to `point` and ages both slots.
+fn offer_both(ports: &RedbOperationalPorts, point: riffdb_storage_api::ChangelogHistoryPointV3) {
+    let history = published(ports);
+    let offers = ports.replication_hold_advance_offers_v3().unwrap();
+    for hold in [id(), second()] {
+        assert!(
+            offers
+                .offer(hold, history.lineage(), point, || Some(None))
+                .unwrap()
+        );
+    }
+    let mut slots = ports.shared.hold_advance_offers.slots().unwrap();
+    for slot in slots.values_mut() {
+        slot.last = slot
+            .last
+            .and_then(|last| last.checked_sub(HOLD_ADVANCE_INTERVAL));
+    }
+}
+
+/// Runs `turns` of the source owner's online reclamation and sums its
+/// validation retirements on a moved epoch and its `ChangedQualification`
+/// admission yields.
+fn owner_turns(control: &mut ReplicationSourceControl, turns: usize) -> (u64, u64) {
+    let mut sum = (0, 0);
+    for _ in 0..turns {
+        control.reclaim_history_online().unwrap();
+        sum.0 += control.validation_phases()[2];
+        // `AdmissionYield::ChangedQualification`'s index.
+        sum.1 += control.admission_yields()[3];
+    }
+    sum
+}
+
+// ADR-0413 Amendment 2 decision 4: under steady writes with two attached
+// followers, every carrying commit persists both advances, and the source
+// owner rebases its validation across each one, so no carried advance
+// retires it or yields its admission. The counts are printed for the
+// package's before and after measurement.
+#[test]
+// req: REP-006
+fn carried_advances_under_steady_writes_with_two_followers_retire_no_validation() {
+    let (_scope, mut ports, at) = attached();
+    attach_second(&ports, at);
+    let mut control = ports.replication_source_control();
+    let _ = owner_turns(&mut control, 8);
+    let rounds = 24_u64;
+    let (mut invalidations, mut yields) = (0, 0);
+    let before = ports.shared.hold_advance_offers.counts();
+    for round in 0..rounds {
+        let acknowledged = journal(&mut ports, round * 2, 2);
+        offer_both(&ports, acknowledged.tail());
+        if round % 2 == 0 {
+            barrier_drain(&ports);
+        } else {
+            background_checkpoint(&ports);
+        }
+        let (retired, yielded) = owner_turns(&mut control, 4);
+        invalidations += retired;
+        yields += yielded;
+    }
+    let (carried, advances) = ports.shared.hold_advance_offers.counts();
+    eprintln!(
+        "carried-hold-advance-qualification carried={} advances={} invalidations={invalidations} changed_qualification_yields={yields}",
+        carried - before.0,
+        advances - before.1
+    );
+    assert_eq!(carried - before.0, rounds, "each round carries");
+    assert_eq!(advances - before.1, rounds * 2, "both followers advance");
+    assert_eq!(invalidations, 0, "a carried advance retired the validation");
+    assert_eq!(yields, 0, "a carried advance yielded the admission");
+}
+
+/// Steps the source owner until its validation is complete and bound to
+/// the current epoch.
+fn validated(control: &mut ReplicationSourceControl, ports: &RedbOperationalPorts) {
+    for _ in 0..16 {
+        if control
+            .online_validation
+            .as_ref()
+            .is_some_and(|walk| walk.is_complete() && walk.qualifies(epoch(ports)))
+        {
+            return;
+        }
+        control.reclaim_history_online().unwrap();
+    }
+    panic!("the owner's validation completes");
+}
+
+/// The drained frames' own footprint is not an append, as when a drained
+/// frame writes another `RetainedHistory` row. For a direct write, the
+/// drain's footprint is combined with the write's own before its commit.
+fn with_another_drained_write(ports: &RedbOperationalPorts, carry: fn(&RedbOperationalPorts)) {
+    ports
+        .shared
+        .hold_advance_offers
+        .other_retained_write_for_test
+        .store(true, Ordering::Release);
+    carry(ports);
+}
+
+// ADR-0413 Amendment 2 decisions 4 and 10: at each carrying site, the
+// carried advance moves the epoch once, and the source owner rebases its
+// completed validation across it; another `RetainedHistory` write in the
+// same commit revokes it. The final clean close also writes its lifecycle
+// row and receipt, so its commit always revokes, and no owner outlives it.
+#[test]
+// req: REP-006
+fn the_owner_rebases_across_each_carried_advance_unless_another_write_moved_the_epoch() {
+    type Carry = fn(&RedbOperationalPorts);
+    let sites: [(&str, Carry, Carry); 3] = [
+        ("barrier drain", barrier_drain, |ports| {
+            with_another_drained_write(ports, barrier_drain)
+        }),
+        ("background checkpoint", background_checkpoint, |ports| {
+            with_another_drained_write(ports, background_checkpoint)
+        }),
+        ("direct write drain", direct_write, |ports| {
+            with_another_drained_write(ports, direct_write)
+        }),
+    ];
+    for (site, carry, carry_with_other) in sites {
+        for other in [false, true] {
+            let (_scope, mut ports, _) = attached();
+            let mut control = ports.replication_source_control();
+            let acknowledged = journal(&mut ports, 0, 3);
+            validated(&mut control, &ports);
+            let bound = epoch(&ports);
+            assert!(offer(&ports, acknowledged.tail()), "{site}");
+            if other {
+                carry_with_other(&ports);
+            } else {
+                carry(&ports);
+            }
+            assert_eq!(persisted(&ports).1, acknowledged.tail(), "{site} carried");
+            assert_eq!(epoch(&ports), bound + 1, "{site}: the epoch moves once");
+            // The owner's next off-gate proof turn: it rebases or revokes,
+            // and takes no writer turn of its own.
+            let retired = control.advance_source_proof_off_gate().unwrap()[2];
+            assert_eq!(epoch(&ports), bound + 1, "{site}");
+            let kept = control
+                .online_validation
+                .as_ref()
+                .is_some_and(|walk| walk.is_complete() && walk.qualifies(bound + 1));
+            if other {
+                assert_eq!(retired, 1, "{site}: another write revokes");
+                assert!(!kept, "{site}: another write revokes");
+            } else {
+                assert_eq!(retired, 0, "{site}: the owner rebases");
+                assert!(kept, "{site}: the rebased validation stays complete");
+            }
+        }
+    }
+}

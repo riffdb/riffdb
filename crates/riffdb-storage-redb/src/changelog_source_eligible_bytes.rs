@@ -227,6 +227,12 @@ impl Observer {
         Ok(())
     }
 
+    pub(super) fn rebase_carried_hold_advance(&mut self, epoch: u64) {
+        if let Some(probe) = self.continued.as_mut() {
+            probe.rebase_carried_hold_advance(epoch);
+        }
+    }
+
     pub(super) fn clear_capture_cooldown(&mut self) {
         self.next_capture = None;
     }

@@ -393,6 +393,33 @@ impl ReadOnlyAccounting {
     }
 }
 
+impl ReadOnlyAccounting {
+    /// A carried follower hold advance that alone moved the epoch to `epoch`
+    /// leaves checkpoint coverage exact and changes no registration or
+    /// release audit row; a completed hold walk rechecks current hold points
+    /// at its next capture (`ADR-0413` Amendment 2 decision 4).
+    pub(super) fn rebase_carried_hold_advance(&mut self, epoch: u64) {
+        let Some(prior) = epoch.checked_sub(1) else {
+            return;
+        };
+        if epoch == u64::MAX || self.qualification != Some(prior) {
+            return;
+        }
+        if let Some(coverage) = self.coverage.as_mut()
+            && coverage.qualification == prior
+        {
+            coverage.qualification = epoch;
+        }
+        if let Some(walk) = self.holds.as_mut()
+            && !walk.rebase_carried_hold_advance(prior, epoch)
+        {
+            self.holds = None;
+        }
+        self.qualification = Some(epoch);
+        self.captured = None;
+    }
+}
+
 fn startup_pre_activation_tail(
     native: &ValidationSource,
     checkpoint: Observation,

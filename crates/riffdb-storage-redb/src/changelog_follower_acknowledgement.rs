@@ -50,6 +50,7 @@ impl ReplicationSourceControl {
         if self.shared.write_fenced.load(Ordering::Acquire) || self.shared.is_follower_mode() {
             return Err(storage_error(StorageErrorKind::Unavailable).into());
         }
+        self.rebase_carried_hold_advance()?;
         let epoch = self
             .shared
             .source_continuation_epoch

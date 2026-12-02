@@ -316,9 +316,7 @@ impl SharedRedb {
         } else {
             crate::store::CarriedHoldAdvances::none()
         };
-        if carried.wrote() {
-            footprint.combine(crate::source_continuation::SourceContinuationFootprint::unknown());
-        }
+        footprint.combine(self.carried_hold_footprint(&carried));
         if let Some(max_seq) = batch.last_sequence
             && let Err(error) = crate::derived::checkpoint::flush_shared_to_primary_write(
                 self,

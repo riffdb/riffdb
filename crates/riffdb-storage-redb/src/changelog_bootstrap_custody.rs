@@ -117,6 +117,7 @@ impl ReplicationSourceControl {
         if let Some(walk) = self.online_validation.as_mut() {
             walk.clear_step_rows();
         }
+        self.rebase_carried_hold_advance()?;
         let epoch = self
             .shared
             .source_continuation_epoch

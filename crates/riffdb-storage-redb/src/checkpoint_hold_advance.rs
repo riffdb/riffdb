@@ -53,10 +53,24 @@ pub(crate) struct HoldAdvanceOutcome {
     pub(crate) after: Vec<u8>,
 }
 
+/// What the source-control owner may rebase across (Amendment 2 decision 4):
+/// the advances the current write transaction staged, then the epoch its
+/// commit moved to with them, when nothing else in the commit moved it.
+#[derive(Default)]
+struct Rebase {
+    staged: Option<std::sync::Arc<[HoldAdvanceOutcome]>>,
+    moved: Option<(u64, std::sync::Arc<[HoldAdvanceOutcome]>)>,
+}
+
 /// The offer slots, one per hold, at most the source's hold limit.
 #[derive(Default)]
 pub(crate) struct HoldAdvanceOffers {
     slots: Mutex<std::collections::BTreeMap<HoldId, Slot>>,
+    rebase: Mutex<Rebase>,
+    /// Makes the next carrying commit also write another `RetainedHistory`
+    /// row, as a drained frame that is not an append would.
+    #[cfg(test)]
+    pub(crate) other_retained_write_for_test: std::sync::atomic::AtomicBool,
     /// Carrying commits that persisted at least one advance, for tests.
     carried: AtomicU64,
     /// Persisted advances, for tests.
@@ -174,6 +188,39 @@ impl HoldAdvanceOffers {
             staged: Vec::new(),
             stale: Vec::new(),
         }
+    }
+
+    /// Moves the qualification epoch once for a commit carrying the staged
+    /// advances. When `rebasable`, nothing else in the commit moved the
+    /// epoch, so the advances are recorded against the epoch moved to. The
+    /// move and the record are made under one lock, so an owner that read
+    /// the moved epoch and then reads the record sees it. Any later move,
+    /// including the one a failed commit makes, leaves the record stale.
+    pub(crate) fn move_epoch(&self, epoch: &AtomicU64, rebasable: bool) {
+        let mut rebase = self
+            .rebase
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let staged = rebase.staged.take();
+        let moved = epoch
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                current.checked_add(1)
+            })
+            .ok()
+            .and_then(|previous| previous.checked_add(1));
+        rebase.moved = moved
+            .filter(|moved| rebasable && *moved != u64::MAX)
+            .zip(staged);
+    }
+
+    /// The advances whose carrying commit alone moved the epoch to `epoch`.
+    pub(crate) fn rebase_at(&self, epoch: u64) -> Option<std::sync::Arc<[HoldAdvanceOutcome]>> {
+        let rebase = self.rebase.lock().ok()?;
+        rebase
+            .moved
+            .as_ref()
+            .filter(|(moved, _)| *moved == epoch)
+            .map(|(_, outcomes)| std::sync::Arc::clone(outcomes))
     }
 
     /// Carrying commits that persisted an advance, and persisted advances.
@@ -364,7 +411,40 @@ impl SharedRedb {
     ) -> Result<CarriedHoldAdvances, StorageError> {
         let mut carried = self.hold_advance_offers.take_due(std::time::Instant::now());
         carried.stage(self, transaction)?;
+        // One write transaction exists at a time, so the staged advances are
+        // this transaction's until its commit moves the epoch.
+        self.hold_advance_offers
+            .rebase
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .staged = carried
+            .wrote()
+            .then(|| std::sync::Arc::from(carried.staged.as_slice()));
         Ok(carried)
+    }
+
+    /// The footprint a carrying transaction adds for the advances it staged:
+    /// one epoch move, which the owner may rebase across when the commit's
+    /// other mutations alone would have kept the epoch (decision 4).
+    pub(crate) fn carried_hold_footprint(
+        &self,
+        carried: &CarriedHoldAdvances,
+    ) -> crate::source_continuation::SourceContinuationFootprint {
+        use crate::source_continuation::SourceContinuationFootprint as Footprint;
+        if !carried.wrote() {
+            return Footprint::fresh();
+        }
+        #[cfg(test)]
+        if self
+            .hold_advance_offers
+            .other_retained_write_for_test
+            .swap(false, Ordering::AcqRel)
+        {
+            let mut footprint = Footprint::carried_hold_advance();
+            footprint.combine(Footprint::unknown());
+            return footprint;
+        }
+        Footprint::carried_hold_advance()
     }
 }
 

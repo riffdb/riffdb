@@ -124,7 +124,9 @@ pub(crate) mod changelog_lifecycle;
 pub(crate) mod changelog_source_control;
 pub use changelog_source_control::RedbHoldAdvanceOffers;
 pub(crate) use changelog_source_control::epoch_step::{ReclaimedEpoch, RetainedEpochSteps};
-pub(crate) use changelog_source_control::hold_advance::{CarriedHoldAdvances, HoldAdvanceOffers};
+pub(crate) use changelog_source_control::hold_advance::{
+    CarriedHoldAdvances, HoldAdvanceOffers, HoldAdvanceOutcome,
+};
 pub(crate) use changelog_source_control::{AcknowledgementPublication, ReplicationSourceControl};
 pub(crate) use changelog_source_control::{
     ControlWrite, PendingPrefixRefresh, PrefixRefreshPublication,
@@ -3876,9 +3878,7 @@ impl RedbOperationalPorts {
             CarriedHoldAdvances::none()
         };
         let mut footprint = footprint;
-        if carried_holds.wrote() {
-            footprint.combine(crate::source_continuation::SourceContinuationFootprint::unknown());
-        }
+        footprint.combine(self.shared.carried_hold_footprint(&carried_holds));
         drop(apply_span);
         if let Some(timing) = timing {
             timing.drain_us = elapsed_us(gate_acquired, std::time::Instant::now());
@@ -5468,9 +5468,7 @@ impl SharedRedb {
                 return Err(error);
             }
         };
-        if carried.wrote() {
-            footprint.combine(crate::source_continuation::SourceContinuationFootprint::unknown());
-        }
+        footprint.combine(self.carried_hold_footprint(&carried));
         if let Some(max_seq) = runtime.last_sequence
             && let Err(error) = crate::derived::checkpoint::flush_shared_to_primary_write(
                 self,

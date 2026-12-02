@@ -212,6 +212,23 @@ impl AccountingHolds {
         self.rebind_owned(before, after, predecessor, qualification)
     }
 
+    /// A completed walk that holds no pin rebinds across a carried follower
+    /// hold advance: it appends no receipt and changes no registration or
+    /// release audit row, and current hold points are rechecked at the next
+    /// real capture, as after this owner's own acknowledgement.
+    pub(super) fn rebase_carried_hold_advance(&mut self, prior: u64, epoch: u64) -> bool {
+        if !self.complete
+            || self.source.is_some()
+            || self.qualification != prior
+            || prior.checked_add(1) != Some(epoch)
+            || epoch == u64::MAX
+        {
+            return false;
+        }
+        self.qualification = epoch;
+        true
+    }
+
     // The public-to-parent entry points above require the actual sealed native
     // transition. This helper cannot be called with a caller-authored point.
     // Recheck current hold points at the next real capture, outside writer/rest

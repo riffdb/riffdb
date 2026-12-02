@@ -400,6 +400,52 @@ impl RetainedHistoryValidation {
         Ok(())
     }
 
+    /// Rebases a completed certificate across a carried follower hold advance
+    /// (`ADR-0413` Amendment 2 decision 4). The caller supplies the advances
+    /// whose carrying commit alone moved the epoch to `epoch`, one past this
+    /// walk's bound epoch, so the hold set differs from the walk's evidence
+    /// only by them. On `root`, each advanced hold must hold exactly its
+    /// outcome's bytes and every hold must validate against its receipt;
+    /// ordinary continuation then validates the appended receipts. False
+    /// leaves the walk unqualified, so its caller revokes it.
+    pub(crate) fn rebase_carried_hold_advance(
+        &mut self,
+        root: ValidationSource,
+        outcomes: &[crate::store::HoldAdvanceOutcome],
+        epoch: u64,
+    ) -> Result<bool, StorageError> {
+        if !self.is_complete()
+            || epoch == u64::MAX
+            || !epoch
+                .checked_sub(1)
+                .is_some_and(|prior| self.qualifies(prior))
+            || outcomes.is_empty()
+        {
+            return Ok(false);
+        }
+        let history = root.history()?.ok_or_else(corrupt)?;
+        {
+            let holds = root.open_table(SOURCE_HOLDS).map_err(table_error)?;
+            for outcome in outcomes {
+                let key = riffdb_storage_api::ReplicationSourceHoldV1::storage_key_for(
+                    outcome.hold,
+                    riffdb_storage_api::ReplicationSourceHoldKindV1::FollowerAcknowledgement,
+                );
+                let row = holds.get(key.as_slice()).map_err(precommit_storage_error)?;
+                if row.as_ref().map(|row| row.value()) != Some(outcome.after.as_slice()) {
+                    return Ok(false);
+                }
+            }
+            crate::changelog_v3_roots::validate_source_holds(&holds, history, &root)?;
+        }
+        self.qualification = Some(epoch);
+        if self.continue_source(root, epoch)? {
+            return Ok(true);
+        }
+        self.qualification = Some(epoch - 1);
+        Ok(false)
+    }
+
     pub(crate) fn advance(&mut self, limit: EvidencePageLimit) -> Result<bool, StorageError> {
         let rows = usize::try_from(limit.get())
             .map_err(|_| corrupt())?

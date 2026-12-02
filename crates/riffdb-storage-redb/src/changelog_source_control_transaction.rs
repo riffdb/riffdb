@@ -205,6 +205,19 @@ impl Barrier {
         let epoch = shared.source_continuation_epoch.load(Ordering::Acquire);
         walk.release_completed_pin();
         let root = shared.capture_checkpoint_root()?;
+        // `ADR-0413` Amendment 2 decision 4: the drain above may have carried
+        // hold advances whose commit alone moved the epoch. The owner's other
+        // evidence is rebased by its next turn.
+        if walk.is_complete()
+            && !walk.qualifies(epoch)
+            && let Some(outcomes) = shared.hold_advance_offers.rebase_at(epoch)
+        {
+            walk.rebase_carried_hold_advance(
+                crate::source_validation_pin::ValidationSource::Checkpoint(root.clone()),
+                &outcomes,
+                epoch,
+            )?;
+        }
         if walk.is_complete() && !walk.continue_on((root).clone(), epoch)? {
             #[cfg(feature = "test-fixtures")]
             qualification_evidence::mark(if walk.qualifies(epoch) {

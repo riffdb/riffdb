@@ -283,6 +283,20 @@ impl RedbOperationalPorts {
             .then(|| RedbHoldAdvanceOffers(Arc::clone(&self.shared)))
     }
 
+    /// Starts one background checkpoint of the published journal suffix now,
+    /// through the real asynchronous materializer, and returns without
+    /// waiting for it, so a test can hold it at its checkpoint schedule's
+    /// points (`ADR-0413` Amendment 2 decision 10).
+    #[cfg(feature = "test-fixtures")]
+    #[doc(hidden)]
+    pub fn start_background_checkpoint_for_test(&self) -> Result<(), StorageError> {
+        let gate = self.shared.mutation_gate.acquire()?;
+        self.shared.publish_pending_journal_prefix()?;
+        self.shared.start_async_checkpoint_for_direct_write()?;
+        drop(gate);
+        Ok(())
+    }
+
     #[doc(hidden)]
     pub fn is_replication_follower_already_acknowledged_v3(
         &self,
@@ -536,6 +550,7 @@ impl ReplicationSourceControl {
     /// Capture only; existing pages are advanced separately with cancellation
     /// between bounded pages. This acquires no writer and never charges rest.
     pub(crate) fn tick_source_accounting(&mut self) -> Result<(), StorageError> {
+        self.rebase_carried_hold_advance()?;
         let epoch = self
             .shared
             .source_continuation_epoch
@@ -713,6 +728,7 @@ impl ReplicationSourceControl {
     /// and gate-held time; the caller applies the existing maintenance pacing.
     pub(crate) fn reclaim_history_online(&mut self) -> Result<(u64, u64), StorageError> {
         self.source_pacing_excluded_wait_us = 0;
+        self.rebase_carried_hold_advance()?;
         self.eligible_bytes.check_qualification(
             self.shared
                 .source_continuation_epoch
@@ -891,6 +907,7 @@ impl ReplicationSourceControl {
     /// It cannot advance source proof, capture a pin, request a writer turn or
     /// change the source owner's preparation/rest deadline.
     pub(crate) fn advance_source_byte_observation_off_gate(&mut self) -> Result<(), StorageError> {
+        self.rebase_carried_hold_advance()?;
         let epoch = self
             .shared
             .source_continuation_epoch
@@ -933,6 +950,7 @@ impl ReplicationSourceControl {
         &mut self,
         continue_completed: bool,
     ) -> Result<[u64; 3], StorageError> {
+        self.rebase_carried_hold_advance()?;
         let epoch = self
             .shared
             .source_continuation_epoch
@@ -987,6 +1005,79 @@ impl ReplicationSourceControl {
         let [initial, continued] = walk.step_rows();
         walk.release_completed_pin();
         Ok([initial, continued, 0])
+    }
+
+    /// `ADR-0413` Amendment 2 decision 4: when a carrying commit's hold
+    /// advances were the sole move since this owner's evidence was bound,
+    /// and its other mutations alone would have kept the epoch, rebases the
+    /// validation, license, eligible-bytes and accounting evidence across
+    /// it. Otherwise nothing changes here, and the ordinary qualification
+    /// checks revoke the evidence.
+    pub(crate) fn rebase_carried_hold_advance(&mut self) -> Result<(), StorageError> {
+        let epoch = self
+            .shared
+            .source_continuation_epoch
+            .load(Ordering::Acquire);
+        let Some(outcomes) = self.shared.hold_advance_offers.rebase_at(epoch) else {
+            return Ok(());
+        };
+        let due = self.online_validation.as_ref().is_some_and(|walk| {
+            walk.is_complete()
+                && epoch
+                    .checked_sub(1)
+                    .is_some_and(|prior| walk.qualifies(prior))
+        });
+        if due {
+            if let Some(walk) = self.online_validation.as_mut() {
+                walk.release_completed_pin();
+            }
+            let source = match self.shared.capture_source_validation_pin() {
+                Ok(source) => source,
+                Err(error) => {
+                    self.retire_online_validation();
+                    return Err(error);
+                }
+            };
+            self.rebase_carried_hold_advance_on(source, &outcomes, epoch)?;
+        } else {
+            self.rebase_carried_hold_evidence(epoch);
+        }
+        Ok(())
+    }
+
+    /// The rebase on an already captured `source` pin at `epoch`.
+    pub(super) fn rebase_carried_hold_advance_on(
+        &mut self,
+        source: crate::source_validation_pin::ValidationSource,
+        outcomes: &[crate::store::HoldAdvanceOutcome],
+        epoch: u64,
+    ) -> Result<(), StorageError> {
+        if let Some(walk) = self.online_validation.as_mut()
+            && walk.is_complete()
+            && epoch
+                .checked_sub(1)
+                .is_some_and(|prior| walk.qualifies(prior))
+        {
+            match walk.rebase_carried_hold_advance(source, outcomes, epoch) {
+                Ok(true) => {}
+                // The ordinary qualification checks revoke it all.
+                Ok(false) => return Ok(()),
+                Err(error) => {
+                    self.retire_online_validation();
+                    return Err(error);
+                }
+            }
+        }
+        self.rebase_carried_hold_evidence(epoch);
+        Ok(())
+    }
+
+    fn rebase_carried_hold_evidence(&mut self, epoch: u64) {
+        if let Some(license) = self.online_license.as_mut() {
+            license.rebase_carried_hold_advance(epoch);
+        }
+        self.eligible_bytes.rebase_carried_hold_advance(epoch);
+        self.accounting.rebase_carried_hold_advance(epoch);
     }
 
     pub(crate) fn retire_online_validation(&mut self) {

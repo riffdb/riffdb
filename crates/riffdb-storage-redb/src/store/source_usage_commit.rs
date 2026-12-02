@@ -150,7 +150,14 @@ impl SharedRedb {
         }
         // This binding preserves every owned guard/borrow through all exits.
         let _source_commit_custody = custody;
-        if !footprint.is_append_only() {
+        if footprint.carries_hold_advance() {
+            // `ADR-0413` Amendment 2 decision 4: one move, recorded for the
+            // owner's rebase only when nothing else in the commit moved it.
+            self.hold_advance_offers.move_epoch(
+                &self.source_continuation_epoch,
+                footprint.rebasable_hold_advance(),
+            );
+        } else if !footprint.is_append_only() {
             self.invalidate_source_continuation();
         }
         if self.durable_commit_epoch.load(Ordering::Acquire) == u64::MAX {
