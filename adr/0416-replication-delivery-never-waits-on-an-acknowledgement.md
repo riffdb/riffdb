@@ -23,7 +23,7 @@ review_triggers:
   - A frame is withheld from a stream, or a stream is not returned to its follower, while an acknowledgement of that stream's hold is prepared, rested or recorded.
   - An established stream ends on a request deadline, or a follower ends a stream that is delivering frames on a timer of its own other than the lifetime limit.
   - An open's acknowledgement is recorded, or its report counted, before ADR-0296 validation completes, or a hold row commits after the cutover freeze reads P.
-  - Under Amendment 1, a completed validation is kept across a write to a `RetainedHistory` namespace or an `unknown()` footprint other than its own owner's rebased acknowledgement or reclamation; a namespace is classified by a wildcard or default, or is `Independent` while source validation reads it; or a caught-up follower's acknowledgement turn takes more than one bounded preparation page and one writer turn while reclamation runs.
+  - Under Amendment 1, a completed validation is kept across a write to a `RetainedHistory` namespace or an `unknown()` footprint other than its own owner's rebased acknowledgement or reclamation; a namespace is classified by a wildcard or default, or is `Independent` while source validation reads it and some continuation does not re-read and re-validate it from the successor root (Amendment 2); or a caught-up follower's acknowledgement turn takes more than one bounded preparation page and one writer turn while reclamation runs.
 ---
 # ADR-0416: Replication Delivery Never Waits On An Acknowledgement
 
@@ -271,6 +271,60 @@ reclamation behind it, would stop advancing.
    acknowledgement recorded within 1 s. The endurance campaign records zero
    `ChangedQualification` yields whose window holds only `Independent` writes,
    with its cause counts, in the closure.
+
+### Amendment 2: a namespace that every continuation re-validates may be Independent (proposed)
+
+Amendment 1 decision 1 states the rule as "`RetainedHistory` when source
+validation reads it", and its review trigger fires on a namespace that is
+`Independent` while source validation reads it. The same decision names the V3
+projection-source namespaces `Independent`, and decision 2 keeps the
+next-sequence allocators `Independent`. Source validation reads three of them.
+`validate_roots` (`changelog_v3_roots.rs:891`) calls
+`validate_source_allocator`, which reads `ProjectionSourceAllocator` and
+refuses a value whose catalog or history incarnation does not match. It also
+reads `NextApplicationSequence` and `NextAdministrationSequence` and checks
+them against the history tail's frontier (`:892-901`). The rule and the list
+conflict. The maintainer decided on 2026-12-02 to keep
+`ProjectionSourceAllocator` `Independent`.
+
+Every continuation reads these rows again. `continue_source`
+(`changelog_v3_retained_validation.rs:246`) reuses a walk without reading
+only when the root's publication is the walk's own. Any commit changes the
+publication. On any other root it calls `root.history()`, which runs
+`read_checkpoint_roots` and `validate_roots` on that root, so
+`validate_source_allocator` and the frontier check run again. A corrupt or
+forged value fails there with `CorruptData` before the walk is reused, and the
+commit path's `read_checkpoint_roots_for_write` checks the same roots again.
+The walk never relies on a value it read earlier, so moving the epoch for
+these writes would revoke nothing that continuation does not already check.
+
+1. **The rule.** Amendment 1 decision 1's rule becomes: a namespace is
+   `RetainedHistory` when source validation reads it and continuation relies
+   on the walk's earlier read, or when it fixes the lineage, catalog, registry
+   or format under which history is read. A namespace that source validation
+   reads may be `Independent` only if every continuation re-reads and
+   re-validates it from the successor root, through
+   `continue_source` → `root.history()` → `read_checkpoint_roots` →
+   `validate_roots` (for the allocator, `validate_source_allocator`), so a
+   stale value is never trusted. `ProjectionSourceAllocator`,
+   `NextApplicationSequence` and `NextAdministrationSequence` are the only
+   namespaces `Independent` under this clause. The lists in Amendment 1
+   decisions 1 and 2 are unchanged.
+2. **The review trigger.** Amendment 1's clause "or is `Independent` while
+   source validation reads it" becomes "or is `Independent` while source
+   validation reads it and some continuation does not re-read and re-validate
+   it from the successor root".
+3. **Proof.** WP-1008 adds a storage test,
+   `a_changed_source_allocator_is_revalidated_by_every_continuation`
+   (`changelog_source_continuation_tests.rs`). A walk completes and is bound
+   to the epoch. Then a canonical allocator change keeps the epoch, and the
+   next continuation re-reads the allocator, accepts the change and reuses the
+   walk. An allocator with a foreign history incarnation, an undecodable one
+   and a missing one each fail that continuation closed with `CorruptData`,
+   and the walk is not reused.
+4. **Unchanged.** SPEC, the classification code and the epoch's other causes
+   are unchanged. This amends only the wording of Amendment 1's rule and its
+   review trigger.
 
 ## Options considered
 
