@@ -44163,10 +44163,46 @@ work_packages:
   - crates/riffdb-server/src/cutover_quorum_tests.rs
   - crates/riffdb-server/src/maintenance_adapter.rs
   - crates/riffdb-server/src/maintenance_migration.rs
+  - crates/riffdb-server/src/cutover_hold_gate.rs
+  - crates/riffdb-server/src/lib.rs
+  - crates/riffdb-server/tests/cutover_hold_gate_cancellation.rs
+  - crates/riffdb-server/tests/fixtures/online_cutover_daemon.rs
+  - crates/riffdb-storage-api/src/online_migration.rs
   - crates/riffdb-storage-redb/src/online_migration.rs
   - tests/storage_recovery/online_migration_cutover_matrix.rs
   - tests/storage_recovery/online_cutover_hold_deadline.rs
+  - tests/storage_recovery/online_cutover_quorum_proposal.rs
+  - tests/service/multi_version_coexistence.rs
+  - tests/service/support/saga_step_barrier.rs
+  - crates/riffdb-service/src/saga_test_probe.rs
+  - crates/riffdb-service/src/saga_operations.rs
+  - crates/riffdb-server/src/http_ingress.rs
+  - crates/riffdb-server/src/hosted_mcp.rs
+  - crates/riffdb-server/src/lifecycle_service.rs
+  - crates/riffdb-server/src/process_graph.rs
+  - crates/riffdb-server/src/follower_service.rs
+  - crates/riffdb-api-grpc/src/server.rs
+  - crates/riffdb-api-mcp/src/rate_limit.rs
+  - crates/riffdb-storage-redb/src/shared_ports.rs
+  - crates/riffdb-storage-api/tests/cutover_proposal_encodings.rs
+  - fixtures/proto/public-validation-v1.rs.in
+  - crates/riffdb-proto/fixtures/public-validation-v1.rs.in
+  - fixtures/compatibility/operation-adapters-v1/riffdb-cli/app.rs.in
+  - .config/nextest.toml
   - docs/contracts/MIGRATIONS.md
+  - docs/getting-started/DATABASE-WORKFLOW.md
+  - crates/riffdb-auth/src/authenticator.rs
+  - crates/riffdb-api-grpc/src/authentication.rs
+  - crates/riffdb-api-mcp/src/hosted_http.rs
+  - crates/riffdb-api-mcp/src/lib.rs
+  - crates/riffdb-api-mcp/src/generated/service_backend.rs
+  - fixtures/compatibility/operation-adapters-v1/riffdb-api-mcp/service_backend.rs.in
+  - fixtures/compatibility/public-adapter-freeze-v1.tsv
+  - crates/riffdb-server/src/connection_auth.rs
+  - tests/grpc/grpc_end_to_end.rs
+  - tests/grpc/stream_event_consumer_cutover.rs
+  - tests/replication_follower/support.rs
+  - release/RELEASE_NOTES.md
   deliverables:
   - "Item 1: one deadline D per attempt from the gate's proposal mode, applied to the drain, final replay, compose and quorum wait under every acknowledgement mode; CUTOVER_CONVERGENCE_BUDGET and MAX_DEFERRED_CUTOVER_ATTEMPTS removed."
   - "Item 2: the catch-up worker hands its open source stage to the cutover; pause and abort in between close it."
