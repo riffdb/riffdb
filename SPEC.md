@@ -1847,7 +1847,12 @@ amend Stage B so the asynchronous tier precedes and does not require consensus.
   its bootstrap hold, and MUST count toward no release, barrier, cutover or
   catch-up check until it attaches again; a registration that acknowledged a
   point past the anchor MUST NOT be bootstrapped again, and its bootstrap MUST
-  be refused as `bootstrap_not_permitted`.
+  be refused as `bootstrap_not_permitted`. A bootstrap request MUST be admitted only
+  for a lineage of the source's database and catalog that continues into its
+  current lineage or into the predecessor its current incarnation's
+  inheritance fact names; the artifact MUST be cut on the source's current
+  lineage, and any other request lineage MUST be refused as
+  `FOREIGN_LINEAGE`.
 - `CPC-030`: A node MUST join a control-plane cluster only by starting with the
   join file that `member add` or `cluster status` wrote. `member add` MUST mint
   the joiner's node id and registration hold on the designated primary from
