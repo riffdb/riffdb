@@ -31,6 +31,21 @@ async fn quorum_of_one_with_budget(
     riffdb_client_rust::CallMetadata,
     riffdb_client_rust::CallMetadata,
 ) {
+    let (fixture, admin, application, _) = quorum_of_one_with_token(seed, budget).await;
+    (fixture, admin, application)
+}
+
+/// As [`quorum_of_one_with_budget`], also returning the replication
+/// credential the follower streams with.
+async fn quorum_of_one_with_token(
+    seed: u8,
+    budget: u64,
+) -> (
+    support::Fixture,
+    riffdb_client_rust::CallMetadata,
+    riffdb_client_rust::CallMetadata,
+    String,
+) {
     let fixture = Fixture::new();
     let mut primary = fixture.start("primary", None);
     stop(&mut primary);
@@ -60,7 +75,39 @@ async fn quorum_of_one_with_budget(
         "primary",
         "commit_acknowledgement = \"quorum\"\nquorum_ack_followers = 1\nquorum_ack_timeout_ms = 2000\n",
     );
-    (fixture, admin, application)
+    (fixture, admin, application, replication)
+}
+
+/// The follower registration's recorded degradation point, read from the
+/// closed primary store's registration row.
+fn degraded_at(fixture: &support::Fixture) -> Option<riffdb_storage_api::ChangelogHistoryPointV3> {
+    use redb::ReadableDatabase as _;
+    let database = redb::ReadOnlyDatabase::open(fixture.database("primary")).unwrap();
+    let read = database.begin_read().unwrap();
+    let table = read
+        .open_table(redb::TableDefinition::<&[u8], &[u8]>::new(
+            riffdb_storage_api::AuthoritativeNamespaceV1::ReplicationSourceHolds.table(),
+        ))
+        .unwrap();
+    let key = riffdb_storage_api::ReplicationSourceHoldV1::storage_key_for(
+        riffdb_storage_api::ReplicationSourceHoldIdV1::new(VOTER).unwrap(),
+        riffdb_storage_api::ReplicationSourceHoldKindV1::FollowerAcknowledgement,
+    );
+    let row = table
+        .get(key.as_slice())
+        .unwrap()
+        .expect("the follower registration");
+    match *riffdb_storage_api::decode_replication_source_hold(row.value())
+        .unwrap()
+        .value()
+    {
+        riffdb_storage_api::ReplicationSourceHoldStateV1::Registered(policy) => {
+            policy.degraded_at()
+        }
+        riffdb_storage_api::ReplicationSourceHoldStateV1::Legacy(_) => {
+            panic!("the follower hold is a registration")
+        }
+    }
 }
 
 /// The follower hold's persisted fence and the retained history's oldest
@@ -181,22 +228,32 @@ async fn a_caught_up_follower_is_never_degraded_by_its_lazily_persisted_hold() {
     let mut client = fixture.client("primary").await;
     // Every write above was released, so the follower acknowledged each of
     // them to this process: it is caught up, whatever its persisted hold.
-    let (component, _) = replication_health_and_statistics(&mut client, &admin).await;
-    let counters = component.replication.expect("replication counters");
-    assert_eq!(
-        counters.application_lag_sequences,
-        Some(0),
-        "the follower acknowledged every released write: {component:?}"
-    );
-    // The health read's own audit can leave the follower a few
-    // administration sequences behind; with none, health is healthy.
-    if counters.administration_lag_sequences == Some(0) {
+    // A health read's own audit can leave the follower a few administration
+    // sequences behind until it acknowledges them, so health is read until
+    // one observation finds it fully caught up; that one must be healthy.
+    let component = loop {
+        let (component, _) = replication_health_and_statistics(&mut client, &admin).await;
+        let counters = component.replication.expect("replication counters");
         assert_eq!(
-            component.status,
-            v1::HealthComponentStatus::Healthy as i32,
-            "a caught-up follower is not degraded by its persisted hold: {component:?}"
+            counters.application_lag_sequences,
+            Some(0),
+            "the follower acknowledged every released write: {component:?}"
         );
-    }
+        if counters.administration_lag_sequences == Some(0) {
+            break component;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the follower never acknowledged the health reads' audits: {component:?}"
+        );
+        // The polling period of the observation; it synchronizes nothing.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(
+        component.status,
+        v1::HealthComponentStatus::Healthy as i32,
+        "a caught-up follower is not degraded by its persisted hold: {component:?}"
+    );
     // Under quorum a capability is created only while enough followers are
     // not degraded; a caught-up follower is one, so this is released.
     let token = create_replication_capability_numbered(&mut client, &admin, 0x0e).await;
@@ -251,6 +308,157 @@ async fn registration_maintenance_records_no_degradation_for_a_caught_up_followe
         !attributions.contains(&riffdb_storage_api::ChangelogAttributionV3::ReplicationSourceHold),
         "a caught-up follower is recorded degraded by no maintenance step: {attributions:?}"
     );
+    assert_eq!(
+        degraded_at(&fixture),
+        None,
+        "the registration records no degradation for a caught-up follower"
+    );
+}
+
+/// Amendment 1 decision 5's positive control: health and the registration
+/// maintenance step judge a follower from its in-memory point, so a truly
+/// stuck follower is degraded. The follower attaches and acknowledges, then
+/// stops; a scripted connection of it reopens its stream at its persisted
+/// hold, which counts that point in memory, and then acknowledges nothing
+/// more while the stream stays open, as a follower whose applies paused does.
+/// Writes carry the history past its budget of two sequences: replication
+/// health reports it degraded and lagging by every write, and the
+/// maintenance step records its degradation, whose receipt the stuck stream
+/// is served.
+// req: REP-006
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stuck_follower_past_its_budget_is_degraded_by_health_and_registration_maintenance() {
+    const WRITES: u8 = 4;
+    let (fixture, admin, application, replication) = quorum_of_one_with_token(0x55, 2).await;
+    let deadline = Instant::now() + GROUP_TIMEOUT;
+    let mut primary = fixture.start("primary", None);
+    let mut follower = fixture.start("follower", Some("follower"));
+    await_quorum_acknowledged_write(&fixture, &application, deadline).await;
+    stop(&mut follower);
+    stop(&mut primary);
+    let (hold, history) = persisted_hold(&fixture);
+    assert_eq!(degraded_at(&fixture), None, "a caught-up follower");
+    // Without quorum acknowledgement, writes are released with the follower
+    // stuck.
+    let config = fixture.config("primary");
+    let document = std::fs::read_to_string(&config).unwrap();
+    let (local, _) = document
+        .split_once("\n[server.replication]\n")
+        .expect("the quorum section");
+    std::fs::write(&config, local).unwrap();
+
+    let mut primary = fixture.start("primary", None);
+    let (served, reader) = stuck_follower(&fixture, &replication, history, hold).await;
+    for probe in 0..WRITES {
+        await_quorum_acknowledged_probe(&fixture, &application, 0x60 + probe, deadline).await;
+    }
+    let mut client = fixture.client("primary").await;
+    let (component, _) = replication_health_and_statistics(&mut client, &admin).await;
+    let counters = component.replication.expect("replication counters");
+    assert!(
+        counters
+            .application_lag_sequences
+            .is_some_and(|lag| lag >= u64::from(WRITES)),
+        "the stuck follower lags by every write: {component:?}"
+    );
+    assert_eq!(
+        component.status,
+        v1::HealthComponentStatus::Degraded as i32,
+        "a follower past its budget is degraded: {component:?}"
+    );
+    // The maintenance worker observes once a second; its degradation record
+    // is a hold receipt the stuck stream is served.
+    while !served
+        .lock()
+        .unwrap()
+        .contains(&riffdb_storage_api::ChangelogAttributionV3::ReplicationSourceHold)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the maintenance step never recorded the degradation"
+        );
+        // The polling period of the observation; it synchronizes nothing.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    reader.abort();
+    drop(client);
+    stop(&mut primary);
+    let degraded = degraded_at(&fixture).expect("the registration records its degradation");
+    assert!(
+        hold.sequence() < degraded.sequence(),
+        "degraded at a point past the stuck follower's: {degraded:?} after {hold:?}"
+    );
+}
+
+/// Opens the follower hold's stream as the follower would at `hold`, which
+/// acknowledges `hold`, and never acknowledges again; records the
+/// attribution of every receipt the stream is served.
+async fn stuck_follower(
+    fixture: &support::Fixture,
+    token: &str,
+    history: riffdb_storage_api::ChangelogHistoryStateV3,
+    hold: riffdb_storage_api::ChangelogHistoryPointV3,
+) -> (
+    std::sync::Arc<std::sync::Mutex<Vec<riffdb_storage_api::ChangelogAttributionV3>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    use riffdb_storage_api::ChangelogFrameV3;
+    let frontier = |value: Option<u64>| {
+        Some(v1::FrontierPosition {
+            position: Some(match value {
+                Some(value) => v1::frontier_position::Position::AppliedThrough(value),
+                None => v1::frontier_position::Position::BeforeFirst(v1::Unit {}),
+            }),
+        })
+    };
+    let lineage = history.lineage();
+    let mut request = tonic::Request::new(v1::StreamChangelogRequest {
+        request_id: fresh_request_id(),
+        database_id: lineage.database_id().as_bytes().to_vec(),
+        history_incarnation: lineage.history_incarnation(),
+        leadership_epoch: lineage.leadership_epoch().get(),
+        readable_format: ChangelogFrameV3::IDENTITY.into(),
+        catalog_digest: lineage.catalog_digest().to_vec(),
+        after: Some(v1::ReplicationPosition {
+            transaction_sequence: hold.sequence().get(),
+            history_hash: hold.history_hash().to_vec(),
+            application_frontier: frontier(hold.frontier().application().map(|v| v.get())),
+            administration_frontier: frontier(hold.frontier().administration().map(|v| v.get())),
+        }),
+        maximum_frame_bytes: riffdb_storage_api::MAX_CHANGELOG_FRAME_BYTES as u64,
+        maximum_transitions: riffdb_storage_api::MAX_STAGED_COMMANDS as u64,
+        follower_hold_id: VOTER.to_vec(),
+        replication_protocol: 2,
+        ..Default::default()
+    });
+    let mut credential: tonic::metadata::MetadataValue<_> =
+        format!("Bearer {token}").parse().unwrap();
+    credential.set_sensitive(true);
+    request.metadata_mut().insert("authorization", credential);
+    let mut stream =
+        riffdb_api_grpc::generated::replication_service_client::ReplicationServiceClient::new(
+            fixture.channel("primary").await,
+        )
+        .max_decoding_message_size(riffdb_storage_api::MAX_CHANGELOG_FRAME_BYTES + 1024)
+        .stream_changelog(riffdb_proto::replication_open_only(request))
+        .await
+        .unwrap()
+        .into_inner();
+    let served = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = std::sync::Arc::clone(&served);
+    let reader = tokio::spawn(async move {
+        while let Ok(Some(message)) = stream.message().await {
+            let Some(v1::stream_changelog_response::Item::Frame(bytes)) = message.item else {
+                continue;
+            };
+            let frame = ChangelogFrameV3::decode(&bytes).unwrap();
+            let mut served = recorded.lock().unwrap();
+            for receipt in frame.receipts() {
+                served.push(receipt.attribution());
+            }
+        }
+    });
+    (served, reader)
 }
 
 /// Amendment 1 decisions 1, 2 and 4: after a primary restart the persisted
