@@ -819,9 +819,12 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // hold advances in their own transaction, through
         // `stage_carried_hold_advances`, which reads the history and writes
         // only source-only `ReplicationSourceHolds` rows; it opens no Source
-        // table and the Fresh guard is unchanged.
+        // table and the Fresh guard is unchanged. Renewed again for WP-1009
+        // (Amendment 2 decision 4): those drains add the carried advance's
+        // own footprint, so the owner may rebase across it; no table recipe
+        // changed.
         "store.rs",
-        "3b6a3ec350c107cbb0b4342c27c042cd45424085361c26cb12301adbedff3679",
+        "e64224f41fa0347280b6c995637f0c85382e07bfc13d789faaad058e0afaf9c3",
     ),
     (
         // Renewed for WP-978 (ADR-0399): `SourceCreation::LegacyFixture`,
