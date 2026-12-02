@@ -207,7 +207,10 @@ impl SharedRedb {
                 .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?
                 .take();
             let physical_bytes = crate::journal::extent_used_bytes(tail.complete_bytes);
-            let lane = match idle {
+            // The lane this store's own drain left keeps its frame count;
+            // frames already in an extent the store opens are bounded by
+            // their bytes, reading nothing (ADR-0417 Amendment 1 item 2).
+            let (lane, extent_frames) = match idle {
                 Some(idle)
                     if idle.database_id == database_id
                         && idle.physical_bytes == physical_bytes
@@ -222,11 +225,11 @@ impl SharedRedb {
                             )
                             .map_err(journal_io_error)? =>
                 {
-                    idle.lane
+                    (idle.lane, idle.extent_frames)
                 }
                 other => {
                     drop(other);
-                    Arc::new(
+                    let lane = Arc::new(
                         crate::journal::JournalLane::open_with_media_and_capacity(
                             self.journal_media.as_ref(),
                             &path,
@@ -236,6 +239,10 @@ impl SharedRedb {
                             self.test_controller.clone(),
                         )
                         .map_err(journal_io_error)?,
+                    );
+                    (
+                        lane,
+                        crate::journal::extent_frames_upper_bound(physical_bytes),
                     )
                 }
             };
@@ -266,10 +273,8 @@ impl SharedRedb {
                     drop(spare_guard);
                 } else {
                     drop(spare_guard);
-                    let progress = self.journal_checkpoint_progress(
-                        physical_bytes,
-                        crate::journal::extent_frames_upper_bound(physical_bytes),
-                    )?;
+                    let progress =
+                        self.journal_checkpoint_progress(physical_bytes, extent_frames)?;
                     self.note_journal_progress(progress, spare_header)?;
                 }
             }
@@ -290,9 +295,7 @@ impl SharedRedb {
                 // Frames before the anchor stay in the extent (ADR-0263), so
                 // physical capacity starts from the retained prefix.
                 suffix_physical_bytes: physical_bytes,
-                // Frames already in the extent are bounded by their bytes,
-                // read nothing at open (ADR-0417 Amendment 1 item 2).
-                extent_frames: crate::journal::extent_frames_upper_bound(physical_bytes),
+                extent_frames,
                 suffix_frames: Vec::new(),
                 unpublished_transitions: 0,
                 unpublished_commands: 0,

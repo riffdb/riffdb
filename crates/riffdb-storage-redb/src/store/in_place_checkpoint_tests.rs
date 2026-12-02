@@ -231,3 +231,55 @@ fn sustained_consumer_delivery_never_rotates_the_journal() {
     assert!(!crate::journal::sealed_journal_path(&ports.shared.path, generation.unwrap()).exists());
     assert_eq!(redb_contents(&ports).2.len(), 1201 + 1);
 }
+
+fn extent_frames(ports: &RedbOperationalPorts) -> usize {
+    ports
+        .shared
+        .journal_runtime()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .extent_frames
+}
+
+/// ADR-0417 Amendment 1 item 2: an in-lease drain keeps the active extent's
+/// frame count, as an in-place checkpoint does. Only frames already in an
+/// extent the store opens are bounded by their bytes.
+// req: STO-032
+#[test]
+fn an_in_lease_drain_keeps_the_extent_frame_count() {
+    let (_scope, mut ports, _) = crate::changelog_v3_control_tests::fixture();
+    // Each frame carries a group of audits, several alignment units long, so
+    // the byte bound would overcount it.
+    let group = |from: u64| (from..from + 48).map(audit_intent).collect::<Vec<_>>();
+    let mut next = 1;
+    for _ in 0..4 {
+        let ServiceAuditGroupAppend::Submitted(fence) =
+            ports.submit_service_audit_group(&group(next)).unwrap()
+        else {
+            panic!("the standard native writer must acknowledge through its journal");
+        };
+        assert_eq!(fence.wait().unwrap().len(), 48);
+        next += 48;
+    }
+    let frames = extent_frames(&ports);
+    let used = ports
+        .shared
+        .journal_runtime()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .suffix_physical_bytes;
+    assert!(frames < crate::journal::extent_frames_upper_bound(used));
+    // An outbox transition drains the bounded suffix under the lease.
+    let outbox = RedbOperationalPorts {
+        shared: Arc::clone(&ports.shared),
+    };
+    outbox
+        .begin_attributed_write(riffdb_storage_api::ChangelogAttributionV3::OutboxTransition)
+        .unwrap()
+        .commit()
+        .unwrap();
+    append_audits(&mut ports, next, 1);
+    assert_eq!(extent_frames(&ports), frames + 1);
+}

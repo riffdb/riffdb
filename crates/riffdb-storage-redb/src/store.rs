@@ -1985,6 +1985,9 @@ struct IdleJournalLane {
     lane: Arc<crate::journal::JournalLane>,
     database_id: DatabaseId,
     physical_bytes: usize,
+    /// The extent's frame count, which an in-lease drain keeps as an
+    /// in-place checkpoint does (ADR-0417 Amendment 1 item 2).
+    extent_frames: usize,
 }
 
 struct JournalRuntime {
@@ -6764,6 +6767,7 @@ impl SharedRedb {
                 lane: runtime.lane,
                 database_id: runtime.database_id,
                 physical_bytes: runtime.suffix_physical_bytes,
+                extent_frames: runtime.extent_frames,
             });
         }
         self.note_journal_checkpoint_finished();
