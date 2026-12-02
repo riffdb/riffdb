@@ -43860,6 +43860,7 @@ work_packages:
   - adr/0417-checkpoints-materialize-in-place-and-the-journal-rotates-only-when-full.md
   - crates/riffdb-storage-redb/**
   - crates/riffdb-service/**
+  - crates/riffdb-commit/**
   - crates/riffdb-server/Cargo.toml
   - crates/riffdb-server/src/daemon.rs
   - crates/riffdb-server/src/operational_logging/diagnostics.rs
