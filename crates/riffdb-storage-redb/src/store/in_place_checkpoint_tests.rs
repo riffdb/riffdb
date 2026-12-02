@@ -79,11 +79,15 @@ fn checkpoint(ports: &RedbOperationalPorts, rotate: bool) {
 
 /// What a checkpoint leaves in redb: the committed tails, every audit row
 /// and the retained receipt history.
+/// The commit and administration tails, the audit rows, the validated
+/// retained history, and every history receipt row, each of which carries
+/// its source-continuation footprint.
 type RedbContents = (
     Option<CommitSequence>,
     Option<AdministrationSequence>,
     Vec<(Box<[u8]>, Box<[u8]>)>,
     riffdb_storage_api::ChangelogHistoryStateV3,
+    Vec<(Vec<u8>, Vec<u8>)>,
 );
 
 fn redb_contents(ports: &RedbOperationalPorts) -> RedbContents {
@@ -98,7 +102,26 @@ fn redb_contents(ports: &RedbOperationalPorts) -> RedbContents {
         crate::changelog_v3_roots::validate_retained_history(&root)
             .unwrap()
             .unwrap(),
+        history_receipts(&root),
     )
+}
+
+fn history_receipts(root: &redb::ReadTransaction) -> Vec<(Vec<u8>, Vec<u8>)> {
+    use redb::ReadableTable;
+    let table = root
+        .open_table(crate::changelog_v3_activation::HISTORY)
+        .unwrap();
+    let rows = table
+        .iter()
+        .unwrap()
+        .map(|row| {
+            let (key, value) = row.unwrap();
+            (key.value().to_vec(), value.value().to_vec())
+        })
+        .take(4096)
+        .collect::<Vec<_>>();
+    assert!(rows.len() < 4096, "history receipts exceed the test bound");
+    rows
 }
 
 // req: STO-032, REC-001, REC-002
@@ -125,6 +148,7 @@ fn in_place_and_rotating_checkpoints_leave_identical_redb_contents() {
     );
     let in_place_contents = redb_contents(&in_place);
     assert_eq!(in_place_contents.2.len(), 300 + 1);
+    assert!(!in_place_contents.4.is_empty());
     assert_eq!(in_place_contents, redb_contents(&rotating));
 
     // Both keep appending and checkpointing to the same contents.
@@ -132,7 +156,17 @@ fn in_place_and_rotating_checkpoints_leave_identical_redb_contents() {
     append_audits(&mut rotating, 301, 40);
     checkpoint(&in_place, false);
     checkpoint(&rotating, false);
-    assert_eq!(redb_contents(&in_place), redb_contents(&rotating));
+    // Later frames carry the source epoch of the extent each store wrote
+    // them in, so their receipts differ after a rotation by design; the
+    // receipts of the frames both checkpointed stay identical.
+    let (left, right) = (redb_contents(&in_place), redb_contents(&rotating));
+    assert_eq!(
+        (&left.0, &left.1, &left.2, &left.3),
+        (&right.0, &right.1, &right.2, &right.3)
+    );
+    let checkpointed = in_place_contents.4.len();
+    assert_eq!(left.4[..checkpointed], right.4[..checkpointed]);
+    assert_eq!(left.4[..checkpointed], in_place_contents.4[..]);
 }
 
 // req: STO-032, REC-001

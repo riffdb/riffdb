@@ -679,6 +679,45 @@ impl Database {
         }
     }
 
+    /// The server's statistics: its commit tail and history incarnation.
+    pub(crate) async fn stats(&self, address: SocketAddr) -> TestResult<v1::StatsResponse> {
+        let mut client = connect(address).await?;
+        rpc(
+            "server statistics",
+            client.stats(
+                v1::StatsRequest {
+                    request_id: request_id()?,
+                },
+                &self.authenticated()?,
+            ),
+        )
+        .await
+    }
+
+    /// The durable local outbox archive of a stopped daemon, validated, and
+    /// the database identity its record keys begin with.
+    pub(crate) fn archive(
+        &self,
+    ) -> TestResult<(riffdb_outbox::DurableLocalArchive, riffdb_types::DatabaseId)> {
+        use riffdb_storage_api::{DatabaseIdentityProbe, DatabaseIdentityProbePort};
+        let store = riffdb_storage_redb::RedbStore::open(&self.database)?;
+        let DatabaseIdentityProbe::Existing(binding) = store.probe_database_identity()? else {
+            return Err(failure("the database has no identity"));
+        };
+        drop(store);
+        let mut archive = riffdb_outbox::DurableLocalArchive::open_existing(
+            &self.sibling(".riffoutbox"),
+            binding,
+        )?;
+        while !archive.validate_next_page()? {}
+        Ok((archive, binding))
+    }
+
+    /// The events the durable local outbox archive of a stopped daemon holds.
+    pub(crate) fn archived_events(&self) -> TestResult<u64> {
+        Ok(self.archive()?.0.observation()?.records())
+    }
+
     /// Loads until `done` holds, observing between rounds.
     pub(crate) async fn load_until(
         &mut self,

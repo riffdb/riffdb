@@ -3,8 +3,9 @@
 
 //! Real-daemon proof of ADR-0417 decisions 3, 5 and 7: an in-place
 //! checkpoint's anchored header follows its durable redb commit, and a crash
-//! on either side of that header recovers every acknowledged command exactly
-//! once. The journal rotates only when its extent is full.
+//! on either side of that header, or one that tears it, recovers every
+//! acknowledged command exactly once. The journal rotates only when its
+//! extent is full.
 // req: STO-032, REC-001, REC-002
 #[allow(
     dead_code,
@@ -40,6 +41,7 @@ async fn in_place_checkpoint_crash_recovers_every_acknowledged_command() -> Test
             "abort_before_commit",
             "abort_before_header",
             "abort_during_header",
+            "abort_torn_header",
             "abort_after_header",
         ] {
             crash_at(point, trigger)
@@ -91,18 +93,60 @@ async fn crash_at(point: &str, trigger: &str) -> TestResult<()> {
     if database.sealed_extents()? != 0 || database.checkpoint_extent().exists() {
         return Err(failure("the killed checkpoint rotated the journal"));
     }
+    // Recovery creates no commit, event or outcome: on each reopen the
+    // commit tail before any new write is where the last process left it,
+    // replays leave it there, and the archive gains exactly the events of
+    // the allocations written since.
+    let mut previous: Option<(u64, u64)> = None;
     for reopen in 1..=2 {
         let daemon = database.spawn(None)?;
         let address = daemon.address()?;
+        let opened = database
+            .stats(address)
+            .await?
+            .last_commit_sequence
+            .ok_or_else(|| failure("a recovered database has no commit tail"))?;
+        let acknowledged_tail = acknowledged
+            .iter()
+            .map(|entry| entry.commit_sequence)
+            .max()
+            .unwrap_or(0);
+        if opened < acknowledged_tail || previous.is_some_and(|(tail, _)| tail != opened) {
+            return Err(failure(format!(
+                "reopen {reopen} opened at tail {opened}: acknowledged through \
+                 {acknowledged_tail}, last process ended at {previous:?}"
+            )));
+        }
         // Every acknowledged command replays its original result: none is
         // lost, and none replays twice under a new sequence.
         database.verify_recovered(address, &acknowledged).await?;
+        // The outbox delivers what the crash left pending.
+        database.wait_for_outbox_idle(address).await?;
+        if database.stats(address).await?.last_commit_sequence != Some(opened) {
+            return Err(failure(format!(
+                "reopen {reopen}: replays and delivery moved the tail past {opened}"
+            )));
+        }
         // With the outbox idle, no drain runs while the ordered writes grow
         // the suffix past the source bound.
-        database.wait_for_outbox_idle(address).await?;
-        acknowledged.extend(database.write(address, ORDERED_PER_ROUND, false).await?);
-        acknowledged.extend(database.allocate(address, ALLOCATIONS_PER_ROUND).await?);
+        let written = database.write(address, ORDERED_PER_ROUND, false).await?;
+        let allocated = database.allocate(address, ALLOCATIONS_PER_ROUND).await?;
+        let new_commits = u64::try_from(written.len() + allocated.len())?;
+        acknowledged.extend(written);
+        acknowledged.extend(allocated);
         database.verify_recovered(address, &acknowledged).await?;
+        database.wait_for_outbox_idle(address).await?;
+        let tail = database
+            .stats(address)
+            .await?
+            .last_commit_sequence
+            .ok_or_else(|| failure("the commit tail vanished"))?;
+        if tail != opened + new_commits {
+            return Err(failure(format!(
+                "reopen {reopen}: {new_commits} new commands moved the tail from {opened} \
+                 to {tail}"
+            )));
+        }
         let (_, stderr) = daemon.shutdown()?;
         let census = SpareCensus::parse(&stderr)?;
         if census.rotations()? != 0 {
@@ -110,6 +154,16 @@ async fn crash_at(point: &str, trigger: &str) -> TestResult<()> {
                 "reopen {reopen} rotated a journal that was not full: {census:?}"
             )));
         }
+        let events = database.archived_events()?;
+        if let Some((_, previous_events)) = previous
+            && events != previous_events + ALLOCATIONS_PER_ROUND
+        {
+            return Err(failure(format!(
+                "reopen {reopen}: the archive went from {previous_events} to {events} events \
+                 for {ALLOCATIONS_PER_ROUND} allocations"
+            )));
+        }
+        previous = Some((tail, events));
     }
     Ok(())
 }
@@ -118,8 +172,14 @@ async fn crash_at(point: &str, trigger: &str) -> TestResult<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn journal_rotates_only_when_the_extent_is_full() -> TestResult<()> {
     // Compact extents fill in a few thousand frames, so load with on-demand
-    // checkpoints between rotations reaches several of each.
-    let mut database = Database::with_outbox("in-place-fullness", Profile::Compact)?;
+    // checkpoints between rotations reaches several of each. The retention
+    // lane runs throughout, so its source checkpoint requests are served
+    // beside the outbox's.
+    let mut database = Database::with_outbox_and_retention(
+        "in-place-fullness",
+        Profile::Compact,
+        RETAINED_SEQUENCES,
+    )?;
     let daemon = database.spawn(None)?;
     let address = daemon.address()?;
     database.bootstrap_and_deploy(address).await?;
@@ -134,7 +194,12 @@ async fn journal_rotates_only_when_the_extent_is_full() -> TestResult<()> {
         ));
     }
     let mut rounds = 1;
-    while database.sealed_extents()? < 2 {
+    // Retention may retire a sealed extent, so count every one ever seen.
+    let mut sealed = std::collections::BTreeSet::new();
+    while {
+        sealed.extend(database.sealed_extent_names()?);
+        sealed.len() < 2
+    } {
         if rounds >= MAX_ROUNDS {
             return Err(failure("two fullness rotations never came"));
         }
@@ -145,7 +210,15 @@ async fn journal_rotates_only_when_the_extent_is_full() -> TestResult<()> {
         acknowledged.extend(database.allocate(address, ALLOCATIONS_PER_ROUND).await?);
         rounds += 1;
     }
-    database.verify_recovered(address, &acknowledged).await?;
+    // Every frame landed whole: each sealed extent is its whole frames and
+    // the footer indexing them, within the extent file, so a frame that
+    // would have crossed capacity began the next extent instead.
+    sealed_extents_whole(&database)?;
+    let retained = acknowledged
+        .len()
+        .saturating_sub(usize::try_from(RETAINED_SEQUENCES / 2)?);
+    let recent = acknowledged.split_off(retained);
+    database.verify_recovered(address, &recent).await?;
     let (_, stderr) = daemon.shutdown()?;
     let census = SpareCensus::parse(&stderr)?;
     let rotations = census.get("rotations_fullness")?;
@@ -163,8 +236,36 @@ async fn journal_rotates_only_when_the_extent_is_full() -> TestResult<()> {
     }
     let daemon = database.spawn(None)?;
     let address = daemon.address()?;
-    database.verify_recovered(address, &acknowledged).await?;
+    database.verify_recovered(address, &recent).await?;
     daemon.shutdown()?;
+    Ok(())
+}
+
+/// Fails unless every sealed extent is exactly its whole frames and the
+/// padded footer indexing them, within the compact extent file.
+fn sealed_extents_whole(database: &Database) -> TestResult<()> {
+    let directory = database
+        .database
+        .parent()
+        .ok_or_else(|| failure("database parent"))?;
+    for name in database.sealed_extent_names()? {
+        let path = directory.join(&name);
+        // Retention may retire it meanwhile; a retired extent has no file.
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let length = bytes.len();
+        let (used, frames, _) = frames_of(&bytes)?;
+        let expected = EXTENT_DATA_OFFSET + used + footer_bytes(frames);
+        if length != expected || u64::try_from(length)? > COMPACT_EXTENT_FILE_BYTES {
+            return Err(failure(format!(
+                "sealed extent {name} is {length} bytes, not its {frames} whole frames in \
+                 {used} bytes and their footer ({expected} bytes) within the extent file"
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -396,7 +497,11 @@ fn footer_bytes(entries: usize) -> usize {
 /// extent at `path`, read from the physical frame headers of its
 /// generation (a test reads the file; the daemon is the only writer).
 fn extent_frames(path: &std::path::Path) -> TestResult<(usize, usize, usize)> {
-    let bytes = std::fs::read(path)?;
+    frames_of(&std::fs::read(path)?)
+}
+
+/// As [`extent_frames`], for an extent file's bytes.
+fn frames_of(bytes: &[u8]) -> TestResult<(usize, usize, usize)> {
     let mut position = EXTENT_DATA_OFFSET;
     let (mut frames, mut largest, mut generation) = (0, 0, None);
     while let Some(header) = bytes.get(position..position + 36) {
@@ -541,24 +646,6 @@ fn recent(written: &[Written]) -> Vec<Written> {
     written[written.len().saturating_sub(RECENT_NOTES)..].to_vec()
 }
 
-/// Fails unless every sealed extent fits the compact extent file.
-fn sealed_extents_fit(database: &Database) -> TestResult<()> {
-    let directory = database
-        .database
-        .parent()
-        .ok_or_else(|| failure("database parent"))?;
-    for name in database.sealed_extent_names()? {
-        let length = std::fs::metadata(directory.join(&name))?.len();
-        if length > COMPACT_EXTENT_FILE_BYTES {
-            return Err(failure(format!(
-                "sealed extent {name} is {length} bytes, past the \
-                 {COMPACT_EXTENT_FILE_BYTES}-byte extent file every reader admits"
-            )));
-        }
-    }
-    Ok(())
-}
-
 // req: STO-032, REC-001, REC-002
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn small_commands_then_a_large_one_fill_seal_retire_and_back_up() -> TestResult<()> {
@@ -669,7 +756,7 @@ async fn small_commands_then_a_large_one_fill_seal_retire_and_back_up() -> TestR
         notes.put(1).await?;
         small += 1;
     }
-    sealed_extents_fit(&database)?;
+    sealed_extents_whole(&database)?;
     // The newest notes replay; retention keeps only the recent history.
     let written = recent(&notes.written);
     if let Err(error) = notes.verify(&written).await {

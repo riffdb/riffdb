@@ -3,7 +3,9 @@
 //! anchor. A primary on compact extents fills and seals one extent, writes on
 //! into the next, and takes an online backup there; the backup restores over
 //! the primary, the restored primary serves its history, and a new follower
-//! bootstraps from it to the primary's exact state.
+//! bootstraps from it to the primary's exact state. The follower's
+//! checkpoint requests are served in place: the primary seals no extent
+//! while the follower bootstraps and streams.
 // req: STO-032, REC-001, REP-002
 use super::promoted_restart::maintenance_terminal;
 use super::support::*;
@@ -147,6 +149,7 @@ async fn a_mid_extent_backup_restores_and_bootstraps_a_follower() {
     let baseline = oracle::baseline(&database);
     let restored_lineage = baseline.lineage();
     let mut primary = fixture.start("primary", None);
+    let sealed_before_follower = sealed_extents(&database);
     let mut client = fixture.client("primary").await;
     let token = create_replication_capability(&mut client, &metadata).await;
     fixture.configure_follower(restored_lineage, &token);
@@ -162,6 +165,11 @@ async fn a_mid_extent_backup_restores_and_bootstraps_a_follower() {
         index += 1;
     }
     wait_for_commit(&fixture, &metadata, last).await;
+    assert_eq!(
+        sealed_extents(&database),
+        sealed_before_follower,
+        "a follower checkpoint request rotated the primary's journal"
+    );
     drop(app);
     drop(client);
     stop(&mut follower);

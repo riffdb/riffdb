@@ -4033,6 +4033,11 @@ pub(crate) enum InPlaceAnchorPoint {
     BeforeHeader,
     /// After the header write, before its sync (`abort_during_header`).
     DuringHeader,
+    /// Instead of the header write: the first half of the anchored header
+    /// is written to the alternate slot and synced, a torn write
+    /// (`abort_torn_header`).
+    #[cfg(feature = "test-fixtures")]
+    TornHeader,
     /// After the header write and its sync (`abort_after_header`).
     AfterHeader,
 }
@@ -4040,35 +4045,39 @@ pub(crate) enum InPlaceAnchorPoint {
 /// Reaches one in-place kill point. Without `test-fixtures` it does nothing.
 pub(crate) fn reach_in_place_anchor_point(point: InPlaceAnchorPoint, trigger: InPlaceTrigger) {
     #[cfg(feature = "test-fixtures")]
-    {
-        static ARMED: std::sync::OnceLock<Option<(InPlaceAnchorPoint, Option<InPlaceTrigger>)>> =
-            std::sync::OnceLock::new();
-        let armed = *ARMED.get_or_init(|| {
-            let value = std::env::var("RIFFDB_TEST_IN_PLACE_ANCHOR_FAILPOINT").ok()?;
-            let (name, armed_trigger) = match value.split_once(':') {
-                Some((name, "scheduled")) => (name.to_owned(), Some(InPlaceTrigger::Scheduled)),
-                Some((name, "on_demand")) => (name.to_owned(), Some(InPlaceTrigger::OnDemand)),
-                Some(_) => return None,
-                None => (value, None),
-            };
-            let point = match name.as_str() {
-                "abort_before_commit" => InPlaceAnchorPoint::BeforeCommit,
-                "abort_before_header" => InPlaceAnchorPoint::BeforeHeader,
-                "abort_during_header" => InPlaceAnchorPoint::DuringHeader,
-                "abort_after_header" => InPlaceAnchorPoint::AfterHeader,
-                _ => return None,
-            };
-            Some((point, armed_trigger))
-        });
-        if let Some((armed_point, armed_trigger)) = armed
-            && armed_point == point
-            && armed_trigger.is_none_or(|armed| armed == trigger)
-        {
-            crate::hooks::abort_without_core_dump();
-        }
+    if in_place_anchor_point_armed(point, trigger) {
+        crate::hooks::abort_without_core_dump();
     }
     #[cfg(not(feature = "test-fixtures"))]
     let _ = (point, trigger);
+}
+
+/// Whether `point` is the armed in-place kill point for `trigger`.
+#[cfg(feature = "test-fixtures")]
+fn in_place_anchor_point_armed(point: InPlaceAnchorPoint, trigger: InPlaceTrigger) -> bool {
+    static ARMED: std::sync::OnceLock<Option<(InPlaceAnchorPoint, Option<InPlaceTrigger>)>> =
+        std::sync::OnceLock::new();
+    let armed = *ARMED.get_or_init(|| {
+        let value = std::env::var("RIFFDB_TEST_IN_PLACE_ANCHOR_FAILPOINT").ok()?;
+        let (name, armed_trigger) = match value.split_once(':') {
+            Some((name, "scheduled")) => (name.to_owned(), Some(InPlaceTrigger::Scheduled)),
+            Some((name, "on_demand")) => (name.to_owned(), Some(InPlaceTrigger::OnDemand)),
+            Some(_) => return None,
+            None => (value, None),
+        };
+        let point = match name.as_str() {
+            "abort_before_commit" => InPlaceAnchorPoint::BeforeCommit,
+            "abort_before_header" => InPlaceAnchorPoint::BeforeHeader,
+            "abort_during_header" => InPlaceAnchorPoint::DuringHeader,
+            "abort_torn_header" => InPlaceAnchorPoint::TornHeader,
+            "abort_after_header" => InPlaceAnchorPoint::AfterHeader,
+            _ => return None,
+        };
+        Some((point, armed_trigger))
+    });
+    armed.is_some_and(|(armed_point, armed_trigger)| {
+        armed_point == point && armed_trigger.is_none_or(|armed| armed == trigger)
+    })
 }
 
 /// Holds the process's first asynchronous checkpoint, before it
@@ -7358,11 +7367,19 @@ pub(crate) fn advance_journal_anchor_to_cut_with_media(
         return Ok(());
     }
     let anchored = current.anchored(cut.header.clone(), end)?;
-    file.write_all_at(
-        &anchored.encode(),
-        usize::from(anchored.slot) * EXTENT_HEADER_SLOT_BYTES,
-    )
-    .map_err(|_| JournalIoError::Io)?;
+    let encoded = anchored.encode();
+    let offset = usize::from(anchored.slot) * EXTENT_HEADER_SLOT_BYTES;
+    #[cfg(feature = "test-fixtures")]
+    if in_place_anchor_point_armed(InPlaceAnchorPoint::TornHeader, cut.trigger) {
+        // A torn write: half the new header durable in the alternate slot.
+        let torn = encoded.get(..encoded.len() / 2).ok_or(JournalIoError::Io)?;
+        if file.write_all_at(torn, offset).is_ok() {
+            let _ = file.sync_data();
+        }
+        crate::hooks::abort_without_core_dump();
+    }
+    file.write_all_at(&encoded, offset)
+        .map_err(|_| JournalIoError::Io)?;
     reach_in_place_anchor_point(InPlaceAnchorPoint::DuringHeader, cut.trigger);
     file.sync_data().map_err(|_| JournalIoError::Io)
 }
