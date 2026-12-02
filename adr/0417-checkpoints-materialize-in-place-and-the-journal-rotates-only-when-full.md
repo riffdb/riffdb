@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-12-02
 accepted: 2026-12-02
-acceptance: 'maintainer, in session, 2026-12-02: exact text, with its marked amendments to ADR-0317, accepted as it stands at 12cbd79bd; Amendment 1 accepted in session, 2026-12-02, exact text as it stands at feaa44292'
+acceptance: 'maintainer, in session, 2026-12-02: exact text, with its marked amendments to ADR-0317, accepted as it stands at 12cbd79bd; Amendment 1 accepted in session, 2026-12-02, exact text as it stands at feaa44292; Amendment 1 item 1 Compact range correction accepted in session, 2026-12-02, exact text as it stands at 46655dfe0'
 requires: [ADR-0263, ADR-0271, ADR-0317, ADR-0280, ADR-0416, ADR-0399]
 amends:
   - ADR-0263's checkpoint rotation and decision 7, by checkpointing every suffix in place and rotating only a full extent; decision 7's suffix ceilings start in-place checkpoints only (decisions 1 to 3).
