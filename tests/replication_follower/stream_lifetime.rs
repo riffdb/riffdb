@@ -1060,11 +1060,15 @@ async fn a_saga_workload_keeps_a_completed_acknowledgement_validation() {
     const WARM_UP: Duration = Duration::from_secs(120);
 
     let fixture = Fixture::new();
-    // Production durability: the standard commit profile.
+    // The Hardened profile: under Standard an attached follower's
+    // acknowledgement takes no turn and commits no hold receipt, its hold
+    // being carried by a materializing commit (ADR-0413 Amendment 2), so the
+    // acknowledgement turn and hold receipts measured here exist only under
+    // Hardened's lazy hold write.
     let path = fixture.config("primary");
     let document = std::fs::read_to_string(&path).unwrap().replacen(
         "[server]\n",
-        "[server]\nredb_commit_profile = \"standard\"\n",
+        "[server]\nredb_commit_profile = \"hardened\"\n",
         1,
     );
     std::fs::write(path, document).unwrap();
