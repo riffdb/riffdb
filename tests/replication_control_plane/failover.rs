@@ -924,6 +924,103 @@ async fn a_designee_killed_after_its_cutover_commits_promotes_once() {
     a_designee_killed_at("live-cutover-committed").await;
 }
 
+/// ADR-0410 Amendment 4 decisions 1 to 3 and Amendment 3 test 1: after a
+/// `Fork`, a member whose store is lost before it crosses the anchor starts
+/// empty, still registered at the anchor. It names the anchor incarnation
+/// of its applied `Fork` designation, the one the designee's inheritance
+/// fact names as predecessor; the designee admits that bootstrap, cuts it on
+/// its own incarnation, and the member attaches and counts: the write held
+/// for a quorum acknowledgement under the new epoch is released. Before
+/// Amendment 4 the designee refused the predecessor lineage as
+/// `FOREIGN_LINEAGE`, so the empty member never joined and the write was
+/// never released.
+// req: CPC-029, CPC-007
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fork_with_an_empty_learner_bootstraps_it_and_then_counts_it() {
+    let deadline = Instant::now() + 6 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare(58).await;
+    let held = voters.fixture.root().join("crossing.hold");
+    std::fs::write(&held, b"").unwrap();
+    let held_path = held.to_str().unwrap().to_owned();
+    voters
+        .form(
+            &[("RIFFDB_TEST_CROSSING_HOLD", held_path.as_str())],
+            deadline,
+        )
+        .await;
+    let acknowledged = released_on(&voters, 1, 0x72, deadline).await;
+    assert!(!acknowledged.replayed);
+    voters.kill(1);
+    let (designee, _) = await_designee(&voters, None, deadline);
+    let other = 5 - designee;
+    expect_line(
+        voters.node(other),
+        &format!("{OBSERVED}\tcrossing-held"),
+        deadline,
+    );
+    // Held before crossing, the other member has acknowledged nothing under
+    // the new epoch: a new write is admitted but not released.
+    unreleased_on(&voters, designee, 0x73, deadline).await;
+
+    // Its store is lost; its control store, holding the applied `Fork`
+    // designation, survives.
+    voters.kill(other);
+    let database = voters.fixture.database(name(other));
+    let control = riffdb_storage_redb::control_store_path(&database);
+    for entry in std::fs::read_dir(database.parent().unwrap()).unwrap() {
+        let path = entry.unwrap().path();
+        if path == control {
+            continue;
+        }
+        if path.is_dir() {
+            std::fs::remove_dir_all(&path).unwrap();
+        } else {
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+    std::fs::remove_file(&held).unwrap();
+    // Started as an empty joiner whose join file predates the failover: it
+    // names the dead primary and the incarnation the designee forked from.
+    let first = format!(
+        "1:{}:{}",
+        hex(voters.lineage.database_id().as_bytes()),
+        voters.lineage.history_incarnation()
+    );
+    voters.start(
+        other,
+        &[("RIFFDB_TEST_CONTROL_FIRST_BOOTSTRAP", first.as_str())],
+    );
+    expect_line(voters.node(other), "riffdbd-ready-v1\t", deadline);
+    // Counted: the held write's retry is released as the original commit,
+    // and a new one is released.
+    let retried = released_on(&voters, designee, 0x73, deadline).await;
+    assert!(retried.replayed, "the retry answers the original commit");
+    let fresh = released_on(&voters, designee, 0x74, deadline).await;
+    assert!(!fresh.replayed);
+    voters.stop(other);
+    voters.stop(designee);
+    let lineage = assert_promoted_once(&voters, designee);
+    // The rebuilt store is the designee's incarnation, holding every
+    // released commit.
+    let history = super::oracle::follower(&voters.fixture.database(name(other)))
+        .durable_history()
+        .unwrap();
+    assert_eq!(
+        history.lineage().history_incarnation(),
+        lineage.history_incarnation()
+    );
+    assert!(lineage.history_incarnation() > voters.lineage.history_incarnation());
+    assert!(
+        history
+            .tail()
+            .frontier()
+            .application()
+            .map(|head| head.get())
+            >= fresh.commit_sequence,
+        "the rebuilt member holds every released commit"
+    );
+}
+
 /// ADR-0387 decisions 5 and 6: after the primary of three voters dies, the
 /// two survivors designate a new primary whose designation records both
 /// survivors' frontier reports and whose store holds the quorum-acknowledged
