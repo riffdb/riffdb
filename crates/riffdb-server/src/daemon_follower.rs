@@ -170,95 +170,142 @@ async fn start_inner(
     let mut retry = OPEN_RETRY_INITIAL;
     // A refusal that lasts the stall period is reported (RDB-LOG-0309).
     let mut refusals = crate::replication_follower_refusal::SourceRefusalMonitor::new();
-    let mut receiver = loop {
-        let root = database.replication_receiver_root();
-        let repository =
-            tokio::task::spawn_blocking(move || RedbBootstrapReceiverRepository::open(&root))
-                .await
-                .map_err(|_| DaemonError::Replication(ReplicationFailure::Unavailable))?
-                .map_err(|error| DaemonError::Replication(storage(error)))?;
-        let jobs = BootstrapReceiverJobs::from_repository(repository.clone());
-        let opening = open_managed_with_maintenance(
-            &jobs,
-            repository,
-            peer.as_ref(),
-            database.database_path().to_path_buf(),
-            inputs.clone(),
-            source,
-            Some(&maintenance_storage),
-            store_instance,
-        );
-        let opened = if let Some(sig) = signal.as_deref_mut() {
-            tokio::select! {
-                biased;
-                result = sig.received() => result.map(|()| None).map_err(DaemonError::ShutdownSignal),
-                result = opening => result.map(Some).map_err(DaemonError::Replication),
+    let mut receiver = 'rounds: loop {
+        // An empty node joining from its file opens, in one round, to the
+        // designee the file names and then to every other member it records,
+        // in node id order (ADR-0410 Amendment 4 decision 4). Any other start
+        // opens to the member its plane designates.
+        let targets: Vec<Option<String>> = if first_bootstrap {
+            let round = crate::control_plane_host::bootstrap_round();
+            if round.is_empty() {
+                vec![None]
+            } else {
+                round.into_iter().map(Some).collect()
             }
         } else {
-            opening.await.map(Some).map_err(DaemonError::Replication)
+            vec![None]
         };
-        match opened {
-            Ok(Some(receiver)) => {
-                refusals.accepted();
-                break receiver;
-            }
-            Ok(None) => {
-                jobs.drain()
+        let others = targets.len().saturating_sub(1);
+        let mut others_not_designee = 0_usize;
+        let mut named_not_designee = false;
+        let mut latest = None;
+        for (index, target) in targets.into_iter().enumerate() {
+            let target_peer: Arc<dyn ReplicationSourcePort> = match target {
+                Some(endpoint) => Arc::new(DesigneePeer {
+                    source: source.clone(),
+                    endpoint: Some(endpoint),
+                }),
+                None => Arc::clone(&peer),
+            };
+            let root = database.replication_receiver_root();
+            let repository =
+                tokio::task::spawn_blocking(move || RedbBootstrapReceiverRepository::open(&root))
                     .await
+                    .map_err(|_| DaemonError::Replication(ReplicationFailure::Unavailable))?
                     .map_err(|error| DaemonError::Replication(storage(error)))?;
-                return Ok(None);
-            }
-            Err(error) => {
-                jobs.drain()
-                    .await
-                    .map_err(|error| DaemonError::Replication(storage(error)))?;
-                // A member with a store that is told its source is not the
-                // designee re-reads its applied designation at the next open
-                // (ADR-0414 Amendment 3 decision 3); a first bootstrap from
-                // the join file's designee is refused as stale (decision 2).
-                let retried = match &error {
-                    DaemonError::Replication(
-                        ReplicationFailure::Unavailable
+            let jobs = BootstrapReceiverJobs::from_repository(repository.clone());
+            let opening = open_managed_with_maintenance(
+                &jobs,
+                repository,
+                target_peer.as_ref(),
+                database.database_path().to_path_buf(),
+                inputs.clone(),
+                source,
+                Some(&maintenance_storage),
+                store_instance,
+            );
+            let opened = if let Some(sig) = signal.as_deref_mut() {
+                tokio::select! {
+                    biased;
+                    result = sig.received() => result.map(|()| None).map_err(DaemonError::ShutdownSignal),
+                    result = opening => result.map(Some).map_err(DaemonError::Replication),
+                }
+            } else {
+                opening.await.map(Some).map_err(DaemonError::Replication)
+            };
+            let error = match opened {
+                Ok(Some(receiver)) => {
+                    refusals.accepted();
+                    break 'rounds receiver;
+                }
+                Ok(None) => {
+                    jobs.drain()
+                        .await
+                        .map_err(|error| DaemonError::Replication(storage(error)))?;
+                    return Ok(None);
+                }
+                Err(error) => error,
+            };
+            jobs.drain()
+                .await
+                .map_err(|error| DaemonError::Replication(storage(error)))?;
+            // A member with a store that is told its source is not the
+            // designee re-reads its applied designation at the next open
+            // (ADR-0414 Amendment 3 decision 3); an empty joiner moves on to
+            // the next member of its round (ADR-0410 Amendment 4 decision 4).
+            let retried = matches!(
+                &error,
+                DaemonError::Replication(
+                    ReplicationFailure::Unavailable
                         | ReplicationFailure::NotMember
+                        | ReplicationFailure::NotDesignee
                         | ReplicationFailure::Source(
                             riffdb_service::ReplicationStreamErrorV3::Unavailable,
                         ),
-                    ) => true,
-                    DaemonError::Replication(ReplicationFailure::NotDesignee) => !first_bootstrap,
-                    _ => false,
-                };
-                if !retried {
-                    // A member whose registration acknowledged past the
-                    // anchor is never bootstrapped again: reported at once,
-                    // not retried, and its start ends (ADR-0410 Amendment 3
-                    // decision 6).
-                    if let DaemonError::Replication(
-                        failure @ ReplicationFailure::BootstrapNotPermitted,
-                    ) = error
-                    {
-                        refusals.refused_terminally(failure);
-                    }
-                    if first_bootstrap
-                        && matches!(
-                            error,
-                            DaemonError::Replication(
-                                ReplicationFailure::NotDesignee
-                                    | ReplicationFailure::Source(
-                                        riffdb_service::ReplicationStreamErrorV3::ForeignLineage
-                                    )
-                            )
-                        )
-                    {
-                        return Err(DaemonError::Config(ServerConfigError::ControlPlaneJoin(
-                            crate::config::ControlPlaneJoinRefusal::JoinFileStale,
-                        )));
-                    }
-                    return Err(error);
+                )
+            );
+            if !retried {
+                // A member whose registration acknowledged past the
+                // anchor is never bootstrapped again: reported at once,
+                // not retried, and its start ends (ADR-0410 Amendment 3
+                // decision 6).
+                if let DaemonError::Replication(
+                    failure @ ReplicationFailure::BootstrapNotPermitted,
+                ) = error
+                {
+                    refusals.refused_terminally(failure);
                 }
-                if let DaemonError::Replication(failure) = error {
-                    refusals.refused(failure);
+                // A member that admits this joiner as designee and refuses
+                // its file's lineage means the file is stale (ADR-0410
+                // Amendment 4 decision 6).
+                if first_bootstrap
+                    && matches!(
+                        error,
+                        DaemonError::Replication(ReplicationFailure::Source(
+                            riffdb_service::ReplicationStreamErrorV3::ForeignLineage
+                        ))
+                    )
+                {
+                    return Err(DaemonError::Config(ServerConfigError::ControlPlaneJoin(
+                        crate::config::ControlPlaneJoinRefusal::JoinFileStale,
+                    )));
+                }
+                return Err(error);
+            }
+            if matches!(
+                error,
+                DaemonError::Replication(ReplicationFailure::NotDesignee)
+            ) {
+                if index == 0 {
+                    named_not_designee = true;
+                } else {
+                    others_not_designee += 1;
                 }
             }
+            if let DaemonError::Replication(failure) = error {
+                latest = Some(failure);
+            }
+        }
+        // A round in which every member other than the one the file names
+        // answers NOT_DESIGNEE means the file lacks the designee (ADR-0410
+        // Amendment 4 decisions 4 and 6).
+        if first_bootstrap && others_not_designee == others && (others > 0 || named_not_designee) {
+            return Err(DaemonError::Config(ServerConfigError::ControlPlaneJoin(
+                crate::config::ControlPlaneJoinRefusal::JoinFileStale,
+            )));
+        }
+        if let Some(failure) = latest {
+            refusals.refused(failure);
         }
         if let Some(sig) = signal.as_deref_mut() {
             tokio::select! {
@@ -378,6 +425,9 @@ pub(super) async fn connect(
 /// and hold, with the plane's credential read at each open (NET-007).
 struct DesigneePeer {
     source: FollowerSourceConfig,
+    /// A member an empty joiner's round opens to instead of the designee
+    /// (ADR-0410 Amendment 4 decision 4).
+    endpoint: Option<String>,
 }
 
 impl DesigneePeer {
@@ -385,8 +435,11 @@ impl DesigneePeer {
         // The member the plane designates now, or before any designation
         // the one the join file names; never a configured endpoint
         // (ADR-0414 Amendment 1 decision 4).
-        let endpoint = crate::control_plane_host::designee_endpoint()
-            .ok_or(ReplicationFailure::Unavailable)?;
+        let endpoint = match &self.endpoint {
+            Some(endpoint) => endpoint.clone(),
+            None => crate::control_plane_host::designee_endpoint()
+                .ok_or(ReplicationFailure::Unavailable)?,
+        };
         let channel = crate::control_plane_host::member_source_channel(&endpoint)
             .await
             .ok_or(ReplicationFailure::Unavailable)?;
@@ -434,7 +487,10 @@ async fn follower_peer(
     source: FollowerSourceConfig,
 ) -> Result<Arc<dyn ReplicationSourcePort>, ReplicationFailure> {
     if crate::control_plane_host::hosted() {
-        return Ok(Arc::new(DesigneePeer { source }));
+        return Ok(Arc::new(DesigneePeer {
+            source,
+            endpoint: None,
+        }));
     }
     Ok(connect(source).await?)
 }

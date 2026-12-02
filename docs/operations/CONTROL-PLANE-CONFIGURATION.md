@@ -79,9 +79,15 @@ answers a bound stream on its cluster listener with the replication refusal
 `NOT_DESIGNEE`, naming no other node. A member still starting, or one whose
 plane has applied no designation yet, answers `UNAVAILABLE`. A follower that
 holds a store and receives `NOT_DESIGNEE` reads its applied designation again
-and streams from the member it names; a node joining into an empty directory
-refuses to start with `control_plane_join_file_stale` (see
-[Cluster Administration](CLUSTER-ADMINISTRATION.md)).
+and streams from the member it names. A node joining into an empty directory
+tries, in one round, the designee its join file names and then every other
+member the file records, in node id order, waiting 100 ms doubling to 2 s
+between rounds. It refuses to start with `control_plane_join_file_stale` only
+when every member other than the one the file names answers `NOT_DESIGNEE` in
+one round, or when the designee refuses the file's history as
+`FOREIGN_LINEAGE` (see [Cluster Administration](CLUSTER-ADMINISTRATION.md)).
+A join file written before a failover stays current while it records the new
+designee and names the history that failover forked from.
 
 ## Member certificates
 

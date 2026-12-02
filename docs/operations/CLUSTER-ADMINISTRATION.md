@@ -113,8 +113,15 @@ the store governs. The node refuses to start, changing nothing, when:
 | The file names another cluster or node than this node's control store or join marker | `control_plane_join_of_another_identity` |
 | A join marker exists without its control store | `control_plane_join_marker_without_store` |
 | A control store records no membership | `control_store_without_membership` |
-| The designated member refuses the file's history incarnation as `FOREIGN_LINEAGE` on the first bootstrap | `control_plane_join_file_stale` |
-| The member the file designates answers `NOT_DESIGNEE` on the first bootstrap: it is no longer the designated primary | `control_plane_join_file_stale` |
+| The designated member refuses the file's history as `FOREIGN_LINEAGE` on the first bootstrap: another database, or a history that is neither the designee's own nor the one its last failover forked from | `control_plane_join_file_stale` |
+| In one round of the first bootstrap, every member the file records other than the one it names as designee answers `NOT_DESIGNEE`: the file lacks the designated primary | `control_plane_join_file_stale` |
+
+On its first bootstrap the joiner tries the designee the file names, then
+every other member the file records in node id order, and repeats the round
+after 100 ms doubling to 2 s until a member admits it as designee. A member
+that is not the designated primary admits nothing. A file written before a
+failover therefore stays usable while it records the new designated primary:
+the designee accepts a bootstrap that names the history its own forked from.
 
 A stale file's refusal keeps the control store and join marker its start
 wrote; regenerate the file with `cluster status --join-file`, set

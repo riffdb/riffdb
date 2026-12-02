@@ -66,10 +66,7 @@ impl PublishedReplicationSource {
             None
         } else {
             let manifest = Manifest::decode(resume_manifest).map_err(|_| invalid())?;
-            if manifest.fence().hold_id() != id
-                || !lineage.continues_into(manifest.fence().history().lineage())
-                || *after_page > manifest.page_count()
-            {
+            if manifest.fence().hold_id() != id || *after_page > manifest.page_count() {
                 return Err(invalid());
             }
             Some(manifest)
@@ -81,18 +78,45 @@ impl PublishedReplicationSource {
             .ok_or(ReplicationFailure::Unavailable)?;
         // Opening the authoritative cursor reads only bounded root metadata;
         // no authority rows are scanned to negotiate this source's current tail.
+        // A request naming the one predecessor this incarnation's inheritance
+        // fact names is admitted as a request for this lineage (ADR-0410
+        // Amendment 4 decisions 1 and 2): one Audit walk, at begin and at
+        // resume. Any other incarnation stays a foreign lineage.
         let requested = request.clone();
-        bounded_read(Arc::clone(&permit), move || {
+        let lineage = bounded_read(Arc::clone(&permit), move || {
             let history = pin
                 .authoritative_state_v3()
                 .map_err(storage_failure)?
                 .history();
+            let current = history.lineage();
+            let lineage = if lineage.database_id() == current.database_id()
+                && lineage.history_incarnation() == current.history_incarnation()
+            {
+                lineage
+            } else if lineage.catalog_digest() == current.catalog_digest()
+                && pin
+                    .fork_predecessor_v3()
+                    .map_err(storage_failure)?
+                    .is_some_and(|predecessor| lineage.continues_into(predecessor))
+            {
+                current
+            } else {
+                return Err(ReplicationFailure::Source(
+                    riffdb_errors::ReplicationStreamErrorV3::ForeignLineage,
+                ));
+            };
             let handshake = handshake(&requested, lineage, history.tail())?;
             ChangelogFrameCursorV3::open(pin.as_ref(), handshake)
-                .map_err(ReplicationFailure::Source)
+                .map_err(ReplicationFailure::Source)?;
+            Ok(lineage)
         })
         .await
         .map_err(|_| ReplicationFailure::Unavailable)??;
+        if expected
+            .is_some_and(|manifest| !lineage.continues_into(manifest.fence().history().lineage()))
+        {
+            return Err(invalid());
+        }
         let mut build = if expected.is_some() {
             self.bootstrap.resume_managed(id).await
         } else {

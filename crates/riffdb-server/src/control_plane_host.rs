@@ -1150,13 +1150,12 @@ pub(crate) fn bind_member_source(
                 if let Some(record) = record {
                     own_hold = own_hold.or(record.registration_hold);
                 }
-                // A member whose store is missing bootstraps under the
-                // lineage its applied designation continues (ADR-0410
-                // Amendment 3): the source decides whether it may.
-                if let (Some(init), Some(designation)) = (state.cluster_init, state.designation)
-                    && designation.kind
-                        == riffdb_storage_api::control_store::ControlDesignationKindV1::Continue
-                {
+                // A member whose store is missing bootstraps naming its
+                // applied designation's anchor incarnation: for a `Fork` the
+                // predecessor the source's minting fact names (ADR-0410
+                // Amendments 3 and 4 decision 3). The source decides whether
+                // it may.
+                if let (Some(init), Some(designation)) = (state.cluster_init, state.designation) {
                     designated_lineage =
                         Some((init.database_id, designation.anchor.history_incarnation));
                 }
@@ -1185,14 +1184,19 @@ pub(crate) fn bind_member_source(
             let lineage = match local_lineage {
                 Some(lineage) => lineage,
                 None => {
-                    let (database_id, history_incarnation) = match settings.first_bootstrap {
-                        Some(first) => (
-                            riffdb_types::DatabaseId::from_bytes(first.database_id)
-                                .map_err(|_| invalid())?,
-                            first.history_incarnation,
-                        ),
-                        None => designated_lineage.ok_or_else(invalid)?,
-                    };
+                    // The applied designation's, when the control store
+                    // holds one; otherwise the join file's (Amendment 4
+                    // decision 3).
+                    let (database_id, history_incarnation) =
+                        match (designated_lineage, settings.first_bootstrap) {
+                            (Some(designated), _) => designated,
+                            (None, Some(first)) => (
+                                riffdb_types::DatabaseId::from_bytes(first.database_id)
+                                    .map_err(|_| invalid())?,
+                                first.history_incarnation,
+                            ),
+                            (None, None) => return Err(invalid()),
+                        };
                     riffdb_storage_api::ChangelogLineageV3::new_with_catalog(
                         database_id,
                         history_incarnation,
@@ -1286,6 +1290,31 @@ pub(crate) fn first_bootstrap_from_join_file() -> bool {
     SETTINGS
         .get()
         .is_some_and(|settings| settings.first_bootstrap.is_some())
+}
+
+/// The endpoints an empty joiner opens to in one round before its first
+/// bootstrap (ADR-0410 Amendment 4 decision 4): the designee
+/// [`designee_endpoint`] names, then every other member its join file
+/// records, in node id order, never itself; at most
+/// `MAX_CONTROL_MEMBERS_V1 - 1` opens.
+pub(crate) fn bootstrap_round() -> Vec<String> {
+    let Some(settings) = SETTINGS.get() else {
+        return Vec::new();
+    };
+    let mut round: Vec<String> = designee_endpoint().into_iter().collect();
+    if let Some(initial) = settings.initial.as_ref() {
+        // Node id order: the membership map's own order.
+        for member in initial.membership.members().values() {
+            if member.tls_identity == settings.own.tls_identity
+                || member.endpoint == settings.own.endpoint
+                || round.contains(&member.endpoint)
+            {
+                continue;
+            }
+            round.push(member.endpoint.clone());
+        }
+    }
+    round
 }
 
 /// The cluster listener endpoint of the member this node streams from: the

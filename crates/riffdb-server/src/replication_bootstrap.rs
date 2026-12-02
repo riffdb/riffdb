@@ -55,6 +55,14 @@ impl BootstrapRebuiltCandidate {
         self.candidate.manifest()
     }
 
+    /// The predecessor lineage the validated store's own minting fact names
+    /// (ADR-0410 Amendment 4 decision 2).
+    pub fn minting_predecessor(
+        &self,
+    ) -> Result<Option<riffdb_storage_api::ChangelogLineageV3>, StorageError> {
+        self.candidate.minting_predecessor()
+    }
+
     /// Publishes only after complete semantic replay and scrub. The returned
     /// owner keeps engine exclusion through the durable replacement boundary.
     pub fn publish(

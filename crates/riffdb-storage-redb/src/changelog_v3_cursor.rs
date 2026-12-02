@@ -1217,6 +1217,32 @@ pub(crate) fn fork_anchor(
     Ok(Some((history.lineage(), receipt)))
 }
 
+/// The predecessor lineage named by the inheritance fact that minted this
+/// snapshot's history incarnation (ADR-0410 Amendment 4 decision 1): one
+/// bounded walk of Audit rows from the history's anchor, each checked by its
+/// exact digest. `None` when a catalog origin minted the incarnation.
+pub(crate) fn fork_predecessor(
+    access: &RedbReadAccess,
+) -> Result<Option<ChangelogLineageV3>, ChangelogCursorErrorV3> {
+    let history = history(access)?;
+    let row = |sequence: riffdb_types::AdministrationSequence| {
+        access
+            .read_value(
+                crate::journal::JournalTable::Audit,
+                crate::keys::encode_audit_key(sequence).as_slice(),
+            )?
+            .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))
+    };
+    let budget = riffdb_types::ProjectionSourceWorkingBudgetV1::new();
+    Ok(
+        crate::native_source_fresh::inheritance::read_minting_predecessor(
+            &row,
+            history.anchor(),
+            &budget,
+        )?,
+    )
+}
+
 fn try_open_switchover_anchor(
     access: &RedbReadAccess,
     history: ChangelogHistoryStateV3,

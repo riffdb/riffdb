@@ -52,6 +52,43 @@ impl RedbPublishedBootstrapCandidate {
 }
 
 impl RedbValidatedBootstrapCandidate {
+    /// The predecessor lineage named by the inheritance fact that minted this
+    /// validated candidate's history incarnation, read from its own Audit rows
+    /// at its history anchor with each named fact checked by its exact digest
+    /// (ADR-0410 Amendment 4 decision 2); `None` when a catalog origin minted
+    /// it. Reads only; the candidate stays private.
+    pub fn minting_predecessor(
+        &self,
+    ) -> Result<Option<riffdb_storage_api::ChangelogLineageV3>, StorageError> {
+        self.owner.verify()?;
+        let database = Database::builder()
+            .set_cache_size(CACHE_BYTES)
+            .create_file(self.owner.file.try_clone().map_err(unavailable)?)
+            .map_err(unavailable)?;
+        let read = database.begin_read().map_err(unavailable)?;
+        let audit = read
+            .open_table(crate::layout::AUDIT)
+            .map_err(crate::error::table_error)?;
+        let row = |sequence: riffdb_types::AdministrationSequence| {
+            audit
+                .get(crate::keys::encode_audit_key(sequence).as_slice())
+                .map_err(crate::error::precommit_storage_error)?
+                .map(|value| value.value().to_vec())
+                .ok_or_else(corrupt)
+        };
+        let budget = riffdb_types::ProjectionSourceWorkingBudgetV1::new();
+        let predecessor = crate::native_source_fresh::inheritance::read_minting_predecessor(
+            &row,
+            self.manifest().fence().history().anchor(),
+            &budget,
+        )?;
+        drop(audit);
+        drop(read);
+        drop(database);
+        self.owner.verify()?;
+        Ok(predecessor)
+    }
+
     /// Publishes one already scrubbed physical candidate without changing its
     /// lineage or adding a source journal. Production server composition must
     /// first finish its sealed semantic projection rebuild. Only absent/empty

@@ -116,7 +116,10 @@ impl BootstrapReceiverJobs {
             }
         })
         .await?;
-        Ok(BootstrapReceiverTransferJob { owner: Some(owner) })
+        Ok(BootstrapReceiverTransferJob {
+            owner: Some(owner),
+            requested: None,
+        })
     }
 }
 
@@ -174,6 +177,10 @@ impl<T, U> Custody<(T, U)> {
 /// a cancelled or failed operation fuses the handle and requires durable resume.
 pub struct BootstrapReceiverTransferJob {
     owner: Option<Custody<RedbBootstrapStage>>,
+    /// The lineage the connection's request named, when it came from one:
+    /// publication checks it against the validated store (ADR-0410
+    /// Amendment 4 decision 2).
+    requested: Option<riffdb_storage_api::ChangelogLineageV3>,
 }
 impl BootstrapReceiverTransferJob {
     /// Last durable page boundary, never a source acknowledgement.
@@ -218,6 +225,7 @@ impl BootstrapReceiverTransferJob {
             owner: Some(owner),
             inputs,
             store_instance,
+            requested: self.requested,
         })
     }
     /// Transfers complete durable pages into a private physical candidate. Resume
@@ -249,6 +257,7 @@ impl BootstrapReceiverTransferJob {
             owner: Some(owner),
             inputs,
             store_instance,
+            requested: self.requested,
         })
     }
 }
@@ -265,6 +274,7 @@ pub struct BootstrapReceiverBuildJob {
     owner: Option<Custody<Build>>,
     inputs: StartupValidationInputs,
     store_instance: StoreInstanceId,
+    requested: Option<riffdb_storage_api::ChangelogLineageV3>,
 }
 impl BootstrapReceiverBuildJob {
     /// Copies one page, advances one replay step, or performs a complete seal or
@@ -323,12 +333,24 @@ impl BootstrapReceiverBuildJob {
     ) -> Result<Custody<(crate::startup::CheckedRedbFollowerStartup, Manifest)>, StorageError> {
         let owner = self.owner.take().ok_or_else(unavailable)?;
         let inputs = self.inputs;
+        let requested = self.requested;
         let returned = run_step(owner, move |state, cancellation| {
             let Build::Ready(candidate) = state else {
                 return Err(StorageError::new(StorageErrorKind::CorruptData, None));
             };
             check_cancel(cancellation)?;
             let manifest = candidate.manifest();
+            // The request named this lineage or the one predecessor the
+            // validated store's own minting fact names (ADR-0410 Amendment 4
+            // decision 2); anything else fails closed before publication.
+            if let Some(requested) = requested
+                && !requested.continues_into(manifest.fence().history().lineage())
+                && !candidate
+                    .minting_predecessor()?
+                    .is_some_and(|predecessor| requested.continues_into(predecessor))
+            {
+                return Err(StorageError::new(StorageErrorKind::CorruptData, None));
+            }
             let published = candidate.publish(&path)?;
             check_cancel(cancellation)?;
             let applier = published.activate_cancellable(inputs, Arc::clone(cancellation))?;

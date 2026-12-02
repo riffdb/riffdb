@@ -153,7 +153,10 @@ impl BootstrapReceiverJobs {
         .await
         .map_err(storage)?;
         Ok(BootstrapReceiverConnection {
-            transfer: Some(BootstrapReceiverTransferJob { owner: Some(owner) }),
+            transfer: Some(BootstrapReceiverTransferJob {
+                owner: Some(owner),
+                requested: Some(crate::replication_source::request_lineage(&request)?),
+            }),
             stream: Some(stream),
             deadline,
             eof: false,
@@ -241,8 +244,13 @@ pub(super) fn validate_manifest(
         request.maximum_transitions,
     )
     .map_err(Failure::Source)?;
+    // A source may cut the artifact on the incarnation that a `Fork` minted
+    // after the one this request names (ADR-0410 Amendment 4 decisions 1 and
+    // 2): its predecessor is checked against the validated store's own
+    // minting fact before publication. Any other incarnation is foreign.
+    let forked = history.lineage().history_incarnation() > lineage.history_incarnation();
     if history.lineage().database_id() != lineage.database_id()
-        || history.lineage().history_incarnation() != lineage.history_incarnation()
+        || (history.lineage().history_incarnation() != lineage.history_incarnation() && !forked)
     {
         return Err(Failure::Source(R::ForeignLineage));
     }
@@ -251,7 +259,7 @@ pub(super) fn validate_manifest(
     // configured, never below that lineage or this member's vote (ADR-0403
     // decision 6, as Raft's InstallSnapshot carries its term).
     let epoch = history.lineage().leadership_epoch();
-    if epoch < lineage.leadership_epoch()
+    if (!forked && epoch < lineage.leadership_epoch())
         || crate::control_plane_host::vote_cell()
             .is_some_and(|vote| !vote.admits_frame_epoch(epoch))
     {

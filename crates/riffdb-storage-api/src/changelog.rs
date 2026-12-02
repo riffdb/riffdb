@@ -910,6 +910,15 @@ pub trait PublishedDurableSnapshot: Send + Sync {
         Ok(None)
     }
 
+    /// The predecessor lineage named by the inheritance fact that minted this
+    /// snapshot's history incarnation (ADR-0410 Amendment 4 decision 1), or
+    /// `None` when none names one. Legacy backends name none.
+    fn fork_predecessor_v3(
+        &self,
+    ) -> Result<Option<crate::ChangelogLineageV3>, crate::ChangelogCursorErrorV3> {
+        Ok(None)
+    }
+
     /// Reads one exact row from the pinned published snapshot.
     fn read_value(
         &self,

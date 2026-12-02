@@ -89,6 +89,15 @@ impl PublishedDurableSnapshot for RedbPublishedSnapshot {
         crate::changelog_v3_cursor::fork_anchor(&self.access, predecessor, after)
     }
 
+    fn fork_predecessor_v3(
+        &self,
+    ) -> Result<
+        Option<riffdb_storage_api::ChangelogLineageV3>,
+        riffdb_storage_api::ChangelogCursorErrorV3,
+    > {
+        crate::changelog_v3_cursor::fork_predecessor(&self.access)
+    }
+
     /// A consumer reads resolved values: a history stub never crosses this
     /// port (ADR-0263 Amendment 3 C3).
     fn read_value(

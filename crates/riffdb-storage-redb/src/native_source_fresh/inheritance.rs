@@ -436,6 +436,9 @@ pub(crate) struct MintingFactV1 {
     /// keeps them under a later epoch.
     pub(crate) database_id: riffdb_types::DatabaseId,
     pub(crate) history_incarnation: u64,
+    /// The predecessor lineage an inheritance fact names (a `Fork`, or a
+    /// restore stamp); `None` for an incarnation a catalog origin minted.
+    pub(crate) predecessor: Option<ChangelogLineageV3>,
 }
 
 /// Resolves the minting fact of `anchor`'s incarnation with at most four point
@@ -457,6 +460,48 @@ pub(crate) fn read_minting_fact(
         .ok_or_else(|| value_error(()))?;
     let named = audit_row(audit, administration)?;
     minting_fact_named_by(audit, administration, &named, budget)
+}
+
+/// The predecessor lineage named by the inheritance fact that minted
+/// `anchor`'s incarnation (ADR-0410 Amendment 4 decision 1), read from the
+/// pinned snapshot by `row` with the same bounded walk and digest checks as
+/// [`read_minting_fact`]; `None` for an incarnation a catalog origin minted.
+pub(crate) fn read_minting_predecessor(
+    row: &dyn Fn(AdministrationSequence) -> Result<Vec<u8>, StorageError>,
+    anchor: ChangelogHistoryPointV3,
+    budget: &ProjectionSourceWorkingBudgetV1,
+) -> Result<Option<ChangelogLineageV3>, StorageError> {
+    let administration = anchor
+        .frontier()
+        .administration()
+        .ok_or_else(|| value_error(()))?;
+    let named = bounded_row(row, administration, INHERITANCE_CAP)?;
+    let fact = minting_fact_by(row, administration, &named, budget)?;
+    let origin = bounded_row(
+        row,
+        fact.original_origin.administration_sequence(),
+        ORIGIN_CAP,
+    )?;
+    verify_native_catalog_origin_envelope_digest_admitted_v1(
+        &origin,
+        fact.original_origin.digest(),
+        budget,
+    )
+    .map_err(source_decode_error)?;
+    Ok(fact.predecessor)
+}
+
+/// One Audit row read by `row`, refused above `cap` bytes.
+fn bounded_row(
+    row: &dyn Fn(AdministrationSequence) -> Result<Vec<u8>, StorageError>,
+    sequence: AdministrationSequence,
+    cap: usize,
+) -> Result<Vec<u8>, StorageError> {
+    let encoded = row(sequence)?;
+    if encoded.len() > cap {
+        return Err(value_error(()));
+    }
+    Ok(encoded)
 }
 
 /// One bounded Audit row by sequence.
@@ -483,6 +528,19 @@ fn minting_fact_named_by(
     budget: &ProjectionSourceWorkingBudgetV1,
 ) -> Result<MintingFactV1, StorageError> {
     let row = |sequence: AdministrationSequence| audit_row(audit, sequence);
+    let fact = minting_fact_by(&row, administration, named, budget)?;
+    verify_original_origin(audit, fact.original_origin, budget)?;
+    Ok(fact)
+}
+
+/// The minting fact `named` at `administration` names, each further row read
+/// by `row` (at most two), without the original origin's check.
+fn minting_fact_by(
+    row: &dyn Fn(AdministrationSequence) -> Result<Vec<u8>, StorageError>,
+    administration: AdministrationSequence,
+    named: &[u8],
+    budget: &ProjectionSourceWorkingBudgetV1,
+) -> Result<MintingFactV1, StorageError> {
     let fact = match riffdb_proto::envelope::inspect_readable_record_role_v1(named) {
         Ok(
             "riffdb.storage.v1.StoredAuthoritativeCatalogTransitionV1"
@@ -527,7 +585,6 @@ fn minting_fact_named_by(
             fact
         }
     };
-    verify_original_origin(audit, fact.original_origin, budget)?;
     Ok(fact)
 }
 
@@ -563,6 +620,7 @@ fn minting_fact_at(
                 ),
                 database_id: parts.database_id,
                 history_incarnation: parts.publication_binding.history_incarnation,
+                predecessor: None,
             }
         }
         StoredAdministrationAuditRecordV1::SourceInheritance(inheritance) => {
@@ -575,6 +633,7 @@ fn minting_fact_at(
                 original_origin: parts.original_origin,
                 database_id: parts.successor_lineage.database_id(),
                 history_incarnation: parts.successor_lineage.history_incarnation(),
+                predecessor: Some(parts.predecessor_history.lineage()),
             }
         }
         _ => return Err(value_error(())),
