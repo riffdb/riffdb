@@ -43675,12 +43675,14 @@ work_packages:
   - crates/riffdb-storage-redb/src/changelog_source_accounting.rs
   - crates/riffdb-storage-redb/src/changelog_source_accounting_holds.rs
   - crates/riffdb-storage-redb/src/source_continuation.rs
+  - crates/riffdb-storage-redb/src/replication_registration_maintenance.rs
   - crates/riffdb-server/src/lifecycle_service.rs
   - crates/riffdb-server/src/replication_source.rs
   - crates/riffdb-server/src/replication_source_tests.rs
   - crates/riffdb-server/src/replication_bootstrap_source.rs
   - crates/riffdb-server/src/replication_acknowledgement_turns.rs
   - crates/riffdb-server/src/replication_operational_status.rs
+  - crates/riffdb-server/src/replication_registration_worker.rs
   - crates/riffdb-server/src/cutover_quorum.rs
   - crates/riffdb-server/src/daemon_online_migration.rs
   - crates/riffdb-server/src/online_migration_driver.rs
