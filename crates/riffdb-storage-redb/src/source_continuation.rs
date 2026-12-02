@@ -62,23 +62,23 @@ impl SourceContinuationFootprint {
                 match mutation.table() {
                     T::Meta => {
                         // The non-recursive receipt owner alone applies this checked
-                        // allocator. Ordinary mixed metadata remains a closed set.
+                        // allocator. Every other metadata key is classified by the
+                        // full catalog, V2 and V3 singletons included, exactly as
+                        // `captured` classifies it; an unknown key fails closed.
                         mutation.key()
                             == N::NextChangelogTransaction
                                 .metadata_key()
                                 .map(str::as_bytes)
                                 .unwrap_or_default()
-                            || riffdb_storage_api::AuthoritativeStateCatalogV3
-                                .lookup_base("meta", mutation.key())
-                                .is_some_and(|namespace| {
-                                    unchanged_source_or_append(
-                                        namespace.into(),
-                                        mutation.key(),
-                                        mutation.expected_hash(),
-                                        mutation.value(),
-                                        prior,
-                                    )
-                                })
+                            || meta_namespace(mutation.key()).is_some_and(|namespace| {
+                                unchanged_source_or_append(
+                                    namespace,
+                                    mutation.key(),
+                                    mutation.expected_hash(),
+                                    mutation.value(),
+                                    prior,
+                                )
+                            })
                     }
                     table => composite_table_namespace(table).is_some_and(|namespace| {
                         unchanged_source_or_append(
@@ -378,6 +378,13 @@ const fn composite_table_namespace(table: T) -> Option<N> {
         T::OutboxStatus => N::OutboxStatus,
         T::ApplicationInstallationCampaigns => N::ApplicationInstallationCampaigns,
     })
+}
+
+/// The catalog namespace of one mixed metadata key, from the whole closed
+/// catalog (V1, the V2 primary admission and the V3 source allocator), or
+/// `None` for a key no namespace declares.
+fn meta_namespace(key: &[u8]) -> Option<N3> {
+    riffdb_storage_api::AuthoritativeStateCatalogV3.lookup("meta", key)
 }
 
 /// Whether one mutation keeps the qualification epoch: every `Independent`

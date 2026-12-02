@@ -479,52 +479,99 @@ mod an_independent_write_keeps_the_qualification_epoch {
         );
         assert_eq!(epoch(&ports), before, "a new audit-by-request row keeps it");
         let mut moved = before;
-        // Every RetainedHistory namespace a receipt can carry: its first
-        // existing row is rewritten in place, byte for byte. A replacement is
-        // never one of continuation's appends, so each moves the epoch.
+        // Every RetainedHistory namespace of the catalog is either carried
+        // here or shown unable to ride a receipt. A carried one has its
+        // first existing row rewritten in place, byte for byte; a
+        // replacement is never one of continuation's appends, so each moves
+        // the epoch. None is skipped for want of a row.
         let mut carried = Vec::new();
-        for namespace in N::ALL {
-            if crate::source_continuation::source_dependence(namespace.into())
+        let mut uncarriable = Vec::new();
+        for namespace in riffdb_storage_api::AuthoritativeStateCatalogV3.namespaces() {
+            if crate::source_continuation::source_dependence(namespace)
                 != crate::source_continuation::SourceDependence::RetainedHistory
-                || M::put(namespace, b"probe", None, b"row").is_err()
-                    && namespace.metadata_key().is_none()
             {
+                continue;
+            }
+            let key = namespace.metadata_key().unwrap_or("probe");
+            // A receipt carries only replicated authoritative rows: the
+            // receipt's own mutation constructor refuses a replication
+            // control namespace (source-only, lineage-shared or
+            // follower-local), whatever its key.
+            if namespace.class()
+                != riffdb_storage_api::ReplicationAuthorityClassV1::ReplicatedAuthoritative
+            {
+                assert_eq!(
+                    M::put(namespace, key.as_bytes(), None, b"row").unwrap_err(),
+                    riffdb_storage_api::ChangelogV3Error::InvalidNamespace,
+                    "{namespace:?} cannot ride a receipt"
+                );
+                uncarriable.push(namespace);
                 continue;
             }
             let read = ports.shared.database.begin_read().unwrap();
             let (key, value) = match namespace.metadata_key() {
                 Some(key) => {
                     let meta = read.open_table(crate::layout::META).unwrap();
-                    let Some(value) = meta.get(key).unwrap() else {
-                        continue;
-                    };
+                    let value = meta
+                        .get(key)
+                        .unwrap()
+                        .unwrap_or_else(|| panic!("{namespace:?} has its metadata row"));
                     (key.as_bytes().to_vec(), value.value().to_vec())
                 }
                 None => {
-                    let table = redb::TableDefinition::<&[u8], &[u8]>::new(
-                        riffdb_storage_api::AuthoritativeNamespaceV3::from(namespace).table(),
-                    );
+                    let table = redb::TableDefinition::<&[u8], &[u8]>::new(namespace.table());
                     let table = read.open_table(table).unwrap();
-                    let Some(row) = redb::ReadableTable::first(&table).unwrap() else {
-                        continue;
-                    };
+                    let row = redb::ReadableTable::first(&table)
+                        .unwrap()
+                        .unwrap_or_else(|| panic!("{namespace:?} has a row"));
                     (row.0.value().to_vec(), row.1.value().to_vec())
                 }
             };
             drop(read);
-            let Ok(mutation) = M::replace(namespace, &key, &value, &value) else {
-                continue;
-            };
-            prepared(&ports, saga, vec![mutation]);
+            prepared(
+                &ports,
+                saga,
+                vec![M::replace(namespace, &key, &value, &value).unwrap()],
+            );
             let now = epoch(&ports);
             assert!(now > moved, "a {namespace:?} write moves the epoch");
             moved = now;
             carried.push(namespace);
         }
-        assert!(
-            carried.contains(&N::AuditByRequest) && carried.contains(&N::Audit),
-            "{carried:?}"
+        // Hand-reviewed against the catalog declarations: the seven
+        // replicated authoritative RetainedHistory namespaces ride a receipt;
+        // the replication control ones never do, and move the epoch only
+        // through the closed owners' `unknown()` footprints.
+        use riffdb_storage_api::{AuthoritativeNamespaceV2 as N2, AuthoritativeNamespaceV3 as N3};
+        assert_eq!(
+            carried,
+            [
+                N::Audit,
+                N::AuditByRequest,
+                N::FormatVersion,
+                N::DatabaseIdentity,
+                N::RecordRegistry,
+                N::HistoryIncarnation,
+                N::ChangelogV2RotationReceipt,
+            ]
+            .map(N3::from)
         );
+        let mut expected_uncarriable = [
+            N::CleanCloseLifecycle,
+            N::AuthoritativeStateCatalog,
+            N::LeadershipEpoch,
+            N::ChangelogHistoryState,
+            N::NextChangelogTransaction,
+            N::ReplicationFollowerState,
+            N::ReplicationSourceHolds,
+            N::ChangelogHistory,
+        ]
+        .map(N3::from)
+        .to_vec();
+        expected_uncarriable.push(N3::Existing(N2::ReplicationPrimaryAdmission));
+        uncarriable.sort();
+        expected_uncarriable.sort();
+        assert_eq!(uncarriable, expected_uncarriable);
         assert!(!walk.qualifies(moved));
         let _lease = ports.shared.mutation_gate.acquire().unwrap();
         let raw = ports.shared.database.begin_write().unwrap();
@@ -701,5 +748,121 @@ mod an_independent_write_keeps_the_qualification_epoch {
             .unwrap();
         ports.shared.commit_durable(raw).unwrap();
         assert!(epoch(&ports) > moved, "an unknown() footprint moves it");
+    }
+}
+
+/// `ADR-0416` Amendment 2: `ProjectionSourceAllocator` is read by source
+/// validation yet `Independent`, because every continuation re-reads and
+/// re-validates it from the successor root (`continue_source` ->
+/// `root.history()` -> `read_checkpoint_roots` -> `validate_roots` ->
+/// `validate_source_allocator`). A canonical change keeps the epoch and is
+/// accepted on continuation; a foreign, undecodable or missing allocator
+/// fails that continuation closed, so a stale value is never trusted.
+// req: REP-006, STO-030
+#[test]
+fn a_changed_source_allocator_is_revalidated_by_every_continuation() {
+    use riffdb_storage_api::{
+        AuthoritativeNamespaceV3 as N3, ProjectionCheckpointOrdinalAllocatorV1 as Allocator,
+        ProjectionCheckpointOrdinalPositionV1 as Position,
+    };
+    let key = N3::ProjectionSourceAllocator.metadata_key().unwrap();
+    let (_scope, ports, states) = crate::changelog_v3_control_tests::fixture();
+    let incarnation = states[0].lineage().history_incarnation();
+    let epoch = || {
+        ports
+            .shared
+            .source_continuation_epoch
+            .load(Ordering::Acquire)
+    };
+    let encoded = |incarnation| {
+        riffdb_storage_api::proto_codec::encode_projection_checkpoint_ordinal_allocator_v1(
+            &Allocator::new(incarnation, Position::Exhausted).unwrap(),
+        )
+        .unwrap()
+        .as_bytes()
+        .to_vec()
+    };
+    let original = ports
+        .shared
+        .database
+        .begin_read()
+        .unwrap()
+        .open_table(crate::layout::META)
+        .unwrap()
+        .get(key)
+        .unwrap()
+        .expect("a catalog V3 store holds the source allocator")
+        .value()
+        .to_vec();
+
+    // A canonical allocator change after a completed walk, through the
+    // captured Immediate path: an Independent write that keeps the epoch.
+    let mut walk = qualified_walk(&ports);
+    while !walk.advance(EvidencePageLimit::new(64).unwrap()).unwrap() {}
+    let bound = epoch();
+    {
+        let _lease = ports.shared.mutation_gate.acquire().unwrap();
+        let write = crate::changelog_v3_write::CapturedImmediateWrite::begin(
+            &ports.shared.database,
+            crate::RedbCommitProfile::Hardened,
+            ChangelogAttributionV3::OutboxTransition,
+        )
+        .unwrap();
+        write
+            .open_table(crate::layout::META)
+            .unwrap()
+            .insert(key, encoded(incarnation).as_slice())
+            .unwrap();
+        write.finish().unwrap().commit(&ports.shared).unwrap();
+    }
+    assert_eq!(epoch(), bound, "an allocator write keeps the epoch");
+    let root = ports.shared.capture_checkpoint_root().unwrap();
+    assert!(
+        walk.continue_on(root, bound).unwrap(),
+        "the continuation re-validates the changed allocator and reuses the walk"
+    );
+
+    // A forged, corrupt or missing allocator, stored below every writer as
+    // corruption would be, with the walk bound to the epoch that store left,
+    // as an Independent write would keep it: the continuation re-reads the
+    // allocator and fails closed.
+    for (case, forged) in [
+        (
+            "a foreign history incarnation",
+            Some(encoded(incarnation + 1)),
+        ),
+        ("an undecodable value", Some(b"not-an-allocator".to_vec())),
+        ("a missing value", None),
+    ] {
+        let mut walk = qualified_walk(&ports);
+        while !walk.advance(EvidencePageLimit::new(64).unwrap()).unwrap() {}
+        {
+            let _lease = ports.shared.mutation_gate.acquire().unwrap();
+            let write = ports.shared.database.begin_write().unwrap();
+            {
+                let mut meta = write.open_table(crate::layout::META).unwrap();
+                match &forged {
+                    Some(value) => drop(meta.insert(key, value.as_slice()).unwrap()),
+                    None => drop(meta.remove(key).unwrap()),
+                }
+            }
+            ports.shared.commit_durable(write).unwrap();
+        }
+        let current = epoch();
+        walk.bind_qualification(current);
+        let root = ports.shared.capture_checkpoint_root().unwrap();
+        assert_eq!(
+            walk.continue_on(root, current).unwrap_err().kind(),
+            StorageErrorKind::CorruptData,
+            "{case} fails the continuation closed"
+        );
+        let _lease = ports.shared.mutation_gate.acquire().unwrap();
+        let write = ports.shared.database.begin_write().unwrap();
+        write
+            .open_table(crate::layout::META)
+            .unwrap()
+            .insert(key, original.as_slice())
+            .unwrap();
+        ports.shared.commit_durable(write).unwrap();
     }
 }

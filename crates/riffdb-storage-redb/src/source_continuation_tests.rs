@@ -294,25 +294,87 @@ fn continuation_footprint_refuses_old_audit_preimages_and_control_changes() {
     assert!(!unknown.is_append_only());
 }
 
-/// `ADR-0416` Amendment 1 decision 1: the namespaces source validation reads,
-/// or that fix the lineage, catalog, registry or format history is read
-/// under, are exactly these.
-const RETAINED_HISTORY: [N; 15] = [
-    N::ChangelogHistory,
-    N::ChangelogHistoryState,
-    N::NextChangelogTransaction,
-    N::ReplicationSourceHolds,
-    N::Audit,
-    N::AuditByRequest,
-    N::LeadershipEpoch,
-    N::AuthoritativeStateCatalog,
-    N::DatabaseIdentity,
-    N::HistoryIncarnation,
-    N::RecordRegistry,
-    N::FormatVersion,
-    N::CleanCloseLifecycle,
-    N::ChangelogV2RotationReceipt,
-    N::ReplicationFollowerState,
+const fn v1(namespace: N) -> N3 {
+    N3::Existing(N2::Existing(namespace))
+}
+
+/// Hand-reviewed table, kept apart from `source_dependence` on purpose so a
+/// change to either must be reconciled here (`ADR-0416` Amendment 1 decision
+/// 1, Amendment 2). Each `RetainedHistory` namespace of the whole catalog
+/// (V1, V2 and V3) with where source validation reads it, or why it fixes
+/// the lineage, catalog, registry or format history is read under. Reviewed
+/// against `changelog_v3_roots::validate_root_evidence`, the
+/// `RetainedHistoryValidation` receipt and audit phases, and
+/// `rebind_native_evidence`.
+const RETAINED_HISTORY: [(N3, &str); 16] = [
+    (
+        v1(N::ChangelogHistory),
+        "the receipts the walk validates; validate_terminal",
+    ),
+    (
+        v1(N::ChangelogHistoryState),
+        "decoded and checked by validate_root_evidence",
+    ),
+    (
+        v1(N::NextChangelogTransaction),
+        "checked by history.validate_allocator",
+    ),
+    (
+        v1(N::ReplicationSourceHolds),
+        "the registrations and fences the walk validates",
+    ),
+    (
+        v1(N::Audit),
+        "the walk's audit phase and primary admission validation",
+    ),
+    (v1(N::AuditByRequest), "the walk's audit phase"),
+    (
+        v1(N::LeadershipEpoch),
+        "the lineage validate_root_evidence checks",
+    ),
+    (
+        v1(N::AuthoritativeStateCatalog),
+        "the catalog digest of the lineage",
+    ),
+    (v1(N::DatabaseIdentity), "the database of the lineage"),
+    (v1(N::HistoryIncarnation), "the incarnation of the lineage"),
+    (
+        v1(N::RecordRegistry),
+        "the registry admission of validate_root_evidence",
+    ),
+    (v1(N::FormatVersion), "the format history is read under"),
+    (
+        v1(N::CleanCloseLifecycle),
+        "checked absent for an attached follower; source lifecycle",
+    ),
+    (
+        v1(N::ChangelogV2RotationReceipt),
+        "the V2-to-V3 rotation history is read under",
+    ),
+    (
+        v1(N::ReplicationFollowerState),
+        "decoded and checked against the lineage",
+    ),
+    (
+        N3::Existing(N2::ReplicationPrimaryAdmission),
+        "validate_admission and rebind_native_evidence",
+    ),
+];
+
+/// Read by source validation yet `Independent` under Amendment 2: every
+/// continuation re-reads and re-validates each from the successor root
+/// (`continue_source` -> `root.history()` -> `read_checkpoint_roots` ->
+/// `validate_roots`), so a stale value is never trusted.
+const REVALIDATED_ON_CONTINUATION: [(N3, &str); 3] = [
+    (
+        v1(N::NextApplicationSequence),
+        "decode_physical_frontier against the tail",
+    ),
+    (
+        v1(N::NextAdministrationSequence),
+        "decode_physical_frontier against the tail",
+    ),
+    (N3::ProjectionSourceAllocator, "validate_source_allocator"),
 ];
 
 // req: REP-006, STO-030
@@ -324,34 +386,31 @@ const RETAINED_HISTORY: [N; 15] = [
 #[test]
 fn every_namespace_has_one_source_dependence_shared_by_every_footprint() {
     let prior = AdministrationSequence::new(7).unwrap();
-    for namespace in N::ALL {
-        let expected = if RETAINED_HISTORY.contains(&namespace) {
+    let retained = RETAINED_HISTORY.map(|(namespace, _)| namespace);
+    let mut classified = 0;
+    for namespace in riffdb_storage_api::AuthoritativeStateCatalogV3.namespaces() {
+        classified += 1;
+        let expected = if retained.contains(&namespace) {
             SourceDependence::RetainedHistory
         } else {
             SourceDependence::Independent
         };
-        assert_eq!(
-            source_dependence(namespace.into()),
-            expected,
-            "{namespace:?}"
-        );
+        assert_eq!(source_dependence(namespace), expected, "{namespace:?}");
         // A replacement, never an append: only an Independent write keeps it.
         assert_eq!(
-            unchanged_source_or_append(
-                namespace.into(),
-                b"key",
-                Some([1; 32]),
-                Some(b"row"),
-                Some(prior)
-            ),
+            unchanged_source_or_append(namespace, b"key", Some([1; 32]), Some(b"row"), Some(prior)),
             expected == SourceDependence::Independent,
             "{namespace:?}"
         );
     }
-    assert_eq!(
-        source_dependence(N3::Existing(N2::ReplicationPrimaryAdmission)),
-        SourceDependence::RetainedHistory
-    );
+    assert_eq!(classified, 70, "the whole closed catalog is classified");
+    for (namespace, read) in REVALIDATED_ON_CONTINUATION {
+        assert_eq!(
+            source_dependence(namespace),
+            SourceDependence::Independent,
+            "{namespace:?} ({read}) is re-validated by every continuation"
+        );
+    }
     for namespace in [
         N3::ProjectionSourceRows,
         N3::ProjectionSourceObjects,
@@ -380,4 +439,66 @@ fn every_namespace_has_one_source_dependence_shared_by_every_footprint() {
         CompositeMutationV1::replace(T::Audit, b"key".to_vec(), b"old", b"row".to_vec()).unwrap();
     assert!(!SourceContinuationFootprint::composite(Some(prior), &[replaced]).is_append_only());
     assert!(!SourceContinuationFootprint::unknown().is_append_only());
+}
+
+// req: REP-006, STO-030
+/// The composite journal path classifies every mixed metadata key by the
+/// same exhaustive classification `captured` uses, the V2 primary admission
+/// and the V3 projection-source allocator included, and an undeclared key
+/// fails closed.
+#[test]
+fn the_composite_path_classifies_every_metadata_key_as_captured_does() {
+    let prior = AdministrationSequence::new(7).unwrap();
+    let history = crate::changelog_v3_control_tests::fixture().2[0];
+    let mut classified = Vec::new();
+    for namespace in riffdb_storage_api::AuthoritativeStateCatalogV3.namespaces() {
+        if namespace.table() != "meta" {
+            continue;
+        }
+        let key = namespace.metadata_key().expect("a metadata singleton");
+        let composite = SourceContinuationFootprint::composite(
+            Some(prior),
+            &[CompositeMutationV1::replace(
+                T::Meta,
+                key.as_bytes().to_vec(),
+                b"old",
+                b"row".to_vec(),
+            )
+            .unwrap()],
+        )
+        .is_append_only();
+        // The receipt owner's checked allocator rides the journal on its own
+        // exception; every other key follows the shared classification.
+        let expected = namespace == N::NextChangelogTransaction
+            || source_dependence(namespace) == SourceDependence::Independent;
+        assert_eq!(composite, expected, "{namespace:?}");
+        if let Ok(mutation) =
+            AuthoritativeMutationV3::replace(namespace, key.as_bytes(), b"old", b"row")
+            && namespace != N::NextChangelogTransaction
+        {
+            assert_eq!(
+                SourceContinuationFootprint::captured(history, &[mutation]).is_append_only(),
+                composite,
+                "{namespace:?}: captured and composite disagree"
+            );
+        }
+        classified.push(namespace);
+    }
+    for namespace in [
+        N3::ProjectionSourceAllocator,
+        N3::Existing(N2::ReplicationPrimaryAdmission),
+    ] {
+        assert!(classified.contains(&namespace), "{namespace:?}");
+    }
+    assert!(
+        !SourceContinuationFootprint::composite(
+            Some(prior),
+            &[
+                CompositeMutationV1::put(T::Meta, b"undeclared/v1".to_vec(), b"row".to_vec())
+                    .unwrap()
+            ]
+        )
+        .is_append_only(),
+        "an undeclared metadata key fails closed"
+    );
 }
