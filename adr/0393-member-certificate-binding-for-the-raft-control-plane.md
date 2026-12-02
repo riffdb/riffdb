@@ -7,7 +7,9 @@ date: 2026-11-22
 accepted: 2026-11-23
 acceptance: 'maintainer, in session, 2026-11-23: exact text and annex accepted as they stand at 375786247'
 requires: [ADR-0387, ADR-0331, ADR-0178, ADR-0018]
-amends: [ADR-0387, ADR-0331]
+amends:
+  - ADR-0387 and ADR-0331, by the decisions above.
+  - ADR-0387 decisions 6c and 7 and annex 4.2's hand-over, and SPEC by new CPC-031 (Amendment 1 decisions 6 and 9).
 supersedes: []
 requirements: [REP-003, NET-003, NET-004, NET-007, CPC-021, CPC-022, CPC-023, CPC-024, CPC-025, CPC-026]
 packages: [WP-982, WP-984]
@@ -15,6 +17,14 @@ packages: [WP-982, WP-984]
 # pending requirement CPC-021..CPC-026 owned by WP-982 or WP-984, worded in
 # docs/architecture/CONTROL-PLANE-MEMBER-AUTHENTICATION-PENDING-REQUIREMENTS.md
 # and added to SPEC.md, this record and the packages by the acceptance commit.
+# Amendment 1's planned proof is registered at acceptance as pending
+# requirement CPC-031, owned by WP-984 and worded in its decision 9, until its
+# tests land (Amendment 1 decision 10):
+# a_member_keeps_answering_peers_while_its_generation_is_offline,
+# a_switchover_moves_the_term_once,
+# a_rebuilding_member_swaps_in_without_a_term_change,
+# a_member_without_a_serving_generation_never_leads,
+# a_revoked_removed_or_foreign_peer_is_refused_while_the_generation_is_offline.
 obligations: []
 review_triggers:
   - A control RPC, or a stream whose follower hold is a member's, is served on a leaf not checked against the recorded TLS identity of the member it claims, or a wildcard entry, the subject common name or any name form other than dNSName and iPAddress binds a member.
@@ -24,6 +34,7 @@ review_triggers:
   - The control-plane client accepts a server leaf not valid under decision 3 for the target's recorded identity, or the primary counts an acknowledgement toward quorum from a stream not bound to that voter.
   - Member issuance signs other than with ring, reads entropy itself, issues a leaf with more than one SAN, without both clientAuth and serverAuth or beyond 90 days, or member matching adds a certificate-parsing dependency or parser.
   - A `member replace` accepts the replaced member's identity, or a `member add` an identity another member records.
+  - Under Amendment 1, a control RPC is admitted through a data generation's lifecycle, or its credential or permission is read from anything but a serving generation or the retained replication authority, or that authority holds a record not re-read as its generation stopped serving; or a node without a serving generation starts an election, accepts a leadership transfer, or runs with `enable_leader_restore` on.
 ---
 # ADR-0393: Member Certificate Binding For The Raft Control Plane
 
@@ -186,6 +197,134 @@ short-lived certificates and an optional CRL.
     `CPC-021` to `CPC-026` in the annex
     `docs/architecture/CONTROL-PLANE-MEMBER-AUTHENTICATION-PENDING-REQUIREMENTS.md`,
     part of this record at its accepted revision, with its acceptance steps.
+
+### Amendment 1: a process-held control endpoint (proposed)
+
+WP-984 found on 2026-12-02 (also WP-982 review F2) that a member serves
+control RPCs only while its data generation is admitted. In
+`crates/riffdb-server/src/lifecycle.rs`, `admit_control_plane` and
+`security_context` both require `ordinary_admission_available()`; the offline
+lifecycle `quarantine_multi_database_generation` (`daemon.rs`) installs has
+neither; and the control service reaches both through `select_lifecycle`
+(`riffdb-api-grpc/src/control_plane.rs`). The Raft task is already held by the
+process and keeps running. So while a generation is quarantined, restarting or
+rebuilding (crossing a `Fork` anchor, a sibling-store rebuild, a promotion or
+demotion), the member hears no appends and campaigns; its log is current, so
+it wins; it cannot designate itself, so the attempt hands over (annex 4.2);
+and each new term moves the vote epoch, so ADR-0410 decision 3's swap never
+finds its vote at the source's epoch. Read in OpenRaft 0.10.1 [R]:
+`Raft::runtime_config().elect(bool)` gates every automatic election; only a
+leadership-transfer target and the restarted-leader campaign
+(`enable_leader_restore`, on by default) bypass it. etcd answers peers from
+the process whatever its backend is doing, and a learner never campaigns.
+
+1. **The process owns the endpoint.** The control-plane host creates one
+   control endpoint when the plane starts and registers it with the gRPC
+   application for the one database the plane governs, beside the lifecycle
+   routes, not inside one. It lives until the process stops. Quarantine,
+   restart, rebuild, promotion, demotion and hibernation replace routes and
+   never remove, replace or wake it. The control service selects it by the
+   database metadata, not by `select_lifecycle`. With no endpoint, or a store
+   not yet loaded, a request is refused retryable `UNAVAILABLE` (CPC-023).
+2. **Its security context.** The member CA, optional CRL, own leaf and their
+   NET-007 reload, and the applied membership, already belong to the process.
+   Decision 4(c)'s credential and (d)'s permission are read from the serving
+   generation (item 5) when there is one, as today. When there is none they are
+   read from the *retained replication authority*: the stored capability
+   records, at most `MAX_CONTROL_MEMBERS_V1`, that authenticated a control RPC
+   with the permission while a generation served, each re-read from that
+   generation as it stops serving, before its store closes, and dropped if the
+   re-read finds it revoked, expired or no longer granting the permission. The
+   same authenticator and policy evaluate it at the current clock. A credential
+   not retained, or any credential if the re-read failed or no generation has
+   served in this process, is refused retryable `UNAVAILABLE`. Nothing is
+   retained across a restart.
+3. **Order of checks unchanged.** Decision 4's order and refusals stand; only
+   the source of (c) and (d) changes. Revocation still applies: removal through
+   the applied membership (decision 10), the CRL and CA rotation at the
+   handshake, leaf expiry at (c), and a credential revoked or expired in the
+   node's last applied capability state at (c) and (d). A revocation reaches a
+   follower only by replication, which needs a serving generation, so the
+   retained authority is the latest such state the node holds.
+4. **What stays generation-dependent.** Append, Vote, PreVote and
+   InstallSnapshot touch only the control store and are always served.
+   FrontierReport reads the bound generation's durable frontier under the
+   report lock and, with none bound, refuses in band as `Unavailable`, which the
+   leader counts as no report. TransferLeader to a node without a serving
+   generation is refused in band as `Unavailable` (item 6). Outside the control
+   service nothing changes: `StreamChangelog`, bootstrap, registration and
+   every application request need a serving generation and answer `UNAVAILABLE`
+   (`service_not_ready`), which members and joiners retry (ADR-0414
+   Amendment 3).
+5. **Serving generation.** A node has one while a data generation's graph is
+   bound to its plane (ADR-0387's binding at graph build) and its frontier is
+   readable under the report lock. It ends when the graph unbinds, before its
+   store closes. The plane observes both synchronously.
+6. **Campaign rule.** A member stands for election only while it has a
+   serving generation.
+   - (a) The plane starts with OpenRaft's `enable_elect` off and
+     `enable_leader_restore` `Some(false)`. Binding a serving generation calls
+     `elect(true)`; unbinding calls `elect(false)` before the store closes.
+     Pre-vote stays `Some(true)` (ADR-0387 decision 7). Without restore, a
+     restarted former leader starts as a follower and can lead again only at
+     a higher term, so no log id is reused.
+   - (b) A node without one refuses TransferLeader (item 4), the only library
+     path past `enable_elect`. A leader transfers (decision 6c, annex 4.2's
+     hand-over) only to a voter that answered a frontier report in its term.
+   - (c) Without one, a member still grants or refuses votes and pre-votes by
+     the Raft rules, acknowledges appends and persists its vote.
+   - (d) A leader whose generation stops keeps its term, admission closed by
+     ADR-0387 decision 5. If no generation serves within L, it transfers by (b)
+     to the best-ranked reporter of its term, or with none keeps its term and
+     retries. It never starts a new term itself.
+   So a node with no serving generation never becomes leader.
+7. **Fencing.** The vote cell (ADR-0387 decision 6a) belongs to the process
+   and is published at `save_vote` while no generation serves, so a returning
+   or swapped-in store is fenced by every vote cast meanwhile. Decision 5's
+   admission is unchanged. Heartbeat acknowledgements still count toward the
+   control lease; data acknowledgements remain bound to member streams
+   (decision 8). Terms move only on a real leader failure, so ADR-0410
+   decision 3's swap can complete.
+8. **Interface safety.** No application, CLI, configuration, MCP or SDK
+   surface changes. Nothing can turn the campaign rule off, admit a control
+   RPC without decision 4's checks, or widen the retained authority beyond
+   credentials the node authenticated while serving, re-read at the last
+   moment it could. A leaf alone still grants nothing (NET-004), and no
+   refusal names an identity.
+9. **`CPC-031`**, added by the acceptance commit: "A control-plane member MUST
+   serve control RPCs from an endpoint its process holds, under `CPC-022`'s
+   checks, while its data generation is quarantined, restarting, rebuilding,
+   promoting or demoting, reading the credential and permission from its
+   serving generation or, without one, only from records its last serving
+   generation re-read as it stopped, and MUST refuse any other credential as
+   retryable `UNAVAILABLE`. A member without a serving generation MUST start no
+   election and MUST refuse a leadership transfer; a leader MUST transfer only
+   to a voter that reported in its term."
+10. **Proofs (WP-984).** Real daemons, three voters and a learner, production
+    durability, in `tests/replication_control_plane/endpoint.rs`, written first
+    and RED on main where reachable:
+    `a_member_keeps_answering_peers_while_its_generation_is_offline` (a
+    follower's offline maintenance and generation restart: a member's control
+    RPCs are answered throughout, and the leader's term and the follower's vote
+    epoch are unchanged across it); `a_switchover_moves_the_term_once` (both
+    nodes answer throughout a promotion and demotion);
+    `a_rebuilding_member_swaps_in_without_a_term_change` (RED once WP-984's
+    rebuild lands; it cannot complete on main);
+    `a_member_without_a_serving_generation_never_leads` (a voter in offline
+    maintenance when the leader is killed never leads, never receives a
+    transfer, and designation completes once it serves again); and
+    `a_revoked_removed_or_foreign_peer_is_refused_while_the_generation_is_offline`
+    (a valid member is answered; a credential revoked before the maintenance,
+    a never-seen credential, a removed member, a CRL-listed leaf and a
+    foreign-CA leaf are each refused with their typed outcome). A
+    `riffdb-replication` probe pins that `elect(false)` suppresses a due
+    election, that `enable_leader_restore` `Some(false)` restarts a leader as a
+    follower, and that a transfer is the only path past `elect(false)`.
+11. **Rejected.** Authenticating peers by the member leaf alone while the
+    generation is down, as etcd does, contradicts NET-004 and ADR-0414
+    Amendment 1 decision 5. Keeping the old store open for (c) and (d) blocks
+    the restore and swap that replace its files. Capability rows in the
+    control store are new replicated state (option 4).
 
 ## Options considered
 
