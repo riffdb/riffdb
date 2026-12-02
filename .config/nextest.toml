@@ -133,16 +133,18 @@ slow-timeout = { period = "30s", terminate-after = 8, grace-period = "10s" }
 # ADR-0417's real-daemon cases. The crash test kills eight in-place
 # checkpoints (two triggers, four points), each followed by two reopens,
 # about 300 s in one process; the retirement case fills two compact extents
-# and then waits for online retention to retire one, about 130 s alone. Keep
-# every kill point, reopen and assertion.
-filter = 'binary_id(=riffdb-server::in_place_checkpoint_crash)'
+# and then waits for online retention to retire one, about 130 s alone. The
+# sustained outbox case paces 71,680 ordered writes beside 224 deliveries,
+# about 190 to 230 s alone in a debug build. Keep every kill point, reopen,
+# turn and assertion.
+filter = 'binary_id(=riffdb-server::in_place_checkpoint_crash) | binary_id(=riffdb-server::sustained_delivery_in_place)'
 slow-timeout = { period = "30s", terminate-after = 20, grace-period = "10s" }
 
 [[profile.ci.overrides]]
 # ADR-0317's lazy-spare daemon cases drive several fullness rotations or a
 # failed in-line fill each, 45 to 70 s alone; a loaded runner needs margin
 # over 120 s. Keep every rotation and assertion.
-filter = 'binary_id(=riffdb-server::lazy_spare_preparation) | binary_id(=riffdb-server::sustained_delivery_in_place)'
+filter = 'binary_id(=riffdb-server::lazy_spare_preparation)'
 slow-timeout = { period = "30s", terminate-after = 8, grace-period = "10s" }
 
 [[profile.ci.scripts]]
