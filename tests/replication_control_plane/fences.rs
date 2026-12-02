@@ -38,7 +38,7 @@ fn last_number(line: &str) -> u64 {
 
 /// Node `id`'s application frontier as its own Stats report it: what its
 /// published reads have applied.
-async fn applied_on(voters: &Voters, id: u64) -> Option<u64> {
+pub(super) async fn applied_on(voters: &Voters, id: u64) -> Option<u64> {
     let mut client = voters.fixture.client(name(id)).await;
     let stats = client
         .stats(

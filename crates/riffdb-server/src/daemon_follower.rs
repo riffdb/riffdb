@@ -296,10 +296,12 @@ async fn start_inner(
                 latest = Some(failure);
             }
         }
-        // A round in which every member other than the one the file names
-        // answers NOT_DESIGNEE means the file lacks the designee (ADR-0410
-        // Amendment 4 decisions 4 and 6).
-        if first_bootstrap && others_not_designee == others && (others > 0 || named_not_designee) {
+        // A round in which every member the file records other than this
+        // node, the one it names among them, answers NOT_DESIGNEE means the
+        // file lacks the designee (ADR-0410 Amendment 4 decisions 4 and 6).
+        // A named designee that is unavailable for now may still be the
+        // designee, so the file is current and the round repeats.
+        if first_bootstrap && named_not_designee && others_not_designee == others {
             return Err(DaemonError::Config(ServerConfigError::ControlPlaneJoin(
                 crate::config::ControlPlaneJoinRefusal::JoinFileStale,
             )));

@@ -105,6 +105,220 @@ async fn a_follower_with_progress_is_never_bootstrapped_again() {
     assert_eq!(node3, 1, "one registration of node 3's hold");
 }
 
+/// The registration rows of member `member`'s hold in node `id`'s closed
+/// store: whether its registration and its bootstrap hold exist. Each is
+/// keyed by the hold id and its kind, so a hold id has at most one of each.
+fn hold_rows(voters: &Voters, id: u64, member: u64) -> (bool, bool) {
+    use redb::ReadableDatabase as _;
+    use riffdb_storage_api::{
+        ReplicationSourceHoldIdV1, ReplicationSourceHoldKindV1, ReplicationSourceHoldV1,
+    };
+    drop(open_primary(&voters.fixture.database(name(id))));
+    let database = redb::ReadOnlyDatabase::open(voters.fixture.database(name(id))).unwrap();
+    let read = database.begin_read().unwrap();
+    let table = read
+        .open_table(redb::TableDefinition::<&[u8], &[u8]>::new(
+            riffdb_storage_api::AuthoritativeNamespaceV1::ReplicationSourceHolds.table(),
+        ))
+        .unwrap();
+    let hold = ReplicationSourceHoldIdV1::new(super::failover::hold(member)).unwrap();
+    let present = |kind| {
+        let key = ReplicationSourceHoldV1::storage_key_for(hold, kind);
+        table.get(key.as_slice()).unwrap().is_some()
+    };
+    (
+        present(ReplicationSourceHoldKindV1::FollowerAcknowledgement),
+        present(ReplicationSourceHoldKindV1::Bootstrap),
+    )
+}
+
+/// ADR-0410 Amendment 3 test 4 (decisions 3, 5 and 7): after a `Fork`, a
+/// member whose store was lost bootstraps from the designee under the
+/// registration the designee wrote at its anchor, and the bootstrap completes
+/// through a kill at each step: the source after the commit that writes the
+/// bootstrap hold and returns the registration to awaiting bootstrap, the
+/// receiver mid-transfer with a page durable, the receiver after it
+/// published its store and before it attaches, and the source on either side
+/// of the attachment's commit. The deposed primary is restarted over its own
+/// store after the `Fork`: it releases nothing, but it reports, so each
+/// restart of the source is designated again (a frontier report needs a
+/// serving generation, which the rebuilding member does not have, ADR-0393
+/// Amendment 1 decision 4). Each such designation steps the source's epoch
+/// during the bootstrap, and the member attaches at the later point
+/// (ADR-0403 decision 6). After every kill the hold id has one registration
+/// and at most one bootstrap hold, and until the member attaches nothing
+/// counts it: with the deposed primary stopped again, a write is admitted but
+/// not released. That needs the rebuilding member's vote and heartbeat
+/// acknowledgements, so it also proves that a member takes part in its
+/// control plane before its first data generation serves (ADR-0393
+/// Amendment 1 decision 6(c)); before that, its plane started only with its
+/// first graph, the source's lease lapsed and the write was refused. Once
+/// attached, the held write is released as the original commit, the
+/// bootstrap hold is gone, and the member holds the designee's incarnation
+/// at its latest epoch and every released commit.
+// req: CPC-029
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "pending the ADR-0410 amendment under which a bootstrap stream carries the sender's current epoch and lineage: until then the receiver refuses the source's resumed pre-step artifact as StaleEpoch after step 1"]
+async fn a_bootstrap_from_an_anchor_registration_completes_after_a_kill_at_each_step() {
+    let deadline = Instant::now() + 16 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare(63).await;
+    let crossing = voters.fixture.root().join("crossing.hold");
+    std::fs::write(&crossing, b"").unwrap();
+    let crossing_path = crossing.to_str().unwrap().to_owned();
+    let step = voters.fixture.root().join("bootstrap.hold");
+    let step_path = step.to_str().unwrap().to_owned();
+    let attach = voters.fixture.root().join("attach.hold");
+    let attach_path = attach.to_str().unwrap().to_owned();
+    let environment = [
+        ("RIFFDB_TEST_CROSSING_HOLD", crossing_path.as_str()),
+        ("RIFFDB_TEST_BOOTSTRAP_HOLD", step_path.as_str()),
+    ];
+    voters.form(&environment, deadline).await;
+    released_on(&voters, 1, 0x72, deadline).await;
+    voters.kill(1);
+    let (designee, _) = await_designee(&voters, None, deadline);
+    let other = 5 - designee;
+    expect_line(
+        voters.node(other),
+        &format!("{OBSERVED}\tcrossing-held"),
+        deadline,
+    );
+    // Its store is lost before it crosses; its control store survives.
+    voters.kill(other);
+    let database = voters.fixture.database(name(other));
+    let control = riffdb_storage_redb::control_store_path(&database);
+    for entry in std::fs::read_dir(database.parent().unwrap()).unwrap() {
+        let path = entry.unwrap().path();
+        if path == control {
+            continue;
+        }
+        if path.is_dir() {
+            std::fs::remove_dir_all(&path).unwrap();
+        } else {
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+    std::fs::remove_file(&crossing).unwrap();
+    // The deposed primary returns over its own store: refused writes, but a
+    // serving generation that reports.
+    voters.start(1, &environment);
+    let first = format!(
+        "1:{}:{}",
+        hex(voters.lineage.database_id().as_bytes()),
+        voters.lineage.history_incarnation()
+    );
+    let member = [
+        ("RIFFDB_TEST_CONTROL_FIRST_BOOTSTRAP", first.as_str()),
+        ("RIFFDB_TEST_BOOTSTRAP_HOLD", step_path.as_str()),
+        ("RIFFDB_TEST_ATTACH_HOLD", attach_path.as_str()),
+    ];
+    let held = |voters: &Voters, id: u64, at: &str| {
+        expect_line(
+            voters.node(id),
+            &format!("{OBSERVED}\tbootstrap-held\t{at}"),
+            deadline,
+        );
+    };
+    let epoch = |voters: &Voters| {
+        use riffdb_storage_api::ReplicationPrimaryAdmissionReadPort as _;
+        open_primary(&voters.fixture.database(name(designee)))
+            .read_replication_primary_admission()
+            .unwrap()
+            .lineage()
+            .leadership_epoch()
+    };
+    // After every kill: one registration, at most one bootstrap hold.
+    let custody = |voters: &Voters| {
+        let (registered, bootstrap) = hold_rows(voters, designee, other);
+        assert!(registered, "the member's registration remains");
+        bootstrap
+    };
+
+    // 1. The source, after the commit that writes the bootstrap hold and
+    // returns the registration to awaiting bootstrap.
+    std::fs::write(&step, "begun").unwrap();
+    voters.start(other, &member);
+    held(&voters, designee, "begun");
+    voters.kill(designee);
+    assert!(custody(&voters), "the bootstrap hold committed");
+    let begun = epoch(&voters);
+    std::fs::write(&step, "transfer").unwrap();
+    voters.start(designee, &environment);
+
+    // 2. The receiver, mid-transfer with a page durable.
+    held(&voters, other, "transfer");
+    voters.kill(other);
+    std::fs::write(&step, "").unwrap();
+    std::fs::write(&attach, b"").unwrap();
+    voters.start(other, &member);
+
+    // 3. The receiver, after it published its store and before it attaches:
+    // nothing counts it, so with the deposed primary stopped a write is
+    // admitted, under the rebuilding member's heartbeat acknowledgements,
+    // but not released.
+    expect_line(
+        voters.node(other),
+        &format!("{OBSERVED}\tattach-held"),
+        deadline,
+    );
+    voters.kill(1);
+    unreleased_on(&voters, designee, 0x73, deadline).await;
+    voters.kill(other);
+    std::fs::remove_file(&attach).unwrap();
+    voters.start(1, &environment);
+
+    // 4. The source, before and then after the attachment's commit.
+    std::fs::write(&step, "attach-before").unwrap();
+    voters.start(other, &member);
+    held(&voters, designee, "attach-before");
+    voters.kill(designee);
+    assert!(custody(&voters), "not attached: the bootstrap hold remains");
+    std::fs::write(&step, "attach-after").unwrap();
+    voters.start(designee, &environment);
+    held(&voters, designee, "attach-after");
+    voters.kill(designee);
+    assert!(!custody(&voters), "attached: the bootstrap hold is removed");
+    std::fs::remove_file(&step).unwrap();
+    voters.start(designee, &environment);
+
+    // Attached and counted: the held write is released as the original
+    // commit, and a new one is released.
+    let retried = released_on(&voters, designee, 0x73, deadline).await;
+    assert!(retried.replayed, "the retry answers the original commit");
+    let fresh = released_on(&voters, designee, 0x74, deadline).await;
+    assert!(!fresh.replayed);
+    voters.stop(other);
+    voters.stop(designee);
+    assert!(!custody(&voters), "no bootstrap hold remains");
+    use riffdb_storage_api::ReplicationPrimaryAdmissionReadPort as _;
+    let lineage = open_primary(&voters.fixture.database(name(designee)))
+        .read_replication_primary_admission()
+        .unwrap()
+        .lineage();
+    assert!(lineage.history_incarnation() > voters.lineage.history_incarnation());
+    assert!(
+        lineage.leadership_epoch() > begun,
+        "the source stepped its epoch during the bootstrap"
+    );
+    let history = super::oracle::follower(&database)
+        .durable_history()
+        .unwrap();
+    assert_eq!(
+        history.lineage(),
+        lineage,
+        "the member holds the designee's incarnation at its current epoch"
+    );
+    assert!(
+        history
+            .tail()
+            .frontier()
+            .application()
+            .map(|head| head.get())
+            >= fresh.commit_sequence,
+        "the member holds every released commit"
+    );
+}
+
 /// Reads `process`'s lines for `window` and answers whether none of them
 /// starts with `unwanted`: a bounded check that something did not happen
 /// while a test holds the state it asserts.
@@ -316,6 +530,21 @@ async fn a_member_at_the_tail_crosses_in_place_after_a_slow_promotion() {
         .await;
     let acknowledged = released_on(&voters, 1, 0x72, deadline).await;
     assert!(!acknowledged.replayed);
+    // A release waits for one follower; both must hold the write for the
+    // survivor that is not designated to be exactly at the predecessor tail.
+    let written = acknowledged.commit_sequence.unwrap();
+    for id in [2, 3] {
+        while super::fences::applied_on(&voters, id)
+            .await
+            .is_none_or(|applied| applied < written)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "node {id} never applied the write"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
     std::fs::write(&held, b"").unwrap();
     voters.kill(1);
     let (designee, _) = await_designee(&voters, None, deadline);

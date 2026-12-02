@@ -83,7 +83,7 @@ impl PublishedReplicationSource {
         // Amendment 4 decisions 1 and 2): one Audit walk, at begin and at
         // resume. Any other incarnation stays a foreign lineage.
         let requested = request.clone();
-        let lineage = bounded_read(Arc::clone(&permit), move || {
+        let (lineage, current) = bounded_read(Arc::clone(&permit), move || {
             let history = pin
                 .authoritative_state_v3()
                 .map_err(storage_failure)?
@@ -108,12 +108,12 @@ impl PublishedReplicationSource {
             let handshake = handshake(&requested, lineage, history.tail())?;
             ChangelogFrameCursorV3::open(pin.as_ref(), handshake)
                 .map_err(ReplicationFailure::Source)?;
-            Ok(lineage)
+            Ok((lineage, current))
         })
         .await
         .map_err(|_| ReplicationFailure::Unavailable)??;
         if expected
-            .is_some_and(|manifest| !lineage.continues_into(manifest.fence().history().lineage()))
+            .is_some_and(|manifest| !manifest.fence().history().lineage().continues_into(current))
         {
             return Err(invalid());
         }
@@ -126,12 +126,15 @@ impl PublishedReplicationSource {
         while !build.advance().await.map_err(storage_failure)? {}
         let mut held = build.finish().await.map_err(storage_failure)?;
         let manifest = held.manifest().await.map_err(storage_failure)?;
-        // A bootstrap installs the source's current state, including an epoch
-        // its continued designation stepped to since the receiver's lineage
-        // was configured (ADR-0403 decision 6): the receiver's lineage must
-        // continue into the artifact's.
+        // The artifact is cut on the source's lineage when its bootstrap hold
+        // was written (ADR-0410 Amendment 4 decision 2). A continued
+        // designation may have stepped the source's epoch since, including
+        // across a restart that resumed the artifact: the artifact's lineage
+        // then continues into the stepped one, and the receiver attaches at
+        // the later point (ADR-0403 decision 6, Amendment 4 decision 7). The
+        // request was admitted against the current lineage above.
         if expected.is_some_and(|expected| expected != manifest)
-            || !lineage.continues_into(manifest.fence().history().lineage())
+            || !manifest.fence().history().lineage().continues_into(current)
             || *after_page > manifest.page_count()
         {
             return Err(invalid());
