@@ -44248,7 +44248,14 @@ work_packages:
       13 of 13 (10 at load average 17 to 34) and its first-proposal test 10 of 10 (load average 21
       to 37). The full online_migration_cutover_matrix (62 passed, 2 measurement ignores),
       contract_migration_recovery, the riffdb-server lib (860) and the gate cancellation tests
-      pass, as do the storage-api and storage-redb receipt tests.
+      pass, as do the storage-api and storage-redb receipt tests. The first acceptance run found
+      two consequences, both resolved here - the exhausted-attempts proof outlasts nextest's
+      generic 120 s watchdog (280.8 s alone under the ci profile; a timeout scoped to it is added),
+      and multi_version_coexistence stalled at its 180 s watchdog because its barrier parked the
+      saga worker inside a writer turn for 60 s per claim, which a drain bounded by the hold
+      deadline cannot pass (on main it passed only because back-to-back deferrals caught the gap
+      between parks). Its barrier now stops the saga between steps outside the turn; the campaign
+      passes on this branch (71.8 s) and with main's implementation (44.0 s).
     decisions_taken:
     - D counts from the gate's proposal mode and is checked again inside the Activating critical
       section under the receipt lock, after the coordinator seal; past it the attempt seals the
@@ -44262,6 +44269,9 @@ work_packages:
       start a new one, and the pause write falls back to a retry if it cannot commit.
     - In fixture builds a test's own barrier parks are credited to D; induced delays are not, so
       the proofs spend the deadline only on simulated slowness.
+    - A writer outside the gate that holds its turn past the hold deadline ends every attempt,
+      and the migration pauses after ten; the coexistence campaign's saga barrier, which modelled
+      no real saga, was reworked rather than the drain left unbounded (coordinator ruling).
     - A receipt may carry last_withdrawal with zero proposal attempts (an exhausted run that ended
       every attempt before Proposed); the decode invariant that rejected it is removed.
     hazards: The quorum arm uses the scripted follower of the quorum proposal tests; a real
@@ -44270,4 +44280,8 @@ work_packages:
       unthrottled writers on a loaded host may never converge, so the proofs pace their writers;
       that is a catch-up throughput limit, not a hold-deadline one. WP-1009's first-proposal test
       now accepts a Deadline withdrawal before the activating attempt. wait_active_for_auth keeps
-      a blocking thread waiting in ceiling-length slices while a committed swap runs.
+      a blocking thread waiting in ceiling-length slices while a committed swap runs. A saga
+      worker turn spans its claim and every advance of the claimed sagas; a batch of sagas
+      whose steps together outlast the hold deadline would end attempts the same way, which no
+      test measures. scripts/check-named-artifacts fails on ADR-0384 and ADR-0399 names this
+      package does not touch.
