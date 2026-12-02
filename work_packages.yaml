@@ -43611,23 +43611,23 @@ work_packages:
     scale: One in-memory point per registered hold (at most 16) and at most one persisted hold advance per hold per second, one row in a transaction that already commits and one qualification-epoch move per carrying commit; acknowledgement cost does not grow with history or write rate.
   human_review_triggers: *id001
 - id: WP-1010
-  name: Lazy, progress-paced journal spare preparation
+  name: In-place journal checkpoints, fullness-only rotation, and lazy paced spare preparation
   tier: guarantee
   depends_on: [WP-877, WP-828]
-  objective: After exact acceptance of ADR-0317 Amendment 1, start journal spare preparation
-    in both extent profiles only once the active extent's checkpoint progress reaches 1/4
-    (items 1 and 2), pace its synced 2 MiB chunks against that progress so the spare is due
-    at 7/8 (item 3), complete a missing spare synchronously and unpaced at a ceiling-driven or
-    reanchor rotation (item 4), count rotations that wait (item 5), and keep the crash and
-    recovery behaviour of item 6. After exact acceptance of Amendment 2, defer an on-demand
-    rotation that finds no spare instead of filling under the writer lease, count the source
-    bound in preparation progress after the first on-demand rotation, refuse rather than fence
-    on a failed fill, publish progress at each frame append, and count waits by trigger.
-  requirements: [STO-032, REC-001, PERF-008]
-  required_adrs: [ADR-0317, ADR-0263, ADR-0280, ADR-0113, ADR-0318]
+  objective: Re-scoped 2026-12-02 to one plan with ADR-0417. After exact acceptance of
+    ADR-0417, make every checkpoint, scheduled or on-demand, materialize in place and advance
+    the active extent's anchor after its durable redb commit, and rotate only a full extent or
+    on a required reanchor. Build ADR-0317 Amendment 1 as amended by ADR-0417 (preparation
+    keyed to extent fullness, started at 1/4 and paced to 7/8), and Amendment 2 items 3 to 7 as
+    amended (refuse rather than fence on a failed fill, progress at each frame append, census
+    by trigger); items 1 and 2 are withdrawn and are not built. Reuses the paused wp1010-c2
+    work (a668647b5).
+  requirements: [STO-032, REC-001, REC-002, PERF-008, EFF-002]
+  required_adrs: [ADR-0417, ADR-0317, ADR-0263, ADR-0271, ADR-0280, ADR-0113, ADR-0318, ADR-0416]
   allowed_paths:
   - work_packages.yaml
   - adr/0317-compact-journal-extent-profile-and-lazy-spare-allocation.md
+  - adr/0417-source-drains-checkpoint-in-place-without-rotating-the-journal.md
   - crates/riffdb-storage-redb/**
   - crates/riffdb-server/Cargo.toml
   - crates/riffdb-server/src/daemon.rs
@@ -43635,85 +43635,33 @@ work_packages:
   - crates/riffdb-storage-redb/Cargo.toml
   - crates/riffdb-sim/src/media.rs
   - tests/storage_recovery/lazy_spare_preparation.rs
+  - tests/storage_recovery/in_place_checkpoint_crash.rs
+  - tests/outbox/sustained_delivery_in_place.rs
   - benchmarks/perf-surface/**
   - docs/configuration.md
   - docs/backup-restore.md
   - release/RELEASE_NOTES.md
   deliverables:
-  - Checkpoint progress, the 1/4 preparation threshold at open and admission, and no preparation at checkpoint install, for both JournalExtentProfile values in crates/riffdb-storage-redb (Amendment 1 items 1 and 2).
-  - Progress-paced extent preparation that keeps ADR-0280's 2 MiB synced chunks and publication order, pauses through the journal media port for one chunk's duration while on schedule, and drops pacing when a rotation waits (items 3 and 4).
-  - A ceiling-driven or reanchor rotation that finds no published spare marks any in-flight preparation urgent and joins it, or creates the spare unpaced, before it takes the journal runtime, and a rotation-wait counter by trigger (ceiling, reanchor, on-demand) with on-demand deferrals counted separately, reported beside the writer census (Amendment 1 items 4 and 5, Amendment 2 items 3 and 5).
-  - "Amendment 2 item 1: an on-demand rotation (outbox or event-consumer oversized suffix, source checkpoint request) that finds no published spare starts or hastens the background preparation and defers; an outbox or consumer admission releases the writer lease, waits off it for that one preparation, and retries, and the oversized-suffix branch no longer treats a deferral as a failed rotation."
-  - "Amendment 2 item 2: after a store's first on-demand rotation, until close, preparation progress is the larger of checkpoint progress and the source ratios (suffix transitions over 256, encoded bytes over 1 MiB), held in memory only."
-  - "Amendment 2 item 3: a failed preparation, in-line or awaited, refuses one admission with LimitExceeded (capacity) or Unavailable, never CommitStatusUnknown, with the journal runtime untouched and no fence; only failures from the active extent's first rename on fence."
-  - "Amendment 2 item 4: progress stored, and the threshold checked, after each frame append and at each overlay publication, including with a checkpoint in flight or an unpublished suffix; a seal-only job chained behind a preparation does not mark it urgent."
-  - SimJournalMedia in crates/riffdb-sim/src/media.rs overrides the extent-preparation clock and pause so ADR-0113 simulation schedules the paced pause (Amendment 1 item 3).
-  - outbox_load_never_fills_a_spare_under_the_writer_lease, failed_spare_fill_refuses_one_admission_and_keeps_serving and stale_progress_never_delays_spare_preparation in tests/storage_recovery/lazy_spare_preparation.rs, written first and RED on the wp1010 head f4b3519bf, as Amendment 2 item 7 specifies.
-  - At closure, ADR-0317 front-matter obligations owned by WP-1010 for the three Amendment 1 item 9 tests and the three Amendment 2 item 7 tests, each proof tagged to STO-032, REC-001 or PERF-008, replacing the front-matter comment that names them.
-  - fresh_database_first_deploy_prepares_no_spare_extent in tests/storage_recovery/lazy_spare_preparation.rs, written first and RED on main, showing through a real daemon that bootstrap and the first contract deploy leave no .riffjournal.spare or .riffjournal.next.prep and never enter extent maintenance, and that load past the threshold publishes a spare before the next rotation.
-  - sustained_writes_never_rotate_onto_an_unprepared_spare in the same file, through at least four rotations with every rotation consuming a published spare and the wait counter at 0, plus a control with preparation held at a test-fixtures hook in which the rotation completes synchronously, the counter reads 1, and no acknowledged command is lost.
-  - crash_during_paced_spare_preparation_recovers_and_reprepares_at_threshold in the same file, killing the process during a pause, between chunks, before the header write, and between the publishing rename and the directory sync; each of two reopens recovers every acknowledged command, holds no scratch or spare file, and prepares again only past the threshold.
-  - Updated Compact deferral test (compact_extent_profile_defers_spare_until_utilization_threshold_or_checkpoint_rotation) for the 1 MiB physical threshold, and the ADR-0280 zero-fill tests extended to the paced path with at most one 2 MiB chunk unsynced.
-  - 'Perf regression check: perf-surface reports first-deploy wall time on a fresh database and the rotation-wait counter beside the timed-window writer_busy_us_per_doc; a release-profile A/B (no test-fixtures) against the pre-change main at 1 and 32 clients, recorded in the closure, shows the first deploy no slower than main and the fresh-database lifecycle (open, bootstrap, first deploy, one write, clean close) faster with spare preparation removed, writer_busy_us_per_doc within host spread, and zero rotation waits. The same A/B and the sustained-write no-wait margin are also shown on the C3D bench host (plan scope edit approved by the coordinator under delegated authority). Under Amendment 2 the A/B adds a perf-surface outbox variant on the C3D bench host at 1 and 32 clients, recording outbox transitions per second, ordered-write p99 latency and waits by trigger, against main and the wp1010 head.'
-  - docs/configuration.md extent_profile text and docs/backup-restore.md extent-creation text for lazy spare preparation, including Amendment 2's on-demand deferral and the typed, non-fencing refusal of a failed fill, and a release-notes entry.
+  - "ADR-0417 decisions 1 to 4: start_async_checkpoint never rotates; every checkpoint cuts the published suffix in place, recording the batch's end position, frontier and hash and keeping the lane, generation and physical byte count; the scheduled and on-demand triggers only start it; the journal rotates only at the fullness threshold (capacity less one maximum padded frame) or on a required reanchor, and a frame that would cross capacity waits off the lease and lands whole in the new extent."
+  - "ADR-0417 decisions 5 to 7: the worker commits the unchanged materialization with immediate durability, reads back and checks the batch's last frame, writes the anchored header to the inactive slot and syncs it before publishing completion; installation starts no sealer; one header writer at a time; a checkpoint on a store without V3 recovery roots fences."
+  - "ADR-0317 Amendment 1 as amended: progress is extent fullness; preparation starts at p >= 1/4 at open, after recovery and at each frame admission, never at install, and is paced in ADR-0280's synced 2 MiB chunks to be ready at p = 7/8; a fullness or reanchor rotation that finds no spare marks the preparation urgent and joins it, or fills unpaced, before it takes the runtime."
+  - "ADR-0317 Amendment 2 items 3 to 5 as amended: a failed preparation refuses one admission with LimitExceeded or Unavailable, never CommitStatusUnknown, with no fence before the first rename; progress stored after each frame append; the census counts rotations by trigger (fullness, reanchor), rotations that completed a spare, and in-place checkpoints by trigger (scheduled, on-demand), reported beside the writer census."
+  - SimJournalMedia in crates/riffdb-sim/src/media.rs overrides the extent-preparation clock and pause so ADR-0113 simulation schedules the paced pause.
+  - "Tests written first and RED on a668647b5: sustained_outbox_delivery_never_rotates_the_journal (with its consumer variant) in tests/outbox/sustained_delivery_in_place.rs; in_place_checkpoint_crash_recovers_every_acknowledged_command and journal_rotates_only_when_the_extent_is_full in tests/storage_recovery/in_place_checkpoint_crash.rs; fresh_database_first_deploy_prepares_no_spare_extent, sustained_writes_never_rotate_onto_an_unprepared_spare, crash_during_paced_spare_preparation_recovers_and_reprepares_at_threshold, failed_spare_fill_refuses_one_admission_and_keeps_serving (in-line fullness case) and stale_progress_never_delays_spare_preparation in tests/storage_recovery/lazy_spare_preparation.rs, each as ADR-0417 Checks and ADR-0317 as amended specify."
+  - Storage tests that in-place and rotating checkpoints of the same frames leave identical redb contents and source-continuation footprints, that ADR-0416 Amendment 1's checkpoint-materialization epoch case passes, and that a sealed footer at the maximum entry count fits its compiled bounds; the Compact deferral test updated for fullness.
+  - At closure, ADR-0417 and ADR-0317 front-matter obligations owned by WP-1010 for the public-boundary tests above, each tagged to STO-032, REC-001, REC-002, PERF-008 or EFF-002, replacing the ADR-0317 front-matter comment that names them.
+  - "Perf gate, release profile on the C3D bench host at 32 clients against a668647b5, recorded in the closure: the perf-surface outbox variant sustains delivery with ordered writes at least 2,000 per second, no admission waits over 1 s, ordered-write p99 within host spread, zero rotation waits, and the base variant's throughput and writer_busy_us_per_doc not regressed; plus the fresh-database first-deploy and lifecycle A/B Amendment 1 item 9 names."
+  - docs/configuration.md extent_profile text and docs/backup-restore.md extent text for in-place checkpoints, fullness-only rotation, lazy spare preparation and the typed non-fencing refusal of a failed fill, and a release-notes entry.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-1010
   - ./scripts/ci-all
-  exit_gate: A fresh Standard database's first deploy prepares no spare, sustained writes rotate
-    only onto published spares with the wait counter at 0, an outbox workload never fills a
-    spare under the writer lease, a failed fill refuses one admission without fencing, a crash
-    during paced preparation recovers every acknowledged command, and the release-profile A/B,
-    including the outbox variant, shows no regression.
+  exit_gate: Every checkpoint materializes in place and the journal rotates only when full or
+    on reanchor; a fresh database prepares no spare; sustained writes rotate only onto
+    published spares; outbox and consumer delivery beside ordered writes rotates nothing early;
+    a crash at every checkpoint and preparation step recovers every acknowledged command
+    exactly once; a failed fill refuses one admission without fencing; and the C3D perf gate
+    passes.
   standing_design_tests:
-    interface_safety: No application, CLI, MCP, SDK or configuration surface changes; no caller can start, skip or hasten a preparation, or make a rotation proceed without a validated, generation-monotonic empty extent.
-    scale: At most one preparation per database, at most one 2 MiB chunk unsynced, pauses bounded by one chunk's duration, a synchronous fill bounded by one extent and only on a ceiling-driven or reanchor rotation, no fill on an on-demand rotation's path, and no spare on disk below a quarter of checkpoint progress.
-  human_review_triggers: *id001
-- id: WP-1011
-  name: On-demand journal checkpoints advance the anchor in place
-  tier: guarantee
-  depends_on: [WP-1010]
-  objective: After exact acceptance of ADR-0417, serve every on-demand checkpoint (an outbox
-    or event-consumer admission that finds an oversized suffix, a retention source reclamation
-    or a follower's checkpoint request) by materializing the published suffix off the writer
-    lease and advancing the active extent's anchor in place after the durable redb commit
-    (decisions 1 to 5), keep rotation for ADR-0317 Amendment 1's rotating triggers and
-    reanchor only, and remove ADR-0317 Amendment 2's on-demand deferral and source-ratio
-    progress (decision 8).
-  requirements: [REC-001, REC-002, STO-032, EFF-002]
-  required_adrs: [ADR-0417, ADR-0263, ADR-0271, ADR-0317, ADR-0280, ADR-0416]
-  allowed_paths:
-  - work_packages.yaml
-  - adr/0417-source-drains-checkpoint-in-place-without-rotating-the-journal.md
-  - crates/riffdb-storage-redb/**
-  - crates/riffdb-server/Cargo.toml
-  - crates/riffdb-server/src/daemon.rs
-  - crates/riffdb-server/src/operational_logging/diagnostics.rs
-  - tests/outbox/sustained_delivery_in_place.rs
-  - tests/storage_recovery/in_place_checkpoint_crash.rs
-  - benchmarks/perf-surface/**
-  - docs/backup-restore.md
-  - release/RELEASE_NOTES.md
-  deliverables:
-  - "Decisions 1 and 2: start_async_checkpoint rotates only when a rotating trigger (progress p >= 1) or a required reanchor holds; any other start cuts the published suffix in place, recording the batch's end position, frontier and hash, keeping the lane, generation and physical byte count, and taking, preparing or sealing no extent."
-  - "Decision 3: the checkpoint worker commits the unchanged materialization with immediate durability, then reads back the batch's last frame, checks it against the cut, writes the anchored header to the inactive slot and syncs it before publishing completion; installation of an in-place checkpoint starts no sealer."
-  - "Decision 4: the active header has one writer at a time, the checkpoint-slot owner, with no overlap with rotation, recovery or seal; decision 6: an on-demand checkpoint on a store without V3 recovery roots is an invariant violation that fences."
-  - "Decision 8: ADR-0317 Amendment 2 items 1 and 2 and the on-demand rotation-wait count are removed; the oversized-suffix branch waits off the lease for the in-place checkpoint and retries; the checkpoint census counts in-place checkpoints beside rotations."
-  - sustained_outbox_delivery_never_rotates_the_journal in tests/outbox/sustained_delivery_in_place.rs, with its event-consumer variant, through a real daemon under production durability, written first and RED on the WP-1010 head.
-  - in_place_checkpoint_crash_recovers_every_acknowledged_command and follower_and_retention_checkpoint_requests_do_not_rotate in tests/storage_recovery/in_place_checkpoint_crash.rs, written first and RED on the WP-1010 head.
-  - Storage tests showing an in-place and a rotating checkpoint of the same frames produce identical redb contents and source-continuation footprints, the ADR-0416 Amendment 1 checkpoint-materialization epoch case passing for both, and the refusal without V3 recovery roots.
-  - At closure, ADR-0417 front-matter obligations owned by WP-1011 for the three named public-boundary tests, each tagged to REC-001, REC-002, STO-032 or EFF-002.
-  - "Perf gate: release profile on the C3D bench host, the perf-surface outbox variant at 1 and 32 clients against the WP-1010 head, with delivery paced so the suffix exceeds the bound, recording outbox transitions per second, the longest admission wait, ordered-write p99, in-place checkpoints, rotations and rotation waits; recorded in the closure."
-  - docs/backup-restore.md extent text for in-place checkpoints and rotation only on rotating triggers, and a release-notes entry.
-  acceptance_commands:
-  - ./scripts/acceptance --wp WP-1011
-  - ./scripts/ci-all
-  exit_gate: Sustained outbox and consumer delivery beside ordered writes seals, renames and
-    prepares no extent below a quarter of checkpoint progress, a crash at every in-place
-    checkpoint step recovers every acknowledged command exactly once, and on the C3D bench
-    host outbox transitions per second are at least ten times the WP-1010 head's, no
-    admission waits longer than one second, and ordered-write p99 is no worse within host
-    spread.
-  standing_design_tests:
-    interface_safety: No application, CLI, MCP, SDK or configuration surface changes; no caller can start, place, size or skip a checkpoint, choose whether it rotates, move an anchor, or make a drain materialize more under the writer lease.
-    scale: At most one checkpoint in flight per database, one header write and sync per checkpoint, no extent fill or file operation on a drain's path, and the unchanged 256-transition and 1 MiB in-lease bound.
+    interface_safety: No application, CLI, MCP, SDK or configuration surface changes; no caller can start, place, size or skip a checkpoint, rotation or preparation, move an anchor, or make a drain materialize more under the writer lease.
+    scale: One checkpoint in flight and at most one preparation per database, one header write and sync per checkpoint, at most one 2 MiB chunk unsynced, no fill on any drain's path, at most one in-line fill per fullness or reanchor rotation, at most 77,824 footer entries per Standard extent, and no spare below a quarter of extent fullness.
   human_review_triggers: *id001
