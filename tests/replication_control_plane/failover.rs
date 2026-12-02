@@ -417,48 +417,68 @@ pub(super) async fn released_on(
     deadline: Instant,
 ) -> riffdb_client_rust::TypedCommandResult<riffdb_ticketdesk::CreateOrganizationOutcome> {
     use riffdb_ticketdesk::*;
+    // One release waits at most two group budgets, so a node that never
+    // releases fails here with its last answer, not at the test's deadline.
+    let deadline = deadline.min(Instant::now() + 2 * GROUP_TIMEOUT);
     let mut client = TicketDeskClient::new(
-        voters.fixture.application_client_for(name(id)).await,
+        within(
+            deadline,
+            || format!("connecting to node {id} for probe {probe:02x}"),
+            voters.fixture.application_client_for(name(id)),
+        )
+        .await,
         voters.application.clone(),
         riffdb_client_rust::AttemptBudget::new(2).unwrap(),
     );
+    let mut last = None;
+    let mut attempts = 0_u32;
     loop {
-        let attempt = client
-            .create_organization(CreateOrganizationInput {
+        attempts += 1;
+        let attempt = within(
+            deadline,
+            || format!("node {id}, probe {probe:02x}, attempt {attempts}, after {last:?}"),
+            client.create_organization(CreateOrganizationInput {
                 name: "failover probe".into(),
                 organization_id: riffdb_app_baseline_core::format_uuid([probe; 16]),
                 idempotency_key: format!("acknowledgement-probe-{probe:02x}"),
-            })
-            .await;
+            }),
+        )
+        .await;
         match attempt {
             Ok(result) => return result,
-            Err(error) => assert!(
-                matches!(
-                    &error,
-                    riffdb_client_rust::ApplicationClientError::Client(
-                        riffdb_client_rust::ClientError::OutcomeUnknown(_)
-                    )
-                ) || matches!(
-                    &error,
-                    riffdb_client_rust::ApplicationClientError::Client(client)
-                        if matches!(
-                            client.public_error().map(|public| public.kind()),
-                            Some(
-                                riffdb_errors::PublicErrorKind::OutcomeUnknown
-                                    | riffdb_errors::PublicErrorKind::StorageUnavailable
-                            )
-                        ) || matches!(
-                            client.application_error().map(|error| error.code()),
-                            Some(
-                                riffdb_errors::ApplicationErrorCode::OutcomeUnknown
-                                    | riffdb_errors::ApplicationErrorCode::StorageUnavailable
-                            )
+            Err(error) => {
+                assert!(
+                    matches!(
+                        &error,
+                        riffdb_client_rust::ApplicationClientError::Client(
+                            riffdb_client_rust::ClientError::OutcomeUnknown(_)
                         )
-                ),
-                "unexpected probe failure on node {id}: {error:?}"
-            ),
+                    ) || matches!(
+                        &error,
+                        riffdb_client_rust::ApplicationClientError::Client(client)
+                            if matches!(
+                                client.public_error().map(|public| public.kind()),
+                                Some(
+                                    riffdb_errors::PublicErrorKind::OutcomeUnknown
+                                        | riffdb_errors::PublicErrorKind::StorageUnavailable
+                                )
+                            ) || matches!(
+                                client.application_error().map(|error| error.code()),
+                                Some(
+                                    riffdb_errors::ApplicationErrorCode::OutcomeUnknown
+                                        | riffdb_errors::ApplicationErrorCode::StorageUnavailable
+                                )
+                            )
+                    ),
+                    "unexpected probe failure on node {id}: {error:?}"
+                );
+                last = Some(error);
+            }
         }
-        assert!(Instant::now() < deadline, "node {id} never released");
+        assert!(
+            Instant::now() < deadline,
+            "node {id} never released probe {probe:02x} after {attempts} attempts; last answer {last:?}"
+        );
     }
 }
 
@@ -470,19 +490,30 @@ pub(super) async fn released_on(
 /// the node is unavailable; a release fails the test.
 pub(super) async fn unreleased_on(voters: &Voters, id: u64, probe: u8, deadline: Instant) {
     use riffdb_ticketdesk::*;
+    let deadline = deadline.min(Instant::now() + 2 * GROUP_TIMEOUT);
     let mut client = TicketDeskClient::new(
-        voters.fixture.application_client_for(name(id)).await,
+        within(
+            deadline,
+            || format!("connecting to node {id} for probe {probe:02x}"),
+            voters.fixture.application_client_for(name(id)),
+        )
+        .await,
         voters.application.clone(),
         riffdb_client_rust::AttemptBudget::new(1).unwrap(),
     );
+    let mut attempts = 0_u32;
     loop {
-        let attempt = client
-            .create_organization(CreateOrganizationInput {
+        attempts += 1;
+        let attempt = within(
+            deadline,
+            || format!("node {id}, unreleased probe {probe:02x}, attempt {attempts}"),
+            client.create_organization(CreateOrganizationInput {
                 name: "failover probe".into(),
                 organization_id: riffdb_app_baseline_core::format_uuid([probe; 16]),
                 idempotency_key: format!("acknowledgement-probe-{probe:02x}"),
-            })
-            .await;
+            }),
+        )
+        .await;
         let error = match attempt {
             Ok(result) => panic!(
                 "node {id} released probe {probe:02x} without its policy's acknowledgements: {result:?}"
@@ -518,7 +549,7 @@ pub(super) async fn unreleased_on(voters: &Voters, id: u64, probe: u8, deadline:
         );
         assert!(
             Instant::now() < deadline,
-            "node {id} never admitted probe {probe:02x}"
+            "node {id} never admitted probe {probe:02x} after {attempts} attempts; last answer {error:?}"
         );
     }
 }
@@ -1065,18 +1096,26 @@ async fn two_of_three_voters_designate_a_new_primary_after_the_primary_dies() {
     voters.start(1, &[]);
     expect_line(voters.node(1), "riffdbd-ready-v1\t", deadline);
     let mut deposed = TicketDeskClient::new(
-        voters.fixture.application_client_for(name(1)).await,
+        within(
+            deadline,
+            || "connecting to the deposed primary".to_owned(),
+            voters.fixture.application_client_for(name(1)),
+        )
+        .await,
         voters.application.clone(),
         riffdb_client_rust::AttemptBudget::new(1).unwrap(),
     );
     for probe in [0x90_u8, 0x91, 0x92] {
-        let attempt = deposed
-            .create_organization(CreateOrganizationInput {
+        let attempt = within(
+            deadline,
+            || format!("the deposed primary's answer to probe {probe:02x}"),
+            deposed.create_organization(CreateOrganizationInput {
                 name: "deposed probe".into(),
                 organization_id: riffdb_app_baseline_core::format_uuid([probe; 16]),
                 idempotency_key: format!("deposed-probe-{probe:02x}"),
-            })
-            .await;
+            }),
+        )
+        .await;
         // Refused at admission, before any commit: unavailable, never an
         // unknown outcome of a write it made durable.
         let Err(error) = attempt else {

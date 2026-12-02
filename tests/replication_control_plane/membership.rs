@@ -17,7 +17,13 @@ async fn change(
 ) -> Result<v1::ClusterStatus, v1::ClusterRefusal> {
     let deadline = Instant::now() + GROUP_TIMEOUT;
     loop {
-        match answer(voters, id, change.clone()).await {
+        let answered = within(
+            deadline,
+            || format!("node {id}'s cluster answer to {change:?}"),
+            answer(voters, id, change.clone()),
+        )
+        .await;
+        match answered {
             Ok(answer) => return answer,
             Err(error)
                 if Instant::now() < deadline

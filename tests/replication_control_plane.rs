@@ -312,22 +312,50 @@ fn spec(
     spec
 }
 
+/// Awaits `call`, an application or administrative call that may outlive
+/// its own request deadline through retries and recovery, until `deadline`,
+/// and fails naming `what` (with the last answer seen) if it has not
+/// answered by then. Every client call in this suite goes through it, so a
+/// daemon that stops answering fails the test with a diagnostic instead of
+/// leaving it waiting.
+async fn within<T>(
+    deadline: Instant,
+    what: impl FnOnce() -> String,
+    call: impl std::future::Future<Output = T>,
+) -> T {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match tokio::time::timeout(remaining, call).await {
+        Ok(answer) => answer,
+        Err(_) => panic!("no answer before the deadline: {}", what()),
+    }
+}
+
 /// Reads `process`'s lines until one starts with `wanted`, failing on a
-/// closed failure line or at `deadline`.
+/// closed failure line or at `deadline`, naming the last lines it skipped.
 fn expect_line(process: &ChildProcessController, wanted: &str, deadline: Instant) -> String {
+    let mut skipped = std::collections::VecDeque::new();
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        assert!(!remaining.is_zero(), "timed out waiting for `{wanted}`");
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for `{wanted}`; last lines {skipped:?}"
+        );
         match process.wait_for_readiness("riffdb", remaining) {
             Ok(line) if line.starts_with(wanted) => return line,
-            Ok(line) => assert!(
-                !line.starts_with("riffdbd-test-failure-v1")
-                    && !line.ends_with("\tfailed")
-                    && !line.ends_with("\tform-failed"),
-                "waiting for `{wanted}`: {line}"
-            ),
+            Ok(line) => {
+                assert!(
+                    !line.starts_with("riffdbd-test-failure-v1")
+                        && !line.ends_with("\tfailed")
+                        && !line.ends_with("\tform-failed"),
+                    "waiting for `{wanted}`: {line}"
+                );
+                if skipped.len() == 16 {
+                    skipped.pop_front();
+                }
+                skipped.push_back(line);
+            }
             Err(ChildProcessError::UnexpectedReadiness) => {}
-            Err(error) => panic!("waiting for `{wanted}`: {error:?}"),
+            Err(error) => panic!("waiting for `{wanted}`: {error:?}; last lines {skipped:?}"),
         }
     }
 }
@@ -1204,7 +1232,12 @@ async fn await_quorum_acknowledged_probe(
 ) {
     use riffdb_ticketdesk::*;
     let mut client = TicketDeskClient::new(
-        fixture.application_client().await,
+        within(
+            deadline,
+            || format!("connecting for probe {probe:02x}"),
+            fixture.application_client(),
+        )
+        .await,
         application.clone(),
         riffdb_client_rust::AttemptBudget::new(2).unwrap(),
     );
@@ -1214,14 +1247,20 @@ async fn await_quorum_acknowledged_probe(
     } else {
         format!("acknowledgement-probe-{probe:02x}")
     };
+    let mut last = None;
+    let mut attempts = 0_u32;
     loop {
-        let attempt = client
-            .create_organization(CreateOrganizationInput {
+        attempts += 1;
+        let attempt = within(
+            deadline,
+            || format!("probe {probe:02x}, attempt {attempts}, after {last:?}"),
+            client.create_organization(CreateOrganizationInput {
                 name: "acknowledgement probe".into(),
                 organization_id: organization_id.clone(),
                 idempotency_key: idempotency_key.clone(),
-            })
-            .await;
+            }),
+        )
+        .await;
         match attempt {
             Ok(result) => {
                 assert!(matches!(
@@ -1230,33 +1269,39 @@ async fn await_quorum_acknowledged_probe(
                 ));
                 return;
             }
-            Err(error) => assert!(
-                matches!(
-                    &error,
-                    riffdb_client_rust::ApplicationClientError::Client(
-                        riffdb_client_rust::ClientError::OutcomeUnknown(_)
-                    )
-                ) || matches!(
-                    &error,
-                    riffdb_client_rust::ApplicationClientError::Client(client)
-                        if matches!(
-                            client.public_error().map(|public| public.kind()),
-                            Some(
-                                riffdb_errors::PublicErrorKind::OutcomeUnknown
-                                    | riffdb_errors::PublicErrorKind::StorageUnavailable
-                            )
-                        ) || matches!(
-                            client.application_error().map(|error| error.code()),
-                            Some(
-                                riffdb_errors::ApplicationErrorCode::OutcomeUnknown
-                                    | riffdb_errors::ApplicationErrorCode::StorageUnavailable
-                            )
+            Err(error) => {
+                assert!(
+                    matches!(
+                        &error,
+                        riffdb_client_rust::ApplicationClientError::Client(
+                            riffdb_client_rust::ClientError::OutcomeUnknown(_)
                         )
-                ),
-                "unexpected probe failure: {error:?}"
-            ),
+                    ) || matches!(
+                        &error,
+                        riffdb_client_rust::ApplicationClientError::Client(client)
+                            if matches!(
+                                client.public_error().map(|public| public.kind()),
+                                Some(
+                                    riffdb_errors::PublicErrorKind::OutcomeUnknown
+                                        | riffdb_errors::PublicErrorKind::StorageUnavailable
+                                )
+                            ) || matches!(
+                                client.application_error().map(|error| error.code()),
+                                Some(
+                                    riffdb_errors::ApplicationErrorCode::OutcomeUnknown
+                                        | riffdb_errors::ApplicationErrorCode::StorageUnavailable
+                                )
+                            )
+                    ),
+                    "unexpected probe failure: {error:?}"
+                );
+                last = Some(error);
+            }
         }
-        assert!(Instant::now() < deadline, "the write was never released");
+        assert!(
+            Instant::now() < deadline,
+            "probe {probe:02x} was never released after {attempts} attempts; last answer {last:?}"
+        );
     }
 }
 
