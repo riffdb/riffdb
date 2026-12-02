@@ -977,13 +977,17 @@ impl OnlineContractMigrationReceiptV1 {
     /// Pauses a `CatchingUp` migration after ten consecutive cutover attempts
     /// ended before activating (`ADR-0380` Amendment 3 item 6), as an
     /// operator's pause does, keeping the stage, with `reason` the last
-    /// attempt's cause. An attempt that ended before `Proposed` counts as
-    /// well, so the cause may stand with no attempt ever proposed.
+    /// attempt's cause. An attempt that ended at its deadline before
+    /// `Proposed` counts as well, so `Deadline`, and only `Deadline`, may
+    /// stand with no attempt ever proposed.
     pub fn pause_after_ended_attempts(
         mut self,
         reason: OnlineMigrationWithdrawalReasonV1,
     ) -> Result<Self, StorageValueError> {
-        if self.phase != OnlineMigrationPhaseV1::CatchingUp {
+        if self.phase != OnlineMigrationPhaseV1::CatchingUp
+            || (self.proposal_attempts == 0
+                && reason != OnlineMigrationWithdrawalReasonV1::Deadline)
+        {
             return Err(StorageValueError::InvalidShape);
         }
         self.phase = OnlineMigrationPhaseV1::Paused;
@@ -1416,13 +1420,20 @@ impl OnlineContractMigrationReceiptV1 {
         {
             return Err(StorageValueError::InvalidShape);
         }
-        // A cause may stand with no attempt proposed: a migration paused
-        // after its attempts all ended before `Proposed` (`ADR-0380`
-        // Amendment 3 item 6).
         if matches!(
             phase,
             OnlineMigrationPhaseV1::Proposed | OnlineMigrationPhaseV1::Activating
         ) && proposal_attempts == 0
+        {
+            return Err(StorageValueError::InvalidShape);
+        }
+        // A cause may stand with no attempt proposed only when it is the
+        // hold deadline: a migration paused after its attempts all ended at
+        // their deadline before `Proposed` (`ADR-0380` Amendment 3 item 6).
+        // Every other cause names a withdrawn proposal.
+        if proposal_attempts == 0
+            && last_withdrawal
+                .is_some_and(|reason| reason != OnlineMigrationWithdrawalReasonV1::Deadline)
         {
             return Err(StorageValueError::InvalidShape);
         }

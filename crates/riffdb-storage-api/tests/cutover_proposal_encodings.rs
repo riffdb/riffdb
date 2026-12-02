@@ -461,6 +461,85 @@ fn cutover_proposal_encodings_match_their_frozen_vectors() {
     assert!(decode_held_cutover_envelope_v1(&with_u16_resealed(&golden, 8, 2)).is_err());
 }
 
+/// Rewrites the receipt's last byte before its CRC32C, the withdrawal cause.
+fn with_withdrawal_tag_resealed(bytes: &[u8], tag: u8) -> Vec<u8> {
+    let mut body = bytes[..bytes.len() - 4].to_vec();
+    *body.last_mut().unwrap() = tag;
+    let crc = crc32c(&body);
+    body.extend_from_slice(&crc.to_be_bytes());
+    body
+}
+
+// A migration paused after ten attempts that all ended at their deadline
+// before `Proposed` keeps `Deadline` with no attempt proposed (`ADR-0380`
+// Amendment 3 item 6). Every other cause names a withdrawn proposal, so a
+// receipt with no attempt and any other cause is refused, both to build
+// and to decode.
+// req: CQA-002, MIG-024
+#[test]
+fn only_the_deadline_stands_as_a_cause_with_no_proposed_attempt() {
+    let (lineage, _) = composed();
+    let paused = catching_up_receipt(lineage.database_id())
+        .pause_after_ended_attempts(OnlineMigrationWithdrawalReasonV1::Deadline)
+        .unwrap();
+    let golden = frozen(
+        "online-migration-receipt-v2-paused-unproposed.hex",
+        &paused.encode_canonical().unwrap(),
+    );
+    let decoded = OnlineContractMigrationReceiptV1::decode_canonical(&golden).unwrap();
+    assert_eq!(decoded, paused);
+    assert_eq!(
+        (
+            decoded.current_phase(),
+            decoded.proposal_attempts(),
+            decoded.last_withdrawal()
+        ),
+        (
+            OnlineMigrationPhaseV1::Paused,
+            0,
+            Some(OnlineMigrationWithdrawalReasonV1::Deadline)
+        )
+    );
+    assert_eq!(*golden.get(golden.len() - 5).unwrap(), 1, "the cause's tag");
+    for reason in [
+        OnlineMigrationWithdrawalReasonV1::PrepareRefused,
+        OnlineMigrationWithdrawalReasonV1::Paused,
+        OnlineMigrationWithdrawalReasonV1::Aborted,
+        OnlineMigrationWithdrawalReasonV1::MembershipChange,
+        OnlineMigrationWithdrawalReasonV1::Restart,
+        OnlineMigrationWithdrawalReasonV1::Superseded,
+    ] {
+        assert!(
+            catching_up_receipt(lineage.database_id())
+                .pause_after_ended_attempts(reason)
+                .is_err(),
+            "{reason:?} is not built with no attempt proposed"
+        );
+    }
+    for tag in 2..=7 {
+        assert!(
+            OnlineContractMigrationReceiptV1::decode_canonical(&with_withdrawal_tag_resealed(
+                &golden, tag
+            ))
+            .is_err(),
+            "cause tag {tag} with no attempt proposed is refused"
+        );
+    }
+    // With an attempt proposed and withdrawn, any cause stands.
+    let withdrawn = catching_up_receipt(lineage.database_id())
+        .propose()
+        .unwrap()
+        .withdraw(OnlineMigrationWithdrawalReasonV1::Superseded)
+        .unwrap()
+        .pause_after_ended_attempts(OnlineMigrationWithdrawalReasonV1::Superseded)
+        .unwrap();
+    assert_eq!(
+        OnlineContractMigrationReceiptV1::decode_canonical(&withdrawn.encode_canonical().unwrap())
+            .unwrap(),
+        withdrawn
+    );
+}
+
 /// Sync rows end in a CRC32C over everything before it, like the others.
 fn with_sync_version(bytes: &[u8], version: u16) -> Vec<u8> {
     with_u16_resealed(bytes, 8, version)
