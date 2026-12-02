@@ -1,6 +1,6 @@
 ---
 adr: "0417"
-title: Source Drains Checkpoint In Place Without Rotating The Journal
+title: Checkpoints Materialize In Place And The Journal Rotates Only When Full
 status: proposed
 tier: guarantee
 date: 2026-12-02
@@ -24,7 +24,7 @@ review_triggers:
   - A source drain materializes more than 256 transitions or 1 MiB under the writer lease, or waits for a checkpoint while holding it.
   - A frame is split across extents, or a sealed extent's footer or seal walk exceeds a compiled bound.
 ---
-# ADR-0417: Source Drains Checkpoint In Place Without Rotating The Journal
+# ADR-0417: Checkpoints Materialize In Place And The Journal Rotates Only When Full
 
 ## Context
 
@@ -142,7 +142,8 @@ complementary record drafted separately.
     and resolve stubs into the active extent as after any in-lease drain. The
     same materialization moves the ADR-0416 qualification epoch exactly as
     today; neither an anchor write nor a rotation touches redb. Outbox
-    delivery stays after commit and retryable (EFF-002).
+    delivery stays after commit and retryable (EFF-002). No time-based
+    rotation is added, as PostgreSQL's `archive_timeout` is off by default.
 11. **No format or surface change.** The header already records the anchor
     position, frontier and hash, and an anchor followed by frames is the state
     every in-lease drain leaves. No durable encoding, configuration or public

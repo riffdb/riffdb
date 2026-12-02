@@ -43627,7 +43627,7 @@ work_packages:
   allowed_paths:
   - work_packages.yaml
   - adr/0317-compact-journal-extent-profile-and-lazy-spare-allocation.md
-  - adr/0417-source-drains-checkpoint-in-place-without-rotating-the-journal.md
+  - adr/0417-checkpoints-materialize-in-place-and-the-journal-rotates-only-when-full.md
   - crates/riffdb-storage-redb/**
   - crates/riffdb-server/Cargo.toml
   - crates/riffdb-server/src/daemon.rs
