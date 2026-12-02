@@ -223,11 +223,13 @@ pub(crate) fn activate_held_cutover(
             // The tail is checked before D, as under the lease: an attempt
             // that a commit after `P` already ended is superseded, whatever
             // the clock says. This reads the published tail only, so nothing
-            // is published or checkpointed for an attempt past D.
+            // is published or checkpointed for an attempt past D. The read
+            // only classifies the ending: past D the attempt is withdrawn
+            // either way, so a tail that cannot be read leaves it a
+            // `Deadline` withdrawal rather than failing the hold.
             if predecessor_ports
                 .changelog_history_tail_v3()
-                .map_err(|_| ())?
-                != predecessor
+                .is_ok_and(|tail| tail != predecessor)
             {
                 return Ok(ActivationDecision::Ended);
             }

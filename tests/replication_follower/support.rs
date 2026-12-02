@@ -572,6 +572,23 @@ fn reserve_non_ephemeral_listener(
         {
             Ok(file) => file,
             Err(_) => {
+                // Reclaim a dead process's reservation under one exclusive
+                // lock for every reclaimer, so two cannot both judge it
+                // stale and one remove the other's fresh claim. A claim
+                // made without the lock is atomic (`create_new`), and one
+                // not yet carrying its PID never reads as stale.
+                let Ok(reclaim) = OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .write(true)
+                    .mode(0o600)
+                    .open(reservation_root.join("reclaim.lock"))
+                else {
+                    continue;
+                };
+                if reclaim.lock().is_err() {
+                    continue;
+                }
                 let stale = fs::read_to_string(&reservation)
                     .ok()
                     .and_then(|text| text.trim().parse::<u32>().ok())

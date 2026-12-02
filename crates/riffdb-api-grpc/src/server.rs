@@ -1728,6 +1728,7 @@ where
                     let app = self.application.clone();
                     let clone = self.inner.clone();
                     let mut inner = std::mem::replace(&mut self.inner, clone);
+                    let arrival = Instant::now();
                     let deadline = app.limits.parked_cutover_deadline(&metadata);
                     return Box::pin(async move {
                         let _permit = permit;
@@ -1742,7 +1743,11 @@ where
                         // The deadline after the park is the arrival's, not
                         // a fresh one from `grpc-timeout`.
                         let mut req = req;
-                        if !restate_grpc_timeout_after_park(req.headers_mut(), deadline) {
+                        if !restate_grpc_timeout_after_park(
+                            req.headers_mut(),
+                            arrival,
+                            Instant::now(),
+                        ) {
                             drop(guard);
                             return Ok(ParkedCutoverEnd::DeadlineExceeded
                                 .status(|err| cutover_rejection_status(req.uri().path(), err))
@@ -2623,6 +2628,7 @@ fn application_session_operation(
         };
         let mut op_metadata = metadata.copy_for_operation();
         // The operation's deadline from its arrival, for the park and after.
+        let arrival = Instant::now();
         let op_deadline = application.limits.parked_cutover_deadline(&op_metadata);
         let mut parked = false;
         let hold_class = match kind {
@@ -2648,7 +2654,7 @@ fn application_session_operation(
         let cutover_guard = match cutover_guard {
             Ok(guard) if parked => {
                 let mut headers = op_metadata.clone().into_headers();
-                if restate_grpc_timeout_after_park(&mut headers, op_deadline) {
+                if restate_grpc_timeout_after_park(&mut headers, arrival, Instant::now()) {
                     op_metadata = MetadataMap::from_headers(headers);
                     Ok(guard)
                 } else {
@@ -3379,38 +3385,49 @@ pub(crate) fn requested_stream_lifetime(metadata: &MetadataMap) -> Result<Option
         .transpose()
 }
 
-/// After a request was parked behind a cutover gate until `released`, restates
-/// its `grpc-timeout` as what is left of its arrival deadline `deadline` (the
-/// parked deadline), so every deadline derived after the park counts the time
-/// spent parked (`ADR-0380` Amendment 3 item 3). A malformed `grpc-timeout`
-/// is left as it is, to be refused after authentication (`ADR-0391`
+/// After a request was parked behind a cutover gate, restates its
+/// `grpc-timeout` as what is left at `now` of the deadline the caller asked
+/// for on `arrival` (`ADR-0380` Amendment 3 item 3), so every deadline
+/// derived after the park counts the time spent parked. Only the caller's own
+/// value is restated, unclamped: a request without `grpc-timeout` keeps none
+/// and gets the operation's own default after the park, and a longer one is
+/// not cut to the request duration limit here. A malformed `grpc-timeout` is
+/// left as it is, to be refused after authentication (`ADR-0391`
 /// decision 4). Returns `false` when nothing is left: the caller answers the
 /// deadline outcome.
 fn restate_grpc_timeout_after_park(
     headers: &mut tonic::codegen::http::HeaderMap,
-    deadline: Instant,
+    arrival: Instant,
+    now: Instant,
 ) -> bool {
     let metadata = MetadataMap::from_headers(headers.clone());
-    if grpc_timeout(&metadata).is_err() {
+    let Ok(Some(requested)) = grpc_timeout(&metadata) else {
         return true;
-    }
-    let remaining = deadline.saturating_duration_since(Instant::now());
+    };
+    let Some(deadline) = arrival.checked_add(requested) else {
+        return true;
+    };
+    let remaining = deadline.saturating_duration_since(now);
     if remaining.is_zero() {
         return false;
     }
-    let micros = remaining.as_micros();
-    let value = if micros <= 99_999_999 {
-        format!("{micros}u")
-    } else {
-        format!("{}m", remaining.as_millis().min(99_999_999))
-    };
-    match tonic::codegen::http::HeaderValue::from_str(&value) {
-        Ok(value) => {
-            headers.insert(GRPC_TIMEOUT_METADATA_KEY, value);
-            true
-        }
-        Err(_) => true,
+    let value = [
+        (remaining.as_micros(), "u"),
+        (remaining.as_millis(), "m"),
+        (u128::from(remaining.as_secs()), "S"),
+        (u128::from(remaining.as_secs() / 60), "M"),
+        (u128::from(remaining.as_secs() / 3_600), "H"),
+    ]
+    .into_iter()
+    .find(|(amount, _)| *amount <= 99_999_999)
+    .map_or_else(
+        || "99999999H".to_owned(),
+        |(amount, unit)| format!("{amount}{unit}"),
+    );
+    if let Ok(value) = tonic::codegen::http::HeaderValue::from_str(&value) {
+        headers.insert(GRPC_TIMEOUT_METADATA_KEY, value);
     }
+    true
 }
 
 fn grpc_timeout(metadata: &MetadataMap) -> Result<Option<Duration>, Status> {
@@ -6613,6 +6630,62 @@ mod tests {
         let rendered = format!("{:?}", ApplicationSessionMetadata(metadata));
         assert_eq!(rendered, "ApplicationSessionMetadata([REDACTED])");
         assert!(!rendered.contains("secret-presentation"));
+    }
+
+    // A park restates only the caller's own `grpc-timeout`, unclamped and
+    // counted from arrival; a request without one keeps none (`ADR-0380`
+    // Amendment 3 item 3).
+    // req: MIG-022
+    #[test]
+    fn a_park_restates_only_the_callers_own_timeout_from_arrival() {
+        let arrival = Instant::now();
+        let now = arrival + Duration::from_secs(1);
+        let restated = |value: Option<&'static str>| {
+            let mut headers = tonic::codegen::http::HeaderMap::new();
+            if let Some(value) = value {
+                headers.insert(
+                    GRPC_TIMEOUT_METADATA_KEY,
+                    tonic::codegen::http::HeaderValue::from_static(value),
+                );
+            }
+            let left = restate_grpc_timeout_after_park(&mut headers, arrival, now);
+            (
+                left,
+                grpc_timeout(&MetadataMap::from_headers(headers)).expect("valid timeout"),
+            )
+        };
+        assert_eq!(restated(None), (true, None), "no timeout stays absent");
+        assert_eq!(
+            restated(Some("10M")),
+            (true, Some(Duration::from_secs(599))),
+            "ten minutes less the second parked, not clamped to the request limit"
+        );
+        assert_eq!(
+            restated(Some("2S")),
+            (true, Some(Duration::from_secs(1))),
+            "what is left of a short deadline"
+        );
+        assert!(
+            !restated(Some("1S")).0,
+            "nothing left: the deadline outcome"
+        );
+        let mut malformed = tonic::codegen::http::HeaderMap::new();
+        malformed.insert(
+            GRPC_TIMEOUT_METADATA_KEY,
+            tonic::codegen::http::HeaderValue::from_static("1X"),
+        );
+        assert!(restate_grpc_timeout_after_park(
+            &mut malformed,
+            arrival,
+            now
+        ));
+        assert_eq!(
+            malformed
+                .get(GRPC_TIMEOUT_METADATA_KEY)
+                .map(|value| value.as_bytes()),
+            Some(&b"1X"[..]),
+            "a malformed value is left for the refusal after authentication"
+        );
     }
 
     #[test]

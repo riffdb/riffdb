@@ -935,3 +935,66 @@ async fn a_parked_stream_pull_ends_at_the_streams_own_deadline() {
     shutdown.send(()).expect("server running");
     server.await.expect("server task").expect("clean shutdown");
 }
+
+// A watch opened without `grpc-timeout` that parks behind a cutover gate at
+// setup keeps the live query's own 15 minute lifetime once released
+// (`ADR-0380` Amendment 3 item 3): the park restates only a timeout the
+// caller asked for, and never adds the 30 s request limit as one.
+// req: MIG-022
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_watch_without_a_timeout_parked_at_setup_keeps_its_own_lifetime() {
+    use riffdb_api_grpc::generated::query_service_client::QueryServiceClient;
+    let gate = DeterministicCutoverGate::new();
+    let service = Arc::new(ProjectionService::new());
+    gate.begin_hold();
+    let route = SwappableEventRoute::new(
+        Arc::clone(&service) as Arc<dyn ApplicationService>,
+        deadline_security(0x73),
+        Arc::clone(&gate),
+    );
+    let application = GrpcApplication::new(
+        route as Arc<dyn GrpcLifecycleRoute>,
+        GrpcRequestLimits::new(Duration::from_secs(30)).unwrap(),
+    );
+    let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = incoming.local_addr().unwrap();
+    let (shutdown, shutdown_receiver) = oneshot::channel();
+    let server = tokio::spawn(
+        Server::builder()
+            .add_service(application.query_server())
+            .serve_with_incoming_shutdown(incoming, async move {
+                let _ = shutdown_receiver.await;
+            }),
+    );
+    let channel = Endpoint::from_shared(format!("http://{address}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut client = QueryServiceClient::new(channel);
+    let mut request = Request::new(v1::WatchNamedQueryRequest {
+        request_id: request_id(0x73).into_bytes().to_vec(),
+        reactive_module_hash: vec![0x88; 32],
+        operation_name: "WatchOrders".to_owned(),
+        parameters: Vec::new(),
+        cursor: None,
+    });
+    authorize(&mut request);
+    let parked = gate.parked_notify.notified();
+    let watch = tokio::spawn(async move { client.watch_named_query(request).await.map(|_| ()) });
+    tokio::time::timeout(Duration::from_secs(2), parked)
+        .await
+        .expect("the watch parks on the cutover gate at setup");
+    gate.release_hold();
+    let opened = watch.await.expect("watch task");
+    assert!(opened.is_ok(), "the released watch opens: {opened:?}");
+    let remaining = service.remaining_deadlines();
+    assert_eq!(remaining.len(), 1, "{remaining:?}");
+    assert!(
+        remaining[0] > Duration::from_secs(14 * 60),
+        "the watch keeps the live query's own lifetime, not the 30 s request limit: \
+         {remaining:?}"
+    );
+    shutdown.send(()).expect("server running");
+    server.await.expect("server task").expect("clean shutdown");
+}

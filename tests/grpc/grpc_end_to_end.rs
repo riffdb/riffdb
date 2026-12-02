@@ -1402,9 +1402,18 @@ impl SymbolicQueryApplication for ProjectionService {
 impl riffdb_service::LiveNamedQueryApplication for ProjectionService {
     fn watch_live_named_query(
         &self,
-        _context: RequestContext,
+        context: RequestContext,
         _request: riffdb_service::WatchLiveNamedQueryRequest,
     ) -> ServiceFuture<'_, riffdb_service::WatchLiveNamedQueryResult> {
+        self.remaining_deadlines
+            .lock()
+            .expect("deadline observation lock remains available")
+            .push(
+                context
+                    .control()
+                    .deadline()
+                    .saturating_duration_since(Instant::now()),
+            );
         Box::pin(async {
             Ok(riffdb_service::WatchLiveNamedQueryResult::transport_terminal_fixture())
         })

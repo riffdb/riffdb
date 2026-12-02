@@ -1006,6 +1006,7 @@ fn validate_declared_http_body_length(
 
 async fn handle_health(
     State(routes): State<HostedHttpRoutes>,
+    ConnectInfo(HttpPeerAddr { auth, .. }): ConnectInfo<HttpPeerAddr>,
     uri: Uri,
     mut headers: HeaderMap,
 ) -> Response<Body> {
@@ -1038,7 +1039,7 @@ async fn handle_health(
         return unauthorized_response();
     };
     let deps = route.deps;
-    wait_for_cutover_before_authentication(&deps, deadline, None).await;
+    wait_for_cutover_before_authentication(&deps, deadline, auth.as_deref()).await;
 
     let principal = match deps
         .authenticator
