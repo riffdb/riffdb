@@ -55,13 +55,14 @@ impl ReplicationService for GrpcApplication {
         // the stream is bound to the member, whatever its own lifecycle
         // admits. One still starting, or with no applied designation, stays
         // unavailable.
-        let not_designee = self.answers_not_designee(lifecycle.as_ref());
         // A member whose designation view is not current answers neither
         // designee nor not-designee: `UNAVAILABLE`, whatever its own
-        // lifecycle admits (Raft's known-leader rule).
-        if self.answers_unsettled(lifecycle.as_ref()) {
+        // lifecycle admits (Raft's known-leader rule). One read decides both.
+        let standing = self.cluster_designee_standing(lifecycle.as_ref());
+        if standing == Some(DesigneeStanding::Unsettled) {
             return Err(service_not_ready());
         }
+        let not_designee = standing == Some(DesigneeStanding::NotDesignee);
         let service = lifecycle.admit_replication();
         if service.is_none() && !not_designee {
             return Err(service_not_ready());
@@ -256,19 +257,21 @@ impl GrpcApplication {
     /// another member's designation (ADR-0414 Amendment 3): it answers a
     /// bound member stream `NOT_DESIGNEE`, whatever its lifecycle admits.
     pub(crate) fn answers_not_designee(&self, lifecycle: &dyn GrpcLifecycleRoute) -> bool {
-        self.member_streams == MemberStreams::ClusterListener
-            && lifecycle
-                .admit_control_plane()
-                .is_some_and(|handler| handler.designee_standing() == DesigneeStanding::NotDesignee)
+        self.cluster_designee_standing(lifecycle) == Some(DesigneeStanding::NotDesignee)
     }
 
-    /// Whether this is the cluster listener of a member whose view of the
-    /// designee is not current: it answers a member stream `UNAVAILABLE`.
-    pub(crate) fn answers_unsettled(&self, lifecycle: &dyn GrpcLifecycleRoute) -> bool {
-        self.member_streams == MemberStreams::ClusterListener
-            && lifecycle
-                .admit_control_plane()
-                .is_some_and(|handler| handler.designee_standing() == DesigneeStanding::Unsettled)
+    /// This member's designee standing, read once, on the cluster listener
+    /// of a node with a control plane; `None` anywhere else.
+    fn cluster_designee_standing(
+        &self,
+        lifecycle: &dyn GrpcLifecycleRoute,
+    ) -> Option<DesigneeStanding> {
+        if self.member_streams != MemberStreams::ClusterListener {
+            return None;
+        }
+        lifecycle
+            .admit_control_plane()
+            .map(|handler| handler.designee_standing())
     }
 
     /// Binds a stream to the member whose hold it names (ADR-0393 decisions
