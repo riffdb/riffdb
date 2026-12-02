@@ -463,13 +463,8 @@ const NOTE_CONTRACT: &str = r#"contract LegalSpend version 1 {
   }
 }
 "#;
-/// The compact extent's data capacity and its header slots before the data.
+/// The compact extent's data capacity.
 const COMPACT_DATA_BYTES: usize = 8 * 1024 * 1024;
-const EXTENT_DATA_OFFSET: usize = 8 * 1024;
-const FRAME_ALIGNMENT: usize = 4 * 1024;
-/// A sealed footer's fixed bytes and per-frame entry (ADR-0263 decision 3).
-const FOOTER_FIXED_BYTES: usize = 112;
-const FOOTER_ENTRY_BYTES: usize = 192;
 /// The compact profile's largest padded frame: 4 MiB of frame bytes plus its
 /// physical header and footer, aligned.
 const COMPACT_MAX_PADDED_FRAME: usize = 4 * 1024 * 1024 + FRAME_ALIGNMENT;
@@ -488,39 +483,11 @@ const RECENT_NOTES: usize = 256;
 /// Bound on the small notes one phase writes.
 const MAX_SMALL_NOTES: u64 = 4_000;
 
-/// The padded bytes of a sealed footer indexing `entries` frames.
-fn footer_bytes(entries: usize) -> usize {
-    (FOOTER_FIXED_BYTES + FOOTER_ENTRY_BYTES * entries).div_ceil(FRAME_ALIGNMENT) * FRAME_ALIGNMENT
-}
-
 /// The data bytes, frame count and largest frame's padded length of the
 /// extent at `path`, read from the physical frame headers of its
 /// generation (a test reads the file; the daemon is the only writer).
 fn extent_frames(path: &std::path::Path) -> TestResult<(usize, usize, usize)> {
     frames_of(&std::fs::read(path)?)
-}
-
-/// As [`extent_frames`], for an extent file's bytes.
-fn frames_of(bytes: &[u8]) -> TestResult<(usize, usize, usize)> {
-    let mut position = EXTENT_DATA_OFFSET;
-    let (mut frames, mut largest, mut generation) = (0, 0, None);
-    while let Some(header) = bytes.get(position..position + 36) {
-        if &header[..8] != b"RDBJPF03" {
-            break;
-        }
-        let frame_generation = u64::from_be_bytes(header[12..20].try_into()?);
-        if *generation.get_or_insert(frame_generation) != frame_generation {
-            break;
-        }
-        let padded = usize::try_from(u32::from_be_bytes(header[32..36].try_into()?))?;
-        if padded == 0 || padded % FRAME_ALIGNMENT != 0 {
-            return Err(failure(format!("frame at {position} pads to {padded}")));
-        }
-        frames += 1;
-        largest = largest.max(padded);
-        position += padded;
-    }
-    Ok((position - EXTENT_DATA_OFFSET, frames, largest))
 }
 
 /// A note command written through the public application client: its

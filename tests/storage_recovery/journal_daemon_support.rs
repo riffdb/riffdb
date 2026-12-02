@@ -1258,3 +1258,80 @@ pub(crate) fn retain_lines(
         let _ = sender.send(Err(io::Error::from(io::ErrorKind::UnexpectedEof)));
     }
 }
+
+/// The header slots before an extent's data.
+pub(crate) const EXTENT_DATA_OFFSET: usize = 8 * 1024;
+pub(crate) const FRAME_ALIGNMENT: usize = 4 * 1024;
+/// A sealed footer's fixed bytes and per-frame entry (ADR-0263 decision 3).
+const FOOTER_FIXED_BYTES: usize = 112;
+const FOOTER_ENTRY_BYTES: usize = 192;
+/// The standard profile's data capacity in test builds, and its largest
+/// padded frame: 16 MiB of frame bytes plus its physical header and footer,
+/// aligned.
+pub(crate) const TEST_STANDARD_DATA_BYTES: usize = 40 * 1024 * 1024;
+pub(crate) const STANDARD_MAX_PADDED_FRAME: usize = 16 * 1024 * 1024 + FRAME_ALIGNMENT;
+
+/// The padded bytes of a sealed footer indexing `entries` frames.
+pub(crate) fn footer_bytes(entries: usize) -> usize {
+    (FOOTER_FIXED_BYTES + FOOTER_ENTRY_BYTES * entries).div_ceil(FRAME_ALIGNMENT) * FRAME_ALIGNMENT
+}
+
+/// The data bytes, frame count and largest frame's padded length of an
+/// extent file's `bytes`, read from the physical frame headers of its
+/// generation (a test reads the file; the daemon is the only writer).
+pub(crate) fn frames_of(bytes: &[u8]) -> TestResult<(usize, usize, usize)> {
+    let mut position = EXTENT_DATA_OFFSET;
+    let (mut frames, mut largest, mut generation) = (0, 0, None);
+    while let Some(header) = bytes.get(position..position + 36) {
+        if &header[..8] != b"RDBJPF03" {
+            break;
+        }
+        let frame_generation = u64::from_be_bytes(header[12..20].try_into()?);
+        if *generation.get_or_insert(frame_generation) != frame_generation {
+            break;
+        }
+        let padded = usize::try_from(u32::from_be_bytes(header[32..36].try_into()?))?;
+        if padded == 0 || padded % FRAME_ALIGNMENT != 0 {
+            return Err(failure(format!("frame at {position} pads to {padded}")));
+        }
+        frames += 1;
+        largest = largest.max(padded);
+        position += padded;
+    }
+    Ok((position - EXTENT_DATA_OFFSET, frames, largest))
+}
+
+impl Database {
+    /// Checks that every sealed extent still on disk rotated at fullness
+    /// (ADR-0417 decision 3 and Amendment 1): its frames, one more maximum
+    /// padded frame and the footer for one more entry would not have fit
+    /// `data_bytes`. Returns how many it checked.
+    pub(crate) fn sealed_extents_rotated_full(
+        &self,
+        data_bytes: usize,
+        max_padded_frame: usize,
+    ) -> TestResult<usize> {
+        let directory = self
+            .database
+            .parent()
+            .ok_or_else(|| failure("database parent"))?;
+        let mut checked = 0;
+        for name in self.sealed_extent_names()? {
+            let bytes = match std::fs::read(directory.join(&name)) {
+                Ok(bytes) => bytes,
+                // Retention may retire it meanwhile.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let (used, frames, _) = frames_of(&bytes)?;
+            if used + max_padded_frame + footer_bytes(frames + 1) <= data_bytes {
+                return Err(failure(format!(
+                    "sealed extent {name} rotated before it was full: {used} bytes in \
+                     {frames} frames of {data_bytes}"
+                )));
+            }
+            checked += 1;
+        }
+        Ok(checked)
+    }
+}
