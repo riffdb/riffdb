@@ -12,9 +12,10 @@
 //! Production composition and process providers for `riffdbd`.
 
 /// Fixed stack reservation for dedicated production threads started after the
-/// process-memory baseline. Tokio runtime workers use their separately owned
-/// builder configuration.
-pub(crate) const PRODUCTION_THREAD_STACK_BYTES: usize = 384 * 1024;
+/// process-memory baseline: the storage crate's shared constant, 384 KiB in a
+/// release build. Tokio runtime workers use their separately owned builder
+/// configuration.
+pub(crate) use riffdb_storage_redb::PRODUCTION_THREAD_STACK_BYTES;
 
 mod activating_completion;
 mod application_export_adapter;

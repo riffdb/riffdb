@@ -795,7 +795,8 @@ mod tests {
                 P1_BLOCKING_PORT_WORKER_THREADS <= 8,
                 "the fixed blocking worker set must not consume the clean lifecycle heap budget"
             );
-            assert!(crate::PRODUCTION_THREAD_STACK_BYTES == 384 * 1024);
+            assert!(riffdb_storage_redb::RELEASE_THREAD_STACK_BYTES == 384 * 1024);
+            assert!(crate::PRODUCTION_THREAD_STACK_BYTES <= 1024 * 1024);
         }
     }
 

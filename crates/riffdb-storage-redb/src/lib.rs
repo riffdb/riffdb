@@ -11,8 +11,27 @@
 
 //! Durable redb implementation of RiffDB's semantic storage ports.
 
-/// Fixed stack reservation for dedicated production storage threads.
-pub(crate) const PRODUCTION_THREAD_STACK_BYTES: usize = 384 * 1024;
+/// Fixed stack reservation for dedicated production threads in a release
+/// build, storage and server alike.
+#[doc(hidden)]
+pub const RELEASE_THREAD_STACK_BYTES: usize = 384 * 1024;
+
+/// Fixed stack reservation for dedicated production threads, the one
+/// constant the storage and server threads share.
+///
+/// A debug build reserves 1 MiB. Its frames are several times larger: an
+/// outbox drain materializing the published suffix under the writer lease
+/// (ADR-0417 decision 9) through redb's B-tree insert measured 361 KiB of
+/// stack at a 384 KiB overflow, 173 KiB of it inside redb. A release build
+/// completed the same sustained outbox load with every worker stack at
+/// 128 KiB, so it keeps [`RELEASE_THREAD_STACK_BYTES`] with at least three
+/// times its measured peak (WP-1010).
+#[doc(hidden)]
+pub const PRODUCTION_THREAD_STACK_BYTES: usize = if cfg!(debug_assertions) {
+    1024 * 1024
+} else {
+    RELEASE_THREAD_STACK_BYTES
+};
 
 pub use riffdb_storage_api::{
     AlphaFormatEpoch, DurableFormatAction, DurableFormatIdentity, DurableFormatMarker,

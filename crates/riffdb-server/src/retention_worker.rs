@@ -594,7 +594,7 @@ impl RunningRetentionLane {
         let budget = config.sequences_per_epoch();
         let thread = thread::Builder::new()
             .name("riffdb-retention".to_owned())
-            .stack_size(384 * 1024)
+            .stack_size(crate::PRODUCTION_THREAD_STACK_BYTES)
             .spawn(move || {
                 let _source_retirement = SourceOwnerRetirement(&lane);
                 run_lane(

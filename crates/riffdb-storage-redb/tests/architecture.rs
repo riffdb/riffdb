@@ -520,7 +520,10 @@ fn production_redb_cache_is_explicitly_bounded_on_every_authoritative_open() {
 fn dedicated_storage_threads_apply_the_fixed_stack_budget() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let library = std::fs::read_to_string(root.join("lib.rs")).expect("read storage library");
-    assert!(library.contains("PRODUCTION_THREAD_STACK_BYTES: usize = 384 * 1024;"));
+    assert!(library.contains("pub const RELEASE_THREAD_STACK_BYTES: usize = 384 * 1024;"));
+    assert!(library.contains(
+        "pub const PRODUCTION_THREAD_STACK_BYTES: usize = if cfg!(debug_assertions) {\n    1024 * 1024\n} else {\n    RELEASE_THREAD_STACK_BYTES\n};"
+    ));
     for owner in [
         "command_segment_preparation.rs",
         "journal.rs",

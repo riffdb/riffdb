@@ -112,10 +112,11 @@ fn graceful_checkpoint_receipt_has_only_one_closed_output_path() {
 fn dedicated_production_threads_apply_the_fixed_stack_budget() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let library = std::fs::read_to_string(root.join("lib.rs")).expect("read server library");
-    assert!(library.contains("PRODUCTION_THREAD_STACK_BYTES: usize = 384 * 1024;"));
+    assert!(library.contains("pub(crate) use riffdb_storage_redb::PRODUCTION_THREAD_STACK_BYTES;"));
     for owner in [
         "daemon.rs",
         "port_driver.rs",
+        "retention_worker.rs",
         "exact_text_adapter.rs",
         "projection_worker.rs",
         "columnar_worker.rs",
