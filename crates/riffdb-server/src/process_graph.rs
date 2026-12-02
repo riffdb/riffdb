@@ -208,6 +208,9 @@ fn finish_shutdown_stage(index: usize, started: Instant) -> u64 {
 /// saturation evidence harnesses only; production deployments leave the env
 /// unset so the compiled default applies.
 const P1_COORDINATOR_WORKLOAD_CAPACITY: u16 = 512;
+/// The bound on each of a graph close's follower hold flush and replication
+/// source settle (`ADR-0413` Amendment 1 decision 3, `ADR-0380` decision 5).
+const FOLLOWER_HOLD_CLOSE_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn p1_coordinator_workload_capacity() -> u16 {
     const ENV: &str = "RIFFDB_P1_COORDINATOR_WORKLOAD_CAPACITY";
@@ -1939,8 +1942,16 @@ impl RunningProductionGraph {
     /// (`ADR-0413` Amendment 1 decision 3), while the coordinator and source
     /// still run. Bounded: a hold left behind only retains more history.
     async fn flush_follower_holds(&self) {
-        if let Some(flush) = &self.hold_flush {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), flush.flush()).await;
+        if let Some(flush) = &self.hold_flush
+            && tokio::time::timeout(FOLLOWER_HOLD_CLOSE_BOUND, flush.flush())
+                .await
+                .is_err()
+        {
+            tracing::warn!(
+                bound_ms = u64::try_from(FOLLOWER_HOLD_CLOSE_BOUND.as_millis()).unwrap_or(u64::MAX),
+                "the clean-close follower hold flush did not finish within its bound; \
+                 an unpersisted hold only retains more history"
+            );
         }
     }
 
@@ -1951,8 +1962,17 @@ impl RunningProductionGraph {
     /// source's artifact inventory and store, which the next generation of a
     /// cutover opens (`ADR-0380` decision 5).
     async fn settle_follower_hold_workers(&self) {
-        if let Some(flush) = &self.hold_flush {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), flush.settled()).await;
+        if let Some(flush) = &self.hold_flush
+            && tokio::time::timeout(FOLLOWER_HOLD_CLOSE_BOUND, flush.settled())
+                .await
+                .is_err()
+        {
+            tracing::warn!(
+                bound_ms = u64::try_from(FOLLOWER_HOLD_CLOSE_BOUND.as_millis()).unwrap_or(u64::MAX),
+                "a replication stream, acknowledgement, hold worker or bootstrap job \
+                 still ran when the graph's close bound elapsed; the next generation \
+                 may not open the replication artifact inventory"
+            );
         }
     }
 

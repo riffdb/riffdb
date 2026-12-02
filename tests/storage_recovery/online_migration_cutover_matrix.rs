@@ -1282,18 +1282,46 @@ async fn a_primary_whose_acknowledgement_tasks_linger_across_the_swap_opens_the_
     .await;
 }
 
+// ADR-0380 decision 5, for a bootstrap: a bootstrap step whose stream the
+// transport dropped runs to its end in its blocking task, holding the
+// source's jobs and so its replication artifact inventory, but no stream
+// permit. A primary with such a step still running when its predecessor
+// graph closes for the swap finishes the online migration on its first
+// proposal and keeps serving. Before the fix the close waited only for lazy
+// hold workers and stream permits, the step kept the artifact inventory
+// locked, and the successor generation could not open it.
+// req: MIG-022, REP-006
+#[cfg(feature = "test-fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_primary_whose_bootstrap_step_runs_across_the_swap_opens_the_successor_and_keeps_serving()
+{
+    local_acknowledgement_cutover_with("bootstrap-step-across-swap", false, &[], true, true).await;
+}
+
 async fn local_acknowledgement_first_proposal(label: &str, hardened: bool) {
     local_acknowledgement_cutover(label, hardened, &[], true).await;
 }
 
-/// An online migration on a `local` acknowledgement primary with an attached
-/// follower under continuous writes. `primary_envs` are passed to the
-/// primary daemon; `first_proposal` asserts the first proposal activates.
 async fn local_acknowledgement_cutover(
     label: &str,
     hardened: bool,
     primary_envs: &[(&str, &str)],
     first_proposal: bool,
+) {
+    local_acknowledgement_cutover_with(label, hardened, primary_envs, first_proposal, false).await;
+}
+
+/// An online migration on a `local` acknowledgement primary with an attached
+/// follower under continuous writes. `primary_envs` are passed to the
+/// primary daemon; `first_proposal` asserts the first proposal activates;
+/// `stranded_bootstrap` leaves a second hold's bootstrap step running across
+/// the predecessor's close ([`strand_a_bootstrap_step`]).
+async fn local_acknowledgement_cutover_with(
+    label: &str,
+    hardened: bool,
+    primary_envs: &[(&str, &str)],
+    first_proposal: bool,
+    stranded_bootstrap: bool,
 ) {
     const SEEDED: u64 = 24;
     const WRITERS: u64 = 3;
@@ -1326,8 +1354,14 @@ async fn local_acknowledgement_cutover(
     )
     .expect("plan");
 
+    let flag = fixture.root.path().join("bootstrap-step-across-close");
+    let flag_env = flag.to_str().expect("utf-8 path").to_owned();
+    let mut envs = primary_envs.to_vec();
+    if stranded_bootstrap {
+        envs.push(("RIFFDB_TEST_BOOTSTRAP_STEP_ACROSS_CLOSE", flag_env.as_str()));
+    }
     // The fixture's configuration names no acknowledgement mode: `local`.
-    let mut primary = fixture.start_with_envs("primary", None, primary_envs);
+    let mut primary = fixture.start_with_envs("primary", None, &envs);
     let mut client = fixture.client("primary").await;
     deploy_contract_source(&mut client, &admin_meta, GATE_A_V1).await;
     let app_meta = create_union_capability(
@@ -1381,6 +1415,9 @@ async fn local_acknowledgement_cutover(
     )
     .await;
     wait_until_entity_present(&mut follower_client, &app_meta, 1, SEEDED + 1, &[2]).await;
+    if stranded_bootstrap {
+        strand_a_bootstrap_step(&fixture, &mut client, &admin_meta, lineage, &token, &flag).await;
+    }
 
     let stop = Arc::new(AtomicBool::new(false));
     let mut writers = Vec::new();
@@ -1459,6 +1496,119 @@ async fn local_acknowledgement_cutover(
     fixture.stop(&mut follower);
     drop(client);
     fixture.stop(&mut primary);
+}
+
+/// Registers a second follower hold, opens its bootstrap stream, and drops
+/// the stream once its first page read started inside the blocking step the
+/// daemon's fixture holds until the predecessor graph's close begins settling
+/// the source (`RIFFDB_TEST_BOOTSTRAP_STEP_ACROSS_CLOSE`). The step then holds
+/// the source's jobs and artifact inventory with no stream open.
+async fn strand_a_bootstrap_step(
+    fixture: &ClusterFixture,
+    client: &mut RiffDbClient,
+    admin_meta: &CallMetadata,
+    lineage: ChangelogLineageV3,
+    token: &str,
+    flag: &Path,
+) {
+    use riffdb_api_grpc::generated::replication_service_client::ReplicationServiceClient;
+    use tonic::transport::{Certificate, ClientTlsConfig, Endpoint};
+    const HOLD: [u8; 16] = [2; 16];
+    let Some(v1::register_follower_response::Result::Receipt(_)) = client
+        .register_follower(
+            v1::RegisterFollowerRequest {
+                request_id: next_request_id(),
+                target: Some(v1::ReplicationFollowerTarget {
+                    database_id: lineage.database_id().as_bytes().to_vec(),
+                    history_incarnation: lineage.history_incarnation(),
+                    leadership_epoch: lineage.leadership_epoch().get(),
+                    hold_id: HOLD.to_vec(),
+                }),
+                hold_budget_sequences: 1_000_000,
+                expires_at_application_sequence: None,
+            },
+            admin_meta,
+        )
+        .await
+        .expect("register the bootstrapping hold")
+        .result
+    else {
+        panic!("bootstrapping hold registration receipt");
+    };
+    fs::write(flag, b"").expect("arm the bootstrap step fixture");
+    let channel = Endpoint::from_shared(fixture.endpoint("primary"))
+        .expect("endpoint")
+        .connect_timeout(Duration::from_secs(5))
+        .tls_config(
+            ClientTlsConfig::new()
+                .domain_name("127.0.0.1")
+                .ca_certificate(Certificate::from_pem(
+                    fs::read(fixture.root.path().join("ca.crt")).expect("ca"),
+                )),
+        )
+        .expect("tls")
+        .connect()
+        .await
+        .expect("connect");
+    let mut request = tonic::Request::new(v1::StreamChangelogRequest {
+        request_id: next_request_id(),
+        database_id: lineage.database_id().as_bytes().to_vec(),
+        history_incarnation: lineage.history_incarnation(),
+        leadership_epoch: lineage.leadership_epoch().get(),
+        readable_format: riffdb_storage_api::ChangelogFrameV3::IDENTITY.into(),
+        catalog_digest: lineage.catalog_digest().to_vec(),
+        maximum_frame_bytes: riffdb_storage_api::MAX_CHANGELOG_FRAME_BYTES as u64,
+        maximum_transitions: riffdb_storage_api::MAX_STAGED_COMMANDS as u64,
+        bootstrap: Some(v1::ReplicationBootstrapRequest {
+            hold_id: HOLD.to_vec(),
+            resume_manifest: Vec::new(),
+            after_page: 0,
+        }),
+        replication_protocol: 2,
+        ..Default::default()
+    });
+    let mut credential: tonic::metadata::MetadataValue<_> =
+        format!("Bearer {token}").parse().expect("credential");
+    credential.set_sensitive(true);
+    request.metadata_mut().insert("authorization", credential);
+    request.metadata_mut().insert(
+        riffdb_proto::DATABASE_METADATA_KEY,
+        "default".parse().expect("database"),
+    );
+    let mut stream = ReplicationServiceClient::new(channel.clone())
+        .max_decoding_message_size(64 * 1024 * 1024)
+        .stream_changelog(riffdb_proto::replication_open_only(request))
+        .await
+        .expect("open the bootstrap stream")
+        .into_inner();
+    let first = stream
+        .message()
+        .await
+        .expect("a bootstrap item")
+        .expect("the bootstrap stream stays open");
+    assert!(
+        matches!(
+            first.item,
+            Some(v1::stream_changelog_response::Item::BootstrapManifest(_))
+        ),
+        "a bootstrap stream opens with its manifest: {:?}",
+        first.item
+    );
+    // The fixture renames the flag once the page read's blocking step holds.
+    let mut held = flag.as_os_str().to_owned();
+    held.push(".held");
+    let held = PathBuf::from(held);
+    let deadline = std::time::Instant::now() + RPC_TIMEOUT;
+    while !held.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the first page read never started"
+        );
+        // The polling period of the fixture's marker; it synchronizes nothing.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    drop(stream);
+    drop(channel);
 }
 
 // req: MIG-015, MIG-022

@@ -130,6 +130,22 @@ impl BootstrapSourceJobs {
             .send_modify(|generation| *generation = generation.wrapping_add(1));
     }
 
+    /// Waits until no job runs and closes the job capacity, so no job starts
+    /// after it. Every job holds one permit inside its blocking step: a
+    /// bootstrap step whose stream the transport dropped, and the custodian
+    /// of a submitted acknowledgement whose waiter was cancelled, still hold
+    /// the artifact inventory and store until the step returns, without any
+    /// stream permit (`ADR-0380` decision 5).
+    pub(crate) async fn settled(&self) {
+        if let Ok(every) = Arc::clone(&self.capacity)
+            .acquire_many_owned(MAX_JOBS as u32)
+            .await
+        {
+            self.capacity.close();
+            drop(every);
+        }
+    }
+
     /// Takes every job permit, as paced acknowledgement turns and bootstraps
     /// can between them.
     #[cfg(test)]
@@ -556,6 +572,10 @@ impl HeldBootstrapSourceJob {
                 continue;
             }
             let returned = run_step(owner, self.deadline, move |mut custody| {
+                #[cfg(feature = "test-fixtures")]
+                if ordinal.is_some() {
+                    fixture_bootstrap_step_across_close();
+                }
                 let result = match ordinal {
                     None => custody
                         .manifest()?
@@ -678,6 +698,36 @@ fn count_paced_rest(rested: bool) {
     {
         PUBLISHED.store(true, Ordering::Release);
     }
+}
+
+/// Test-only fault for `ADR-0380` decision 5: with
+/// `RIFFDB_TEST_BOOTSTRAP_STEP_ACROSS_CLOSE=<path>`, the first bootstrap page
+/// read to start once `<path>` exists renames it to `<path>.held` and then,
+/// still inside its blocking step and so holding the source's artifact
+/// inventory, waits until a graph's close begins settling the source and
+/// lingers 400 ms more, as a step starved on a loaded host does. A test drops
+/// the step's stream once `<path>.held` exists, so the step holds no stream
+/// permit. Absent from default builds.
+#[cfg(feature = "test-fixtures")]
+fn fixture_bootstrap_step_across_close() {
+    let Some(path) = std::env::var_os("RIFFDB_TEST_BOOTSTRAP_STEP_ACROSS_CLOSE") else {
+        return;
+    };
+    let path = PathBuf::from(path);
+    let mut held = path.clone().into_os_string();
+    held.push(".held");
+    let (count, changed) = &crate::replication_source::FIXTURE_SETTLES;
+    // Counted before the rename, so no close is missed between the two.
+    let Ok(count) = count.lock() else {
+        return;
+    };
+    let before = *count;
+    if std::fs::rename(&path, &held).is_err() {
+        return;
+    }
+    let _ = changed.wait_timeout_while(count, Duration::from_secs(120), |count| *count == before);
+    // The injected delay itself; it synchronizes nothing.
+    std::thread::sleep(Duration::from_millis(400));
 }
 
 fn unavailable() -> Refusal {

@@ -223,6 +223,23 @@ async fn fixture_acknowledgement_linger() {
     }
 }
 
+/// How many times a graph's close began settling its replication source.
+#[cfg(feature = "test-fixtures")]
+pub(crate) static FIXTURE_SETTLES: (std::sync::Mutex<u64>, std::sync::Condvar) =
+    (std::sync::Mutex::new(0), std::sync::Condvar::new());
+
+/// Test-only observation for the bootstrap step fixture
+/// (`RIFFDB_TEST_BOOTSTRAP_STEP_ACROSS_CLOSE`): a graph's close began
+/// settling its replication source.
+#[cfg(feature = "test-fixtures")]
+fn fixture_observe_settle() {
+    let (count, changed) = &FIXTURE_SETTLES;
+    if let Ok(mut count) = count.lock() {
+        *count += 1;
+        changed.notify_all();
+    }
+}
+
 /// One hold's latest unpersisted acknowledgement and where to persist it.
 #[derive(Clone)]
 struct PersistRequest {
@@ -711,14 +728,16 @@ impl HoldFlush {
         persistence.flush(&self.jobs).await;
     }
 
-    /// Waits until no lazy hold worker, stream, detached acknowledgement or
-    /// bounded read runs, so none holds the source's artifact inventory or
-    /// store past the graph that owns them: the next generation of a cutover
-    /// opens them in this process (`ADR-0380` decision 5). The caller has
-    /// stopped the graph's lifecycle and told every stream the source is
-    /// unavailable; the stream capacity is then closed, so no stream opens
-    /// after it.
+    /// Waits until no lazy hold worker, stream, detached acknowledgement,
+    /// bounded read or bootstrap job runs, so none holds the source's
+    /// artifact inventory or store past the graph that owns them: the next
+    /// generation of a cutover opens them in this process (`ADR-0380`
+    /// decision 5). The caller has stopped the graph's lifecycle and told
+    /// every stream the source is unavailable; the stream and job capacities
+    /// are then closed, so no stream or job starts after it.
     pub(crate) async fn settled(&self) {
+        #[cfg(feature = "test-fixtures")]
+        fixture_observe_settle();
         self.jobs.hold_persistence().settled().await;
         if let Ok(every) = Arc::clone(&self.streams)
             .acquire_many_owned(MAX_STREAMS as u32)
@@ -727,6 +746,10 @@ impl HoldFlush {
             self.streams.close();
             drop(every);
         }
+        // A bootstrap step whose stream the transport dropped, and the
+        // custodian of a submitted acknowledgement whose waiter ended, hold
+        // a job permit and the jobs, but no stream permit.
+        self.jobs.settled().await;
     }
 }
 
