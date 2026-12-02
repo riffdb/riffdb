@@ -43780,6 +43780,14 @@ work_packages:
       caught-up maintenance test asserts degraded_at is None from the registration row; and
       a separate epoch move between the carrying commit and the owner's rebase revokes
       (an_epoch_move_between_the_carrying_commit_and_the_rebase_revokes_the_validation).
+      After the rebase onto main, WP-1008's acknowledgement evidence was reconciled - the
+      quorum reclamation test proves its daemon by the in-memory point record and asserts no
+      acknowledgement took a source-control turn (1,087 writes, 0 of 1,097 receipts late,
+      0 hold receipts), and the Hardened saga test's bound allows the lazy hold write's
+      one-second interval (0 of 339 late, slowest 1.05 s; it failed at 1.06 to 1.10 s with
+      the exact bound). acceptance --wp WP-1009 over the range passes every step except the
+      two reconciled tests, rerun green, and check-container-startup, which passes once the
+      release binaries it requires are built.
     decisions_taken:
     - The carried advance's footprint is its own - the commit moves the epoch once, and the
       move is recorded for the owner's rebase only when the commit's other mutations alone
