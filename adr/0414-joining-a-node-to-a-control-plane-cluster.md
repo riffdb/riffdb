@@ -12,11 +12,15 @@ amends:
   - ADR-0393 decisions 5 and 12, by decisions 1 to 3 here.
   - ADR-0410 decision 4, by decision 2 here.
   - SPEC CPC-025, and new CPC-030 (decision 8).
+  - ADR-0410 Amendment 4 decisions 4 and 6, Amendment 3 decision 1 here, and SPEC CPC-030 (Amendment 4 decisions 2, 3 and 6, proposed).
 supersedes: []
 requirements: [CPC-018, CPC-023, CPC-024, CPC-025, CPC-030]
 packages: [WP-984]
 # The planned proof is registered at acceptance as pending requirement CPC-030,
 # owned by WP-984 and worded in decision 8, until it lands.
+# Amendment 4's proof, listed in its decision 8 and tagged CPC-030, becomes an
+# obligation once it exists:
+# an_empty_joiner_retries_while_members_have_not_applied_the_new_designation.
 obligations: []
 review_triggers:
   - A node id or registration hold is chosen by an operator, by the joiner, or from anything but operating-system entropy on the designated primary at `member add` (or the initialising node at `cluster init`).
@@ -25,6 +29,7 @@ review_triggers:
   - A node with a primary store, or a store of another node or cluster id, starts with a join file, or a joining node admits an application write or serves a read before it is designated.
   - The member add command answers success before the learner's hold is registered by the control-plane registration intent, or that hold is registered through a capability-checked request.
   - A cluster join command, a membership-pull RPC or a join address list is added.
+  - Under Amendment 4, a member whose vote maps above its applied designation answers a member stream as the designee or as `NOT_DESIGNEE`, or a joiner treats a round with an `UNAVAILABLE` answer as showing its file stale.
 ---
 # ADR-0414: Joining A Node To A Control-Plane Cluster
 
@@ -252,6 +257,80 @@ names a former designee retries forever. Raft followers answer a client with
 4. **Encoding.** The new refusal value is the next free `ReplicationRefusal`
    number at implementation. Clients that do not know it treat it as an
    unknown refusal, which fails closed.
+
+### Amendment 4: a member that knows its view is stale answers unavailable (proposed)
+
+WP-984 found on 2026-12-02 that an empty joiner refused start as
+`JoinFileStale` (ADR-0410 Amendment 4 decision 6) from answers it got about
+1.4 s after the designee restarted. The suspected cause is that members
+answered from a designation they had not yet replaced: Amendment 3 decision 1
+answers from the applied designation alone, and a node can vote in a new term
+before it applies that term's designation. In Raft, a node that has seen a
+higher term than its applied state knows its view of the leader may be out of
+date, and a client it answers retries. This applies that rule.
+
+1. **The comparison.** A member's view is stale while the epoch in its vote
+   cell (ADR-0387 decision 6a: the epoch base plus the term of its persisted
+   vote) is above the epoch of its applied latest `DesignatePrimary` (ADR-0387
+   decision 4: the epoch base plus the term of that entry's own log id). It
+   can never be below, because a node applies only entries of terms at or
+   below its vote. A node with no applied designation answers as today.
+2. **The answer.** A member whose view is stale answers a member stream on
+   its cluster listener `UNAVAILABLE`, as a member with no applied designation
+   does, after the member binding of ADR-0393 decision 4(e). It answers
+   neither `NOT_DESIGNEE` nor as the designee. A stale view that names the
+   node itself serves no tail, follower, bootstrap or attach stream. The answer
+   writes nothing. `designee_standing` and the designee's member-stream
+   readiness (ADR-0410 Amendment 5 decision 1) both make the comparison at
+   each open.
+3. **`JoinFileStale`.** ADR-0410 Amendment 4 decision 6 keeps its form. A
+   round shows the file stale only when every other member it records answers
+   `NOT_DESIGNEE`, or the designee answers `FOREIGN_LINEAGE`. A round with any
+   `UNAVAILABLE` answer, including one from a stale member, is not such a
+   round. The joiner moves on to the next member and retries after the
+   round's backoff. A stale member never admits a joiner as designee, so it
+   cannot give the `FOREIGN_LINEAGE` answer either.
+4. **A member with a store.** Amendment 3 decision 3 is unchanged. On
+   `UNAVAILABLE` such a member keeps its store and retries at its worker's
+   backoff, re-reading its applied designation at each open (ADR-0410
+   Amendment 5 decision 3).
+5. **Liveness.** A member's view becomes current when it applies a
+   designation made in its vote's term. A member that stays stale answers
+   `UNAVAILABLE` until then. Examples are a member partitioned after voting
+   in a term whose leader never reaches it, or a cluster with no majority.
+   A joiner never concludes from that answer that its file is stale. It keeps
+   retrying at the existing round backoff, 100 ms doubling to 2 s. After
+   `STALL_PERIOD` (20 s) it writes `RDB-LOG-0309` with `retry=true` and
+   reason `unavailable`, repeated every 60 s, which tells the operator to
+   check `cluster status` and regenerate the file. No timer, count or give-up
+   is added. A member whose vote has not moved, such as a node restarted and
+   not yet reached by any leader, still answers from its view. If that makes
+   a joiner refuse start, it fails closed with Amendment 1 decision 3's
+   remedy.
+6. **Text.** The acceptance commit appends to SPEC `CPC-030`: "A member
+   whose persisted vote maps to an epoch above its applied latest
+   designation's MUST answer a member stream `UNAVAILABLE`, neither as the
+   designee nor as `NOT_DESIGNEE`, and a joiner MUST NOT treat a round with
+   any `UNAVAILABLE` answer as showing its join file stale."
+7. **Design tests.** Interface safety: no application, CLI, MCP, SDK,
+   protocol or configuration surface changes, and no refusal value, field or
+   setting is added. The answer is an existing retryable one. No caller or
+   setting chooses it, and no node serves a member stream from a view it
+   knows may be stale. Scale: two atomic loads per member-stream open.
+8. **Package and proof.** WP-984 implements this amendment. Before the fix
+   it confirms the cause with tracing. The proof is a real-daemon test in
+   `tests/replication_control_plane/`, RED on the unpatched build first and
+   tagged `CPC-030`:
+   `an_empty_joiner_retries_while_members_have_not_applied_the_new_designation`.
+   Three voters run, and a join file is written naming the designee. The
+   designee is killed. A test hook holds the survivors' apply of the new
+   `DesignatePrimary` entry, so their votes move to the new term while their
+   applied designation still names the dead node. An empty joiner starts from
+   the file. While the hold lasts past `STALL_PERIOD`, both survivors answer
+   it `UNAVAILABLE`. The joiner does not refuse start, and it writes
+   `RDB-LOG-0309` with `retry=true` and reason `unavailable`. After release
+   it bootstraps from the new designee and attaches. RED: both survivors
+   answer `NOT_DESIGNEE` and the joiner refuses start as `JoinFileStale`.
 
 ## Options considered
 
