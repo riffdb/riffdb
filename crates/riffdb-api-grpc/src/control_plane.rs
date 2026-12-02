@@ -5,12 +5,15 @@
 //! its request and response as opaque bytes bounded by the method's own
 //! limit; the server composition decodes them strictly, binds them to the
 //! recorded membership and answers every refusal in band. This adapter owns
-//! the first checks of ADR-0393 decision 4, in order: (a) a confidential
-//! connection whose client certificate the handshake verified, (b) the
-//! deadline, and (c) a valid bearer credential and a leaf within its validity
+//! the first checks of ADR-0393 decision 4 as Amendment 1 decision 3 orders
+//! them: (a) a confidential connection whose client certificate the
+//! handshake verified, (b) the deadline, and (c) a leaf within its validity
 //! period now; each failure is refused with a status before the handler is
-//! reached. The handler checks the administrative replication permission (d)
-//! and binds the leaf to the member the request claims to come from (e).
+//! reached. The endpoint is the one the process holds for the database the
+//! request's metadata names, never a lifecycle route's. No control RPC reads
+//! a bearer credential or the capability store: the handler binds the leaf
+//! to the member the request claims to come from (e), and a presented
+//! credential changes nothing.
 
 use super::*;
 use riffdb_proto::control::{CONTROL_PLANE_SERVICE_V1, ControlRpcMethodV1};
@@ -44,14 +47,13 @@ impl std::fmt::Debug for VerifiedPeerCertificate {
 
 /// Server-owned control-plane endpoint of one database (`ADR-0387`).
 pub trait ControlPlaneRpcHandler: Send + Sync {
-    /// Serves one control RPC from an authenticated caller and returns the
-    /// encoded response, a typed in-band refusal included. The handler checks
-    /// the administrative replication permission of `principal` and that
-    /// `peer` is valid for the recorded identity of the member the request
-    /// claims to come from.
+    /// Serves one control RPC from a caller whose leaf is within its
+    /// validity period and returns the encoded response, a typed in-band
+    /// refusal included. The handler checks only that `peer` is valid for
+    /// the recorded identity of the member the request claims to come from
+    /// (ADR-0393 Amendment 1 decision 2); no credential reaches it.
     fn handle_control_rpc(
         &self,
-        principal: AuthenticatedPrincipal,
         peer: VerifiedPeerCertificate,
         method: ControlRpcMethodV1,
         request: Vec<u8>,
@@ -281,7 +283,8 @@ where
         }
         // Every check of ADR-0393 decision 4 up to the member binding runs
         // on the request head, before its body is read: a request past its
-        // deadline, or without a valid credential, costs no decoding.
+        // deadline, or under a leaf outside its validity period, costs no
+        // decoding.
         let admitted = self.application.control_preflight(&req);
         Box::pin(async move {
             let admission = match admitted {
@@ -298,13 +301,12 @@ where
     }
 }
 
-/// A control request that passed (a) to (d) of ADR-0393 decision 4 on its
-/// head: its deadline, the admitted handler, and the authenticated caller and
-/// leaf the handler binds to a member.
+/// A control request that passed (a) to (c) of ADR-0393 decision 4 on its
+/// head: its deadline, the process-held handler, and the leaf the handler
+/// binds to a member.
 struct ControlAdmission {
     deadline: Instant,
     handler: Arc<dyn ControlPlaneRpcHandler>,
-    principal: AuthenticatedPrincipal,
     peer: VerifiedPeerCertificate,
 }
 
@@ -317,8 +319,7 @@ impl ControlAdmission {
         let message = request.into_inner();
         let response = tokio::time::timeout_at(
             tokio::time::Instant::from_std(self.deadline),
-            self.handler
-                .handle_control_rpc(self.principal, self.peer, method, message),
+            self.handler.handle_control_rpc(self.peer, method, message),
         )
         .await
         .map_err(|_| control_deadline_exceeded())?;
@@ -327,11 +328,11 @@ impl ControlAdmission {
 }
 
 impl GrpcApplication {
-    /// Checks ADR-0393 decision 4 on a request head, in order: (a) a
-    /// confidential connection with a verified leaf, (b) the deadline, then
-    /// admission, mirroring the replication stream (StorageUnavailable when
-    /// not admitted), and (c) the bearer credential and the leaf within its
-    /// validity period now. The handler checks (d) and (e).
+    /// Checks ADR-0393 decision 4 on a request head, in Amendment 1 decision
+    /// 3's order: (a) a confidential connection with a verified leaf, (b) the
+    /// deadline, then the process-held endpoint the database metadata selects
+    /// (retryable `UNAVAILABLE` with none), and (c) the leaf within its
+    /// validity period now. No credential is read; the handler checks (e).
     fn control_preflight<B>(
         &self,
         request: &tonic::codegen::http::Request<B>,
@@ -341,9 +342,8 @@ impl GrpcApplication {
                 "replication requires a confidential connection",
             ));
         }
-        // (a) A control RPC is bound to a member's certificate, never to a
-        // credential alone: a connection without a verified leaf is refused
-        // before anything else is read.
+        // (a) A control RPC is bound to a member's certificate: a connection
+        // without a verified leaf is refused before anything else is read.
         let peer = request
             .extensions()
             .get::<VerifiedPeerCertificate>()
@@ -357,24 +357,14 @@ impl GrpcApplication {
         if deadline <= Instant::now() {
             return Err(control_deadline_exceeded());
         }
-        let lifecycle = self.select_lifecycle(&metadata)?;
-        let handler = lifecycle
-            .admit_control_plane()
-            .ok_or_else(service_not_ready)?;
-        let security = lifecycle.security_context().ok_or_else(service_not_ready)?;
-        // (c) The bearer credential, and the leaf within its validity period.
-        let principal = authenticate_normal_request(
-            &metadata,
-            security.authenticator.as_ref(),
-            &security.authentication,
-        )?;
+        let handler = self.select_control_endpoint(&metadata)?;
+        // (c) The leaf within its validity period now.
         if !handler.peer_valid_now(&peer) {
             return Err(unauthenticated());
         }
         Ok(ControlAdmission {
             deadline,
             handler,
-            principal,
             peer,
         })
     }
@@ -386,7 +376,7 @@ fn control_deadline_exceeded() -> Status {
 
 /// Wire-only control-plane client. Construction does not certify transport
 /// trust or grant data authority; the server composition owns the channel's
-/// verified TLS identity and the credential it presents.
+/// verified TLS identity and the member leaf it presents.
 #[cfg(feature = "client")]
 #[derive(Clone)]
 pub struct ControlPlaneWireClient {
@@ -408,7 +398,7 @@ pub enum ControlPlaneWireError {
     Unreachable,
     /// No response before the deadline.
     Timeout,
-    /// The peer did not authenticate the credential.
+    /// The peer did not authenticate this node's leaf.
     Unauthenticated,
     /// The peer refused at the transport: not confidential, not ready, or
     /// another status.
@@ -424,13 +414,13 @@ impl ControlPlaneWireClient {
     }
 
     /// Sends one encoded control request and returns the encoded response,
-    /// each bounded by the method's limits. Raw remote status text is
-    /// discarded.
+    /// each bounded by the method's limits. No credential is sent: the
+    /// channel's member leaf alone authorises the request (ADR-0393
+    /// Amendment 1 decision 2). Raw remote status text is discarded.
     pub async fn call(
         &self,
         method: ControlRpcMethodV1,
         request: Vec<u8>,
-        mut authorization: tonic::metadata::MetadataValue<tonic::metadata::Ascii>,
         database: &str,
         timeout: Duration,
     ) -> Result<Vec<u8>, ControlPlaneWireError> {
@@ -446,8 +436,6 @@ impl ControlPlaneWireClient {
             .await
             .map_err(|_| ControlPlaneWireError::Unreachable)?;
         let mut call = tonic::Request::new(request);
-        authorization.set_sensitive(true);
-        call.metadata_mut().insert("authorization", authorization);
         call.metadata_mut().insert(
             riffdb_proto::DATABASE_METADATA_KEY,
             database

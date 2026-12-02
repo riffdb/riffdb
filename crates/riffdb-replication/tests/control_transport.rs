@@ -67,7 +67,11 @@ async fn a_group_forms_over_the_wire_and_answers_frontier_reports() {
         "replication crossed the wire"
     );
 
-    // Before a frontier source is attached, a report is unavailable.
+    // Without a serving generation, a report is unavailable (ADR-0393
+    // Amendment 1 decision 4).
+    for node in &nodes {
+        node.plane().set_generation_serving(false);
+    }
     let reports = leader
         .collect_frontier_reports(Duration::from_millis(500))
         .await
@@ -83,6 +87,7 @@ async fn a_group_forms_over_the_wire_and_answers_frontier_reports() {
     }
 
     for (index, node) in nodes.iter().enumerate() {
+        node.plane().set_generation_serving(true);
         let rank = (index == 2).then_some(7);
         node.plane()
             .attach_frontier_source(Arc::new(Frontier(position(10 + index as u64, rank))));

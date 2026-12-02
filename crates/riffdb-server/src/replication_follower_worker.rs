@@ -123,6 +123,13 @@ async fn run(
         if stopped.requested() {
             break Ok(());
         }
+        // A test's restart of this generation over the same store.
+        #[cfg(feature = "test-fixtures")]
+        if crate::control_plane_host::fixture::generation_restart_due() {
+            break Err(Failure::Source(
+                riffdb_service::ReplicationStreamErrorV3::ForeignLineage,
+            ));
+        }
         // Stop is observed only at network waits. Once receive returns a complete
         // frame, keep the same owner through apply and local acknowledgement.
         let result = receiver

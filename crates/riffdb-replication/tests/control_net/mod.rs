@@ -473,6 +473,11 @@ impl Node {
                 .await
                 .unwrap(),
         );
+        // Every test node serves a data generation (ADR-0393 Amendment 1)
+        // and reports a frontier, so it may stand for election and take a
+        // transfer; a test that needs its own frontier attaches one.
+        plane.set_generation_serving(true);
+        plane.attach_frontier_source(Arc::new(ServingFrontier));
         net.attach(plane.clone());
         self.plane = Some(plane);
     }
@@ -628,4 +633,20 @@ pub(crate) fn leader_of(nodes: &[Node]) -> Option<usize> {
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
     (leaders.len() == 1).then(|| leaders[0])
+}
+
+/// The frontier of a node whose generation serves, at the history's first
+/// position; a test that ranks reports attaches its own.
+struct ServingFrontier;
+
+impl riffdb_replication::rpc::ControlFrontierSource for ServingFrontier {
+    fn frontier(&self) -> Option<riffdb_replication::rpc::ControlFrontierPosition> {
+        Some(riffdb_replication::rpc::ControlFrontierPosition {
+            leadership_epoch: 1,
+            transaction_sequence: 1,
+            history_incarnation: 1,
+            history_hash: [1; 32],
+            prepared_cutover: None,
+        })
+    }
 }

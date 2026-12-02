@@ -24,6 +24,8 @@ mod acknowledgement;
 mod bootstrap;
 #[path = "replication_control_plane/cluster_cli.rs"]
 mod cluster_cli;
+#[path = "replication_control_plane/endpoint.rs"]
+mod endpoint;
 #[path = "replication_control_plane/failover.rs"]
 mod failover;
 #[path = "replication_control_plane/fences.rs"]
@@ -1015,30 +1017,31 @@ async fn three_daemons_form_a_control_group_over_verified_tls() {
             "{what}"
         );
     }
-    // A member leaf without a valid credential.
-    assert_eq!(
-        call!(node_2, None, 2, 1).await,
-        Outcome::Status(tonic::Code::Unauthenticated)
-    );
-    assert_eq!(
-        call!(node_2, Some("not-a-token"), 2, 1).await,
-        Outcome::Status(tonic::Code::Unauthenticated)
-    );
-    // Authorisation comes before member binding: an application credential
-    // is refused whatever leaf it arrives under.
-    for (leaf, what) in [
-        (node(2), "the sender's leaf"),
-        (node(3), "another member's leaf"),
-        (&certificates.wildcard, "a wildcard leaf"),
-    ] {
-        assert_eq!(
-            call!(Some(leaf), Some(&application), 2, 1).await,
-            refused_as(ControlRpcRefusalV1::AuthorizationDenied),
-            "an application credential under {what}"
+    // CPC-022 as ADR-0393 Amendment 1 words it: no control RPC reads a
+    // bearer credential, so a presented one changes no outcome. A member's
+    // leaf without a credential, with one never issued, or with an
+    // application credential, is answered as with the replication credential.
+    for token in [None, Some("not-a-token"), Some(application.as_str())] {
+        assert!(
+            matches!(
+                call!(node_2, token, 2, 1).await,
+                Outcome::Answered(control_frontier_report_response_v1::Result::Report(_))
+            ),
+            "the sender's leaf, credential {token:?}"
         );
+        for (leaf, what) in [
+            (node(3), "another member's leaf"),
+            (&certificates.wildcard, "a wildcard leaf"),
+        ] {
+            assert_eq!(
+                call!(Some(leaf), token, 2, 1).await,
+                refused_as(ControlRpcRefusalV1::NotMember),
+                "{what}, credential {token:?}"
+            );
+        }
     }
     // The deadline comes before authentication: a request already past it is
-    // refused as DEADLINE_EXCEEDED, although it carries no credential.
+    // refused as DEADLINE_EXCEEDED.
     assert_eq!(
         status_without_credential(
             &certificates,
@@ -1051,9 +1054,10 @@ async fn three_daemons_form_a_control_group_over_verified_tls() {
         .await,
         tonic::Code::DeadlineExceeded
     );
-    // Authentication comes before the body is read: a request without a
-    // credential is refused as unauthenticated whatever its body, one over
-    // the method's limit included.
+    // Authentication is the leaf alone: a request under a valid leaf and no
+    // credential passes it, and one over the method's limit is refused by
+    // that bound (the decoder's message-size limit), never as
+    // unauthenticated.
     assert_eq!(
         status_without_credential(
             &certificates,
@@ -1064,7 +1068,7 @@ async fn three_daemons_form_a_control_group_over_verified_tls() {
             vec![0x0a; 4 * ControlRpcMethodV1::FrontierReport.max_request_bytes()],
         )
         .await,
-        tonic::Code::Unauthenticated
+        tonic::Code::OutOfRange
     );
     // The application listener does not serve the control service.
     assert_eq!(

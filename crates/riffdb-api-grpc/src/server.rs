@@ -349,6 +349,10 @@ impl fmt::Debug for CutoverPermitAttempt {
 /// Bounded selector registry for independently owned database lifecycle routes.
 pub struct GrpcDatabaseRoutes {
     routes: RwLock<BTreeMap<DatabaseAlias, Arc<dyn GrpcLifecycleRoute>>>,
+    /// Control-plane endpoints the process holds, beside the lifecycle
+    /// routes rather than inside one (ADR-0393 Amendment 1 decision 1): a
+    /// route replacement never removes, replaces or wakes one.
+    control_endpoints: RwLock<BTreeMap<DatabaseAlias, Arc<dyn ControlPlaneRpcHandler>>>,
 }
 
 impl GrpcDatabaseRoutes {
@@ -369,13 +373,48 @@ impl GrpcDatabaseRoutes {
         }
         Ok(Self {
             routes: RwLock::new(checked),
+            control_endpoints: RwLock::new(BTreeMap::new()),
         })
     }
 
     fn single(route: Arc<dyn GrpcLifecycleRoute>) -> Self {
         Self {
             routes: RwLock::new(BTreeMap::from([(DatabaseAlias::default_alias(), route)])),
+            control_endpoints: RwLock::new(BTreeMap::new()),
         }
+    }
+
+    /// Registers the process-held control-plane endpoint of database
+    /// `alias` (ADR-0393 Amendment 1 decision 1), once for the life of the
+    /// process. A second registration for the alias, or one for an alias the
+    /// registry does not hold, is refused.
+    pub fn hold_control_endpoint(
+        &self,
+        alias: DatabaseAlias,
+        endpoint: Arc<dyn ControlPlaneRpcHandler>,
+    ) -> Result<(), GrpcDatabaseRoutesError> {
+        if !self.contains(&alias) {
+            return Err(GrpcDatabaseRoutesError);
+        }
+        let mut endpoints = self
+            .control_endpoints
+            .write()
+            .map_err(|_| GrpcDatabaseRoutesError)?;
+        if endpoints.contains_key(&alias) {
+            return Err(GrpcDatabaseRoutesError);
+        }
+        endpoints.insert(alias, endpoint);
+        Ok(())
+    }
+
+    /// The control endpoint the request's database metadata selects, by the
+    /// same selector rule as the lifecycle routes but never through one.
+    fn select_control_endpoint(
+        &self,
+        metadata: &MetadataMap,
+    ) -> Option<Arc<dyn ControlPlaneRpcHandler>> {
+        let alias = self.select(metadata).map(|(alias, _)| alias)?;
+        self.control_endpoints.read().ok()?.get(&alias).cloned()
     }
 
     /// Atomically replaces one existing alias after its old graph is closed.
@@ -1339,6 +1378,18 @@ impl GrpcApplication {
             return Err(service_not_ready());
         }
         lifecycle.security_context().ok_or_else(service_not_ready)
+    }
+
+    /// The process-held control endpoint the request's database metadata
+    /// selects (ADR-0393 Amendment 1 decision 1); none is refused as
+    /// retryable `UNAVAILABLE`.
+    pub(crate) fn select_control_endpoint(
+        &self,
+        metadata: &MetadataMap,
+    ) -> Result<Arc<dyn ControlPlaneRpcHandler>, Status> {
+        self.routes
+            .select_control_endpoint(metadata)
+            .ok_or_else(service_not_ready)
     }
 
     fn select_lifecycle(

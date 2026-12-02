@@ -422,6 +422,16 @@ impl ControlPlane {
         self.binding.attach_frontier(source);
     }
 
+    /// Records whether a data generation serves on this node (ADR-0393
+    /// Amendment 1 decisions 5 and 6): the plane starts as if none did, with
+    /// automatic elections off; binding a serving generation turns them on,
+    /// and unbinding turns them off before its store closes. Without one,
+    /// this node refuses a leadership transfer, and as leader hands over
+    /// after L to a voter that reports in its term.
+    pub fn set_generation_serving(&self, serving: bool) {
+        self.binding.set_serving(serving);
+    }
+
     /// Starts automatic designation over `designee` (decisions 6 and 9): in
     /// each term this node leads without a designation, it ranks sealed
     /// frontier reports and transfers to a better reporter, or drains and

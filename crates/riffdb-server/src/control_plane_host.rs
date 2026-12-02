@@ -58,7 +58,6 @@ use riffdb_storage_api::control_store::{
     ControlStoreIdentityV1, ControlStorePort, MAX_CONTROL_MEMBERS_V1,
 };
 use tokio::sync::Semaphore;
-use tonic::metadata::{Ascii, MetadataValue};
 use tonic::transport::Endpoint;
 
 use crate::lifecycle::ProductionLifecycleRoute;
@@ -1561,6 +1560,46 @@ pub(crate) type EpochStepper = Arc<
         + Sync,
 >;
 
+/// The process-held control endpoint (ADR-0393 Amendment 1 decision 1) and
+/// the gRPC route registry serving it, whichever arrives first: a plane can
+/// start before the daemon builds its routes, and a single-database daemon
+/// builds a new registry for each generation it starts. The endpoint is
+/// created once, when the plane starts, and every registry the daemon
+/// serves from then on selects it.
+static ENDPOINT_HOLD: Mutex<EndpointHold> = Mutex::new(EndpointHold {
+    routes: None,
+    endpoint: None,
+});
+
+struct EndpointHold {
+    routes: Option<Arc<riffdb_api_grpc::GrpcDatabaseRoutes>>,
+    endpoint: Option<(
+        riffdb_types::DatabaseAlias,
+        Arc<dyn riffdb_api_grpc::ControlPlaneRpcHandler>,
+    )>,
+}
+
+impl EndpointHold {
+    /// Registers the endpoint with the current registry once both exist. A
+    /// registration the registry refuses (an alias it does not serve, or
+    /// one it already holds) leaves it as it was: a registry without the
+    /// endpoint refuses every control RPC as not ready.
+    fn register(&self) {
+        if let (Some(routes), Some((alias, endpoint))) = (&self.routes, &self.endpoint) {
+            let _ = routes.hold_control_endpoint(alias.clone(), Arc::clone(endpoint));
+        }
+    }
+}
+
+/// Hands the route registry the daemon now serves to the control-plane
+/// host: the plane's endpoint is registered there, now if the plane already
+/// started, else when it starts.
+pub(crate) fn serve_on(routes: &Arc<riffdb_api_grpc::GrpcDatabaseRoutes>) {
+    let mut hold = ENDPOINT_HOLD.lock().unwrap_or_else(PoisonError::into_inner);
+    hold.routes = Some(Arc::clone(routes));
+    hold.register();
+}
+
 /// The graph the running plane acts on; every graph's attach rebinds it.
 static GRAPH: std::sync::LazyLock<Arc<graph::GraphCell>> =
     std::sync::LazyLock::new(|| Arc::new(graph::GraphCell::default()));
@@ -1588,7 +1627,7 @@ impl EndpointInstaller {
             .install_control_plane(Arc::new(ControlPlaneEndpoint {
                 plane,
                 tls: Arc::clone(tls),
-                policy: Arc::clone(policy),
+                policy: Some(Arc::clone(policy)),
                 capacity: Arc::new(Semaphore::new(MAX_INBOUND_CONTROL_RPCS)),
             }))
             .ok()
@@ -1721,7 +1760,26 @@ async fn start(
         vote,
     });
     plane.attach_frontier_source(frontier.clone());
+    // Elections follow the graph's binding from now on (ADR-0393 Amendment
+    // 1 decision 6(a)).
+    graph.serve_plane(&plane);
     plane.start_designation(Arc::new(StoreDesignee { frontier, graph }));
+    // The process-held endpoint: one, for the life of the process, beside
+    // the lifecycle routes (Amendment 1 decision 1).
+    let alias = riffdb_types::DatabaseAlias::new(settings.database.as_str()).ok()?;
+    {
+        let mut hold = ENDPOINT_HOLD.lock().unwrap_or_else(PoisonError::into_inner);
+        hold.endpoint = Some((
+            alias,
+            Arc::new(ControlPlaneEndpoint {
+                plane: Arc::clone(&plane),
+                tls: Arc::clone(&tls),
+                policy: None,
+                capacity: Arc::new(Semaphore::new(MAX_INBOUND_CONTROL_RPCS)),
+            }),
+        ));
+        hold.register();
+    }
     *RUNNING.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(&plane));
     let mut installer = INSTALLER.lock().unwrap_or_else(PoisonError::into_inner);
     installer.running = Some((Arc::downgrade(&plane), tls));
@@ -1841,11 +1899,17 @@ impl riffdb_replication::ControlDesignee for StoreDesignee {
     }
 }
 
-/// The control-plane endpoint of one database on this node.
+/// The control-plane endpoint of one database on this node. The process
+/// holds one, registered beside the lifecycle routes, for control RPCs
+/// (ADR-0393 Amendment 1 decision 1); each graph's lifecycle holds one with
+/// its policy, for the member streams that graph serves, which keep their
+/// credential checks.
 struct ControlPlaneEndpoint {
     plane: Arc<ControlPlane>,
     tls: Arc<member_tls::MemberTls>,
-    policy: Arc<dyn CurrentPolicyPort>,
+    /// The serving graph's policy; `None` on the process-held endpoint,
+    /// which binds no stream.
+    policy: Option<Arc<dyn CurrentPolicyPort>>,
     capacity: Arc<Semaphore>,
 }
 
@@ -1876,7 +1940,10 @@ impl ControlPlaneRpcHandler for ControlPlaneEndpoint {
         hold: Option<[u8; 16]>,
         peer: Option<&VerifiedPeerCertificate>,
     ) -> MemberStreamBinding {
-        match self.policy.authorize_replication(principal) {
+        let Some(policy) = &self.policy else {
+            return MemberStreamBinding::Unavailable;
+        };
+        match policy.authorize_replication(principal) {
             Ok(ReplicationDecision::Allow(_)) => {}
             Ok(ReplicationDecision::Deny(_)) => return MemberStreamBinding::AuthorizationDenied,
             Err(_) => return MemberStreamBinding::Unavailable,
@@ -1924,7 +1991,6 @@ impl ControlPlaneRpcHandler for ControlPlaneEndpoint {
 
     fn handle_control_rpc(
         &self,
-        principal: AuthenticatedPrincipal,
         peer: VerifiedPeerCertificate,
         method: ControlRpcMethodV1,
         request: Vec<u8>,
@@ -1935,13 +2001,9 @@ impl ControlPlaneRpcHandler for ControlPlaneEndpoint {
             if fixture::control_cut() {
                 return refuse(ControlRpcRefusal::Unavailable);
             }
-            match self.policy.authorize_replication(&principal) {
-                Ok(ReplicationDecision::Allow(_)) => {}
-                Ok(ReplicationDecision::Deny(_)) => {
-                    return refuse(ControlRpcRefusal::AuthorizationDenied);
-                }
-                Err(_) => return refuse(ControlRpcRefusal::Unavailable),
-            }
+            // ADR-0393 Amendment 1 decision 2: the member leaf and the
+            // membership alone authorise a control RPC; no credential or
+            // capability is read.
             let Ok(_permit) = Arc::clone(&self.capacity).try_acquire_owned() else {
                 return refuse(ControlRpcRefusal::Overloaded);
             };
@@ -1986,10 +2048,10 @@ impl MemberStreamGuard for MemberStream {
     }
 }
 
-/// Reaches members over verified TLS with the node's replication credential.
+/// Reaches members over verified TLS under the node's member leaf alone: no
+/// credential is sent (ADR-0393 Amendment 1 decision 2).
 struct GrpcControlTransport {
     tls: Arc<member_tls::MemberTls>,
-    authorization: MetadataValue<Ascii>,
     database: Arc<str>,
     /// One lazily connected client per (endpoint, TLS identity, identities
     /// of the other recorded members).
@@ -2122,21 +2184,9 @@ fn recorded_members() -> Option<Vec<(ControlNodeIdV1, ControlMemberV1)>> {
 
 impl GrpcControlTransport {
     async fn load(settings: &'static ControlPlaneSettings) -> Option<Self> {
-        let token = tokio::task::spawn_blocking(|| {
-            riffdb_auth::load_capability_token_file(&settings.credential_file)
-        })
-        .await
-        .ok()?
-        .ok()?;
         let tls = load_member_tls(settings).await?;
-        let text = token.encode_text().ok()?;
-        let mut bearer = zeroize::Zeroizing::new(String::from("Bearer "));
-        bearer.push_str(std::str::from_utf8(text.expose_secret()).ok()?);
-        let mut authorization: MetadataValue<Ascii> = bearer.parse().ok()?;
-        authorization.set_sensitive(true);
         Some(Self {
             tls: Arc::new(tls),
-            authorization,
             database: Arc::from(settings.database.as_str()),
             clients: Mutex::new(BTreeMap::new()),
         })
@@ -2198,7 +2248,6 @@ impl ControlPeerTransport for GrpcControlTransport {
     ) -> ControlRpcFuture {
         let client = self.client(member, others);
         let encoded = wire::encode_request(&request);
-        let authorization = self.authorization.clone();
         let database = Arc::clone(&self.database);
         #[cfg(feature = "test-fixtures")]
         let cut = fixture::control_cut();
@@ -2210,7 +2259,7 @@ impl ControlPeerTransport for GrpcControlTransport {
             let client = client.ok_or(ControlTransportError::Unreachable)?;
             let (method, bytes) = encoded?;
             let response = client
-                .call(method, bytes, authorization, &database, timeout)
+                .call(method, bytes, &database, timeout)
                 .await
                 .map_err(|error| match error {
                     ControlPlaneWireError::Unreachable => ControlTransportError::Unreachable,
@@ -2559,6 +2608,55 @@ pub(crate) mod fixture {
             tick.tick().await;
         }
         observe("attach-released");
+    }
+
+    static RESTART_DONE: AtomicBool = AtomicBool::new(false);
+    static RESTART_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+    /// The test's restart of a follower generation: once per appearance of
+    /// the file named by `RIFFDB_TEST_GENERATION_RESTART`, the follower's
+    /// receiver ends so its generation is quarantined and restarted over the
+    /// same store, as an offline maintenance run and its reopen do on a
+    /// primary. Reports `generation-restart` when it ends the receiver.
+    pub(crate) fn generation_restart_due() -> bool {
+        let present = held("RIFFDB_TEST_GENERATION_RESTART");
+        if !present {
+            RESTART_DONE.store(false, Ordering::Release);
+            return false;
+        }
+        if RESTART_DONE.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        RESTART_REQUESTED.store(true, Ordering::Release);
+        observe("generation-restart");
+        true
+    }
+
+    /// Takes a restart [`generation_restart_due`] requested.
+    pub(crate) fn take_generation_restart() -> bool {
+        RESTART_REQUESTED.swap(false, Ordering::AcqRel)
+    }
+
+    /// The test's hold on offline maintenance: while the file named by
+    /// `RIFFDB_TEST_MAINTENANCE_HOLD` exists, a database whose generation was
+    /// quarantined for offline maintenance stays offline, its graph stopped
+    /// and unbound from the plane, before the maintenance runs. Reports
+    /// `maintenance-held` once, then `maintenance-released` on the file's
+    /// removal; it gives up after two minutes, so a lost release cannot hold
+    /// a daemon forever.
+    pub(crate) async fn hold_maintenance() {
+        if !held("RIFFDB_TEST_MAINTENANCE_HOLD") {
+            return;
+        }
+        observe("maintenance-held");
+        let mut tick = tokio::time::interval(Duration::from_millis(10));
+        for _ in 0..12_000 {
+            if !held("RIFFDB_TEST_MAINTENANCE_HOLD") {
+                break;
+            }
+            tick.tick().await;
+        }
+        observe("maintenance-released");
     }
 
     /// The test's hold on a `Fork` crossing: while the file named by

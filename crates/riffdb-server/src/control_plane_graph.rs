@@ -29,6 +29,10 @@ struct Bound {
 #[derive(Default)]
 pub(crate) struct GraphCell {
     bound: Mutex<Option<Bound>>,
+    /// The running plane, told under the `bound` lock whenever a graph
+    /// binds or unbinds, so its elections follow the serving generation
+    /// (ADR-0393 Amendment 1 decisions 5 and 6(a)).
+    plane: Mutex<Option<std::sync::Weak<riffdb_replication::ControlPlane>>>,
     /// The number the next binding takes.
     bindings: AtomicU64,
     /// Set, under the report lock, by a designation promotion's second
@@ -49,13 +53,38 @@ impl GraphCell {
         promoter: Option<Arc<PromotionController>>,
     ) -> u64 {
         let binding = self.bindings.fetch_add(1, Ordering::Relaxed);
-        *self.bound.lock().unwrap_or_else(PoisonError::into_inner) = Some(Bound {
+        let mut bound = self.bound.lock().unwrap_or_else(PoisonError::into_inner);
+        *bound = Some(Bound {
             binding,
             history,
             stepper,
             promoter,
         });
+        self.tell_plane(true);
+        drop(bound);
         binding
+    }
+
+    /// Makes `plane` follow this cell's binding: it is told now whether a
+    /// graph is bound, and at every later bind and unbind.
+    pub(crate) fn serve_plane(&self, plane: &Arc<riffdb_replication::ControlPlane>) {
+        let bound = self.bound.lock().unwrap_or_else(PoisonError::into_inner);
+        *self.plane.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(plane));
+        self.tell_plane(bound.is_some());
+    }
+
+    /// Tells the running plane whether a generation serves; the caller holds
+    /// the `bound` lock.
+    fn tell_plane(&self, serving: bool) {
+        let plane = self
+            .plane
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade);
+        if let Some(plane) = plane {
+            plane.set_generation_serving(serving);
+        }
     }
 
     /// Releases binding `binding` when its graph stops, so the cell keeps no
@@ -66,6 +95,8 @@ impl GraphCell {
     pub(crate) fn unbind(&self, binding: u64) {
         let mut bound = self.bound.lock().unwrap_or_else(PoisonError::into_inner);
         if bound.as_ref().is_some_and(|bound| bound.binding == binding) {
+            // Elections stop before the stopped graph's store closes.
+            self.tell_plane(false);
             *bound = None;
         }
     }

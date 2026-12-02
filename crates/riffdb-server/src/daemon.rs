@@ -883,8 +883,16 @@ async fn run_server(
     let lifecycle_for_grpc: Arc<dyn GrpcLifecycleRoute> = cutover_route.clone();
     let limits = GrpcRequestLimits::new(REQUEST_DURATION_LIMIT)
         .map_err(|_| DaemonError::GrpcConfiguration)?;
-    let application =
-        GrpcApplication::new_with_audience(lifecycle_for_grpc, limits, config.audience().clone());
+    let routes = Arc::new(
+        GrpcDatabaseRoutes::new([(DatabaseAlias::default_alias(), lifecycle_for_grpc)])
+            .map_err(|_| DaemonError::GrpcConfiguration)?,
+    );
+    crate::control_plane_host::serve_on(&routes);
+    let application = GrpcApplication::with_database_routes_and_audience(
+        routes,
+        limits,
+        config.audience().clone(),
+    );
     let mut transport = HostedGrpc::bind(config.application_listener().clone(), &application)?;
     drop(application);
     let default_database_alias = config
@@ -1642,6 +1650,7 @@ async fn run_multi_database_server(
     }
     let routes =
         Arc::new(GrpcDatabaseRoutes::new(routes).map_err(|_| DaemonError::GrpcConfiguration)?);
+    crate::control_plane_host::serve_on(&routes);
     let limits = GrpcRequestLimits::new(REQUEST_DURATION_LIMIT)
         .map_err(|_| DaemonError::GrpcConfiguration)?;
     let mut transport: Option<HostedGrpc> = None;
@@ -2559,7 +2568,8 @@ async fn run_multi_database_server(
                             .is_some_and(|graph| graph.generation == generation)
                         {
                             let crossing = graphs[database_index].follower.is_some()
-                                && crate::control_plane_host::fork_crossing_requested();
+                                && (crate::control_plane_host::fork_crossing_requested()
+                                    || generation_restart_requested());
                             quarantine_multi_database_generation(
                                 database_index,
                                 &routes,
@@ -3138,6 +3148,19 @@ pub(crate) fn spawn_multi_runtime_monitor(
     })
 }
 
+/// Whether a test asked for a follower generation's restart over the same
+/// store; never outside test fixtures.
+fn generation_restart_requested() -> bool {
+    #[cfg(feature = "test-fixtures")]
+    {
+        crate::control_plane_host::fixture::take_generation_restart()
+    }
+    #[cfg(not(feature = "test-fixtures"))]
+    {
+        false
+    }
+}
+
 async fn quarantine_multi_database_generation(
     database_index: usize,
     routes: &GrpcDatabaseRoutes,
@@ -3192,6 +3215,8 @@ async fn quarantine_multi_database_generation(
     }
     generation.lifecycle = offline_lifecycle;
     generation.routing = routing;
+    #[cfg(feature = "test-fixtures")]
+    crate::control_plane_host::fixture::hold_maintenance().await;
     Ok(())
 }
 
@@ -4917,8 +4942,23 @@ async fn start_generation_with_hosted_mcp(
             return Err(DaemonError::GrpcConfiguration);
         }
     };
-    let application =
-        GrpcApplication::new_with_audience(lifecycle_for_grpc, limits, config.audience().clone());
+    let routes =
+        match GrpcDatabaseRoutes::new([(DatabaseAlias::default_alias(), lifecycle_for_grpc)]) {
+            Ok(routes) => Arc::new(routes),
+            Err(_) => {
+                cutover_route.stop();
+                if let Some(mut hosted) = existing_hosted_mcp.take() {
+                    let _ = hosted.drain_after_signal().await;
+                }
+                return Err(DaemonError::GrpcConfiguration);
+            }
+        };
+    crate::control_plane_host::serve_on(&routes);
+    let application = GrpcApplication::with_database_routes_and_audience(
+        routes,
+        limits,
+        config.audience().clone(),
+    );
     let mut transport = match HostedGrpc::bind(listener_config, &application) {
         Ok(transport) => transport,
         Err(source) => {

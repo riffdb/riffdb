@@ -170,6 +170,7 @@ async fn stalled_appends_leave_the_core_serving_other_messages() {
     )
     .await
     .unwrap();
+    binding.set_serving(true);
     for _ in 0..600 {
         if binding.is_leader() && binding.applied().cluster_init.is_some() {
             break;

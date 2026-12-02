@@ -47,6 +47,17 @@ provider or feature-set change. See the
   primary's first contract deployment. Storage scrub is primary-only: a
   follower runs no background scrub and refuses `riffdb storage scrub` with
   the follower-mode error.
+- Under a Raft control plane, the control RPCs between members (append, vote,
+  pre-vote, snapshot install, frontier report and leadership transfer) run
+  only on the dedicated cluster listener and are authorised by the caller's
+  member certificate and the membership alone: chained to the member CA,
+  within its validity period and valid for the recorded identity of exactly
+  the member the request names. They read no bearer credential and no
+  capability, a presented credential changes nothing, and the certificate
+  grants no principal, role or permission. This is the only exception to the
+  credential rule above; member replication streams, bootstraps,
+  registrations, joins and every administrative command keep it. See
+  [control-plane configuration](operations/CONTROL-PLANE-CONFIGURATION.md#control-rpcs-between-members).
 - Projection and outbox workers consume committed authoritative state. Their
   failure may degrade service but cannot roll back a commit.
 - The deterministic runtime receives checked inputs and reserved logical time;

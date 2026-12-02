@@ -38,7 +38,7 @@ control plane and any other database refuses to start.
 | `tls_identity` | The identity recorded for this node: one canonical DNS name (lower-case, no trailing dot, no wildcard) or IP literal. Its member certificate must name it. It need not be the endpoint's host. |
 | `member_ca` | Absolute path to the member CA bundle, 1 to 64 PEM certificates. It is the only trust root for member certificates. |
 | `certificate_chain`, `private_key` | Absolute paths to this node's member certificate chain and its key. |
-| `credential_file` | Absolute path to the administrative replication credential this node presents to the other members. |
+| `credential_file` | Absolute path to the administrative replication credential this node presents on its member replication streams and bootstraps. Control-plane RPCs between members carry no credential. |
 | `lease_duration_ms` | The control-plane lease L, 500 to 30,000 ms (default 2,000). Heartbeats are sent every L/8. |
 | `join_file` | Absolute path to the `riffdb.cluster-join/v1` file this node joins from, on its first start as a follower. Ignored once its control store governs. |
 | `max_clock_rate_error_ppm` | The bound ρ on any member's clock-rate error, 1,000 to 100,000 parts per million (default 50,000). |
@@ -56,6 +56,35 @@ certificate that verifies against the member CA. The member certificate is
 both the listener's server certificate and the client certificate this node
 presents to other members. The application listener and its client CA are
 unchanged.
+
+### Control RPCs between members
+
+The control RPCs members send each other (append, vote, pre-vote, snapshot
+install, frontier report and leadership transfer) are authorised by the
+caller's member certificate and the membership alone. The certificate must
+chain to the member CA, be within its validity period, and be valid for the
+`tls_identity` recorded for the member the request names, and for no other
+member's. No bearer credential is read or sent, and a presented one changes
+nothing; the certificate grants no principal, role or permission. A request
+past its deadline is refused `DEADLINE_EXCEEDED`, a certificate outside its
+validity period `UNAUTHENTICATED`, and a caller that is not that member
+`NOT_MEMBER`. No refusal names an identity. To revoke a member, remove it
+from the membership, let its certificate expire, or rotate the member CA;
+revoking a capability does not affect control RPCs.
+
+Every other surface keeps its credential checks: application requests, every
+administrative command, member replication streams, bootstraps,
+registrations and joins.
+
+The process holds its control endpoint for as long as it runs, whatever its
+database is doing. A member answers its peers while its database is in
+offline maintenance, restarting, rebuilding, promoting or demoting. Only the
+frontier report needs the database: while none serves, it is refused in band
+as unavailable, and the leader counts it as no report. A member whose
+database does not serve never stands for election and refuses a leadership
+transfer; see [Cluster Administration](CLUSTER-ADMINISTRATION.md#elections-and-a-database-that-does-not-serve).
+
+### Member replication streams
 
 A member's replication stream is bound to that member. A follower that is a
 member, learners included, streams from the primary's cluster listener and

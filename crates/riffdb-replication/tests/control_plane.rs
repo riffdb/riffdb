@@ -158,6 +158,7 @@ async fn a_designation_takes_base_plus_its_term_and_one_term_holds_one() {
     let plane = ControlPlane::start(node.store.clone(), config(), cells.facade())
         .await
         .unwrap();
+    plane.set_generation_serving(true);
     assert_eq!(plane.node_id(), node.store.identity().node_id);
     eventually("the seeded node leads", || plane.is_leader()).await;
     eventually("cluster init is applied", || {
@@ -212,6 +213,7 @@ async fn a_designation_takes_base_plus_its_term_and_one_term_holds_one() {
     let plane = ControlPlane::start(node.store.clone(), config(), cells.facade())
         .await
         .unwrap();
+    plane.set_generation_serving(true);
     eventually("the node leads again", || plane.is_leader()).await;
     eventually("the vote of term 2 is published", || {
         cells.vote.epoch() == Some(epoch(BASE + 2))
@@ -238,6 +240,7 @@ async fn dropping_a_plane_closes_admission_and_its_cells_take_one_writer() {
     let plane = ControlPlane::start(node.store.clone(), config(), cells.facade())
         .await
         .unwrap();
+    plane.set_generation_serving(true);
     eventually("the node leads", || plane.is_leader()).await;
     eventually("cluster init is applied", || {
         plane.applied().cluster_init.is_some()
@@ -421,6 +424,7 @@ async fn a_control_store_failure_closes_admission_without_aborting() {
     let plane = ControlPlane::start(failing.clone(), config(), cells.facade())
         .await
         .unwrap();
+    plane.set_generation_serving(true);
     eventually("the node leads", || plane.is_leader()).await;
     eventually("cluster init is applied", || {
         plane.applied().cluster_init.is_some()
@@ -463,6 +467,7 @@ async fn a_store_panic_in_append_fails_the_write_and_closes_admission() {
     let plane = ControlPlane::start(failing.clone(), config(), cells.facade())
         .await
         .unwrap();
+    plane.set_generation_serving(true);
     eventually("the node leads", || plane.is_leader()).await;
     eventually("cluster init is applied", || {
         plane.applied().cluster_init.is_some()
@@ -515,6 +520,7 @@ async fn a_reopened_store_fences_frames_below_its_persisted_vote_before_the_plan
     let plane = ControlPlane::start(store.clone(), config(), cells.facade())
         .await
         .unwrap();
+    plane.set_generation_serving(true);
     eventually("the node leads", || plane.is_leader()).await;
     eventually("cluster init is applied", || {
         plane.applied().cluster_init.is_some()

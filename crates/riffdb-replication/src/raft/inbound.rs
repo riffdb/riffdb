@@ -221,6 +221,12 @@ impl Binding {
             }
             ControlRpc::TransferLeader(transfer) => {
                 voter_named(&sender, names_sender(&transfer.from_leader))?;
+                // A node without a serving generation never takes leadership
+                // (ADR-0393 Amendment 1 decisions 4 and 6(b)): the transfer is
+                // the only path past its election switch.
+                if !self.serving() {
+                    return Err(ControlRpcRefusal::Unavailable);
+                }
                 let response = self
                     .raft
                     .handle_transfer_leader(openraft::raft::TransferLeaderRequest::new(
@@ -285,6 +291,11 @@ impl Binding {
     pub(crate) fn local_frontier_report(&self) -> Option<ControlFrontierReport> {
         let metrics = self.raft.metrics().borrow_watched().clone();
         if metrics.running_state.is_err() || metrics.state == ServerState::Shutdown {
+            return None;
+        }
+        // Only a serving generation has a frontier to report (ADR-0393
+        // Amendment 1 decision 4).
+        if !self.serving() {
             return None;
         }
         let vote_term = self.shared.durable_vote_term();

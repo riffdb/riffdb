@@ -71,7 +71,22 @@ pub(crate) struct Binding {
     authority: Option<tokio::task::JoinHandle<()>>,
     /// The designation driver's latest (term, outcome).
     attempts: tokio::sync::watch::Sender<Option<(u64, ControlDesignationAttempt)>>,
+    /// Whether a data generation serves on this node (ADR-0393 Amendment 1
+    /// decision 5), and since when none has.
+    serving: Mutex<Serving>,
+    /// The voters that answered a frontier report in the latest term this
+    /// node collected them in (Amendment 1 decision 6(b)).
+    reporters: Mutex<(u64, BTreeSet<ControlNodeIdV1>)>,
     stopped: bool,
+}
+
+/// A node's serving generation, as its plane observes it.
+#[derive(Clone, Copy)]
+struct Serving {
+    serving: bool,
+    /// When the last serving generation stopped; `None` while one serves or
+    /// before any did.
+    stopped_at: Option<tokio::time::Instant>,
 }
 
 /// Whether every member is reached over TLS: its endpoint is `https://`
@@ -94,6 +109,13 @@ fn raft_config(config: &ControlPlaneConfig) -> Result<Arc<Config>, ControlPlaneE
         election_timeout_max: millis(config.lease_duration),
         heartbeat_interval: millis(config.heartbeat_interval),
         enable_pre_vote: Some(true),
+        // ADR-0393 Amendment 1 decision 6(a): a member stands for election
+        // only while a data generation serves; the plane starts with
+        // automatic elections off, and binding a serving generation turns
+        // them on. A restarted former leader starts as a follower and leads
+        // again only at a higher term, so no log id is reused.
+        enable_elect: false,
+        enable_leader_restore: Some(false),
         snapshot_policy: SnapshotPolicy::LogsSinceLast(config.snapshot_after_entries),
         max_in_snapshot_log_to_keep: config.entries_kept_after_snapshot,
         // Every append batch fits one bounded control RPC.
@@ -342,8 +364,62 @@ impl Binding {
             writer,
             authority: Some(authority),
             attempts: tokio::sync::watch::Sender::new(None),
+            serving: Mutex::new(Serving {
+                serving: false,
+                stopped_at: Some(tokio::time::Instant::now()),
+            }),
+            reporters: Mutex::new((0, BTreeSet::new())),
             stopped: false,
         })
+    }
+
+    /// Records whether a data generation serves on this node (ADR-0393
+    /// Amendment 1 decisions 5 and 6(a)): automatic elections follow it, so
+    /// a member without one never starts a term.
+    pub(crate) fn set_serving(&self, serving: bool) {
+        let mut state = self.serving.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.serving != serving {
+            state.serving = serving;
+            state.stopped_at = (!serving).then(tokio::time::Instant::now);
+        }
+        self.raft.runtime_config().elect(serving);
+    }
+
+    /// Whether a data generation serves on this node.
+    pub(crate) fn serving(&self) -> bool {
+        self.serving
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .serving
+    }
+
+    /// How long no data generation has served, `None` while one does.
+    fn unserved_for(&self) -> Option<Duration> {
+        let state = *self.serving.lock().unwrap_or_else(PoisonError::into_inner);
+        (!state.serving).then(|| state.stopped_at.map_or(Duration::MAX, |at| at.elapsed()))
+    }
+
+    /// Whether `voter` answered a frontier report in `term`.
+    fn reported_in(&self, term: u64, voter: ControlNodeIdV1) -> bool {
+        let reporters = self
+            .reporters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        reporters.0 == term && reporters.1.contains(&voter)
+    }
+
+    /// The voters other than this node that answered a frontier report in
+    /// `term`.
+    fn reporters_in(&self, term: u64) -> BTreeSet<ControlNodeIdV1> {
+        let reporters = self
+            .reporters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if reporters.0 == term {
+            reporters.1.clone()
+        } else {
+            BTreeSet::new()
+        }
     }
 
     /// Closes admission for good and stops the authority task.
@@ -554,6 +630,20 @@ impl Binding {
         {
             return Err(ControlPlaneError::InvalidMembership);
         }
+        // A leader transfers only to a voter that answered a frontier report
+        // in its term (ADR-0393 Amendment 1 decision 6(b)): such a voter has
+        // a serving generation, and a node without one refuses the transfer.
+        let term = metrics.current_term;
+        if !self.reported_in(term, to) {
+            self.collect_frontier_reports(self.lease_duration).await?;
+        }
+        if !self.reported_in(term, to) {
+            return Err(ControlPlaneError::InvalidMembership);
+        }
+        let metrics = self.leader_metrics()?;
+        if metrics.current_term != term {
+            return Err(ControlPlaneError::NotLeader);
+        }
         // Write and read admission close before the library can send the
         // transfer (decision 5, annex 4.7); the network closes it again for
         // any transfer the library sends on its own.
@@ -619,6 +709,21 @@ impl Binding {
             .await
             .into_iter()
             .collect::<BTreeMap<_, _>>();
+        {
+            let answered = reports
+                .iter()
+                .filter(|(_, report)| report.is_ok())
+                .map(|(voter, _)| *voter)
+                .collect::<BTreeSet<_>>();
+            let mut reporters = self
+                .reporters
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if reporters.0 != term {
+                *reporters = (term, BTreeSet::new());
+            }
+            reporters.1.extend(answered);
+        }
         reports.insert(
             self.me,
             self.local_frontier_report()

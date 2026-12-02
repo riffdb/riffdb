@@ -16,14 +16,14 @@ const MEMBER_HOLD: [u8; 16] = [0x22; 16];
 
 /// What the first read of a stream gave: an item's kind or the refusal.
 #[derive(Debug, PartialEq)]
-enum Opened {
+pub(super) enum Opened {
     Manifest,
     Other,
     Refused(ReplicationFailure),
 }
 
 /// A bootstrap of `hold` from an empty directory on `lineage`.
-fn bootstrap(
+pub(super) fn bootstrap(
     lineage: riffdb_storage_api::ChangelogLineageV3,
     hold: [u8; 16],
 ) -> ReplicationRequest {
@@ -58,7 +58,7 @@ fn tail(lineage: riffdb_storage_api::ChangelogLineageV3) -> ReplicationRequest {
 
 /// Opens `request` on `channel` with the replication credential and reads
 /// the first item.
-async fn open(
+pub(super) async fn open(
     channel: tonic::transport::Channel,
     token: &str,
     request: ReplicationRequest,

@@ -255,6 +255,7 @@ async fn plane_child(dir: &Path, point: ControlKillPoint) {
     let plane = ControlPlane::start(store.clone(), config(), cells)
         .await
         .unwrap();
+    plane.set_generation_serving(true);
     wait("leader", || plane.is_leader()).await;
     wait("init applied", || plane.applied().cluster_init.is_some()).await;
     wait("vote published", || vote.epoch().is_some()).await;
@@ -481,6 +482,7 @@ async fn verify_plane_recovery(dir: &Path, case: &str) {
     let plane = ControlPlane::start(store.clone(), config(), cells)
         .await
         .unwrap();
+    plane.set_generation_serving(true);
     wait("restarted leader", || plane.is_leader()).await;
     wait("restarted init applied", || {
         plane.applied().cluster_init.is_some()

@@ -224,6 +224,22 @@ again (see [Troubleshooting](TROUBLESHOOTING.md)).
 > the new primary, which is not available yet. Under a quorum policy with
 > too few re-attached members, writes are admitted but not released.
 
+## Elections and a database that does not serve
+
+A member stands for election only while its database serves. Offline
+maintenance, a restart, a rebuild, a promotion or a demotion takes the
+database out of service; until it serves again the member starts no election
+and refuses a leadership transfer, but still votes, acknowledges the leader
+and answers its peers. A restarted former leader starts as a follower and
+leads again only at a higher term.
+
+A leader transfers leadership only to a voter that answered a frontier
+report in its term. A leader whose own database stops serving keeps its
+term; if its database has not served again within the lease duration L, it
+transfers to the most advanced voter that reports in its term, and with none
+it keeps its term and asks again. So a node whose database does not serve
+never becomes leader, and terms move only when a leader really fails.
+
 ## Changing the policy
 
 ```bash

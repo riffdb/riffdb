@@ -296,10 +296,14 @@ impl Binding {
             return true;
         };
         let replicated = metrics.replication.clone().unwrap_or_default();
+        // Only a voter that answered a frontier report in this term has a
+        // serving generation (ADR-0393 Amendment 1 decision 6(b)).
+        let reporters = self.reporters_in(metrics.current_term);
         let voters = metrics
             .membership_config
             .membership()
             .voter_ids()
+            .filter(|voter| reporters.contains(voter))
             .filter(|voter| {
                 replicated
                     .get(voter)
@@ -318,6 +322,40 @@ impl Binding {
                 let _ = self.transfer_leadership(next).await;
                 true
             }
+            None => false,
+        }
+    }
+
+    /// ADR-0393 Amendment 1 decision 6(d): a leader whose generation has not
+    /// served for L transfers to the best-ranked voter that reports in its
+    /// term, by (epoch, sequence); with none it keeps its term, and the
+    /// driver asks again. It never starts a term itself. False when it is
+    /// not due or found no reporter.
+    pub(crate) async fn hand_over_unserved(&self) -> bool {
+        if self
+            .unserved_for()
+            .is_none_or(|unserved| unserved < self.lease_duration)
+            || self.leader_metrics().is_err()
+        {
+            return false;
+        }
+        let Ok(reports) = self.collect_frontier_reports(self.lease_duration).await else {
+            return false;
+        };
+        let best = reports
+            .iter()
+            .filter(|(voter, _)| **voter != self.me)
+            .filter_map(|(voter, report)| report.as_ref().ok().map(|report| (*voter, report)))
+            .max_by_key(|(voter, report)| {
+                (
+                    report.position.leadership_epoch,
+                    report.position.transaction_sequence,
+                    std::cmp::Reverse(*voter),
+                )
+            })
+            .map(|(voter, _)| voter);
+        match best {
+            Some(voter) => self.transfer_leadership(voter).await.is_ok(),
             None => false,
         }
     }
@@ -360,6 +398,12 @@ pub(crate) async fn run(
                 current.current_term,
             )
         };
+        if leading
+            && attempted == Some(term)
+            && let Some(binding) = binding.upgrade()
+        {
+            binding.hand_over_unserved().await;
+        }
         if leading && attempted != Some(term) {
             attempted = Some(term);
             let Some(binding) = binding.upgrade() else {
