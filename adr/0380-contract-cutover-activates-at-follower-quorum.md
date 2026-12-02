@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-11-21
 accepted: 2026-11-22
-acceptance: 'maintainer, in session, 2026-11-22: exact text accepted as it stands at fdc486840; Amendment 1 accepted in session, 2026-11-30, exact text as it stands at 289e63bc0; Amendment 2 accepted in session, 2026-11-30, exact text as it stands at 0bce7b205'
+acceptance: 'maintainer, in session, 2026-11-22: exact text accepted as it stands at fdc486840; Amendment 1 accepted in session, 2026-11-30, exact text as it stands at 289e63bc0; Amendment 2 accepted in session, 2026-11-30, exact text as it stands at 0bce7b205; Amendment 3 accepted in session, 2026-12-02, exact text as it stands at f7ef7daf1'
 requires: [ADR-0352, ADR-0337, ADR-0353, ADR-0387]
 amends: [ADR-0352, ADR-0353]
 supersedes: []
@@ -124,7 +124,7 @@ rule are `release/evidence/wp-958/cutover-write-park.json`, checked by
    "measured on both bench profiles" becomes "measured on the C3D bench
    profile".
 
-### Amendment 3: an attempt that cannot swap within the hold withdraws (proposed)
+### Amendment 3: an attempt that cannot swap within the hold withdraws (accepted 2026-12-02)
 
 WP-1009 found on 2026-12-02 that on a heavily loaded host (load average 15 to
 45) parked writes failed with `StorageUnavailable` during a local-acknowledgement

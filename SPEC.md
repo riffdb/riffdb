@@ -1081,11 +1081,9 @@ projections—until `live_seq - stage_seq <= 32`. Any base or delta constraint o
 transform failure MUST abort cleanly to `FailedClosed`, releasing the V3 hold
 and removing the stage with zero disruption to live `v1`. Final `CuttingOver`
 MUST hold writes while reads continue on `v1`, behind the bounded
-`CutoverHoldGate` (at most 4,096 waiters, the park ceiling before retryable
-`StorageUnavailable`), propose one `ContractMigrationCutover`, and swap the
+`CutoverHoldGate` (at most 4,096 waiters, the park ceiling before retryable `StorageUnavailable` until the cutover activates, then the request's own deadline), propose one `ContractMigrationCutover`, and swap the
 generation only after the followers required by `MIG-023` have durably prepared
-it; a proposal that is not prepared in time MUST be withdrawn with every stage
-retained and proposed again; and the primary MUST release parked requests into
+it; an attempt that is not prepared, or cannot begin its swap with the swap budget left of the park ceiling, MUST be withdrawn before it activates, with every stage retained, and proposed again after a backoff; after ten consecutive such attempts the migration MUST pause with the cause in its status; and the primary MUST release parked requests into
 the generation that survives.
 
 `MIG-023` Primary `Changelog V3` MUST emit `OnlineMigrationPrepareV1` (binding
