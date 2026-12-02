@@ -219,9 +219,8 @@ use super::failover::Seen;
 /// handshake, and a leaf that expired after its handshake as
 /// `UNAUTHENTICATED`; a member stream with a valid leaf and an invalid
 /// credential is still refused on the serving primary. Each refusal is
-/// counted, with no identity, by the process's loopback metrics. A configured
-/// revocation list is not exercised: no member revocation-list configuration
-/// exists in this tree yet (CPC-025).
+/// counted, with no identity, by the process's loopback metrics. The
+/// revocation-list refusal is the next test's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_removed_revoked_foreign_or_expired_peer_is_refused_while_the_generation_is_offline() {
     let deadline = Instant::now() + 4 * GROUP_TIMEOUT;
@@ -377,6 +376,174 @@ async fn a_removed_revoked_foreign_or_expired_peer_is_refused_while_the_generati
             "an identity in the exposition"
         );
     }
+}
+
+/// Writes the member CA's revocation list numbered `number`, revoking each
+/// of `revoked`, to `crl.pem` under the fixture root, replacing any earlier
+/// one, and returns its path.
+fn write_crl(voters: &Voters, number: u64, revoked: &[&IssuedTlsIdentityPem]) -> PathBuf {
+    let crl = issue_member_test_crl(
+        &SystemRandom::new(),
+        &voters.certificates.authority,
+        revoked,
+        number,
+        now() - 60,
+        now() + 86_400,
+    )
+    .unwrap();
+    // Replaced as an operator would: written beside it, then renamed over it.
+    let written = voters
+        .fixture
+        .write_protected(&format!("crl-{number}.pem"), crl.as_bytes());
+    let path = voters.fixture.root().join("crl.pem");
+    std::fs::rename(written, &path).unwrap();
+    path
+}
+
+/// ADR-0393 decision 10 and Amendment 1 decision 2, the revocation-list
+/// variant of the refusal test above: a follower configured with a member
+/// CRL that lists nothing answers a second leaf for member 1 while its
+/// generation is offline. Once the list is rewritten to revoke that leaf, the
+/// next handshake under it is refused, before any request, while member 1's
+/// own leaf is still answered; the refusal holds after the generation
+/// serves again. RED before the member CRL existed: the revoked leaf was
+/// answered.
+// req: CPC-025, CPC-026
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_whose_leaf_the_reloaded_crl_revokes_is_refused_at_the_handshake() {
+    let deadline = Instant::now() + 4 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare(54).await;
+    let revoked = issue_member_leaf(
+        &SystemRandom::new(),
+        &voters.certificates.authority,
+        &TlsServerIdentity::parse(&identity(1)).unwrap(),
+        now() - 60,
+        now() + 86_400,
+    )
+    .unwrap();
+    let revoked_leaf = write(&voters.fixture, "revoked", &revoked);
+    let crl = write_crl(&voters, 1, &[]);
+    let held = held_environment(&voters);
+    let mut follower = held
+        .each_ref()
+        .map(|(key, value)| (*key, value.as_str()))
+        .to_vec();
+    follower.push(("RIFFDB_TEST_CONTROL_CRL", crl.to_str().unwrap()));
+    voters
+        .form_each(&[], [follower.as_slice(), &[]], deadline)
+        .await;
+    hold_offline(&voters, 2, deadline).await;
+    assert_eq!(
+        report(&voters, Some(&revoked_leaf), None, 1, 2).await,
+        refused_as(ControlRpcRefusalV1::Unavailable),
+        "a leaf the list does not revoke is answered"
+    );
+
+    write_crl(&voters, 2, &[&revoked]);
+    assert_eq!(
+        report(&voters, Some(&revoked_leaf), None, 1, 2).await,
+        Outcome::Refused,
+        "a leaf the reloaded list revokes is refused at the handshake"
+    );
+    assert_eq!(
+        report(&voters, Some(leaf(&voters, 1)), None, 1, 2).await,
+        refused_as(ControlRpcRefusalV1::Unavailable),
+        "the member's own leaf is still answered"
+    );
+
+    release_offline(&voters, 2, deadline).await;
+    assert_eq!(
+        report(&voters, Some(&revoked_leaf), None, 1, 2).await,
+        Outcome::Refused
+    );
+    assert!(matches!(
+        report(&voters, Some(leaf(&voters, 1)), None, 1, 2).await,
+        Outcome::Answered(control_frontier_report_response_v1::Result::Report(_))
+    ));
+    // The follower's own connections under the list are unaffected: the
+    // primary still releases a write its acknowledgement counts toward.
+    assert!(!released_on(&voters, 1, 0x83, deadline).await.replayed);
+}
+
+/// The learner variant of the refusal test (ADR-0393 Amendment 1 item 10:
+/// three voters and a learner): while the learner's generation is offline,
+/// its endpoint answers a voter and refuses, whatever credential is
+/// presented, a caller that is not a member and another member's leaf as
+/// `NOT_MEMBER`, a foreign-CA, expired or CRL-revoked leaf at the
+/// handshake. A voter's handshake admits the learner's own leaf, and its
+/// frontier-report request is `NOT_MEMBER`, since only voters report. Once
+/// the learner's generation serves again it reports.
+// req: CPC-025, CPC-026
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removed_revoked_foreign_or_expired_peer_is_refused_by_an_offline_learner() {
+    use super::failover::LEARNER;
+    let deadline = Instant::now() + 4 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare_with_learner(55).await;
+    let revoked = issue_member_leaf(
+        &SystemRandom::new(),
+        &voters.certificates.authority,
+        &TlsServerIdentity::parse(&identity(1)).unwrap(),
+        now() - 60,
+        now() + 86_400,
+    )
+    .unwrap();
+    let revoked_leaf = write(&voters.fixture, "revoked", &revoked);
+    let crl = write_crl(&voters, 1, &[&revoked]);
+    let mut environment = held_environment(&voters)
+        .map(|(key, value)| (key.to_owned(), value))
+        .to_vec();
+    environment.push((
+        "RIFFDB_TEST_CONTROL_CRL".to_owned(),
+        crl.to_str().unwrap().to_owned(),
+    ));
+    voters.learner_environment = environment;
+    voters.form_each(&[], [&[], &[]], deadline).await;
+    hold_offline(&voters, LEARNER, deadline).await;
+
+    for token in [None, Some("not-a-token")] {
+        assert_eq!(
+            report(&voters, Some(leaf(&voters, 1)), token, 1, LEARNER).await,
+            refused_as(ControlRpcRefusalV1::Unavailable),
+            "a voter is answered, credential {token:?}"
+        );
+        assert_eq!(
+            report(&voters, Some(leaf(&voters, 1)), token, 99, LEARNER).await,
+            refused_as(ControlRpcRefusalV1::NotMember),
+            "no member, credential {token:?}"
+        );
+        assert_eq!(
+            report(&voters, Some(leaf(&voters, 3)), token, 1, LEARNER).await,
+            refused_as(ControlRpcRefusalV1::NotMember),
+            "another member's leaf, credential {token:?}"
+        );
+        for (refused, what) in [
+            (&voters.certificates.foreign, "a leaf of another CA"),
+            (&voters.certificates.expired, "an expired leaf"),
+            (&revoked_leaf, "a leaf the learner's list revokes"),
+        ] {
+            assert_eq!(
+                report(&voters, Some(refused), token, 1, LEARNER).await,
+                Outcome::Refused,
+                "{what}, credential {token:?}"
+            );
+        }
+    }
+    // The learner's own leaf passes a voter's handshake, but only a voter is
+    // asked for a frontier report: the learner's request is `NOT_MEMBER`.
+    assert_eq!(
+        report(&voters, Some(leaf(&voters, LEARNER)), None, LEARNER, 2).await,
+        refused_as(ControlRpcRefusalV1::NotMember)
+    );
+
+    release_offline(&voters, LEARNER, deadline).await;
+    assert!(matches!(
+        report(&voters, Some(leaf(&voters, 1)), None, 1, LEARNER).await,
+        Outcome::Answered(control_frontier_report_response_v1::Result::Report(_))
+    ));
+    assert_eq!(
+        report(&voters, Some(&revoked_leaf), None, 1, LEARNER).await,
+        Outcome::Refused
+    );
 }
 
 /// One `GET /metrics` from the loopback metrics listener on `port`, retried

@@ -26,12 +26,12 @@ use crate::{CanonicalHttpsEndpoint, RemoteConfigError, TlsServerIdentity};
 
 mod member;
 
-#[cfg(feature = "test-fixtures")]
-pub use member::issue_member_test_leaf;
 pub use member::{
     LeafName as MemberLeafName, LeafShape as MemberLeafShape, MAX_MEMBER_LEAF_VALIDITY_SECONDS,
     issue_member_ca, issue_member_leaf,
 };
+#[cfg(feature = "test-fixtures")]
+pub use member::{issue_member_test_crl, issue_member_test_leaf};
 
 /// One complete PEM-encoded certificate and PKCS#8 v1 private-key pair.
 #[derive(Clone, Eq, PartialEq)]

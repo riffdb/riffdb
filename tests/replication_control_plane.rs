@@ -51,7 +51,7 @@ mod workload;
 use riffdb_client_rust::v1;
 use riffdb_config::{
     IssuedTlsIdentityPem, MemberLeafName, MemberLeafShape, SystemRandom, TlsServerIdentity,
-    issue_member_ca, issue_member_leaf, issue_member_test_leaf,
+    issue_member_ca, issue_member_leaf, issue_member_test_crl, issue_member_test_leaf,
 };
 use riffdb_proto::control::ControlRpcMethodV1;
 use riffdb_proto::control::v1::{
@@ -103,7 +103,8 @@ struct Certificates {
     own_and_wildcard: Leaf,
     /// Node 3's own name and `*.example.com`.
     own_and_wildcard_3: Leaf,
-    nodes: [Leaf; 3],
+    /// Nodes 1 to 4's own leaves.
+    nodes: [Leaf; 4],
     wildcard: Leaf,
     common_name_only: Leaf,
     two_members: Leaf,
@@ -164,7 +165,7 @@ fn issue(fixture: &Fixture) -> Certificates {
         ca: ca_path,
         own_and_wildcard: write(fixture, "own-and-wildcard-2", &own_and_wildcard(2)),
         own_and_wildcard_3: write(fixture, "own-and-wildcard-3", &own_and_wildcard(3)),
-        nodes: [1, 2, 3].map(|id| write(fixture, &format!("node-{id}"), &member(id))),
+        nodes: [1, 2, 3, 4].map(|id| write(fixture, &format!("node-{id}"), &member(id))),
         wildcard: write(
             fixture,
             "wildcard",

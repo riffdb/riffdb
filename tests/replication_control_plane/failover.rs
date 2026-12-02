@@ -18,31 +18,43 @@ pub(super) const HOLDS: [[u8; 16]; 2] = [[0x02; 16], [0x03; 16]];
 pub(super) const PRIMARY_HOLD: [u8; 16] = [0x0a; 16];
 /// A registration no member's record carries.
 pub(super) const NON_MEMBER_HOLD: [u8; 16] = [0x7e; 16];
+/// The learner's registration hold, in the fixture with a learner.
+pub(super) const LEARNER_HOLD: [u8; 16] = [0x04; 16];
+/// The learner's node id, in the fixture with a learner.
+pub(super) const LEARNER: u64 = 4;
 
 /// Node `id`'s registration hold.
 pub(super) fn hold(id: u64) -> [u8; 16] {
     match id {
         1 => PRIMARY_HOLD,
+        LEARNER => LEARNER_HOLD,
         _ => HOLDS[usize::try_from(id - 2).unwrap()],
     }
 }
 /// Each node's fixture name, by node id.
-const NAMES: [&str; 3] = ["primary", "follower", "peer"];
+const NAMES: [&str; 4] = ["primary", "follower", "peer", "learner"];
 
 pub(super) fn name(id: u64) -> &'static str {
     NAMES[usize::try_from(id - 1).unwrap()]
 }
 
-/// Three voters of one control group over one database.
+/// Three voters of one control group over one database and, in the fixture
+/// [`Voters::prepare_with_learner`] builds, node 4 as a learner the seed
+/// never promotes: three voters and a learner (ADR-0393 Amendment 1 item 10).
 pub(super) struct Voters {
     pub(super) fixture: Fixture,
     pub(super) certificates: Certificates,
-    ports: [ExtraPort; 3],
+    ports: Vec<ExtraPort>,
     pub(super) lineage: ChangelogLineageV3,
     pub(super) admin: riffdb_client_rust::CallMetadata,
     pub(super) application: riffdb_client_rust::CallMetadata,
     database: String,
-    pub(super) nodes: [Option<ChildProcessController>; 3],
+    pub(super) nodes: Vec<Option<ChildProcessController>>,
+    /// Whether node 4 is a learner.
+    learner: bool,
+    /// The environment node 4 starts with when [`Self::form_each`] starts
+    /// it.
+    pub(super) learner_environment: Vec<(String, String)>,
     /// Whether the cluster's policy is quorum acknowledgement with automatic
     /// failover; otherwise local acknowledgement.
     quorum: bool,
@@ -81,18 +93,31 @@ impl Voters {
     /// [`Self::attach_hold`]), so it stops with its attachment still pending
     /// and the file still present.
     pub(super) async fn prepare_holding(seed: u8, quorum: bool, hold_attachment: bool) -> Self {
-        let fixture = Fixture::with_peers(&["peer"]);
+        Self::build(seed, quorum, hold_attachment, false).await
+    }
+
+    /// As [`Self::prepare`], with node 4 bootstrapped as a follower before
+    /// the plane exists and kept a learner under it.
+    pub(super) async fn prepare_with_learner(seed: u8) -> Self {
+        Self::build(seed, true, false, true).await
+    }
+
+    async fn build(seed: u8, quorum: bool, hold_attachment: bool, learner: bool) -> Self {
+        let peers: &[&str] = if learner {
+            &["peer", "learner"]
+        } else {
+            &["peer"]
+        };
+        let fixture = Fixture::with_peers(peers);
         let attach_hold = fixture.root().join("attach-hold");
         if hold_attachment {
             std::fs::write(&attach_hold, b"").unwrap();
         }
         let attach_hold = attach_hold.to_str().unwrap().to_owned();
         let certificates = issue(&fixture);
-        let ports = [
-            fixture.reserve_port(),
-            fixture.reserve_port(),
-            fixture.reserve_port(),
-        ];
+        let ports = (0..if learner { 4 } else { 3 })
+            .map(|_| fixture.reserve_port())
+            .collect::<Vec<_>>();
         let deadline = Instant::now() + GROUP_TIMEOUT;
         let mut primary = fixture.start("primary", None);
         stop(&mut primary);
@@ -109,19 +134,27 @@ impl Voters {
         {
             *generation = register_hold(&mut client, &admin, lineage, hold, 4096).await;
         }
+        if learner {
+            register_hold(&mut client, &admin, lineage, LEARNER_HOLD, 4096).await;
+        }
         let application = riffdb_client_rust::CallMetadata::authenticated(
             riffdb_client_rust::BearerCredential::new(
                 &workload::authority_token_with_seed(&mut client, &admin, seed).await,
             )
             .unwrap(),
         );
-        for (id, hold) in [2, 3].into_iter().zip(HOLDS) {
+        let followers = if learner {
+            vec![2, 3, LEARNER]
+        } else {
+            vec![2, 3]
+        };
+        for &id in &followers {
             fixture.configure_source_with_hold(
                 name(id),
                 lineage,
                 &replication,
                 &fixture.endpoint("primary"),
-                &hex(&hold),
+                &hex(&hold(id)),
             );
         }
         drop(client);
@@ -145,7 +178,11 @@ impl Voters {
             fixture.start("follower", Some("follower"))
         };
         let mut peer = fixture.start("peer", Some("follower"));
+        let mut learner_node = learner.then(|| fixture.start("learner", Some("follower")));
         await_quorum_acknowledged_probe(&fixture, &application, 0x70, deadline).await;
+        if let Some(learner_node) = learner_node.as_mut() {
+            stop(learner_node);
+        }
         stop(&mut peer);
         stop(&mut follower);
         stop(&mut primary);
@@ -153,10 +190,11 @@ impl Voters {
         // applies, on that member's cluster listener under its own member
         // leaf (CPC-024), never from a configured source (ADR-0414
         // Amendment 1 decision 4).
-        for id in [2, 3] {
+        for &id in &followers {
             fixture.remove_source(name(id));
         }
         let database = hex(lineage.database_id().as_bytes());
+        let nodes = (0..ports.len()).map(|_| None).collect();
         Self {
             fixture,
             certificates,
@@ -165,7 +203,9 @@ impl Voters {
             admin,
             application,
             database,
-            nodes: [None, None, None],
+            nodes,
+            learner,
+            learner_environment: Vec::new(),
             quorum,
             generations,
         }
@@ -173,17 +213,24 @@ impl Voters {
 
     /// The process of node `id` under the control plane, with `environment`.
     fn spec(&self, id: u64, environment: &[(&str, &str)]) -> ChildProcessSpec {
-        let members = [1, 2, 3].map(|id| self.record(id)).join(",");
+        let ids = 1..=u64::try_from(self.ports.len()).unwrap();
+        let members = ids
+            .clone()
+            .map(|id| self.record(id))
+            .collect::<Vec<_>>()
+            .join(",");
         let added = format!(
-            "{};voter:{},learner:{},learner:{}",
+            "{};voter:{},{}",
             hex(&CLUSTER),
             self.record(1),
-            self.record(2),
-            self.record(3)
+            ids.skip(1)
+                .map(|id| format!("learner:{}", self.record(id)))
+                .collect::<Vec<_>>()
+                .join(",")
         );
         let leaf = &self.certificates.nodes[usize::try_from(id - 1).unwrap()];
         let mut spec = if id == 1 {
-            spec(
+            let mut seed = spec(
                 &self.fixture,
                 &self.certificates,
                 leaf,
@@ -204,7 +251,13 @@ impl Voters {
             )
             .unwrap()
             .env("RIFFDB_TEST_CONTROL_HOLD", hex(&PRIMARY_HOLD))
-            .unwrap()
+            .unwrap();
+            if self.learner {
+                seed = seed
+                    .env("RIFFDB_TEST_CONTROL_LEARNERS", LEARNER.to_string())
+                    .unwrap();
+            }
+            seed
         } else {
             spec(
                 &self.fixture,
@@ -217,10 +270,7 @@ impl Voters {
                 None,
                 Some(&added),
             )
-            .env(
-                "RIFFDB_TEST_CONTROL_HOLD",
-                hex(&HOLDS[usize::try_from(id - 2).unwrap()]),
-            )
+            .env("RIFFDB_TEST_CONTROL_HOLD", hex(&hold(id)))
             .unwrap()
         };
         for (key, value) in environment {
@@ -308,8 +358,19 @@ impl Voters {
         expect_line(self.node(1), "riffdbd-ready-v1\t", deadline);
         self.start(2, followers[0]);
         self.start(3, followers[1]);
+        let joiners = if self.learner {
+            let environment = self.learner_environment.clone();
+            let environment = environment
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+                .collect::<Vec<_>>();
+            self.start(LEARNER, &environment);
+            vec![2, 3, LEARNER]
+        } else {
+            vec![2, 3]
+        };
         // Each joiner's plane starts before the seed can promote it.
-        for id in [2, 3] {
+        for &id in &joiners {
             expect_line(
                 self.node(id),
                 &format!("{OBSERVED}\tstarted\t{id}"),
@@ -317,7 +378,7 @@ impl Voters {
             );
         }
         expect_formed_and_designated(self.node(1), 3, deadline);
-        for id in [2, 3] {
+        for &id in &joiners {
             expect_line(
                 self.node(id),
                 &format!("{OBSERVED}\tmember\t{id}"),

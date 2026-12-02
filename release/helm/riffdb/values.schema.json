@@ -115,6 +115,7 @@
                 "privateKeyFile": { "$ref": "#/definitions/secretKey" },
                 "credentialFile": { "$ref": "#/definitions/secretKey" },
                 "joinFile": { "anyOf": [{ "const": "" }, { "$ref": "#/definitions/secretKey" }] },
+                "memberCrlFile": { "anyOf": [{ "const": "" }, { "$ref": "#/definitions/secretKey" }] },
                 "leaseDurationMilliseconds": { "type": "integer", "minimum": 500, "maximum": 30000 },
                 "maxClockRateErrorPpm": { "type": "integer", "minimum": 1000, "maximum": 100000 },
                 "members": {

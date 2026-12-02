@@ -68,6 +68,10 @@ server:
       certificateChainFile: member-chain.pem
       privateKeyFile: member-key.pem
       credentialFile: member-replication.credential
+      # The key within server.secretName holding the member CA's certificate
+      # revocation list, PEM, reloaded when it changes; a member leaf it
+      # revokes is refused at the handshake. Empty configures none.
+      memberCrlFile: ""
       # A follower release joining the cluster: the key within
       # server.secretName holding the riffdb.cluster-join/v1 file that
       # `riffdb cluster member add --join-file` wrote. Empty on the release

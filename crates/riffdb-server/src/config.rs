@@ -2302,7 +2302,7 @@ impl fmt::Display for ServerConfigError {
                 "max_clock_rate_error_ppm in [server.replication.control_plane] is outside 1000..=100000; set it to a bound on every member's clock-rate error in that range (default 50000)"
             }
             Self::InvalidControlPlaneConfiguration => {
-                "[server.replication.control_plane] is invalid: listen must be a socket address with a port, endpoint an https URL, tls_identity a canonical DNS name or IP literal, member_ca, certificate_chain, private_key and credential_file absolute paths, and lease_duration_ms in 500..=30000"
+                "[server.replication.control_plane] is invalid: listen must be a socket address with a port, endpoint an https URL, tls_identity a canonical DNS name or IP literal, member_ca, member_crl, certificate_chain, private_key and credential_file absolute paths, and lease_duration_ms in 500..=30000"
             }
             Self::ControlPlaneMaterial(refusal) => return refusal.fmt(formatter),
             Self::ControlPlaneJoin(refusal) => return refusal.fmt(formatter),

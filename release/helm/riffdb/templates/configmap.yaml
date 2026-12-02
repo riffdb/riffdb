@@ -45,6 +45,9 @@ data:
     endpoint = "https://{{ include "riffdb.memberTlsIdentity" . }}:{{ $plane.port }}"
     tls_identity = {{ include "riffdb.memberTlsIdentity" . | quote }}
     member_ca = "/run/riffdb-protected/{{ $plane.memberCaFile }}"
+    {{- if $plane.memberCrlFile }}
+    member_crl = "/run/riffdb-protected/{{ $plane.memberCrlFile }}"
+    {{- end }}
     certificate_chain = "/run/riffdb-protected/{{ $plane.certificateChainFile }}"
     private_key = "/run/riffdb-protected/{{ $plane.privateKeyFile }}"
     credential_file = "/run/riffdb-protected/{{ $plane.credentialFile }}"

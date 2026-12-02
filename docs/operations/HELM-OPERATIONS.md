@@ -110,7 +110,8 @@ The node's TLS identity defaults to the cluster Service's DNS name,
 `server.secretName` must then also hold the member CA bundle, the member
 certificate chain and key, and the member replication credential, under the
 keys that `memberCaFile`, `certificateChainFile`, `privateKeyFile` and
-`credentialFile` name. Each must differ from every other protected input,
+`credentialFile` name, and, when `memberCrlFile` is set, the member CA's
+certificate revocation list under that key. Each must differ from every other protected input,
 and the cluster port from the application and metrics ports, or the chart
 refuses to render. The chart also projects
 `server.replicationSource.credentialSecretKey` into `/run/riffdb-protected/`

@@ -152,6 +152,79 @@ fn issue_leaf(
     })
 }
 
+/// Revoked certificates one test revocation list may name.
+#[cfg(feature = "test-fixtures")]
+const MAX_TEST_CRL_ENTRIES: usize = 64;
+
+/// The CRL number extension (RFC 5280 section 5.2.3), 2.5.29.20.
+#[cfg(feature = "test-fixtures")]
+const OID_CRL_NUMBER: &[u8] = &[0x55, 0x1d, 0x14];
+
+/// Issues a version 2 certificate revocation list signed by the member CA
+/// `ca`, numbered `crl_number`, valid from `this_update_unix` to
+/// `next_update_unix`, listing each PEM leaf of `revoked` by its serial number,
+/// for tests of a configured member CRL (ADR-0393 decision 10). Operators
+/// publish their CRL with their own CA tooling; this issuer exists for tests.
+#[cfg(feature = "test-fixtures")]
+pub fn issue_member_test_crl(
+    rng: &SystemRandom,
+    ca: &IssuedTlsIdentityPem,
+    revoked: &[&IssuedTlsIdentityPem],
+    crl_number: u64,
+    this_update_unix: u64,
+    next_update_unix: u64,
+) -> Result<String, RemoteConfigError> {
+    use super::{
+        OID_ECDSA_WITH_SHA256, decode_first_pem_block, der_integer, encode_asn1_time,
+        encode_name_cn, encode_pem, parse_der_tlv,
+    };
+    if next_update_unix <= this_update_unix || revoked.len() > MAX_TEST_CRL_ENTRIES {
+        return Err(RemoteConfigError::InvalidBound);
+    }
+    let ca_key = SigningKey::from_pem(ca.private_key_pem(), rng)?;
+    let mut entries = Vec::new();
+    for leaf in revoked {
+        // Certificate ::= SEQUENCE { tbsCertificate SEQUENCE { [0] version,
+        // serialNumber INTEGER, ... } ... }; the serial is copied as encoded.
+        let der = decode_first_pem_block(leaf.certificate_pem(), "CERTIFICATE")?;
+        let (certificate, _) = parse_der_tlv(&der, 0x30)?;
+        let (mut tbs, _) = parse_der_tlv(certificate, 0x30)?;
+        if tbs.first() == Some(&0xa0) {
+            tbs = parse_der_tlv(tbs, 0xa0)?.1;
+        }
+        let (serial, _) = parse_der_tlv(tbs, 0x02)?;
+        let mut entry = der_tlv(0x02, serial);
+        entry.extend_from_slice(&encode_asn1_time(this_update_unix));
+        entries.extend_from_slice(&der_tlv(0x30, &entry));
+    }
+    let algorithm = der_tlv(0x30, &der_tlv(0x06, OID_ECDSA_WITH_SHA256));
+    let mut tbs = der_tlv(0x02, &[0x01]);
+    tbs.extend_from_slice(&algorithm);
+    tbs.extend_from_slice(&encode_name_cn(MEMBER_CA_NAME));
+    tbs.extend_from_slice(&encode_asn1_time(this_update_unix));
+    tbs.extend_from_slice(&encode_asn1_time(next_update_unix));
+    if !entries.is_empty() {
+        tbs.extend_from_slice(&der_tlv(0x30, &entries));
+    }
+    let mut extensions = encode_extension(
+        OID_AUTHORITY_KEY_ID,
+        false,
+        &der_tlv(0x30, &der_tlv(0x80, &ca_key.key_identifier())),
+    );
+    extensions.extend_from_slice(&encode_extension(
+        OID_CRL_NUMBER,
+        false,
+        &der_integer(&crl_number.to_be_bytes()),
+    ));
+    tbs.extend_from_slice(&der_tlv(0xa0, &der_tlv(0x30, &extensions)));
+    let tbs = der_tlv(0x30, &tbs);
+    let signature = ca_key.sign(rng, &tbs)?;
+    let mut list = tbs;
+    list.extend_from_slice(&algorithm);
+    list.extend_from_slice(&der_bit_string(&signature, 0));
+    Ok(encode_pem("X509 CRL", &der_tlv(0x30, &list)))
+}
+
 fn member_extensions(ski: &[u8; 20], aki: &[u8; 20], alt_names: &[LeafName]) -> Vec<u8> {
     let mut extensions = Vec::new();
     extensions.extend_from_slice(&encode_extension(

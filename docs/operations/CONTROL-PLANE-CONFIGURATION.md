@@ -20,6 +20,7 @@ listen = "0.0.0.0:7444"
 endpoint = "https://db-1.example.com:7444"
 tls_identity = "db-1.example.com"
 member_ca = "/etc/riffdb/member-ca.pem"
+# member_crl = "/etc/riffdb/member-ca.crl.pem"
 certificate_chain = "/etc/riffdb/member-chain.pem"
 private_key = "/etc/riffdb/member-key.pem"
 credential_file = "/etc/riffdb/replication.credential"
@@ -37,6 +38,7 @@ control plane and any other database refuses to start.
 | `endpoint` | The `https` URL other members reach the cluster listener at. It is recorded in this node's member record. |
 | `tls_identity` | The identity recorded for this node: one canonical DNS name (lower-case, no trailing dot, no wildcard) or IP literal. Its member certificate must name it. It need not be the endpoint's host. |
 | `member_ca` | Absolute path to the member CA bundle, 1 to 64 PEM certificates. It is the only trust root for member certificates. |
+| `member_crl` | Optional. Absolute path to the member CA's certificate revocation list: 1 to 64 PEM `X509 CRL` blocks, at most 256 KiB. See [Revoking a member certificate](#revoking-a-member-certificate). |
 | `certificate_chain`, `private_key` | Absolute paths to this node's member certificate chain and its key. |
 | `credential_file` | Absolute path to the administrative replication credential this node presents on its member replication streams and bootstraps. Control-plane RPCs between members carry no credential. |
 | `lease_duration_ms` | The control-plane lease L, 500 to 30,000 ms (default 2,000). Heartbeats are sent every L/8. |
@@ -68,15 +70,17 @@ member's. No bearer credential is read or sent, and a presented one changes
 nothing; the certificate grants no principal, role or permission. A request
 past its deadline is refused `DEADLINE_EXCEEDED`, a certificate outside its
 validity period `UNAUTHENTICATED`, and a caller that is not that member
-`NOT_MEMBER`. No refusal names an identity. Control RPCs are not audited;
+`NOT_MEMBER`. A certificate that another member CA issued, or that a
+configured `member_crl` revokes, is refused at the handshake. No refusal
+names an identity. Control RPCs are not audited;
 the process counts each `UNAUTHENTICATED` and `NOT_MEMBER` refusal in
 `riffdb_control_rpc_refusals_total{refusal, method}` on its loopback metrics
 listener (`refusal` is `unauthenticated` or `not_member`; `method` is
 `append`, `vote`, `pre_vote`, `install_snapshot`, `transfer_leader` or
 `frontier_report`). The counts belong to the process and survive restarts of
 its database. To revoke a member, remove it
-from the membership, let its certificate expire, or rotate the member CA;
-revoking a capability does not affect control RPCs.
+from the membership, let its certificate expire, revoke it in `member_crl`,
+or rotate the member CA; revoking a capability does not affect control RPCs.
 
 Every other surface keeps its credential checks: application requests, every
 administrative command, member replication streams, bootstraps,
@@ -144,6 +148,34 @@ certificates from a dedicated CA.
 Renew a member certificate before it expires, one member at a time. Never
 give a new member the identity of a removed member.
 
+### Revoking a member certificate
+
+A compromised member key is revoked by rotating the member CA, or by listing
+its certificate in a revocation list the member CA signs, as etcd's
+`--peer-crl-file` does. Publish the list with your CA tooling (for example
+`openssl ca -gencrl`) and name it as `member_crl` on every member.
+
+- **What is checked.** Only the member certificate itself is checked against
+  the list, by serial number, never the CA chain above it. A certificate whose
+  issuer has no list in the file is accepted: the list revokes, it does not
+  admit. An expired list (one past its `nextUpdate`) is still used, not
+  refused.
+- **Where.** The cluster listener refuses a revoked member certificate at the
+  handshake, and so do this node's own connections to other members: control
+  RPCs and member replication streams.
+- **At start.** `riffdbd` reads the list before any listener opens. A list
+  that cannot be read or parsed, holds more than 64 lists, is not issued by a
+  member CA, or revokes this node's own member certificate refuses start.
+- **Reload.** Replace the file in place; `riffdbd` needs no restart. A new
+  list is read whole and used for every new connection, inbound at the next
+  handshake and outbound within a second. Connections opened under the old
+  list close within the listener's drain limit. A list that cannot be read
+  or parsed is rejected, and the last valid one stays in use.
+
+Revoking a certificate does not remove the member. Remove it from the
+membership with `riffdb cluster member remove`, or issue its replacement
+certificate and renew.
+
 ## Replication policy and automatic failover
 
 Under a control plane, the acknowledgement mode, the acknowledgement count
@@ -175,6 +207,8 @@ listener opens or store is created.
 | A member CA that touches an application client CA | Issue member certificates from a dedicated CA. |
 | An application server certificate under the member CA | Issue application certificates from another CA. |
 | A member certificate not under the member CA now, without `clientAuth` or `serverAuth`, valid for more than 90 days, or not valid for `tls_identity` | Issue a member certificate that meets every rule above. |
+| A `member_crl` that cannot be read or parsed, holds more than 64 lists, or is not issued by a member CA | Publish the member CA's revocation list as PEM. |
+| A `member_crl` that revokes this node's own member certificate | Issue this member a new certificate. |
 
 The certificate checks run when `riffdbd` starts. A follower also refuses to
 start with this refusal when its member certificate is valid for another

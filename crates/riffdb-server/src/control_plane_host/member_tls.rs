@@ -25,7 +25,9 @@ use std::time::Duration;
 
 use hyper_util::rt::TokioIo;
 use riffdb_config::TlsServerIdentity;
-use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls_pki_types::{
+    CertificateDer, CertificateRevocationListDer, PrivateKeyDer, ServerName, UnixTime,
+};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
@@ -192,18 +194,29 @@ impl ServerCertVerifier for ExactMemberVerifier {
     }
 }
 
-/// The node's own TLS material for calling members, and the member CA its
-/// peers' leaves chain to.
+/// The node's own TLS material for calling members, the member CA its
+/// peers' leaves chain to, and the member CA's revocation lists, if any.
 pub(super) struct MemberTls {
     provider: Arc<CryptoProvider>,
     roots: Arc<RootCertStore>,
+    /// ADR-0393 decision 10, as etcd checks its peer CRL: only a peer's leaf
+    /// is looked up; a leaf no list here is authoritative for, and an expired
+    /// list, are not refused.
+    crls: Vec<CertificateRevocationListDer<'static>>,
+    parsed_crls: Vec<webpki::CertRevocationList<'static>>,
     chain: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
 }
 
 impl MemberTls {
-    /// Parses the trust root and the node's own chain and key, all PEM.
-    pub(super) fn from_pem(roots: &[u8], chain: &[u8], key: &[u8]) -> Option<Self> {
+    /// Parses the trust root and the node's own chain and key, all PEM, and
+    /// the member CA's revocation lists as `crate::daemon` read them.
+    pub(super) fn from_pem(
+        roots: &[u8],
+        chain: &[u8],
+        key: &[u8],
+        crls: Vec<CertificateRevocationListDer<'static>>,
+    ) -> Option<Self> {
         use rustls_pki_types::pem::PemObject as _;
         let mut store = RootCertStore::empty();
         for root in CertificateDer::pem_slice_iter(roots).take(64) {
@@ -214,12 +227,38 @@ impl MemberTls {
             .collect::<Result<Vec<_>, _>>()
             .ok()?;
         let key = PrivateKeyDer::from_pem_slice(key).ok()?;
+        let parsed_crls = crls
+            .iter()
+            .map(|list| webpki::OwnedCertRevocationList::from_der(list.as_ref()).map(Into::into))
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?;
         (!store.is_empty() && !chain.is_empty()).then(|| Self {
             provider: Arc::new(tokio_rustls::rustls::crypto::ring::default_provider()),
             roots: Arc::new(store),
+            crls,
+            parsed_crls,
             chain,
             key,
         })
+    }
+
+    /// The library verifier of a member's server chain under the member CA
+    /// and, when configured, its revocation lists.
+    fn server_chain_verifier(&self) -> Option<Arc<WebPkiServerVerifier>> {
+        let builder = WebPkiServerVerifier::builder_with_provider(
+            Arc::clone(&self.roots),
+            Arc::clone(&self.provider),
+        );
+        if self.crls.is_empty() {
+            builder.build().ok()
+        } else {
+            builder
+                .with_crls(self.crls.clone())
+                .only_check_end_entity_revocation()
+                .allow_unknown_revocation_status()
+                .build()
+                .ok()
+        }
     }
 
     /// Whether this node's own leaf is valid under CPC-021 for `tls_identity`,
@@ -234,16 +273,17 @@ impl MemberTls {
                 webpki::KeyUsage::server_auth(),
             ]
             .into_iter()
-            .all(|usage| self.chains_now(leaf.as_ref(), &self.chain[1..], usage))
+            .all(|usage| self.chains_now(leaf.as_ref(), &self.chain[1..], usage, false))
                 && names_only(leaf.as_ref(), tls_identity, others)
         })
     }
 
     /// Whether a client leaf the cluster listener verified still chains to
-    /// the member CA for client authentication at the current time: a leaf
-    /// that expired after its connection's handshake is refused.
+    /// the member CA for client authentication at the current time and no
+    /// current revocation list revokes it: a leaf that expired, or that a
+    /// reloaded list revokes, after its connection's handshake is refused.
     pub(super) fn client_leaf_valid_now(&self, der: &[u8]) -> bool {
-        self.chains_now(der, &[], webpki::KeyUsage::client_auth())
+        self.chains_now(der, &[], webpki::KeyUsage::client_auth(), true)
     }
 
     fn chains_now(
@@ -251,10 +291,24 @@ impl MemberTls {
         der: &[u8],
         intermediates: &[CertificateDer<'static>],
         usage: webpki::KeyUsage,
+        revocation: bool,
     ) -> bool {
         let der = CertificateDer::from(der);
         let Ok(leaf) = webpki::EndEntityCert::try_from(&der) else {
             return false;
+        };
+        let lists = self.parsed_crls.iter().collect::<Vec<_>>();
+        let options = if revocation {
+            webpki::RevocationOptionsBuilder::new(&lists)
+                .ok()
+                .map(|builder| {
+                    builder
+                        .with_depth(webpki::RevocationCheckDepth::EndEntity)
+                        .with_status_policy(webpki::UnknownStatusPolicy::Allow)
+                        .build()
+                })
+        } else {
+            None
         };
         leaf.verify_for_usage(
             self.provider.signature_verification_algorithms.all,
@@ -262,7 +316,7 @@ impl MemberTls {
             intermediates,
             UnixTime::now(),
             usage,
-            None,
+            options,
             None,
         )
         .is_ok()
@@ -279,12 +333,7 @@ impl MemberTls {
         connect_timeout: Duration,
     ) -> Option<MemberConnector> {
         let provider = Arc::clone(&self.provider);
-        let chain = WebPkiServerVerifier::builder_with_provider(
-            Arc::clone(&self.roots),
-            Arc::clone(&provider),
-        )
-        .build()
-        .ok()?;
+        let chain = self.server_chain_verifier()?;
         let verifier = Arc::new(ExactMemberVerifier {
             chain,
             tls_identity: tls_identity.to_owned(),
@@ -357,7 +406,7 @@ mod tests {
 
     use riffdb_config::{
         IssuedTlsIdentityPem, MAX_MEMBER_LEAF_VALIDITY_SECONDS, MemberLeafName, MemberLeafShape,
-        SystemRandom, TlsServerIdentity, issue_member_ca, issue_member_leaf,
+        SystemRandom, TlsServerIdentity, issue_member_ca, issue_member_leaf, issue_member_test_crl,
         issue_member_test_leaf,
     };
     use rustls_pki_types::CertificateDer;
@@ -568,6 +617,7 @@ mod tests {
                 ca.certificate_pem().as_bytes(),
                 issued.certificate_pem().as_bytes(),
                 issued.private_key_pem().as_bytes(),
+                Vec::new(),
             )
             .unwrap()
         };
@@ -616,5 +666,131 @@ mod tests {
                 .own_leaf_valid("node-2.example.com", &["node-3.example.com".to_owned()]),
             "a node refuses to start on its own leaf a wildcard makes valid for another member"
         );
+    }
+
+    fn crl_lists(pem: &[u8]) -> Vec<rustls_pki_types::CertificateRevocationListDer<'static>> {
+        rustls_pki_types::CertificateRevocationListDer::pem_slice_iter(pem)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    fn certificate(pem: &[u8]) -> CertificateDer<'static> {
+        CertificateDer::from_pem_slice(pem).unwrap()
+    }
+
+    /// The handshake's verdict on `leaf` as a member server's leaf for
+    /// `node-1.example.com` under `tls`'s member CA and CRLs.
+    fn served(tls: &MemberTls, leaf: &CertificateDer<'_>) -> Result<(), String> {
+        use tokio_rustls::rustls::client::danger::ServerCertVerifier as _;
+        tls.server_chain_verifier()
+            .unwrap()
+            .verify_server_cert(
+                leaf,
+                &[],
+                &rustls_pki_types::ServerName::try_from("node-1.example.com").unwrap(),
+                &[],
+                rustls_pki_types::UnixTime::now(),
+            )
+            .map(|_| ())
+            .map_err(|error| format!("{error:?}"))
+    }
+
+    /// A CRL from standard CA tooling (`openssl ca -gencrl`, the fixture
+    /// under `tests/fixtures/member-crl/`; no key is committed) revokes the
+    /// leaf it lists for a member's own connections and for in-request
+    /// checks, and leaves the CA's other leaf valid: only the leaf is looked
+    /// up, by serial (ADR-0393 decision 10).
+    // req: CPC-025
+    #[test]
+    fn a_crl_from_standard_ca_tooling_revokes_only_the_leaf_it_lists() {
+        const CA: &[u8] = include_bytes!("../../tests/fixtures/member-crl/ca.crt");
+        const CRL: &[u8] = include_bytes!("../../tests/fixtures/member-crl/member.crl");
+        const REVOKED: &[u8] = include_bytes!("../../tests/fixtures/member-crl/revoked.crt");
+        const KEPT: &[u8] = include_bytes!("../../tests/fixtures/member-crl/kept.crt");
+        let rng = SystemRandom::new();
+        let now = now();
+        // The node's own material plays no part in checking a peer's leaf.
+        let own_ca = issue_member_ca(&rng, now - 60, now + 86_400).unwrap();
+        let own = issue_member_leaf(
+            &rng,
+            &own_ca,
+            &TlsServerIdentity::parse("node-2.example.com").unwrap(),
+            now - 60,
+            now + 3_600,
+        )
+        .unwrap();
+        let tls = |crls| {
+            MemberTls::from_pem(
+                CA,
+                own.certificate_pem().as_bytes(),
+                own.private_key_pem().as_bytes(),
+                crls,
+            )
+            .unwrap()
+        };
+        let revoking = tls(crl_lists(CRL));
+        assert!(!revoking.client_leaf_valid_now(&certificate(REVOKED)));
+        assert!(revoking.client_leaf_valid_now(&certificate(KEPT)));
+        assert!(
+            served(&revoking, &certificate(REVOKED))
+                .unwrap_err()
+                .contains("Revoked")
+        );
+        served(&revoking, &certificate(KEPT)).unwrap();
+        let without = tls(Vec::new());
+        assert!(without.client_leaf_valid_now(&certificate(REVOKED)));
+        served(&without, &certificate(REVOKED)).unwrap();
+    }
+
+    /// etcd's peer CRL semantics: a list another CA issued (the tooling
+    /// fixture's, under another issuer name) is not authoritative for a
+    /// member leaf, so its status is unknown and the leaf is accepted; an
+    /// expired list still revokes. A list under the member CA's name that
+    /// another key signed fails closed.
+    // req: CPC-025
+    #[test]
+    fn an_unknown_status_is_accepted_and_an_expired_list_still_revokes() {
+        let rng = SystemRandom::new();
+        let now = now();
+        let ca = issue_member_ca(&rng, now - 60, now + 365 * 86_400).unwrap();
+        let impostor = issue_member_ca(&rng, now - 60, now + 365 * 86_400).unwrap();
+        let identity = TlsServerIdentity::parse("node-1.example.com").unwrap();
+        let peer = issue_member_leaf(&rng, &ca, &identity, now - 60, now + 3_600).unwrap();
+        let own = issue_member_leaf(
+            &rng,
+            &ca,
+            &TlsServerIdentity::parse("node-2.example.com").unwrap(),
+            now - 60,
+            now + 3_600,
+        )
+        .unwrap();
+        let tls = |crl: &str| {
+            MemberTls::from_pem(
+                ca.certificate_pem().as_bytes(),
+                own.certificate_pem().as_bytes(),
+                own.private_key_pem().as_bytes(),
+                crl_lists(crl.as_bytes()),
+            )
+            .unwrap()
+        };
+        let peer_leaf = certificate(peer.certificate_pem().as_bytes());
+        let foreign =
+            std::str::from_utf8(include_bytes!("../../tests/fixtures/member-crl/member.crl"))
+                .unwrap();
+        assert!(tls(foreign).client_leaf_valid_now(&peer_leaf));
+        served(&tls(foreign), &peer_leaf).unwrap();
+        let forged = issue_member_test_crl(&rng, &impostor, &[], 1, now - 60, now + 3_600).unwrap();
+        assert!(!tls(&forged).client_leaf_valid_now(&peer_leaf));
+        assert!(served(&tls(&forged), &peer_leaf).is_err());
+        let expired =
+            issue_member_test_crl(&rng, &ca, &[&peer], 2, now - 7_200, now - 3_600).unwrap();
+        assert!(!tls(&expired).client_leaf_valid_now(&peer_leaf));
+        assert!(
+            served(&tls(&expired), &peer_leaf)
+                .unwrap_err()
+                .contains("Revoked")
+        );
+        let empty = issue_member_test_crl(&rng, &ca, &[], 3, now - 60, now + 3_600).unwrap();
+        assert!(tls(&empty).client_leaf_valid_now(&peer_leaf));
     }
 }

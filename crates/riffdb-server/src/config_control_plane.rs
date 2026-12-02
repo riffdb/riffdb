@@ -29,6 +29,9 @@ pub(crate) struct ConfiguredControlPlane {
     pub(crate) tls_identity: TlsServerIdentity,
     /// The member CA bundle: the only trust root of member leaves.
     pub(crate) member_ca: ProtectedFilePath,
+    /// The member CA's optional certificate revocation list (ADR-0393
+    /// decision 10): a member leaf it revokes is refused at every handshake.
+    pub(crate) member_crl: Option<ProtectedFilePath>,
     /// This node's member leaf, its chain and its key.
     pub(crate) certificate_chain: ProtectedFilePath,
     pub(crate) private_key: ProtectedFilePath,
@@ -77,6 +80,11 @@ pub(crate) enum ControlPlaneMaterialRefusal {
     MemberLeafOverNinetyDays,
     /// This member's leaf is not valid for its `tls_identity`.
     MemberLeafNotForIdentity,
+    /// The member CRL file is unreadable, malformed, holds more than 64
+    /// lists, or holds a list no member CA issued.
+    MemberCrlUnreadable,
+    /// The member CRL revokes this member's own leaf.
+    MemberLeafRevoked,
 }
 
 impl fmt::Display for ControlPlaneMaterialRefusal {
@@ -108,6 +116,12 @@ impl fmt::Display for ControlPlaneMaterialRefusal {
             }
             Self::MemberLeafNotForIdentity => {
                 "this member's certificate is not valid for its tls_identity; issue a member leaf whose subject alternative name is exactly tls_identity"
+            }
+            Self::MemberCrlUnreadable => {
+                "the member CRL cannot be used; set member_crl to a protected PEM file of 1 to 64 certificate revocation lists, each issued by a member CA"
+            }
+            Self::MemberLeafRevoked => {
+                "this member's certificate is revoked by the member CRL; issue this member a new member leaf"
             }
         })
     }
@@ -191,6 +205,7 @@ pub(super) struct ControlPlaneDocument {
     endpoint: Option<String>,
     tls_identity: Option<String>,
     member_ca: Option<String>,
+    member_crl: Option<String>,
     certificate_chain: Option<String>,
     private_key: Option<String>,
     credential_file: Option<String>,
@@ -261,6 +276,7 @@ impl ControlPlaneDocument {
             endpoint,
             tls_identity,
             member_ca: protected(member_ca)?,
+            member_crl: self.member_crl.map(protected).transpose()?,
             certificate_chain: protected(certificate_chain)?,
             private_key: protected(private_key)?,
             credential_file: protected(self.credential_file.ok_or_else(invalid)?)?,
@@ -311,6 +327,23 @@ credential_file = "/etc/riffdb/replication.token"
         assert_eq!(plane.timing.max_clock_rate_error_ppm, 50_000);
         assert!(plane.timing.heartbeat_interval * 4 <= plane.timing.lease_duration);
         assert!(!format!("{plane:?}").contains("node-1"));
+        assert!(plane.member_crl.is_none(), "the member CRL is optional");
+        let plane = resolve(&format!(
+            "{PLANE}member_crl = \"/etc/riffdb/member-ca.crl.pem\"\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            plane
+                .member_crl
+                .as_ref()
+                .map(|path| path.as_path().to_owned()),
+            Some(PathBuf::from("/etc/riffdb/member-ca.crl.pem"))
+        );
+        assert_eq!(
+            resolve(&format!("{PLANE}member_crl = \"member-ca.crl.pem\"\n")).unwrap_err(),
+            ServerConfigError::InvalidControlPlaneConfiguration,
+            "a relative member_crl"
+        );
         for ppm in [1_000, 100_000] {
             let plane = resolve(&format!("{PLANE}max_clock_rate_error_ppm = {ppm}\n")).unwrap();
             assert_eq!(i64::from(plane.timing.max_clock_rate_error_ppm), ppm);

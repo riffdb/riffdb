@@ -160,6 +160,10 @@ spec:
               - key: {{ . }}
                 path: {{ . }}
               {{- end }}
+              {{- with .Values.server.replication.controlPlane.memberCrlFile }}
+              - key: {{ . }}
+                path: {{ . }}
+              {{- end }}
               {{- end }}
               {{- if or (eq .Values.server.mode "follower") .Values.server.replication.controlPlane.enabled }}
               - key: {{ .Values.server.replicationSource.credentialSecretKey }}

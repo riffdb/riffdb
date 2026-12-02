@@ -31,6 +31,9 @@
 {{- if $plane.joinFile -}}
 {{- $files = append $files $plane.joinFile -}}
 {{- end -}}
+{{- if $plane.memberCrlFile -}}
+{{- $files = append $files $plane.memberCrlFile -}}
+{{- end -}}
 {{- if ne (len (uniq $files)) (len $files) -}}
 {{- fail "server.replication.controlPlane files must be distinct" -}}
 {{- end -}}

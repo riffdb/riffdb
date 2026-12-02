@@ -6134,7 +6134,12 @@ impl ClusterListener {
         if listener.tls().client_ca_certificate().is_none() {
             return Err(DaemonError::TlsConfiguration);
         }
-        let identity = ReloadableTlsIdentity::load(&listener)?;
+        // The member CRL, when configured, is checked at every handshake
+        // and reloaded with the rest of the snapshot (ADR-0393 decision 10).
+        let identity = ReloadableTlsIdentity::load_with_revocation_list(
+            &listener,
+            crate::control_plane_host::cluster_revocation_list(),
+        )?;
         let incoming = TcpIncoming::bind(listener.listen_address())
             .map_err(DaemonError::Listener)?
             .with_nodelay(Some(true));
@@ -6928,6 +6933,7 @@ struct TlsFilePairIdentity {
     certificate: TransportFileIdentity,
     private_key: TransportFileIdentity,
     client_ca: Option<TransportFileIdentity>,
+    client_crl: Option<TransportFileIdentity>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -6995,6 +7001,8 @@ struct ReloadableTlsIdentity {
     certificate_path: PathBuf,
     private_key_path: PathBuf,
     client_ca_path: Option<PathBuf>,
+    /// The client CA's revocation lists, checked for the client's leaf only.
+    client_crl_path: Option<PathBuf>,
     expected_identity: TlsServerIdentity,
     alpn_profile: TlsAlpnProfile,
     current_files: TlsFilePairIdentity,
@@ -7044,6 +7052,23 @@ impl ReloadableTlsIdentity {
         listener: &DirectTlsListenerConfig,
         alpn_profile: TlsAlpnProfile,
     ) -> Result<Self, DaemonError> {
+        Self::load_full(listener, alpn_profile, None)
+    }
+
+    /// A listener whose client leaves are also checked against the PEM
+    /// certificate revocation lists at `client_crl_path`, when given.
+    fn load_with_revocation_list(
+        listener: &DirectTlsListenerConfig,
+        client_crl_path: Option<PathBuf>,
+    ) -> Result<Self, DaemonError> {
+        Self::load_full(listener, TlsAlpnProfile::Http2, client_crl_path)
+    }
+
+    fn load_full(
+        listener: &DirectTlsListenerConfig,
+        alpn_profile: TlsAlpnProfile,
+        client_crl_path: Option<PathBuf>,
+    ) -> Result<Self, DaemonError> {
         ensure_auto_issued_tls_files(listener)?;
         let certificate_path = listener.tls().certificate_chain().as_path().to_path_buf();
         let private_key_path = listener.tls().private_key().as_path().to_path_buf();
@@ -7056,6 +7081,7 @@ impl ReloadableTlsIdentity {
             &certificate_path,
             &private_key_path,
             client_ca_path.as_deref(),
+            client_crl_path.as_deref(),
             &expected_identity,
             alpn_profile,
         )?;
@@ -7078,6 +7104,7 @@ impl ReloadableTlsIdentity {
             certificate_path,
             private_key_path,
             client_ca_path,
+            client_crl_path,
             expected_identity,
             alpn_profile,
             current_files,
@@ -7171,6 +7198,7 @@ impl ReloadableTlsIdentity {
             &self.certificate_path,
             &self.private_key_path,
             self.client_ca_path.as_deref(),
+            self.client_crl_path.as_deref(),
         );
         let Ok(observed) = observed else {
             if !self.unavailable_reported {
@@ -7191,6 +7219,7 @@ impl ReloadableTlsIdentity {
             &self.certificate_path,
             &self.private_key_path,
             self.client_ca_path.as_deref(),
+            self.client_crl_path.as_deref(),
             &self.expected_identity,
             self.alpn_profile,
         ) {
@@ -7352,6 +7381,7 @@ fn renew_auto_issued_tls_files_at(
             cert_path,
             key_path,
             client_ca_path,
+            None,
             expected_identity,
             TlsAlpnProfile::Http2,
         )
@@ -7484,10 +7514,41 @@ pub(crate) fn load_client_ca_root_store(
     Ok((store, ca_identity))
 }
 
+/// Certificate revocation lists one CRL file may hold: as many as the CA
+/// bundle it revokes under.
+const MAX_REVOCATION_LISTS: usize = 64;
+
+/// A PEM certificate revocation list file's lists.
+pub(crate) type RevocationLists = Vec<rustls_pki_types::CertificateRevocationListDer<'static>>;
+
+/// The PEM certificate revocation lists at `path` (ADR-0393 decision 10):
+/// 1 to [`MAX_REVOCATION_LISTS`] `X509 CRL` blocks, within the certificate
+/// byte bound, each of which rustls-webpki parses. Signatures are checked
+/// against the issuing CA when a leaf is verified.
+pub(crate) fn load_revocation_lists(
+    path: &Path,
+) -> Result<(RevocationLists, TransportFileIdentity), DaemonError> {
+    use rustls_pki_types::CertificateRevocationListDer;
+    let (bytes, identity) = read_transport_file(path, MAX_CERTIFICATE_CHAIN_BYTES, false)?;
+    let lists = CertificateRevocationListDer::pem_slice_iter(&bytes)
+        .take(MAX_REVOCATION_LISTS + 1)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| DaemonError::TlsConfiguration)?;
+    if lists.is_empty() || lists.len() > MAX_REVOCATION_LISTS {
+        return Err(DaemonError::TlsConfiguration);
+    }
+    for list in &lists {
+        webpki::OwnedCertRevocationList::from_der(list.as_ref())
+            .map_err(|_| DaemonError::TlsConfiguration)?;
+    }
+    Ok((lists, identity))
+}
+
 fn load_tls_snapshot(
     certificate_path: &Path,
     private_key_path: &Path,
     client_ca_path: Option<&Path>,
+    client_crl_path: Option<&Path>,
     expected_identity: &TlsServerIdentity,
     alpn_profile: TlsAlpnProfile,
 ) -> Result<(Arc<tokio_rustls::rustls::ServerConfig>, TlsFilePairIdentity), DaemonError> {
@@ -7519,28 +7580,45 @@ fn load_tls_snapshot(
                 .map_err(|_| DaemonError::TlsConfiguration)?
         }
     };
-    let (mut config, client_ca_identity) = match client_ca_path {
+    let (mut config, client_ca_identity, client_crl_identity) = match client_ca_path {
         Some(ca_path) => {
             let (root_store, ca_identity) = load_client_ca_root_store(ca_path)?;
-            let verifier =
+            let mut verifier =
                 tokio_rustls::rustls::server::WebPkiClientVerifier::builder_with_provider(
                     Arc::new(root_store),
                     provider,
-                )
+                );
+            // etcd's peer CRL semantics: only the client's own leaf is looked
+            // up; a leaf whose issuer has no list here, and an expired list,
+            // are not refused.
+            let crl_identity = match client_crl_path {
+                Some(crl_path) => {
+                    let (lists, identity) = load_revocation_lists(crl_path)?;
+                    verifier = verifier
+                        .with_crls(lists)
+                        .only_check_end_entity_revocation()
+                        .allow_unknown_revocation_status();
+                    Some(identity)
+                }
+                None => None,
+            };
+            let verifier = verifier
                 .build()
                 .map_err(|_| DaemonError::TlsConfiguration)?;
             let cfg = builder
                 .with_client_cert_verifier(verifier)
                 .with_single_cert(certificates, private_key)
                 .map_err(|_| DaemonError::TlsConfiguration)?;
-            (cfg, Some(ca_identity))
+            (cfg, Some(ca_identity), crl_identity)
         }
+        // A revocation list revokes under a client CA; there is none.
+        None if client_crl_path.is_some() => return Err(DaemonError::TlsConfiguration),
         None => {
             let cfg = builder
                 .with_no_client_auth()
                 .with_single_cert(certificates, private_key)
                 .map_err(|_| DaemonError::TlsConfiguration)?;
-            (cfg, None)
+            (cfg, None, None)
         }
     };
     match alpn_profile {
@@ -7553,6 +7631,7 @@ fn load_tls_snapshot(
             certificate: certificate_identity,
             private_key: private_key_identity,
             client_ca: client_ca_identity,
+            client_crl: client_crl_identity,
         },
     ))
 }
@@ -7590,15 +7669,21 @@ fn tls_file_pair_identity(
     certificate_path: &Path,
     private_key_path: &Path,
     client_ca_path: Option<&Path>,
+    client_crl_path: Option<&Path>,
 ) -> Result<TlsFilePairIdentity, DaemonError> {
     let client_ca = match client_ca_path {
         Some(ca_path) => Some(transport_file_identity(ca_path, false)?),
+        None => None,
+    };
+    let client_crl = match client_crl_path {
+        Some(crl_path) => Some(transport_file_identity(crl_path, false)?),
         None => None,
     };
     Ok(TlsFilePairIdentity {
         certificate: transport_file_identity(certificate_path, false)?,
         private_key: transport_file_identity(private_key_path, true)?,
         client_ca,
+        client_crl,
     })
 }
 

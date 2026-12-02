@@ -23,8 +23,6 @@ pub use remote::{
 /// from its caller; this crate never constructs it and reads no entropy
 /// itself (ADR-0393 decision 11).
 pub use ring::rand::SystemRandom;
-#[cfg(feature = "test-fixtures")]
-pub use x509::issue_member_test_leaf;
 pub use x509::{
     IssuedTlsBundle, IssuedTlsIdentityPem, MAX_MEMBER_LEAF_VALIDITY_SECONDS,
     MAX_TLS_SUBJECT_ALT_NAMES, MemberLeafName, MemberLeafShape, certificate_signed_parts,
@@ -32,3 +30,5 @@ pub use x509::{
     issue_tls_bundle_at, issue_tls_bundle_for_identities, issue_tls_bundle_for_identities_at,
     reissue_leaf_bundle_from_ca_pem, write_protected_pem_file,
 };
+#[cfg(feature = "test-fixtures")]
+pub use x509::{issue_member_test_crl, issue_member_test_leaf};

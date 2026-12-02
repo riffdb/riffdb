@@ -97,6 +97,10 @@ pub(crate) struct ControlPlaneSettings {
     /// The member CA: the only trust root of member client and server
     /// leaves.
     pub(crate) trust_root: PathBuf,
+    /// The member CA's optional certificate revocation list (ADR-0393
+    /// decision 10), checked for a member leaf at every handshake, inbound
+    /// and outbound, and reloaded when it changes.
+    pub(crate) revocation_list: Option<PathBuf>,
     /// The cluster listener's bind address.
     pub(crate) listen: SocketAddr,
     /// The node's own member record: its cluster listener's endpoint and
@@ -183,6 +187,13 @@ pub(crate) fn cluster_listener()
             ListenerBounds::alpha_default(),
         )
     })())
+}
+
+/// The member CA's revocation list the cluster listener checks client
+/// leaves against, when the configured control plane names one (ADR-0393
+/// decision 10).
+pub(crate) fn cluster_revocation_list() -> Option<PathBuf> {
+    SETTINGS.get()?.revocation_list.clone()
 }
 /// The control store opened by the maintenance owner at startup, until the
 /// service graph starts the plane over it.
@@ -988,6 +999,10 @@ pub(crate) fn configure(
     }
     material::check(
         plane.member_ca.as_path(),
+        plane
+            .member_crl
+            .as_ref()
+            .map(riffdb_config::ProtectedFilePath::as_path),
         plane.certificate_chain.as_path(),
         plane.private_key.as_path(),
         &plane.tls_identity.as_str(),
@@ -1014,6 +1029,10 @@ pub(crate) fn configure(
         seed: None,
         initial: join.as_ref().map(|join| join.initial.clone()),
         trust_root: plane.member_ca.as_path().to_path_buf(),
+        revocation_list: plane
+            .member_crl
+            .as_ref()
+            .map(|path| path.as_path().to_path_buf()),
         listen: plane.listen,
         own: ControlMemberV1 {
             endpoint,
@@ -1609,7 +1628,7 @@ static GRAPH: std::sync::LazyLock<Arc<graph::GraphCell>> =
 /// so every graph's lifecycle receives the endpoint exactly once.
 struct EndpointInstaller {
     lifecycle: Option<(Arc<ProductionLifecycleRoute>, Arc<dyn CurrentPolicyPort>)>,
-    running: Option<(std::sync::Weak<ControlPlane>, Arc<member_tls::MemberTls>)>,
+    running: Option<(std::sync::Weak<ControlPlane>, Arc<MemberTlsSource>)>,
 }
 
 static INSTALLER: Mutex<EndpointInstaller> = Mutex::new(EndpointInstaller {
@@ -1744,7 +1763,10 @@ async fn start(
         .filter(|(id, _)| **id != me)
         .map(|(_, record)| record.tls_identity.clone())
         .collect::<Vec<_>>();
-    if !tls.own_leaf_valid(&settings.own.tls_identity, &others) {
+    if !tls
+        .current()
+        .own_leaf_valid(&settings.own.tls_identity, &others)
+    {
         return None;
     }
     let cells = plane_cells()?;
@@ -1906,7 +1928,7 @@ impl riffdb_replication::ControlDesignee for StoreDesignee {
 /// credential checks.
 struct ControlPlaneEndpoint {
     plane: Arc<ControlPlane>,
-    tls: Arc<member_tls::MemberTls>,
+    tls: Arc<MemberTlsSource>,
     /// The serving graph's policy; `None` on the process-held endpoint,
     /// which binds no stream.
     policy: Option<Arc<dyn CurrentPolicyPort>>,
@@ -1931,7 +1953,7 @@ impl ControlPeerIdentity for PeerCertificate {
 
 impl ControlPlaneRpcHandler for ControlPlaneEndpoint {
     fn peer_valid_now(&self, peer: &VerifiedPeerCertificate) -> bool {
-        self.tls.client_leaf_valid_now(peer.der())
+        self.tls.current().client_leaf_valid_now(peer.der())
     }
 
     fn bind_member_stream(
@@ -2032,7 +2054,7 @@ impl ControlPlaneRpcHandler for ControlPlaneEndpoint {
 /// membership as it then stands.
 struct MemberStream {
     plane: Arc<ControlPlane>,
-    tls: Arc<member_tls::MemberTls>,
+    tls: Arc<MemberTlsSource>,
     node: ControlNodeIdV1,
     hold: Option<[u8; 16]>,
     peer: VerifiedPeerCertificate,
@@ -2049,7 +2071,7 @@ impl MemberStreamGuard for MemberStream {
         // for no other member's (a wildcard counts).
         self.hold
             .is_none_or(|hold| member.registration_hold == Some(hold))
-            && self.tls.client_leaf_valid_now(leaf)
+            && self.tls.current().client_leaf_valid_now(leaf)
             && member_tls::names_exactly(leaf, &member.tls_identity)
             && !membership.members().iter().any(|(id, other)| {
                 *id != self.node && member_tls::subject_name_accepts(leaf, &other.tls_identity)
@@ -2060,47 +2082,158 @@ impl MemberStreamGuard for MemberStream {
 /// Reaches members over verified TLS under the node's member leaf alone: no
 /// credential is sent (ADR-0393 Amendment 1 decision 2).
 struct GrpcControlTransport {
-    tls: Arc<member_tls::MemberTls>,
+    tls: Arc<MemberTlsSource>,
     database: Arc<str>,
     /// One lazily connected client per (endpoint, TLS identity, identities
-    /// of the other recorded members).
-    clients: Mutex<BTreeMap<ClientKey, ControlPlaneWireClient>>,
+    /// of the other recorded members), under the member TLS snapshot they
+    /// were connected with; a reloaded snapshot drops them, so every new
+    /// connection uses it (NET-007).
+    clients: Mutex<ConnectedClients>,
 }
+
+/// The member TLS snapshot the clients were connected under, and the
+/// clients.
+type ConnectedClients = (
+    Option<Arc<member_tls::MemberTls>>,
+    BTreeMap<ClientKey, ControlPlaneWireClient>,
+);
 
 type ClientKey = (String, String, Vec<String>);
 
-/// This node's member TLS material: the member CA and its own leaf and key
-/// (ADR-0393 decisions 1, 2 and 6), read outside the async runtime.
+/// This node's member TLS material: the member CA, its own leaf and key
+/// (ADR-0393 decisions 1, 2 and 6) and the member CRL (decision 10), read
+/// outside the async runtime.
 async fn load_member_tls(settings: &'static ControlPlaneSettings) -> Option<member_tls::MemberTls> {
-    let roots = tokio::task::spawn_blocking(|| {
-        use rustls_pki_types::{CertificateDer, pem::PemObject};
-        let (bytes, _) =
-            crate::daemon::read_transport_file(&settings.trust_root, MAX_TRUST_ROOT_BYTES, false)
-                .ok()?;
-        let mut count = 0_usize;
-        for certificate in CertificateDer::pem_slice_iter(&bytes).take(65) {
-            certificate.ok()?;
-            count += 1;
+    tokio::task::spawn_blocking(|| read_member_tls(settings).map(|(tls, _)| tls))
+        .await
+        .ok()?
+}
+
+/// The identities of the files one member TLS snapshot was read from: the
+/// member CA, the leaf, the key and the CRL.
+type MemberTlsFiles = [Option<crate::daemon::TransportFileIdentity>; 4];
+
+/// The files' identities as they stand now; `None` when one cannot be read.
+fn member_tls_files(settings: &ControlPlaneSettings) -> Option<MemberTlsFiles> {
+    let identity = |path: &std::path::Path, private| {
+        crate::daemon::transport_file_identity(path, private).ok()
+    };
+    Some([
+        Some(identity(&settings.trust_root, false)?),
+        Some(identity(&settings.certificate_chain, false)?),
+        Some(identity(&settings.private_key, true)?),
+        match &settings.revocation_list {
+            Some(path) => Some(identity(path, false)?),
+            None => None,
+        },
+    ])
+}
+
+/// Reads one complete member TLS snapshot and the files it came from.
+fn read_member_tls(
+    settings: &ControlPlaneSettings,
+) -> Option<(member_tls::MemberTls, MemberTlsFiles)> {
+    use rustls_pki_types::{CertificateDer, pem::PemObject};
+    let (roots, ca) =
+        crate::daemon::read_transport_file(&settings.trust_root, MAX_TRUST_ROOT_BYTES, false)
+            .ok()?;
+    let mut count = 0_usize;
+    for certificate in CertificateDer::pem_slice_iter(&roots).take(65) {
+        certificate.ok()?;
+        count += 1;
+    }
+    if !(1..=64).contains(&count) {
+        return None;
+    }
+    let (certificate, leaf) = crate::daemon::read_transport_file(
+        &settings.certificate_chain,
+        MAX_TRUST_ROOT_BYTES,
+        false,
+    )
+    .ok()?;
+    let (key, key_file) =
+        crate::daemon::read_transport_file(&settings.private_key, MAX_TRUST_ROOT_BYTES, true)
+            .ok()?;
+    let (crls, crl) = match &settings.revocation_list {
+        Some(path) => {
+            let (lists, identity) = crate::daemon::load_revocation_lists(path).ok()?;
+            (lists, Some(identity))
         }
-        (1..=64).contains(&count).then_some(bytes)
-    })
-    .await
-    .ok()??;
-    let (certificate, key) = tokio::task::spawn_blocking(|| {
-        let (certificate, _) = crate::daemon::read_transport_file(
-            &settings.certificate_chain,
-            MAX_TRUST_ROOT_BYTES,
-            false,
-        )
-        .ok()?;
-        let (key, _) =
-            crate::daemon::read_transport_file(&settings.private_key, MAX_TRUST_ROOT_BYTES, true)
-                .ok()?;
-        Some((certificate, key))
-    })
-    .await
-    .ok()??;
-    member_tls::MemberTls::from_pem(&roots, &certificate, &key)
+        None => (Vec::new(), None),
+    };
+    let tls = member_tls::MemberTls::from_pem(&roots, &certificate, &key, crls)?;
+    Some((tls, [Some(ca), Some(leaf), Some(key_file), crl]))
+}
+
+/// How often the outbound member TLS snapshot looks for changed files.
+const MEMBER_TLS_RELOAD_INTERVAL: Duration = Duration::from_secs(1);
+
+/// This node's member TLS material for the life of its plane, reloaded
+/// under NET-007 (ADR-0393 decisions 9 and 10): at most once per
+/// [`MEMBER_TLS_RELOAD_INTERVAL`] it compares the files' identities, and on
+/// a change reads a complete new snapshot, which new connections and
+/// in-request leaf checks then use. A snapshot that cannot be read, or whose
+/// member CA does not verify this node's own leaf for its identity, is
+/// rejected and the last one kept; the same files are not read again.
+struct MemberTlsSource {
+    settings: &'static ControlPlaneSettings,
+    state: Mutex<MemberTlsState>,
+}
+
+struct MemberTlsState {
+    current: Arc<member_tls::MemberTls>,
+    files: Option<MemberTlsFiles>,
+    rejected: Option<MemberTlsFiles>,
+    checked: std::time::Instant,
+}
+
+impl MemberTlsSource {
+    async fn load(settings: &'static ControlPlaneSettings) -> Option<Self> {
+        let (tls, files) = tokio::task::spawn_blocking(|| read_member_tls(settings))
+            .await
+            .ok()??;
+        Some(Self {
+            settings,
+            state: Mutex::new(MemberTlsState {
+                current: Arc::new(tls),
+                files: Some(files),
+                rejected: None,
+                checked: std::time::Instant::now(),
+            }),
+        })
+    }
+
+    /// The current snapshot, after a due check for changed files.
+    fn current(&self) -> Arc<member_tls::MemberTls> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.checked.elapsed() >= MEMBER_TLS_RELOAD_INTERVAL {
+            self.reload(&mut state);
+        }
+        Arc::clone(&state.current)
+    }
+
+    fn reload(&self, state: &mut MemberTlsState) {
+        state.checked = std::time::Instant::now();
+        let observed = member_tls_files(self.settings);
+        if observed.is_none() || observed == state.files || observed == state.rejected {
+            return;
+        }
+        match read_member_tls(self.settings) {
+            Some((tls, files)) if tls.own_leaf_valid(&self.settings.own.tls_identity, &[]) => {
+                state.current = Arc::new(tls);
+                state.files = Some(files);
+                state.rejected = None;
+            }
+            _ => {
+                crate::operational_logging::emit(
+                    crate::operational_logging::OperationalEvent::TransportReloadRejected {
+                        material: false,
+                    },
+                );
+                state.rejected = observed;
+            }
+        }
+    }
 }
 
 /// A lazily connected channel to the recorded member whose cluster listener
@@ -2193,11 +2326,11 @@ fn recorded_members() -> Option<Vec<(ControlNodeIdV1, ControlMemberV1)>> {
 
 impl GrpcControlTransport {
     async fn load(settings: &'static ControlPlaneSettings) -> Option<Self> {
-        let tls = load_member_tls(settings).await?;
+        let tls = MemberTlsSource::load(settings).await?;
         Some(Self {
             tls: Arc::new(tls),
             database: Arc::from(settings.database.as_str()),
-            clients: Mutex::new(BTreeMap::new()),
+            clients: Mutex::new((None, BTreeMap::new())),
         })
     }
 
@@ -2211,14 +2344,23 @@ impl GrpcControlTransport {
             member.tls_identity.clone(),
             others.to_vec(),
         );
-        let mut clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
+        let tls = self.tls.current();
+        let mut guard = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
+        let (snapshot, clients) = &mut *guard;
+        if !snapshot
+            .as_ref()
+            .is_some_and(|held| Arc::ptr_eq(held, &tls))
+        {
+            clients.clear();
+            *snapshot = Some(Arc::clone(&tls));
+        }
         if let Some(client) = clients.get(&key) {
             return Some(client.clone());
         }
         // The connector performs the TLS: it verifies the member's chain and
         // that its leaf names the member exactly and no other recorded
         // member, and presents this node's certificate.
-        let connector = self.tls.connector(
+        let connector = tls.connector(
             member.tls_identity.as_str(),
             others.to_vec(),
             CONNECT_TIMEOUT,
@@ -2315,6 +2457,9 @@ pub(crate) mod fixture {
     pub(crate) struct Driver {
         /// Members the seed node forms the group with; empty on other nodes.
         members: Vec<(ControlNodeIdV1, ControlMemberV1)>,
+        /// Those of `members` the seed keeps as learners: recorded from the
+        /// first phase on, never voters.
+        learners: BTreeSet<ControlNodeIdV1>,
         /// Receives one observation line at a time.
         observe: fn(&str),
     }
@@ -2359,6 +2504,8 @@ pub(crate) mod fixture {
     ///   node, and absent on a node that awaits `cluster init`, which neither
     ///   seeds nor joins;
     /// - `RIFFDB_TEST_CONTROL_TRUST_ROOT`: the member CA;
+    /// - optionally, `RIFFDB_TEST_CONTROL_CRL`: the member CA's revocation
+    ///   list;
     /// - `RIFFDB_TEST_CONTROL_CREDENTIAL`: the replication credential;
     /// - `RIFFDB_TEST_CONTROL_CERTIFICATE`, `RIFFDB_TEST_CONTROL_KEY`: the
     ///   node's member leaf, valid for `node-<id>.example.com`;
@@ -2368,6 +2515,8 @@ pub(crate) mod fixture {
     /// - on the seed node only, `RIFFDB_TEST_CONTROL_SEED`: the database id
     ///   in 32 hex digits, and `RIFFDB_TEST_CONTROL_MEMBERS`: comma-separated
     ///   `id@endpoint[#hold]`, its own first; optionally
+    ///   `RIFFDB_TEST_CONTROL_LEARNERS`, comma-separated ids of those members
+    ///   it keeps as learners; optionally
     ///   `RIFFDB_TEST_CONTROL_POLICY`, the replicated policy (`local`, the
     ///   default, `quorum:<count>` or `quorum:<count>:auto`);
     /// - on any other node, `RIFFDB_TEST_CONTROL_INITIAL`: the `member add`
@@ -2386,8 +2535,17 @@ pub(crate) mod fixture {
             None => None,
         };
         let mut members = Vec::new();
+        let mut learners = BTreeSet::new();
         let mut seed = None;
         if let Some(database) = var("RIFFDB_TEST_CONTROL_SEED") {
+            for id in var("RIFFDB_TEST_CONTROL_LEARNERS")
+                .unwrap_or_default()
+                .split(',')
+                .filter(|id| !id.is_empty())
+                .take(16)
+            {
+                learners.insert(ControlNodeIdV1::new(id.parse().ok()?)?);
+            }
             for entry in var("RIFFDB_TEST_CONTROL_MEMBERS")?.split(',').take(16) {
                 members.push(record(entry)?);
             }
@@ -2427,6 +2585,7 @@ pub(crate) mod fixture {
             listen,
             own: member(me, &format!("https://{listen}"), hold),
             trust_root: PathBuf::from(var("RIFFDB_TEST_CONTROL_TRUST_ROOT")?),
+            revocation_list: var("RIFFDB_TEST_CONTROL_CRL").map(PathBuf::from),
             credential_file: PathBuf::from(var("RIFFDB_TEST_CONTROL_CREDENTIAL")?),
             certificate_chain: PathBuf::from(var("RIFFDB_TEST_CONTROL_CERTIFICATE")?),
             private_key: PathBuf::from(var("RIFFDB_TEST_CONTROL_KEY")?),
@@ -2441,7 +2600,11 @@ pub(crate) mod fixture {
                 snapshot_after_entries: 512,
                 entries_kept_after_snapshot: 64,
             },
-            driver: Some(Driver { members, observe }),
+            driver: Some(Driver {
+                members,
+                learners,
+                observe,
+            }),
             joins_from_file: false,
             join_refusal: None,
             first_bootstrap: match var("RIFFDB_TEST_CONTROL_FIRST_BOOTSTRAP") {
@@ -2810,6 +2973,7 @@ pub(crate) mod fixture {
             .members
             .iter()
             .map(|(id, _)| *id)
+            .filter(|id| !driver.learners.contains(id))
             .collect::<BTreeSet<_>>();
         let members = driver.members.iter().cloned().collect::<BTreeMap<_, _>>();
         let me = BTreeSet::from([plane.node_id()]);
@@ -3095,5 +3259,112 @@ mod tests {
             Arc::as_ptr(&clock).cast::<()>()
         );
         *slot() = saved;
+    }
+
+    /// NET-007 for the outbound and in-request side of the member CRL
+    /// (ADR-0393 decisions 9 and 10): a rewritten CRL is used by the next
+    /// snapshot, so new connections and in-request leaf checks refuse the
+    /// leaf it revokes; a CRL that cannot be read is rejected and the last
+    /// snapshot kept, as is a member CA that no longer verifies this node's
+    /// own leaf.
+    // req: CPC-025
+    #[test]
+    fn the_member_tls_snapshot_reloads_a_changed_crl_and_keeps_the_last_on_failure() {
+        use riffdb_config::{
+            IssuedTlsIdentityPem, SystemRandom, TlsServerIdentity, issue_member_ca,
+            issue_member_leaf, issue_member_test_crl,
+        };
+        use rustls_pki_types::CertificateDer;
+        use rustls_pki_types::pem::PemObject as _;
+        use std::sync::Arc;
+        let rng = SystemRandom::new();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let dir = tempfile::tempdir().unwrap();
+        // Replaced as an operator would: written beside it, then renamed.
+        let write = |name: &str, contents: &str, private: bool| {
+            let path = dir.path().join(name);
+            let staged = dir.path().join(format!("{name}.new"));
+            riffdb_config::write_protected_pem_file(&staged, contents, private).unwrap();
+            std::fs::rename(&staged, &path).unwrap();
+            path
+        };
+        let ca = issue_member_ca(&rng, now - 60, now + 365 * 86_400).unwrap();
+        let leaf = |name: &str| {
+            issue_member_leaf(
+                &rng,
+                &ca,
+                &TlsServerIdentity::parse(name).unwrap(),
+                now - 60,
+                now + 3_600,
+            )
+            .unwrap()
+        };
+        let own = leaf("node-2.example.com");
+        let peer = leaf("node-1.example.com");
+        let peer_leaf = CertificateDer::from_pem_slice(peer.certificate_pem().as_bytes()).unwrap();
+        let crl = |number, revoked: &[&IssuedTlsIdentityPem]| {
+            issue_member_test_crl(&rng, &ca, revoked, number, now - 60, now + 3_600).unwrap()
+        };
+        let settings: &'static super::ControlPlaneSettings =
+            Box::leak(Box::new(super::ControlPlaneSettings {
+                node_entropy: None,
+                cluster_id: None,
+                seed: None,
+                initial: None,
+                trust_root: write("member-ca.pem", ca.certificate_pem(), false),
+                revocation_list: Some(write("member.crl", &crl(1, &[]), false)),
+                listen: "127.0.0.1:7444".parse().unwrap(),
+                own: riffdb_storage_api::control_store::ControlMemberV1 {
+                    endpoint: "https://node-2.example.com:7444".to_owned(),
+                    tls_identity: "node-2.example.com".to_owned(),
+                    registration_hold: None,
+                },
+                credential_file: dir.path().join("credential"),
+                certificate_chain: write("member.pem", own.certificate_pem(), false),
+                private_key: write("member.key", own.private_key_pem(), true),
+                database: "default".to_owned(),
+                config: riffdb_replication::ControlPlaneConfig::default(),
+                #[cfg(feature = "test-fixtures")]
+                driver: None,
+                joins_from_file: false,
+                join_refusal: None,
+                first_bootstrap: None,
+            }));
+        let source = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(super::MemberTlsSource::load(settings))
+            .unwrap();
+        let reload = || {
+            let mut state = source.state.lock().unwrap();
+            source.reload(&mut state);
+        };
+        let first = source.current();
+        assert!(first.client_leaf_valid_now(&peer_leaf));
+        reload();
+        assert!(
+            Arc::ptr_eq(&first, &source.current()),
+            "unchanged files keep the snapshot"
+        );
+
+        write("member.crl", &crl(2, &[&peer]), false);
+        reload();
+        let revoking = source.current();
+        assert!(!Arc::ptr_eq(&first, &revoking));
+        assert!(!revoking.client_leaf_valid_now(&peer_leaf));
+
+        write("member.crl", "not a revocation list\n", false);
+        reload();
+        assert!(Arc::ptr_eq(&revoking, &source.current()));
+
+        // A member CA bundle that does not verify this node's own leaf.
+        write("member.crl", &crl(3, &[]), false);
+        let other = issue_member_ca(&rng, now - 60, now + 86_400).unwrap();
+        write("member-ca.pem", other.certificate_pem(), false);
+        reload();
+        assert!(Arc::ptr_eq(&revoking, &source.current()));
     }
 }

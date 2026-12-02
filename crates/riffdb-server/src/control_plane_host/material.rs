@@ -160,9 +160,61 @@ pub(super) fn check_own_leaf(
     Ok(())
 }
 
-/// Every decision 1 and 2 check over the files as they are on disk now.
+/// Decision 10's optional member CRL: every list in it parses, names a member
+/// CA certificate as its issuer, and, where it is authoritative for the
+/// node's own leaf, carries a valid signature and does not revoke it. Only
+/// the leaf is checked, and an unknown status or an expired list is
+/// accepted, as the handshakes check it.
+pub(super) fn check_revocation(
+    roots: &RootCertStore,
+    chain: &[CertificateDer<'_>],
+    member_crl: &Path,
+) -> Result<(), Refusal> {
+    let (lists, _) = crate::daemon::load_revocation_lists(member_crl)
+        .map_err(|_| Refusal::MemberCrlUnreadable)?;
+    let lists = lists
+        .iter()
+        .map(|list| webpki::OwnedCertRevocationList::from_der(list.as_ref()).map(Into::into))
+        .collect::<Result<Vec<webpki::CertRevocationList<'_>>, _>>()
+        .map_err(|_| Refusal::MemberCrlUnreadable)?;
+    if !lists.iter().all(|list| {
+        roots
+            .roots
+            .iter()
+            .any(|anchor| anchor.subject.as_ref() == list.issuer())
+    }) {
+        return Err(Refusal::MemberCrlUnreadable);
+    }
+    let (leaf, intermediates) = chain
+        .split_first()
+        .ok_or(Refusal::MemberCertificateUnreadable)?;
+    let leaf =
+        webpki::EndEntityCert::try_from(leaf).map_err(|_| Refusal::MemberLeafNotUnderMemberCa)?;
+    let references = lists.iter().collect::<Vec<_>>();
+    let options = webpki::RevocationOptionsBuilder::new(&references)
+        .map_err(|_| Refusal::MemberCrlUnreadable)?
+        .with_depth(webpki::RevocationCheckDepth::EndEntity)
+        .with_status_policy(webpki::UnknownStatusPolicy::Allow)
+        .build();
+    match leaf.verify_for_usage(
+        algorithms(),
+        &roots.roots,
+        intermediates,
+        UnixTime::now(),
+        webpki::KeyUsage::client_auth(),
+        Some(options),
+        None,
+    ) {
+        Ok(_) => Ok(()),
+        Err(webpki::Error::CertRevoked) => Err(Refusal::MemberLeafRevoked),
+        Err(_) => Err(Refusal::MemberCrlUnreadable),
+    }
+}
+
+/// Every decision 1, 2 and 10 check over the files as they are on disk now.
 pub(super) fn check(
     member_ca: &Path,
+    member_crl: Option<&Path>,
     certificate_chain: &Path,
     private_key: &Path,
     tls_identity: &str,
@@ -209,5 +261,96 @@ pub(super) fn check(
     let key = read(private_key, true).ok_or(Refusal::MemberCertificateUnreadable)?;
     rustls_pki_types::PrivateKeyDer::from_pem_slice(&key)
         .map_err(|_| Refusal::MemberCertificateUnreadable)?;
-    check_own_leaf(&roots, &chain, tls_identity)
+    check_own_leaf(&roots, &chain, tls_identity)?;
+    match member_crl {
+        Some(member_crl) => check_revocation(&roots, &chain, member_crl),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use riffdb_config::{
+        SystemRandom, TlsServerIdentity, issue_member_ca, issue_member_leaf, issue_member_test_crl,
+    };
+
+    use super::{ApplicationTls, Refusal, check};
+
+    /// Decision 10 at start: a member CRL that cannot be read or parsed, or
+    /// that no member CA issued, refuses start, and so does one that revokes
+    /// the node's own leaf; a list revoking another leaf, or none, starts.
+    // req: CPC-025
+    #[test]
+    fn a_member_crl_is_validated_at_start() {
+        let rng = SystemRandom::new();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, contents: &str, private: bool| {
+            let path = dir.path().join(name);
+            riffdb_config::write_protected_pem_file(&path, contents, private).unwrap();
+            path
+        };
+        let ca = issue_member_ca(&rng, now - 60, now + 365 * 86_400).unwrap();
+        let other_ca = issue_member_ca(&rng, now - 60, now + 365 * 86_400).unwrap();
+        let identity = TlsServerIdentity::parse("node-1.example.com").unwrap();
+        let own = issue_member_leaf(&rng, &ca, &identity, now - 60, now + 3_600).unwrap();
+        let peer = issue_member_leaf(
+            &rng,
+            &ca,
+            &TlsServerIdentity::parse("node-2.example.com").unwrap(),
+            now - 60,
+            now + 3_600,
+        )
+        .unwrap();
+        let member_ca = write("member-ca.pem", ca.certificate_pem(), false);
+        let chain = write("member.pem", own.certificate_pem(), false);
+        let key = write("member.key", own.private_key_pem(), true);
+        let with = |name: &str, crl: Option<&str>| {
+            let crl = crl.map(|contents| write(name, contents, false));
+            check(
+                &member_ca,
+                crl.as_deref(),
+                &chain,
+                &key,
+                "node-1.example.com",
+                &ApplicationTls::default(),
+            )
+        };
+        let crl = |issuer, revoked: &[_]| {
+            issue_member_test_crl(&rng, issuer, revoked, 1, now - 60, now + 3_600).unwrap()
+        };
+        assert_eq!(with("none.crl", None), Ok(()));
+        assert_eq!(with("empty.crl", Some(&crl(&ca, &[]))), Ok(()));
+        assert_eq!(with("peer.crl", Some(&crl(&ca, &[&peer]))), Ok(()));
+        assert_eq!(
+            with("own.crl", Some(&crl(&ca, &[&own]))),
+            Err(Refusal::MemberLeafRevoked)
+        );
+        assert_eq!(
+            with("foreign.crl", Some(&crl(&other_ca, &[]))),
+            Err(Refusal::MemberCrlUnreadable),
+            "a list no member CA issued"
+        );
+        assert_eq!(
+            with(
+                "garbage.crl",
+                Some("-----BEGIN X509 CRL-----\nAAAA\n-----END X509 CRL-----\n")
+            ),
+            Err(Refusal::MemberCrlUnreadable)
+        );
+        assert_eq!(
+            check(
+                &member_ca,
+                Some(&dir.path().join("missing.crl")),
+                &chain,
+                &key,
+                "node-1.example.com",
+                &ApplicationTls::default(),
+            ),
+            Err(Refusal::MemberCrlUnreadable)
+        );
+    }
 }
