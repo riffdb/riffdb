@@ -1600,6 +1600,112 @@ async fn a_release_after_lease_expiry_is_outcome_unknown() {
     voters.stop(1);
 }
 
+/// ADR-0387 decision 5 and ADR-0070: a primary whose control-plane admission
+/// is closed cannot audit, so it admits no audited request. The seed's lease
+/// is held until it ends; it refuses writes retryably, and a restarted voter
+/// opens member streams to it for longer than eight backoff intervals (until
+/// the voter reports the refusals it keeps meeting, `RDB-LOG-0309`), each
+/// refused `UNAVAILABLE` before its `StreamChangelog` audit. The seed keeps
+/// serving: once renewal resumes it releases a write. Before the fix each
+/// stream open reached the writer, whose closed admission refused its audit
+/// as transient storage unavailability; eight in a row stopped the seed's
+/// runtime for good (`RDB-LOG-0005`, `AuditUnavailable`), so any lapse of
+/// admission long enough for its members to retry, as on a restart or a
+/// partition, cost the cluster its primary.
+// req: CPC-005
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_primary_without_admission_refuses_audited_requests_and_keeps_serving() {
+    use riffdb_ticketdesk::*;
+    let deadline = Instant::now() + 4 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare_with(65, false).await;
+    let lease = voters.fixture.root().join("lease.hold");
+    let lease_hold = lease.to_str().unwrap().to_owned();
+    voters
+        .form_with(
+            &[("RIFFDB_TEST_LEASE_HOLD", lease_hold.as_str())],
+            &[],
+            deadline,
+        )
+        .await;
+    std::fs::write(&lease, b"").unwrap();
+    expect_line(
+        voters.node(1),
+        &format!("{OBSERVED}\tlease-expired"),
+        deadline,
+    );
+    let mut client = TicketDeskClient::new(
+        voters.fixture.application_client_for(name(1)).await,
+        voters.application.clone(),
+        riffdb_client_rust::AttemptBudget::new(1).unwrap(),
+    );
+    for attempt in 0..3_u8 {
+        let refused = client
+            .create_organization(CreateOrganizationInput {
+                name: format!("refused {attempt}"),
+                organization_id: riffdb_app_baseline_core::format_uuid([0x80 + attempt; 16]),
+                idempotency_key: format!("refused-without-admission-{attempt}"),
+            })
+            .await;
+        assert!(
+            matches!(
+                &refused,
+                Err(riffdb_client_rust::ApplicationClientError::Client(client))
+                    if client.public_error().map(|public| public.kind())
+                        == Some(riffdb_errors::PublicErrorKind::StorageUnavailable)
+                        || client.application_error().map(|error| error.code())
+                            == Some(riffdb_errors::ApplicationErrorCode::StorageUnavailable)
+            ),
+            "write {attempt} without admission is refused retryably: {refused:?}"
+        );
+    }
+    // A restarted voter retries its member stream against the seed until it
+    // reports the refusals it keeps meeting: more than eight opens.
+    voters.kill(2);
+    voters.start_logged(2, &[]);
+    let refusing = loop {
+        let records = voters.records(2, "RDB-LOG-0309");
+        if let Some(record) = records.first() {
+            break record.clone();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the voter never reported refusals"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert!(
+        refusing["attributes"]["refusing_for_ms"].as_u64().unwrap() >= 15_000,
+        "refused for longer than eight backoff intervals: {refusing}"
+    );
+    // Renewal resumes; the seed admits and releases a write.
+    std::fs::remove_file(&lease).unwrap();
+    let mut client = TicketDeskClient::new(
+        voters.fixture.application_client_for(name(1)).await,
+        voters.application.clone(),
+        riffdb_client_rust::AttemptBudget::new(2).unwrap(),
+    );
+    let input = CreateOrganizationInput {
+        name: "admitted again".into(),
+        organization_id: riffdb_app_baseline_core::format_uuid([0x7f; 16]),
+        idempotency_key: "admitted-again".into(),
+    };
+    let admitted = (Instant::now() + Duration::from_secs(60)).min(deadline);
+    let released = loop {
+        match client.create_organization(input.clone()).await {
+            Ok(result) => break result,
+            Err(error) => assert!(
+                Instant::now() < admitted,
+                "the seed never admitted a write again: {error:?}"
+            ),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert!(!released.replayed);
+    voters.stop(3);
+    voters.stop(2);
+    voters.stop(1);
+}
+
 /// Every line `process` has already printed, read without waiting longer
 /// than one short slice per line.
 fn printed(process: &ChildProcessController) -> Vec<String> {

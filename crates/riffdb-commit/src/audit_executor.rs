@@ -713,6 +713,8 @@ pub struct AdministrationAuditExecutor {
     submission_gate: Arc<SubmissionGate>,
     /// Counts accepted Single and FusedPair submissions (each counts as one message).
     accepted_submissions: Arc<AtomicU64>,
+    /// The writer's bound control admission, read by [`Self::admits_audits`].
+    control: Arc<OnceLock<Arc<crate::ControlAdmission>>>,
 }
 
 impl AdministrationAuditExecutor {
@@ -774,6 +776,19 @@ impl AdministrationAuditExecutor {
     #[must_use]
     pub fn storage_capacity_fence(&self) -> Option<riffdb_storage_api::StorageCapacityRefusal> {
         lifecycle_capacity_fence(&self.lifecycle)
+    }
+
+    /// Whether the writer would admit an audit now: `true` unless a bound
+    /// control admission (ADR-0387 decision 5) is closed, in which case the
+    /// writer refuses every audit before storage access. The answer is the
+    /// writer's own check at this instant, atomic loads and one clock
+    /// reading; it can close again before a submission, which the writer
+    /// still refuses.
+    #[must_use]
+    pub fn admits_audits(&self) -> bool {
+        self.control
+            .get()
+            .is_none_or(|control| control.admit().is_ok())
     }
 
     /// Number of accepted administration-audit submissions (Single or FusedPair).
@@ -2545,6 +2560,7 @@ impl RunningCommandCoordinator {
                 lifecycle: Arc::clone(&lifecycle),
                 submission_gate: Arc::clone(&submission_gate),
                 accepted_submissions,
+                control: Arc::clone(&control),
             },
             command_executor: CommandExecutor {
                 sender: sender.clone(),

@@ -292,6 +292,10 @@ fn a_bound_control_admission_refuses_every_mutation_while_closed() {
         TestClock::fixed(fixed_timestamp()),
     )
     .unwrap();
+    assert!(
+        running.administration_audit_executor().admits_audits(),
+        "with no admission bound, audits are admitted"
+    );
     let cell = Arc::new(AdmissionAuthorityCell::closed());
     let writer = cell.try_claim_writer().unwrap();
     let vote = Arc::new(ControlVoteCell::new());
@@ -319,6 +323,9 @@ fn a_bound_control_admission_refuses_every_mutation_while_closed() {
     // Closed: refused before storage, nothing written, and retryable. A
     // denied request's only durable record is such an audit, so a closed node
     // writes nothing for a denial and answers it as unavailable.
+    // The handle answers what the writer would: a caller refuses an audited
+    // request before its audit while this is false.
+    assert!(!audit.admits_audits());
     let refused = append(0xc1).unwrap_err();
     assert!(refused.is_transient_storage_unavailable(), "{refused:?}");
     assert_eq!(probe.calls.load(Ordering::Acquire), 0);
@@ -346,10 +353,12 @@ fn a_bound_control_admission_refuses_every_mutation_while_closed() {
     // Open at the store's epoch: admitted.
     vote.publish(epoch(4));
     writer.open(epoch(4), AuthorityInstant::UNBOUNDED);
+    assert!(audit.admits_audits());
     append(0xc2).unwrap();
     assert_eq!(probe.calls.load(Ordering::Acquire), 1);
     // The vote moves on: closed again.
     vote.publish(epoch(5));
+    assert!(!audit.admits_audits());
     assert!(append(0xc3).unwrap_err().is_transient_storage_unavailable());
     assert_eq!(probe.calls.load(Ordering::Acquire), 1);
     running.shutdown().unwrap();

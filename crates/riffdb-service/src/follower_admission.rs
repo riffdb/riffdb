@@ -9,6 +9,28 @@ impl ServiceExecutors {
         }
         Ok(())
     }
+
+    /// A node that cannot audit admits no audited operation: while the
+    /// writer's control admission is closed (ADR-0387 decision 5), the writer
+    /// refuses every audit, so an operation that appends one is refused here,
+    /// retryably as storage unavailable, before its audit begins. Its refusal
+    /// is no audit failure and never counts toward readiness (ADR-0070); an
+    /// audit refused because admission closed after this check still does.
+    pub(super) fn admit_audited(&self, operation: ServiceOperationV1) -> ServiceResult<()> {
+        let Ok(writer) = self.writer() else {
+            return Ok(());
+        };
+        if audits_on_primary(operation) && !writer.audit.admits_audits() {
+            return Err(PublicError::storage_unavailable().into());
+        }
+        Ok(())
+    }
+}
+
+/// Whether `operation` appends a service audit on a primary: every operation
+/// a follower refuses, and statistics, which a primary audits.
+fn audits_on_primary(operation: ServiceOperationV1) -> bool {
+    requires_primary(operation) || operation == ServiceOperationV1::GetStatistics
 }
 
 impl RiffDbServiceInner {
@@ -18,6 +40,18 @@ impl RiffDbServiceInner {
         ingress: riffdb_types::ServiceIngressKindV1,
     ) -> ServiceResult<()> {
         self.executors.admit_operation(operation)?;
+        if let Err(failure) = self.executors.admit_audited(operation) {
+            let result: ServiceResult<()> = Err(failure);
+            self.providers
+                .telemetry
+                .record(ServiceTelemetryEvent::OperationTerminal {
+                    operation,
+                    ingress,
+                    terminal: super::service_terminal_class(&result),
+                    elapsed: std::time::Duration::ZERO,
+                });
+            return result;
+        }
         if !operation_is_exempt_from_resource_limits(operation)
             && let Some(resource_admission) = &self.providers.resource_admission
             && let Err(error) = resource_admission.admit_operation(operation)
