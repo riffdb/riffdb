@@ -493,22 +493,32 @@ impl HoldPersistence {
 /// admission, so none is offered while a proposal is open, whatever the
 /// acknowledgement mode (`ADR-0380` decisions 5 and 8). Under Hardened the
 /// lazy worker persists it (Amendment 1 decision 3).
-fn request_hold_advance(
+///
+/// An offer reads the persisted hold from a checkpoint root when its slot
+/// does not yet know it, so it runs as a bounded read under the stream's
+/// `permit`, off the async worker.
+async fn request_hold_advance(
     jobs: &Arc<BootstrapSourceJobs>,
     hold: HoldId,
     lineage: ChangelogLineageV3,
     point: ChangelogHistoryPointV3,
     publications: &ReplicationPublishedSnapshots,
     hold_rows: &Arc<crate::cutover_quorum::HoldRowGate>,
+    permit: &Arc<OwnedSemaphorePermit>,
 ) {
     if let Some(offers) = jobs.hold_advance_offers() {
+        let offers = offers.clone();
+        let hold_rows = Arc::clone(hold_rows);
         // A failed offer only leaves the hold behind; the next
         // acknowledgement offers again.
-        let _ = offers.offer(hold, lineage, point, || {
-            hold_rows
-                .admit_acknowledgement()
-                .map(|admission| Some(Box::new(admission) as Box<dyn Send + Sync>))
-        });
+        let _ = bounded_read(Arc::clone(permit), move || {
+            offers.offer(hold, lineage, point, || {
+                hold_rows
+                    .admit_acknowledgement()
+                    .map(|admission| Some(Box::new(admission) as Box<dyn Send + Sync>))
+            })
+        })
+        .await;
         return;
     }
     jobs.hold_persistence().request(
@@ -1172,7 +1182,16 @@ impl riffdb_service::ReplicationAcknowledgementSink for PublishedAcknowledgement
                     {
                         jobs.notify_counted_acknowledgement();
                     }
-                    request_hold_advance(&jobs, hold, lineage, point, &publications, &hold_rows);
+                    request_hold_advance(
+                        &jobs,
+                        hold,
+                        lineage,
+                        point,
+                        &publications,
+                        &hold_rows,
+                        &permit,
+                    )
+                    .await;
                 }
                 // A registration this acknowledgement attaches: attaching is
                 // a registration write, applied as before; then it counts.
