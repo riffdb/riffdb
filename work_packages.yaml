@@ -43878,7 +43878,7 @@ work_packages:
   - docs/backup-restore.md
   - release/RELEASE_NOTES.md
   deliverables:
-  - "ADR-0417 decisions 1 to 4: start_async_checkpoint never rotates; every checkpoint cuts the published suffix in place, recording the batch's end position, frontier and hash and keeping the lane, generation and physical byte count; the scheduled and on-demand triggers only start it; the journal rotates only at the fullness threshold (capacity less one maximum padded frame) or on a required reanchor, and a frame that would cross capacity waits off the lease and lands whole in the new extent."
+  - "ADR-0417 decisions 1 to 4: start_async_checkpoint never rotates; every checkpoint cuts the published suffix in place, recording the batch's end position, frontier and hash and keeping the lane, generation and physical byte count; the scheduled and on-demand triggers only start it; the journal rotates only at the fullness threshold (capacity less one maximum padded frame and, by Amendment 1, the padded sealed footer for the extent's frame count plus one) or on a required reanchor, and a frame that would cross capacity waits off the lease and lands whole in the new extent."
   - "ADR-0417 decisions 5 to 7: the worker commits the unchanged materialization with immediate durability, reads back and checks the batch's last frame, writes the anchored header to the inactive slot and syncs it before publishing completion; installation starts no sealer; one header writer at a time; a checkpoint on a store without V3 recovery roots fences."
   - "ADR-0317 Amendment 1 as amended: progress is extent fullness; preparation starts at p >= 1/4 at open, after recovery and at each frame admission, never at install, and is paced in ADR-0280's synced 2 MiB chunks to be ready at p = 7/8; a fullness or reanchor rotation that finds no spare marks the preparation urgent and joins it, or fills unpaced, before it takes the runtime."
   - "ADR-0317 Amendment 2 items 3 to 5 as amended: a failed preparation refuses one admission with LimitExceeded or Unavailable, never CommitStatusUnknown, with no fence before the first rename; progress stored after each frame append; the census counts rotations by trigger (fullness, reanchor), rotations that completed a spare, and in-place checkpoints by trigger (scheduled, on-demand), reported beside the writer census."
@@ -43941,7 +43941,36 @@ work_packages:
       deploy 884 to 889 ms on both; lifecycle (open, bootstrap, first deploy, 2,000 writes at 1
       client, clean close) 4,019 to 4,094 ms against 4,039 to 4,142 over five repetitions, and
       18,130 to 18,355 against 19,440 to 19,594 ms in the 32-client runs; 1-client writer busy
-      347 to 363 against 363 to 371 us/doc, 0 waits on both.
+      347 to 363 against 363 to 371 us/doc, 0 waits on both. Review fixes (range d9be73756..HEAD,
+      after the plan scope edits d9be73756 and 9a1741d11). ADR-0417 Amendment 1 - on the old
+      rule a_full_extent_of_small_frames_then_a_maximum_frame_seals_and_reads_back sealed a
+      41,963,520-byte extent past the 41,951,232-byte file and
+      a_seal_past_the_extent_file_refuses_and_never_renames sealed and renamed; the daemon test
+      small_commands_then_a_large_one_fill_seal_retire_and_back_up put a 4,182,016-byte frame
+      into an extent already holding 4,186,112 bytes in 966 frames, which could not then seal;
+      all GREEN (the daemon test 4 of 4). OBL-0417-2 - a torn-header kill point
+      (abort_torn_header) joins the crash test, RED as "no in-place checkpoint reached the kill
+      point" before it existed, and each reopen shows recovery creates no commit, event or
+      outcome by the commit tail and archive counts. OBL-0417-3 - the fullness test runs with
+      retention requests, checks every sealed extent is its whole frames plus footer, and the
+      follower test checks the primary seals nothing while a follower streams. OBL-0417-1 -
+      the rebuilt sustained test (16 clients paced to 2,000 ordered writes per second, one
+      allocation per 320 of them, 224 drain turns) found two defects. A debug daemon aborted
+      with "thread 'riffdb-local-outbox' has overflowed its stack" at the 384 KiB production
+      stack; the core's backtrace is decision 9's in-lease drain (claim_outbox_group to
+      begin_attributed_write to suffix materialization to redb Table::insert), 361 KiB deep at
+      the overflow, 173 KiB of it in redb's B-tree insert - not a rotation. A release build
+      completed the same load with every worker stack at 128 KiB, so release keeps 384 KiB with
+      at least three times its measured peak and debug builds take 1 MiB. Its new sealed-file
+      check then failed "sealed extent ...00000000000000000001 rotated before it was full -
+      24055808 bytes in 1167 frames of 41943040" - an in-lease drain rebuilt the frame count
+      from the byte bound (an_in_lease_drain_keeps_the_extent_frame_count RED 17 against 5);
+      both GREEN. GREEN run, debug - 71,680 ordered writes at 381 per second beside 224
+      allocations, 220 in-place on-demand checkpoints, 7 fullness rotations, 7 sealed extents
+      all full, 0 reanchor rotations, 0 spare waits, 0 fill refusals, preparation from 250,000
+      ppm, every event delivered once and replayed after reopen. Release run at the 384 KiB stack -
+      71,680 ordered writes at 1,170 per second, 204 in-place on-demand checkpoints, 7 fullness
+      rotations and 7 sealed extents all full, the same zeros, no overflow.
     decisions_taken:
     - The test-fixtures checkpoint request still rotates whatever the fullness, so seal and
       retention fixtures keep exercising rotation; it travels in a FixtureRotation value whose
@@ -43959,9 +43988,22 @@ work_packages:
     - The consumer variant of the sustained delivery test stays storage-level
       (sustained_consumer_delivery_never_rotates_the_journal) - consumer acknowledgement takes
       the outbox's attributed-write admission, and ADR-0418 (WP-1012) deletes the drain.
-    - The riffdb-service widening (e48ddc3cd) went unused - the readiness failure was the held
-      lease in riffdb-commit. The driver's other early returns were checked; each already
-      drops its attempt or holds no lease.
+    - The riffdb-service widening (02aab89cb) went unused - the readiness failure was the held
+      lease in riffdb-commit - and the plan scope edit d9be73756 removes it. The driver's other
+      early returns were checked; each already drops its attempt or holds no lease.
+    - Maintainer rulings 2026-12-02. Debug builds give every production worker thread a 1 MiB
+      stack from riffdb-storage-redb's one shared constant, re-exported by the server and taken
+      by the retention lane in place of its literal; release stays at 384 KiB, its peak measured
+      under 128 KiB on the sustained outbox load. ADR-0417's "never rotates" reads as delivery
+      never rotates - the sustained test allows the fullness rotations the ordered-write volume
+      causes, counts them, and proves each sealed extent full from its file. The
+      identical-contents test compares history receipts for the frames both stores
+      checkpointed; receipts written after a rotation carry the new extent's source epoch by
+      design.
+    - The C3D perf gate is not re-run. Amendment 1 lowers the Standard threshold by at most
+      about 4.5 percent (about 304 to 290 MiB), and the in-lease drain fix only stops early
+      rotations; the gate's outbox variant rotated 0 times and the base variant once, so
+      neither its rotation counts nor its rates depend on the threshold at that load.
     - sealed_full_reader_refuses_footer_tail_beyond_index_limit now sizes its oversized footer
       from the reader's bound, MAX_SEALED_FOOTER_ENTRIES (77,824), not one checkpoint's suffix.
     - The sealing and recovery-admission tests moved out of journal.rs into
@@ -43978,9 +44020,12 @@ work_packages:
       against 7.5 to 7.7 ms with none - each delivery's admission still materializes the
       suffix in place before it proceeds; that is 25 times better than a668647b5's 932 ms, and
       ADR-0418 (WP-1012) removes the drain and gates p99 against no outbox. The sustained
-      outbox boundary test runs 8 rounds with at least 4 on-demand checkpoints, not the 200
-      drain turns at 2,000/s ADR-0417's Checks describe; the perf gate covers the sustained
-      rate (84 in-place checkpoints per run). Retention keep-up under saturating writes stays
+      outbox boundary test paces 2,000 ordered writes per second but asserts only 100 per
+      second, logging the rate reached (381 debug, 1,170 to 1,474 release on this workstation);
+      the C3D perf gate proves 2,000. The in-lease drain's stack depth follows redb's B-tree
+      depth, not the 256-transition bound; debug builds need the 1 MiB stack, and WP-1012
+      removes the drain for outbox and consumer transitions, leaving it for retention source
+      reclamation and follower checkpoint requests. Retention keep-up under saturating writes stays
       low (watermark about 1,000 sequences behind a 63,000-sequence head in the RED-period run),
       so a full extent retires only once writes slow. The test-fixtures scheduled-trigger hook
       reads the environment once per process.
