@@ -7053,6 +7053,7 @@ pub enum ReplicationRefusal {
     NotMember = 11,
     NotDesignee = 12,
     BootstrapNotPermitted = 13,
+    BehindForkAnchor = 14,
 }
 impl ReplicationRefusal {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -7075,6 +7076,7 @@ impl ReplicationRefusal {
             Self::NotMember => "REPLICATION_REFUSAL_NOT_MEMBER",
             Self::NotDesignee => "REPLICATION_REFUSAL_NOT_DESIGNEE",
             Self::BootstrapNotPermitted => "REPLICATION_REFUSAL_BOOTSTRAP_NOT_PERMITTED",
+            Self::BehindForkAnchor => "REPLICATION_REFUSAL_BEHIND_FORK_ANCHOR",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -7096,6 +7098,7 @@ impl ReplicationRefusal {
             "REPLICATION_REFUSAL_BOOTSTRAP_NOT_PERMITTED" => {
                 Some(Self::BootstrapNotPermitted)
             }
+            "REPLICATION_REFUSAL_BEHIND_FORK_ANCHOR" => Some(Self::BehindForkAnchor),
             _ => None,
         }
     }

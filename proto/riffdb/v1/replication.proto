@@ -159,6 +159,13 @@ enum ReplicationRefusal {
   // history's anchor. Such a member is never bootstrapped again; it does not
   // retry, and is removed and added again.
   REPLICATION_REFUSAL_BOOTSTRAP_NOT_PERMITTED = 13;
+  // Under a control plane (ADR-0410 Amendment 5 decision 2): a ready `Fork`
+  // designee's answer to a tail or follower open of the predecessor lineage
+  // its minting inheritance fact names, at a point below that fact's
+  // predecessor tail. The member is a prefix of the designee's history; it
+  // does not retry the open, and rebuilds from the designee. It names no
+  // node, hold or position, and writes nothing.
+  REPLICATION_REFUSAL_BEHIND_FORK_ANCHOR = 14;
 }
 
 // Non-durable source progress in the frame's immutable publication pin.
