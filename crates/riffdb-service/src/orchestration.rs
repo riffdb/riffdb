@@ -2108,6 +2108,8 @@ impl RiffDbServiceInner {
         input: ServiceAuditInput,
         written_ahead: bool,
     ) -> Result<(), AuditAppendFailure> {
+        #[cfg(feature = "test-fixtures")]
+        audit_park::park(self.providers.deadline_scheduler.as_ref()).await;
         let Some(_ticket) = self
             .route_proposal_audit(control, &input, written_ahead)
             .await?
@@ -2187,6 +2189,8 @@ impl RiffDbServiceInner {
         started: ServiceAuditInput,
         terminal: ServiceAuditInput,
     ) -> Result<(), AuditAppendFailure> {
+        #[cfg(feature = "test-fixtures")]
+        audit_park::park(self.providers.deadline_scheduler.as_ref()).await;
         let permit = wait_with_control(
             control,
             self.providers.deadline_scheduler.as_ref(),
@@ -2227,6 +2231,14 @@ impl RiffDbServiceInner {
             Err(error) if let Some(reason) = error.storage_capacity_refusal() => {
                 Err(AuditAppendFailure {
                     cause: AuditFailureCause::StorageCapacity(reason),
+                })
+            }
+            // ADR-0387 Amendment 1 item 4: the writer refused the audit
+            // because control admission closed after the service admitted
+            // the request. Retryable, and never an audit failure.
+            Err(AdministrationAuditExecutionError::ControlAdmissionClosed) => {
+                Err(AuditAppendFailure {
+                    cause: AuditFailureCause::AdmissionClosed,
                 })
             }
             Err(error) if error.is_transient_storage_unavailable() => {
@@ -2447,6 +2459,11 @@ impl RiffDbServiceInner {
         operation: ServiceOperationV1,
         cause: AuditFailureCause,
     ) {
+        // A closed admission is no audit failure and records no
+        // `AuditUnavailable` event (ADR-0387 Amendment 1 item 4).
+        if cause == AuditFailureCause::AdmissionClosed {
+            return;
+        }
         self.providers
             .telemetry
             .record(crate::ServiceTelemetryEvent::AuditUnavailable { operation });
@@ -2466,7 +2483,8 @@ impl RiffDbServiceInner {
             AuditFailureCause::RequestConflict
             | AuditFailureCause::MatchingStart
             | AuditFailureCause::ProposalRefused
-            | AuditFailureCause::StorageCapacity(_) => {}
+            | AuditFailureCause::StorageCapacity(_)
+            | AuditFailureCause::AdmissionClosed => {}
         }
     }
 }
@@ -2546,6 +2564,38 @@ pub(crate) enum AuditFailureCause {
     /// gets the typed capacity refusal and readiness never stops (`ADR-0420`
     /// decision 8).
     StorageCapacity(crate::StorageCapacityRefusal),
+    /// The writer refused the audit because its control admission closed
+    /// after the request was admitted: retryable, never counted toward or
+    /// resetting the consecutive count, and no `AuditUnavailable` event
+    /// (`ADR-0387` Amendment 1 item 4).
+    AdmissionClosed,
+}
+
+/// A test's park of audited requests (ADR-0387 Amendment 1 item 9): while
+/// the file named by `RIFFDB_TEST_AUDIT_PARK` exists, each audit append
+/// waits before it starts, after the request passed the service's admission
+/// check, and prints `riffdb-service-fixture-v1\taudit-parked` once as it
+/// parks. It gives up after two minutes.
+#[cfg(feature = "test-fixtures")]
+mod audit_park {
+    pub(super) async fn park(scheduler: &dyn crate::RequestDeadlineScheduler) {
+        let held = || {
+            std::env::var_os("RIFFDB_TEST_AUDIT_PARK")
+                .is_some_and(|path| std::path::Path::new(&path).exists())
+        };
+        if !held() {
+            return;
+        }
+        println!("riffdb-service-fixture-v1\taudit-parked");
+        for _ in 0..12_000 {
+            if !held() {
+                break;
+            }
+            let _ = scheduler
+                .wait_until(std::time::Instant::now() + std::time::Duration::from_millis(10))
+                .await;
+        }
+    }
 }
 
 /// Consecutive request-scoped audit failures before permanent readiness stop.

@@ -10,25 +10,40 @@ impl ServiceExecutors {
         Ok(())
     }
 
-    /// A node that cannot audit admits no audited operation: while the
-    /// writer's control admission is closed (ADR-0387 decision 5), the writer
-    /// refuses every audit, so an operation that appends one is refused here,
-    /// retryably as storage unavailable, before its audit begins. Its refusal
-    /// is no audit failure and never counts toward readiness (ADR-0070); an
-    /// audit refused because admission closed after this check still does.
+    /// A node that cannot audit admits no audited operation (ADR-0387
+    /// Amendment 1): while the writer's control admission is closed
+    /// (decision 5), the writer refuses every audit, so an operation that
+    /// appends one is refused here, retryably as storage unavailable, before
+    /// its future, authorization or audit begins. The refusal runs no audit,
+    /// so it neither counts toward nor resets ADR-0070's consecutive count;
+    /// an audit refused because admission closed after this check is
+    /// classified `AdmissionClosed` and never counts either.
     pub(super) fn admit_audited(&self, operation: ServiceOperationV1) -> ServiceResult<()> {
         let Ok(writer) = self.writer() else {
             return Ok(());
         };
-        if audits_on_primary(operation) && !writer.audit.admits_audits() {
-            return Err(PublicError::storage_unavailable().into());
-        }
-        Ok(())
+        closed_admission_refusal(operation, writer.audit.admits_audits())
     }
 }
 
-/// Whether `operation` appends a service audit on a primary: every operation
-/// a follower refuses, and statistics, which a primary audits.
+/// The refusal a primary whose writer `admits_audits` gives `operation`:
+/// storage unavailable exactly when the operation appends a service audit
+/// and the writer's admission is closed.
+fn closed_admission_refusal(
+    operation: ServiceOperationV1,
+    admits_audits: bool,
+) -> ServiceResult<()> {
+    if audits_on_primary(operation) && !admits_audits {
+        return Err(PublicError::storage_unavailable().into());
+    }
+    Ok(())
+}
+
+/// Whether `operation` appends a service audit on a primary through
+/// `AdministrationAuditExecutor` (ADR-0387 Amendment 1 item 1): every
+/// operation a follower refuses, and statistics, which a primary audits.
+/// `requires_primary` is an exhaustive match, so a new operation needs a
+/// decision.
 fn audits_on_primary(operation: ServiceOperationV1) -> bool {
     requires_primary(operation) || operation == ServiceOperationV1::GetStatistics
 }
@@ -319,6 +334,34 @@ fn requires_primary(operation: ServiceOperationV1) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ADR-0387 Amendment 1 item 9: a closed writer refuses exactly the
+    /// operations that append a service audit on a primary (every operation
+    /// a follower refuses, and statistics), retryably, and no other; an open
+    /// writer refuses none.
+    // req: CPC-005
+    #[test]
+    fn a_closed_writer_refuses_exactly_the_audited_operations() {
+        let follower = ServiceExecutors::follower();
+        for operation in ServiceOperationV1::ALL {
+            let audited = follower.admit_operation(operation).is_err()
+                || operation == ServiceOperationV1::GetStatistics;
+            assert_eq!(audits_on_primary(operation), audited, "{operation:?}");
+            match closed_admission_refusal(operation, false) {
+                Ok(()) => assert!(!audited, "{operation:?} admitted while closed"),
+                Err(failure) => {
+                    assert!(audited, "{operation:?} refused while closed");
+                    assert_eq!(
+                        failure.public_error().unwrap().kind(),
+                        PublicErrorKind::StorageUnavailable
+                    );
+                }
+            }
+            assert!(closed_admission_refusal(operation, true).is_ok());
+            // A follower has no writer and is never refused here.
+            assert!(follower.admit_audited(operation).is_ok());
+        }
+    }
     // req: REP-002, PERF-007
     #[test]
     fn follower_has_no_writer_and_rejects_every_intrinsically_mutating_or_audited_family() {

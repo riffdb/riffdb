@@ -105,6 +105,11 @@ pub enum AdministrationAuditExecutionError {
     CoordinatorStopped,
     /// An earlier unknown authoritative write fenced this queued attempt.
     CoordinatorFenced,
+    /// The writer's bound control admission was closed when the audit
+    /// reached it (ADR-0387 decision 5), so it refused the audit before any
+    /// storage access. Transient: retryable, and never an audit failure
+    /// (ADR-0387 Amendment 1 item 4).
+    ControlAdmissionClosed,
 }
 
 impl AdministrationAuditExecutionError {
@@ -115,7 +120,7 @@ impl AdministrationAuditExecutionError {
         matches!(
             self,
             Self::Storage(error) if error.kind() == riffdb_storage_api::StorageErrorKind::Unavailable
-        )
+        ) || matches!(self, Self::ControlAdmissionClosed)
     }
 
     /// The storage capacity refusal (`ADR-0420` decision 8) that refused
@@ -148,6 +153,9 @@ impl fmt::Display for AdministrationAuditExecutionError {
             Self::CoordinatorStopped => formatter.write_str("command coordinator stopped"),
             Self::CoordinatorFenced => {
                 formatter.write_str("command coordinator fenced authoritative writes")
+            }
+            Self::ControlAdmissionClosed => {
+                formatter.write_str("control-plane admission is closed")
             }
         }
     }
@@ -5492,16 +5500,16 @@ fn reject_work_unit_not_admitted(unit: WorkUnit) {
         }
         WorkUnit::AuditGroup(group) => {
             for (_, completion) in group {
-                let _ = completion.send(Err(AdministrationAuditExecutionError::Storage(
-                    unavailable(),
-                )));
+                let _ = completion.send(Err(
+                    AdministrationAuditExecutionError::ControlAdmissionClosed,
+                ));
             }
         }
         WorkUnit::Single(message) => match message {
             CoordinatorMessage::AdministrationAudit { completion, .. } => {
-                let _ = completion.send(Err(AdministrationAuditExecutionError::Storage(
-                    unavailable(),
-                )));
+                let _ = completion.send(Err(
+                    AdministrationAuditExecutionError::ControlAdmissionClosed,
+                ));
             }
             CoordinatorMessage::Command { completion, .. } => {
                 let _ = completion.send(Err(CommandExecutionError::control_admission_closed()));

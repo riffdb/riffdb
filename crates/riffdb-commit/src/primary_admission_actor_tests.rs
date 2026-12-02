@@ -328,6 +328,12 @@ fn a_bound_control_admission_refuses_every_mutation_while_closed() {
     assert!(!audit.admits_audits());
     let refused = append(0xc1).unwrap_err();
     assert!(refused.is_transient_storage_unavailable(), "{refused:?}");
+    // Typed apart from broken storage, so the service never counts it as an
+    // audit failure (ADR-0387 Amendment 1 item 4).
+    assert_eq!(
+        refused,
+        crate::AdministrationAuditExecutionError::ControlAdmissionClosed
+    );
     assert_eq!(probe.calls.load(Ordering::Acquire), 0);
     // The step is checked by its own rule while admission is closed.
     let step = riffdb_storage_api::EpochStepRequestV1 {

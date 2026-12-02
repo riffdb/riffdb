@@ -1701,6 +1701,134 @@ async fn a_primary_without_admission_refuses_audited_requests_and_keeps_serving(
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
     assert!(!released.replayed);
+    assert_no_audit_failure(&voters);
+    voters.stop(3);
+    voters.stop(2);
+    voters.stop(1);
+}
+
+/// The seed logged no audit failure: no `ServiceAuditUnavailable` event and
+/// no stopped runtime (`RDB-LOG-0005`).
+fn assert_no_audit_failure(voters: &Voters) {
+    let log = std::fs::read_to_string(voters.fixture.stderr_log(name(1))).unwrap_or_default();
+    assert!(
+        !log.contains("ServiceAuditUnavailable"),
+        "the seed counted an audit failure"
+    );
+    assert!(
+        !log.contains("RDB-LOG-0005"),
+        "the seed stopped its runtime"
+    );
+}
+
+/// ADR-0387 Amendment 1 item 4: admission can close after the service
+/// admitted an audited request and before its audit append. Twelve audited
+/// `GetStatistics` requests are parked after the service's check (the
+/// `RIFFDB_TEST_AUDIT_PARK` hook), the seed's lease is then held until it
+/// ends, and the requests are released. The writer refuses each audit as its
+/// admission is closed, and each is answered retryable `UNAVAILABLE`. That
+/// refusal is no audit failure: the seed logs no `ServiceAuditUnavailable`
+/// and no `RDB-LOG-0005`, its runtime keeps running, and it releases a write
+/// once renewal resumes. Before the fix each refusal counted as a
+/// request-scoped audit failure, and the eighth stopped the runtime.
+// req: CPC-005
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_primary_losing_admission_with_audits_in_flight_keeps_serving() {
+    use riffdb_ticketdesk::*;
+    const PARKED: usize = 12;
+    let deadline = Instant::now() + 4 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare_with(66, false).await;
+    let lease = voters.fixture.root().join("lease.hold");
+    let lease_hold = lease.to_str().unwrap().to_owned();
+    let park = voters.fixture.root().join("audit.park");
+    let park_path = park.to_str().unwrap().to_owned();
+    voters
+        .form_with(
+            &[
+                ("RIFFDB_TEST_LEASE_HOLD", lease_hold.as_str()),
+                ("RIFFDB_TEST_AUDIT_PARK", park_path.as_str()),
+            ],
+            &[],
+            deadline,
+        )
+        .await;
+    std::fs::write(&park, b"").unwrap();
+    let mut requests = tokio::task::JoinSet::new();
+    for _ in 0..PARKED {
+        let mut client = voters.fixture.client(name(1)).await;
+        let admin = voters.admin.clone();
+        requests.spawn(async move {
+            client
+                .stats(
+                    v1::StatsRequest {
+                        request_id: fresh_request_id(),
+                    },
+                    &admin,
+                )
+                .await
+        });
+    }
+    let mut parked = 0;
+    while parked < PARKED {
+        let line = expect_line(
+            voters.node(1),
+            "riffdb-service-fixture-v1\taudit-parked",
+            deadline,
+        );
+        assert_eq!(line, "riffdb-service-fixture-v1\taudit-parked");
+        parked += 1;
+    }
+    // Admission closes with every request past the service's check.
+    std::fs::write(&lease, b"").unwrap();
+    expect_line(
+        voters.node(1),
+        &format!("{OBSERVED}\tlease-expired"),
+        deadline,
+    );
+    std::fs::remove_file(&park).unwrap();
+    while let Some(answer) = within(
+        deadline,
+        || "a parked request".to_owned(),
+        requests.join_next(),
+    )
+    .await
+    {
+        let refused = answer
+            .unwrap()
+            .expect_err("an audit refused while admission is closed");
+        let riffdb_client_rust::ClientError::Public(refused) = refused else {
+            panic!("a public refusal: {refused:?}")
+        };
+        assert_eq!(
+            refused.kind(),
+            riffdb_errors::PublicErrorKind::StorageUnavailable,
+            "{refused:?}"
+        );
+    }
+    // Renewal resumes; the seed's runtime still runs and releases a write.
+    std::fs::remove_file(&lease).unwrap();
+    let mut client = TicketDeskClient::new(
+        voters.fixture.application_client_for(name(1)).await,
+        voters.application.clone(),
+        riffdb_client_rust::AttemptBudget::new(2).unwrap(),
+    );
+    let input = CreateOrganizationInput {
+        name: "admitted after closing".into(),
+        organization_id: riffdb_app_baseline_core::format_uuid([0x7e; 16]),
+        idempotency_key: "admitted-after-closing".into(),
+    };
+    let released = loop {
+        match client.create_organization(input.clone()).await {
+            Ok(result) => break result,
+            Err(error) => assert!(
+                Instant::now() < deadline,
+                "the seed never admitted a write again: {error:?}"
+            ),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert!(!released.replayed);
+    assert_no_audit_failure(&voters);
     voters.stop(3);
     voters.stop(2);
     voters.stop(1);
@@ -1956,7 +2084,7 @@ async fn a_joiner_whose_vote_moves_before_it_attaches_tails_across_the_step_then
             Instant::now() < deadline,
             "node 2 never applied the write released after the blip"
         );
-        let stats = client
+        let stats = match client
             .stats(
                 v1::StatsRequest {
                     request_id: fresh_request_id(),
@@ -1964,7 +2092,16 @@ async fn a_joiner_whose_vote_moves_before_it_attaches_tails_across_the_step_then
                 &voters.admin,
             )
             .await
-            .unwrap_or_else(|error| panic!("node 2 stats: {error:?}"));
+        {
+            Ok(stats) => stats,
+            // Its listener is bound while its generation still starts.
+            Err(riffdb_client_rust::ClientError::Public(refused))
+                if refused.kind() == riffdb_errors::PublicErrorKind::StorageUnavailable =>
+            {
+                continue;
+            }
+            Err(error) => panic!("node 2 stats: {error:?}"),
+        };
         let applied = Some(stats)
             .and_then(|stats| stats.replication)
             .and_then(|replication| replication.applied_frontier)
@@ -2102,7 +2239,7 @@ async fn a_joiner_restarted_after_tailing_across_a_step_with_its_attachment_pend
     let mut client = voters.fixture.client(name(2)).await;
     loop {
         assert!(Instant::now() < deadline, "node 2 never applied the write");
-        let stats = client
+        let stats = match client
             .stats(
                 v1::StatsRequest {
                     request_id: fresh_request_id(),
@@ -2110,7 +2247,16 @@ async fn a_joiner_restarted_after_tailing_across_a_step_with_its_attachment_pend
                 &voters.admin,
             )
             .await
-            .unwrap_or_else(|error| panic!("node 2 stats: {error:?}"));
+        {
+            Ok(stats) => stats,
+            // Its listener is bound while its generation still starts.
+            Err(riffdb_client_rust::ClientError::Public(refused))
+                if refused.kind() == riffdb_errors::PublicErrorKind::StorageUnavailable =>
+            {
+                continue;
+            }
+            Err(error) => panic!("node 2 stats: {error:?}"),
+        };
         let applied = Some(stats)
             .and_then(|stats| stats.replication)
             .and_then(|replication| replication.applied_frontier)
