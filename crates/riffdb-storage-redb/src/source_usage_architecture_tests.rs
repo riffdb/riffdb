@@ -827,7 +827,11 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // its post-commit steps; no table recipe changed. Renewed for
         // WP-1010 (ADR-0317 Amendment 1): the
         // journal sealer carries its preparation pacing and `SharedRedb`
-        // publishes checkpoint progress; no table recipe changed.
+        // publishes checkpoint progress; no table recipe changed. Renewed for
+        // WP-1010 (ADR-0417): the on-demand deferral and its awaited
+        // preparation are deleted, a source drain starts an in-place
+        // checkpoint, and an admission waits off the lease for a full
+        // extent's rotation; no table recipe changed.
         "store.rs",
         "d7961dcba215268e92c06f2cd76183c2cbaf3e4cb0fa1f021cffcf39dc1a16a5",
     ),
