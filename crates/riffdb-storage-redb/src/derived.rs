@@ -4,6 +4,7 @@ mod batch;
 pub(crate) mod checkpoint;
 mod outbox_claim_group;
 mod outbox_success_group;
+mod outbox_write;
 pub(crate) mod source_base;
 
 use std::ops::Bound::{Excluded, Unbounded};
@@ -47,6 +48,7 @@ use crate::command_authority::{
 use crate::error::{precommit_storage_error, storage_error, table_error, transaction_error};
 use crate::hooks::RedbTestOperation;
 use crate::journal::JournalTable;
+use crate::journal::transition_kill::TransitionLabel;
 #[cfg(test)]
 use crate::keys::encode_application_sequence_key;
 use crate::keys::{
@@ -95,9 +97,8 @@ impl OutboxRepository for RedbOperationalPorts {
         event_id: EventId,
     ) -> Result<OutboxStatusReadResultV1, StorageError> {
         let transaction = self.begin_composite_read()?;
-        let statuses = transaction.open_table(OUTBOX_STATUS).map_err(table_error)?;
         Ok(
-            reciprocal_outbox_item_access(&transaction, &statuses, event_id)?.map_or(
+            reciprocal_outbox_item_access(&transaction, event_id)?.map_or(
                 OutboxStatusReadResultV1::AuthoritativeIntentMissing,
                 |item| OutboxStatusReadResultV1::Status(item.status),
             ),
@@ -114,13 +115,12 @@ impl OutboxRepository for RedbOperationalPorts {
         let wanted = usize::from(limit.get().get());
         let (event_ids, mut has_more) = self.pending_outbox_page(after, wanted)?;
         let transaction = self.begin_composite_read()?;
-        let statuses = transaction.open_table(OUTBOX_STATUS).map_err(table_error)?;
         let mut items = Vec::with_capacity(wanted);
         let mut encoded_bytes = 0usize;
 
         for event_id in event_ids {
-            let item = reciprocal_outbox_item_access(&transaction, &statuses, event_id)?
-                .ok_or_else(corrupt)?;
+            let item =
+                reciprocal_outbox_item_access(&transaction, event_id)?.ok_or_else(corrupt)?;
             if !item.status.is_pending() {
                 return Err(corrupt());
             }
@@ -154,10 +154,12 @@ impl OutboxRepository for RedbOperationalPorts {
         // recovery page itself is always read and proven from durable tables.
         let _ = self.undelivered_outbox_page(None, 0)?;
         let transaction = self.begin_composite_read()?;
-        let statuses = transaction.open_table(OUTBOX_STATUS).map_err(table_error)?;
         let inclusive_upper = request.inclusive_upper().or(self.outbox_intent_last()?);
         let Some(inclusive_upper) = inclusive_upper else {
-            if statuses.last().map_err(precommit_storage_error)?.is_some() {
+            if !transaction
+                .read_range_to(JournalTable::OutboxStatus, &[], None, 1)?
+                .is_empty()
+            {
                 return Err(corrupt());
             }
             return UndeliveredOutboxStatusScanV1::exact_end(
@@ -182,8 +184,8 @@ impl OutboxRepository for RedbOperationalPorts {
             if event_id > inclusive_upper {
                 break;
             }
-            let item = reciprocal_outbox_item_access(&transaction, &statuses, event_id)?
-                .ok_or_else(corrupt)?;
+            let item =
+                reciprocal_outbox_item_access(&transaction, event_id)?.ok_or_else(corrupt)?;
             if !status_is_undelivered(&item.status) {
                 continue;
             }
@@ -225,6 +227,7 @@ impl OutboxRepository for RedbOperationalPorts {
             transition.event_id(),
             transition.expected(),
             transition.updated(),
+            TransitionLabel::Claim,
         )
     }
 
@@ -236,6 +239,7 @@ impl OutboxRepository for RedbOperationalPorts {
             transition.event_id(),
             &OutboxStatusObservationV1::Present(transition.expected().clone()),
             transition.updated(),
+            TransitionLabel::Renew,
         )
     }
 
@@ -247,6 +251,7 @@ impl OutboxRepository for RedbOperationalPorts {
             transition.event_id(),
             &OutboxStatusObservationV1::Present(transition.expected().clone()),
             transition.updated(),
+            TransitionLabel::Success,
         )
     }
 
@@ -258,6 +263,7 @@ impl OutboxRepository for RedbOperationalPorts {
             transition.event_id(),
             &OutboxStatusObservationV1::Present(transition.expected().clone()),
             transition.updated(),
+            TransitionLabel::Retry,
         )
     }
 
@@ -269,6 +275,7 @@ impl OutboxRepository for RedbOperationalPorts {
             transition.event_id(),
             transition.expected(),
             transition.updated(),
+            TransitionLabel::DeadLetter,
         )
     }
 }
@@ -279,57 +286,24 @@ impl RedbOperationalPorts {
         event_id: EventId,
         expected: &OutboxStatusObservationV1,
         updated: &StoredOutboxStatusV1,
+        label: TransitionLabel,
     ) -> Result<OutboxTransitionResultV1, StorageError> {
         if updated.event_id() != event_id {
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
-        let access = self
-            .begin_attributed_write(riffdb_storage_api::ChangelogAttributionV3::OutboxTransition)?;
-        access.ensure_outbox_indexes_available()?;
-        let current = {
-            let transaction = access.transaction()?;
-            let events = transaction.open_table(EVENTS).map_err(table_error)?;
-            let intents = transaction.open_table(OUTBOX).map_err(table_error)?;
-            let statuses = transaction.open_table(OUTBOX_STATUS).map_err(table_error)?;
-            let commits = transaction.open_table(COMMITS).map_err(table_error)?;
-            reciprocal_outbox_item(self, &events, &intents, &statuses, &commits, event_id)?
-        };
-        let Some(current) = current else {
-            access.abort()?;
+        let mut write = outbox_write::OutboxWrite::begin(self)?;
+        let Some(current) = write.observe(event_id)? else {
+            write.abort()?;
             return Ok(OutboxTransitionResultV1::AuthoritativeIntentMissing);
         };
         if &current.status != expected {
             let observed = current.status;
-            access.abort()?;
+            write.abort()?;
             return Ok(OutboxTransitionResultV1::StateChanged(observed));
         }
-
-        let encoded = encode_outbox_status_v1(updated)?;
-        {
-            let transaction = access.transaction()?;
-            let mut statuses = transaction.open_table(OUTBOX_STATUS).map_err(table_error)?;
-            let key = encode_event_key(event_id);
-            let previous = statuses
-                .insert(key.as_slice(), encoded.as_bytes())
-                .map_err(precommit_storage_error)?;
-            match (expected, previous.as_ref()) {
-                (OutboxStatusObservationV1::AbsentInitialPending, None) => {}
-                (OutboxStatusObservationV1::Present(expected), Some(previous)) => {
-                    let prior = decode_outbox_status_v1(previous.value())?.into_parts().0;
-                    if &prior != expected || prior.event_id() != event_id {
-                        return Err(corrupt());
-                    }
-                }
-                (
-                    OutboxStatusObservationV1::AbsentInitialPending
-                    | OutboxStatusObservationV1::Present(_),
-                    None | Some(_),
-                ) => return Err(storage_error(StorageErrorKind::InvariantViolation)),
-            }
-        }
-        access.commit_for_with_delta(
-            RedbTestOperation::OutboxTransition,
-            Some(TransientIndexDelta::PendingOutboxMembership {
+        write.put(expected, updated)?;
+        write.commit(
+            TransientIndexDelta::PendingOutboxMembership {
                 event_id,
                 was_pending: expected.is_pending(),
                 pending: updated.state().is_pending(),
@@ -338,7 +312,8 @@ impl RedbOperationalPorts {
                     updated.state(),
                     riffdb_storage_api::OutboxDeliveryStateV1::Delivered { .. }
                 ),
-            }),
+            },
+            label,
         )?;
         Ok(OutboxTransitionResultV1::Applied(updated.clone()))
     }
@@ -362,15 +337,20 @@ struct ReciprocalOutboxItem {
     encoded_bytes: usize,
 }
 
-fn reciprocal_outbox_item_access<S>(
+/// The reciprocal outbox item for `event_id`, read wholly from `access`: the
+/// published composite view for readers, the sequenced view for a journaled
+/// transition (`ADR-0418` decisions 3 and 4).
+fn reciprocal_outbox_item_access(
     access: &RedbReadAccess,
-    statuses: &S,
     event_id: EventId,
-) -> Result<Option<ReciprocalOutboxItem>, StorageError>
-where
-    S: ReadableTable<&'static [u8], &'static [u8]>,
-{
+) -> Result<Option<ReciprocalOutboxItem>, StorageError> {
     let key = encode_event_key(event_id);
+    let read_status = || {
+        access
+            .read_value(JournalTable::OutboxStatus, &key)?
+            .map(|encoded| decode_outbox_status_v1(&encoded))
+            .transpose()
+    };
     if let Some(command) = command_member_at_access(access, event_id.commit_sequence())? {
         let command = command.base();
         let commit = command.commit();
@@ -381,11 +361,7 @@ where
             return Err(corrupt());
         }
         let intent = StoredOutboxIntentV1::new(event.clone());
-        let status = statuses
-            .get(key.as_slice())
-            .map_err(precommit_storage_error)?
-            .map(|encoded| decode_outbox_status_v1(encoded.value()))
-            .transpose()?;
+        let status = read_status()?;
         if status
             .as_ref()
             .is_some_and(|status| status.value().event_id() != event_id)
@@ -425,11 +401,7 @@ where
         (Some(_), None) => return Err(corrupt()),
         (None, _) => None,
     };
-    let status = statuses
-        .get(key.as_slice())
-        .map_err(precommit_storage_error)?
-        .map(|encoded| decode_outbox_status_v1(encoded.value()))
-        .transpose()?;
+    let status = read_status()?;
     if status
         .as_ref()
         .is_some_and(|status| status.value().event_id() != event_id)
@@ -2339,9 +2311,20 @@ mod tests {
         operational_fixture(label)
     }
 
+    pub(crate) fn operational_hardened(label: &str) -> (TestDatabasePath, RedbOperationalPorts) {
+        operational_with_profile(label, crate::RedbCommitProfile::Hardened)
+    }
+
     fn operational_fixture(label: &str) -> (TestDatabasePath, RedbOperationalPorts) {
+        operational_with_profile(label, crate::RedbCommitProfile::Standard)
+    }
+
+    fn operational_with_profile(
+        label: &str,
+        profile: crate::RedbCommitProfile,
+    ) -> (TestDatabasePath, RedbOperationalPorts) {
         let path = TestDatabasePath::new(label);
-        let mut store = RedbStore::open(&path.0).expect("open store");
+        let mut store = RedbStore::open_with_commit_profile(&path.0, profile).expect("open store");
         store
             .initialize_database(database_id())
             .expect("initialize store");

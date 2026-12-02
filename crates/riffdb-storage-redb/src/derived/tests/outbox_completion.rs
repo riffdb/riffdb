@@ -1,16 +1,13 @@
 // req: EFF-002, EFF-003, REC-001, END-008
 use super::*;
-use redb::ReadableDatabase;
 use riffdb_storage_api::{
     OutboxSucceedGroupResultV1, OutboxSucceedGroupV1, PublishedDurableSnapshot,
 };
 
+/// The history the published composite view holds: journaled transitions
+/// advance it before any checkpoint (`ADR-0418` decision 1).
 fn history(ports: &RedbOperationalPorts) -> riffdb_storage_api::ChangelogHistoryStateV3 {
-    crate::changelog_v3_roots::validate_retained_history(
-        &ports.shared.database.begin_read().unwrap(),
-    )
-    .unwrap()
-    .unwrap()
+    crate::changelog_v3_cursor::history(&ports.begin_composite_read().unwrap()).unwrap()
 }
 
 pub(super) fn claimed_successes(
@@ -131,8 +128,8 @@ fn outbox_completion_group_preserves_exact_status_cas_and_atomic_receipt() {
     }
     assert_eq!(
         ports.shared.outbox_stage_census.snapshot()[7][0] - before,
-        1,
-        "sixteen accepted successes must require one primary completion commit"
+        0,
+        "sixteen accepted successes are one journaled frame, with no direct commit"
     );
     let repeated = complete_group(&mut ports, transitions);
     assert!(
@@ -150,7 +147,7 @@ fn outbox_completion_group_preserves_exact_status_cas_and_atomic_receipt() {
     );
     assert_eq!(
         ports.shared.outbox_stage_census.snapshot()[7][0] - before,
-        1
+        0
     );
 }
 
@@ -215,6 +212,12 @@ fn success_group_missing_authority_or_corruption_aborts_every_match() {
             transitions[0].expected().clone()
         ))
     );
+    // A corrupt status row can exist only in a materialized table: journal
+    // frames are hash-chained and decoded before they publish. The Hardened
+    // profile commits directly, so its tables are what a transition reads.
+    let (_hardened_path, mut ports) = operational_hardened("outbox-group-refusal-hardened");
+    let transitions = claimed_successes(&mut ports, 3);
+    let before = history(&ports);
     let raw = ports.shared.database.begin_write().unwrap();
     raw.open_table(OUTBOX_STATUS)
         .unwrap()

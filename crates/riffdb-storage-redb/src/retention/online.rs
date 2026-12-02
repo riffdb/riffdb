@@ -822,6 +822,11 @@ impl RedbOperationalPorts {
         }
         let holds = load_holds(&read)?;
         let mut fences = derived.collect_online_retention_fencing_inputs(&read, &holds)?;
+        // Consumer transitions are journaled: their low water is the one the
+        // sequenced composite view holds, not the checkpoint's (`ADR-0418`
+        // decision 4).
+        fences.consumer_low_water =
+            crate::consumer::retention_low_water_from_view(&access.sequenced_view()?)?;
         let head = access
             .read_command_value(
                 crate::journal::JournalTable::Meta,

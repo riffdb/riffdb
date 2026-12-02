@@ -602,6 +602,25 @@ pub(crate) fn receipt_from_validated_mutations_for_catalog(
     })
 }
 
+/// A journaled outbox or event-consumer transition writes only its own closed
+/// namespaces (`ADR-0418` decision 2).
+fn journaled_transition_admits(
+    source: ChangelogAttributionV3,
+    namespace: AuthoritativeNamespaceV1,
+) -> bool {
+    match source {
+        ChangelogAttributionV3::OutboxTransition => {
+            namespace == AuthoritativeNamespaceV1::OutboxStatus
+        }
+        ChangelogAttributionV3::EventConsumerTransition => matches!(
+            namespace,
+            AuthoritativeNamespaceV1::EventConsumers
+                | AuthoritativeNamespaceV1::EventConsumerDeliveries
+        ),
+        _ => true,
+    }
+}
+
 type MutationSource<'a> = (JournalTable, &'a [u8], Option<[u8; 32]>, Option<&'a [u8]>);
 
 fn receipt_from_sources<'a, T>(
@@ -619,6 +638,8 @@ fn receipt_from_sources<'a, T>(
                 | ChangelogAttributionV3::RetentionPrune
                 | ChangelogAttributionV3::HistoryReclamation
                 | ChangelogAttributionV3::ApplicationInstallationCampaign
+                | ChangelogAttributionV3::OutboxTransition
+                | ChangelogAttributionV3::EventConsumerTransition
         )
     {
         return Err(ChangelogV3Error::PredecessorMismatch);
@@ -642,6 +663,7 @@ fn receipt_from_sources<'a, T>(
         if source == ChangelogAttributionV3::HistoryReclamation
             || (source == ChangelogAttributionV3::ApplicationInstallationCampaign)
                 != (namespace == AuthoritativeNamespaceV1::ApplicationInstallationCampaigns)
+            || !journaled_transition_admits(source, namespace)
         {
             return Err(ChangelogV3Error::InvalidNamespace);
         }
@@ -776,6 +798,8 @@ fn fold_borrowed_sources<'a>(
                 | ChangelogAttributionV3::RetentionPrune
                 | ChangelogAttributionV3::HistoryReclamation
                 | ChangelogAttributionV3::ApplicationInstallationCampaign
+                | ChangelogAttributionV3::OutboxTransition
+                | ChangelogAttributionV3::EventConsumerTransition
         )
     {
         return Err(ChangelogV3Error::PredecessorMismatch);
@@ -800,6 +824,7 @@ fn fold_borrowed_sources<'a>(
         if source == ChangelogAttributionV3::HistoryReclamation
             || (source == ChangelogAttributionV3::ApplicationInstallationCampaign)
                 != (namespace == AuthoritativeNamespaceV1::ApplicationInstallationCampaigns)
+            || !journaled_transition_admits(source, namespace)
         {
             return Err(ChangelogV3Error::InvalidNamespace);
         }

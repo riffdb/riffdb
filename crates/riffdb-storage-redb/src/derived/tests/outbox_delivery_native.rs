@@ -95,6 +95,7 @@ fn native_dispatch_claims_and_completes_sixteen_events_with_two_primary_commits(
         .shared
         .outbox_stage_census
         .snapshot()[7][0];
+    let history_before = journaled_history_sequence(dispatcher.repository());
     let report = dispatcher.dispatch_once().unwrap();
     assert_eq!(report.claims(), 16);
     assert_eq!(report.delivered(), 16);
@@ -106,8 +107,13 @@ fn native_dispatch_claims_and_completes_sixteen_events_with_two_primary_commits(
             .outbox_stage_census
             .snapshot()[7][0]
             - before,
+        0,
+        "journaled transitions make no direct commit (ADR-0418 decision 1)"
+    );
+    assert_eq!(
+        journaled_history_sequence(dispatcher.repository()) - history_before,
         2,
-        "one claim-group commit (ADR-0284) and one completion-group commit (ADR-0273)"
+        "one claim-group frame (ADR-0284) and one completion-group frame (ADR-0273)"
     );
     assert_eq!(archive_census.snapshot()[2][0], 16);
     assert_eq!(
@@ -445,4 +451,13 @@ fn outbox_claim_group_crash_redelivers_without_losing_archive_records() {
             );
         }
     }
+}
+
+/// The published history's tail sequence: one per journaled transition frame.
+fn journaled_history_sequence(ports: &RedbOperationalPorts) -> u64 {
+    crate::changelog_v3_cursor::history(&ports.begin_composite_read().unwrap())
+        .unwrap()
+        .tail()
+        .sequence()
+        .get()
 }

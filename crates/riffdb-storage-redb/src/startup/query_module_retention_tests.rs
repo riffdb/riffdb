@@ -317,6 +317,9 @@ fn cold_query_module_read_still_refuses_substituted_activation_audit() {
         .unwrap();
     drop(audit);
     ports.shared.commit_durable(write).unwrap();
+    // The fixture's journaled outbox transitions (`ADR-0418`) put the store
+    // in durable-epoch reads: advance the frontier to the corrupted root.
+    ports.shared.refresh_durable_read_frontier().unwrap();
     // Deliberate below-port corruption is outside composite publication. Pin
     // the newly corrupted engine root explicitly rather than asking the live
     // composite owner to replace its already captured valid historical view.
@@ -629,6 +632,10 @@ fn pending_retention_fixture_source(
             pending.clone(),
         )
         .unwrap();
+    // A direct commit publishes to the durable read frontier, as every direct
+    // writer does: journaled outbox transitions (`ADR-0418`) put this fixture
+    // store in durable-epoch reads.
+    ports.shared.refresh_durable_read_frontier().unwrap();
     drop(lease);
     let captured = ports.begin_composite_read().unwrap();
     assert!(captured.locator_capability().same_construction(&pending));

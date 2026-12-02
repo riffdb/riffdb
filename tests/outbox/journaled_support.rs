@@ -145,6 +145,15 @@ pub(crate) async fn consumer_metadata(
                                 },
                             )),
                         },
+                        v1::CapabilityPermission {
+                            permission: Some(Permission::SeekEventStreamConsumer(
+                                v1::ReactiveOperationPermission {
+                                    contract_lineage: CONTRACT_LINEAGE.to_owned(),
+                                    reactive_module_hash: module_hash.clone(),
+                                    operation_name: BUDGET_STREAM_OPERATION.to_owned(),
+                                },
+                            )),
+                        },
                     ],
                     field_visibility: vec![v1::EntityFieldVisibility {
                         contract_lineage: CONTRACT_LINEAGE.to_owned(),

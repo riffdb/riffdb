@@ -94,6 +94,7 @@ pub use control_store::{arm_control_store_create_kill, arm_control_store_create_
 mod composite_view;
 mod consumer;
 mod consumer_ports;
+mod consumer_view;
 mod derived;
 #[cfg(feature = "test-fixtures")]
 mod durable_fixtures;

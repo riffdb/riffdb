@@ -349,7 +349,15 @@ impl SharedRedb {
             .checkpoint_rewrite
             .enter()
             .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+        crate::journal::transition_kill::reach_checkpoint(
+            crate::journal::transition_kill::TransitionKillStep::DuringCheckpointCommit,
+            batch.frames.iter().map(|frame| frame.frame_hash),
+        );
         self.commit_with_source_footprint_and_locator(transaction, footprint, locator_capability)?;
+        crate::journal::transition_kill::reach_checkpoint(
+            crate::journal::transition_kill::TransitionKillStep::AfterCheckpointCommit,
+            batch.frames.iter().map(|frame| frame.frame_hash),
+        );
         carried.committed_now(&self.hold_advance_offers);
         #[cfg(test)]
         crate::changelog_v3_journal::recovery_crash_edge("checkpoint-committed");

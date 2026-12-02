@@ -1,16 +1,13 @@
 // req: EFF-002, EFF-003, REC-001, END-008
 use super::*;
-use redb::ReadableDatabase;
 use riffdb_storage_api::{
     OutboxClaimGroupResultV1, OutboxClaimGroupV1, PendingOutboxScanV1, PublishedDurableSnapshot,
 };
 
+/// The history the published composite view holds: journaled transitions
+/// advance it before any checkpoint (`ADR-0418` decision 1).
 fn history(ports: &RedbOperationalPorts) -> riffdb_storage_api::ChangelogHistoryStateV3 {
-    crate::changelog_v3_roots::validate_retained_history(
-        &ports.shared.database.begin_read().unwrap(),
-    )
-    .unwrap()
-    .unwrap()
+    crate::changelog_v3_cursor::history(&ports.begin_composite_read().unwrap()).unwrap()
 }
 
 fn claim(event_id: EventId, expected: OutboxStatusObservationV1) -> OutboxClaimV1 {
@@ -117,7 +114,8 @@ fn outbox_claim_group_preserves_exact_status_cas_and_atomic_receipt() {
     // One transaction, one receipt, one primary commit for fifteen claims.
     assert_eq!(
         ports.shared.outbox_stage_census.snapshot()[7][0] - commits_before,
-        1
+        0,
+        "a journaled transition makes no direct commit (ADR-0418 decision 1)"
     );
     let next_history = history(&ports);
     assert_eq!(
@@ -243,7 +241,8 @@ fn owned_outbox_port_preserves_atomic_claim_group_receipt() {
     }
     assert_eq!(
         ports.shared.outbox_stage_census.snapshot()[7][0] - commits_before,
-        1
+        0,
+        "a journaled transition makes no direct commit (ADR-0418 decision 1)"
     );
     assert_eq!(
         history(&ports).tail().sequence().get(),

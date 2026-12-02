@@ -198,6 +198,15 @@ fn source_capture_preserves_one_real_published_prune_without_draining_or_changin
 }
 
 pub(super) fn complete_first_event(ports: &mut crate::RedbOperationalPorts) {
+    complete_first_event_journaled(ports);
+    // The two transitions are journaled (`ADR-0418`); the fixtures built on
+    // this one expect a materialized store with no journal suffix.
+    ports.shared.checkpoint_offline_source_for_test().unwrap();
+}
+
+/// Claims and delivers the first event, leaving both journaled transition
+/// frames in the published suffix.
+fn complete_first_event_journaled(ports: &mut crate::RedbOperationalPorts) {
     use riffdb_storage_api::{
         OutboxClaimV1, OutboxDestinationIdV1, OutboxPageLimit, OutboxRepository, OutboxSucceedV1,
         OutboxTransitionResultV1, PendingOutboxScanV1,
@@ -399,12 +408,13 @@ fn source_drain_crash_child() {
         return;
     };
     let mut ports = open_existing(std::path::Path::new(&directory));
-    complete_first_event(&mut ports);
-    let prior = crate::changelog_v3_roots::validate_retained_history(
-        &ports.shared.database.begin_read().unwrap(),
-    )
-    .unwrap()
-    .unwrap();
+    // Leave the two transitions in the suffix: the crash edge is the one
+    // materialization below.
+    complete_first_event_journaled(&mut ports);
+    // The published history, which holds the two journaled outbox
+    // transitions (`ADR-0418`) before any checkpoint.
+    let prior =
+        crate::changelog_v3_cursor::history(&ports.begin_composite_read().unwrap()).unwrap();
     // Freeze the actual pre-prune point plus the single acknowledged prune,
     // rather than count unrelated startup lifecycle receipts as workload.
     std::fs::write(
@@ -418,7 +428,8 @@ fn source_drain_crash_child() {
             .unwrap(),
         crate::OnlineRetentionStep::Advanced { .. }
     ));
-    assert_eq!(ports.shared.journal_suffix_activity().unwrap().1, 1);
+    // The claim, the success and the prune.
+    assert_eq!(ports.shared.journal_suffix_activity().unwrap().1, 3);
     ports.shared.join_journal_sealer();
     // Online capture no longer drains. Exercise the preserved closed native
     // materializer directly, so every original staged/committed/anchor edge

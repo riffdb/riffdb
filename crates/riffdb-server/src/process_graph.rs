@@ -528,11 +528,23 @@ impl ProductionGraphBuilder {
         crate::startup_census::timed(
             crate::startup_census::StartupStage::ConsumerRecovery,
             || {
-                recover_event_consumers(
-                    &mut storage,
-                    consumer_recovery_time,
-                    retained_metadata.history_incarnation(),
-                )
+                let incarnation = retained_metadata.history_incarnation();
+                match recover_event_consumers(&mut storage, consumer_recovery_time, incarnation) {
+                    // A Standard consumer transition is journaled and is
+                    // refused `Unavailable` until the store's initial native
+                    // source is ready (`ADR-0418` decision 8). Only a start
+                    // with a consumer to recover waits for it; then the
+                    // recovery runs once more.
+                    Err(error)
+                        if error.kind() == riffdb_storage_api::StorageErrorKind::Unavailable =>
+                    {
+                        if let Some(dependency) = storage.initial_native_dependency()? {
+                            dependency.wait()?;
+                        }
+                        recover_event_consumers(&mut storage, consumer_recovery_time, incarnation)
+                    }
+                    outcome => outcome,
+                }
             },
         )
         .map_err(|_| ProductionGraphBuildError::CurrentView)?;

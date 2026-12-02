@@ -1,0 +1,147 @@
+//! One outbox status write: a closed journal frame under the Standard
+//! profile, the captured Immediate transaction under Hardened (`ADR-0418`
+//! decisions 1, 3 and 8).
+
+use super::*;
+use crate::journal::transition_kill::TransitionLabel;
+use crate::store::{JournaledTransition, RedbWriteAccess};
+
+pub(super) struct OutboxWrite<'a> {
+    ports: &'a RedbOperationalPorts,
+    access: RedbWriteAccess,
+    /// The composite view a journaled write sequences against; `None` for
+    /// the Hardened direct transaction.
+    sequenced: Option<RedbReadAccess>,
+    staged: usize,
+}
+
+impl<'a> OutboxWrite<'a> {
+    pub(super) fn begin(ports: &'a RedbOperationalPorts) -> Result<Self, StorageError> {
+        let (access, sequenced) = if ports.standard_writer_journal_enabled() {
+            // Under Standard there is no direct fallback: a fenced or not yet
+            // open journal refuses the transition `Unavailable`.
+            let access = ports.begin_deferred_service_audit_write()?;
+            let sequenced = access.sequenced_view()?;
+            (access, Some(sequenced))
+        } else {
+            let access = ports.begin_attributed_write(
+                riffdb_storage_api::ChangelogAttributionV3::OutboxTransition,
+            )?;
+            (access, None)
+        };
+        access.ensure_outbox_indexes_available()?;
+        Ok(Self {
+            ports,
+            access,
+            sequenced,
+            staged: 0,
+        })
+    }
+
+    /// The event, intent and status this write observes for `event_id`, or
+    /// `None` when its authoritative intent is missing.
+    pub(super) fn observe(
+        &self,
+        event_id: EventId,
+    ) -> Result<Option<ReciprocalOutboxItem>, StorageError> {
+        if let Some(view) = &self.sequenced {
+            return reciprocal_outbox_item_access(view, event_id);
+        }
+        let transaction = self.access.transaction()?;
+        let events = transaction.open_table(EVENTS).map_err(table_error)?;
+        let intents = transaction.open_table(OUTBOX).map_err(table_error)?;
+        let statuses = transaction.open_table(OUTBOX_STATUS).map_err(table_error)?;
+        let commits = transaction.open_table(COMMITS).map_err(table_error)?;
+        reciprocal_outbox_item(self.ports, &events, &intents, &statuses, &commits, event_id)
+    }
+
+    /// Writes `updated` over the exact `expected` status: its prior value is
+    /// the expected bytes, or absent for an initial pending event.
+    pub(super) fn put(
+        &mut self,
+        expected: &OutboxStatusObservationV1,
+        updated: &StoredOutboxStatusV1,
+    ) -> Result<(), StorageError> {
+        let event_id = updated.event_id();
+        let encoded = encode_outbox_status_v1(updated)?;
+        let key = encode_event_key(event_id).to_vec();
+        if self.sequenced.is_some() {
+            let prior = self
+                .access
+                .read_command_value(JournalTable::OutboxStatus, &key)?;
+            require_prior(expected, prior.as_deref(), event_id)?;
+            self.access.put_proven_command_value(
+                JournalTable::OutboxStatus,
+                key,
+                prior,
+                encoded,
+            )?;
+        } else {
+            let transaction = self.access.transaction()?;
+            let mut statuses = transaction.open_table(OUTBOX_STATUS).map_err(table_error)?;
+            let previous = statuses
+                .insert(key.as_slice(), encoded.as_bytes())
+                .map_err(precommit_storage_error)?;
+            require_prior(
+                expected,
+                previous.as_ref().map(|previous| previous.value()),
+                event_id,
+            )?;
+        }
+        self.staged += 1;
+        Ok(())
+    }
+
+    /// Discards this write; nothing is staged in the journal or redb.
+    pub(super) fn abort(self) -> Result<(), StorageError> {
+        self.access.abort()
+    }
+
+    /// Commits every staged status as one transition each and applies
+    /// `delta` to the pending-outbox index: at publication for a journaled
+    /// frame, at commit for the direct transaction. Returns only once the
+    /// write is durable and visible.
+    pub(super) fn commit(
+        self,
+        delta: TransientIndexDelta,
+        label: TransitionLabel,
+    ) -> Result<(), StorageError> {
+        if self.staged == 0 {
+            return Err(storage_error(StorageErrorKind::InvariantViolation));
+        }
+        if self.sequenced.is_some() {
+            self.access
+                .submit_journaled_transition(JournaledTransition::Outbox {
+                    count: self.staged,
+                    delta: Some(delta),
+                    label,
+                })
+        } else {
+            self.access
+                .commit_for_with_delta(RedbTestOperation::OutboxTransition, Some(delta))
+        }
+    }
+}
+
+/// The stored prior must be exactly the observed one.
+fn require_prior(
+    expected: &OutboxStatusObservationV1,
+    prior: Option<&[u8]>,
+    event_id: EventId,
+) -> Result<(), StorageError> {
+    match (expected, prior) {
+        (OutboxStatusObservationV1::AbsentInitialPending, None) => Ok(()),
+        (OutboxStatusObservationV1::Present(expected), Some(prior)) => {
+            let prior = decode_outbox_status_v1(prior)?.into_parts().0;
+            if &prior == expected && prior.event_id() == event_id {
+                Ok(())
+            } else {
+                Err(corrupt())
+            }
+        }
+        (
+            OutboxStatusObservationV1::AbsentInitialPending | OutboxStatusObservationV1::Present(_),
+            None | Some(_),
+        ) => Err(corrupt()),
+    }
+}

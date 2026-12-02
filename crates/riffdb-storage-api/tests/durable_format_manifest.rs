@@ -63,7 +63,10 @@ fn current_manifest_names_every_closed_format_family() {
     assert_eq!(manifest.writable_redb_layout_versions(), &[1]);
     assert_eq!(manifest.readable_registry_versions(), &[2]);
     assert_eq!(manifest.writable_registry_versions(), &[2]);
-    assert_eq!(manifest.readable_journal_frame_versions(), &[2, 3, 4, 5, 6, 7]);
+    assert_eq!(
+        manifest.readable_journal_frame_versions(),
+        &[2, 3, 4, 5, 6, 7]
+    );
     assert_eq!(manifest.writable_journal_frame_versions(), &[5, 6, 7]);
     assert_eq!(manifest.readable_journal_extent_versions(), &[3, 4]);
     assert_eq!(manifest.writable_journal_extent_versions(), &[4]);

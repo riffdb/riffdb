@@ -1305,6 +1305,7 @@ mod retention_frame;
 #[path = "journal/saga_frame.rs"]
 mod saga_frame;
 mod transition_frame;
+pub(crate) mod transition_kill;
 
 mod source_reclamation;
 pub(crate) use source_reclamation::{SourceReceiptPreimage, SourceReclamationProof};
@@ -1880,7 +1881,6 @@ impl JournalFrame {
     /// Encodes one ADR-0418 outbox or event-consumer transition frame: both
     /// frontiers unchanged, the closed shape of `kind`, and its changelog
     /// binding.
-    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_buffered_transition(
         kind: JournalFrameKind,

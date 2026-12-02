@@ -33,6 +33,7 @@ pub(crate) use provider_read_range::{ProviderSourcePageBytesV1, copy_provider_ra
 
 #[path = "store/maintenance_writer.rs"]
 mod maintenance_writer;
+pub(crate) use maintenance_writer::JournaledTransition;
 #[path = "store/retention_admission.rs"]
 mod retention_admission;
 mod source_command_prefix;
@@ -2111,6 +2112,9 @@ struct ServiceAuditPublication {
     audit_count: usize,
     prune: Option<RetentionPrunePublication>,
     source_reclamation: bool,
+    /// The pending-outbox index delta of a journaled outbox transition,
+    /// applied at publication in frame order (`ADR-0418` decision 4).
+    transient_delta: Option<TransientIndexDelta>,
     successor: CheckpointRootOwner,
     transition_count: usize,
     encoded_bytes: usize,
@@ -6018,6 +6022,9 @@ impl SharedRedb {
             .write()
             .map_err(|_| storage_error(StorageErrorKind::CommitStatusUnknown))?;
         transient.install_locator_generation(prepared_generation)?;
+        if let Some(delta) = publication.transient_delta {
+            transient.apply_disposable_delta(delta)?;
+        }
         if let Some(prune) = publication.prune {
             self.publish_retention_watermark(prune.through.get());
             transient.apply_disposable_delta(TransientIndexDelta::HistoryPruned {
@@ -6941,7 +6948,7 @@ pub(crate) fn legacy_journal_error() -> StorageError {
     )
 }
 
-fn journal_io_error(error: crate::journal::JournalIoError) -> StorageError {
+pub(crate) fn journal_io_error(error: crate::journal::JournalIoError) -> StorageError {
     match error {
         crate::journal::JournalIoError::Corrupt => storage_error(StorageErrorKind::CorruptData),
         crate::journal::JournalIoError::LegacyFormat => legacy_journal_error(),
@@ -7183,6 +7190,28 @@ impl RedbSubmittedServiceAuditFence {
         &self,
     ) -> Option<(OwnedCapacitySharedV1<RedbCompositeReadView>, u64)> {
         self.source_successor.clone()
+    }
+
+    /// Waits for the group sync, then publishes through this frame. A
+    /// labelled `ADR-0418` transition reaches its group-sync kill point
+    /// between the two.
+    pub(crate) fn wait_labelled(
+        mut self,
+        label: Option<crate::journal::transition_kill::TransitionLabel>,
+    ) -> Result<(), StorageError> {
+        let fenced = self
+            .receipt
+            .take()
+            .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?
+            .wait()
+            .map_err(journal_io_error)?;
+        if let Some(label) = label {
+            crate::journal::transition_kill::reach(
+                label,
+                crate::journal::transition_kill::TransitionKillStep::AfterGroupSync,
+            );
+        }
+        self.publish_fenced(fenced).map(|_| ())
     }
 
     fn publish_fenced(

@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use journaled_support::*;
 use riffdb_catalog::validate_catalog_history;
-use riffdb_client_rust::CallMetadata;
+use riffdb_client_rust::{CallMetadata, RiffDbClient};
 use riffdb_proto::v1;
 use riffdb_storage_api::{
     EventConsumerRepository, EvidencePageLimit, OutboxDeliveryStateV1, OutboxRepository,
@@ -288,10 +288,33 @@ impl Case {
             selection: Some(consumer_selection(&self.module_hash, 0)),
             batch_limit: 1,
             in_flight_limit: 1,
-            lease_seconds: 600,
+            // Short, so a lease a killed daemon left durable expires (the minimum lease) and the
+            // next case step can lease again.
+            lease_seconds: 5,
             maximum_wait_nanos: 0,
             progress_cursor: Vec::new(),
         })
+    }
+
+    /// Adopts each allocation the dying daemon committed but never
+    /// acknowledged: only allocations commit while a case is driven, so they
+    /// are the commits after the last acknowledged one.
+    fn adopt_unacknowledged(&mut self) -> TestResult<()> {
+        let ports = open_operational(&self.database)?;
+        let mut next = self.allocated.last().copied().unwrap_or(0) + 1;
+        loop {
+            let event_id = EventId::new(
+                CommitSequence::new(next).ok_or_else(|| failure("sequence"))?,
+                0,
+            );
+            match ports.read_outbox_status(event_id)? {
+                OutboxStatusReadResultV1::Status(_) => {
+                    self.allocated.push(next);
+                    next += 1;
+                }
+                OutboxStatusReadResultV1::AuthoritativeIntentMissing => return Ok(()),
+            }
+        }
     }
 
     /// Drives this case's transition until the armed daemon dies. Errors
@@ -311,6 +334,33 @@ impl Case {
             }
             last = self.step(address).await.map_err(|error| error.to_string());
             tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok(())
+    }
+
+    /// Pulls, then acknowledges what was leased.
+    async fn pull_and_acknowledge(&self, client: &mut RiffDbClient) -> TestResult<()> {
+        let pulled = rpc(
+            "consumer pull",
+            client.consume_event_stream(self.pull()?, &self.consumer),
+        )
+        .await?;
+        for consumed in pulled.events {
+            let event = consumed.event.ok_or_else(|| failure("event body"))?;
+            rpc(
+                "consumer acknowledgement",
+                client.acknowledge_event_stream(
+                    v1::AcknowledgeEventStreamRequest {
+                        request_id: request_id()?,
+                        selection: Some(consumer_selection(&self.module_hash, 0)),
+                        event_id: event.event_id,
+                        lease_token: consumed.lease_token,
+                        history_incarnation: event.history_incarnation,
+                    },
+                    &self.consumer,
+                ),
+            )
+            .await?;
         }
         Ok(())
     }
@@ -337,32 +387,13 @@ impl Case {
                 self.allocate(address).await?;
             }
             Transition::Acknowledge => {
-                let pulled = rpc(
-                    "consumer pull",
-                    client.consume_event_stream(self.pull()?, &self.consumer),
-                )
-                .await?;
-                for consumed in pulled.events {
-                    let event = consumed.event.ok_or_else(|| failure("event body"))?;
-                    rpc(
-                        "consumer acknowledgement",
-                        client.acknowledge_event_stream(
-                            v1::AcknowledgeEventStreamRequest {
-                                request_id: request_id()?,
-                                selection: Some(consumer_selection(&self.module_hash, 0)),
-                                event_id: event.event_id,
-                                lease_token: consumed.lease_token,
-                                history_incarnation: event.history_incarnation,
-                            },
-                            &self.consumer,
-                        ),
-                    )
-                    .await?;
-                }
+                self.pull_and_acknowledge(&mut client).await?;
                 self.allocate(address).await?;
             }
             Transition::Seek => {
-                let target = *self.allocated.last().ok_or_else(|| failure("no event"))?;
+                // Advance past what is leased, then rewind to the start, so
+                // every seek changes the checkpoint.
+                self.pull_and_acknowledge(&mut client).await?;
                 rpc(
                     "consumer seek",
                     client.seek_event_stream_consumer(
@@ -371,11 +402,8 @@ impl Case {
                             selection: Some(consumer_selection(&self.module_hash, 0)),
                             checkpoint: Some(v1::EventConsumerCheckpoint {
                                 position: Some(
-                                    v1::event_consumer_checkpoint::Position::AfterEventId(
-                                        v1::EventId {
-                                            commit_sequence: target,
-                                            event_ordinal: 0,
-                                        },
+                                    v1::event_consumer_checkpoint::Position::BeforeFirst(
+                                        v1::Unit {},
                                     ),
                                 ),
                             }),
@@ -427,6 +455,7 @@ impl Case {
             )));
         }
         drop(daemon);
+        self.adopt_unacknowledged()?;
 
         // The sink never receives an event whose claim was not yet durable
         // and returned: a kill before the claim's return delivers nothing.

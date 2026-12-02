@@ -1,6 +1,6 @@
 //! Durable redb persistence for backend-neutral event-consumer transitions.
 
-use redb::{ReadableTable, ReadableTableMetadata};
+use redb::ReadableTable;
 use riffdb_storage_api::{
     AuthoritativePointReader, CapabilityLifecycleV1, ConsumerDeliveryStateV1,
     ConsumerLeaseCandidateV1, ConsumerStateError, CoordinateConsumerAcknowledgementV1,
@@ -28,20 +28,18 @@ use crate::codec::{
     decode_command_locator_v1, decode_database_identity_v1, decode_durable_event_v1,
     decode_entity_record_v1, decode_event_consumer_delivery_v1, decode_event_consumer_v1,
     decode_event_route_v1, decode_index_entry_v2, decode_provenance_record_v1,
-    encode_event_consumer_delivery_v1, encode_event_consumer_v1,
 };
-use crate::command_authority::{CommandAuthorityMember, command_member_at, commit_at};
-use crate::error::{precommit_storage_error, storage_error, table_error};
-use crate::hooks::RedbTestOperation;
+use crate::command_authority::CommandAuthorityMember;
+use crate::consumer_view::{ConsumerView, ConsumerWrite};
+use crate::error::{precommit_storage_error, storage_error};
+use crate::journal::JournalTable;
+use crate::journal::transition_kill::TransitionLabel;
 use crate::keys::{
     decode_event_consumer_delivery_key, decode_event_consumer_key, decode_event_route_key,
-    decode_index_entry_key, encode_entity_key, encode_event_consumer_delivery_key,
-    encode_event_consumer_key, encode_event_key, encode_event_route_key, encode_provenance_key,
+    decode_index_entry_key, encode_entity_key, encode_event_consumer_key, encode_event_key,
+    encode_event_route_key, encode_provenance_key,
 };
-use crate::layout::{
-    CAPABILITIES, CAPABILITY_TOKENS, COMMITS, ENTITIES, EVENT_CONSUMER_DELIVERIES, EVENT_CONSUMERS,
-    EVENT_ROUTES, EVENTS, META, META_DATABASE_ID, PROVENANCE, SECONDARY_INDEXES,
-};
+use crate::layout::META_DATABASE_ID;
 use crate::store::RedbOperationalPorts;
 
 /// Maximum raw partition-route candidates examined by one protected replay.
@@ -207,10 +205,10 @@ impl std::fmt::Debug for ProtectedEventConsumerLeaseValidationV1 {
 impl RedbOperationalPorts {
     /// Filters one symbolic replay before visible limiting and cursor release.
     ///
-    /// The read-only operation deliberately enters the mutation fence: doing
-    /// so gives capability revision, current entity rows, relationship indexes,
-    /// event routes, commits, and provenance one transaction-current redb view.
-    /// The transaction is always aborted and never advances durable state.
+    /// The read-only operation evaluates at one published composite view, so
+    /// capability revision, current entity rows, relationship indexes, event
+    /// routes, commits, and provenance are one consistent state. It writes
+    /// nothing (`ADR-0418` decision 1).
     pub fn replay_protected_events(
         &mut self,
         request: ProtectedEventReplayV1,
@@ -220,19 +218,15 @@ impl RedbOperationalPorts {
         {
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
-        let access = self.begin_attributed_write(
-            riffdb_storage_api::ChangelogAttributionV3::EventConsumerTransition,
-        )?;
-        let transaction = access.transaction()?;
-        let database_id = read_database_id_from_write(transaction)?;
+        let access = self.begin_composite_read()?;
+        let database_id = read_database_id(&access)?;
         if request.admission.observed_at() != request.observed_at
-            || !revalidate_event_policy_admission(transaction, database_id, &request.admission)?
+            || !revalidate_event_policy_admission(&access, database_id, &request.admission)?
         {
-            access.abort()?;
             return Ok(ProtectedEventReplayResultV1::AuthorizationChanged);
         }
 
-        let reader = ProtectedEventReplayReader { transaction };
+        let reader = ProtectedEventReplayReader { view: &access };
         let one = EventRoutePageLimit::new(std::num::NonZeroU16::new(1).ok_or_else(corrupt)?)
             .map_err(|_| corrupt())?;
         let maximum_visible = usize::from(request.return_limit.get().get());
@@ -244,7 +238,6 @@ impl RedbOperationalPorts {
         let mut inclusive_upper = None;
         let mut disposition = ProtectedEventReplayDispositionV1::Page;
         if let Some(EventRouteUpperFenceV1::BeforeFirst) = request.candidate_upper_fence {
-            access.abort()?;
             return Ok(ProtectedEventReplayResultV1::Page(
                 ProtectedEventReplayPageV1 {
                     items: visible,
@@ -318,7 +311,6 @@ impl RedbOperationalPorts {
             (None, Some(upper)) => upper,
             (None, None) => EventRouteUpperFenceV1::BeforeFirst,
         };
-        access.abort()?;
         Ok(ProtectedEventReplayResultV1::Page(
             ProtectedEventReplayPageV1 {
                 items: visible,
@@ -337,34 +329,19 @@ impl RedbOperationalPorts {
         if request.history_incarnation == 0 {
             return Err(corrupt());
         }
-        let access = self.begin_attributed_write(
-            riffdb_storage_api::ChangelogAttributionV3::EventConsumerTransition,
-        )?;
-        let transaction = access.transaction()?;
-        let database_id = read_database_id_from_write(transaction)?;
+        // One published composite view; nothing is written (`ADR-0418`
+        // decision 1).
+        let access = self.begin_composite_read()?;
+        let database_id = read_database_id(&access)?;
         if request.identity.database_id() != database_id {
             return Err(corrupt());
         }
-        let snapshot = {
-            let consumers = transaction
-                .open_table(EVENT_CONSUMERS)
-                .map_err(table_error)?;
-            let deliveries = transaction
-                .open_table(EVENT_CONSUMER_DELIVERIES)
-                .map_err(table_error)?;
-            read_snapshot_from_tables(
-                &consumers,
-                &deliveries,
-                database_id,
-                request.identity.identity_hash(),
-            )?
-        };
+        let snapshot = read_snapshot(&access, database_id, request.identity.identity_hash())?;
         if request.admission.observed_at() != request.observed_at
             || !admission_covers_exact(&request.admission, &[request.event_id])
-            || !revalidate_event_policy_admission(transaction, database_id, &request.admission)?
+            || !revalidate_event_policy_admission(&access, database_id, &request.admission)?
             || admission_decision(&request.admission, request.event_id) != Some(true)
         {
-            access.abort()?;
             return Ok(ProtectedEventConsumerLeaseValidationResultV1::Denied);
         }
         let validation = evaluate_consumer_lease_validation(
@@ -377,7 +354,6 @@ impl RedbOperationalPorts {
             request.history_incarnation,
             request.observed_at,
         )?;
-        access.abort()?;
         Ok(ProtectedEventConsumerLeaseValidationResultV1::Validation(
             validation,
         ))
@@ -390,24 +366,14 @@ impl RedbOperationalPorts {
         request: ProtectedEventConsumerLeaseV1,
     ) -> Result<CoordinateConsumerLeaseResultV1, StorageError> {
         validate_protected_request(&request)?;
-        let access = self.begin_attributed_write(
-            riffdb_storage_api::ChangelogAttributionV3::EventConsumerTransition,
-        )?;
-        let transaction = access.transaction()?;
-        let database_id = read_database_id_from_write(transaction)?;
+        let write = ConsumerWrite::begin(self)?;
+        let view = write.view()?;
+        let database_id = read_database_id(view)?;
         if request.identity.database_id() != database_id {
             return Err(corrupt());
         }
         let identity_hash = request.identity.identity_hash();
-        let current = {
-            let consumers = transaction
-                .open_table(EVENT_CONSUMERS)
-                .map_err(table_error)?;
-            let deliveries = transaction
-                .open_table(EVENT_CONSUMER_DELIVERIES)
-                .map_err(table_error)?;
-            read_snapshot_from_tables(&consumers, &deliveries, database_id, identity_hash)?
-        };
+        let current = read_snapshot(view, database_id, identity_hash)?;
         if let Some(snapshot) = current.as_ref()
             && (snapshot.consumer().identity() != &request.identity
                 || snapshot.consumer().partition_hash() != request.partition_hash
@@ -441,15 +407,15 @@ impl RedbOperationalPorts {
             let evaluated = evaluate_event_consumer_transition(current.clone(), transition)
                 .map_err(state_error)?;
             let EvaluatedEventConsumerTransitionV1::Replace(replacement) = evaluated else {
-                access.abort()?;
+                write.abort()?;
                 return Ok(CoordinateConsumerLeaseResultV1 {
                     transition: EventConsumerTransitionResultV1::StateChanged,
                     leases: Vec::new(),
                     status: current.as_ref().map(status_from_snapshot),
                 });
             };
-            replace_snapshot_with_permit(&access, current.as_ref(), replacement.as_ref())?;
-            access.commit_for(RedbTestOperation::EventConsumerTransition)?;
+            write.replace(current.as_ref(), replacement.as_ref())?;
+            write.commit(TransitionLabel::Lease)?;
             return Ok(CoordinateConsumerLeaseResultV1 {
                 transition: EventConsumerTransitionResultV1::StateChanged,
                 leases: Vec::new(),
@@ -459,9 +425,9 @@ impl RedbOperationalPorts {
 
         if request.admission.observed_at() != request.observed_at
             || !admission_covers_exact(&request.admission, &request.selected_events)
-            || !revalidate_event_policy_admission(transaction, database_id, &request.admission)?
+            || !revalidate_event_policy_admission(view, database_id, &request.admission)?
         {
-            access.abort()?;
+            write.abort()?;
             return Ok(CoordinateConsumerLeaseResultV1 {
                 transition: EventConsumerTransitionResultV1::StateChanged,
                 leases: Vec::new(),
@@ -572,9 +538,9 @@ impl RedbOperationalPorts {
             None
         };
         if let Some(upper) = empty_prefix_target
-            && !verify_empty_prefix_anchor_in_write(transaction, request.partition_hash, upper)?
+            && !verify_empty_prefix_anchor(view, request.partition_hash, upper)?
         {
-            access.abort()?;
+            write.abort()?;
             return Ok(CoordinateConsumerLeaseResultV1 {
                 transition: EventConsumerTransitionResultV1::StateChanged,
                 leases: Vec::new(),
@@ -602,7 +568,7 @@ impl RedbOperationalPorts {
             && checkpoint == base.checkpoint()
             && sparse == base.sparse_resolutions()
         {
-            access.abort()?;
+            write.abort()?;
             return Ok(CoordinateConsumerLeaseResultV1 {
                 transition: EventConsumerTransitionResultV1::Applied,
                 leases,
@@ -654,7 +620,7 @@ impl RedbOperationalPorts {
         let replacement = match evaluated {
             EvaluatedEventConsumerTransitionV1::Replace(replacement) => replacement,
             EvaluatedEventConsumerTransitionV1::NoChange(result) => {
-                access.abort()?;
+                write.abort()?;
                 leases.clear();
                 return Ok(CoordinateConsumerLeaseResultV1 {
                     transition: result,
@@ -664,8 +630,8 @@ impl RedbOperationalPorts {
             }
             EvaluatedEventConsumerTransitionV1::Retire(_) => return Err(corrupt()),
         };
-        replace_snapshot_with_permit(&access, current.as_ref(), replacement.as_ref())?;
-        access.commit_for(RedbTestOperation::EventConsumerTransition)?;
+        write.replace(current.as_ref(), replacement.as_ref())?;
+        write.commit(TransitionLabel::Lease)?;
         Ok(CoordinateConsumerLeaseResultV1 {
             transition: EventConsumerTransitionResultV1::Applied,
             leases,
@@ -678,35 +644,25 @@ impl RedbOperationalPorts {
         &mut self,
         request: ProtectedEventConsumerResolutionV1,
     ) -> Result<EventConsumerTransitionResultV1, StorageError> {
-        let access = self.begin_attributed_write(
-            riffdb_storage_api::ChangelogAttributionV3::EventConsumerTransition,
-        )?;
-        let transaction = access.transaction()?;
-        let database_id = read_database_id_from_write(transaction)?;
+        let write = ConsumerWrite::begin(self)?;
+        let view = write.view()?;
+        let database_id = read_database_id(view)?;
         if request.acknowledgement.identity.database_id() != database_id {
             return Err(corrupt());
         }
         let identity = request.acknowledgement.identity.identity_hash();
-        let current = {
-            let consumers = transaction
-                .open_table(EVENT_CONSUMERS)
-                .map_err(table_error)?;
-            let deliveries = transaction
-                .open_table(EVENT_CONSUMER_DELIVERIES)
-                .map_err(table_error)?;
-            read_snapshot_from_tables(&consumers, &deliveries, database_id, identity)?
-        };
+        let current = read_snapshot(view, database_id, identity)?;
         let Some(snapshot) = current.as_ref() else {
-            access.abort()?;
+            write.abort()?;
             return Ok(EventConsumerTransitionResultV1::NotFound);
         };
         if request.admission.observed_at() != request.acknowledgement.observed_at
             || !admission_covers_exact(&request.admission, &[request.acknowledgement.event_id])
-            || !revalidate_event_policy_admission(transaction, database_id, &request.admission)?
+            || !revalidate_event_policy_admission(view, database_id, &request.admission)?
             || admission_decision(&request.admission, request.acknowledgement.event_id)
                 != Some(true)
         {
-            access.abort()?;
+            write.abort()?;
             return Ok(EventConsumerTransitionResultV1::StateChanged);
         }
         let transition = match prepare_consumer_resolution(
@@ -715,7 +671,7 @@ impl RedbOperationalPorts {
             request.retry_at,
         )? {
             PreparedConsumerResolutionV1::NoChange(result) => {
-                access.abort()?;
+                write.abort()?;
                 return Ok(result);
             }
             PreparedConsumerResolutionV1::Transition(transition) => transition,
@@ -725,13 +681,13 @@ impl RedbOperationalPorts {
         let replacement = match evaluated {
             EvaluatedEventConsumerTransitionV1::Replace(replacement) => replacement,
             EvaluatedEventConsumerTransitionV1::NoChange(result) => {
-                access.abort()?;
+                write.abort()?;
                 return Ok(result);
             }
             EvaluatedEventConsumerTransitionV1::Retire(_) => return Err(corrupt()),
         };
-        replace_snapshot_with_permit(&access, current.as_ref(), replacement.as_ref())?;
-        access.commit_for(RedbTestOperation::EventConsumerTransition)?;
+        write.replace(current.as_ref(), replacement.as_ref())?;
+        write.commit(TransitionLabel::Acknowledge)?;
         Ok(EventConsumerTransitionResultV1::Applied)
     }
 }
@@ -753,7 +709,7 @@ fn validate_protected_request(request: &ProtectedEventConsumerLeaseV1) -> Result
 }
 
 struct ProtectedEventReplayReader<'a> {
-    transaction: &'a crate::store::OperationalWriteTransaction,
+    view: &'a dyn ConsumerView,
 }
 
 impl PartitionEventRouteReader for ProtectedEventReplayReader<'_> {
@@ -761,10 +717,7 @@ impl PartitionEventRouteReader for ProtectedEventReplayReader<'_> {
         &self,
         request: EventRouteScanRequestV1,
     ) -> Result<EventRouteScanV1, StorageError> {
-        let watermark = {
-            let meta = self.transaction.open_table(META).map_err(table_error)?;
-            crate::retention::watermark_in_meta(&meta)?
-        };
+        let watermark = retention_watermark(self.view)?;
         if watermark > 0
             && (request
                 .after()
@@ -778,44 +731,44 @@ impl PartitionEventRouteReader for ProtectedEventReplayReader<'_> {
         {
             return Err(StorageError::new(StorageErrorKind::HistoryPruned, None));
         }
-        let table = self
-            .transaction
-            .open_table(EVENT_ROUTES)
-            .map_err(table_error)?;
         let mut partition_lower = [0_u8; 44];
         partition_lower[..32].copy_from_slice(request.partition_hash().as_bytes());
-        let mut partition_upper = [0xff_u8; 44];
-        partition_upper[..32].copy_from_slice(request.partition_hash().as_bytes());
+        // Route keys are 44 bytes: the partition's largest key, then one
+        // byte, bounds the partition exclusively.
+        let mut partition_end = [0xff_u8; 45];
+        partition_end[..32].copy_from_slice(request.partition_hash().as_bytes());
+        partition_end[44] = 0;
         let inclusive_upper = match request.inclusive_upper() {
             Some(event_id) => {
                 let key = encode_event_route_key(request.partition_hash(), event_id);
-                let row = table
-                    .get(key.as_slice())
-                    .map_err(precommit_storage_error)?
+                let row = self
+                    .view
+                    .point(JournalTable::EventRoutes, key.as_slice())?
                     .ok_or_else(corrupt)?;
-                let route = decode_event_route_v1(row.value())?.into_parts().0;
+                let route = decode_event_route_v1(&row)?.into_parts().0;
                 if route.event_id() != event_id {
                     return Err(corrupt());
                 }
                 EventRouteUpperFenceV1::Inclusive(event_id)
             }
-            None => match table
-                .range(partition_lower.as_slice()..=partition_upper.as_slice())
-                .map_err(precommit_storage_error)?
-                .next_back()
-            {
-                Some(row) => {
-                    let (key, value) = row.map_err(precommit_storage_error)?;
-                    let (partition, event_id) =
-                        decode_event_route_key(key.value()).map_err(|_| corrupt())?;
-                    let route = decode_event_route_v1(value.value())?.into_parts().0;
-                    if partition != request.partition_hash() || route.event_id() != event_id {
-                        return Err(corrupt());
+            None => {
+                match self.view.last(
+                    JournalTable::EventRoutes,
+                    partition_lower.as_slice(),
+                    partition_end.as_slice(),
+                )? {
+                    Some((key, value)) => {
+                        let (partition, event_id) =
+                            decode_event_route_key(&key).map_err(|_| corrupt())?;
+                        let route = decode_event_route_v1(&value)?.into_parts().0;
+                        if partition != request.partition_hash() || route.event_id() != event_id {
+                            return Err(corrupt());
+                        }
+                        EventRouteUpperFenceV1::Inclusive(event_id)
                     }
-                    EventRouteUpperFenceV1::Inclusive(event_id)
+                    None => EventRouteUpperFenceV1::BeforeFirst,
                 }
-                None => EventRouteUpperFenceV1::BeforeFirst,
-            },
+            }
         };
         let EventRouteUpperFenceV1::Inclusive(upper) = inclusive_upper else {
             return EventRouteScanV1::exact_end(request, inclusive_upper, Vec::new())
@@ -828,18 +781,21 @@ impl PartitionEventRouteReader for ProtectedEventReplayReader<'_> {
         let start = request.after().map_or(partition_lower.to_vec(), |after| {
             encode_event_route_key(request.partition_hash(), after).to_vec()
         });
-        let end = encode_event_route_key(request.partition_hash(), upper);
+        let mut end = encode_event_route_key(request.partition_hash(), upper).to_vec();
+        end.push(0);
         let wanted = usize::from(request.limit().get().get());
+        // One row may be the excluded `after` row, and one more proves more.
+        let rows = self.view.range(
+            JournalTable::EventRoutes,
+            &start,
+            Some(&end),
+            wanted.saturating_add(2),
+        )?;
         let mut items = Vec::with_capacity(wanted);
         let mut encoded_bytes = 0usize;
         let mut has_more = false;
-        for row in table
-            .range(start.as_slice()..=end.as_slice())
-            .map_err(precommit_storage_error)?
-        {
-            let (key, value) = row.map_err(precommit_storage_error)?;
-            let (partition, event_id) =
-                decode_event_route_key(key.value()).map_err(|_| corrupt())?;
+        for (key, value) in rows {
+            let (partition, event_id) = decode_event_route_key(&key).map_err(|_| corrupt())?;
             if request.after().is_some_and(|after| event_id <= after) {
                 continue;
             }
@@ -847,7 +803,7 @@ impl PartitionEventRouteReader for ProtectedEventReplayReader<'_> {
                 has_more = true;
                 break;
             }
-            let decoded = decode_event_route_v1(value.value())?;
+            let decoded = decode_event_route_v1(&value)?;
             let (route, charge) = decoded.into_parts();
             if partition != request.partition_hash() || route.event_id() != event_id {
                 return Err(corrupt());
@@ -875,14 +831,13 @@ impl AuthoritativePointReader for ProtectedEventReplayReader<'_> {
         &self,
         target: &EntityTarget,
     ) -> Result<Option<StoredEntityRecordV1>, StorageError> {
-        let entities = self.transaction.open_table(ENTITIES).map_err(table_error)?;
-        let Some(row) = entities
-            .get(encode_entity_key(target.key()))
-            .map_err(precommit_storage_error)?
+        let Some(row) = self
+            .view
+            .point(JournalTable::Entities, encode_entity_key(target.key()))?
         else {
             return Ok(None);
         };
-        let record = decode_entity_record_v1(row.value())?.into_parts().0;
+        let record = decode_entity_record_v1(&row)?.into_parts().0;
         if record.target() != target {
             return Err(corrupt());
         }
@@ -900,36 +855,30 @@ impl AuthoritativePointReader for ProtectedEventReplayReader<'_> {
         &self,
         sequence: CommitSequence,
     ) -> Result<Option<StoredCommitRecordV1>, StorageError> {
-        let commits = self.transaction.open_table(COMMITS).map_err(table_error)?;
-        let events = self.transaction.open_table(EVENTS).map_err(table_error)?;
-        commit_at(&commits, &events, sequence)
+        self.view.commit(sequence)
     }
 
     fn read_provenance(
         &self,
         provenance_id: ProvenanceId,
     ) -> Result<Option<StoredProvenanceRecordV1>, StorageError> {
-        let table = self
-            .transaction
-            .open_table(PROVENANCE)
-            .map_err(table_error)?;
         let key = encode_provenance_key(provenance_id);
-        let Some(row) = table.get(key.as_slice()).map_err(precommit_storage_error)? else {
+        let Some(row) = self.view.point(JournalTable::Provenance, key.as_slice())? else {
             return Ok(None);
         };
-        let record = match decode_command_locator_v1(row.value()) {
+        let record = match decode_command_locator_v1(&row) {
             Ok(locator) => {
                 let locator = locator.into_parts().0;
-                let commits = self.transaction.open_table(COMMITS).map_err(table_error)?;
-                let events = self.transaction.open_table(EVENTS).map_err(table_error)?;
-                let command = command_member_at(&commits, &events, locator.commit_sequence())?
+                let command = self
+                    .view
+                    .command_member(locator.commit_sequence())?
                     .ok_or_else(corrupt)?;
                 if command.base().commit_sequence() != locator.commit_sequence() {
                     return Err(corrupt());
                 }
                 command.base().provenance().clone()
             }
-            Err(_) => decode_provenance_record_v1(row.value())?.into_parts().0,
+            Err(_) => decode_provenance_record_v1(&row)?.into_parts().0,
         };
         if record.provenance_id() != provenance_id {
             return Err(corrupt());
@@ -941,30 +890,51 @@ impl AuthoritativePointReader for ProtectedEventReplayReader<'_> {
         &self,
         event_id: EventId,
     ) -> Result<Option<StoredDurableEventV1>, StorageError> {
-        let commits = self.transaction.open_table(COMMITS).map_err(table_error)?;
-        let events = self.transaction.open_table(EVENTS).map_err(table_error)?;
-        if let Some(CommandAuthorityMember::CapsuleV2(capsule)) =
-            command_member_at(&commits, &events, event_id.commit_sequence())?
-        {
-            let ordinal = usize::try_from(event_id.event_ordinal()).map_err(|_| corrupt())?;
-            let event = capsule.events().get(ordinal).ok_or_else(corrupt)?;
-            if event.event_id() != event_id {
-                return Err(corrupt());
-            }
-            return Ok(Some(event.clone()));
-        }
-        let Some(row) = events
-            .get(encode_event_key(event_id).as_slice())
-            .map_err(precommit_storage_error)?
-        else {
-            return Ok(None);
-        };
-        let event = decode_durable_event_v1(row.value())?.into_parts().0;
+        current_event(self.view, event_id)
+    }
+}
+
+/// The event `event_id` names: from its command capsule when one owns it,
+/// else from its physical event row.
+fn current_event(
+    view: &dyn ConsumerView,
+    event_id: EventId,
+) -> Result<Option<StoredDurableEventV1>, StorageError> {
+    if let Some(CommandAuthorityMember::CapsuleV2(capsule)) =
+        view.command_member(event_id.commit_sequence())?
+    {
+        let ordinal = usize::try_from(event_id.event_ordinal()).map_err(|_| corrupt())?;
+        let event = capsule.events().get(ordinal).ok_or_else(corrupt)?;
         if event.event_id() != event_id {
             return Err(corrupt());
         }
-        Ok(Some(event))
+        return Ok(Some(event.clone()));
     }
+    let Some(row) = view.point(JournalTable::Events, encode_event_key(event_id).as_slice())? else {
+        return Ok(None);
+    };
+    let event = decode_durable_event_v1(&row)?.into_parts().0;
+    if event.event_id() != event_id {
+        return Err(corrupt());
+    }
+    Ok(Some(event))
+}
+
+fn retention_watermark(view: &dyn ConsumerView) -> Result<u64, StorageError> {
+    Ok(
+        match view.point(
+            JournalTable::Meta,
+            crate::layout::META_RETENTION_WATERMARK.as_bytes(),
+        )? {
+            Some(encoded) => {
+                riffdb_storage_api::proto_codec::decode_retention_watermark_v1(&encoded)
+                    .map_err(crate::error::codec_error)?
+                    .value()
+                    .watermark_sequence()
+            }
+            None => 0,
+        },
+    )
 }
 
 fn admission_covers_exact(admission: &EventPolicyAdmissionFenceV1, event_ids: &[EventId]) -> bool {
@@ -984,20 +954,12 @@ fn admission_decision(admission: &EventPolicyAdmissionFenceV1, event_id: EventId
 }
 
 fn revalidate_event_policy_admission(
-    transaction: &crate::store::OperationalWriteTransaction,
+    view: &dyn ConsumerView,
     database_id: DatabaseId,
     admission: &EventPolicyAdmissionFenceV1,
 ) -> Result<bool, StorageError> {
-    let capabilities = transaction.open_table(CAPABILITIES).map_err(table_error)?;
-    let lookups = transaction
-        .open_table(CAPABILITY_TOKENS)
-        .map_err(table_error)?;
-    let Some(current_capability) = crate::administration::capability_from_tables(
-        &capabilities,
-        &lookups,
-        database_id,
-        admission.capability().capability_id(),
-    )?
+    let Some(current_capability) =
+        view.capability(database_id, admission.capability().capability_id())?
     else {
         return Ok(false);
     };
@@ -1013,25 +975,19 @@ fn revalidate_event_policy_admission(
     }
 
     for observation in admission.observations() {
-        let current_event = {
-            let commits = transaction.open_table(COMMITS).map_err(table_error)?;
-            let events = transaction.open_table(EVENTS).map_err(table_error)?;
-            let event_id = observation.event().event_id();
-            match command_member_at(&commits, &events, event_id.commit_sequence())? {
-                Some(CommandAuthorityMember::CapsuleV2(capsule)) => {
-                    let ordinal =
-                        usize::try_from(event_id.event_ordinal()).map_err(|_| corrupt())?;
-                    capsule.events().get(ordinal).cloned().ok_or_else(corrupt)?
-                }
-                Some(CommandAuthorityMember::CapsuleV1(_)) | None => {
-                    let Some(row) = events
-                        .get(encode_event_key(event_id).as_slice())
-                        .map_err(precommit_storage_error)?
-                    else {
-                        return Ok(false);
-                    };
-                    decode_durable_event_v1(row.value())?.into_parts().0
-                }
+        let event_id = observation.event().event_id();
+        let current_event = match view.command_member(event_id.commit_sequence())? {
+            Some(CommandAuthorityMember::CapsuleV2(capsule)) => {
+                let ordinal = usize::try_from(event_id.event_ordinal()).map_err(|_| corrupt())?;
+                capsule.events().get(ordinal).cloned().ok_or_else(corrupt)?
+            }
+            Some(CommandAuthorityMember::CapsuleV1(_)) | None => {
+                let Some(row) =
+                    view.point(JournalTable::Events, encode_event_key(event_id).as_slice())?
+                else {
+                    return Ok(false);
+                };
+                decode_durable_event_v1(&row)?.into_parts().0
             }
         };
         if &current_event != observation.event() {
@@ -1039,22 +995,20 @@ fn revalidate_event_policy_admission(
         }
         let current_record = match observation.event().policy_anchor() {
             None => None,
-            Some(anchor) => {
-                let entities = transaction.open_table(ENTITIES).map_err(table_error)?;
-                let encoded = entities
-                    .get(encode_entity_key(anchor.source().key()))
-                    .map_err(precommit_storage_error)?;
-                encoded
-                    .map(|row| decode_entity_record_v1(row.value()).map(|item| item.into_parts().0))
-                    .transpose()?
-            }
+            Some(anchor) => view
+                .point(
+                    JournalTable::Entities,
+                    encode_entity_key(anchor.source().key()),
+                )?
+                .map(|row| decode_entity_record_v1(&row).map(|item| item.into_parts().0))
+                .transpose()?,
         };
         if current_record.as_ref() != observation.current() {
             return Ok(false);
         }
         for relationship in observation.relationships() {
-            let exists = indexed_relationship_exists_write(
-                transaction,
+            let exists = indexed_relationship_exists(
+                view,
                 relationship.index_prefix(),
                 relationship.partition(),
             )?;
@@ -1066,39 +1020,52 @@ fn revalidate_event_policy_admission(
     Ok(true)
 }
 
-fn indexed_relationship_exists_write(
-    transaction: &crate::store::OperationalWriteTransaction,
+/// Index rows one relationship probe reads per page.
+const RELATIONSHIP_PAGE_ROWS: usize = 256;
+
+fn indexed_relationship_exists(
+    view: &dyn ConsumerView,
     index_prefix: &[u8],
     partition: &riffdb_types::PartitionKey,
 ) -> Result<bool, StorageError> {
     let upper = exclusive_prefix_end(index_prefix)
         .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
-    let indexes = transaction
-        .open_table(SECONDARY_INDEXES)
-        .map_err(table_error)?;
+    let maximum =
+        usize::try_from(riffdb_types::MAX_APPLICATION_QUERY_SCANNED_ROWS).unwrap_or(usize::MAX);
     let mut inspected = 0usize;
-    for row in indexes
-        .range(index_prefix..upper.as_slice())
-        .map_err(precommit_storage_error)?
-    {
-        if inspected
-            == usize::try_from(riffdb_types::MAX_APPLICATION_QUERY_SCANNED_ROWS)
-                .unwrap_or(usize::MAX)
-        {
-            return Err(storage_error(StorageErrorKind::LimitExceeded));
+    let mut start = index_prefix.to_vec();
+    loop {
+        let rows = view.range(
+            JournalTable::SecondaryIndexes,
+            &start,
+            Some(&upper),
+            RELATIONSHIP_PAGE_ROWS,
+        )?;
+        let complete = rows.len() < RELATIONSHIP_PAGE_ROWS;
+        let Some((last, _)) = rows.last() else {
+            return Ok(false);
+        };
+        let mut next = last.clone();
+        next.push(0);
+        for (key, value) in rows {
+            if inspected == maximum {
+                return Err(storage_error(StorageErrorKind::LimitExceeded));
+            }
+            inspected = inspected.saturating_add(1);
+            let key = decode_index_entry_key(&key).map_err(|_| corrupt())?;
+            let entry = decode_index_entry_v2(&value)?.into_parts().0;
+            if entry.key() != &key {
+                return Err(corrupt());
+            }
+            if entry.partition_key() == partition {
+                return Ok(true);
+            }
         }
-        inspected = inspected.saturating_add(1);
-        let (key, value) = row.map_err(precommit_storage_error)?;
-        let key = decode_index_entry_key(key.value()).map_err(|_| corrupt())?;
-        let entry = decode_index_entry_v2(value.value())?.into_parts().0;
-        if entry.key() != &key {
-            return Err(corrupt());
+        if complete {
+            return Ok(false);
         }
-        if entry.partition_key() == partition {
-            return Ok(true);
-        }
+        start = next;
     }
-    Ok(false)
 }
 fn exclusive_prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
     let mut upper = prefix.to_vec();
@@ -1117,36 +1084,23 @@ impl EventConsumerRepository for RedbOperationalPorts {
         &self,
         identity: EventConsumerIdentityHash,
     ) -> Result<Option<EventConsumerSnapshotV1>, StorageError> {
-        let transaction = self.begin_read()?;
-        let database_id = read_database_id_from_read(&transaction)?;
-        let consumers = transaction
-            .open_table(EVENT_CONSUMERS)
-            .map_err(table_error)?;
-        let deliveries = transaction
-            .open_table(EVENT_CONSUMER_DELIVERIES)
-            .map_err(table_error)?;
-        read_snapshot_from_tables(&consumers, &deliveries, database_id, identity)
+        // The published composite view: a transition is visible once its
+        // frame is durable and published (`ADR-0418` decision 4).
+        let access = self.begin_composite_read()?;
+        let database_id = read_database_id(&access)?;
+        read_snapshot(&access, database_id, identity)
     }
 
     fn transition_event_consumer(
         &mut self,
         transition: EventConsumerTransitionV1,
     ) -> Result<EventConsumerTransitionResultV1, StorageError> {
-        let access = self.begin_attributed_write(
-            riffdb_storage_api::ChangelogAttributionV3::EventConsumerTransition,
-        )?;
-        let transaction = access.transaction()?;
-        let database_id = read_database_id_from_write(transaction)?;
+        let write = ConsumerWrite::begin(self)?;
+        let view = write.view()?;
+        let database_id = read_database_id(view)?;
         let identity = transition.consumer_identity_hash();
-        let current = {
-            let consumers = transaction
-                .open_table(EVENT_CONSUMERS)
-                .map_err(table_error)?;
-            let deliveries = transaction
-                .open_table(EVENT_CONSUMER_DELIVERIES)
-                .map_err(table_error)?;
-            read_snapshot_from_tables(&consumers, &deliveries, database_id, identity)?
-        };
+        let label = transition_label(&transition);
+        let current = read_snapshot(view, database_id, identity)?;
         let empty_prefix_anchor = match &transition {
             EventConsumerTransitionV1::CreateAndLease {
                 consumer,
@@ -1176,26 +1130,26 @@ impl EventConsumerRepository for RedbOperationalPorts {
             _ => None,
         };
         if let Some((partition_hash, upper)) = empty_prefix_anchor
-            && !verify_empty_prefix_anchor_in_write(transaction, partition_hash, upper)?
+            && !verify_empty_prefix_anchor(view, partition_hash, upper)?
         {
-            access.abort()?;
+            write.abort()?;
             return Ok(EventConsumerTransitionResultV1::StateChanged);
         }
         let evaluated =
             evaluate_event_consumer_transition(current.clone(), transition).map_err(state_error)?;
         match evaluated {
             EvaluatedEventConsumerTransitionV1::NoChange(result) => {
-                access.abort()?;
+                write.abort()?;
                 Ok(result)
             }
             EvaluatedEventConsumerTransitionV1::Replace(replacement) => {
-                replace_snapshot_with_permit(&access, current.as_ref(), replacement.as_ref())?;
-                access.commit_for(RedbTestOperation::EventConsumerTransition)?;
+                write.replace(current.as_ref(), replacement.as_ref())?;
+                write.commit(label)?;
                 Ok(EventConsumerTransitionResultV1::Applied)
             }
             EvaluatedEventConsumerTransitionV1::Retire(identity) => {
-                remove_snapshot(&access, current.as_ref(), identity)?;
-                access.commit_for(RedbTestOperation::EventConsumerTransition)?;
+                write.remove(current.as_ref(), identity)?;
+                write.commit(label)?;
                 Ok(EventConsumerTransitionResultV1::Applied)
             }
         }
@@ -1204,173 +1158,127 @@ impl EventConsumerRepository for RedbOperationalPorts {
     fn inspect_event_consumer_inventory(
         &self,
     ) -> Result<Vec<EventConsumerSnapshotV1>, StorageError> {
-        let transaction = self.begin_read()?;
-        let database_id = read_database_id_from_read(&transaction)?;
-        let consumers = transaction
-            .open_table(EVENT_CONSUMERS)
-            .map_err(table_error)?;
-        let deliveries = transaction
-            .open_table(EVENT_CONSUMER_DELIVERIES)
-            .map_err(table_error)?;
-        let mut inventory = Vec::new();
-        for entry in consumers.iter().map_err(precommit_storage_error)? {
-            if inventory.len() == MAX_EVENT_CONSUMERS {
-                return Err(corrupt());
-            }
-            let (key, value) = entry.map_err(precommit_storage_error)?;
-            let consumer = decode_event_consumer_v1(value.value())?.into_parts().0;
-            validate_consumer_key(database_id, key.value(), &consumer)?;
-            let rows = read_deliveries(&deliveries, consumer.identity().identity_hash())?;
-            inventory.push(EventConsumerSnapshotV1::new(consumer, rows).map_err(state_error)?);
-        }
-        Ok(inventory)
+        let access = self.begin_composite_read()?;
+        let database_id = read_database_id(&access)?;
+        read_consumers(&access, database_id)?
+            .into_iter()
+            .map(|consumer| {
+                let rows = read_deliveries(&access, consumer.identity().identity_hash())?;
+                EventConsumerSnapshotV1::new(consumer, rows).map_err(state_error)
+            })
+            .collect()
     }
 
     fn event_consumer_retention_low_water(&self) -> Result<Option<u64>, StorageError> {
-        let transaction = self.begin_read()?;
-        let database_id = read_database_id_from_read(&transaction)?;
-        let consumers = transaction
-            .open_table(EVENT_CONSUMERS)
-            .map_err(table_error)?;
-        retention_low_water_from_table(&consumers, database_id)
+        retention_low_water_from_view(&self.begin_composite_read()?)
     }
 }
 
-/// Verifies in O(1) inside the write transaction that an empty-prefix
-/// `scanned_upper` checkpoint names an authoritative event on `partition_hash`
-/// (`F-123`). Returns `Ok(false)` when the anchor was concurrently pruned below
-/// `META_RETENTION_WATERMARK` (so the caller aborts with `StateChanged`), and
-/// fails closed with `InvalidShape` if the anchor never existed.
-fn verify_empty_prefix_anchor_in_write(
-    transaction: &crate::store::OperationalWriteTransaction,
+/// The kill-point label of a consumer transition (`ADR-0418` Checks).
+const fn transition_label(transition: &EventConsumerTransitionV1) -> TransitionLabel {
+    match transition {
+        EventConsumerTransitionV1::CreateAndLease { .. }
+        | EventConsumerTransitionV1::Lease { .. }
+        | EventConsumerTransitionV1::PolicySelect { .. } => TransitionLabel::Lease,
+        EventConsumerTransitionV1::Acknowledge { .. }
+        | EventConsumerTransitionV1::NegativeAcknowledge { .. } => TransitionLabel::Acknowledge,
+        EventConsumerTransitionV1::Seek { .. }
+        | EventConsumerTransitionV1::Retire { .. }
+        | EventConsumerTransitionV1::Recover { .. } => TransitionLabel::Seek,
+    }
+}
+
+/// Verifies in O(1) that an empty-prefix `scanned_upper` checkpoint names an
+/// authoritative event on `partition_hash` (`F-123`), at the state the
+/// transition evaluates against. Returns `Ok(false)` when the anchor was
+/// concurrently pruned below `META_RETENTION_WATERMARK` (so the caller aborts
+/// with `StateChanged`), and fails closed with `InvalidShape` if the anchor
+/// never existed.
+fn verify_empty_prefix_anchor(
+    view: &dyn ConsumerView,
     partition_hash: PartitionKeyHash,
     upper: EventId,
 ) -> Result<bool, StorageError> {
-    let anchor_present = {
-        let commits = transaction.open_table(COMMITS).map_err(table_error)?;
-        let events = transaction.open_table(EVENTS).map_err(table_error)?;
-        match command_member_at(&commits, &events, upper.commit_sequence())? {
-            Some(CommandAuthorityMember::CapsuleV2(capsule)) => {
-                capsule.base().commit().partition_hash() == partition_hash
-                    && capsule
-                        .events()
-                        .iter()
-                        .any(|event| event.event_id() == upper)
-            }
-            Some(CommandAuthorityMember::CapsuleV1(capsule)) => {
-                capsule.commit().partition_hash() == partition_hash
-                    && capsule
-                        .commit()
-                        .events()
-                        .iter()
-                        .any(|event| event.event_id() == upper)
-            }
-            None => {
-                let routes = transaction.open_table(EVENT_ROUTES).map_err(table_error)?;
-                routes
-                    .get(encode_event_route_key(partition_hash, upper).as_slice())
-                    .map_err(precommit_storage_error)?
+    let anchor_present = match view.command_member(upper.commit_sequence())? {
+        Some(CommandAuthorityMember::CapsuleV2(capsule)) => {
+            capsule.base().commit().partition_hash() == partition_hash
+                && capsule
+                    .events()
+                    .iter()
+                    .any(|event| event.event_id() == upper)
+        }
+        Some(CommandAuthorityMember::CapsuleV1(capsule)) => {
+            capsule.commit().partition_hash() == partition_hash
+                && capsule
+                    .commit()
+                    .events()
+                    .iter()
+                    .any(|event| event.event_id() == upper)
+        }
+        None => {
+            view.point(
+                JournalTable::EventRoutes,
+                encode_event_route_key(partition_hash, upper).as_slice(),
+            )?
+            .is_some()
+                && view
+                    .point(JournalTable::Events, encode_event_key(upper).as_slice())?
                     .is_some()
-                    && events
-                        .get(encode_event_key(upper).as_slice())
-                        .map_err(precommit_storage_error)?
-                        .is_some()
-            }
         }
     };
     if anchor_present {
         return Ok(true);
     }
-    let watermark = {
-        let meta = transaction.open_table(META).map_err(table_error)?;
-        match meta
-            .get(crate::layout::META_RETENTION_WATERMARK)
-            .map_err(precommit_storage_error)?
-        {
-            Some(encoded) => {
-                riffdb_storage_api::proto_codec::decode_retention_watermark_v1(encoded.value())
-                    .map_err(crate::error::codec_error)?
-                    .value()
-                    .watermark_sequence()
-            }
-            None => 0,
-        }
-    };
-    if upper.commit_sequence().get() <= watermark {
+    if upper.commit_sequence().get() <= retention_watermark(view)? {
         return Ok(false);
     }
     Err(state_error(ConsumerStateError::InvalidShape))
 }
 
-fn read_database_id_from_read(
-    transaction: &redb::ReadTransaction,
-) -> Result<DatabaseId, StorageError> {
-    let meta = transaction.open_table(META).map_err(table_error)?;
-    let row = meta
-        .get(META_DATABASE_ID)
-        .map_err(precommit_storage_error)?
+fn read_database_id(view: &dyn ConsumerView) -> Result<DatabaseId, StorageError> {
+    let row = view
+        .point(JournalTable::Meta, META_DATABASE_ID.as_bytes())?
         .ok_or_else(corrupt)?;
-    Ok(*decode_database_identity_v1(row.value())?.value())
+    Ok(*decode_database_identity_v1(&row)?.value())
 }
 
-fn read_database_id_from_write(
-    transaction: &crate::store::OperationalWriteTransaction,
-) -> Result<DatabaseId, StorageError> {
-    let meta = transaction.open_table(META).map_err(table_error)?;
-    let row = meta
-        .get(META_DATABASE_ID)
-        .map_err(precommit_storage_error)?
-        .ok_or_else(corrupt)?;
-    Ok(*decode_database_identity_v1(row.value())?.value())
-}
-
-pub(crate) fn read_snapshot_from_tables<C, D>(
-    consumers: &C,
-    deliveries: &D,
+/// The consumer `identity` and its delivery rows, at `view`.
+pub(crate) fn read_snapshot(
+    view: &dyn ConsumerView,
     database_id: DatabaseId,
     identity: EventConsumerIdentityHash,
-) -> Result<Option<EventConsumerSnapshotV1>, StorageError>
-where
-    C: ReadableTable<&'static [u8], &'static [u8]>,
-    D: ReadableTable<&'static [u8], &'static [u8]>,
-{
+) -> Result<Option<EventConsumerSnapshotV1>, StorageError> {
     let key = encode_event_consumer_key(identity);
-    let Some(row) = consumers
-        .get(key.as_slice())
-        .map_err(precommit_storage_error)?
-    else {
+    let Some(row) = view.point(JournalTable::EventConsumers, key.as_slice())? else {
         return Ok(None);
     };
-    let consumer = decode_event_consumer_v1(row.value())?.into_parts().0;
+    let consumer = decode_event_consumer_v1(&row)?.into_parts().0;
     validate_consumer_key(database_id, key.as_slice(), &consumer)?;
-    let delivery_rows = read_deliveries(deliveries, identity)?;
+    let delivery_rows = read_deliveries(view, identity)?;
     EventConsumerSnapshotV1::new(consumer, delivery_rows)
         .map(Some)
         .map_err(state_error)
 }
 
-fn read_deliveries<D>(
-    table: &D,
+fn read_deliveries(
+    view: &dyn ConsumerView,
     identity: EventConsumerIdentityHash,
-) -> Result<Vec<StoredEventConsumerDeliveryV1>, StorageError>
-where
-    D: ReadableTable<&'static [u8], &'static [u8]>,
-{
-    let (lower, upper) = delivery_bounds(identity);
-    let mut rows = Vec::new();
-    for entry in table
-        .range(lower.as_slice()..=upper.as_slice())
-        .map_err(precommit_storage_error)?
-    {
-        if rows.len() == MAX_CONSUMER_DELIVERY_RECORDS {
-            return Err(corrupt());
-        }
-        let (key, value) = entry.map_err(precommit_storage_error)?;
+) -> Result<Vec<StoredEventConsumerDeliveryV1>, StorageError> {
+    let (lower, end) = delivery_bounds(identity);
+    let entries = view.range(
+        JournalTable::EventConsumerDeliveries,
+        lower.as_slice(),
+        Some(end.as_slice()),
+        MAX_CONSUMER_DELIVERY_RECORDS.saturating_add(1),
+    )?;
+    if entries.len() > MAX_CONSUMER_DELIVERY_RECORDS {
+        return Err(corrupt());
+    }
+    let mut rows = Vec::with_capacity(entries.len());
+    for (key, value) in entries {
         let (key_identity, event_id) =
-            decode_event_consumer_delivery_key(key.value()).map_err(|_| corrupt())?;
-        let delivery = decode_event_consumer_delivery_v1(value.value())?
-            .into_parts()
-            .0;
+            decode_event_consumer_delivery_key(&key).map_err(|_| corrupt())?;
+        let delivery = decode_event_consumer_delivery_v1(&value)?.into_parts().0;
         if key_identity != identity
             || delivery.consumer_identity_hash() != identity
             || delivery.event_id() != event_id
@@ -1382,91 +1290,40 @@ where
     Ok(rows)
 }
 
-fn replace_snapshot(
-    access: &crate::store::RedbWriteAccess,
-    current: Option<&EventConsumerSnapshotV1>,
-    replacement: &EventConsumerSnapshotV1,
-) -> Result<(), StorageError> {
-    let transaction = access.transaction()?;
-    let identity = replacement.consumer().identity().identity_hash();
-    remove_snapshot(access, current, identity)?;
-    let consumer_key = encode_event_consumer_key(identity);
-    let consumer_value = encode_event_consumer_v1(replacement.consumer())?;
-    let mut consumers = transaction
-        .open_table(EVENT_CONSUMERS)
-        .map_err(table_error)?;
-    if current.is_none()
-        && consumers.len().map_err(precommit_storage_error)? >= MAX_EVENT_CONSUMERS as u64
-    {
-        return Err(storage_error(StorageErrorKind::LimitExceeded));
-    }
-    if consumers
-        .insert(consumer_key.as_slice(), consumer_value.as_bytes())
-        .map_err(precommit_storage_error)?
-        .is_some()
-    {
+/// Every consumer row at `view`, checked against its key and database.
+fn read_consumers(
+    view: &dyn ConsumerView,
+    database_id: DatabaseId,
+) -> Result<Vec<StoredEventConsumerV1>, StorageError> {
+    let entries = view.range(
+        JournalTable::EventConsumers,
+        &[],
+        None,
+        MAX_EVENT_CONSUMERS.saturating_add(1),
+    )?;
+    if entries.len() > MAX_EVENT_CONSUMERS {
         return Err(corrupt());
     }
-    drop(consumers);
-    let mut deliveries = transaction
-        .open_table(EVENT_CONSUMER_DELIVERIES)
-        .map_err(table_error)?;
-    for delivery in replacement.deliveries() {
-        let key = encode_event_consumer_delivery_key(identity, delivery.event_id());
-        let value = encode_event_consumer_delivery_v1(delivery)?;
-        if deliveries
-            .insert(key.as_slice(), value.as_bytes())
-            .map_err(precommit_storage_error)?
-            .is_some()
-        {
-            return Err(corrupt());
-        }
-    }
-    Ok(())
+    entries
+        .into_iter()
+        .map(|(key, value)| {
+            let consumer = decode_event_consumer_v1(&value)?.into_parts().0;
+            validate_consumer_key(database_id, &key, &consumer)?;
+            Ok(consumer)
+        })
+        .collect()
 }
 
-fn replace_snapshot_with_permit(
-    access: &crate::store::RedbWriteAccess,
-    current: Option<&EventConsumerSnapshotV1>,
-    replacement: &EventConsumerSnapshotV1,
-) -> Result<(), StorageError> {
-    replace_snapshot(access, current, replacement)
-}
-
-fn remove_snapshot(
-    access: &crate::store::RedbWriteAccess,
-    current: Option<&EventConsumerSnapshotV1>,
-    identity: EventConsumerIdentityHash,
-) -> Result<(), StorageError> {
-    let transaction = access.transaction()?;
-    let consumer_key = encode_event_consumer_key(identity);
-    let mut consumers = transaction
-        .open_table(EVENT_CONSUMERS)
-        .map_err(table_error)?;
-    let removed = consumers
-        .remove(consumer_key.as_slice())
-        .map_err(precommit_storage_error)?;
-    if removed.is_some() != current.is_some() {
-        return Err(corrupt());
-    }
-    drop(removed);
-    drop(consumers);
-    let mut deliveries = transaction
-        .open_table(EVENT_CONSUMER_DELIVERIES)
-        .map_err(table_error)?;
-    if let Some(current) = current {
-        for delivery in current.deliveries() {
-            let key = encode_event_consumer_delivery_key(identity, delivery.event_id());
-            if deliveries
-                .remove(key.as_slice())
-                .map_err(precommit_storage_error)?
-                .is_none()
-            {
-                return Err(corrupt());
-            }
-        }
-    }
-    Ok(())
+/// The lowest retention frontier of every consumer at `view`: the published
+/// composite view for an online retention step (`ADR-0418` decision 4).
+pub(crate) fn retention_low_water_from_view(
+    view: &dyn ConsumerView,
+) -> Result<Option<u64>, StorageError> {
+    let database_id = read_database_id(view)?;
+    Ok(read_consumers(view, database_id)?
+        .iter()
+        .map(|consumer| consumer.checkpoint().retention_frontier())
+        .min())
 }
 
 #[cfg(test)]
@@ -1535,12 +1392,13 @@ mod tests {
         .into_operational_after_catalog_validation()
         .expect("activate ports");
 
-        let access = ports.begin_write().expect("begin consumer write");
+        let write = ConsumerWrite::begin(&ports).expect("begin consumer write");
         let replacement = replacement();
-        replace_snapshot_with_permit(&access, None, &replacement)
-            .expect("typed replacement permit stages exact mutation set");
-        access
-            .commit_for(RedbTestOperation::EventConsumerTransition)
+        write
+            .replace(None, &replacement)
+            .expect("typed replacement stages exact mutation set");
+        write
+            .commit(TransitionLabel::Seek)
             .expect("consumer replacement preserves coverage");
 
         let continuation = ports.begin_write().expect("begin continuation");
@@ -1549,9 +1407,12 @@ mod tests {
 
     // req: OUT-001, OUT-002, TXN-042, REC-001
     #[test]
-    fn restored_consumer_recovery_commits_metadata_while_locator_source_is_pending() {
+    fn restored_consumer_recovery_waits_for_the_pending_locator_source_then_commits_metadata() {
         let path = TestDatabasePath::new("pending-restored-consumer-recovery");
-        let mut store = RedbStore::open(&path.0).unwrap();
+        // A restore stamps a materialized backup, so the seed commits directly.
+        let mut store =
+            RedbStore::open_with_commit_profile(&path.0, crate::RedbCommitProfile::Hardened)
+                .unwrap();
         store.initialize_database(test_database_id()).unwrap();
         let ports = RedbDormantPorts {
             shared: store.shared,
@@ -1560,15 +1421,9 @@ mod tests {
         .unwrap();
         let original = replacement();
         let identity = original.consumer().identity().identity_hash();
-        let access = ports
-            .begin_attributed_write(
-                riffdb_storage_api::ChangelogAttributionV3::EventConsumerTransition,
-            )
-            .unwrap();
-        replace_snapshot_with_permit(&access, None, &original).unwrap();
-        access
-            .commit_for(RedbTestOperation::EventConsumerTransition)
-            .unwrap();
+        let write = ConsumerWrite::begin(&ports).unwrap();
+        write.replace(None, &original).unwrap();
+        write.commit(TransitionLabel::Seek).unwrap();
         assert_eq!(
             ports.inspect_event_consumer(identity).unwrap(),
             Some(original.clone())
@@ -1591,16 +1446,29 @@ mod tests {
         };
         let source = ports.begin_composite_read().unwrap();
         assert!(source.locator_capability().is_pending());
-        let dormant_probe = ports
-            .begin_attributed_write(
-                riffdb_storage_api::ChangelogAttributionV3::EventConsumerTransition,
-            )
-            .unwrap();
-        assert!(dormant_probe.transient_indexes_dormant().unwrap());
-        dormant_probe.abort().unwrap();
         let before = crate::changelog_v3_cursor::history(&source).unwrap();
         assert_eq!(before.lineage().history_incarnation(), 2);
         let observed_at = Timestamp::new(10, 0).unwrap();
+        // A Standard consumer transition is journaled, so it waits for the
+        // native source: refused `Unavailable`, with nothing written, until
+        // the locator builder the refusal starts completes (`ADR-0418`
+        // decision 8).
+        assert_eq!(
+            riffdb_storage_api::recover_event_consumers(&mut ports, observed_at, 2)
+                .unwrap_err()
+                .kind(),
+            StorageErrorKind::Unavailable
+        );
+        assert!(
+            crate::changelog_v3_cursor::history(&ports.begin_composite_read().unwrap()).unwrap()
+                == before
+        );
+        ports
+            .begin_composite_read()
+            .unwrap()
+            .locator_capability()
+            .wait_for_builder_for_test()
+            .unwrap();
         riffdb_storage_api::recover_event_consumers(&mut ports, observed_at, 2)
             .expect("incarnation-only consumer recovery does not require command membership");
         let recovered = ports.inspect_event_consumer(identity).unwrap().unwrap();
@@ -1626,17 +1494,6 @@ mod tests {
             before.tail().sequence().checked_next().unwrap()
         );
         assert_eq!(after.tail().frontier(), before.tail().frontier());
-        assert!(source.locator_capability().is_pending());
-        assert_eq!(
-            source
-                .locator_capability()
-                .require_complete()
-                .err()
-                .unwrap()
-                .kind(),
-            StorageErrorKind::Unavailable,
-            "metadata recovery cannot turn the old Pending source into an absence proof"
-        );
         match current.locator_capability().require_complete() {
             Ok(generation) => assert_eq!(generation.coverage(), None),
             Err(error) => assert_eq!(error.kind(), StorageErrorKind::Unavailable),
@@ -1656,13 +1513,6 @@ mod tests {
                 .coverage(),
             None
         );
-        let dormant_probe = ports
-            .begin_attributed_write(
-                riffdb_storage_api::ChangelogAttributionV3::EventConsumerTransition,
-            )
-            .unwrap();
-        assert!(!dormant_probe.transient_indexes_dormant().unwrap());
-        dormant_probe.abort().unwrap();
     }
     // req: TXN-042, REC-001, STO-032
     #[test]
@@ -1700,7 +1550,7 @@ mod tests {
             .insert(crate::layout::META_HISTORY_INCARNATION, altered.as_bytes())
             .unwrap();
         let error = access
-            .commit_for(RedbTestOperation::EventConsumerTransition)
+            .commit_for(crate::hooks::RedbTestOperation::EventConsumerTransition)
             .unwrap_err();
         assert_eq!(
             error.kind(),
@@ -1730,6 +1580,55 @@ mod tests {
             StorageErrorKind::Unavailable
         );
     }
+}
+
+/// The consumer `identity` and its delivery rows in a materialized store's
+/// tables, for startup's structural inspection.
+pub(crate) fn read_snapshot_from_tables<C, D>(
+    consumers: &C,
+    deliveries: &D,
+    database_id: DatabaseId,
+    identity: EventConsumerIdentityHash,
+) -> Result<Option<EventConsumerSnapshotV1>, StorageError>
+where
+    C: ReadableTable<&'static [u8], &'static [u8]>,
+    D: ReadableTable<&'static [u8], &'static [u8]>,
+{
+    let key = encode_event_consumer_key(identity);
+    let Some(row) = consumers
+        .get(key.as_slice())
+        .map_err(precommit_storage_error)?
+    else {
+        return Ok(None);
+    };
+    let consumer = decode_event_consumer_v1(row.value())?.into_parts().0;
+    validate_consumer_key(database_id, key.as_slice(), &consumer)?;
+    let (lower, end) = delivery_bounds(identity);
+    let mut rows = Vec::new();
+    for entry in deliveries
+        .range::<&[u8]>(lower.as_slice()..end.as_slice())
+        .map_err(precommit_storage_error)?
+    {
+        if rows.len() == MAX_CONSUMER_DELIVERY_RECORDS {
+            return Err(corrupt());
+        }
+        let (key, value) = entry.map_err(precommit_storage_error)?;
+        let (key_identity, event_id) =
+            decode_event_consumer_delivery_key(key.value()).map_err(|_| corrupt())?;
+        let delivery = decode_event_consumer_delivery_v1(value.value())?
+            .into_parts()
+            .0;
+        if key_identity != identity
+            || delivery.consumer_identity_hash() != identity
+            || delivery.event_id() != event_id
+        {
+            return Err(corrupt());
+        }
+        rows.push(delivery);
+    }
+    EventConsumerSnapshotV1::new(consumer, rows)
+        .map(Some)
+        .map_err(state_error)
 }
 
 pub(crate) fn retention_low_water_from_table<T>(
@@ -1773,12 +1672,15 @@ fn validate_consumer_key(
     Ok(())
 }
 
-fn delivery_bounds(identity: EventConsumerIdentityHash) -> ([u8; 44], [u8; 44]) {
+/// The first delivery key of `identity`, and the exclusive end past its
+/// last: delivery keys are 44 bytes, so the largest one then a zero byte.
+fn delivery_bounds(identity: EventConsumerIdentityHash) -> ([u8; 44], [u8; 45]) {
     let mut lower = [0_u8; 44];
     lower[..32].copy_from_slice(identity.as_bytes());
-    let mut upper = lower;
-    upper[32..].fill(u8::MAX);
-    (lower, upper)
+    let mut end = [u8::MAX; 45];
+    end[..32].copy_from_slice(identity.as_bytes());
+    end[44] = 0;
+    (lower, end)
 }
 
 fn state_error(error: ConsumerStateError) -> StorageError {

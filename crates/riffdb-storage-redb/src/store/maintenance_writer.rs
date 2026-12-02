@@ -1,6 +1,7 @@
 //! Closed administration and retention submission through the existing journal lane.
 
 use super::*;
+use crate::journal::transition_kill::{TransitionKillStep, TransitionLabel};
 
 impl RedbWriteAccess {
     pub(crate) fn stage_retention_mutation(
@@ -91,11 +92,38 @@ impl RedbWriteAccess {
     }
 
     pub(crate) fn submit_saga_transitions(self, count: usize) -> Result<(), StorageError> {
-        use riffdb_storage_api::DeferredServiceAuditFence;
+        self.submit_journaled_transition(JournaledTransition::Saga(count))
+    }
 
-        let fence = self.submit_maintenance(Vec::new(), None, None, Some(count))?;
-        Box::new(fence).wait()?;
+    /// Submits one closed journaled transition frame and returns once it is
+    /// durable by the group sync and its successor is published (`ADR-0263`
+    /// decision 5, `ADR-0418` decision 4).
+    pub(crate) fn submit_journaled_transition(
+        self,
+        transition: JournaledTransition,
+    ) -> Result<(), StorageError> {
+        let label = transition.label();
+        let fence = self.submit_maintenance(Vec::new(), None, None, Some(transition))?;
+        fence.wait_labelled(label)?;
+        if let Some(label) = label {
+            crate::journal::transition_kill::reach(label, TransitionKillStep::AfterReturn);
+        }
         Ok(())
+    }
+
+    /// The composite view this write sequences against: every frame sequenced
+    /// ahead of it, durable or not (`ADR-0418` decision 3).
+    pub(crate) fn sequenced_view(&self) -> Result<RedbReadAccess, StorageError> {
+        if !matches!(
+            self.ownership,
+            Some(RedbWriteOwnership::ServiceAudit { .. })
+        ) {
+            return Err(storage_error(StorageErrorKind::InvariantViolation));
+        }
+        self.composite_predecessor
+            .clone()
+            .map(RedbReadAccess::Composite)
+            .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))
     }
 
     fn submit_maintenance(
@@ -103,8 +131,16 @@ impl RedbWriteAccess {
         results: Vec<riffdb_storage_api::ServiceAuditAppendResult>,
         prune: Option<RetentionPrunePublication>,
         source_cut: Option<crate::journal::SourceReclamationProof>,
-        saga_count: Option<usize>,
+        mut transition: Option<JournaledTransition>,
     ) -> Result<RedbSubmittedServiceAuditFence, StorageError> {
+        let saga_count = match &transition {
+            Some(JournaledTransition::Saga(count)) => Some(*count),
+            Some(JournaledTransition::Outbox { .. } | JournaledTransition::EventConsumer(_))
+            | None => None,
+        };
+        let transient_delta = transition
+            .as_mut()
+            .and_then(JournaledTransition::take_delta);
         let ownership = self
             .ownership
             .take()
@@ -121,22 +157,25 @@ impl RedbWriteAccess {
                 )
             })
             .count();
-        let transition_count = saga_count.unwrap_or_else(|| {
-            if prune.is_some() || source_cut.is_some() {
-                1
-            } else {
-                audit_count
-            }
-        });
-        let operation = if saga_count.is_some() {
-            RedbTestOperation::ApplicationInstallationCampaign
+        let transition_count = transition.as_ref().map_or_else(
+            || {
+                if prune.is_some() || source_cut.is_some() {
+                    1
+                } else {
+                    audit_count
+                }
+            },
+            JournaledTransition::count,
+        );
+        let operation = if let Some(transition) = &transition {
+            transition.operation()
         } else if prune.is_some() {
             RedbTestOperation::OnlineRetentionStep
         } else {
             RedbTestOperation::ServiceAudit
         };
-        let attribution = if saga_count.is_some() {
-            riffdb_storage_api::ChangelogAttributionV3::ApplicationInstallationCampaign
+        let attribution = if let Some(transition) = &transition {
+            transition.attribution()
         } else if source_cut.is_some() {
             riffdb_storage_api::ChangelogAttributionV3::HistoryReclamation
         } else if prune.is_some() {
@@ -144,8 +183,8 @@ impl RedbWriteAccess {
         } else {
             riffdb_storage_api::ChangelogAttributionV3::JournaledServiceAudit
         };
-        let kind = if saga_count.is_some() {
-            riffdb_storage_api::CompositeFrameKindV1::SagaTransition
+        let kind = if let Some(transition) = &transition {
+            transition.composite_kind()
         } else if source_cut.is_some() {
             riffdb_storage_api::CompositeFrameKindV1::SourceReclamation
         } else if prune.is_some() {
@@ -219,7 +258,7 @@ impl RedbWriteAccess {
             .composite_predecessor
             .take()
             .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
-        if saga_count.is_some() {
+        if transition.is_some() {
             if self.shared.is_follower_mode() {
                 return Err(storage_error(StorageErrorKind::Unavailable));
             }
@@ -235,7 +274,7 @@ impl RedbWriteAccess {
         {
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
-        if saga_count.is_none()
+        if transition.is_none()
             && let Some(controller) = &self.shared.test_controller
         {
             controller.before_commit(operation)?;
@@ -313,6 +352,23 @@ impl RedbWriteAccess {
                 frame.encode().map_err(journal_storage_error)?
             } else if saga_count.is_some() {
                 crate::journal::JournalFrame::encode_buffered_saga(
+                    runtime.database_id,
+                    predecessor_sequence,
+                    predecessor_administration_sequence,
+                    u16::try_from(transition_count)
+                        .map_err(|_| storage_error(StorageErrorKind::LimitExceeded))?,
+                    runtime.last_hash,
+                    mutations,
+                    frame_changelog_binding(changelog_successor.as_ref())
+                        .ok_or_else(|| storage_error(StorageErrorKind::IncompatibleFormat))?,
+                )
+                .map_err(journal_storage_error)?
+            } else if let Some(frame_kind) = transition
+                .as_ref()
+                .and_then(JournaledTransition::frame_kind)
+            {
+                crate::journal::JournalFrame::encode_buffered_transition(
+                    frame_kind,
                     runtime.database_id,
                     predecessor_sequence,
                     predecessor_administration_sequence,
@@ -488,13 +544,23 @@ impl RedbWriteAccess {
             crate::source_usage_footprint::SourceUsageFootprint::require_no_source_overlay(
                 &checkpoint_mutations,
             )?;
-            if saga_count.is_some() {
-                self.shared.ensure_saga_journal_reader_fenced()?;
+            if transition.is_some() {
+                if saga_count.is_some() {
+                    self.shared.ensure_saga_journal_reader_fenced()?;
+                }
                 if let Some(controller) = &self.shared.test_controller {
                     controller.before_commit(operation)?;
                 }
             }
+            let kill_label = transition.as_ref().and_then(JournaledTransition::label);
+            if let Some(label) = kill_label {
+                crate::journal::transition_kill::reach(label, TransitionKillStep::AfterStaging);
+            }
             let receipt = runtime.lane.submit(frame).map_err(journal_io_error)?;
+            if let Some(label) = kill_label {
+                crate::journal::transition_kill::note_appended(label, frame_hash);
+                crate::journal::transition_kill::reach(label, TransitionKillStep::AfterLaneAppend);
+            }
             runtime.changelog_history = if source_cut.is_some() {
                 crate::changelog_v3_cursor::history(&RedbReadAccess::Composite(
                     composite_successor.clone(),
@@ -577,6 +643,7 @@ impl RedbWriteAccess {
                 audit_count,
                 prune,
                 source_reclamation: source_cut.is_some(),
+                transient_delta,
                 encoded_bytes,
                 predecessor_sequence,
                 covered_sequence,
@@ -608,6 +675,85 @@ impl RedbWriteAccess {
         self.shared.finish_source_requested_publication()?;
         drop(ownership);
         Ok(fence)
+    }
+}
+
+/// One closed transition frame submitted through the maintenance writer.
+pub(crate) enum JournaledTransition {
+    /// `count` saga row transitions (`ADR-0354`).
+    Saga(usize),
+    /// `count` outbox status transitions and their pending-outbox index delta
+    /// (`ADR-0418`).
+    Outbox {
+        count: usize,
+        delta: Option<TransientIndexDelta>,
+        label: TransitionLabel,
+    },
+    /// One event-consumer transition (`ADR-0418`).
+    EventConsumer(TransitionLabel),
+}
+
+impl JournaledTransition {
+    fn count(&self) -> usize {
+        match self {
+            Self::Saga(count) | Self::Outbox { count, .. } => *count,
+            Self::EventConsumer(_) => 1,
+        }
+    }
+
+    const fn label(&self) -> Option<TransitionLabel> {
+        match self {
+            Self::Saga(_) => None,
+            Self::Outbox { label, .. } | Self::EventConsumer(label) => Some(*label),
+        }
+    }
+
+    fn take_delta(&mut self) -> Option<TransientIndexDelta> {
+        match self {
+            Self::Outbox { delta, .. } => delta.take(),
+            Self::Saga(_) | Self::EventConsumer(_) => None,
+        }
+    }
+
+    const fn operation(&self) -> RedbTestOperation {
+        match self {
+            Self::Saga(_) => RedbTestOperation::ApplicationInstallationCampaign,
+            Self::Outbox { .. } => RedbTestOperation::OutboxTransition,
+            Self::EventConsumer(_) => RedbTestOperation::EventConsumerTransition,
+        }
+    }
+
+    const fn attribution(&self) -> riffdb_storage_api::ChangelogAttributionV3 {
+        match self {
+            Self::Saga(_) => {
+                riffdb_storage_api::ChangelogAttributionV3::ApplicationInstallationCampaign
+            }
+            Self::Outbox { .. } => riffdb_storage_api::ChangelogAttributionV3::OutboxTransition,
+            Self::EventConsumer(_) => {
+                riffdb_storage_api::ChangelogAttributionV3::EventConsumerTransition
+            }
+        }
+    }
+
+    const fn composite_kind(&self) -> riffdb_storage_api::CompositeFrameKindV1 {
+        match self {
+            Self::Saga(_) => riffdb_storage_api::CompositeFrameKindV1::SagaTransition,
+            Self::Outbox { .. } => riffdb_storage_api::CompositeFrameKindV1::OutboxTransition,
+            Self::EventConsumer(_) => {
+                riffdb_storage_api::CompositeFrameKindV1::EventConsumerTransition
+            }
+        }
+    }
+
+    /// The version 7 frame kind; a saga encodes its own version 6 frame.
+    const fn frame_kind(&self) -> Option<crate::journal::JournalFrameKind> {
+        match self {
+            Self::Saga(_) => None,
+            Self::Outbox { .. } => Some(crate::journal::JournalFrameKind::OutboxTransition),
+            Self::EventConsumer(_) => {
+                Some(crate::journal::JournalFrameKind::EventConsumerTransition)
+            }
+        }
     }
 }
 

@@ -155,6 +155,9 @@ impl PreparedPrune {
         let holds = load_holds(&read)?;
         let mut fences = derived.collect_online_retention_fencing_inputs(&read, &holds)?;
         fences.durable_application_head = Some(access_head(&read)?);
+        // Journaled consumer transitions: the composite view's low water
+        // (`ADR-0418` decision 4).
+        fences.consumer_low_water = crate::consumer::retention_low_water_from_view(&read)?;
         let target = fences
             .durable_application_head
             .unwrap_or(0)

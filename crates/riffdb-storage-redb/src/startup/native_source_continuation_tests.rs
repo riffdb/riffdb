@@ -84,18 +84,15 @@ fn native_prune_then_outbox_drain_preserves_source_validation_qualification() {
     let stages = ports.shared_ports().outbox_stage_census_v1();
     assert_eq!(
         stages.map(|stage| stage[0]),
-        [2; 8],
-        "actual claim and completion must each be attributed at the native writer"
+        [0; 8],
+        "journaled claim and completion make no direct commit and no drain (ADR-0418)"
     );
     let epoch = ports
         .shared
         .source_continuation_epoch
         .load(Ordering::Acquire);
-    let before = crate::changelog_v3_roots::validate_retained_history(
-        &ports.shared.database.begin_read().unwrap(),
-    )
-    .unwrap()
-    .unwrap();
+    let before =
+        crate::changelog_v3_cursor::history(&ports.begin_composite_read().unwrap()).unwrap();
     ports.emit_logical_bytes_for_test(NonZeroU64::MIN).unwrap();
     let measured_before = ports
         .measure_logical_bytes_for_test(NonZeroU64::MIN)
@@ -198,11 +195,8 @@ fn native_prune_then_outbox_drain_preserves_source_validation_qualification() {
         successor_epoch, epoch,
         "checked canonical prune materialization must not discard the source proof"
     );
-    let after = crate::changelog_v3_roots::validate_retained_history(
-        &ports.shared.database.begin_read().unwrap(),
-    )
-    .unwrap()
-    .unwrap();
+    let after =
+        crate::changelog_v3_cursor::history(&ports.begin_composite_read().unwrap()).unwrap();
     assert_eq!(after.minimum_resume(), before.minimum_resume());
     assert_eq!(
         after.tail().sequence().get(),
@@ -304,6 +298,9 @@ fn eligible_native_extent_retries_after_global_barrier_release_without_scanning_
             ports.succeed_outbox(&success).unwrap(),
             OutboxTransitionResultV1::Applied(success.updated().clone())
         );
+        // The journaled transitions (`ADR-0418`) materialize first, so the
+        // old reader pins the checkpoint root, not the journal suffix.
+        ports.shared.checkpoint_offline_source_for_test().unwrap();
         let old_reader = (blocker == "reader").then(|| ports.open_owned_snapshot().unwrap());
         if blocker != "source" {
             assert!(control.reclaim_history().unwrap());
@@ -353,6 +350,9 @@ fn eligible_native_extent_retries_after_global_barrier_release_without_scanning_
             footer.generation + 256,
         )
         .unwrap();
+        if blocker != "source" {
+            advance_history_past_sealed_extent(&ports, &mut control);
+        }
         let mut before = crate::changelog_v3_roots::validate_retained_history(
             &ports.shared.database.begin_read().unwrap(),
         )
@@ -405,6 +405,7 @@ fn eligible_native_extent_retries_after_global_barrier_release_without_scanning_
         drop(writer);
         if blocker == "source" {
             assert!(control.reclaim_history().unwrap());
+            advance_history_past_sealed_extent(&ports, &mut control);
             before = crate::changelog_v3_roots::validate_retained_history(
                 &ports.shared.database.begin_read().unwrap(),
             )
@@ -469,6 +470,18 @@ fn eligible_native_extent_retries_after_global_barrier_release_without_scanning_
             before
         );
     }
+}
+
+/// The journaled outbox success (`ADR-0418`) is the sealed extent's last
+/// frame and the history tail. One later command, in the renewed extent,
+/// lets history reclamation pass every sealed frame.
+fn advance_history_past_sealed_extent(
+    ports: &crate::RedbOperationalPorts,
+    control: &mut crate::store::ReplicationSourceControl,
+) {
+    super::native_source_command_fixture::append_with_outcome(ports, 3).unwrap();
+    ports.shared.checkpoint_offline_source_for_test().unwrap();
+    assert!(control.reclaim_history().unwrap());
 }
 
 /// `ADR-0416` Amendment 1 on the group-commit journal: journaled application
