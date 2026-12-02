@@ -1,0 +1,217 @@
+---
+adr: "0418"
+title: Outbox And Event Consumer Transitions Commit Through The Journal
+status: proposed
+tier: guarantee
+date: 2026-12-02
+accepted: null
+acceptance: null
+requires: [ADR-0263, ADR-0271, ADR-0284, ADR-0354, ADR-0399, ADR-0416]
+amends:
+  - ADR-0263 Amendment 1, which lists consumer and outbox transitions among the direct lanes; under Standard they become journaled history (decision 1).
+  - ADR-0271 decision 5's drain bound, which no longer applies to outbox or event-consumer transitions because they drain nothing (decision 9).
+  - ADR-0399 decision 5's identity, which advances to writer 5 and minimum reader 5 (decision 10).
+supersedes: []
+requirements: [EFF-002, CON-002, CON-003, CON-004, CON-006, REC-001, REC-002, REP-002]
+packages: [WP-1012]
+obligations:
+  - id: delivery-beside-ordered-writes-never-drains
+    description: Outbox delivery and consumer acknowledgement keep up beside ordered writes at the C3D 32-client rate through a real daemon under production durability, and no transition drains the journal, waits for a checkpoint or commits directly.
+    package: WP-1012
+    proof: sustained_delivery_beside_ordered_writes_never_drains
+  - id: crash-at-each-step-applies-exactly-once
+    description: A kill at each step of a journaled outbox or consumer transition leaves every acknowledged transition applied once with one receipt, no unacknowledged transition partly applied, no new commit, event or outcome, and no delivery before durable acknowledgement.
+    package: WP-1012
+    proof: journaled_transition_crash_at_each_step_applies_exactly_once
+  - id: follower-applies-journaled-transitions
+    description: A follower applies journaled outbox and consumer transitions as ordinary history, matching the primary's rows and receipts without moving the qualification epoch, and a promoted follower delivers the remaining events.
+    package: WP-1012
+    proof: follower_applies_journaled_transitions_as_ordinary_history
+review_triggers:
+  - A Standard outbox or event-consumer transition commits directly to redb, materializes journal frames, or waits for a checkpoint, under the writer lease or otherwise.
+  - A claim, lease, acknowledgement or status change is returned, or an event is delivered, before the frame carrying it is durable and published.
+  - A transition frame carries a mutation outside its closed shape or advances an application or administration sequence, or a before-image differs from its expected hash at checkpoint or recovery without a typed corruption refusal.
+  - A follower's outbox or consumer rows or receipts differ from the primary's, or a transition frame moves the ADR-0416 qualification epoch.
+  - A binary opens a store written under the other format identity.
+---
+# ADR-0418: Outbox And Event Consumer Transitions Commit Through The Journal
+
+## Context
+
+Outbox status transitions (claim and success groups, renew, retry, dead letter; ADR-0273,
+ADR-0284) and event-consumer transitions (create, lease, lease coordination with expired-lease
+recovery, acknowledgement resolution, seek, retire) commit directly to redb with Immediate
+durability under the writer lease (`store.rs` `begin_attributed_write_inner`,
+`derived.rs` `transition_outbox`, `consumer.rs`). One V3 receipt chain orders journaled and
+direct receipts, so before each such commit every acknowledged frame ahead of it is
+materialized, and ADR-0271 decision 5 bounds that drain to 256 transitions or 1 MiB. Two
+consumer reads (`replay_protected_events`, `validate_protected_event_consumer_lease`) open
+and abort a write transaction only as a safe point, and drain the same way. The cost is
+(a) a liveness limit: delivery stalls once ordered writes outpace the drain, which ADR-0417
+(proposed) raises to several thousand per second without removing; and (b) throughput: the
+direct commit's syncs under the lease held ordered writes to 530 to 2,000 per second while an
+outbox admitted every 0 to 20 ms, against 3,800 to 4,500 otherwise (ADR-0417 option 3).
+
+These transitions are compare-and-swap writes of small authoritative rows. Retention pruning
+(ADR-0263 Amendment 5) and saga transitions (ADR-0354) had the same shape and moved onto the
+journal: stage under the lease against the composite view, encode a closed frame, share the
+ordered writer's group sync, materialize at checkpoint. PostgreSQL treats a queue's state
+change the same way: it is a WAL record like any other row update.
+
+## Decision
+
+1. **Scope.** Under the Standard profile every outbox status transition and every
+   event-consumer transition commits as one journal frame through the ordered writer and its
+   group sync. None commits directly to redb, materializes the journal suffix, or waits for a
+   checkpoint. The two safe-point reads become composite reads and write nothing. The Hardened
+   profile has no journal and keeps its Immediate redb commit, as ADR-0354 keeps for sagas.
+2. **Frames.** Journal frame version 7 carries two closed kinds, `OutboxTransition = 6` and
+   `EventConsumerTransition = 7`, with the existing header, hash chain and changelog binding.
+   New table tags `EventConsumers = 24` and `EventConsumerDeliveries = 25` join
+   `OutboxStatus = 22`. Versions 2 to 6, kinds 1 to 5 and their encodings are unchanged.
+   - An outbox frame holds 1 to 16 `OutboxStatus` puts on distinct event keys, one per
+     transition (`MAX_OUTBOX_CLAIM_GROUP_ENTRIES`, `MAX_OUTBOX_SUCCESS_GROUP_ENTRIES`), each
+     decoding to a status for its key's event and carrying the exact prior-value hash, or
+     absence for an initial pending event.
+   - A consumer frame holds one transition: the net change of one consumer identity, a put or
+     delete of its `EventConsumers` row and puts or deletes of only the changed delivery rows,
+     all keyed by that identity, each with its exact prior hash or absence, and at most
+     `MAX_CONSUMER_DELIVERY_RECORDS` delivery rows.
+   - Both hold exactly one `NextChangelogTransaction` allocator assignment, no other table,
+     no command or audit, and equal predecessor and covered frontiers: no application or
+     administration sequence is assigned (CON-004). Each derives one V3 receipt with today's
+     attribution (`OutboxTransition`, `EventConsumerTransition`). The encoder and decoder
+     refuse any other shape as invalid. The largest consumer frame fits the compact profile's
+     4 MiB frame bound; the package proves it with a fixture at the maximum row count.
+3. **Preconditions at sequencing.** Under the writer lease, against the composite view that
+   includes every frame sequenced ahead (the private successor, as maintenance writes use
+   today), the storage owner evaluates the transition with the existing functions: the
+   outbox expected-status comparison and its authoritative-intent check, and
+   `evaluate_event_consumer_transition`, `normalize_consumer_recovery`,
+   `prepare_consumer_resolution`, policy-admission revalidation and the empty-prefix anchor.
+   Lease state (attempt, destination, deadline; consumer lease token and expiry) is part of
+   the compared row, and time enters only as the request's `observed_at`, so evaluation is a
+   pure function of the request and the view. Refusals keep their typed results:
+   `StateChanged` with the observed state, `AuthoritativeIntentMissing`, `NotFound`,
+   `AuthorizationChanged` or `Denied`, `LimitExceeded`. A refused or unchanged transition emits
+   no frame. Expected hashes are taken from the view's bytes, so a transition retried after an
+   unknown outcome either applies once or observes its own result as `StateChanged`; these
+   writes carry no idempotency key and need none.
+4. **Visibility.** A transition returns only after its frame is durable by the group sync and
+   its successor is published, as every journaled write does (ADR-0263 decision 5). The
+   delivery worker's pending and undelivered scans, outbox status reads, consumer inspect and
+   inventory, and retention's consumer low water and covered-delivery check all read the
+   published composite view; reads that use the checkpointed root today (`begin_read` in
+   `consumer.rs`) move to it. No reader sees a transition before it is durable, and every
+   read begun after the return sees it. Later writers see it at sequencing; frames are durable
+   in prefix order, so a transition can never outlive a frame it observed. The pending-outbox
+   transient index applies each frame's delta at publication, in frame order.
+5. **Delivery.** At-least-once after commit is unchanged (EFF-002, CON-002). The worker
+   delivers an event only after the command that created it is published and its own claim
+   has returned `Applied`. A claim whose outcome is unknown is never followed by delivery in
+   that process: a lane failure fences writes as today, and the worker re-reads after reopen.
+   A crash between delivery and success re-delivers under a higher attempt, deduplicated by
+   stable event id (EFF-003). A consumer lease reaches its client only after its frame is
+   durable, and checkpoint advancement keeps CON-003's contiguous-prefix check at sequencing.
+6. **Crash and recovery.** Checkpoint materialization applies each mutation after checking its
+   expected hash against redb; a mismatch is a typed corruption refusal that fences, never a
+   skip. Recovery verifies retained frames at or below redb's materialized tail and replays
+   later frames in one transaction, as for every V3 frame. A crash before the group sync loses
+   the unacknowledged transition whole; after it, the transition is applied exactly once
+   however often recovery repeats. Recovery creates no commit, event or outcome (REC-001,
+   REC-002). On reopen, expired outbox and consumer leases are recovered by the existing
+   normalization (CON-006).
+7. **Replication.** The receipt a checkpoint derives from a transition frame has the same
+   attribution, keys, prior hashes and values as a direct commit of that transition.
+   Followers have no journal (REP-002) and apply it through their one applier as ordinary
+   history. Follower mode refuses these transitions as `Unavailable`. Under ADR-0416 Amendment
+   1, `OutboxStatus`, `EventConsumers` and `EventConsumerDeliveries` are `Independent`; the two
+   new `CompositeTableV1` variants join its exhaustive match as `Independent`, and the
+   allocator is the receipt owner's checked allocation, so a transition frame keeps the
+   qualification epoch. A promoted follower resumes delivery from the replicated rows.
+8. **What remains direct.** Hardened-profile transitions, offline maintenance, and the
+   remaining source drains: retention source reclamation and follower checkpoint requests,
+   under ADR-0271 decision 5 and ADR-0417. Under Standard there is no direct fallback: while
+   the journal is not open (before readiness, or fenced) a transition is refused `Unavailable`
+   and the worker retries after readiness.
+9. **Drain removal.** `begin_attributed_write` refuses the `OutboxTransition` and
+   `EventConsumerTransition` attributions under Standard as an invariant violation. The
+   bounded-background branch, its oversized-suffix yield and the outbox stage census's drain
+   stages are deleted; if ADR-0417 is accepted, its outbox and consumer on-demand trigger
+   (decision 2) goes with them. The 256-transition, 1 MiB bound remains only for the drains
+   in decision 8.
+10. **Format.** The new frame version and table tags change the durable format, so under
+    ADR-0399 the binary identity advances to writer 5 and minimum reader 5. Every earlier
+    store, backup and archive is refused with `RDB-FORMAT-0101 unsupported_format`, and an
+    earlier binary refuses a new store (ADR-0401). No conversion is built. Every store this
+    release opens has the new identity, so no reader-floor activation (ADR-0354 decision 4) is
+    needed. Frozen vectors cover both kinds; the refusal fixture is the previous identity's
+    marker bytes. The release note states the break.
+
+## Options considered
+
+1. **Keep direct commits, with ADR-0417's in-place checkpoints:** the liveness limit moves to
+   several thousand ordered writes per second but remains, and each transition still syncs
+   redb under the lease. Rejected.
+2. **Journal the transitions (selected):** the pattern of ADR-0263 Amendment 5 and ADR-0354;
+   no drain, no direct sync, one ordering mechanism for all Standard writes.
+3. **Raise the drain bound:** moves materialization work under the lease, which ADR-0271
+   option 3 rejected. Rejected.
+4. **Keep outbox and consumer state in the derived sidecar:** a second Immediate sync on the
+   one shared disk, and the rows are replicated authoritative state that a promoted follower
+   needs to resume delivery without a duplicate storm. Rejected.
+5. **Journal outbox only:** consumer acknowledgement, which clients wait on, keeps the same
+   limit and cost. Rejected.
+
+## Consequences
+
+- Outbox delivery and consumer acknowledgement have no throughput limit relative to ordered
+  writes; their frames share group syncs and the ordinary asynchronous checkpoint.
+- A delivered outbox event adds about two frames (claim and success, each grouped up to 16)
+  to the journal suffix; suffix, overlay and checkpoint ceilings are unchanged.
+- A format break: earlier stores are refused, and a new database is required.
+- ADR-0417's sustained-delivery test exercises outbox drains, which no longer exist; WP-1012
+  re-points it at retention source reclamation and follower checkpoint requests.
+
+## Standing design tests
+
+- **Interface safety:** no application, CLI, MCP, SDK or configuration surface changes. No
+  caller can choose a direct or journaled commit, supply an expected hash, skip a precondition
+  or receive a claim, lease or acknowledgement before it is durable. Durability of
+  acknowledged writes, org scoping, typed freshness and bounded queries are untouched.
+- **Scale:** each transition stages at most 16 outbox rows, or one consumer with at most
+  4,096 delivery rows within one frame's byte bound; the lease is held for in-memory staging
+  and one lane append only; one receipt per frame; the journal suffix, overlay and checkpoint
+  ceilings are the existing ones.
+
+## Checks
+
+WP-1012 writes each public-boundary test first, runs it RED on its base, and tags it.
+
+- `sustained_delivery_beside_ordered_writes_never_drains`
+  (`tests/outbox/journaled_transitions.rs`): a real daemon under production durability runs
+  ordered writes at the C3D 32-client rate that WP-1011's closure records (or this host's
+  maximum, reported, if lower) for at least 60 s, each command emitting one outbox event to
+  the local archive sink, beside a durable event consumer pulling and acknowledging. Every
+  event is delivered with no duplicate absent a crash, the consumer checkpoint reaches the
+  head, the backlog empties within 5 s of the load stopping, and the census records no drain,
+  checkpoint wait or direct commit for either attribution.
+- `journaled_transition_crash_at_each_step_applies_exactly_once`
+  (`tests/storage_recovery/journaled_outbox_crash.rs`): kills after staging, after the lane
+  append, after the group sync, after the return, during the checkpoint commit and after it,
+  for claim, success, retry, dead-letter, lease, acknowledgement and seek. After each of two
+  reopens every acknowledged transition is present once with one receipt, none is partial,
+  no commit, event or outcome is created, and the sink never receives an event before its
+  command and claim were acknowledged; pending events are then delivered.
+- `follower_applies_journaled_transitions_as_ordinary_history`
+  (`tests/replication_follower/journaled_outbox_parity.rs`): after catch-up a follower's three
+  tables and receipt chain equal the primary's, the ADR-0416 test-only counter records no
+  epoch move from these frames, and after promotion the remaining events are delivered.
+- Storage tests: Standard and Hardened runs of the same transitions produce identical
+  receipts; closed-shape encode and decode refusals with frozen vectors; the maximal consumer
+  frame fixture; `an_independent_write_keeps_the_qualification_epoch` for both kinds; and the
+  previous identity's marker refused before any engine open.
+- Perf gate, release profile, C3D bench host, perf-surface at 1 and 32 clients against the
+  WP-1011 head: ordered-write throughput and p99 with an outbox delivering continuously, at
+  admission pauses of 0, 10 and 20 ms, within host spread of the same build with no outbox,
+  spread taken from interleaved repeated no-outbox runs; zero outbox or consumer drains.

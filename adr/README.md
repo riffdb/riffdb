@@ -450,6 +450,7 @@ record with no front matter.
 | [0415](0415-followers-make-received-frames-durable-in-one-transaction-per-batch.md) | Followers Make Received Frames Durable In One Transaction Per Batch | Accepted | guarantee |
 | [0416](0416-replication-delivery-never-waits-on-an-acknowledgement.md) | Replication Delivery Never Waits On An Acknowledgement | Accepted | guarantee |
 | [0417](0417-checkpoints-materialize-in-place-and-the-journal-rotates-only-when-full.md) | Checkpoints Materialize In Place And The Journal Rotates Only When Full | Accepted | guarantee |
+| [0418](0418-outbox-and-event-consumer-transitions-commit-through-the-journal.md) | Outbox And Event Consumer Transitions Commit Through The Journal | Proposed | guarantee |
 <!-- adr-index:end -->
 
 The human architecture review on 2026-07-12 approved the direction represented

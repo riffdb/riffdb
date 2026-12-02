@@ -43665,3 +43665,59 @@ work_packages:
     interface_safety: No application, CLI, MCP, SDK or configuration surface changes; no caller can start, place, size or skip a checkpoint, rotation or preparation, move an anchor, or make a drain materialize more under the writer lease.
     scale: One checkpoint in flight and at most one preparation per database, one header write and sync per checkpoint, at most one 2 MiB chunk unsynced, no fill on any drain's path, at most one in-line fill per fullness or reanchor rotation, at most 77,824 footer entries per Standard extent, and no spare below a quarter of extent fullness.
   human_review_triggers: *id001
+- id: WP-1012
+  name: Outbox and event-consumer transitions commit through the journal
+  tier: guarantee
+  depends_on: [WP-1008, WP-1010]
+  objective: After exact acceptance of ADR-0418, commit every Standard outbox status transition
+    and event-consumer transition as a closed version 7 journal frame validated at sequencing
+    against the composite view (decisions 1 to 4), read their state from the published view,
+    keep at-least-once delivery after durable acknowledgement (decision 5), recover and
+    replicate the frames as ordinary history (decisions 6 and 7), remove their direct commits
+    and drains (decisions 8 and 9), and advance the format identity (decision 10). Starts after
+    WP-1011 closes, so the remaining drains already checkpoint in place and its C3D 32-client
+    rate is recorded; WP-1011 joins depends_on in the commit that lands it on main.
+  requirements: [EFF-002, CON-002, CON-003, CON-004, CON-006, REC-001, REC-002, REP-002]
+  required_adrs: [ADR-0418, ADR-0263, ADR-0271, ADR-0284, ADR-0354, ADR-0399, ADR-0416]
+  allowed_paths:
+  - work_packages.yaml
+  - adr/0418-outbox-and-event-consumer-transitions-commit-through-the-journal.md
+  - crates/riffdb-storage-api/**
+  - crates/riffdb-storage-redb/**
+  - crates/riffdb-outbox/**
+  - crates/riffdb-server/Cargo.toml
+  - crates/riffdb-server/src/**
+  - tests/outbox/**
+  - tests/storage_recovery/journaled_outbox_crash.rs
+  - tests/replication_follower.rs
+  - tests/replication_follower/journaled_outbox_parity.rs
+  - benchmarks/perf-surface/**
+  - docs/backup-restore.md
+  - docs/compatibility.md
+  - docs/upgrade-removal.md
+  - release/RELEASE_NOTES.md
+  deliverables:
+  - "Decision 2: frame version 7 with closed kinds OutboxTransition = 6 and EventConsumerTransition = 7, table tags EventConsumers = 24 and EventConsumerDeliveries = 25, encoder and decoder shape refusals, frozen vectors for both kinds, and a fixture showing the maximal consumer frame fits the compact 4 MiB frame bound."
+  - "Decisions 1 and 3: outbox claim and success groups, renew, retry and dead letter, and every event-consumer transition stage under the writer lease against the composite view with the existing evaluation functions and typed results, emit no frame when refused or unchanged, and submit through the existing journal lane; the two safe-point consumer reads become composite reads."
+  - "Decision 4: outbox scans and status reads, consumer inspect and inventory, and retention's consumer low water and covered-delivery check read the published composite view; transitions return after durable publication; the pending-outbox transient index applies deltas at publication in frame order."
+  - "Decision 5: the outbox worker never delivers after a claim with an unknown outcome; delivery and consumer lease hand-out follow durable acknowledgement."
+  - "Decisions 6 and 7: checkpoint and recovery apply both kinds with expected-hash checks and typed corruption refusal; derived receipts equal a direct commit's; followers apply them through the one applier and refuse the transitions as Unavailable; the two new CompositeTableV1 variants join the ADR-0416 Amendment 1 classification as Independent."
+  - "Decisions 8 and 9: begin_attributed_write refuses OutboxTransition and EventConsumerTransition under Standard; the bounded-background drain branch, its oversized-suffix yield, ADR-0417's outbox and consumer on-demand trigger and the census drain stages are removed; WP-1011's sustained test is re-pointed at retention source reclamation and follower checkpoint requests."
+  - "Decision 10: the binary identity advances to writer 5 and minimum reader 5, the previous identity's marker bytes are a refusal fixture, and docs/compatibility.md, docs/upgrade-removal.md and the release notes state the break."
+  - sustained_delivery_beside_ordered_writes_never_drains in tests/outbox/journaled_transitions.rs, through a real daemon under production durability, written first and RED on the WP-1011 head.
+  - journaled_transition_crash_at_each_step_applies_exactly_once in tests/storage_recovery/journaled_outbox_crash.rs, written first and RED on the WP-1011 head.
+  - follower_applies_journaled_transitions_as_ordinary_history in tests/replication_follower/journaled_outbox_parity.rs, written first and RED on the WP-1011 head.
+  - Storage tests for identical Standard and Hardened receipts, closed-shape refusals, an_independent_write_keeps_the_qualification_epoch for both kinds, and refusal of the previous identity before any engine open.
+  - "Perf gate: release profile on the C3D bench host, perf-surface at 1 and 32 clients against the WP-1011 head, ordered-write throughput and p99 with an outbox delivering continuously at admission pauses of 0, 10 and 20 ms, compared with the same build and no outbox, host spread taken from interleaved repeated no-outbox runs, and zero outbox or consumer drains; recorded in the closure."
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1012
+  - ./scripts/ci-all
+  exit_gate: Under production durability outbox delivery and consumer acknowledgement keep up
+    beside ordered writes at the C3D 32-client rate with no drain, checkpoint wait or direct
+    commit; a crash at every step applies each acknowledged transition exactly once; a follower
+    matches the primary; and on the C3D bench host ordered-write throughput and p99 with an
+    active outbox are within host spread of no outbox.
+  standing_design_tests:
+    interface_safety: No application, CLI, MCP, SDK or configuration surface changes; no caller can choose a direct or journaled commit, supply an expected hash, skip a precondition, or receive a claim, lease or acknowledgement before it is durable.
+    scale: At most 16 outbox rows or one consumer with at most 4,096 delivery rows per frame within the frame byte bound, writer-lease residence limited to in-memory staging and one lane append, one receipt per frame, and the existing suffix, overlay and checkpoint ceilings.
+  human_review_triggers: *id001
