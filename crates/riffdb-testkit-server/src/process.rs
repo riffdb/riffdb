@@ -31,6 +31,12 @@ pub const MAX_RETAINED_READINESS_LINES: usize = 4_096;
 pub const MAX_SPILLED_READINESS_BYTES: u64 = 256 * 1024 * 1024;
 /// Maximum shutdown-evidence lines in one checked lifecycle transition.
 pub const MAX_LIFECYCLE_EVIDENCE_LINES: usize = 16;
+/// Maximum bytes of one stderr log file. Past it the file is renamed to
+/// its `.1` sibling, replacing the previous one, and a new file starts, so a
+/// daemon's kept stderr never exceeds twice this bound.
+pub const MAX_STDERR_LOG_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum bytes [`stderr_log_tail`] reads from the end of a stderr log.
+pub const MAX_STDERR_TAIL_BYTES: u64 = 64 * 1024;
 
 const REAPER_POLL: Duration = Duration::from_millis(10);
 const DROP_KILL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -42,6 +48,7 @@ pub struct ChildProcessSpec {
     arguments: Vec<OsString>,
     environment: Vec<(OsString, OsString)>,
     inherit_environment: bool,
+    stderr_log: Option<PathBuf>,
 }
 
 impl ChildProcessSpec {
@@ -54,6 +61,7 @@ impl ChildProcessSpec {
             arguments: Vec::new(),
             environment: Vec::new(),
             inherit_environment: true,
+            stderr_log: None,
         })
     }
 
@@ -98,6 +106,23 @@ impl ChildProcessSpec {
         }
         self.environment.push((key, value));
         Ok(self)
+    }
+
+    /// Keeps the child's stderr in `path`, with each stdout line too
+    /// (prefixed `[stdout] `), appended across restarts of the same name and
+    /// bounded by [`MAX_STDERR_LOG_BYTES`] with one rotated `.1` sibling,
+    /// instead of discarding it. [`stderr_log_tail`] reads it
+    /// back, for example when a test fails.
+    #[must_use]
+    pub fn stderr_log(mut self, path: impl Into<PathBuf>) -> Self {
+        self.stderr_log = Some(path.into());
+        self
+    }
+
+    /// Returns the stderr log this specification keeps, if any.
+    #[must_use]
+    pub fn stderr_log_path(&self) -> Option<&Path> {
+        self.stderr_log.as_deref()
     }
 
     /// Returns the executable selected by the test.
@@ -233,8 +258,15 @@ impl ChildProcessController {
         let spool = Arc::new(LineSpool::new());
         let feeder = Arc::clone(&spool);
         thread::spawn(move || feed_readiness(&feeder, &readiness_sender));
-        let stdout = thread::spawn(move || read_bounded_lines(stdout, &spool));
-        let stderr = thread::spawn(move || drain_stream(stderr));
+        let log: SharedLog = Arc::new(Mutex::new(
+            specification
+                .stderr_log
+                .as_deref()
+                .and_then(BoundedLog::open),
+        ));
+        let stdout_log = Arc::clone(&log);
+        let stdout = thread::spawn(move || read_bounded_lines(stdout, &spool, &stdout_log));
+        let stderr = thread::spawn(move || log_stream(stderr, &log));
         let (reaper_commands, commands) = mpsc::sync_channel(1);
         let (exit_sender, exited) = mpsc::sync_channel(1);
         let reaper = thread::spawn(move || reap_child(child, commands, exit_sender));
@@ -417,13 +449,14 @@ fn reap_child(
 
 /// Reads the child's stdout as fast as it is written, so the child never
 /// blocks on its pipe, and keeps every line for the parent in order.
-fn read_bounded_lines(stdout: ChildStdout, spool: &LineSpool) -> usize {
+fn read_bounded_lines(stdout: ChildStdout, spool: &LineSpool, log: &SharedLog) -> usize {
     let mut reader = BufReader::new(stdout);
     let mut total = 0usize;
     loop {
         match read_bounded_line(&mut reader, MAX_CHILD_COMPONENT_BYTES) {
             Ok(Some((line, bytes))) => {
                 total = total.saturating_add(bytes);
+                write_log(log, format!("[stdout] {line}\n").as_bytes());
                 if !spool.push(Ok(line)) {
                     spool.close();
                     return total.saturating_add(drain_reader(&mut reader));
@@ -668,8 +701,103 @@ fn read_bounded_line(
     }
 }
 
-fn drain_stream(stderr: ChildStderr) -> usize {
-    drain_reader(&mut BufReader::new(stderr))
+/// The kept log one child's stderr and stdout lines share, if any.
+type SharedLog = Arc<Mutex<Option<BoundedLog>>>;
+
+/// Appends `bytes` to the kept log. A log that cannot be written is dropped:
+/// output never blocks the child.
+fn write_log(log: &SharedLog, bytes: &[u8]) {
+    let mut log = log.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(active) = log.as_mut()
+        && active.write(bytes).is_err()
+    {
+        *log = None;
+    }
+}
+
+/// Copies the child's stderr into the kept log, or drains it without one.
+fn log_stream(stderr: ChildStderr, log: &SharedLog) -> usize {
+    let mut reader = BufReader::new(stderr);
+    let mut total = 0usize;
+    let mut buffer = [0_u8; 4_096];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) | Err(_) => return total,
+            Ok(read) => {
+                total = total.saturating_add(read);
+                write_log(log, &buffer[..read]);
+            }
+        }
+    }
+}
+
+struct BoundedLog {
+    path: PathBuf,
+    file: File,
+    bytes: u64,
+}
+
+impl BoundedLog {
+    fn open(path: &Path) -> Option<Self> {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .ok()?;
+        let bytes = file.metadata().ok()?.len();
+        Some(Self {
+            path: path.to_path_buf(),
+            file,
+            bytes,
+        })
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let length = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if self.bytes.saturating_add(length) > MAX_STDERR_LOG_BYTES && self.bytes > 0 {
+            std::fs::rename(&self.path, rotated(&self.path))?;
+            self.file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)?;
+            self.bytes = 0;
+        }
+        self.file.write_all(bytes)?;
+        self.bytes = self.bytes.saturating_add(length);
+        Ok(())
+    }
+}
+
+fn rotated(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".1");
+    PathBuf::from(name)
+}
+
+/// The last `lines` lines of the stderr log at `path`, reading at most
+/// [`MAX_STDERR_TAIL_BYTES`] from the end of it and of its rotated sibling;
+/// empty when neither exists.
+#[must_use]
+pub fn stderr_log_tail(path: &Path, lines: usize) -> String {
+    let mut bytes = tail_bytes(&rotated(path));
+    bytes.extend(tail_bytes(path));
+    let text = String::from_utf8_lossy(&bytes);
+    let all: Vec<&str> = text.lines().collect();
+    all[all.len().saturating_sub(lines)..].join("\n")
+}
+
+fn tail_bytes(path: &Path) -> Vec<u8> {
+    let Ok(mut file) = File::open(path) else {
+        return Vec::new();
+    };
+    let length = file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+    let start = length.saturating_sub(MAX_STDERR_TAIL_BYTES);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut bytes = Vec::new();
+    let _ = file.take(MAX_STDERR_TAIL_BYTES).read_to_end(&mut bytes);
+    bytes
 }
 
 fn drain_reader(reader: &mut impl Read) -> usize {
@@ -899,6 +1027,46 @@ mod tests {
             process.wait_for_readiness("end", Duration::from_secs(10)),
             Err(ChildProcessError::ReadinessDisconnected)
         ));
+    }
+
+    /// A kept stderr log is appended across restarts, never exceeds its
+    /// bound plus one rotated sibling, and its tail is the last lines written.
+    #[test]
+    fn stderr_log_is_bounded_and_its_tail_is_the_last_lines() {
+        let directory =
+            std::env::temp_dir().join(format!("riffdb-stderr-log-test-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("directory");
+        let log = directory.join("node.stderr.log");
+        for run in 0..2 {
+            let spec = ChildProcessSpec::new("/bin/sh")
+                .expect("executable")
+                .stderr_log(&log)
+                .arg("-c")
+                .expect("argument")
+                .arg(format!(
+                    "echo stdout-{run}; yes filler-line | head -c 3000000 >&2; echo last-{run} >&2"
+                ))
+                .expect("argument");
+            let mut process = ChildProcessController::spawn(&spec).expect("spawn");
+            let exit = process
+                .wait_for_exit(Duration::from_secs(60))
+                .expect("exit");
+            assert!(exit.status.success());
+            assert_eq!(exit.output.stderr_bytes, 3_000_000 + 7);
+        }
+        let current = std::fs::metadata(&log).expect("log").len();
+        let previous = std::fs::metadata(rotated(&log)).expect("rotated").len();
+        assert!(current <= MAX_STDERR_LOG_BYTES && previous <= MAX_STDERR_LOG_BYTES);
+        assert_eq!(current + previous, 2 * (3_000_000 + 7) + 2 * 18);
+        let kept = [
+            std::fs::read(rotated(&log)).expect("rotated"),
+            std::fs::read(&log).expect("log"),
+        ]
+        .concat();
+        let kept = String::from_utf8(kept).expect("text");
+        assert!(kept.contains("[stdout] stdout-0\n") && kept.contains("[stdout] stdout-1\n"));
+        assert_eq!(stderr_log_tail(&log, 2), "filler-line\nlast-1");
+        std::fs::remove_dir_all(&directory).expect("cleanup");
     }
 
     #[test]

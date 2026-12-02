@@ -529,23 +529,51 @@ async fn after_a_primary_restart_no_release_counts_a_follower_before_it_reacknow
 
 /// ADR-0410 Amendment 2 with ADR-0413 Amendment 1: after a `Fork`
 /// designation the designee holds the other members' registrations at its
-/// anchor for retention. They count toward no release: no member has
-/// acknowledged under the designee's epoch, so the earlier write's retry and
-/// a new write both answer `OutcomeUnknown` on the designee.
+/// anchor for retention. They count toward no release: while the other
+/// survivor is held before it crosses the designee's anchor it has
+/// acknowledged nothing under the designee's epoch, so the earlier write's
+/// retry and a new write both answer `OutcomeUnknown` on the designee. Once
+/// it crosses and acknowledges under the new epoch, both are released.
+///
+/// The hold is what makes the first half meaningful: without it the other
+/// survivor crosses within about a second of the designation (ADR-0410
+/// decision 2) and its acknowledgement legitimately releases the retry.
 // req: REP-006, REP-005
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_registration_at_a_fork_anchor_counts_toward_no_release() {
     use super::failover::{Voters, await_designee, released_on, unreleased_on};
     let deadline = Instant::now() + 6 * GROUP_TIMEOUT;
     let mut voters = Voters::prepare(48).await;
-    voters.form(&[], deadline).await;
+    let held = voters.fixture.root().join("crossing.hold");
+    std::fs::write(&held, b"").unwrap();
+    let held_path = held.to_str().unwrap().to_owned();
+    voters
+        .form(
+            &[("RIFFDB_TEST_CROSSING_HOLD", held_path.as_str())],
+            deadline,
+        )
+        .await;
     let acknowledged = released_on(&voters, 1, 0x74, deadline).await;
     assert!(!acknowledged.replayed);
     voters.kill(1);
     let (designee, _) = await_designee(&voters, None, deadline);
+    let other = 5 - designee;
+    expect_line(
+        voters.node(other),
+        &format!("{OBSERVED}\tcrossing-held"),
+        deadline,
+    );
     unreleased_on(&voters, designee, 0x74, deadline).await;
     unreleased_on(&voters, designee, 0x75, deadline).await;
-    voters.stop(5 - designee);
+    // The other survivor crosses and acknowledges under the new epoch.
+    std::fs::remove_file(&held).unwrap();
+    assert!(
+        released_on(&voters, designee, 0x74, deadline)
+            .await
+            .replayed
+    );
+    released_on(&voters, designee, 0x75, deadline).await;
+    voters.stop(other);
     voters.stop(designee);
     let lineage = super::failover::assert_promoted_once(&voters, designee);
     assert!(lineage.leadership_epoch() > voters.lineage.leadership_epoch());

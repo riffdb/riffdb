@@ -284,6 +284,12 @@ projections_root = {projections:?}
         self.root.path()
     }
 
+    /// Node `name`'s kept stderr, bounded by the process controller and
+    /// appended across its restarts; its tail is printed if the test fails.
+    pub(super) fn stderr_log(&self, name: &str) -> std::path::PathBuf {
+        self.root.path().join(format!("{name}.stderr.log"))
+    }
+
     /// Configures node `name` to follow `endpoint`, whatever its store holds.
     pub(super) fn configure_source_on(
         &self,
@@ -443,6 +449,7 @@ hold_id = {hold_hex:?}
         let mut spec = ChildProcessSpec::new(binary)
             .unwrap()
             .clear_environment()
+            .stderr_log(self.stderr_log(name))
             .arg("--config")
             .unwrap()
             .arg(self.config(name))
@@ -847,8 +854,43 @@ pub(super) async fn create_replication_capability_numbered(
     created.token
 }
 
+/// Lines of each daemon's kept log printed when a test fails, or after
+/// every test when `RIFFDB_TEST_STDERR_TAIL=1`.
+const FAILURE_STDERR_LINES: usize = 200;
+
 impl Drop for Fixture {
     fn drop(&mut self) {
+        if std::thread::panicking()
+            || std::env::var_os("RIFFDB_TEST_STDERR_TAIL").is_some_and(|value| value == "1")
+        {
+            // Every daemon's stderr tail, so a failure can be diagnosed from
+            // the test output alone. The log holds the daemon's redacted
+            // operational records only.
+            let mut logs: Vec<_> = fs::read_dir(self.root.path())
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.extension().is_some_and(|extension| extension == "log")
+                        && path
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .is_some_and(|name| name.ends_with(".stderr.log"))
+                })
+                .collect();
+            logs.sort();
+            for log in logs.iter().take(16) {
+                let name = log
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("?");
+                eprintln!(
+                    "---- {name}, last {FAILURE_STDERR_LINES} lines ----\n{}",
+                    riffdb_testkit_server::process::stderr_log_tail(log, FAILURE_STDERR_LINES)
+                );
+            }
+        }
         if std::thread::panicking()
             && std::env::var_os("RIFFDB_TEST_KEEP_REPLICATION_FAILURE")
                 .is_some_and(|value| value == "1")

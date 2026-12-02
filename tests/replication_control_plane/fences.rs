@@ -224,10 +224,35 @@ async fn a_fork_designees_promotion_rebinds_the_plane_to_its_primary_graph() {
         .await;
     let acknowledged = released_on(&voters, 1, 0x7d, deadline).await;
     assert!(!acknowledged.replayed);
-    let before = [
-        report_of(&voters, 2, deadline).await,
-        report_of(&voters, 3, deadline).await,
-    ];
+    // Under K = 1 the write is released on one follower's acknowledgement,
+    // so the other can still be behind it. The test is about crossing the
+    // designee's anchor in place (ADR-0410 decision 2), which only a store at
+    // the anchor's predecessor tail does; one behind it is a rebuild
+    // (decision 3), which `a_member_behind_minimum_resume_bootstraps_under_its_anchor_registration`
+    // covers. So the kill waits until both followers report the same durable
+    // head at or past the write: whichever is designated, the other then
+    // holds exactly its predecessor tail. The reports are read, not slept on.
+    let written = acknowledged.commit_sequence.expect("a committed write");
+    let before = loop {
+        assert!(Instant::now() < deadline, "the followers never converged");
+        let before = [
+            report_of(&voters, 2, deadline).await,
+            report_of(&voters, 3, deadline).await,
+        ];
+        let head = |report: &riffdb_proto::control::v1::ControlFrontierReportV1| {
+            (
+                report.leadership_epoch,
+                report.transaction_sequence,
+                report.history_hash.clone(),
+            )
+        };
+        if head(&before[0]) == head(&before[1])
+            && applied_on(&voters, 2).await >= Some(written)
+            && applied_on(&voters, 3).await >= Some(written)
+        {
+            break before;
+        }
+    };
     let old = voters.lineage.history_incarnation();
     for report in &before {
         assert_eq!(report.history_incarnation, old);
