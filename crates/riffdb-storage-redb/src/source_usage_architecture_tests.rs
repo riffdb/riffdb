@@ -838,9 +838,12 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // active extent's frames and reserves the sealed footer, and the
         // epoch admission waits for checkpoints in a bounded loop; no table
         // recipe changed. Renewed again: an in-lease drain's idle lane keeps
-        // the extent's frame count; no table recipe changed.
+        // the extent's frame count; no table recipe changed. Renewed for
+        // ADR-0417 Amendment 1 item 3: a rotation frees the checkpoint and
+        // sealing names before it takes the runtime and refuses typed when a
+        // seal is refused; no table recipe changed.
         "store.rs",
-        "3b5595c335402e9cb0a0aaefbc330b2807dd57eacf7100656bf12e2df49f505b",
+        "6f477073318517154998b71b04223217e0dd53d50b8cf7a742db46b863824657",
     ),
     (
         // Renewed for WP-978 (ADR-0399): `SourceCreation::LegacyFixture`,
