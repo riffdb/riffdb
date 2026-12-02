@@ -1850,7 +1850,10 @@ const MAX_OVERLAY_HEIGHT: usize = 2 * usize::BITS as usize + 2;
 const MAX_OVERLAY_NODE_COPIES: usize = 4 * MAX_OVERLAY_HEIGHT + 8;
 // The plan's members live on the heap: one insertion's worst case is 528
 // members, and an inline array of them overflowed the 384 KiB retention lane
-// on its online source cut. The charge covers the members' heap capacity.
+// on its online source cut. The charge is the plan's real worst-case memory,
+// the struct plus 528 members' heap capacity: 12,704 bytes on a 64-bit target.
+// The inline array of `Option` members charged 16,912; the bound is lower now
+// because it no longer counts the `Option` discriminants and padding.
 const OVERLAY_NODE_PLAN_BYTES: usize = std::mem::size_of::<OverlayNodeAdmission>()
     + MAX_OVERLAY_NODE_COPIES
         * std::mem::size_of::<riffdb_types::exact_provider_budget_v1::PhysicalOwnershipMember>();
@@ -2741,6 +2744,38 @@ mod tests {
                 Ok(value.clone())
             );
         }
+    }
+
+    /// The node admission plan is charged its real worst-case memory: the
+    /// struct plus the heap capacity of its 528 planned members, no less
+    /// than one maximal plan actually holds.
+    // req: STO-012
+    #[test]
+    fn the_overlay_node_plan_charge_is_its_worst_case_memory() {
+        use riffdb_types::exact_provider_budget_v1::{
+            PhysicalOwnershipFamily, PhysicalOwnershipMember,
+        };
+        let family = PhysicalOwnershipFamily::new(OVERLAY_FAMILY_CONTROL_BYTES as u64);
+        let plan =
+            OverlayNodeAdmission::try_new(&family, MAX_OVERLAY_HEIGHT).expect("maximal plan");
+        assert_eq!(plan.members.len(), MAX_OVERLAY_NODE_COPIES);
+        let held = std::mem::size_of::<OverlayNodeAdmission>()
+            + plan.members.capacity() * std::mem::size_of::<PhysicalOwnershipMember>();
+        assert!(
+            held <= OVERLAY_NODE_PLAN_BYTES,
+            "a maximal plan holds {held} bytes, above its {OVERLAY_NODE_PLAN_BYTES}-byte charge"
+        );
+        assert_eq!(
+            OVERLAY_NODE_PLAN_BYTES,
+            std::mem::size_of::<OverlayNodeAdmission>()
+                + MAX_OVERLAY_NODE_COPIES * std::mem::size_of::<PhysicalOwnershipMember>()
+        );
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(
+            OVERLAY_NODE_PLAN_BYTES, 12_704,
+            "the bound the comment names"
+        );
+        assert!(OverlayNodeAdmission::try_new(&family, MAX_OVERLAY_HEIGHT + 1).is_err());
     }
 
     // req: STO-012
