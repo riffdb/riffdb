@@ -43964,6 +43964,11 @@ work_packages:
       drops its attempt or holds no lease.
     - sealed_full_reader_refuses_footer_tail_beyond_index_limit now sizes its oversized footer
       from the reader's bound, MAX_SEALED_FOOTER_ENTRIES (77,824), not one checkpoint's suffix.
+    - The sealing and recovery-admission tests moved out of journal.rs into
+      journal/tests/sealing_tests.rs to keep it under the 10,000-line ceiling; the runtime
+      architecture test now checks its invariants in the ADR-0417 shape (one locator capture
+      before both the in-place start and the worker spawn); nextest's ci profile gives the
+      ADR-0417 and ADR-0317 daemon binaries 600 s and 240 s.
     - The perf-surface outbox variant measures ordered writes that emit nothing beside one
       paced emitter, so each delivery's admission finds a suffix past the 256-transition
       source bound; ADR-0417 obligations name the boundary tests, with the storage-level
