@@ -44223,3 +44223,51 @@ work_packages:
     interface_safety: No application, CLI, MCP, SDK or configuration surface changes; no caller can extend the hold, activate past the deadline, withdraw after Activating, or change the retry bound, and no parked write is refused because of a cutover; pause and resume remain the only controls.
     scale: One deadline and one in-memory attempt count per migration, at most ten attempts before a pause, the existing 4,096 waiters and 3 s park ceiling, and one open stage handed over rather than reopened.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-02'
+    requirements_satisfied: [MIG-022, MIG-024, CQA-009]
+    evidence: Premise measured first under induced load on the shared workstation - drain 6 to
+      36 ms, journal checkpoint 200 to 780 ms, stage reopen 160 to 340 ms, final replay 180 to
+      490 ms, compose 14 to 27 ms, Proposed write 25 to 125 ms, Activating write 18 to 68 ms; the
+      committed phase (Activating through the release) took 400 to 965 ms, under the 1,550 ms swap
+      budget, so D = proposal mode + 1,450 ms holds. RED then GREEN on real daemons under Group
+      durability with induced delays (fixture delay hook) - on main a slowed first attempt
+      activates, (attempts, last_withdrawal) = (1, 0)
+      (a_slow_attempt_withdraws_and_retries_without_failing_a_parked_write); a parked SaveRow
+      fails StorageUnavailable at 3.0 s
+      (an_overrunning_committed_swap_delays_parked_writes_without_failing_them); a slowed attempt
+      is never withdrawn (a_crash_at_the_commit_point_resolves_to_withdrawal_or_completion); a
+      slowed attempt activates instead of pausing
+      (exhausted_attempts_pause_with_the_cause_in_status). With the change all four pass - two
+      Deadline withdrawals then activation in the local and the quorum arm with every parked write
+      answered, parked writes held through a 3.5 s committed swap (a 2 s-deadline write answered
+      DeadlineExceeded), a kill before Activating withdrawn and retried and a kill after it
+      completed, and ten ended attempts paused with (10, DEADLINE) and resumed to success at the
+      eleventh. Under background load from the rest of the matrix, WP-1009's linger test passed
+      13 of 13 (10 at load average 17 to 34) and its first-proposal test 10 of 10 (load average 21
+      to 37). The full online_migration_cutover_matrix (62 passed, 2 measurement ignores),
+      contract_migration_recovery, the riffdb-server lib (860) and the gate cancellation tests
+      pass, as do the storage-api and storage-redb receipt tests.
+    decisions_taken:
+    - D counts from the gate's proposal mode and is checked again inside the Activating critical
+      section under the receipt lock, after the coordinator seal; past it the attempt seals the
+      proposal backstops and is withdrawn with reason Deadline, so no Activating write follows a
+      passed deadline.
+    - The gate becomes committed only once Activating is durable (inside activate_held_cutover),
+      so a parked write released by a withdrawal is answered within the ceiling and one parked
+      behind a committed swap waits for the release or its own deadline.
+    - An attempt ended before Proposed (the drain or replay overran D) counts toward the ten as a
+      Deadline cause, like a withdrawal; the count lives in memory, so a restart and a resume both
+      start a new one, and the pause write falls back to a retry if it cannot commit.
+    - In fixture builds a test's own barrier parks are credited to D; induced delays are not, so
+      the proofs spend the deadline only on simulated slowness.
+    - A receipt may carry last_withdrawal with zero proposal attempts (an exhausted run that ended
+      every attempt before Proposed); the decode invariant that rejected it is removed.
+    hazards: The quorum arm uses the scripted follower of the quorum proposal tests; a real
+      follower's prepared-marker deletion after a Deadline withdrawal is not exercised here (WP-959).
+      The CLI progress line omits last_withdrawal while proposal_attempts is 0. Catch-up under
+      unthrottled writers on a loaded host may never converge, so the proofs pace their writers;
+      that is a catch-up throughput limit, not a hold-deadline one. WP-1009's first-proposal test
+      now accepts a Deadline withdrawal before the activating attempt. wait_active_for_auth keeps
+      a blocking thread waiting in ceiling-length slices while a committed swap runs.
