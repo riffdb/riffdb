@@ -93,8 +93,17 @@ impl BootstrapReceiverJobs {
                 .map(|repository| repository.attachment_manifest())
                 .transpose()?
                 .flatten();
+            // A retained manifest is pending at its fence or at a later point
+            // this store tailed to across an epoch step (ADR-0403 decision
+            // 6): the store's applied lineage continues from the manifest's.
+            // Under a control plane `lineage` is that applied lineage, which
+            // may already be past the manifest's epoch.
             if retained.is_some_and(|retained| {
-                !lineage.continues_into(retained.fence().history().lineage())
+                !retained
+                    .fence()
+                    .history()
+                    .lineage()
+                    .continues_into(history.lineage())
                     || retained.fence().hold_id() != hold_id
                     || bootstrap.is_some_and(|supplied| supplied != retained)
             }) {

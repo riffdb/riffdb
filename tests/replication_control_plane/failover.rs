@@ -1697,6 +1697,139 @@ async fn a_joiner_whose_vote_moves_before_it_attaches_tails_across_the_step_then
     assert!(history.tail().frontier().application().map(|s| s.get()) >= Some(written));
 }
 
+/// ADR-0403 decision 6 across a restart: node 2's pending attachment tails
+/// across the primary's epoch step, so its store's lineage is at the later
+/// epoch while its bootstrap manifest, still retained, names the earlier
+/// one; its attaching open is then held and node 2 is stopped cleanly. On
+/// restart it reopens that store and attaches at the later point, never
+/// bootstrapping again, and applies a write released after the restart.
+///
+/// Before the fix the reopen required the store's lineage to continue into
+/// the retained manifest's, the wrong way round under a control plane
+/// (where the store's own lineage governs), refused the store as corrupt,
+/// fell back to a bootstrap, and the source refused that as
+/// `bootstrap_not_permitted`.
+// req: CPC-027, CPC-011
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_joiner_restarted_after_tailing_across_a_step_with_its_attachment_pending_reopens_its_store()
+ {
+    let deadline = Instant::now() + 4 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare_holding(57, false, true).await;
+    let transfer = voters.fixture.root().join("transfer");
+    let transfer_path = transfer.to_str().unwrap().to_owned();
+    let hold = voters.attach_hold();
+    let hold_path = hold.to_str().unwrap().to_owned();
+    voters.start(1, &[("RIFFDB_TEST_TRANSFER", transfer_path.as_str())]);
+    expect_line(voters.node(1), "riffdbd-ready-v1\t", deadline);
+    voters.start(2, &[("RIFFDB_TEST_ATTACH_HOLD", hold_path.as_str())]);
+    voters.start(3, &[]);
+    let mut awaited = vec![
+        format!("{OBSERVED}\tstarted\t2"),
+        format!("{OBSERVED}\tattach-held"),
+    ];
+    while !awaited.is_empty() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "node 2 never printed {awaited:?}");
+        if let Ok(line) = voters.node(2).wait_for_readiness("riffdb", remaining) {
+            awaited.retain(|wanted| !line.starts_with(wanted.as_str()));
+        }
+    }
+    expect_line(voters.node(3), &format!("{OBSERVED}\tstarted\t3"), deadline);
+    expect_formed_and_designated(voters.node(1), 3, deadline);
+    assert!(!released_on(&voters, 1, 0x7c, deadline).await.replayed);
+    // The primary steps its epoch by `Continue` while node 2 waits.
+    std::fs::write(&transfer, b"3").unwrap();
+    expect_line(
+        voters.node(1),
+        &format!("{OBSERVED}\ttransferred\t3"),
+        deadline,
+    );
+    loop {
+        let line = expect_line(
+            voters.node(1),
+            &format!("{OBSERVED}\tdesignation\t"),
+            deadline,
+        );
+        assert_no_operator_or_failed(1, std::slice::from_ref(&line));
+        if line.ends_with("\tDesignated") {
+            break;
+        }
+    }
+    std::fs::remove_file(&transfer).unwrap();
+    assert!(!released_on(&voters, 1, 0x7d, deadline).await.replayed);
+    // Released, node 2 tails across the step without acknowledging; its
+    // next open, the attaching one, is held again before it is sent.
+    std::fs::remove_file(&hold).unwrap();
+    expect_line(
+        voters.node(2),
+        &format!("{OBSERVED}\tattach-released"),
+        deadline,
+    );
+    std::fs::write(&hold, b"").unwrap();
+    expect_line(
+        voters.node(2),
+        &format!("{OBSERVED}\tattach-held"),
+        deadline,
+    );
+    voters.stop(2);
+    let store = voters.fixture.database(name(2));
+    let instance = riffdb_storage_redb::probe_store_identity(&store)
+        .unwrap()
+        .unwrap()
+        .store_instance;
+    let tailed = super::oracle::follower(&store).durable_history().unwrap();
+    assert!(
+        tailed.lineage().leadership_epoch() > voters.lineage.leadership_epoch(),
+        "node 2 tailed across the step before it was stopped"
+    );
+    std::fs::remove_file(&hold).unwrap();
+
+    // Restarted, node 2 reopens its store and attaches at the later point.
+    voters.start(2, &[]);
+    expect_line(voters.node(2), &format!("{OBSERVED}\tstarted\t2"), deadline);
+    let after = released_on(&voters, 1, 0x7e, deadline).await;
+    assert!(!after.replayed);
+    let written = after.commit_sequence.expect("a committed write");
+    let mut client = voters.fixture.client(name(2)).await;
+    loop {
+        assert!(Instant::now() < deadline, "node 2 never applied the write");
+        let stats = client
+            .stats(
+                v1::StatsRequest {
+                    request_id: fresh_request_id(),
+                },
+                &voters.admin,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("node 2 stats: {error:?}"));
+        let applied = Some(stats)
+            .and_then(|stats| stats.replication)
+            .and_then(|replication| replication.applied_frontier)
+            .and_then(|frontier| frontier.application)
+            .and_then(|position| position.position);
+        if matches!(
+            applied,
+            Some(v1::frontier_position::Position::AppliedThrough(through)) if through >= written
+        ) {
+            break;
+        }
+    }
+    for id in [1, 2, 3] {
+        assert_no_operator_or_failed(id, &printed(voters.node(id)));
+    }
+    voters.stop(2);
+    voters.stop(3);
+    voters.stop(1);
+    assert_eq!(
+        riffdb_storage_redb::probe_store_identity(&store)
+            .unwrap()
+            .unwrap()
+            .store_instance,
+        instance,
+        "node 2 was never bootstrapped again"
+    );
+}
+
 /// A retained receipt: its sequence, attribution and, for an epoch step,
 /// (from-epoch, to-epoch).
 pub(super) type RetainedReceipt = (
