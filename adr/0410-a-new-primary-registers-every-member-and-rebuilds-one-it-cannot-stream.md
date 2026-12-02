@@ -624,6 +624,17 @@ that is not yet serving as leader answers nothing a follower acts on.
    The fixtures commit adds `REPLICATION_REFUSAL_BEHIND_FORK_ANCHOR = 14`
    with its descriptors, client vectors and schema hashes for human fixture
    review. The handbook's `RDB-LOG-0309` reasons gain `behind_fork_anchor`.
+9. **Clarification (accepted 2026-12-02).** Decision 2 classifies only an open
+   that has passed the earlier checks in their existing order: authentication
+   and authorisation, then catalog support. An open for another database is
+   refused `AUTHORIZATION_DENIED` by its database-scoped credential, and one
+   for an unsupported catalog `UNSUPPORTED_CATALOG`, before any lineage is
+   read, so no lineage is disclosed to a caller those checks refuse. Every one
+   of these refusals writes nothing and leaves the member's store as it was.
+   Proof 3's source-side streams are accordingly an incarnation that is
+   neither the designee's own nor the one its fact names, answered
+   `FOREIGN_LINEAGE`, and another database and another catalog, answered by
+   their earlier refusals.
 
 ## Options considered
 
