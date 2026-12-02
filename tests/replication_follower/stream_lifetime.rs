@@ -1047,7 +1047,8 @@ fn an_acknowledgement_counts_only_at_a_hold_position_at_or_above_the_receipt() {
 /// follower's completed acknowledgement validation is never revoked. No
 /// submission yields `ChangedQualification`, no acknowledgement repeats
 /// paced validation, and every receipt the follower makes durable is
-/// acknowledged, as a hold receipt on the primary, within a second.
+/// acknowledged, as a hold receipt on the primary, within a second plus the
+/// lazy hold write's one-second interval (`ADR-0413` Amendment 1 decision 3).
 // req: REP-006, REP-003
 #[cfg(feature = "test-fixtures")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1055,7 +1056,11 @@ async fn a_saga_workload_keeps_a_completed_acknowledgement_validation() {
     /// One saga transition every interval, for the whole workload.
     const INTERVAL: Duration = Duration::from_millis(500);
     const WORKLOAD: Duration = Duration::from_secs(60);
-    const ACKNOWLEDGED_WITHIN: Duration = Duration::from_secs(1);
+    /// A hold receipt records the acknowledged position the lazy hold write
+    /// persisted, which happens at most once per second per hold (`ADR-0413`
+    /// Amendment 1 decision 3): a receipt is persisted within the
+    /// acknowledgement bound of a second plus that interval.
+    const ACKNOWLEDGED_WITHIN: Duration = Duration::from_secs(2);
     /// Bounds the warm-up's first, paced, validation.
     const WARM_UP: Duration = Duration::from_secs(120);
 

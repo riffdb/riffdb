@@ -645,15 +645,12 @@ fn record_acknowledged_points(
 /// extent profile's background checkpoint, so retention follows it once the
 /// first one ran. Under continuous application writes, for a minute and until
 /// the source reclaimed history ten times, every result is released, none
-/// `OutcomeUnknown`; no acknowledgement yields `ChangedQualification`;
-/// every receipt the follower makes durable is counted in the primary's
-/// in-memory acknowledged point within a second (Amendment 1 decision 1),
-/// and appends no hold receipt; and the follower's applied frontier never
-/// pauses for more than a
-/// second while writes flow. A journaled reclamation whose cut met a moved
-/// epoch still drops the shared walk (ADR-0416 Amendment 1 decision 4), so
-/// paced rests are reported, not forbidden: retention keeps the revalidated
-/// history short, and the acknowledgement bound is what is held.
+/// `OutcomeUnknown`; no acknowledgement takes a source-control turn, so none
+/// yields `ChangedQualification` or rests for pacing; every receipt the
+/// follower makes durable is counted in the primary's in-memory
+/// acknowledged point within a second (Amendment 1 decision 1), and appends
+/// no hold receipt; and the follower's applied frontier never pauses for
+/// more than a second while writes flow.
 // req: REP-006, REP-003, REP-004
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn quorum_releases_every_write_while_the_source_reclaims_history() {
@@ -741,12 +738,19 @@ async fn quorum_releases_every_write_while_the_source_reclaims_history() {
     // Warm-up: the follower attaches and its first acknowledgements complete
     // the source's initial, paced, validation.
     await_quorum_acknowledged_write(&fixture, &application, deadline).await;
-    // The fixture daemon writes both counters at its first acknowledgement,
-    // so an absent file means the evidence is missing, never zero.
-    assert!(yields.is_file(), "the daemon wrote no yield counter");
-    assert!(rests.is_file(), "the daemon wrote no paced-rest counter");
-    let yields_before = changed_qualification_yields(&yields);
-    let rests_before = paced_rests(&rests);
+    // The fixture daemon records each counted point, so this daemon carries
+    // the test-only evidence. Its yield and paced-rest counters are written
+    // at an acknowledgement's source-control turn, which under the standard
+    // profile no acknowledgement takes (Amendment 2): both stay absent, and
+    // so no acknowledgement validation can be revoked or paced.
+    assert!(
+        points.is_file(),
+        "the daemon recorded no acknowledged point"
+    );
+    assert!(
+        !yields.is_file() && !rests.is_file(),
+        "an acknowledgement took a source-control turn under the standard profile"
+    );
 
     let stop_sampling = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let sampler = record_applies(&fixture, &admin, std::sync::Arc::clone(&stop_sampling)).await;
@@ -809,8 +813,7 @@ async fn quorum_releases_every_write_while_the_source_reclaims_history() {
     let acknowledged = acknowledged.await.unwrap();
     assert!(!reader.is_finished(), "the tail stream ended");
     reader.abort();
-    let yields_after = changed_qualification_yields(&yields);
-    let rests_after = paced_rests(&rests);
+    let turns_taken = yields.is_file() || rests.is_file();
     stop(&mut follower);
     stop(&mut primary);
 
@@ -875,16 +878,14 @@ async fn quorum_releases_every_write_while_the_source_reclaims_history() {
         "{released} quorum writes over {:?}: slowest release {slowest:?}; \
          {reclamations} reclamation receipts served, the first (time, sequence) \
          {first_reclamation:?}, minimum_resume {} -> {minimum_resume}; \
-         ChangedQualification yields {yields_before} -> {yields_after}, paced rests \
-         {rests_before} -> {rests_after}; {} receipts, {late} acknowledged late, slowest \
-         {slowest_acknowledgement:?}, {} in-memory point changes, {hold_receipts} hold \
-         receipts; {} follower applies, largest apply gap {apply_gap:?}\n{}",
+         acknowledgement turns taken {turns_taken}; {} receipts, {late} acknowledged late, \
+         slowest {slowest_acknowledgement:?}, {} in-memory point changes, {hold_receipts} \
+         hold receipts; {} follower applies, largest apply gap {apply_gap:?}",
         ended.saturating_duration_since(workload),
         history.minimum_resume().sequence().get(),
         lags.len(),
         acknowledged.len(),
         applied.len(),
-        std::fs::read_to_string(&yields).unwrap_or_default(),
     );
     assert!(released >= 50, "only {released} writes were released");
     assert!(
@@ -895,9 +896,9 @@ async fn quorum_releases_every_write_while_the_source_reclaims_history() {
         minimum_resume > history.tail().sequence().get(),
         "reclamation never passed the workload's start"
     );
-    assert_eq!(
-        yields_after, yields_before,
-        "an acknowledgement's completed validation was revoked"
+    assert!(
+        !turns_taken,
+        "an acknowledgement took a source-control turn under the standard profile"
     );
     assert_eq!(
         late, 0,
@@ -911,37 +912,4 @@ async fn quorum_releases_every_write_while_the_source_reclaims_history() {
         apply_gap <= BOUND,
         "the follower applied nothing for {apply_gap:?} while writes flowed"
     );
-}
-
-/// The `ChangedQualification` yields the daemon's test-only counter wrote
-/// to `path`, summed over its closed causes.
-fn changed_qualification_yields(path: &std::path::Path) -> u64 {
-    const CHANGED_QUALIFICATION: [&str; 9] = [
-        "WalkIncomplete",
-        "EpochMovedByOneRebasableReclamation",
-        "EpochMovedWithHistoryReclaimed",
-        "EpochMovedWithoutReclamation",
-        "OwnReclamationNotRebased",
-        "HistoryReplaced",
-        "ContinuationRefusedOther",
-        "RootChanged",
-        "FinishUnvalidated",
-    ];
-    std::fs::read_to_string(path)
-        .unwrap_or_else(|error| panic!("no yield counter at {path:?}: {error}"))
-        .lines()
-        .filter_map(|line| line.split_once('\t'))
-        .filter(|(cause, _)| CHANGED_QUALIFICATION.contains(cause))
-        .filter_map(|(_, count)| count.split('\t').next()?.trim().parse::<u64>().ok())
-        .sum()
-}
-
-/// The paced acknowledgement rests the daemon's test-only counter wrote to
-/// `path`.
-fn paced_rests(path: &std::path::Path) -> u64 {
-    std::fs::read_to_string(path)
-        .unwrap_or_else(|error| panic!("no paced-rest counter at {path:?}: {error}"))
-        .trim()
-        .parse()
-        .unwrap()
 }
