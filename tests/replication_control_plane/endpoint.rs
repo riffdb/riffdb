@@ -213,6 +213,55 @@ async fn a_member_without_a_serving_generation_never_leads() {
 
 use super::failover::Seen;
 
+/// A member rebuilt from the designee keeps its control endpoint: a voter
+/// behind the `Fork` anchor is held before its rebuild, then rebuilt into a
+/// sibling store and swapped in (ADR-0410 decision 3, Amendment 5). Its
+/// control RPCs, sent with no bearer credential, are answered before and
+/// after the swap, and neither the leader's term nor the member's vote term
+/// moves across the rebuild: no election follows it. Its acknowledgement
+/// then releases a write, with the dead primary's voter gone. RED before
+/// Amendment 5 (3a55024ae, rebased c0684cf31): the member retried a refused
+/// crossing and was never rebuilt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rebuilding_member_swaps_in_without_a_term_change() {
+    let deadline = Instant::now() + 6 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare(64).await;
+    voters.form(&[], deadline).await;
+    // Node 3 stops; node 2 alone acknowledges what follows under K = 1, so
+    // node 3 is behind the designee-to-be's anchor.
+    voters.stop(3);
+    released_on(&voters, 1, 0x72, deadline).await;
+    voters.kill(1);
+    let held = voters.fixture.root().join("crossing.hold");
+    std::fs::write(&held, b"").unwrap();
+    let held_path = held.to_str().unwrap().to_owned();
+    voters.start(3, &[("RIFFDB_TEST_CROSSING_HOLD", held_path.as_str())]);
+    let (designee, _) = await_designee(&voters, None, deadline);
+    assert_eq!(designee, 2, "the most advanced survivor is designated");
+    expect_line(
+        voters.node(3),
+        &format!("{OBSERVED}\tcrossing-held"),
+        deadline,
+    );
+    let leader_term = vote_term(&voters, 3, 2, deadline).await;
+    let member_term = vote_term(&voters, 2, 3, deadline).await;
+
+    std::fs::remove_file(&held).unwrap();
+    expect_line(voters.node(3), &format!("{OBSERVED}\trebuilt"), deadline);
+    assert_eq!(
+        vote_term(&voters, 2, 3, deadline).await,
+        member_term,
+        "the rebuilt member's vote term"
+    );
+    assert_eq!(
+        vote_term(&voters, 3, 2, deadline).await,
+        leader_term,
+        "the leader's term"
+    );
+    assert!(!released_on(&voters, 2, 0x73, deadline).await.replayed);
+    assert_eq!(vote_term(&voters, 3, 2, deadline).await, leader_term);
+}
+
 /// While a follower's generation is offline, its endpoint answers a valid
 /// member and refuses, whatever credential is presented, a caller that is
 /// not a member as `NOT_MEMBER`, a foreign-CA or expired leaf at the
