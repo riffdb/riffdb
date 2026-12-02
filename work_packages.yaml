@@ -44396,3 +44396,59 @@ work_packages:
       (docs/contracts/MIGRATIONS.md, release/RELEASE_NOTES.md). A hosted HTTP or MCP request
       outwaited by a swap is now answered 503 storage_unavailable where it was 401 or a dropped
       connection. No storage, Protobuf or configuration change.
+- id: WP-1014
+  name: Storage engine moves from the redb 4.4 fork to redb 5.0 with no format change
+  tier: guarantee
+  depends_on: []
+  objective: After exact acceptance of ADR-0419, pin redb =5.0.0 to the pushed riffdb-v5 fork rev
+    (decision 1), port every API break, make RiffDB whole-file custody take redb's full-range lock
+    (decision 5), freeze the redb 4.4 store fixture and its proof (decision 2), and pass the C3D
+    performance gate (decision 7).
+  requirements: [STO-001, STO-020, STO-021, REC-001]
+  required_adrs: [ADR-0419, ADR-0399, ADR-0418, ADR-0384]
+  allowed_paths:
+  - SPEC.md
+  - work_packages.yaml
+  - adr/0419-storage-engine-moves-to-redb-5-0.md
+  - Cargo.toml
+  - Cargo.lock
+  - benchmarks/command-growth/Cargo.toml
+  - benchmarks/command-growth/Cargo.lock
+  - examples/app-baseline/Cargo.toml
+  - examples/app-baseline/Cargo.lock
+  - examples/budget-comparison/Cargo.toml
+  - examples/budget-comparison/Cargo.lock
+  - fuzz/Cargo.toml
+  - fuzz/Cargo.lock
+  - crates/riffdb-storage-redb/**
+  - crates/riffdb-server/Cargo.toml
+  - crates/riffdb-server/src/archive_worker_custody_tests.rs
+  - crates/riffdb-sim/**
+  - crates/riffdb-outbox/Cargo.toml
+  - crates/riffdb-outbox/src/local_archive.rs
+  - crates/riffdb-testkit-server/src/endurance/fault.rs
+  - tests/replication_control_plane/hold_persistence.rs
+  - tests/replication_follower/follower_kill_restart.rs
+  - tests/replication_follower/store_instance.rs
+  - tests/storage_recovery/**
+  - fixtures/storage/redb4-engine-stores-v1.bin
+  - docs/operations/**
+  deliverables:
+  - "Decision 1: redb =5.0.0 with features [std] in every crate, patched to the pushed koshea/redb riffdb-v5 rev; no path override."
+  - "Decisions 2 and 3: a_store_written_by_the_redb_4_engine_opens_and_round_trips_under_redb_5 over the frozen fixtures/storage/redb4-engine-stores-v1.bin, clean and dirty."
+  - "Decision 5: LegacyFileCustody takes redb's full-range lock with its flock; the archive and native read probes detect an engine by its range lock."
+  - "Decision 6: a public-boundary test that an offline maintenance open from a second process is refused while a daemon holds the store."
+  - "The six reviewed raw recipe helper digests renewed by human review."
+  - "A scouted catalog V3 witness for seeded-corpus coordinate 0x51C2C067, held to the corpus rerun bar and reviewed."
+  - "Decision 7: the C3D perf-surface A/B at 32 clients against main, recorded."
+  - "Closure: the lock and performance proofs added to ADR-0419's obligations."
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1014
+  - ./scripts/ci-all
+  exit_gate: The redb 4.4 store fixture opens, round-trips and reopens under redb 5 with every authoritative
+    row equal, a daemon's store refuses a second-process engine open, ci-all passes on the pushed fork rev,
+    and the C3D base-row write throughput at 32 clients is at least main's.
+  standing_design_tests:
+    interface_safety: No application, CLI, MCP, SDK or configuration surface changes; no caller can choose an engine, a lock mode or a downgrade, and an older binary refuses a newer store through ADR-0399's identity.
+    scale: One extra range lock per held file; the fixture is bounded at two stores in 1.8 MB; nothing grows with data.
+  human_review_triggers: *id001
