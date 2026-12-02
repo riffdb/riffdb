@@ -247,6 +247,14 @@
       "name": "riffdb_command_queue_delay_estimate_microseconds",
       "type": "gauge",
       "label_keys": []
+    },
+    {
+      "name": "riffdb_control_rpc_refusals_total",
+      "type": "counter",
+      "label_keys": [
+        "refusal",
+        "method"
+      ]
     }
   ]
 }

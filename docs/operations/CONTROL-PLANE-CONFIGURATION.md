@@ -68,7 +68,13 @@ member's. No bearer credential is read or sent, and a presented one changes
 nothing; the certificate grants no principal, role or permission. A request
 past its deadline is refused `DEADLINE_EXCEEDED`, a certificate outside its
 validity period `UNAUTHENTICATED`, and a caller that is not that member
-`NOT_MEMBER`. No refusal names an identity. To revoke a member, remove it
+`NOT_MEMBER`. No refusal names an identity. Control RPCs are not audited;
+the process counts each `UNAUTHENTICATED` and `NOT_MEMBER` refusal in
+`riffdb_control_rpc_refusals_total{refusal, method}` on its loopback metrics
+listener (`refusal` is `unauthenticated` or `not_member`; `method` is
+`append`, `vote`, `pre_vote`, `install_snapshot`, `transfer_leader` or
+`frontier_report`). The counts belong to the process and survive restarts of
+its database. To revoke a member, remove it
 from the membership, let its certificate expire, or rotate the member CA;
 revoking a capability does not affect control RPCs.
 

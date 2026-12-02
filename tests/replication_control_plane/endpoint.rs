@@ -15,7 +15,7 @@
 //! lines or typed answers within a deadline.
 // req: CPC-031
 
-use super::failover::{Voters, await_designee, released_on};
+use super::failover::{Voters, await_designee, name, released_on};
 use super::*;
 
 /// The frontier report request every probe sends, from `sender` to
@@ -218,12 +218,26 @@ use super::failover::Seen;
 /// not a member as `NOT_MEMBER`, a foreign-CA or expired leaf at the
 /// handshake, and a leaf that expired after its handshake as
 /// `UNAUTHENTICATED`; a member stream with a valid leaf and an invalid
-/// credential is still refused on the serving primary. A configured
-/// revocation list is not exercised: no member CRL exists in this tree yet.
+/// credential is still refused on the serving primary. Each refusal is
+/// counted, with no identity, by the process's loopback metrics. A configured
+/// revocation list is not exercised: no member revocation-list configuration
+/// exists in this tree yet (CPC-025).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_removed_revoked_foreign_or_expired_peer_is_refused_while_the_generation_is_offline() {
     let deadline = Instant::now() + 4 * GROUP_TIMEOUT;
     let mut voters = Voters::prepare(53).await;
+    // Node 1, the primary, serves its loopback metrics.
+    let metrics = voters.fixture.reserve_port();
+    let config = voters.fixture.config(name(1));
+    let document = std::fs::read_to_string(&config).unwrap().replacen(
+        "[server]\n",
+        &format!(
+            "[server]\nmetrics_listen = \"127.0.0.1:{}\"\n",
+            metrics.port()
+        ),
+        1,
+    );
+    std::fs::write(&config, document).unwrap();
     let held = held_environment(&voters);
     let held = held.each_ref().map(|(key, value)| (*key, value.as_str()));
     voters
@@ -247,6 +261,14 @@ async fn a_removed_revoked_foreign_or_expired_peer_is_refused_while_the_generati
         &voters.certificates,
         2,
         voters.cluster(2),
+        Some(&short_lived.0),
+    )
+    .await
+    .expect("a handshake while the leaf is valid");
+    let primary_channel = connect(
+        &voters.certificates,
+        1,
+        voters.cluster(1),
         Some(&short_lived.0),
     )
     .await
@@ -319,4 +341,71 @@ async fn a_removed_revoked_foreign_or_expired_peer_is_refused_while_the_generati
         report(&voters, Some(leaf(&voters, 1)), None, 1, 2).await,
         Outcome::Answered(control_frontier_report_response_v1::Result::Report(_))
     ));
+
+    // Each refusal is counted by refusal and method, with no identity in the
+    // text. Node 1, whose metrics the test scrapes, is sent four NOT_MEMBER
+    // frontier reports and one under a leaf expired since its handshake.
+    for token in [None, Some("not-a-token")] {
+        for (leaf, sender) in [(leaf(&voters, 2), 99), (leaf(&voters, 3), 2)] {
+            assert_eq!(
+                report(&voters, Some(leaf), token, sender, 1).await,
+                refused_as(ControlRpcRefusalV1::NotMember)
+            );
+        }
+    }
+    assert_eq!(
+        report_on(primary_channel, None, 2, 1).await,
+        Outcome::Status(tonic::Code::Unauthenticated)
+    );
+    let exposition = scrape(metrics.port(), deadline).await;
+    let count = |refusal: &str, method: &str| {
+        let series = format!(
+            "riffdb_control_rpc_refusals_total{{refusal=\"{refusal}\",method=\"{method}\"}} "
+        );
+        exposition
+            .lines()
+            .find_map(|line| line.strip_prefix(series.as_str()))
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or_else(|| panic!("no {series} in the exposition"))
+    };
+    assert_eq!(count("not_member", "frontier_report"), 4);
+    assert_eq!(count("unauthenticated", "frontier_report"), 1);
+    assert_eq!(count("not_member", "vote"), 0);
+    for id in [1, 2, 3] {
+        assert!(
+            !exposition.contains(&identity(id)),
+            "an identity in the exposition"
+        );
+    }
+}
+
+/// One `GET /metrics` from the loopback metrics listener on `port`, retried
+/// while the listener is not yet bound.
+async fn scrape(port: u16, deadline: Instant) -> String {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "the metrics listener never answered"
+        );
+        let Ok(mut stream) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await else {
+            tokio::task::yield_now().await;
+            continue;
+        };
+        stream
+            .write_all(b"GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        within(
+            deadline,
+            || "the metrics response".to_owned(),
+            stream.read_to_end(&mut response),
+        )
+        .await
+        .unwrap();
+        let response = String::from_utf8(response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        return response;
+    }
 }

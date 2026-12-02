@@ -285,7 +285,7 @@ where
         // on the request head, before its body is read: a request past its
         // deadline, or under a leaf outside its validity period, costs no
         // decoding.
-        let admitted = self.application.control_preflight(&req);
+        let admitted = self.application.control_preflight(method, &req);
         Box::pin(async move {
             let admission = match admitted {
                 Ok(admission) => admission,
@@ -335,8 +335,18 @@ impl GrpcApplication {
     /// validity period now. No credential is read; the handler checks (e).
     fn control_preflight<B>(
         &self,
+        method: ControlRpcMethodV1,
         request: &tonic::codegen::http::Request<B>,
     ) -> Result<ControlAdmission, Status> {
+        // Each `UNAUTHENTICATED` is counted by method alone (ADR-0393
+        // Amendment 1): no identity, leaf or name reaches telemetry.
+        let unauthenticated = || {
+            riffdb_observability::record_control_rpc_refusal(
+                riffdb_observability::ControlRpcRefusalKind::Unauthenticated,
+                control_rpc_method_label(method),
+            );
+            unauthenticated()
+        };
         if !self.replication_confidential {
             return Err(Status::permission_denied(
                 "replication requires a confidential connection",
@@ -367,6 +377,22 @@ impl GrpcApplication {
             handler,
             peer,
         })
+    }
+}
+
+/// The closed telemetry label of a control RPC method.
+#[must_use]
+pub fn control_rpc_method_label(
+    method: ControlRpcMethodV1,
+) -> riffdb_observability::ControlRpcMethodLabel {
+    use riffdb_observability::ControlRpcMethodLabel as Label;
+    match method {
+        ControlRpcMethodV1::Append => Label::Append,
+        ControlRpcMethodV1::Vote => Label::Vote,
+        ControlRpcMethodV1::PreVote => Label::PreVote,
+        ControlRpcMethodV1::InstallSnapshot => Label::InstallSnapshot,
+        ControlRpcMethodV1::TransferLeader => Label::TransferLeader,
+        ControlRpcMethodV1::FrontierReport => Label::FrontierReport,
     }
 }
 

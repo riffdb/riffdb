@@ -481,6 +481,27 @@ impl MetricRegistry {
                         self.required_gauge(RequiredGauge::CommandQueueDelayEstimateMicroseconds),
                     );
                 }
+                crate::RequiredMetricFamily::ControlRpcRefusals => {
+                    let _ = writeln!(
+                        out,
+                        "# HELP {name} Control-plane RPC refusals at authentication or member binding, by closed refusal and method."
+                    );
+                    let _ = writeln!(out, "# TYPE {name} counter");
+                    let counts = crate::control_rpc_refusals();
+                    for (refusal, row) in crate::ControlRpcRefusalKind::ALL.into_iter().zip(counts)
+                    {
+                        for (method, count) in
+                            crate::ControlRpcMethodLabel::ALL.into_iter().zip(row)
+                        {
+                            let _ = writeln!(
+                                out,
+                                "{name}{{refusal=\"{}\",method=\"{}\"}} {count}",
+                                refusal.label(),
+                                method.label()
+                            );
+                        }
+                    }
+                }
             }
         }
 
@@ -882,6 +903,33 @@ impl MetricRegistry {
                         self.required_gauge(RequiredGauge::CommandQueueDelayEstimateMicroseconds)
                     {
                         write_otel_gauge(out, first, descriptor.name, timestamp_unix_nanos, val);
+                    }
+                }
+                crate::RequiredMetricFamily::ControlRpcRefusals => {
+                    let counts = crate::control_rpc_refusals();
+                    for (refusal, row) in crate::ControlRpcRefusalKind::ALL.into_iter().zip(counts)
+                    {
+                        for (method, count) in
+                            crate::ControlRpcMethodLabel::ALL.into_iter().zip(row)
+                        {
+                            write_otel_counter(
+                                out,
+                                first,
+                                descriptor.name,
+                                timestamp_unix_nanos,
+                                &[
+                                    MetricLabel {
+                                        key: "refusal",
+                                        value: refusal.label(),
+                                    },
+                                    MetricLabel {
+                                        key: "method",
+                                        value: method.label(),
+                                    },
+                                ],
+                                count,
+                            );
+                        }
                     }
                 }
             }

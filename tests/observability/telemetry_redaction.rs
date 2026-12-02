@@ -385,12 +385,15 @@ fn required_metrics_freeze_semantics_and_current_gauges_do_not_fake_zero() {
         .map(|descriptor| descriptor.name)
         .collect::<HashSet<_>>();
     assert_eq!(names.len(), REQUIRED_METRIC_INVENTORY.len());
+    // Every counter family is a per-graph required counter, except the
+    // process-held control RPC refusals, which outlive every data generation
+    // as the control endpoint does (ADR-0393 Amendment 1).
     assert_eq!(
         REQUIRED_METRIC_INVENTORY
             .iter()
             .filter(|entry| entry.semantics == MetricSemantics::Counter)
             .count(),
-        RequiredCounter::ALL.len()
+        RequiredCounter::ALL.len() + 1
     );
     assert_eq!(
         REQUIRED_METRIC_INVENTORY
@@ -1061,8 +1064,8 @@ fn completion_lane_evidence_is_fixed_cardinality_and_payload_free() {
 }
 
 #[test]
-fn read_pipeline_stage_index_and_label_are_bijective_and_inventory_is_40() {
-    assert_eq!(REQUIRED_METRIC_INVENTORY.len(), 40);
+fn read_pipeline_stage_index_and_label_are_bijective_and_inventory_is_41() {
+    assert_eq!(REQUIRED_METRIC_INVENTORY.len(), 41);
     assert_eq!(ReadPipelineStage::ALL.len(), READ_PIPELINE_STAGE_COUNT);
     assert_eq!(READ_PIPELINE_STAGE_COUNT, 15);
     // Exactly two envelope stages, and they are the last two positions so the

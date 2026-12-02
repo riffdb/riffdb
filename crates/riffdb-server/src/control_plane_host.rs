@@ -2012,7 +2012,16 @@ impl ControlPlaneRpcHandler for ControlPlaneEndpoint {
                 Err(refusal) => return refuse(refusal),
             };
             let peer = PeerCertificate(peer);
-            wire::encode_reply(method, &self.plane.handle(request, &peer).await)
+            let reply = self.plane.handle(request, &peer).await;
+            // ADR-0393 Amendment 1: a member-binding refusal is counted by
+            // method alone, with no identity, leaf or name.
+            if matches!(reply, Err(ControlRpcRefusal::NotMember)) {
+                riffdb_observability::record_control_rpc_refusal(
+                    riffdb_observability::ControlRpcRefusalKind::NotMember,
+                    riffdb_api_grpc::control_rpc_method_label(method),
+                );
+            }
+            wire::encode_reply(method, &reply)
         })
     }
 }

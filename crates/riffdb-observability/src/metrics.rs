@@ -171,6 +171,9 @@ pub enum RequiredMetricFamily {
     WriterIdleMicroseconds,
     /// EWMA estimate of coordinator queue delay observed by the writer.
     CommandQueueDelayEstimateMicroseconds,
+    /// Control-plane RPC refusals at authentication or member binding, by
+    /// closed refusal and method (ADR-0393 Amendment 1).
+    ControlRpcRefusals,
 }
 
 /// Frozen name, semantics, and closed dimension names for a required family.
@@ -193,9 +196,10 @@ const MCP_RISK_LABELS: &[&str] = &["risk_class"];
 const DISPATCH_REASON_LABELS: &[&str] = &["reason"];
 const COMMAND_STAGE_LABELS: &[&str] = &["stage"];
 const READ_STAGE_LABELS: &[&str] = &["stage"];
+const CONTROL_RPC_REFUSAL_LABELS: &[&str] = &["refusal", "method"];
 
 /// Exact local inventory required before WP-185 composition.
-pub const REQUIRED_METRIC_INVENTORY: [RequiredMetricDescriptor; 40] = [
+pub const REQUIRED_METRIC_INVENTORY: [RequiredMetricDescriptor; 41] = [
     descriptor(
         RequiredMetricFamily::CommandRequests,
         "riffdb_command_requests_total",
@@ -435,6 +439,12 @@ pub const REQUIRED_METRIC_INVENTORY: [RequiredMetricDescriptor; 40] = [
         "riffdb_command_queue_delay_estimate_microseconds",
         MetricSemantics::CurrentGauge,
         NO_LABELS,
+    ),
+    descriptor(
+        RequiredMetricFamily::ControlRpcRefusals,
+        "riffdb_control_rpc_refusals_total",
+        MetricSemantics::Counter,
+        CONTROL_RPC_REFUSAL_LABELS,
     ),
 ];
 
