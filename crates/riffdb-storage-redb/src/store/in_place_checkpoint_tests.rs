@@ -167,6 +167,20 @@ fn in_place_and_rotating_checkpoints_leave_identical_redb_contents() {
     let checkpointed = in_place_contents.4.len();
     assert_eq!(left.4[..checkpointed], right.4[..checkpointed]);
     assert_eq!(left.4[..checkpointed], in_place_contents.4[..]);
+    // Past the first checkpoint both stores hold receipt rows under the same
+    // keys, as many as before the source epochs diverged: only the epoch
+    // inside each later receipt differs.
+    assert!(
+        left.4.len() > checkpointed,
+        "the second checkpoint added receipts"
+    );
+    assert_eq!(left.4.len(), right.4.len());
+    let keys =
+        |rows: &[(Vec<u8>, Vec<u8>)]| rows.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>();
+    assert_eq!(
+        keys(&left.4[checkpointed..]),
+        keys(&right.4[checkpointed..])
+    );
 }
 
 // req: STO-032, REC-001

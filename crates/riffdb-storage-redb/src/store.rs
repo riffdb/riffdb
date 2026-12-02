@@ -473,12 +473,13 @@ impl SealerJob {
     }
 }
 
-/// The typed, retryable refusal of an admission whose spare failed to
-/// prepare (ADR-0317 Amendment 2 item 3): capacity exhaustion is
-/// `LimitExceeded`, any other failure `Unavailable`, never
-/// `CommitStatusUnknown`, since no command was accepted and the journal
-/// runtime is untouched.
-fn spare_fill_refusal(failure: crate::journal::JournalIoError) -> StorageError {
+/// The typed, retryable refusal of an admission whose rotation could not be
+/// prepared: its spare failed to fill (ADR-0317 Amendment 2 item 3) or an
+/// extent at the sealing name refused its seal (ADR-0417 Amendment 1 item
+/// 3). Capacity exhaustion is `LimitExceeded`, any other failure
+/// `Unavailable`, never `CommitStatusUnknown`, since no command was accepted
+/// and the journal runtime is untouched.
+fn rotation_preparation_refusal(failure: crate::journal::JournalIoError) -> StorageError {
     match failure {
         crate::journal::JournalIoError::Capacity => storage_error(StorageErrorKind::LimitExceeded),
         _ => storage_error(StorageErrorKind::Unavailable),
@@ -6400,7 +6401,7 @@ impl SharedRedb {
             Ok(_) => Err(storage_error(StorageErrorKind::Unavailable)),
             Err(failure) => {
                 crate::journal::record_spare_fill_refusal();
-                Err(spare_fill_refusal(failure))
+                Err(rotation_preparation_refusal(failure))
             }
         }
     }
@@ -6576,6 +6577,48 @@ impl SharedRedb {
     /// Makes the checkpoint name free for the next rotation: waits for the
     /// sealer and, if a background retirement failed, retires the installed
     /// extent here.
+    /// Whether an extent waits at the checkpoint or the sealing name, which a
+    /// rotation must free before it takes the runtime.
+    pub(super) fn journal_rotation_names_occupied(&self) -> Result<bool, StorageError> {
+        for path in [
+            crate::journal::checkpoint_journal_path(&self.path),
+            crate::journal::sealing_journal_path(&self.path),
+        ] {
+            if self
+                .journal_media
+                .try_exists(&path)
+                .map_err(|_| storage_error(StorageErrorKind::Unavailable))?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Frees the checkpoint and sealing names before a rotation takes the
+    /// runtime: waits for the sealer, then retires and seals what remains. A
+    /// refusal is typed and fences nothing (ADR-0417 Amendment 1 item 3): a
+    /// seal past the extent file is `LimitExceeded`, an I/O failure
+    /// `Unavailable`, and the extent stays at its name for the next attempt.
+    pub(super) fn free_rotation_names(&self, database_id: DatabaseId) -> Result<(), StorageError> {
+        self.join_journal_sealer();
+        let outcome = crate::journal::retire_checkpoint_extent_with_media(
+            self.journal_media.as_ref(),
+            &self.path,
+            database_id,
+        );
+        match outcome {
+            Ok(()) => Ok(()),
+            Err(crate::journal::JournalIoError::Corrupt) => {
+                Err(storage_error(StorageErrorKind::CorruptData))
+            }
+            Err(failure) => {
+                crate::journal::record_seal_outcome(Err(failure.clone()));
+                Err(rotation_preparation_refusal(failure))
+            }
+        }
+    }
+
     pub(super) fn free_checkpoint_name(&self, database_id: DatabaseId) -> Result<(), StorageError> {
         self.join_journal_sealer();
         crate::journal::retire_checkpoint_extent_with_media(

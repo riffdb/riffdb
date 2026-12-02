@@ -68,10 +68,14 @@ const EXTENT_DATA_OFFSET: usize = EXTENT_HEADER_SLOT_BYTES * EXTENT_HEADER_SLOT_
 pub const COMPACT_EXTENT_DATA_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum logical frame bytes in the compact journal extent profile (4 MiB, ADR-0317).
 pub const COMPACT_MAX_JOURNAL_FRAME_BYTES: usize = 4 * 1024 * 1024;
-/// Physical utilization at which the compact profile's extent fullness
-/// reaches the spare-preparation threshold: about a quarter of its rotation
-/// threshold (8 MiB less one 4 MiB padded frame), 1 MiB (ADR-0317 Amendment
-/// 1 item 2 as amended by ADR-0417).
+/// The compact profile's spare-preparation threshold as published, 1 MiB: a
+/// quarter of 4 MiB, its extent less one 4 MiB frame (ADR-0317 Amendment 1
+/// item 2 as amended by ADR-0417). Preparation itself starts at a quarter of
+/// the rotation threshold, which by ADR-0417 Amendment 1 also reserves the
+/// padded sealed footer for the extent's frame count plus one and so runs
+/// from about 3.8 MiB (every frame one 4 KiB unit) to just under 4 MiB:
+/// between about 0.95 MiB and just under this value in use. It is an upper
+/// bound, and no code path compares against it.
 pub const COMPACT_LAZY_SPARE_THRESHOLD_BYTES: usize = COMPACT_EXTENT_DATA_BYTES / 8;
 /// Data capacity of every extent written so far. Each extent stamps its own
 /// capacity, so recovery reads it whatever the configured size, and the open
@@ -3934,6 +3938,11 @@ pub(crate) enum SparePreparationPoint {
     /// the database's `.test-release-checkpoint` sibling exists.
     #[cfg(feature = "test-fixtures")]
     HoldFirstCheckpoint,
+    /// The process's first [`REFUSED_FIXTURE_SEALS`] seals that reach the
+    /// capacity check refuse it, as a seal whose frames and footer outgrew
+    /// the extent file does (ADR-0417 Amendment 1 item 3).
+    #[cfg(feature = "test-fixtures")]
+    RefuseFirstSeals,
     /// Abort as the first paced pause begins.
     AbortInPause,
     /// Abort after the first synced chunk, before the next chunk's write.
@@ -3952,6 +3961,7 @@ fn armed_spare_preparation_point() -> Option<SparePreparationPoint> {
             Ok("hold_first") => Some(SparePreparationPoint::HoldFirst),
             Ok("hold_first_fail_inline") => Some(SparePreparationPoint::HoldFirstFailInline),
             Ok("hold_first_checkpoint") => Some(SparePreparationPoint::HoldFirstCheckpoint),
+            Ok("refuse_first_seals") => Some(SparePreparationPoint::RefuseFirstSeals),
             Ok("abort_in_pause") => Some(SparePreparationPoint::AbortInPause),
             Ok("abort_between_chunks") => Some(SparePreparationPoint::AbortBetweenChunks),
             Ok("abort_before_header") => Some(SparePreparationPoint::AbortBeforeHeader),
@@ -3961,6 +3971,23 @@ fn armed_spare_preparation_point() -> Option<SparePreparationPoint> {
             _ => None,
         }
     })
+}
+
+/// Seals the `refuse_first_seals` fixture refuses.
+#[cfg(feature = "test-fixtures")]
+const REFUSED_FIXTURE_SEALS: u64 = 3;
+
+/// Whether the `refuse_first_seals` fixture refuses this seal. Without
+/// `test-fixtures` it never does.
+fn fixture_refuses_seal() -> bool {
+    #[cfg(feature = "test-fixtures")]
+    {
+        static REFUSED: AtomicU64 = AtomicU64::new(0);
+        armed_spare_preparation_point() == Some(SparePreparationPoint::RefuseFirstSeals)
+            && REFUSED.fetch_add(1, Ordering::AcqRel) < REFUSED_FIXTURE_SEALS
+    }
+    #[cfg(not(feature = "test-fixtures"))]
+    false
 }
 
 /// Reaches one paced-preparation kill point. Without `test-fixtures` it does
@@ -4046,10 +4073,32 @@ pub(crate) enum InPlaceAnchorPoint {
 pub(crate) fn reach_in_place_anchor_point(point: InPlaceAnchorPoint, trigger: InPlaceTrigger) {
     #[cfg(feature = "test-fixtures")]
     if in_place_anchor_point_armed(point, trigger) {
-        crate::hooks::abort_without_core_dump();
+        kill_at_in_place_anchor_point(point, trigger);
     }
     #[cfg(not(feature = "test-fixtures"))]
     let _ = (point, trigger);
+}
+
+/// Aborts at an armed in-place kill point. First, when
+/// `RIFFDB_TEST_KILL_MARKER` names a file, it writes `<point>:<trigger>`
+/// there, so a test can tell this abort from any other abnormal exit.
+#[cfg(feature = "test-fixtures")]
+fn kill_at_in_place_anchor_point(point: InPlaceAnchorPoint, trigger: InPlaceTrigger) -> ! {
+    if let Some(marker) = std::env::var_os("RIFFDB_TEST_KILL_MARKER") {
+        let point = match point {
+            InPlaceAnchorPoint::BeforeCommit => "abort_before_commit",
+            InPlaceAnchorPoint::BeforeHeader => "abort_before_header",
+            InPlaceAnchorPoint::DuringHeader => "abort_during_header",
+            InPlaceAnchorPoint::TornHeader => "abort_torn_header",
+            InPlaceAnchorPoint::AfterHeader => "abort_after_header",
+        };
+        let trigger = match trigger {
+            InPlaceTrigger::Scheduled => "scheduled",
+            InPlaceTrigger::OnDemand => "on_demand",
+        };
+        let _ = std::fs::write(marker, format!("{point}:{trigger}"));
+    }
+    crate::hooks::abort_without_core_dump()
 }
 
 /// Whether `point` is the armed in-place kill point for `trigger`.
@@ -4347,14 +4396,18 @@ impl SealedExtentFooter {
 }
 
 /// Retires an installed checkpoint extent: finishes any earlier seal so the
-/// sealing name is free, moves the extent to it, and seals it (ADR-0263). An
-/// absent checkpoint extent makes this a no-op, so a caller may repeat it.
+/// sealing name is free, moves the extent to it, and seals it (ADR-0263).
+/// The earlier seal runs whether or not a checkpoint extent exists, so an
+/// extent a refused seal left at the sealing name refuses this call the same
+/// way (ADR-0417 Amendment 1 item 3). With both names free this is a no-op,
+/// so a caller may repeat it.
 pub(crate) fn retire_checkpoint_extent_with_media(
     media: &dyn JournalMedia,
     database_path: &Path,
     database_id: DatabaseId,
 ) -> Result<(), JournalIoError> {
     let _maintenance = ExtentMaintenanceGuard::enter();
+    seal_extent_with_media(media, database_path, database_id)?;
     let checkpoint = checkpoint_journal_path(database_path);
     if !media
         .try_exists(&checkpoint)
@@ -4362,7 +4415,6 @@ pub(crate) fn retire_checkpoint_extent_with_media(
     {
         return Ok(());
     }
-    seal_extent_with_media(media, database_path, database_id)?;
     let sealing = sealing_journal_path(database_path);
     media
         .rename(&checkpoint, &sealing)
@@ -4430,7 +4482,7 @@ pub(crate) fn seal_extent_with_media(
     // ADR-0417 Amendment 1 item 3: frames plus footer must fit the extent
     // file every reader admits. Fullness reserves the footer, so this cannot
     // trigger; it refuses before any write and never renames.
-    if end > extent_file_bytes(extent.data_bytes) {
+    if end > extent_file_bytes(extent.data_bytes) || fixture_refuses_seal() {
         return Err(JournalIoError::Capacity);
     }
     if extent.anchor_position != tail {
@@ -7376,7 +7428,7 @@ pub(crate) fn advance_journal_anchor_to_cut_with_media(
         if file.write_all_at(torn, offset).is_ok() {
             let _ = file.sync_data();
         }
-        crate::hooks::abort_without_core_dump();
+        kill_at_in_place_anchor_point(InPlaceAnchorPoint::TornHeader, cut.trigger);
     }
     file.write_all_at(&encoded, offset)
         .map_err(|_| JournalIoError::Io)?;

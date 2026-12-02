@@ -17,7 +17,7 @@ packages: [WP-1010]
 obligations:
   - id: OBL-0417-1
     package: WP-1010
-    summary: A real daemon delivers to the local archive beside ordered writes paced at 2,000 per second for at least 200 drain turns that find an oversized suffix, each checkpointed in place on demand; every event is delivered exactly once, and no extent rotates, is prepared or is sealed before fullness - no reanchor rotation, spare wait or fill refusal, no preparation below a quarter of fullness, and every sealed extent full when it rotated, the fullness rotations the ordered writes cause counted; the rate reached is asserted at least 100 per second and logged, the C3D perf gate proving 2,000; the consumer variant is the storage-level sustained_consumer_delivery_never_rotates_the_journal
+    summary: A real daemon delivers to the local archive beside ordered writes paced at 2,000 per second for at least 200 drain turns that find an oversized suffix, each checkpointed in place on demand; every event is delivered exactly once, and no extent rotates or is sealed before fullness - no reanchor rotation, spare wait or fill refusal, and every sealed extent full when it rotated, the fullness rotations the ordered writes cause counted; a spare is prepared, by design, only from a quarter of fullness, never below it; the rate reached is asserted at least 100 per second and logged, the C3D perf gate proving 2,000; the consumer variant is the storage-level sustained_consumer_delivery_never_rotates_the_journal
     proof: sustained_outbox_delivery_never_rotates_the_journal
   - id: OBL-0417-2
     package: WP-1010
@@ -25,7 +25,7 @@ obligations:
     proof: in_place_checkpoint_crash_recovers_every_acknowledged_command
   - id: OBL-0417-3
     package: WP-1010
-    summary: With writes past every scheduled trigger the extent rotates only at the threshold; a frame that would cross capacity lands whole in the new extent; follower and retention checkpoint requests are served in place
+    summary: With writes past the scheduled transition trigger (lowered by a test-fixtures hook so it falls inside a compact extent; the 128 MiB byte and overlay triggers cannot, and start the same in-place cut) every checkpoint start is a scheduled or on-demand in-place cut or a fullness rotation, and the extent rotates only at the threshold; a frame that would cross capacity lands whole in the new extent; follower and retention checkpoint requests are served in place
     proof: journal_rotates_only_when_the_extent_is_full
   - id: OBL-0417-4
     package: WP-1010

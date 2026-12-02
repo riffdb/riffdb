@@ -242,8 +242,9 @@ async fn sustained_outbox_delivery_never_rotates_the_journal() -> TestResult<()>
     // Delivery never rotates the journal: the ordered-write volume fills
     // the test build's 40 MiB standard extents, so the journal rotates only
     // at fullness, each sealed extent full when it rotated, and nothing
-    // waits on or fills a spare, and no spare preparation starts below a
-    // quarter of fullness. The fullness rotations are counted.
+    // waits on or fills a spare, and any spare preparation starts, by
+    // design, at a quarter of fullness or later; the census reports no
+    // start progress when none started. The fullness rotations are counted.
     let sealed = database
         .sealed_extents_rotated_full(TEST_STANDARD_DATA_BYTES, STANDARD_MAX_PADDED_FRAME)?;
     eprintln!(
@@ -253,7 +254,7 @@ async fn sustained_outbox_delivery_never_rotates_the_journal() -> TestResult<()>
     if census.get("rotations_reanchor")? != 0
         || census.get("rotation_waits")? != 0
         || census.get("fill_refusals")? != 0
-        || census.get("min_start_progress_ppm")? < QUARTER_PROGRESS
+        || (census.get("started")? != 0 && census.get("min_start_progress_ppm")? < QUARTER_PROGRESS)
         || u64::try_from(sealed)? != census.get("rotations_fullness")?
     {
         return Err(failure(format!(

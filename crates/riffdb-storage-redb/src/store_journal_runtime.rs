@@ -16,10 +16,11 @@ pub(super) enum CheckpointStart {
     /// A checkpoint is in flight: in place, or a rotation onto a published
     /// spare.
     Started,
-    /// A fullness or reanchor rotation completed its missing spare before
-    /// taking the runtime; it rotates on its next attempt. Carries whether
-    /// the rotation was forced by a test fixture.
-    SpareCompleted(FixtureRotation),
+    /// A fullness or reanchor rotation freed the checkpoint and sealing
+    /// names, completed its missing spare, or both, before taking the
+    /// runtime; it rotates on its next attempt. Carries whether the rotation
+    /// was forced by a test fixture.
+    RotationPrepared(FixtureRotation),
 }
 
 /// A test-fixtures checkpoint request that rotates whatever the fullness,
@@ -468,11 +469,11 @@ impl SharedRedb {
         rule: RotationRule,
     ) -> Result<CheckpointStart, StorageError> {
         match self.start_async_checkpoint_once(direct_write, rule, FixtureRotation::default())? {
-            // The rotation completed its missing spare before taking the
-            // runtime; it now finds it published.
-            CheckpointStart::SpareCompleted(forced) => {
+            // The rotation freed its extent names and completed its missing
+            // spare before taking the runtime; it now finds both ready.
+            CheckpointStart::RotationPrepared(forced) => {
                 match self.start_async_checkpoint_once(direct_write, rule, forced)? {
-                    CheckpointStart::SpareCompleted(_) => {
+                    CheckpointStart::RotationPrepared(_) => {
                         Err(storage_error(StorageErrorKind::Unavailable))
                     }
                     started => Ok(started),
@@ -623,11 +624,17 @@ impl SharedRedb {
             runtime.reanchor_required,
         ];
         if let Some(trigger) = rotation {
-            // A rotation takes the runtime only once a spare is published
-            // (ADR-0317 Amendment 2 item 3): it completes a missing one
-            // first, unpaced (Amendment 1 item 4), and refuses this admission
-            // if the fill failed, fencing nothing.
-            if !self.journal_spare_published()? {
+            // A rotation takes the runtime only once the checkpoint and
+            // sealing names are free and a spare is published. It first
+            // retires and seals any extent still at those names; a refused
+            // seal leaves its extent at the sealing name and refuses this
+            // admission typed, fencing nothing (ADR-0417 Amendment 1 item
+            // 3). It then completes a missing spare, unpaced (ADR-0317
+            // Amendment 1 item 4), and refuses this admission if the fill
+            // failed, fencing nothing (Amendment 2 item 3).
+            let names_occupied = self.journal_rotation_names_occupied()?;
+            if names_occupied || !self.journal_spare_published()? {
+                let database_id = runtime.database_id;
                 let spare_header = crate::journal::JournalFileHeader::with_frontiers(
                     runtime.database_id,
                     runtime.last_sequence,
@@ -636,10 +643,15 @@ impl SharedRedb {
                 );
                 drop(runtime_guard);
                 drop(checkpoint_guard);
-                self.complete_spare_for_rotation(&spare_header, trigger)?;
+                if names_occupied {
+                    self.free_rotation_names(database_id)?;
+                }
+                if !self.journal_spare_published()? {
+                    self.complete_spare_for_rotation(&spare_header, trigger)?;
+                }
                 #[cfg(feature = "test-fixtures")]
                 let fixture = FixtureRotation::from_request(forced);
-                return Ok(CheckpointStart::SpareCompleted(fixture));
+                return Ok(CheckpointStart::RotationPrepared(fixture));
             }
         } else if runtime.suffix_transitions == 0 {
             return Ok(CheckpointStart::Unchanged);

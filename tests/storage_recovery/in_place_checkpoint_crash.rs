@@ -14,6 +14,7 @@
 #[path = "journal_daemon_support.rs"]
 mod support;
 
+use riffdb_proto::v1;
 use support::*;
 
 /// Ordered commands written before each round's allocations: past the
@@ -29,6 +30,10 @@ const MAX_ROUNDS: usize = 200;
 /// `test-fixtures` build lowers the trigger to reach a scheduled cut within
 /// a few rounds. The trigger is the only thing it changes.
 const LOWERED_SCHEDULED_TRANSITIONS: u64 = 512;
+/// The scheduled trigger of the fullness test: above one round's suffix, so
+/// the outbox's on-demand cuts keep their place, and below the extra ordered
+/// writes of every fourth round, so those start a scheduled cut.
+const FULLNESS_SCHEDULED_TRANSITIONS: u64 = 600;
 
 // req: STO-032, REC-001, REC-002
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -67,36 +72,55 @@ async fn crash_at(point: &str, trigger: &str) -> TestResult<()> {
     let address = daemon.address()?;
     database.bootstrap_and_deploy(address).await?;
     let mut acknowledged = database.write(address, WRITERS as u64, false).await?;
+    // Commands in flight when the daemon died: their outcome is unknown
+    // until a reopen resolves it.
+    let mut unresolved = Vec::new();
     let mut written = 0;
     while !daemon.exited() {
         if written >= MAX_LOAD_COMMANDS {
             return Err(failure("no in-place checkpoint reached the kill point"));
         }
-        acknowledged.extend(database.write(address, ORDERED_PER_ROUND, true).await?);
-        written += ORDERED_PER_ROUND;
+        let mut submissions = vec![(Workload::Create, ORDERED_PER_ROUND)];
         if trigger == "on_demand" {
-            acknowledged.extend(
-                database
-                    .allocate_until_failure(address, ALLOCATIONS_PER_ROUND)
-                    .await?,
-            );
-            written += ALLOCATIONS_PER_ROUND;
+            submissions.push((Workload::Allocate, ALLOCATIONS_PER_ROUND));
+        }
+        for (workload, count) in submissions {
+            let first = match workload {
+                Workload::Create => &mut database.next_command,
+                Workload::Allocate => &mut database.next_allocation,
+            };
+            let start = *first;
+            *first += count;
+            let submitted = database
+                .submit(address, workload, start, count, Refusals::EndWriter)
+                .await?;
+            acknowledged.extend(submitted.acknowledged);
+            unresolved.extend(submitted.unresolved);
+            written += count;
         }
     }
+    // The daemon died at its armed kill point and nowhere else: the point
+    // named itself in the marker just before it aborted.
     let status = daemon.wait_for_exit(PROCESS_STOP_TIMEOUT)?;
-    if status.success() {
-        return Err(failure(
-            "the daemon exited cleanly instead of at its kill point",
-        ));
+    let marker = std::fs::read_to_string(database.kill_marker()).unwrap_or_default();
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if status.signal() != Some(6) || marker != armed {
+            return Err(failure(format!(
+                "the daemon exited {status} with marker {marker:?}, not by abort at {armed}: {}",
+                daemon.tail()
+            )));
+        }
     }
     // The checkpoint was in place: nothing rotated or sealed.
     if database.sealed_extents()? != 0 || database.checkpoint_extent().exists() {
         return Err(failure("the killed checkpoint rotated the journal"));
     }
     // Recovery creates no commit, event or outcome: on each reopen the
-    // commit tail before any new write is where the last process left it,
-    // replays leave it there, and the archive gains exactly the events of
-    // the allocations written since.
+    // commit tail before any new write is exactly the last durable command
+    // (on the first reopen, the last acknowledged or durable in-flight one),
+    // replays leave it there, and the archive holds exactly the events of
+    // the allocations committed.
     let mut previous: Option<(u64, u64)> = None;
     for reopen in 1..=2 {
         let daemon = database.spawn(None)?;
@@ -106,32 +130,74 @@ async fn crash_at(point: &str, trigger: &str) -> TestResult<()> {
             .await?
             .last_commit_sequence
             .ok_or_else(|| failure("a recovered database has no commit tail"))?;
-        let acknowledged_tail = acknowledged
-            .iter()
-            .map(|entry| entry.commit_sequence)
-            .max()
-            .unwrap_or(0);
-        if opened < acknowledged_tail || previous.is_some_and(|(tail, _)| tail != opened) {
-            return Err(failure(format!(
-                "reopen {reopen} opened at tail {opened}: acknowledged through \
-                 {acknowledged_tail}, last process ended at {previous:?}"
-            )));
-        }
         // Every acknowledged command replays its original result: none is
         // lost, and none replays twice under a new sequence.
         database.verify_recovered(address, &acknowledged).await?;
+        // Each in-flight command either replays, made durable before the
+        // kill, or commits now for the first time.
+        let mut resolved_commits = 0;
+        let mut durable_in_flight = Vec::new();
+        let mut committed_now = Vec::new();
+        if reopen == 1 {
+            let metadata = database.authenticated()?;
+            let mut client = connect(address).await?;
+            for (workload, index) in std::mem::take(&mut unresolved) {
+                let (status, commit_sequence) = rpc(
+                    "in-flight command resolution",
+                    execute(&mut client, workload, index, retries(), &metadata),
+                )
+                .await?;
+                let entry = Acknowledged {
+                    workload,
+                    index,
+                    commit_sequence,
+                };
+                if status == v1::execute_command_response::CompletionStatus::Replayed as i32 {
+                    durable_in_flight.push(entry);
+                } else if status == v1::execute_command_response::CompletionStatus::Committed as i32
+                {
+                    committed_now.push(entry);
+                } else {
+                    return Err(failure(format!(
+                        "in-flight {workload:?} command {index} resolved as {status}"
+                    )));
+                }
+            }
+        }
+        let durable_tail = acknowledged
+            .iter()
+            .chain(&durable_in_flight)
+            .map(|entry| entry.commit_sequence)
+            .max()
+            .unwrap_or(0);
+        let expected = previous.map_or(durable_tail, |(tail, _)| tail);
+        if opened != expected
+            || committed_now
+                .iter()
+                .any(|entry| entry.commit_sequence <= opened)
+        {
+            return Err(failure(format!(
+                "reopen {reopen} opened at tail {opened}, not {expected}: acknowledged and \
+                 durable in-flight through {durable_tail}, last process ended at \
+                 {previous:?}, in-flight commands committed now at {committed_now:?}"
+            )));
+        }
+        resolved_commits += u64::try_from(committed_now.len())?;
+        acknowledged.extend(durable_in_flight);
+        acknowledged.extend(committed_now);
         // The outbox delivers what the crash left pending.
         database.wait_for_outbox_idle(address).await?;
-        if database.stats(address).await?.last_commit_sequence != Some(opened) {
+        if database.stats(address).await?.last_commit_sequence != Some(opened + resolved_commits) {
             return Err(failure(format!(
-                "reopen {reopen}: replays and delivery moved the tail past {opened}"
+                "reopen {reopen}: replays and delivery moved the tail past {opened} and \
+                 {resolved_commits} resolved commands"
             )));
         }
         // With the outbox idle, no drain runs while the ordered writes grow
         // the suffix past the source bound.
         let written = database.write(address, ORDERED_PER_ROUND, false).await?;
         let allocated = database.allocate(address, ALLOCATIONS_PER_ROUND).await?;
-        let new_commits = u64::try_from(written.len() + allocated.len())?;
+        let new_commits = resolved_commits + u64::try_from(written.len() + allocated.len())?;
         acknowledged.extend(written);
         acknowledged.extend(allocated);
         database.verify_recovered(address, &acknowledged).await?;
@@ -154,13 +220,22 @@ async fn crash_at(point: &str, trigger: &str) -> TestResult<()> {
                 "reopen {reopen} rotated a journal that was not full: {census:?}"
             )));
         }
+        // Each committed allocation emitted one event, delivered once.
         let events = database.archived_events()?;
-        if let Some((_, previous_events)) = previous
-            && events != previous_events + ALLOCATIONS_PER_ROUND
+        let allocations = u64::try_from(
+            acknowledged
+                .iter()
+                .filter(|entry| entry.workload == Workload::Allocate)
+                .count(),
+        )?;
+        if events != allocations
+            || previous.is_some_and(|(_, previous_events)| {
+                events != previous_events + ALLOCATIONS_PER_ROUND
+            })
         {
             return Err(failure(format!(
-                "reopen {reopen}: the archive went from {previous_events} to {events} events \
-                 for {ALLOCATIONS_PER_ROUND} allocations"
+                "reopen {reopen}: the archive holds {events} events for {allocations} committed \
+                 allocations (previously {previous:?})"
             )));
         }
         previous = Some((tail, events));
@@ -174,13 +249,15 @@ async fn journal_rotates_only_when_the_extent_is_full() -> TestResult<()> {
     // Compact extents fill in a few thousand frames, so load with on-demand
     // checkpoints between rotations reaches several of each. The retention
     // lane runs throughout, so its source checkpoint requests are served
-    // beside the outbox's.
+    // beside the outbox's. The scheduled transition trigger is lowered so
+    // it falls inside a compact extent; the byte and overlay triggers, at
+    // 128 MiB, never can, and start the same in-place checkpoint.
     let mut database = Database::with_outbox_and_retention(
         "in-place-fullness",
         Profile::Compact,
         RETAINED_SEQUENCES,
     )?;
-    let daemon = database.spawn(None)?;
+    let daemon = database.spawn_with_scheduled_transitions(FULLNESS_SCHEDULED_TRANSITIONS)?;
     let address = daemon.address()?;
     database.bootstrap_and_deploy(address).await?;
     let mut acknowledged = database.write(address, WRITERS as u64, false).await?;
@@ -206,6 +283,15 @@ async fn journal_rotates_only_when_the_extent_is_full() -> TestResult<()> {
         // With the outbox idle, no drain runs while the ordered writes grow
         // the suffix past the source bound.
         database.wait_for_outbox_idle(address).await?;
+        // Every fourth round, ordered writes alone pass the lowered
+        // scheduled trigger before the round's own writes and allocations.
+        if rounds % 4 == 0 {
+            acknowledged.extend(
+                database
+                    .write(address, 2 * ORDERED_PER_ROUND, false)
+                    .await?,
+            );
+        }
         acknowledged.extend(database.write(address, ORDERED_PER_ROUND, false).await?);
         acknowledged.extend(database.allocate(address, ALLOCATIONS_PER_ROUND).await?);
         rounds += 1;
@@ -219,10 +305,11 @@ async fn journal_rotates_only_when_the_extent_is_full() -> TestResult<()> {
         .saturating_sub(usize::try_from(RETAINED_SEQUENCES / 2)?);
     let recent = acknowledged.split_off(retained);
     database.verify_recovered(address, &recent).await?;
-    let (_, stderr) = daemon.shutdown()?;
+    let (stdout, stderr) = daemon.shutdown()?;
     let census = SpareCensus::parse(&stderr)?;
     let rotations = census.get("rotations_fullness")?;
     let in_place = census.get("in_place_on_demand")?;
+    let scheduled = census.get("in_place_scheduled")?;
     // Every rotation was by fullness, and several in-place checkpoints ran
     // within each extent before it filled.
     if rotations < 2
@@ -234,9 +321,152 @@ async fn journal_rotates_only_when_the_extent_is_full() -> TestResult<()> {
             "the journal rotated other than at fullness: {census:?}"
         )));
     }
+    // Writes past the scheduled trigger started in-place checkpoints, not
+    // rotations, and every asynchronous checkpoint the writer started is
+    // one of a scheduled in-place cut, an on-demand in-place cut or a
+    // fullness rotation.
+    let starts = checkpoint_starts(&stdout)?;
+    eprintln!(
+        "in-place-fullness: {starts} checkpoint starts - {scheduled} scheduled and {in_place} \
+         on-demand in place, {rotations} fullness rotations"
+    );
+    if scheduled == 0 || starts != scheduled + in_place + rotations {
+        return Err(failure(format!(
+            "{starts} checkpoint starts are not {scheduled} scheduled and {in_place} on-demand \
+             in-place cuts and {rotations} rotations: {census:?}"
+        )));
+    }
     let daemon = database.spawn(None)?;
     let address = daemon.address()?;
     database.verify_recovered(address, &recent).await?;
+    daemon.shutdown()?;
+    Ok(())
+}
+
+/// Writes rounds of budgets, retrying each refused command under its own
+/// key, until `done` holds; returns the acknowledged commands and every
+/// refusal seen.
+async fn write_until(
+    database: &mut Database,
+    address: std::net::SocketAddr,
+    mut done: impl FnMut(&Database) -> TestResult<bool>,
+) -> TestResult<(Vec<Acknowledged>, Vec<Refusal>)> {
+    let (mut acknowledged, mut refusals) = (Vec::new(), Vec::new());
+    let mut written = 0;
+    while !done(database)? {
+        if written >= MAX_LOAD_COMMANDS {
+            return Err(failure(format!(
+                "condition not reached after {written} commands: {refusals:?}"
+            )));
+        }
+        let submitted = database
+            .write_retrying_refusals(address, ROUND_COMMANDS)
+            .await?;
+        acknowledged.extend(submitted.acknowledged);
+        refusals.extend(submitted.refusals);
+        written += ROUND_COMMANDS;
+    }
+    Ok((acknowledged, refusals))
+}
+
+// req: STO-032, REC-001, REC-002
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_seal_refuses_the_next_rotations_typed_and_never_fences() -> TestResult<()> {
+    // ADR-0417 Amendment 1 item 3. The `refuse_first_seals` fixture makes a
+    // process's first three seals refuse as a seal past the extent file
+    // does. The first rotation's background seal is refused, leaving its
+    // extent at the sealing name; each of the next two rotations refuses its
+    // admission typed and fences nothing; the fourth seal succeeds and the
+    // rotation after it proceeds.
+    let mut database = Database::new("refused-seal", Profile::Compact)?;
+    let sealing = database.sibling(".riffjournal.sealing");
+    let daemon = database.spawn(Some("refuse_first_seals"))?;
+    let address = daemon.address()?;
+    database.bootstrap_and_deploy(address).await?;
+    let (mut acknowledged, refusals) = write_until(&mut database, address, |database| {
+        Ok(database.sealed_extents()? >= 2)
+    })
+    .await?;
+    eprintln!("refused-seal: refusals {refusals:?}");
+    // Exactly the two rotations after the refused seal were refused, each
+    // with the typed resource-limit refusal of a command never accepted: no
+    // outcome uncertainty and no fence, since the same daemon then committed
+    // every retried command and rotated again.
+    if refusals != [Refusal::ResourceLimit, Refusal::ResourceLimit] {
+        return Err(failure(format!(
+            "the rotations after a refused seal were not refused typed exactly twice: \
+             {refusals:?}"
+        )));
+    }
+    database.verify_recovered(address, &acknowledged).await?;
+    let (_, stderr) = daemon.shutdown()?;
+    let census = SpareCensus::parse(&stderr)?;
+    if census.get("rotations_fullness")? < 2
+        || census.get("rotations_reanchor")? != 0
+        || census.get("fill_refusals")? != 0
+    {
+        return Err(failure(format!(
+            "the refused seal changed the rotations: {census:?}"
+        )));
+    }
+
+    // Reopen. A process whose first seal is again refused leaves the next
+    // rotation's extent at the sealing name and closes cleanly over it.
+    let daemon = database.spawn(Some("refuse_first_seals"))?;
+    let address = daemon.address()?;
+    let (more, _) = write_until(&mut database, address, |_| Ok(sealing.is_file())).await?;
+    acknowledged.extend(more);
+    daemon.shutdown()?;
+    if !sealing.is_file() {
+        return Err(failure(
+            "the refused seal left no extent at the sealing name",
+        ));
+    }
+    // The journal extents are compared byte for byte. redb's own open
+    // protocol writes its file before recovery reaches the seal, so the
+    // database file is checked by the next open recovering every command.
+    let files = [sealing.clone(), database.active_extent()];
+    let before = files
+        .iter()
+        .map(std::fs::read)
+        .collect::<Result<Vec<_>, _>>()?;
+    // An open whose seal is refused fails typed before serving, and leaves
+    // every extent as it was.
+    let mut refused = database.spawn(Some("refuse_first_seals"))?;
+    if refused.address().is_ok() {
+        return Err(failure("an open whose seal was refused served"));
+    }
+    let status = refused.wait_for_exit(PROCESS_STOP_TIMEOUT)?;
+    let tail = refused.tail();
+    eprintln!("refused-seal: refused open exited {status}: {tail}");
+    // An operator sees the daemon exit 1 after logging
+    // `RDB-LOG-0004 ... server lifecycle failed {"cause":"startup","class":"LimitExceeded"}`.
+    if status.code() != Some(1) || !tail.contains(r#"{"cause":"startup","class":"LimitExceeded"}"#)
+    {
+        return Err(failure(format!(
+            "an open whose seal was refused did not fail typed ({status}): {tail}"
+        )));
+    }
+    let after = files
+        .iter()
+        .map(std::fs::read)
+        .collect::<Result<Vec<_>, _>>()?;
+    for ((path, before), after) in files.iter().zip(&before).zip(&after) {
+        if before != after {
+            return Err(failure(format!(
+                "a refused open changed {}",
+                path.display()
+            )));
+        }
+    }
+    // Once the seal can succeed, the next open seals the extent and every
+    // acknowledged command recovers.
+    let daemon = database.spawn(None)?;
+    let address = daemon.address()?;
+    if sealing.exists() {
+        return Err(failure("the open left the extent at the sealing name"));
+    }
+    database.verify_recovered(address, &acknowledged).await?;
     daemon.shutdown()?;
     Ok(())
 }

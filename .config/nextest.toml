@@ -130,8 +130,8 @@ filter = 'binary_id(=riffdb-server::projection_validation_retention) & test(/^st
 slow-timeout = { period = "30s", terminate-after = 8, grace-period = "10s" }
 
 [[profile.ci.overrides]]
-# ADR-0417's real-daemon cases. The crash test kills eight in-place
-# checkpoints (two triggers, four points), each followed by two reopens,
+# ADR-0417's real-daemon cases. The crash test kills ten in-place
+# checkpoints (two triggers, five points), each followed by two reopens,
 # about 300 s in one process; the retirement case fills two compact extents
 # and then waits for online retention to retire one, about 130 s alone. The
 # sustained outbox case paces 71,680 ordered writes beside 224 deliveries,

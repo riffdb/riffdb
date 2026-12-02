@@ -46,6 +46,8 @@ pub(crate) const IN_PLACE_ANCHOR_FAILPOINT: &str = "RIFFDB_TEST_IN_PLACE_ANCHOR_
 /// `test-fixtures` daemon.
 pub(crate) const SCHEDULED_CHECKPOINT_TRANSITIONS: &str =
     "RIFFDB_TEST_SCHEDULED_CHECKPOINT_TRANSITIONS";
+/// The file an armed in-place kill point names itself in before aborting.
+pub(crate) const KILL_MARKER: &str = "RIFFDB_TEST_KILL_MARKER";
 pub(crate) const MAX_RETAINED_LINES: usize = 4_096;
 pub(crate) const PROCESS_START_TIMEOUT: Duration = Duration::from_secs(120);
 pub(crate) const PROCESS_STOP_TIMEOUT: Duration = Duration::from_secs(120);
@@ -161,9 +163,15 @@ impl Database {
         Daemon::spawn(self, environment.as_slice())
     }
 
-    /// Spawns the daemon with an in-place anchor kill point armed.
+    /// Spawns the daemon with an in-place anchor kill point armed. The kill
+    /// point writes its name to [`Self::kill_marker`] before it aborts.
     pub(crate) fn spawn_killing_in_place_anchor(&self, point: &str) -> TestResult<Daemon> {
-        Daemon::spawn(self, &[(IN_PLACE_ANCHOR_FAILPOINT, point)])
+        let marker = self.kill_marker();
+        let marker = marker.to_str().ok_or_else(|| failure("marker path"))?;
+        Daemon::spawn(
+            self,
+            &[(IN_PLACE_ANCHOR_FAILPOINT, point), (KILL_MARKER, marker)],
+        )
     }
 
     /// Spawns the daemon with an in-place anchor kill point armed and the
@@ -175,13 +183,29 @@ impl Database {
         transitions: u64,
     ) -> TestResult<Daemon> {
         let transitions = transitions.to_string();
+        let marker = self.kill_marker();
+        let marker = marker.to_str().ok_or_else(|| failure("marker path"))?;
         Daemon::spawn(
             self,
             &[
                 (IN_PLACE_ANCHOR_FAILPOINT, point),
                 (SCHEDULED_CHECKPOINT_TRANSITIONS, &transitions),
+                (KILL_MARKER, marker),
             ],
         )
+    }
+
+    /// Spawns the daemon with the scheduled checkpoint's transition trigger
+    /// lowered to `transitions`, and nothing armed.
+    pub(crate) fn spawn_with_scheduled_transitions(&self, transitions: u64) -> TestResult<Daemon> {
+        let transitions = transitions.to_string();
+        Daemon::spawn(self, &[(SCHEDULED_CHECKPOINT_TRANSITIONS, &transitions)])
+    }
+
+    /// Where an armed in-place kill point writes `<point>:<trigger>` just
+    /// before it aborts.
+    pub(crate) fn kill_marker(&self) -> PathBuf {
+        self.root.join("kill-point.marker")
     }
 
     /// Takes the online backup `name` through the public offline
@@ -571,7 +595,10 @@ impl Database {
                                 commit_sequence,
                             });
                         }
-                        Ok(Err(_)) if refusals == Refusals::EndWriter => break,
+                        Ok(Err(_)) if refusals == Refusals::EndWriter => {
+                            submitted.unresolved.push((workload, index));
+                            break;
+                        }
                         Ok(Err(error)) if refusals == Refusals::Retry => {
                             // A refused command was never accepted: its
                             // retry under the same key must commit it afresh,
@@ -590,7 +617,10 @@ impl Database {
                                 "{workload:?} command {index} failed: {error:?}"
                             )));
                         }
-                        Err(_) if refusals == Refusals::EndWriter => break,
+                        Err(_) if refusals == Refusals::EndWriter => {
+                            submitted.unresolved.push((workload, index));
+                            break;
+                        }
                         Err(_) => return Err(failure(format!("command {index} timed out"))),
                     }
                     index += u64::try_from(WRITERS).unwrap_or(1);
@@ -603,6 +633,7 @@ impl Database {
             let writer = task.await??;
             submitted.acknowledged.extend(writer.acknowledged);
             submitted.refusals.extend(writer.refusals);
+            submitted.unresolved.extend(writer.unresolved);
         }
         submitted
             .acknowledged
@@ -769,6 +800,9 @@ pub(crate) struct Submitted {
     pub(crate) acknowledged: Vec<Acknowledged>,
     /// Each refused submission.
     pub(crate) refusals: Vec<Refusal>,
+    /// Commands whose submission failed and ended their writer, so their
+    /// outcome is unknown: at most one per writer.
+    pub(crate) unresolved: Vec<(Workload, u64)>,
 }
 
 /// How a one-attempt submission was refused.
@@ -777,6 +811,11 @@ pub(crate) enum Refusal {
     /// The server's typed retryable storage refusal, as a public error or as
     /// the generated command's application error.
     StorageUnavailable,
+    /// The server's typed resource-limit refusal of a command it never
+    /// accepted (storage `LimitExceeded`): a public execution failure with
+    /// the resource-limit code, or the generated command's application
+    /// error, whose registry code carries no further detail.
+    ResourceLimit,
     /// The server's refusal carried commit uncertainty, so the SDK reports
     /// the outcome as unknown: the defect a failed fill must never produce.
     OutcomeUnknown,
@@ -848,6 +887,23 @@ pub(crate) fn refusal_kind(error: &GeneratedExecutionError) -> Refusal {
                 .is_some_and(|public| public.kind() == PublicErrorKind::StorageUnavailable) =>
         {
             Refusal::StorageUnavailable
+        }
+        GeneratedExecutionError::Client(client)
+            if client.public_error().is_some_and(|public| {
+                matches!(
+                    public.details(),
+                    riffdb_client_rust::PublicErrorDetails::CommandExecutionFailed {
+                        code: riffdb_types::ExecutionFailureCode::ResourceLimit
+                    }
+                )
+            }) =>
+        {
+            Refusal::ResourceLimit
+        }
+        GeneratedExecutionError::Client(ClientError::Application(application))
+            if application.code() == ApplicationErrorCode::CommandExecutionFailed =>
+        {
+            Refusal::ResourceLimit
         }
         _ => Refusal::Other(format!("{error:?}")),
     }
@@ -1070,6 +1126,7 @@ impl Daemon {
             .env_remove(FAILPOINT)
             .env_remove(IN_PLACE_ANCHOR_FAILPOINT)
             .env_remove(SCHEDULED_CHECKPOINT_TRANSITIONS)
+            .env_remove(KILL_MARKER)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
