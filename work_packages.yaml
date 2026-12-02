@@ -43717,6 +43717,81 @@ work_packages:
     interface_safety: No application, CLI, MCP or SDK surface changes; no caller or follower can choose when a hold persists, have a persisted hold counted toward a release, or have a point counted that is off the published history, above its vote, or for another hold.
     scale: One in-memory point per registered hold (at most 16) and at most one persisted hold advance per hold per second, one row in a transaction that already commits and one qualification-epoch move per carrying commit; acknowledgement cost does not grow with history or write rate.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-02'
+    requirements_satisfied: [REP-006, REP-008]
+    evidence: Exit gate - measure_follower_write_throughput in the release profile with
+      RIFFDB_FOLLOWER_WRITE_MIN_PERCENT=75 reached 82.9% of the follower-free concurrent rate
+      on the C3D bench host (8 vCPU, AMD EPYC 9B14) against 82.4% for main on the same host;
+      the shared workstation's 33% to 45% runs, on a host loaded by other sessions' suites,
+      were the only RED. RED then GREEN - quorum release counts the in-memory point and the
+      acknowledgement path commits no hold receipt
+      (a_quorum_release_commits_no_hold_receipt_and_the_carried_hold_reaches_it), no release
+      counts a follower after a restart before it re-acknowledges, a registration at a Fork
+      anchor counts toward no release, the process-crash test at BeforeCheckpointCommit and
+      Materialized reads the old or the new hold bytes on two reopens, and a set cutover flag
+      or an idle store carries none. Review fixes - an advance offered under the lineage
+      before an epoch step is carried (unit and storage_recovery tests RED with the hold
+      frozen at its registered fence, GREEN after); a caught-up follower is never degraded
+      by its lazily persisted hold
+      (a_caught_up_follower_is_never_degraded_by_its_lazily_persisted_hold RED with health
+      Degraded at lag 0 and CreateCapability StorageUnavailable, GREEN after); four tests
+      failing on 974036f75 now run on the Hardened lazy hold write, the only path that still
+      takes an acknowledgement turn. Amendment 2 decision 4 - the per-site storage test keeps
+      the completed validation across a barrier drain, a background checkpoint and a direct
+      write's drain, the epoch moving once, and another RetainedHistory write in the same
+      commit revokes it; under steady writes with two attached followers, 24 carrying commits
+      persisting 48 advances retired the validation 24 times before (0 ChangedQualification
+      yields at admission, the retirement coming first) and 0 times after, with 0 yields.
+      Decision 10 - during an open proposal a forced background checkpoint and a direct
+      write's drain commit with the hold row unchanged, and an offer a background checkpoint
+      took before the freeze holds the freeze's drain until that commit counted the advance.
+      The owner's rebase test
+      (the_owner_rebases_across_each_carried_advance_unless_another_write_moved_the_epoch)
+      covers the three carrying sites, the barrier drain, the background checkpoint and a
+      direct write's drain; the clean close always revokes. Registration maintenance - the
+      step and its worker judge a follower's budget from the in-memory point
+      (registration_maintenance_records_no_degradation_for_a_caught_up_follower RED 2/2 with a
+      ReplicationSourceHold receipt among released writes, GREEN 4/4). Cutover close - a
+      graph's close waits for every replication stream and detached acknowledgement
+      (a_primary_whose_acknowledgement_tasks_linger_across_the_swap_opens_the_successor_and_keeps_serving
+      RED 2/2 with writers StorageUnavailable and the successor's bootstrap_repository open
+      failing current_view, GREEN 3/3). The reclamation quorum test runs on production
+      defaults with the compact extent profile and observes each acknowledgement as the
+      in-memory point - 1,098 writes over 86 s, 10 reclamations, 0 acknowledged late
+      (slowest 216 ms), 0 hold receipts.
+    decisions_taken:
+    - The carried advance's footprint is its own - the commit moves the epoch once, and the
+      move is recorded for the owner's rebase only when the commit's other mutations alone
+      would have kept the epoch; the record is made under the lock that moves the epoch, so
+      a reader of the moved epoch sees it, and any later move leaves it stale.
+    - The owner checks the hold set on a fresh pin - each advanced hold holds exactly its
+      outcome's bytes and every hold validates against its receipt - before ordinary
+      continuation; the clean close's commit always revokes (its lifecycle row and receipt
+      are RetainedHistory), and no owner outlives it.
+    - Budget health is judged from the in-memory point under Counting::InMemoryElsePersisted,
+      which Amendment 1 decision 5 already makes the health count; retention still reads the
+      persisted hold. The registration maintenance step and its worker use the same judged
+      hold, from points the server binds to the store when it composes the source.
+    - The graph's close takes every permit of the source's stream capacity, which every
+      stream, detached acknowledgement and bounded read holds until it dropped the jobs, so
+      no task holds the artifact inventory when a cutover opens the successor.
+    - A switchover handoff point cannot be counted without its hash - an attached hold comes
+      only from exact-checked acknowledgements or bootstrap attach, and a demoted primary's
+      re-attach runs open_exact's hash check before any count.
+    hazards: Under Standard no reclamation passes a caught-up follower's hold until a
+      transaction carries its advance - with the standard extent (40 MiB in test builds) about
+      4,150 writes (334 s on the workstation), with the compact profile about 1,000 writes
+      (67 s); production's 320 MiB extent waits for 32,768 transitions or 128 MiB. One 600 s
+      standard-extent run also paused the follower's applies and one release for 8.0 s near
+      its end (unexplained). On a host loaded by other sessions (load average 15 to 45) the
+      Standard local-acknowledgement cutover tests fail in about half their runs - three
+      attempts defer on the 250 ms budget, and the fourth, under the 3 s ceiling, released
+      its parked writers 5 to 6.5 s after its proposal opened, so they are answered
+      StorageUnavailable; they failed so at 929b1c717 and 974036f75 too. Whether the
+      driver should defer rather than swap past the ceiling is an ADR-0380 question. A daemon-level count of background checkpoints during the release test is not
+      observable - the shutdown census line is consumed by the test kit without its content.
 - id: WP-1010
   name: In-place journal checkpoints, fullness-only rotation, and lazy paced spare preparation
   tier: guarantee
