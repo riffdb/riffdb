@@ -2938,6 +2938,15 @@ pub(crate) mod fixture {
         observe("crossing-released");
     }
 
+    /// The test's foreign answer: while the file named by
+    /// `RIFFDB_TEST_FORK_ANSWER_FOREIGN` exists, a ready designee answers
+    /// every tail or follower open of another incarnation `FOREIGN_LINEAGE`,
+    /// whatever its retained fact would answer, so a test can assert what a
+    /// member does with that answer (ADR-0410 Amendment 5 decision 3).
+    pub(crate) fn fork_answers_foreign() -> bool {
+        held("RIFFDB_TEST_FORK_ANSWER_FOREIGN")
+    }
+
     /// The test's hold on a designee's registrations: while the file named by
     /// `RIFFDB_TEST_REGISTRATION_HOLD` exists, a primary whose store already
     /// writes at its designated epoch registers nothing, so its cutover has

@@ -954,6 +954,13 @@ impl ReplicationSourcePort for PublishedReplicationSource {
                     if ready_at.is_some_and(|epoch| published.leadership_epoch() != epoch) {
                         return Err(ReplicationFailure::Unavailable);
                     }
+                    // A test's foreign answer to every such open.
+                    #[cfg(feature = "test-fixtures")]
+                    let answer = if crate::control_plane_host::fixture::fork_answers_foreign() {
+                        Answer::Foreign
+                    } else {
+                        answer
+                    };
                     return match answer {
                         Answer::Anchor(anchor) => {
                             fork_anchor_items((published, anchor), publications, expires, permit)

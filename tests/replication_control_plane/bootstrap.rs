@@ -123,6 +123,48 @@ fn never_printed(process: &ChildProcessController, unwanted: &str, window: Durat
     }
 }
 
+/// Every row of every byte-keyed table, and the `meta` table, of a cleanly
+/// closed store: its bytes as the store reads them, independent of the
+/// engine's page layout and commit counter.
+fn logical_content(
+    path: &std::path::Path,
+) -> std::collections::BTreeMap<String, std::collections::BTreeMap<Vec<u8>, Vec<u8>>> {
+    use redb::{ReadableDatabase as _, ReadableTable as _, TableDefinition, TableHandle as _};
+    let database = redb::ReadOnlyDatabase::open(path).unwrap();
+    let read = database.begin_read().unwrap();
+    let mut content = std::collections::BTreeMap::new();
+    for handle in read.list_tables().unwrap() {
+        let name = handle.name().to_owned();
+        let rows = if name == "meta" {
+            let table = read
+                .open_table(TableDefinition::<&str, &[u8]>::new(&name))
+                .unwrap();
+            table
+                .iter()
+                .unwrap()
+                .map(|row| {
+                    let (key, value) = row.unwrap();
+                    (key.value().as_bytes().to_vec(), value.value().to_vec())
+                })
+                .collect()
+        } else {
+            let Ok(table) = read.open_table(TableDefinition::<&[u8], &[u8]>::new(&name)) else {
+                continue;
+            };
+            table
+                .iter()
+                .unwrap()
+                .map(|row| {
+                    let (key, value) = row.unwrap();
+                    (key.value().to_vec(), value.value().to_vec())
+                })
+                .collect()
+        };
+        content.insert(name, rows);
+    }
+    content
+}
+
 /// The members' bootstrap holds in node `id`'s closed store, opened once
 /// through storage first so a store closed mid-group-commit is recovered.
 fn bootstrap_holds(voters: &Voters, id: u64) -> usize {
@@ -257,8 +299,8 @@ async fn a_member_behind_minimum_resume_bootstraps_under_its_anchor_registration
 /// acknowledgement releases the retried write as the original commit. Run
 /// against the code before Amendment 5 under this hold, the voter also
 /// waited (the registrar's admission already kept member streams back until
-/// registration), so this is a regression guard for the readiness gate, with
-/// no RED step.
+/// registration), so the coordinator accepted it as a regression guard for
+/// the readiness gate, with no RED step.
 // req: CPC-029, CPC-011
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_member_at_the_tail_crosses_in_place_after_a_slow_promotion() {
@@ -335,16 +377,18 @@ async fn a_member_at_the_tail_crosses_in_place_after_a_slow_promotion() {
     assert_eq!(bootstrap_holds(&voters, designee), 0, "no bootstrap hold");
 }
 
-/// ADR-0410 Amendment 5 decision 2: a ready `Fork` designee answers
-/// `FOREIGN_LINEAGE`, as the stream's first item, to a member's tail of an
-/// incarnation that is neither its own nor the predecessor its minting fact
-/// names, and writes nothing: no bootstrap hold, and at most one
-/// registration per member hold. Another database and another catalog never
-/// reach the lineage answer: the database-scoped replication credential
-/// refuses the first as `AUTHORIZATION_DENIED`, and request validation the
-/// second as `UNSUPPORTED_CATALOG`. Before Amendment 5 a foreign tail of
-/// this database was offered no anchor and refused the same way, so this
-/// source half is a regression guard, with no RED step.
+/// ADR-0410 Amendment 5 decision 2 and item 9: a ready `Fork` designee
+/// answers `FOREIGN_LINEAGE`, as the stream's first item, to a member's tail
+/// of an incarnation that is neither its own nor the predecessor its minting
+/// fact names. Another database and another catalog never reach the lineage
+/// answer, in the earlier checks' existing order: the database-scoped
+/// replication credential refuses the first as `AUTHORIZATION_DENIED`, and
+/// request validation the second as `UNSUPPORTED_CATALOG`. Each refusal
+/// writes nothing: no bootstrap hold, and at most one registration per
+/// member hold. Before Amendment 5 a foreign tail of this database was
+/// offered no anchor and refused the same way, so the coordinator accepted
+/// this source half as a regression guard, with no RED step. The follower
+/// half is `a_member_answered_foreign_lineage_neither_crosses_nor_rebuilds`.
 // req: CPC-029
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_foreign_lineage_is_refused_and_neither_crossed_nor_rebuilt() {
@@ -383,19 +427,31 @@ async fn a_foreign_lineage_is_refused_and_neither_crossed_nor_rebuilt() {
     // another database is refused as unauthorized before any lineage is
     // answered; tails of incarnations that are neither the designee's nor
     // its predecessor's are answered `FOREIGN_LINEAGE`.
-    for (lineage, what, refused) in [
+    let own_catalog = riffdb_storage_redb::replication_catalog_digest();
+    let mut another_catalog = own_catalog;
+    another_catalog[31] ^= 0x5e;
+    for (lineage, catalog, what, refused) in [
         (
             lineage(another_database, original.history_incarnation()),
+            own_catalog,
             "another database",
             ReplicationFailure::AuthorizationDenied,
         ),
         (
+            lineage(original.database_id(), original.history_incarnation()),
+            another_catalog,
+            "another catalog",
+            ReplicationFailure::Source(ReplicationStreamErrorV3::UnsupportedCatalog),
+        ),
+        (
             lineage(original.database_id(), original.history_incarnation() + 7),
+            own_catalog,
             "a later incarnation",
             ReplicationFailure::Source(ReplicationStreamErrorV3::ForeignLineage),
         ),
         (
             lineage(original.database_id(), u64::MAX),
+            own_catalog,
             "an unrelated incarnation",
             ReplicationFailure::Source(ReplicationStreamErrorV3::ForeignLineage),
         ),
@@ -411,6 +467,7 @@ async fn a_foreign_lineage_is_refused_and_neither_crossed_nor_rebuilt() {
         let tail = riffdb_service::ReplicationRequest {
             phase: ReplicationPhase::Tail,
             after_sequence: 1,
+            catalog_digest: catalog,
             ..bootstrap(lineage, super::failover::hold(other))
         };
         assert_eq!(
@@ -436,4 +493,102 @@ async fn a_foreign_lineage_is_refused_and_neither_crossed_nor_rebuilt() {
             "node {member}'s hold was registered again"
         );
     }
+}
+
+/// ADR-0410 Amendment 5 decision 3, the follower half of proof 3: a member
+/// whose designee answers its open `FOREIGN_LINEAGE` neither crosses nor
+/// rebuilds. It writes `RDB-LOG-0309` at once with `retry=false` and reason
+/// `foreign_lineage`, writes no rebuild intent (no receiver stage and no
+/// bootstrap hold on the designee), and leaves its store byte-identical:
+/// every row of every table holds the bytes it held before the start. The
+/// designee's answer is forced by the test-fixtures hook
+/// `RIFFDB_TEST_FORK_ANSWER_FOREIGN`, which answers every open of another
+/// incarnation `FOREIGN_LINEAGE`: a real sibling incarnation needs a second
+/// `Fork` of the same predecessor, which one control plane never designates,
+/// and the member's action depends only on the answer. RED before Amendment
+/// 5: `FOREIGN_LINEAGE` started a crossing, which the member retried forever.
+// req: CPC-029, CPC-011
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_answered_foreign_lineage_neither_crosses_nor_rebuilds() {
+    let deadline = Instant::now() + 6 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare(62).await;
+    let foreign = voters.fixture.root().join("fork-answer.foreign");
+    let foreign_path = foreign.to_str().unwrap().to_owned();
+    let hook = [("RIFFDB_TEST_FORK_ANSWER_FOREIGN", foreign_path.as_str())];
+    voters.form(&hook, deadline).await;
+    // Node 3 stops; node 2 alone acknowledges what follows under K = 1, so
+    // node 2 is the designee once node 1 dies.
+    voters.stop(3);
+    released_on(&voters, 1, 0x72, deadline).await;
+    voters.kill(1);
+    std::fs::write(&foreign, b"").unwrap();
+    let store = voters.fixture.database(name(3));
+    let mut receiver = store.as_os_str().to_os_string();
+    receiver.push(".riffreceiver");
+    let receiver = std::path::PathBuf::from(receiver);
+    let stage = |receiver: &std::path::Path| {
+        if receiver.exists() {
+            super::failover::files_under(receiver)
+        } else {
+            std::collections::BTreeMap::new()
+        }
+    };
+    let before = (logical_content(&store), stage(&receiver));
+
+    voters.start_logged(3, &hook);
+    let (designee, _) = await_designee(&voters, None, deadline);
+    assert_eq!(designee, 2, "the most advanced survivor is designated");
+    loop {
+        let line = expect_line(voters.node(3), OBSERVED, deadline);
+        assert!(
+            !line.starts_with(&format!("{OBSERVED}\tfork-cross"))
+                && line != format!("{OBSERVED}\trebuilt"),
+            "a member answered FOREIGN_LINEAGE neither crosses nor rebuilds: {line}"
+        );
+        if line.starts_with(&format!("{OBSERVED}\tfollower-ended\t")) {
+            break;
+        }
+    }
+    let refused = voters.records(3, "RDB-LOG-0309");
+    assert_eq!(refused.len(), 1, "one report, at once: {refused:?}");
+    assert_eq!(refused[0]["attributes"]["reason"], "foreign_lineage");
+    assert_eq!(refused[0]["attributes"]["retry"], false);
+    assert_eq!(
+        refused[0]["attributes"]["fix"],
+        "check_the_follower_source_configuration_or_bootstrap_the_follower_again"
+    );
+    // Nothing follows: no crossing, no rebuild, no retried open.
+    let window = Instant::now() + Duration::from_secs(3);
+    loop {
+        let remaining = window.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match voters.node(3).wait_for_readiness("riffdb", remaining) {
+            Ok(line) => assert!(
+                !line.starts_with(&format!("{OBSERVED}\tfork-cross"))
+                    && line != format!("{OBSERVED}\trebuilt")
+                    && !line.starts_with(&format!("{OBSERVED}\tfollower-ended\t")),
+                "the member acted on FOREIGN_LINEAGE: {line}"
+            ),
+            Err(ChildProcessError::UnexpectedReadiness) => {}
+            Err(_) => break,
+        }
+    }
+    assert_eq!(voters.records(3, "RDB-LOG-0309").len(), 1, "reported once");
+    voters.stop(3);
+    voters.stop(2);
+    let after = (logical_content(&store), stage(&receiver));
+    let changed = before
+        .0
+        .keys()
+        .chain(after.0.keys())
+        .filter(|table| before.0.get(*table) != after.0.get(*table))
+        .collect::<std::collections::BTreeSet<_>>();
+    assert!(
+        changed.is_empty(),
+        "the member's store is byte-identical; changed tables: {changed:?}"
+    );
+    assert_eq!(before.1, after.1, "no rebuild intent was written");
+    assert_eq!(bootstrap_holds(&voters, 2), 0, "no bootstrap hold");
 }
