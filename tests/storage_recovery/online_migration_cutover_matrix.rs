@@ -1259,6 +1259,29 @@ async fn a_hardened_hold_write_refused_by_the_cutover_backstops_leaves_the_daemo
     .await;
 }
 
+// ADR-0380 decision 5, under the Standard profile: an acknowledgement a
+// stream detached runs to its end after the stream does, holding the
+// source's jobs. A primary whose acknowledgement tasks each linger after they
+// applied, as tasks starved on a loaded host do, finishes the online
+// migration on its first proposal and keeps serving. Before the fix the
+// predecessor's close waited only for lazy hold workers, a lingering task
+// kept the replication artifact inventory locked, the successor generation
+// could not open it (`current_view`), and every parked writer was answered
+// `StorageUnavailable`.
+// req: MIG-022, REP-006
+#[cfg(feature = "test-fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_primary_whose_acknowledgement_tasks_linger_across_the_swap_opens_the_successor_and_keeps_serving()
+ {
+    local_acknowledgement_cutover(
+        "ack-task-across-swap",
+        false,
+        &[("RIFFDB_TEST_ACKNOWLEDGEMENT_LINGER_MS", "2000")],
+        true,
+    )
+    .await;
+}
+
 async fn local_acknowledgement_first_proposal(label: &str, hardened: bool) {
     local_acknowledgement_cutover(label, hardened, &[], true).await;
 }

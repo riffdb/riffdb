@@ -1944,10 +1944,12 @@ impl RunningProductionGraph {
         }
     }
 
-    /// Waits, bounded, for any lazy hold worker the flush did not see end:
-    /// once the coordinator has stopped, its refused advance ends it. A
-    /// worker holds the source's artifact inventory and store, which the
-    /// next generation of a cutover opens (`ADR-0380` decision 5).
+    /// Waits, bounded, for any lazy hold worker the flush did not see end
+    /// (once the coordinator has stopped, its refused advance ends it), and
+    /// for every replication stream, detached acknowledgement and bounded
+    /// read, which end once told the source is unavailable. Each holds the
+    /// source's artifact inventory and store, which the next generation of a
+    /// cutover opens (`ADR-0380` decision 5).
     async fn settle_follower_hold_workers(&self) {
         if let Some(flush) = &self.hold_flush {
             let _ = tokio::time::timeout(std::time::Duration::from_secs(5), flush.settled()).await;

@@ -207,6 +207,22 @@ fn fixture_counted_points(points: &CountedMap) {
 #[cfg(not(feature = "test-fixtures"))]
 const fn fixture_counted_points(_points: &CountedMap) {}
 
+/// Test-only fault for `ADR-0380` decision 5: with
+/// `RIFFDB_TEST_ACKNOWLEDGEMENT_LINGER_MS=<ms>`, each detached
+/// acknowledgement task waits that long after it applied, still holding the
+/// source's jobs, as a task starved on a loaded host does. Absent from
+/// default builds.
+#[cfg(feature = "test-fixtures")]
+async fn fixture_acknowledgement_linger() {
+    let linger = std::env::var("RIFFDB_TEST_ACKNOWLEDGEMENT_LINGER_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok());
+    if let Some(milliseconds) = linger {
+        // The injected delay itself; it synchronizes nothing.
+        tokio::time::sleep(Duration::from_millis(milliseconds)).await;
+    }
+}
+
 /// One hold's latest unpersisted acknowledgement and where to persist it.
 #[derive(Clone)]
 struct PersistRequest {
@@ -666,29 +682,51 @@ impl PublishedReplicationSource {
     /// Amendment 1 decision 3). Cloneable before the source is handed to
     /// the transport.
     pub(crate) fn hold_flush(&self) -> HoldFlush {
-        HoldFlush(Arc::clone(&self.bootstrap))
+        HoldFlush {
+            jobs: Arc::clone(&self.bootstrap),
+            streams: Arc::clone(&self.capacity),
+        }
     }
 }
 
-/// The clean-close persisted advance of every hold.
+/// The clean-close persisted advance of every hold, and the end of every
+/// task that holds the source's jobs.
 #[derive(Clone)]
-pub(crate) struct HoldFlush(Arc<BootstrapSourceJobs>);
+pub(crate) struct HoldFlush {
+    jobs: Arc<BootstrapSourceJobs>,
+    /// The source's stream capacity. Every stream, each acknowledgement task
+    /// it detaches and each bounded read they start holds one of its
+    /// permits, and releases it only after its own share of the jobs.
+    streams: Arc<Semaphore>,
+}
 
 impl HoldFlush {
     pub(crate) async fn flush(&self) {
         // Under Standard the store's final clean-close transaction carries
         // every due offer (`ADR-0413` Amendment 2 decision 1).
-        if self.0.hold_advance_offers().is_some() {
+        if self.jobs.hold_advance_offers().is_some() {
             return;
         }
-        let persistence = Arc::clone(self.0.hold_persistence());
-        persistence.flush(&self.0).await;
+        let persistence = Arc::clone(self.jobs.hold_persistence());
+        persistence.flush(&self.jobs).await;
     }
 
-    /// Waits until no lazy hold worker runs, so none holds the source's
-    /// artifact inventory or store past the graph that owns them.
+    /// Waits until no lazy hold worker, stream, detached acknowledgement or
+    /// bounded read runs, so none holds the source's artifact inventory or
+    /// store past the graph that owns them: the next generation of a cutover
+    /// opens them in this process (`ADR-0380` decision 5). The caller has
+    /// stopped the graph's lifecycle and told every stream the source is
+    /// unavailable; the stream capacity is then closed, so no stream opens
+    /// after it.
     pub(crate) async fn settled(&self) {
-        self.0.hold_persistence().settled().await;
+        self.jobs.hold_persistence().settled().await;
+        if let Ok(every) = Arc::clone(&self.streams)
+            .acquire_many_owned(MAX_STREAMS as u32)
+            .await
+        {
+            self.streams.close();
+            drop(every);
+        }
     }
 }
 
@@ -1063,6 +1101,10 @@ impl riffdb_service::ReplicationAcknowledgementSink for PublishedAcknowledgement
         // stream's capacity permit until it ends, so detached tasks stay
         // within the stream limit.
         let applied = tokio::spawn(async move {
+            // Bound in this order, the jobs drop before the permit on every
+            // return, so a held permit covers every holder of the jobs.
+            let permit = permit;
+            let jobs = jobs;
             let handshake = bootstrap::handshake(&request, lineage, point)?;
             let pin = publications
                 .latest()
@@ -1158,6 +1200,11 @@ impl riffdb_service::ReplicationAcknowledgementSink for PublishedAcknowledgement
                     None => quorum.renew(*hold.as_bytes(), request.leadership_epoch, point, now),
                 }
             }
+            #[cfg(feature = "test-fixtures")]
+            fixture_acknowledgement_linger().await;
+            // The jobs go before the stream's permit does: once the graph's
+            // close holds every permit, no acknowledgement holds the jobs.
+            drop(jobs);
             drop(permit);
             Ok(())
         });
