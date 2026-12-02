@@ -539,7 +539,7 @@ impl RedbWriteAccess {
                 predecessor_sequence,
                 predecessor_administration_sequence,
                 composite_successor,
-                self.shared.journal_progress_note(runtime, None),
+                self.shared.journal_progress_note(runtime),
             )
         };
         // Progress is published at each frame append (ADR-0317 Amendment 2

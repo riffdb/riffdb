@@ -854,17 +854,24 @@ idle_hibernate_seconds = 300
   and commit coordinator queue bounds.
 - `extent_profile` (`"standard"` or `"compact"`, default `"standard"`): selects
   the per-database journal extent profile. `"standard"` uses `320 MiB` extents;
-  `"compact"` uses `8 MiB` extents with a `4 MiB` physical checkpoint rotation
-  threshold. Both profiles preallocate only the active extent at first. The
-  next (spare) extent is zero-filled in the background only once the active
-  extent is a quarter of the way to its checkpoint rotation (for `"compact"`,
-  `1 MiB` written or `8,192` transitions), so opening, waking, bootstrapping,
-  or deploying a contract on a lightly written database fills no spare. The
-  fill is paced against write progress so it is ready by seven eighths of the
-  way and shares the disk with acknowledged writes. A rotation that still finds
-  no spare, such as an early on-demand checkpoint, completes one before it
-  proceeds and counts it as a rotation wait in the `riffdb-journal-spare-census-v1`
-  shutdown line. Switching profiles across restarts normalizes empty active
+  `"compact"` uses `8 MiB` extents. Every checkpoint, scheduled or requested by
+  an outbox, event consumer, retention or follower drain, writes its frames
+  into the database and then advances the active extent's anchor in place; the
+  journal moves to a new extent only when the active one is full (its capacity
+  less one maximum frame: about `304 MiB` standard, `4 MiB` compact) or must be
+  re-anchored. A write that would not fit waits for that rotation and lands
+  whole in the new extent. Both profiles preallocate only the active extent at
+  first. The next (spare) extent is zero-filled in the background only once the
+  active extent is a quarter full (for `"compact"`, `1 MiB`), so opening,
+  waking, bootstrapping, or deploying a contract on a lightly written database
+  fills no spare. The fill is paced against the extent's fullness so it is ready
+  by seven eighths and shares the disk with acknowledged writes. A rotation
+  that still finds no spare completes one before it proceeds and counts it as a
+  rotation wait in the `riffdb-journal-spare-census-v1` shutdown line, beside
+  rotations by trigger and in-place checkpoints by trigger. If that fill fails,
+  the one write that needed it is refused with a retryable `StorageUnavailable`
+  (or `LimitExceeded` when the disk is full); the store is not fenced and later
+  writes proceed. Switching profiles across restarts normalizes empty active
   extents in place and seals extents that contain materialized history stubs
   before opening the next generation at the newly configured capacity.
 - `idle_hibernate_seconds` (`1..=86_400`, default absent): enables scale-to-zero

@@ -166,6 +166,16 @@ path = "../../tests/storage_recovery/lazy_spare_preparation.rs"
 required-features = ["test-fixtures"]
 
 [[test]]
+name = "in_place_checkpoint_crash"
+path = "../../tests/storage_recovery/in_place_checkpoint_crash.rs"
+required-features = ["test-fixtures"]
+
+[[test]]
+name = "sustained_delivery_in_place"
+path = "../../tests/outbox/sustained_delivery_in_place.rs"
+required-features = ["test-fixtures"]
+
+[[test]]
 name = "replication_follower"
 path = "../../tests/replication_follower.rs"
 

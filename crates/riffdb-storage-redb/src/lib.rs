@@ -280,18 +280,19 @@ pub fn writer_overlay_census_v1() -> u64 {
     checkpoint_census::peak_overlay_charge()
 }
 
-/// Journal spare-extent preparation census (ADR-0317 Amendments 1 and 2),
-/// reported beside the checkpoint census: background preparations started,
-/// spares published, failed fills, rotations that found no published spare
-/// and completed one on their own path (in total, then by trigger: ceiling,
-/// reanchor, on-demand), on-demand rotations that deferred to a preparation,
-/// on-demand rotations that took a published spare, admissions refused by a
-/// failed fill, paced pauses, the least checkpoint progress (millionths) at
-/// which a preparation started (zero when none started), and background
-/// extent-maintenance jobs started. Process generation totals.
+/// Journal spare-extent preparation census (ADR-0317 Amendments 1 and 2 as
+/// amended by ADR-0417), reported beside the checkpoint census: background
+/// preparations started, spares published, failed fills, rotations that
+/// found no published spare and completed one on their own path (in total,
+/// then by trigger: fullness, reanchor), rotations by trigger (fullness,
+/// reanchor), in-place checkpoints by trigger (scheduled, on-demand),
+/// admissions refused by a failed fill, paced pauses, the least extent
+/// fullness (millionths of the rotation threshold) at which a preparation
+/// started (zero when none started), and background extent-maintenance jobs
+/// started. Process generation totals.
 #[doc(hidden)]
 #[must_use]
-pub fn writer_spare_census_v1() -> [u64; 13] {
+pub fn writer_spare_census_v1() -> [u64; 14] {
     journal::spare_census()
 }
 
@@ -299,24 +300,25 @@ pub fn writer_spare_census_v1() -> [u64; 13] {
 /// [`writer_spare_census_v1`] values.
 #[doc(hidden)]
 #[must_use]
-pub fn render_writer_spare_census_v1(values: [u64; 13]) -> String {
+pub fn render_writer_spare_census_v1(values: [u64; 14]) -> String {
     let [
         started,
         prepared,
         failed,
         rotation_waits,
-        waits_ceiling,
+        waits_fullness,
         waits_reanchor,
-        waits_on_demand,
-        on_demand_deferrals,
-        on_demand_rotations,
+        rotations_fullness,
+        rotations_reanchor,
+        in_place_scheduled,
+        in_place_on_demand,
         fill_refusals,
         paced_pauses,
         min_start,
         maintenance_jobs,
     ] = values;
     format!(
-        "riffdb-journal-spare-census-v1\tstarted={started}\tprepared={prepared}\tfailed={failed}\trotation_waits={rotation_waits}\twaits_ceiling={waits_ceiling}\twaits_reanchor={waits_reanchor}\twaits_on_demand={waits_on_demand}\ton_demand_deferrals={on_demand_deferrals}\ton_demand_rotations={on_demand_rotations}\tfill_refusals={fill_refusals}\tpaced_pauses={paced_pauses}\tmin_start_progress_ppm={min_start}\tmaintenance_jobs={maintenance_jobs}"
+        "riffdb-journal-spare-census-v1\tstarted={started}\tprepared={prepared}\tfailed={failed}\trotation_waits={rotation_waits}\twaits_fullness={waits_fullness}\twaits_reanchor={waits_reanchor}\trotations_fullness={rotations_fullness}\trotations_reanchor={rotations_reanchor}\tin_place_scheduled={in_place_scheduled}\tin_place_on_demand={in_place_on_demand}\tfill_refusals={fill_refusals}\tpaced_pauses={paced_pauses}\tmin_start_progress_ppm={min_start}\tmaintenance_jobs={maintenance_jobs}"
     )
 }
 

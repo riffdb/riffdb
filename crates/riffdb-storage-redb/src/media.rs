@@ -19,7 +19,7 @@ use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -257,15 +257,16 @@ pub trait JournalMedia: std::fmt::Debug + Send + Sync {
 }
 
 /// Scale of [`ExtentPreparationPacing`] progress values: millionths of the
-/// start value that rotates the active extent (ADR-0317 Amendment 1 item 1).
+/// rotation threshold, extent fullness (ADR-0317 Amendment 1 item 1 as
+/// amended by ADR-0417).
 pub(crate) const CHECKPOINT_PROGRESS_SCALE: u32 = 1_000_000;
 /// Progress at which a spare is due: seven eighths of the rotation interval.
 pub(crate) const SPARE_DUE_PROGRESS: u32 = CHECKPOINT_PROGRESS_SCALE / 8 * 7;
 
 /// Pacing state of one spare-extent preparation (ADR-0317 Amendment 1).
 ///
-/// The preparer reads the active extent's live checkpoint progress, which the
-/// ordered writer publishes at each admission, against the progress at which
+/// The preparer reads the active extent's live fullness, which every writer
+/// publishes at each frame append, against the progress at which
 /// the preparation started. After each synced chunk it is on schedule when
 /// the filled fraction is at least the fraction of the remaining interval to
 /// the due point already spent; on schedule it pauses for as long as that
@@ -278,8 +279,6 @@ pub struct ExtentPreparationPacing {
     start: u32,
     urgent: Mutex<bool>,
     wake: Condvar,
-    awaited: AtomicBool,
-    outcome: OnceLock<Result<(), crate::journal::JournalIoError>>,
 }
 
 impl ExtentPreparationPacing {
@@ -292,8 +291,6 @@ impl ExtentPreparationPacing {
             start,
             urgent: Mutex::new(false),
             wake: Condvar::new(),
-            awaited: AtomicBool::new(false),
-            outcome: OnceLock::new(),
         }
     }
 
@@ -301,32 +298,6 @@ impl ExtentPreparationPacing {
     #[must_use]
     pub fn start_progress(&self) -> u32 {
         self.start
-    }
-
-    /// Whether an on-demand rotation deferred to this preparation, so an
-    /// admission waits off the writer lease for its outcome (ADR-0317
-    /// Amendment 2 item 1).
-    #[must_use]
-    pub fn is_awaited(&self) -> bool {
-        self.awaited.load(Ordering::Acquire)
-    }
-
-    /// Records that an on-demand rotation deferred to this preparation and
-    /// ends its pacing; true the first time.
-    pub(crate) fn mark_awaited(&self) -> bool {
-        let first = !self.awaited.swap(true, Ordering::AcqRel);
-        self.mark_urgent();
-        first
-    }
-
-    /// Records the preparation's outcome, once.
-    pub(crate) fn finish(&self, outcome: Result<(), crate::journal::JournalIoError>) {
-        let _ = self.outcome.set(outcome);
-    }
-
-    /// The preparation's failure, once it finished with one.
-    pub(crate) fn failure(&self) -> Option<crate::journal::JournalIoError> {
-        self.outcome.get().and_then(|outcome| outcome.clone().err())
     }
 
     /// Whether a rotation or another joiner is waiting for this preparation.

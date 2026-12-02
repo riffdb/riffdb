@@ -50,9 +50,11 @@ pub struct VariantMeasurement {
     /// daemon that predates the census, so an A/B against an older binary
     /// still runs; it is never read as zero.
     pub rotation_waits: Option<u64>,
-    /// Journal rotations (asynchronous checkpoint starts) from the writer
-    /// checkpoint census, so a zero `rotation_waits` is read beside the
-    /// number of rotations it covers.
+    /// Journal rotations, by fullness or reanchor, from the journal spare
+    /// census, so a zero `rotation_waits` is read beside the number of
+    /// rotations it covers (ADR-0417). Against a daemon that predates
+    /// in-place checkpoints, every asynchronous checkpoint start rotated, so
+    /// the writer checkpoint census's start count is read instead.
     pub rotations: Option<u64>,
     /// Wall time spent waiting for the projection to reach the authoritative
     /// head after the publish phase. Zero for a variant that declares none.
@@ -328,7 +330,7 @@ pub async fn measure_variant(
         .ok_or_else(|| SessionError::Rpc("shutdown emitted no writer evidence".to_owned()))?;
     let stderr = stderr.lock().map(|lines| lines.clone()).unwrap_or_default();
     let rotation_waits = parse_rotation_waits(&stderr);
-    let rotations = parse_rotations(&stdout);
+    let rotations = parse_rotations(&stderr).or_else(|| parse_checkpoint_starts(&stdout));
 
     Ok(VariantMeasurement {
         name: name.to_owned(),
@@ -388,9 +390,26 @@ fn parse_rotation_waits(stderr: &[String]) -> Option<u64> {
         .ok()
 }
 
+/// Reads the journal rotations, by fullness and by reanchor, from the
+/// journal spare census on stderr. `None` for a census without them.
+fn parse_rotations(stderr: &[String]) -> Option<u64> {
+    let census = stderr
+        .iter()
+        .rev()
+        .find_map(|line| line.strip_prefix("riffdb-journal-spare-census-v1\t"))?;
+    let field = |name: &str| -> Option<u64> {
+        census
+            .split('\t')
+            .find_map(|field| field.strip_prefix(name)?.strip_prefix('='))?
+            .parse()
+            .ok()
+    };
+    Some(field("rotations_fullness")? + field("rotations_reanchor")?)
+}
+
 /// Reads the asynchronous checkpoint start count, the first field of the
 /// writer checkpoint census.
-fn parse_rotations(stdout: &[String]) -> Option<u64> {
+fn parse_checkpoint_starts(stdout: &[String]) -> Option<u64> {
     stdout
         .iter()
         .rev()

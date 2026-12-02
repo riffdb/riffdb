@@ -14,9 +14,13 @@
 
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use riffdb_storage_redb::{
-    JournalMedia, JournalMediaDirectory, JournalMediaFile, MediaFile, MediaFileMetadata,
+    ExtentPreparationPacing, JournalMedia, JournalMediaDirectory, JournalMediaFile, MediaFile,
+    MediaFileMetadata,
 };
 
 use crate::disk::SimDisk;
@@ -26,13 +30,30 @@ use crate::disk::SimDisk;
 #[derive(Clone, Debug)]
 pub struct SimJournalMedia {
     disk: SimDisk,
+    /// Logical nanoseconds of paced extent preparation (ADR-0113): each
+    /// clock read advances one tick and each paced pause advances by its
+    /// length, so a simulation never sleeps and replays identically.
+    preparation_clock: Arc<AtomicU64>,
 }
+
+/// Logical time one preparation clock read advances: one simulated chunk
+/// write and sync.
+const PREPARATION_CLOCK_TICK: Duration = Duration::from_millis(1);
 
 impl SimJournalMedia {
     /// Creates a media port over `disk`.
     #[must_use]
     pub fn new(disk: &SimDisk) -> Self {
-        Self { disk: disk.clone() }
+        Self {
+            disk: disk.clone(),
+            preparation_clock: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn advance_preparation_clock(&self, by: Duration) -> Duration {
+        let by = u64::try_from(by.as_nanos()).unwrap_or(u64::MAX);
+        let previous = self.preparation_clock.fetch_add(by, Ordering::AcqRel);
+        Duration::from_nanos(previous.saturating_add(by))
     }
 }
 
@@ -251,6 +272,18 @@ impl JournalMedia for SimJournalMedia {
         self.disk
             .media_parent_sync(self.disk.epoch(), &directory, true)
     }
+
+    fn extent_preparation_clock(&self) -> Duration {
+        self.advance_preparation_clock(PREPARATION_CLOCK_TICK)
+    }
+
+    /// The simulation schedules the paced pause as logical time instead of
+    /// sleeping (ADR-0113); an urgent preparation pauses not at all.
+    fn pause_extent_preparation(&self, pause: Duration, pacing: &ExtentPreparationPacing) {
+        if !pacing.is_urgent() {
+            self.advance_preparation_clock(pause);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -346,5 +379,24 @@ mod directory_tests {
                 .kind(),
             io::ErrorKind::NotADirectory
         );
+    }
+}
+
+#[cfg(test)]
+mod preparation_clock_tests {
+    use super::*;
+    use crate::FaultConfig;
+
+    // req: PERF-008
+    #[test]
+    fn paced_preparation_reads_logical_time_and_never_sleeps() {
+        let media = SimJournalMedia::new(&SimDisk::new(FaultConfig::quiet(91)));
+        let first = media.extent_preparation_clock();
+        let second = media.extent_preparation_clock();
+        assert_eq!(second - first, PREPARATION_CLOCK_TICK);
+        // A replay over an equal disk reads the same logical times.
+        let replay = SimJournalMedia::new(&SimDisk::new(FaultConfig::quiet(91)));
+        assert_eq!(replay.extent_preparation_clock(), first);
+        assert_eq!(replay.extent_preparation_clock(), second);
     }
 }

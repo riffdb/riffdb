@@ -38,6 +38,7 @@ impl SharedRedb {
             return Err(error.clone());
         }
         let batch = state.batch.clone();
+        let rotates = state.rotates;
         let covered_view = state.covered_view.clone();
         let mut publication_began = false;
         let rebase_result = (|| -> Result<(), StorageError> {
@@ -98,9 +99,6 @@ impl SharedRedb {
                 successor
             };
             *private = Some(successor.clone());
-            // The rebased overlay no longer carries the covered suffix.
-            self.journal_covered_overlay
-                .store(0, std::sync::atomic::Ordering::Release);
             *self
                 .durable_read_frontier
                 .write()
@@ -111,23 +109,27 @@ impl SharedRedb {
                 controller
                     .checkpoint_test_pause(crate::hooks::RedbCheckpointTestPoint::BeforeReclaim);
             }
-            // The installed extent is retained history now (ADR-0263): it is
-            // sealed, not recycled. The sealer retires and seals it off the
-            // writer's path; the next rotation waits for the checkpoint name.
-            // It prepares no spare: the next one is started by an admission
-            // once the new active extent's progress reaches a quarter
-            // (ADR-0317 Amendment 1 item 2).
+            // A rotation's installed extent is retained history now
+            // (ADR-0263): it is sealed, not recycled. The sealer retires and
+            // seals it off the writer's path; the next rotation waits for the
+            // checkpoint name. It prepares no spare: the next one is started
+            // by a frame append once the new active extent's fullness reaches
+            // a quarter (ADR-0317 Amendment 1 item 2 as amended by ADR-0417).
             // A preparation already started for the new active extent stays
             // paced behind this seal-only job (ADR-0317 Amendment 2 item 4).
-            self.start_journal_sealer_job(
-                crate::journal::JournalFileHeader::with_frontiers(
-                    runtime.database_id,
-                    runtime.last_sequence,
-                    runtime.last_administration_sequence,
-                    runtime.last_hash,
-                ),
-                super::SealerJob::Seal,
-            )?;
+            // An in-place checkpoint's worker already anchored the active
+            // extent; it has nothing to seal (ADR-0417 decision 5).
+            if rotates {
+                self.start_journal_sealer_job(
+                    crate::journal::JournalFileHeader::with_frontiers(
+                        runtime.database_id,
+                        runtime.last_sequence,
+                        runtime.last_administration_sequence,
+                        runtime.last_hash,
+                    ),
+                    super::SealerJob::Seal,
+                )?;
+            }
             #[cfg(feature = "test-fixtures")]
             if let Some(controller) = &self.test_controller {
                 controller.checkpoint_test_pause(crate::hooks::RedbCheckpointTestPoint::Reclaimed);

@@ -68,9 +68,10 @@ const EXTENT_DATA_OFFSET: usize = EXTENT_HEADER_SLOT_BYTES * EXTENT_HEADER_SLOT_
 pub const COMPACT_EXTENT_DATA_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum logical frame bytes in the compact journal extent profile (4 MiB, ADR-0317).
 pub const COMPACT_MAX_JOURNAL_FRAME_BYTES: usize = 4 * 1024 * 1024;
-/// Physical utilization at which the compact profile's checkpoint progress
-/// reaches the spare-preparation threshold: a quarter of its 4 MiB physical
-/// checkpoint start (1 MiB, ADR-0317 Amendment 1 item 2).
+/// Physical utilization at which the compact profile's extent fullness
+/// reaches the spare-preparation threshold: about a quarter of its rotation
+/// threshold (8 MiB less one 4 MiB padded frame), 1 MiB (ADR-0317 Amendment
+/// 1 item 2 as amended by ADR-0417).
 pub const COMPACT_LAZY_SPARE_THRESHOLD_BYTES: usize = COMPACT_EXTENT_DATA_BYTES / 8;
 /// Data capacity of every extent written so far. Each extent stamps its own
 /// capacity, so recovery reads it whatever the configured size, and the open
@@ -121,21 +122,19 @@ impl JournalExtentProfile {
         }
     }
 
-    /// Physical extent utilization threshold that triggers an asynchronous checkpoint.
-    pub(crate) fn checkpoint_start_physical_bytes(self) -> Option<usize> {
-        match self {
-            Self::Standard => {
-                EXTENT_DATA_BYTES.checked_sub(extent_frame_bytes(MAX_JOURNAL_FRAME_BYTES)?)
-            }
-            Self::Compact => Some(COMPACT_EXTENT_DATA_BYTES / 2),
-        }
+    /// Physical bytes in use at or past which the active extent is full and
+    /// rotates (ADR-0417 decision 3): the data capacity less one maximum
+    /// padded frame, so any admitted frame below it still fits whole.
+    pub(crate) fn rotation_threshold_bytes(self) -> Option<usize> {
+        self.extent_data_bytes()
+            .checked_sub(extent_frame_bytes(self.max_frame_bytes())?)
     }
 }
 
-/// The active extent's checkpoint progress (ADR-0317 Amendment 1 item 1): the
-/// largest of its counters, each over the start value that rotates it, in
+/// The active extent's fullness (ADR-0317 Amendment 1 item 1 as amended by
+/// ADR-0417): its physical bytes in use over the rotation threshold, in
 /// millionths. Progress of one million or more is exactly the condition under
-/// which `start_async_checkpoint` rotates.
+/// which the extent rotates.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct CheckpointProgress(u32);
 
@@ -143,23 +142,16 @@ impl CheckpointProgress {
     /// Progress at which the writer starts preparing the next spare.
     pub(crate) const SPARE_PREPARATION: Self = Self(crate::media::CHECKPOINT_PROGRESS_SCALE / 4);
 
-    /// The largest `count / start` ratio, saturating at four rotations' worth
-    /// so it always fits; a zero start value counts as reached.
-    pub(crate) fn of(ratios: &[(usize, usize)]) -> Self {
+    /// `count / start`, saturating at four rotations' worth so it always
+    /// fits; a zero start counts as reached.
+    pub(crate) fn of(count: usize, start: usize) -> Self {
         let scale = u128::from(crate::media::CHECKPOINT_PROGRESS_SCALE);
         let ceiling = scale * 4;
-        let largest = ratios
-            .iter()
-            .copied()
-            .map(
-                |(count, start)| match (u128::try_from(count), u128::try_from(start)) {
-                    (Ok(_), Ok(0)) | (Err(_), _) | (_, Err(_)) => ceiling,
-                    (Ok(count), Ok(start)) => (count * scale / start).min(ceiling),
-                },
-            )
-            .max()
-            .unwrap_or(0);
-        Self(u32::try_from(largest).unwrap_or(u32::MAX))
+        let ratio = match (u128::try_from(count), u128::try_from(start)) {
+            (Ok(_), Ok(0)) | (Err(_), _) | (_, Err(_)) => ceiling,
+            (Ok(count), Ok(start)) => (count * scale / start).min(ceiling),
+        };
+        Self(u32::try_from(ratio).unwrap_or(u32::MAX))
     }
 
     /// Whether the writer may start preparing the next spare.
@@ -3742,11 +3734,9 @@ pub(crate) fn record_seal_outcome(outcome: Result<Option<PathBuf>, JournalIoErro
 }
 
 static SPARE_PREPARATIONS_STARTED: AtomicU64 = AtomicU64::new(0);
-static SPARE_ROTATION_WAITS: AtomicU64 = AtomicU64::new(0);
-static SPARE_ROTATION_WAITS_BY_TRIGGER: [AtomicU64; 3] =
-    [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
-static ON_DEMAND_DEFERRALS: AtomicU64 = AtomicU64::new(0);
-static ON_DEMAND_ROTATIONS: AtomicU64 = AtomicU64::new(0);
+static SPARE_ROTATION_WAITS_BY_TRIGGER: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static ROTATIONS_BY_TRIGGER: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static IN_PLACE_CHECKPOINTS_BY_TRIGGER: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static SPARE_FILL_REFUSALS: AtomicU64 = AtomicU64::new(0);
 static SPARE_PACED_PAUSES: AtomicU64 = AtomicU64::new(0);
 static SPARE_MIN_START_PROGRESS: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -3771,47 +3761,59 @@ pub(crate) fn record_spare_preparation_start(progress: u32) {
     SPARE_MIN_START_PROGRESS.fetch_min(u64::from(progress), Ordering::Relaxed);
 }
 
-/// What made the writer rotate the active extent (ADR-0317 Amendment 2
-/// item 5).
+/// What made the writer rotate the active extent (ADR-0417 decision 1;
+/// ADR-0317 Amendment 2 item 5 as restated).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RotationTrigger {
-    /// A checkpoint start value: transitions, encoded bytes, physical bytes
-    /// or overlay charge.
-    Ceiling,
+    /// Physical bytes in use reached the rotation threshold.
+    Fullness,
     /// The active extent must be re-anchored.
     Reanchor,
-    /// A source drain (outbox, event consumer, retention reclamation, a
-    /// follower's checkpoint request) needs the suffix checkpointed.
-    OnDemand,
 }
 
 impl RotationTrigger {
     const fn slot(self) -> usize {
         match self {
-            Self::Ceiling => 0,
+            Self::Fullness => 0,
             Self::Reanchor => 1,
-            Self::OnDemand => 2,
         }
     }
 }
 
+/// What started an in-place checkpoint (ADR-0417 decision 2).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum InPlaceTrigger {
+    /// A scheduled trigger: suffix transitions, encoded bytes or overlay
+    /// charge reached ADR-0263 decision 7's start values.
+    Scheduled,
+    /// A source drain (outbox, event consumer, retention reclamation, a
+    /// follower's checkpoint request) needs the suffix checkpointed.
+    OnDemand,
+}
+
+impl InPlaceTrigger {
+    const fn slot(self) -> usize {
+        match self {
+            Self::Scheduled => 0,
+            Self::OnDemand => 1,
+        }
+    }
+}
+
+/// Counts one rotation, by trigger.
+pub(crate) fn record_rotation(trigger: RotationTrigger) {
+    ROTATIONS_BY_TRIGGER[trigger.slot()].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Counts one started in-place checkpoint, by trigger.
+pub(crate) fn record_in_place_checkpoint(trigger: InPlaceTrigger) {
+    IN_PLACE_CHECKPOINTS_BY_TRIGGER[trigger.slot()].fetch_add(1, Ordering::Relaxed);
+}
+
 /// Counts one rotation that found no published spare and completed one on
-/// its own path, by trigger (ADR-0317 Amendment 1 item 5, Amendment 2 item
-/// 5). An on-demand rotation never does, so its count stays zero.
+/// its own path, by trigger (ADR-0317 Amendment 1 item 5).
 pub(crate) fn record_spare_rotation_wait(trigger: RotationTrigger) {
-    SPARE_ROTATION_WAITS.fetch_add(1, Ordering::Relaxed);
     SPARE_ROTATION_WAITS_BY_TRIGGER[trigger.slot()].fetch_add(1, Ordering::Relaxed);
-}
-
-/// Counts one on-demand rotation that found no published spare and deferred
-/// to a preparation it started or hastened (ADR-0317 Amendment 2 item 5).
-pub(crate) fn record_on_demand_deferral() {
-    ON_DEMAND_DEFERRALS.fetch_add(1, Ordering::Relaxed);
-}
-
-/// Counts one on-demand rotation that took a published spare.
-pub(crate) fn record_on_demand_rotation() {
-    ON_DEMAND_ROTATIONS.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Counts one admission refused because the spare it needed failed to
@@ -3827,21 +3829,26 @@ pub(crate) fn record_extent_maintenance_job() {
 }
 
 /// See `riffdb_storage_redb::writer_spare_census_v1`.
-pub(crate) fn spare_census() -> [u64; 13] {
+pub(crate) fn spare_census() -> [u64; 14] {
     let started = SPARE_PREPARATIONS_STARTED.load(Ordering::Relaxed);
     let min_start = SPARE_MIN_START_PROGRESS.load(Ordering::Relaxed);
-    let [ceiling, reanchor, on_demand] =
-        std::array::from_fn(|slot| SPARE_ROTATION_WAITS_BY_TRIGGER[slot].load(Ordering::Relaxed));
+    let load = |counters: &[AtomicU64; 2]| -> [u64; 2] {
+        std::array::from_fn(|slot| counters[slot].load(Ordering::Relaxed))
+    };
+    let [waits_fullness, waits_reanchor] = load(&SPARE_ROTATION_WAITS_BY_TRIGGER);
+    let [rotations_fullness, rotations_reanchor] = load(&ROTATIONS_BY_TRIGGER);
+    let [in_place_scheduled, in_place_on_demand] = load(&IN_PLACE_CHECKPOINTS_BY_TRIGGER);
     [
         started,
         PREPARED_SPARES.load(Ordering::Relaxed),
         SPARE_FAILURES.load(Ordering::Relaxed),
-        SPARE_ROTATION_WAITS.load(Ordering::Relaxed),
-        ceiling,
-        reanchor,
-        on_demand,
-        ON_DEMAND_DEFERRALS.load(Ordering::Relaxed),
-        ON_DEMAND_ROTATIONS.load(Ordering::Relaxed),
+        waits_fullness.saturating_add(waits_reanchor),
+        waits_fullness,
+        waits_reanchor,
+        rotations_fullness,
+        rotations_reanchor,
+        in_place_scheduled,
+        in_place_on_demand,
         SPARE_FILL_REFUSALS.load(Ordering::Relaxed),
         SPARE_PACED_PAUSES.load(Ordering::Relaxed),
         if started == 0 { 0 } else { min_start },
@@ -3862,9 +3869,6 @@ pub(crate) enum SparePreparationPoint {
     /// first unpaced fill at a spare name fails once too.
     #[cfg(feature = "test-fixtures")]
     HoldFirstFailInline,
-    /// The first unpaced or awaited fill at a spare name fails once.
-    #[cfg(feature = "test-fixtures")]
-    FailFirstAwaited,
     /// The first asynchronous checkpoint waits, before materializing, until
     /// the database's `.test-release-checkpoint` sibling exists.
     #[cfg(feature = "test-fixtures")]
@@ -3886,7 +3890,6 @@ fn armed_spare_preparation_point() -> Option<SparePreparationPoint> {
         match std::env::var("RIFFDB_TEST_SPARE_PREPARATION_FAILPOINT").as_deref() {
             Ok("hold_first") => Some(SparePreparationPoint::HoldFirst),
             Ok("hold_first_fail_inline") => Some(SparePreparationPoint::HoldFirstFailInline),
-            Ok("fail_first_awaited") => Some(SparePreparationPoint::FailFirstAwaited),
             Ok("hold_first_checkpoint") => Some(SparePreparationPoint::HoldFirstCheckpoint),
             Ok("abort_in_pause") => Some(SparePreparationPoint::AbortInPause),
             Ok("abort_between_chunks") => Some(SparePreparationPoint::AbortBetweenChunks),
@@ -3942,16 +3945,9 @@ fn reach_spare_fill_points(
             let name = name.to_string_lossy();
             name.ends_with(".riffjournal.next") || name.ends_with(".riffjournal.next.prep")
         });
-        let waited = pacing.is_none_or(crate::media::ExtentPreparationPacing::is_awaited);
         if at_spare_name
-            && waited
-            && matches!(
-                armed,
-                Some(
-                    SparePreparationPoint::HoldFirstFailInline
-                        | SparePreparationPoint::FailFirstAwaited
-                )
-            )
+            && pacing.is_none()
+            && armed == Some(SparePreparationPoint::HoldFirstFailInline)
         {
             static FAILED: AtomicBool = AtomicBool::new(false);
             if !FAILED.swap(true, Ordering::AcqRel) {
@@ -3964,16 +3960,54 @@ fn reach_spare_fill_points(
     Ok(())
 }
 
-/// Whether outbox and event-consumer admissions wait for a suffix past the
-/// source bound before draining it (`RIFFDB_TEST_SOURCE_DRAIN_LAG=1`), so a
-/// test drives the on-demand rotations of a source that falls behind its
-/// ordered writers. Read once per process; test-fixtures builds only.
-#[cfg(feature = "test-fixtures")]
-pub(crate) fn source_drain_lags() -> bool {
-    static LAGS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *LAGS.get_or_init(|| {
-        std::env::var("RIFFDB_TEST_SOURCE_DRAIN_LAG").is_ok_and(|value| value == "1")
-    })
+/// Kill points of an in-place checkpoint (ADR-0417 decision 7), armed by
+/// `RIFFDB_TEST_IN_PLACE_ANCHOR_FAILPOINT` as `<point>` or
+/// `<point>:<scheduled|on_demand>`; the first in-place checkpoint of the
+/// process with a matching trigger that reaches the point aborts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum InPlaceAnchorPoint {
+    /// Before the batch's redb commit (`abort_before_commit`).
+    BeforeCommit,
+    /// After the redb commit, before the header write (`abort_before_header`).
+    BeforeHeader,
+    /// After the header write, before its sync (`abort_during_header`).
+    DuringHeader,
+    /// After the header write and its sync (`abort_after_header`).
+    AfterHeader,
+}
+
+/// Reaches one in-place kill point. Without `test-fixtures` it does nothing.
+pub(crate) fn reach_in_place_anchor_point(point: InPlaceAnchorPoint, trigger: InPlaceTrigger) {
+    #[cfg(feature = "test-fixtures")]
+    {
+        static ARMED: std::sync::OnceLock<Option<(InPlaceAnchorPoint, Option<InPlaceTrigger>)>> =
+            std::sync::OnceLock::new();
+        let armed = *ARMED.get_or_init(|| {
+            let value = std::env::var("RIFFDB_TEST_IN_PLACE_ANCHOR_FAILPOINT").ok()?;
+            let (name, armed_trigger) = match value.split_once(':') {
+                Some((name, "scheduled")) => (name.to_owned(), Some(InPlaceTrigger::Scheduled)),
+                Some((name, "on_demand")) => (name.to_owned(), Some(InPlaceTrigger::OnDemand)),
+                Some(_) => return None,
+                None => (value, None),
+            };
+            let point = match name.as_str() {
+                "abort_before_commit" => InPlaceAnchorPoint::BeforeCommit,
+                "abort_before_header" => InPlaceAnchorPoint::BeforeHeader,
+                "abort_during_header" => InPlaceAnchorPoint::DuringHeader,
+                "abort_after_header" => InPlaceAnchorPoint::AfterHeader,
+                _ => return None,
+            };
+            Some((point, armed_trigger))
+        });
+        if let Some((armed_point, armed_trigger)) = armed
+            && armed_point == point
+            && armed_trigger.is_none_or(|armed| armed == trigger)
+        {
+            crate::hooks::abort_without_core_dump();
+        }
+    }
+    #[cfg(not(feature = "test-fixtures"))]
+    let _ = (point, trigger);
 }
 
 /// Holds the process's first asynchronous checkpoint, before it
@@ -4079,6 +4113,11 @@ pub(crate) fn preparing_spare_journal_path(database_path: &Path) -> PathBuf {
 const SEALED_FOOTER_VERSION: u16 = 1;
 const SEALED_FOOTER_HEADER_BYTES: usize = 8 + 2 + 2 + 4 + 8 + 8 + 8 + HASH_BYTES + 8;
 const SEALED_FOOTER_ENTRY_BYTES: usize = 192;
+/// The most frames a sealed footer indexes (ADR-0417 decision 10): every
+/// frame of a Standard extent starts below its rotation threshold, 304 MiB,
+/// at the 4 KiB frame alignment. In-place checkpoints let one extent hold
+/// that many frames, more than one suffix's transition ceiling.
+pub(crate) const MAX_SEALED_FOOTER_ENTRIES: usize = 77_824;
 
 /// One retained frame as a sealed footer records it.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -4512,7 +4551,7 @@ pub(crate) fn read_sealed_index_with_media(
 /// Validate the footer tail before either reader allocates its contents.
 fn bounded_sealed_footer_bytes(length: usize, anchor: usize) -> Result<usize, JournalIoError> {
     let bytes = length.checked_sub(anchor).ok_or(JournalIoError::Corrupt)?;
-    let maximum = SealedExtentFooter::encoded_len(MAX_JOURNAL_SUFFIX_TRANSITIONS)
+    let maximum = SealedExtentFooter::encoded_len(MAX_SEALED_FOOTER_ENTRIES)
         .and_then(|bytes| align_up(bytes, EXTENT_FRAME_ALIGNMENT))
         .ok_or(JournalIoError::Corrupt)?;
     if bytes < SEALED_FOOTER_HEADER_BYTES + HASH_BYTES || bytes > maximum {
@@ -7166,6 +7205,76 @@ pub(crate) fn advance_journal_anchor_with_media(
     .map_err(|_| JournalIoError::Io)
 }
 
+/// Where an in-place checkpoint cut the active extent's published suffix
+/// (ADR-0417 decision 4): the batch's last frame, its generation, and the
+/// frontier and hash the anchored header names.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct InPlaceCut {
+    pub(crate) header: JournalFileHeader,
+    pub(crate) generation: u64,
+    pub(crate) last_frame: FramePlacement,
+    /// What started the checkpoint, for its census and kill points.
+    pub(crate) trigger: InPlaceTrigger,
+}
+
+impl InPlaceCut {
+    /// The physical position just past the batch's last frame.
+    pub(crate) fn end_position(&self) -> Option<usize> {
+        self.last_frame
+            .position
+            .checked_add(self.last_frame.padded_len)
+    }
+}
+
+/// Advances the active extent's anchor to an in-place checkpoint's cut once
+/// its batch is durable in redb (ADR-0417 decision 5). The batch's last frame
+/// is read back and checked against the cut, a mismatch being corruption;
+/// then the anchored header is written to the slot not holding the current
+/// one and synced. Writers keep appending to the data region meanwhile; this
+/// is the only header write while the checkpoint slot is owned (decision 6),
+/// and a torn write leaves the previous slot selected.
+pub(crate) fn advance_journal_anchor_to_cut_with_media(
+    media: &dyn JournalMedia,
+    path: &Path,
+    cut: &InPlaceCut,
+) -> Result<(), JournalIoError> {
+    let end = cut.end_position().ok_or(JournalIoError::Corrupt)?;
+    let database_id = cut.header.database_id();
+    let frame = read_retained_frame_from_with_media(
+        media,
+        &[path.to_path_buf()],
+        database_id,
+        cut.last_frame,
+        cut.generation,
+    )?;
+    if frame.database_id() != database_id
+        || frame.covered_sequence() != cut.header.checkpoint_sequence()
+        || frame.covered_administration_sequence()
+            != cut.header.checkpoint_administration_sequence()
+        || cut.last_frame.frame_hash != cut.header.checkpoint_frame_hash()
+    {
+        return Err(JournalIoError::Corrupt);
+    }
+    let mut file = media
+        .open_read_write(path)
+        .map_err(|_| JournalIoError::Io)?;
+    let current = read_selected_extent_header(&mut file, false)?;
+    if current.generation != cut.generation || current.logical.database_id() != database_id {
+        return Err(JournalIoError::Corrupt);
+    }
+    if current.logical == cut.header && current.anchor_position == end {
+        return Ok(());
+    }
+    let anchored = current.anchored(cut.header.clone(), end)?;
+    file.write_all_at(
+        &anchored.encode(),
+        usize::from(anchored.slot) * EXTENT_HEADER_SLOT_BYTES,
+    )
+    .map_err(|_| JournalIoError::Io)?;
+    reach_in_place_anchor_point(InPlaceAnchorPoint::DuringHeader, cut.trigger);
+    file.sync_data().map_err(|_| JournalIoError::Io)
+}
+
 pub(crate) fn reset_journal(path: &Path, header: &JournalFileHeader) -> Result<(), JournalIoError> {
     reset_journal_with_media(&RealJournalMedia, path, header)
 }
@@ -8806,6 +8915,57 @@ mod tests {
             .anchored(logical, EXTENT_DATA_OFFSET + 3 * EXTENT_FRAME_ALIGNMENT)
             .expect("anchored header")
             .encode()
+    }
+
+    // req: STO-032, REC-001
+    #[test]
+    fn a_sealed_footer_at_the_maximum_entry_count_fits_its_compiled_bounds() {
+        // Every frame of a full Standard extent starts below the rotation
+        // threshold, one per 4 KiB alignment unit at most.
+        let standard = (PRODUCTION_EXTENT_DATA_BYTES - MAX_JOURNAL_FRAME_BYTES)
+            .div_ceil(EXTENT_FRAME_ALIGNMENT);
+        assert!(standard <= MAX_SEALED_FOOTER_ENTRIES);
+        let compact = JournalExtentProfile::Compact
+            .rotation_threshold_bytes()
+            .unwrap();
+        assert!(compact.div_ceil(EXTENT_FRAME_ALIGNMENT) <= MAX_SEALED_FOOTER_ENTRIES);
+        // The largest footer passes the reader's preflight bound, and an
+        // aligned footer one entry larger does not.
+        let largest = align_up(
+            SealedExtentFooter::encoded_len(MAX_SEALED_FOOTER_ENTRIES).unwrap(),
+            EXTENT_FRAME_ALIGNMENT,
+        )
+        .unwrap();
+        let anchor = EXTENT_FRAME_ALIGNMENT * MAX_SEALED_FOOTER_ENTRIES;
+        assert_eq!(
+            bounded_sealed_footer_bytes(anchor + largest, anchor).unwrap(),
+            largest
+        );
+        let beyond = largest + 1;
+        assert!(bounded_sealed_footer_bytes(anchor + beyond, anchor).is_err());
+        let first = recovery_frame(database_id(40));
+        let footer = SealedExtentFooter {
+            generation: 7,
+            origin: (None, None, [0; HASH_BYTES]),
+            entries: vec![
+                SealedFrameEntry::from_frame(
+                    &first,
+                    FramePlacement {
+                        position: EXTENT_DATA_OFFSET,
+                        padded_len: EXTENT_FRAME_ALIGNMENT,
+                        frame_hash: [0x31; HASH_BYTES],
+                    },
+                );
+                MAX_SEALED_FOOTER_ENTRIES
+            ],
+        };
+        let encoded = footer.encode().unwrap();
+        assert_eq!(encoded.len(), largest);
+        // The seal walk holds its index and the encoding at once: under
+        // 32 MiB for the largest footer.
+        let seal_memory =
+            MAX_SEALED_FOOTER_ENTRIES * std::mem::size_of::<SealedFrameEntry>() + encoded.len();
+        assert!(seal_memory < 32 * 1024 * 1024, "{seal_memory}");
     }
 
     // req: REC-005

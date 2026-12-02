@@ -56,7 +56,7 @@ fn async_checkpoint_native_refusal_keeps_completed_io_and_descriptor_for_retry()
         let lease = ports.shared.mutation_gate.acquire().unwrap();
         ports
             .shared
-            .start_async_checkpoint_for_direct_write()
+            .start_forced_rotation_for_test()
             .unwrap();
         drop(lease);
     }

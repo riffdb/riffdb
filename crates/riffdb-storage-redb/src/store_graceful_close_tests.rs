@@ -127,13 +127,13 @@ fn graceful_close_does_not_prepare_a_spare_it_immediately_deletes() {
     );
 }
 
-/// Raises the open writer's physical suffix to a quarter of the profile's
-/// physical checkpoint start and admits, as a frame admission would.
+/// Raises the open writer's physical bytes to a quarter of the profile's
+/// rotation threshold and admits, as a frame admission would.
 fn cross_spare_preparation_threshold(ports: &RedbOperationalPorts) {
     let quarter = ports
         .shared
         .extent_profile
-        .checkpoint_start_physical_bytes()
+        .rotation_threshold_bytes()
         .unwrap()
         / 4;
     ports
@@ -156,7 +156,7 @@ fn ordinary_journal_runtime_still_prepares_its_spare_before_close() {
     *ports.shared.durable_read_frontier.write().unwrap() = Some(root);
     drop(ports.shared.journal_runtime().unwrap());
     ports.shared.join_journal_sealer();
-    // An empty active extent is below a quarter of checkpoint progress, so
+    // An empty active extent is below a quarter of its fullness, so
     // opening the writer prepares nothing (ADR-0317 Amendment 1 item 2).
     assert_eq!(media.creates.load(Ordering::Relaxed), 0);
     assert!(!crate::journal::spare_journal_path(&ports.shared.path).exists());
@@ -407,9 +407,9 @@ fn compact_extent_profile_defers_spare_until_utilization_threshold_or_checkpoint
         "no background spare preparation should occur for a small initial suffix"
     );
 
-    // 2. Trigger an early checkpoint rotation before .riffjournal.spare exists (via a source
-    // checkpoint request + ordinary writer); verify rotation succeeds by creating an 8 MiB
-    // active successor on demand and sealing generation 1.
+    // 2. An on-demand checkpoint (a source checkpoint request + ordinary
+    // writer) materializes in place: generation 1 stays active and nothing
+    // is sealed or prepared (ADR-0417 decision 1).
     ports
         .shared
         .mutation_gate
@@ -423,8 +423,36 @@ fn compact_extent_profile_defers_spare_until_utilization_threshold_or_checkpoint
         drop(writer);
     }
     ports.shared.join_journal_sealer();
-
     let active_path = crate::journal::journal_path(&path);
+    assert_eq!(
+        crate::journal::extent_generation_with_media(&RealJournalMedia, &active_path).unwrap(),
+        Some(1),
+        "an on-demand checkpoint must not rotate the active extent"
+    );
+    assert!(!crate::journal::sealed_journal_path(&path, 1).exists());
+    assert!(!spare_path.exists());
+
+    // A full extent then rotates before .riffjournal.spare exists: the
+    // rotation creates the 8 MiB successor on its own path and seals
+    // generation 1.
+    {
+        let threshold = ports
+            .shared
+            .extent_profile
+            .rotation_threshold_bytes()
+            .unwrap();
+        let mut runtime = ports.shared.journal_runtime.lock().unwrap();
+        runtime.as_mut().unwrap().suffix_physical_bytes = threshold;
+    }
+    let ordinary = ports.begin_deferred_service_audit_write().unwrap();
+    ordinary.abort().unwrap();
+    {
+        let writer = ports.shared.mutation_gate.acquire().unwrap();
+        ports.shared.poll_async_checkpoint_locked(true).unwrap();
+        drop(writer);
+    }
+    ports.shared.join_journal_sealer();
+
     assert_eq!(
         crate::journal::extent_generation_with_media(&RealJournalMedia, &active_path).unwrap(),
         Some(2),
@@ -439,9 +467,12 @@ fn compact_extent_profile_defers_spare_until_utilization_threshold_or_checkpoint
         "post-checkpoint sealer in compact profile must also defer spare when new suffix is empty"
     );
 
-    // 3. Just below the compact 1 MiB physical threshold (a quarter of the 4 MiB physical
-    // checkpoint start, ADR-0317 Amendment 1 item 2) and below 8,192 transitions, an admission
-    // prepares nothing.
+    // The rotation's own unpaced fill created the successor.
+    let rotated_creates = media.creates.load(Ordering::Relaxed);
+
+    // 3. Just below the compact 1 MiB physical threshold (a quarter of the 4 MiB rotation
+    // threshold, ADR-0317 Amendment 1 item 2 as amended by ADR-0417), an admission prepares
+    // nothing, whatever its transition count.
     assert_eq!(crate::COMPACT_LAZY_SPARE_THRESHOLD_BYTES, 1024 * 1024);
     {
         let mut runtime = ports.shared.journal_runtime.lock().unwrap();
@@ -453,9 +484,9 @@ fn compact_extent_profile_defers_spare_until_utilization_threshold_or_checkpoint
     ports.shared.join_journal_sealer();
     assert!(
         !spare_path.exists(),
-        "below a quarter of checkpoint progress no spare may be prepared"
+        "below a quarter of extent fullness no spare may be prepared"
     );
-    assert_eq!(media.creates.load(Ordering::Relaxed), 0);
+    assert_eq!(media.creates.load(Ordering::Relaxed), rotated_creates);
 
     // 4. Cross the 1 MiB compact utilization threshold and verify background spare preparation
     // allocates an 8 MiB .riffjournal.spare off the writer path.
@@ -477,5 +508,5 @@ fn compact_extent_profile_defers_spare_until_utilization_threshold_or_checkpoint
         .unwrap(),
         "prepared spare in compact profile must be 8 MiB + 8 KiB header"
     );
-    assert_eq!(media.creates.load(Ordering::Relaxed), 1);
+    assert_eq!(media.creates.load(Ordering::Relaxed), rotated_creates + 1);
 }

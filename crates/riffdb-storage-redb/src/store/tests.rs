@@ -674,6 +674,7 @@ fn install_completed_async_checkpoint(shared: &Arc<SharedRedb>) {
         ),
         completion: None,
         result: Some(Ok(())),
+        rotates: true,
     });
 }
 

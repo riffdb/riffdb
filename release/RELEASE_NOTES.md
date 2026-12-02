@@ -164,18 +164,29 @@ maintenance, replicated availability, and crash recovery backed by the passing
 The changes in this section are in the source tree after the `v0.2.5` tag and
 are not part of the `v0.2.5` artifacts.
 
-- **Journal spare extents are prepared lazily and paced (`ADR-0317`
-  Amendment 1, `WP-1010`).** A `standard` database zero-filled a `320 MiB`
-  spare journal extent on every open, restart, and hibernation wake, and
-  after every checkpoint, whether or not it then wrote. On one consumer NVMe
-  disk this made the first contract deploy on a fresh database about 800 ms
-  slower. Both extent profiles now start the spare only once the active
-  extent is a quarter of the way to its checkpoint rotation, and pace its
-  synced 2 MiB chunks so it is ready by seven eighths. Bootstrap and a first
-  deploy fill no spare. A rotation that finds no spare completes one first,
-  as before, and counts it in the new `riffdb-journal-spare-census-v1`
-  shutdown diagnostic (`rotation_waits`). `compact` starts at `1 MiB` written
-  instead of `2 MiB`. No configuration, stored byte, or recovery rule changes.
+- **Checkpoints advance the journal in place, and it rotates only when full
+  (`ADR-0417`, `ADR-0317` Amendments 1 and 2 as amended, `WP-1010`).** Every
+  checkpoint used to move the journal to a fresh extent, and a `standard`
+  database zero-filled a `320 MiB` spare for each one, on every open, restart
+  and hibernation wake too. Under outbox or event-consumer delivery beside
+  ordered writes, that meant a rotation and a fill about every 256 ordered
+  transitions, and delivery stopped keeping up. Every checkpoint, scheduled or
+  on demand, now writes its frames into the database and then advances the
+  active extent's anchor in place; the journal rotates only when the active
+  extent is full (about `304 MiB` of frames standard, `4 MiB` compact) or must
+  be re-anchored. The spare is started only once the active extent is a
+  quarter full and paced in synced 2 MiB chunks to be ready at seven eighths,
+  so bootstrap and a first deploy fill no spare (`compact` starts at `1 MiB`).
+  A rotation that finds no spare completes one first and counts it in the
+  `riffdb-journal-spare-census-v1` shutdown diagnostic (`rotation_waits`),
+  beside rotations and in-place checkpoints by trigger; if that fill fails,
+  the one admission is refused with a retryable `StorageUnavailable` or
+  `LimitExceeded` and the store keeps serving. Retention granularity changes:
+  physical reclamation retires whole sealed extents, which now hold up to
+  about `304 MiB` of frames instead of at most `128 MiB`, so pruned history in
+  the newest sealed extent can stay allocated longer, and an extent that never
+  fills is never retired. Backups hold fewer, larger sealed extent files. No
+  configuration, stored byte or recovery rule changes.
 
 - **One `riffdb-driverd` serves two versions of a role with read replicas.**
   A driver host with two `[[applications]]` for the same database and role

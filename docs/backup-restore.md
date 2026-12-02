@@ -307,7 +307,13 @@ manifest.riffdb
 Retained journal history adds one regular file per sealed extent, named
 `journal.sealed.<20-digit-generation>.riffextent`. The manifest bounds this
 inventory and authenticates every sealed file in generation order. The five
-fixed files remain required even when there are no sealed extents.
+fixed files remain required even when there are no sealed extents. Checkpoints
+advance the active extent in place and the journal seals an extent only once
+it is full, so a backup holds fewer, larger sealed files (up to about `304 MiB`
+of frames each for the standard profile) and its active extent can carry
+frames already checkpointed into the database. Physical reclamation retires
+whole sealed extents, so pruned history in the newest sealed extent can stay
+allocated until that extent is retired.
 
 `format-fence.riffdb` is the permanent v1 fence marker every backup of this
 release carries beside its v2 marker (CVT-013). Its bytes must equal this
@@ -395,12 +401,13 @@ Extent creation reserves and physically zero-fills its fixed capacity before
 the database becomes ready. Insufficient space therefore fails during startup,
 backup staging, or restore staging—not after a command has been accepted.
 The next journal (spare) extent is not created at open or restore: it is
-zero-filled in the background once the active extent is a quarter of the way
-to its checkpoint rotation, paced to finish before that rotation. Recovery
+zero-filled in the background once the active extent is a quarter full,
+paced to finish before the extent fills and rotates. Recovery
 discards a partial or unused spare, so a restored or reopened database holds
 only its active and sealed extents until it is written again. A rotation that
-finds no spare creates one first; a capacity failure there refuses the
-admission with the typed error before any command is accepted.
+finds no spare creates one first; a failure there refuses that one admission
+with a typed retryable error before any command is accepted, without fencing
+the store.
 
 The journal format is local recovery media. Replication and changelog records
 continue to derive from published durable frontiers and do not copy journal
