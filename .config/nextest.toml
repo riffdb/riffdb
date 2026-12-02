@@ -129,6 +129,22 @@ slow-timeout = { period = "30s", terminate-after = 8, grace-period = "10s" }
 filter = 'binary_id(=riffdb-server::projection_validation_retention) & test(/^standard_/)'
 slow-timeout = { period = "30s", terminate-after = 8, grace-period = "10s" }
 
+[[profile.ci.overrides]]
+# ADR-0417's real-daemon cases. The crash test kills eight in-place
+# checkpoints (two triggers, four points), each followed by two reopens,
+# about 300 s in one process; the retirement case fills two compact extents
+# and then waits for online retention to retire one, about 130 s alone. Keep
+# every kill point, reopen and assertion.
+filter = 'binary_id(=riffdb-server::in_place_checkpoint_crash)'
+slow-timeout = { period = "30s", terminate-after = 20, grace-period = "10s" }
+
+[[profile.ci.overrides]]
+# ADR-0317's lazy-spare daemon cases drive several fullness rotations or a
+# failed in-line fill each, 45 to 70 s alone; a loaded runner needs margin
+# over 120 s. Keep every rotation and assertion.
+filter = 'binary_id(=riffdb-server::lazy_spare_preparation) | binary_id(=riffdb-server::sustained_delivery_in_place)'
+slow-timeout = { period = "30s", terminate-after = 8, grace-period = "10s" }
+
 [[profile.ci.scripts]]
 filter = 'binary_id(=riffdb-testkit-server::full_recovery_matrix) | binary_id(=riffdb-testkit-server::offline_maintenance_matrix) | binary_id(=riffdb-testkit-server::contract_migration_gate_a) | binary_id(=riffdb-testkit-server::remote_ingress) | binary_id(=riffdb-testkit-server::remote_deployment_rotation) | binary_id(=riffdb-testkit-server::public_guarantees) | binary_id(=riffdb-testkit-server::multi_version_coexistence) | binary_id(=riffdb-testkit-server::saga_authority_boundary) | binary_id(=riffdb-testkit-server::zero_downtime_evolution)'
 list-wrapper = "harnessless"

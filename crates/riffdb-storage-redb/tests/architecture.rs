@@ -2696,13 +2696,19 @@ fn journal_runtime_rotation_stays_with_the_shared_store_owner() {
     assert!(runtime.contains("fn maybe_start_async_checkpoint("));
     let compact = without_whitespace(&runtime);
     assert!(compact.contains(
-        "worker_shared.materialize_checkpoint_batch_with_locator(&worker_batch,locator_capability)"
+        "worker_shared.materialize_checkpoint_batch_with_locator(&batch,locator_capability)"
     ));
     assert!(
         compact_function(&runtime, "maybe_start_async_checkpoint")
-            .contains("self.start_async_checkpoint(false)")
+            .contains("self.start_async_checkpoint(false,RotationRule::WhenRequired)")
     );
-    let checkpoint = compact_function(&runtime, "start_async_checkpoint");
+    // ADR-0417: the start retries once after completing a missing spare, so
+    // the single capture and the spawn live in the one attempt it calls.
+    assert!(
+        compact_function(&runtime, "start_async_checkpoint")
+            .contains("self.start_async_checkpoint_once(")
+    );
+    let checkpoint = compact_function(&runtime, "start_async_checkpoint_once");
     assert_eq!(
         checkpoint
             .matches("LocatorCapability::try_complete_from_source(")
@@ -2710,12 +2716,19 @@ fn journal_runtime_rotation_stays_with_the_shared_store_owner() {
         1
     );
     assert!(checkpoint.contains("covered_view.locator_capability().require_complete()?.clone()"));
+    // The one capture precedes both ways the attempt starts its worker: in
+    // place, or by rotation; only the worker spawn starts the thread.
+    let capture = checkpoint
+        .find("LocatorCapability::try_complete_from_source(")
+        .unwrap();
+    assert!(capture < checkpoint.find("self.start_in_place_checkpoint(").unwrap());
+    assert!(capture < checkpoint.find("self.spawn_checkpoint_worker(").unwrap());
+    assert!(!checkpoint.contains(".spawn(move||"));
     assert!(
-        checkpoint
-            .find("LocatorCapability::try_complete_from_source(")
-            .unwrap()
-            < checkpoint.find(".spawn(move||").unwrap()
+        compact_function(&runtime, "start_in_place_checkpoint")
+            .contains("self.spawn_checkpoint_worker(")
     );
+    assert!(compact_function(&runtime, "spawn_checkpoint_worker").contains(".spawn(move||"));
     assert!(!runtime.contains("database.begin_write("));
     assert!(!runtime.contains("transaction.commit("));
     assert!(!runtime.contains("JournalFrame::decode"));

@@ -12,11 +12,11 @@
 //! before renaming, so no production sequence hits this), and handles from
 //! before a crash recovery fail closed exactly like backend handles.
 
+use core::time::Duration;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
 use riffdb_storage_redb::{
     ExtentPreparationPacing, JournalMedia, JournalMediaDirectory, JournalMediaFile, MediaFile,
