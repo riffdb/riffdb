@@ -6,17 +6,18 @@ tier: guarantee
 date: 2026-12-02
 accepted: null
 acceptance: null
-requires: [ADR-0263, ADR-0271, ADR-0284, ADR-0354, ADR-0399, ADR-0416]
+requires: [ADR-0263, ADR-0271, ADR-0284, ADR-0354, ADR-0399, ADR-0416, ADR-0417]
 amends:
   - ADR-0263 Amendment 1, which lists consumer and outbox transitions among the direct lanes; under Standard they become journaled history (decision 1).
   - ADR-0271 decision 5's drain bound, which no longer applies to outbox or event-consumer transitions because they drain nothing (decision 9).
+  - ADR-0417 decision 2, by removing the outbox and consumer on-demand checkpoint trigger, decision 9's liveness bound for those transitions, and its outbox-based test and perf gate, which WP-1012's replace (decision 9).
   - ADR-0399 decision 5's identity, which advances to writer 5 and minimum reader 5 (decision 10).
 supersedes: []
 requirements: [EFF-002, CON-002, CON-003, CON-004, CON-006, REC-001, REC-002, REP-002]
 packages: [WP-1012]
 obligations:
   - id: delivery-beside-ordered-writes-never-drains
-    description: Outbox delivery and consumer acknowledgement keep up beside ordered writes at the C3D 32-client rate through a real daemon under production durability, and no transition drains the journal, waits for a checkpoint or commits directly.
+    description: Outbox delivery and consumer acknowledgement keep up beside ordered writes at the C3D 32-client rate through a real daemon under production durability, with commit-to-sink delivery lag p99 at most 1 s and maximum at most 2 s, and no transition drains the journal, waits for a checkpoint or commits directly.
     package: WP-1012
     proof: sustained_delivery_beside_ordered_writes_never_drains
   - id: crash-at-each-step-applies-exactly-once
@@ -47,10 +48,12 @@ direct receipts, so before each such commit every acknowledged frame ahead of it
 materialized, and ADR-0271 decision 5 bounds that drain to 256 transitions or 1 MiB. Two
 consumer reads (`replay_protected_events`, `validate_protected_event_consumer_lease`) open
 and abort a write transaction only as a safe point, and drain the same way. The cost is
-(a) a liveness limit: delivery stalls once ordered writes outpace the drain, which ADR-0417
-(proposed) raises to several thousand per second without removing; and (b) throughput: the
-direct commit's syncs under the lease held ordered writes to 530 to 2,000 per second while an
-outbox admitted every 0 to 20 ms, against 3,800 to 4,500 otherwise (ADR-0417 option 3).
+(a) a liveness limit: delivery stalls once ordered writes outpace the drain. ADR-0417 makes
+every checkpoint materialize in place and rotates only a full extent, which raises the limit
+to about 4,500 to 8,000 ordered transitions per second (its decision 9) without removing it;
+and (b) throughput: the direct commit's syncs under the lease held ordered writes to 530 to
+2,000 per second while an outbox admitted every 0 to 20 ms, against 3,800 to 4,500 otherwise.
+ADR-0417 names journaling these transitions as its complementary record; this is that record.
 
 These transitions are compare-and-swap writes of small authoritative rows. Retention pruning
 (ADR-0263 Amendment 5) and saga transitions (ADR-0354) had the same shape and moved onto the
@@ -137,13 +140,21 @@ change the same way: it is a WAL record like any other row update.
 9. **Drain removal.** `begin_attributed_write` refuses the `OutboxTransition` and
    `EventConsumerTransition` attributions under Standard as an invariant violation. The
    bounded-background branch, its oversized-suffix yield and the outbox stage census's drain
-   stages are deleted; if ADR-0417 is accepted, its outbox and consumer on-demand trigger
-   (decision 2) goes with them. The 256-transition, 1 MiB bound remains only for the drains
-   in decision 8.
+   stages are deleted. ADR-0417 is amended: decision 2 loses the outbox and consumer
+   on-demand trigger, so its remaining on-demand triggers are retention source reclamation
+   and follower checkpoint requests; decision 9's liveness bound no longer applies to these
+   transitions; `sustained_outbox_delivery_never_rotates_the_journal` and its consumer
+   variant, whose drains no longer exist, are deleted, with
+   `journal_rotates_only_when_the_extent_is_full` still covering in-place follower and
+   retention requests; and its perf gate's outbox variant is replaced by this record's. The
+   acceptance commit marks each change in ADR-0417's text. The 256-transition, 1 MiB bound
+   remains only for the drains in decision 8.
 10. **Format.** The new frame version and table tags change the durable format, so under
-    ADR-0399 the binary identity advances to writer 5 and minimum reader 5. Every earlier
-    store, backup and archive is refused with `RDB-FORMAT-0101 unsupported_format`, and an
-    earlier binary refuses a new store (ADR-0401). No conversion is built. Every store this
+    ADR-0399 the binary identity advances to writer 5 and minimum reader 5, distinct from
+    every writer-4 store, including those dev builds made. Format preflight refuses each
+    earlier store, backup and archive before any engine open with `RDB-FORMAT-0101`, reason
+    `unsupported_format`, action `create_new_database`, naming both identities and changing
+    nothing; an earlier binary refuses a new store (ADR-0401). No conversion is built. Every store this
     release opens has the new identity, so no reader-floor activation (ADR-0354 decision 4) is
     needed. Frozen vectors cover both kinds; the refusal fixture is the previous identity's
     marker bytes. The release note states the break.
@@ -170,8 +181,8 @@ change the same way: it is a WAL record like any other row update.
 - A delivered outbox event adds about two frames (claim and success, each grouped up to 16)
   to the journal suffix; suffix, overlay and checkpoint ceilings are unchanged.
 - A format break: earlier stores are refused, and a new database is required.
-- ADR-0417's sustained-delivery test exercises outbox drains, which no longer exist; WP-1012
-  re-points it at retention source reclamation and follower checkpoint requests.
+- ADR-0417's outbox-based test and gate are replaced, so WP-1012 follows WP-1010, which
+  builds ADR-0417 and records the C3D 32-client rate this record's gate uses.
 
 ## Standing design tests
 
@@ -190,12 +201,14 @@ WP-1012 writes each public-boundary test first, runs it RED on its base, and tag
 
 - `sustained_delivery_beside_ordered_writes_never_drains`
   (`tests/outbox/journaled_transitions.rs`): a real daemon under production durability runs
-  ordered writes at the C3D 32-client rate that WP-1011's closure records (or this host's
+  ordered writes at the C3D 32-client rate that WP-1010's closure records (or this host's
   maximum, reported, if lower) for at least 60 s, each command emitting one outbox event to
   the local archive sink, beside a durable event consumer pulling and acknowledging. Every
   event is delivered with no duplicate absent a crash, the consumer checkpoint reaches the
-  head, the backlog empties within 5 s of the load stopping, and the census records no drain,
-  checkpoint wait or direct commit for either attribution.
+  head, and with the sink not slow, each event's lag from its command's commit to the sink's
+  acknowledgement is at most 1 s at p99 and 2 s at most during the load. The backlog empties
+  within 5 s of the load stopping; the census records no drain, checkpoint wait or direct
+  commit for either attribution, and no extent rotates before fullness.
 - `journaled_transition_crash_at_each_step_applies_exactly_once`
   (`tests/storage_recovery/journaled_outbox_crash.rs`): kills after staging, after the lane
   append, after the group sync, after the return, during the checkpoint commit and after it,
@@ -212,6 +225,6 @@ WP-1012 writes each public-boundary test first, runs it RED on its base, and tag
   frame fixture; `an_independent_write_keeps_the_qualification_epoch` for both kinds; and the
   previous identity's marker refused before any engine open.
 - Perf gate, release profile, C3D bench host, perf-surface at 1 and 32 clients against the
-  WP-1011 head: ordered-write throughput and p99 with an outbox delivering continuously, at
+  WP-1010 closing head: ordered-write throughput and p99 with an outbox delivering continuously, at
   admission pauses of 0, 10 and 20 ms, within host spread of the same build with no outbox,
   spread taken from interleaved repeated no-outbox runs; zero outbox or consumer drains.
