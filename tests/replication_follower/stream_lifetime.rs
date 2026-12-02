@@ -866,9 +866,28 @@ async fn run_saga(
 }
 
 /// Each changelog receipt the tail stream served: when it arrived, its
-/// sequence, and whether it is an acknowledgement's hold receipt.
+/// sequence, and whether it is a hold receipt.
 #[cfg(feature = "test-fixtures")]
 type Served = std::sync::Arc<std::sync::Mutex<Vec<(Instant, u64, bool)>>>;
+
+/// The acknowledged position each follower acknowledgement persisted, by
+/// the sequence of its hold receipt, from the daemon's test-only record
+/// (`RIFFDB_TEST_HOLD_ADVANCES`). A hold receipt carries no mutation, since
+/// `ReplicationSourceHolds` is source-only, so its position is read here.
+/// The record must exist and be complete.
+#[cfg(feature = "test-fixtures")]
+fn hold_advances(path: &std::path::Path) -> std::collections::BTreeMap<u64, u64> {
+    let text = std::fs::read_to_string(path).unwrap_or_else(|error| {
+        panic!("the daemon wrote no hold-advance record at {path:?}: {error}")
+    });
+    text.lines()
+        .map(|line| {
+            assert_ne!(line, "truncated", "the hold-advance record was truncated");
+            let (receipt, acknowledged) = line.split_once('\t').expect("receipt\tacknowledged");
+            (receipt.parse().unwrap(), acknowledged.parse().unwrap())
+        })
+        .collect()
+}
 
 /// Tails the primary from `history`'s tail with the replication credential
 /// and records every receipt it serves.
@@ -933,7 +952,8 @@ const CHANGED_QUALIFICATION: [&str; 9] = [
 /// to `path`, and the whole file for the report.
 #[cfg(feature = "test-fixtures")]
 fn changed_qualification_yields(path: &std::path::Path) -> (u64, String) {
-    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let text = std::fs::read_to_string(path)
+        .unwrap_or_else(|error| panic!("no yield counter at {path:?}: {error}"));
     let total = text
         .lines()
         .filter_map(|line| line.split_once('\t'))
@@ -948,26 +968,73 @@ fn changed_qualification_yields(path: &std::path::Path) -> (u64, String) {
 #[cfg(feature = "test-fixtures")]
 fn paced_rests(path: &std::path::Path) -> u64 {
     std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| text.trim().parse().ok())
-        .unwrap_or(0)
+        .unwrap_or_else(|error| panic!("no paced-rest counter at {path:?}: {error}"))
+        .trim()
+        .parse()
+        .unwrap()
 }
 
 /// For each receipt served at or after `from` that is not a hold receipt,
-/// how long it waited for the first acknowledgement hold receipt above it,
-/// or `None` when none was served.
+/// how long it waited for the first later hold receipt whose acknowledgement
+/// persisted a position at or above its sequence, or `None` when none was
+/// served. A hold receipt with no recorded advance (a registration's health
+/// record) acknowledges nothing.
 #[cfg(feature = "test-fixtures")]
-fn acknowledgement_lags(served: &[(Instant, u64, bool)], from: Instant) -> Vec<Option<Duration>> {
+fn acknowledgement_lags(
+    served: &[(Instant, u64, bool)],
+    advances: &std::collections::BTreeMap<u64, u64>,
+    from: Instant,
+) -> Vec<Option<Duration>> {
     served
         .iter()
         .filter(|(arrived, _, hold)| *arrived >= from && !hold)
         .map(|(arrived, sequence, _)| {
             served
                 .iter()
-                .find(|(_, later, hold)| *hold && later > sequence)
+                .find(|(_, later, hold)| {
+                    *hold
+                        && later > sequence
+                        && advances
+                            .get(later)
+                            .is_some_and(|acknowledged| acknowledged >= sequence)
+                })
                 .map(|(recorded, _, _)| recorded.saturating_duration_since(*arrived))
         })
         .collect()
+}
+
+/// A receipt is acknowledged only by a hold receipt whose recorded position
+/// reaches it: the first later hold receipt is not enough when it persisted
+/// an earlier point.
+// req: REP-006
+#[cfg(feature = "test-fixtures")]
+#[test]
+fn an_acknowledgement_counts_only_at_a_hold_position_at_or_above_the_receipt() {
+    let start = Instant::now();
+    let at = |millis| start + Duration::from_millis(millis);
+    // Receipt 10 at 0 ms; hold receipt 11 acknowledges 9 at 100 ms; hold
+    // receipt 12 acknowledges 10 at 900 ms; hold receipt 13 is a health
+    // record with no advance.
+    let served = [
+        (at(0), 10, false),
+        (at(100), 11, true),
+        (at(900), 12, true),
+        (at(950), 13, true),
+        (at(960), 14, false),
+    ];
+    let advances = std::collections::BTreeMap::from([(11, 9), (12, 10)]);
+    // The first-later-hold-receipt rule would have counted receipt 10 at
+    // 100 ms.
+    let first_later = served
+        .iter()
+        .find(|(_, later, hold)| *hold && *later > 10)
+        .map(|(at, _, _)| at.saturating_duration_since(start));
+    assert_eq!(first_later, Some(Duration::from_millis(100)));
+    assert_eq!(
+        acknowledgement_lags(&served, &advances, start),
+        vec![Some(Duration::from_millis(900)), None],
+        "receipt 10 waits for the hold that reaches it; 14 is never acknowledged"
+    );
 }
 
 /// ADR-0416 Amendment 1 at the boundary: saga transitions write only
@@ -1007,12 +1074,14 @@ async fn a_saga_workload_keeps_a_completed_acknowledgement_validation() {
         .history();
     let yields = fixture.root().join("qualification-yields.tsv");
     let rests = fixture.root().join("ack-paced-rests.txt");
+    let advances = fixture.root().join("hold-advances.tsv");
     let mut primary = fixture.start_with_env(
         "primary",
         None,
         &[
             ("RIFFDB_TEST_QUALIFICATION_YIELDS", yields.to_str().unwrap()),
             ("RIFFDB_TEST_ACK_PACED_RESTS", rests.to_str().unwrap()),
+            ("RIFFDB_TEST_HOLD_ADVANCES", advances.to_str().unwrap()),
         ],
     );
     let mut client = fixture.client("primary").await;
@@ -1031,8 +1100,13 @@ async fn a_saga_workload_keeps_a_completed_acknowledgement_validation() {
     loop {
         let caught_up = {
             let served = served.lock().unwrap();
+            let advances = std::fs::read_to_string(&advances)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| line.split_once('\t')?.1.parse::<u64>().ok())
+                .max();
             let last = served.iter().rev().find(|(_, _, hold)| !hold).map(|r| r.1);
-            last.is_some_and(|last| served.iter().any(|(_, s, hold)| *hold && *s > last))
+            last.is_some_and(|last| advances.is_some_and(|acknowledged| acknowledged >= last))
         };
         if caught_up {
             break;
@@ -1045,6 +1119,10 @@ async fn a_saga_workload_keeps_a_completed_acknowledgement_validation() {
         // Polls the tail recorder; the bound above is the synchronization.
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    // The fixture daemon writes both counters at its first acknowledgement,
+    // so an absent file means the evidence is missing, never zero.
+    assert!(yields.is_file(), "the daemon wrote no yield counter");
+    assert!(rests.is_file(), "the daemon wrote no paced-rest counter");
     let (yields_before, _) = changed_qualification_yields(&yields);
     let rests_before = paced_rests(&rests);
 
@@ -1063,8 +1141,8 @@ async fn a_saga_workload_keeps_a_completed_acknowledgement_validation() {
 
     let (yields_after, counted) = changed_qualification_yields(&yields);
     let rests_after = paced_rests(&rests);
-    let lags = acknowledgement_lags(&served.lock().unwrap(), workload);
-    let slowest = lags.iter().copied().max();
+    let lags = acknowledgement_lags(&served.lock().unwrap(), &hold_advances(&advances), workload);
+    let slowest = lags.iter().copied().max().flatten();
     let late = lags
         .iter()
         .filter(|lag| lag.is_none_or(|lag| lag > ACKNOWLEDGED_WITHIN))

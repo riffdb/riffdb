@@ -596,7 +596,7 @@ impl ReplicationSourceControl {
         };
         let write = barrier.begin()?;
         // Exhaustion and complete preflight precede the first mutation.
-        let (receipt, _) = prepare_control_receipt(
+        let (receipt, successor) = prepare_control_receipt(
             write.transaction()?,
             write.history(),
             Source::ReplicationSourceHold,
@@ -613,6 +613,15 @@ impl ReplicationSourceControl {
         crash_edge("hold-receipted");
         write.commit()?;
         crash_edge("hold-committed");
+        #[cfg(feature = "test-fixtures")]
+        if advancing {
+            transaction::hold_evidence::record(
+                successor.tail().sequence().get(),
+                hold.fence().sequence().get(),
+            );
+        }
+        #[cfg(not(feature = "test-fixtures"))]
+        let _ = successor;
         Ok(true)
     }
 

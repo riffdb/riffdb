@@ -149,6 +149,8 @@ impl ReplicationSourceControl {
         &mut self,
         hold: Hold,
     ) -> Result<bool, Refusal> {
+        #[cfg(feature = "test-fixtures")]
+        transaction::qualification_evidence::publish_initial();
         self.verify_follower_acknowledgement_admission()?;
         if self.accounting.has_pin() {
             return Ok(false);

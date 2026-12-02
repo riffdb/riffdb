@@ -492,6 +492,24 @@ type Served = std::sync::Arc<
     std::sync::Mutex<Vec<(Instant, u64, riffdb_storage_api::ChangelogAttributionV3)>>,
 >;
 
+/// The acknowledged position each follower acknowledgement persisted, by
+/// the sequence of its hold receipt, from the daemon's test-only record
+/// (`RIFFDB_TEST_HOLD_ADVANCES`). A hold receipt carries no mutation, since
+/// `ReplicationSourceHolds` is source-only, so its position is read here.
+/// The record must exist and be complete.
+fn hold_advances(path: &std::path::Path) -> std::collections::BTreeMap<u64, u64> {
+    let text = std::fs::read_to_string(path).unwrap_or_else(|error| {
+        panic!("the daemon wrote no hold-advance record at {path:?}: {error}")
+    });
+    text.lines()
+        .map(|line| {
+            assert_ne!(line, "truncated", "the hold-advance record was truncated");
+            let (receipt, acknowledged) = line.split_once('\t').expect("receipt\tacknowledged");
+            (receipt.parse().unwrap(), acknowledged.parse().unwrap())
+        })
+        .collect()
+}
+
 /// Tails the running primary from `history`'s tail with the replication
 /// credential and records every receipt it serves.
 async fn record_tail(
@@ -670,12 +688,14 @@ async fn quorum_releases_every_write_while_the_source_reclaims_history() {
     let history = primary_history(&fixture);
     let yields = fixture.root().join("qualification-yields.tsv");
     let rests = fixture.root().join("ack-paced-rests.txt");
+    let advances = fixture.root().join("hold-advances.tsv");
     let mut primary = fixture.start_with_env(
         "primary",
         None,
         &[
             ("RIFFDB_TEST_QUALIFICATION_YIELDS", yields.to_str().unwrap()),
             ("RIFFDB_TEST_ACK_PACED_RESTS", rests.to_str().unwrap()),
+            ("RIFFDB_TEST_HOLD_ADVANCES", advances.to_str().unwrap()),
         ],
     );
     let (served, reader) = record_tail(&fixture, &replication, history).await;
@@ -683,6 +703,10 @@ async fn quorum_releases_every_write_while_the_source_reclaims_history() {
     // Warm-up: the follower attaches and its first acknowledgements complete
     // the source's initial, paced, validation.
     await_quorum_acknowledged_write(&fixture, &application, deadline).await;
+    // The fixture daemon writes both counters at its first acknowledgement,
+    // so an absent file means the evidence is missing, never zero.
+    assert!(yields.is_file(), "the daemon wrote no yield counter");
+    assert!(rests.is_file(), "the daemon wrote no paced-rest counter");
     let yields_before = changed_qualification_yields(&yields);
     let rests_before = paced_rests(&rests);
 
@@ -744,6 +768,11 @@ async fn quorum_releases_every_write_while_the_source_reclaims_history() {
             )
         })
         .count();
+    // A receipt is acknowledged at the first later hold receipt whose
+    // acknowledgement persisted a position at or above its sequence; a hold
+    // receipt with no recorded advance (a health record) acknowledges
+    // nothing.
+    let advances = hold_advances(&advances);
     let lags: Vec<_> = measured
         .iter()
         .filter(|(_, _, attribution)| *attribution != Attribution::ReplicationSourceHold)
@@ -751,7 +780,11 @@ async fn quorum_releases_every_write_while_the_source_reclaims_history() {
             served
                 .iter()
                 .find(|(_, later, attribution)| {
-                    *attribution == Attribution::ReplicationSourceHold && later > sequence
+                    *attribution == Attribution::ReplicationSourceHold
+                        && later > sequence
+                        && advances
+                            .get(later)
+                            .is_some_and(|acknowledged| acknowledged >= sequence)
                 })
                 .map(|(recorded, _, _)| recorded.saturating_duration_since(*arrived))
         })
@@ -820,7 +853,7 @@ fn changed_qualification_yields(path: &std::path::Path) -> u64 {
         "FinishUnvalidated",
     ];
     std::fs::read_to_string(path)
-        .unwrap_or_default()
+        .unwrap_or_else(|error| panic!("no yield counter at {path:?}: {error}"))
         .lines()
         .filter_map(|line| line.split_once('\t'))
         .filter(|(cause, _)| CHANGED_QUALIFICATION.contains(cause))
@@ -832,7 +865,8 @@ fn changed_qualification_yields(path: &std::path::Path) -> u64 {
 /// `path`.
 fn paced_rests(path: &std::path::Path) -> u64 {
     std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| text.trim().parse().ok())
-        .unwrap_or(0)
+        .unwrap_or_else(|error| panic!("no paced-rest counter at {path:?}: {error}"))
+        .trim()
+        .parse()
+        .unwrap()
 }

@@ -574,13 +574,13 @@ async fn rest_before_submission(
     wait: Duration,
     source: &mut crate::replication_publication::ReplicationPublishedSnapshots,
 ) -> Result<(), Refusal> {
+    #[cfg(feature = "test-fixtures")]
+    count_paced_rest(!wait.is_zero());
     // No wait means the acknowledgement is on the release path, which pacing
     // never delays (ADR-0296 Amendment 1); the fixture holds only paced rests.
     if wait.is_zero() {
         return Ok(());
     }
-    #[cfg(feature = "test-fixtures")]
-    count_paced_rest();
     #[cfg(feature = "test-fixtures")]
     let wait = fixture_rest(wait);
     tokio::select! {
@@ -615,14 +615,26 @@ fn fixture_rest(wait: Duration) -> Duration {
 /// Test-only evidence for `ADR-0416` Amendment 1: with
 /// `RIFFDB_TEST_ACK_PACED_RESTS=<file>`, every paced acknowledgement rest
 /// rewrites that file with the process's total, so a real-daemon test can
-/// tell a foreground acknowledgement from a repeated paced validation.
-/// Absent from default builds.
+/// tell a foreground acknowledgement from a repeated paced validation. The
+/// first acknowledgement writes the file even when it does not rest, with
+/// 0, so a test reads an existing file and cannot pass on a daemon built
+/// without the counter. Absent from default builds.
 #[cfg(feature = "test-fixtures")]
-fn count_paced_rest() {
-    static RESTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let total = RESTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-    if let Some(path) = std::env::var_os("RIFFDB_TEST_ACK_PACED_RESTS") {
-        let _ = std::fs::write(path, format!("{total}\n"));
+fn count_paced_rest(rested: bool) {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    static RESTS: AtomicU64 = AtomicU64::new(0);
+    static PUBLISHED: AtomicBool = AtomicBool::new(false);
+    let total = if rested {
+        RESTS.fetch_add(1, Ordering::Relaxed) + 1
+    } else if PUBLISHED.load(Ordering::Acquire) {
+        return;
+    } else {
+        RESTS.load(Ordering::Relaxed)
+    };
+    if let Some(path) = std::env::var_os("RIFFDB_TEST_ACK_PACED_RESTS")
+        && std::fs::write(path, format!("{total}\n")).is_ok()
+    {
+        PUBLISHED.store(true, Ordering::Release);
     }
 }
 

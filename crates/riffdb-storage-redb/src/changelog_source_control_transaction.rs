@@ -450,6 +450,11 @@ impl Barrier {
         crash_edge("hold-receipted");
         let (_, root, qualification) = write.commit_published(None)?;
         crash_edge("hold-committed");
+        #[cfg(feature = "test-fixtures")]
+        hold_evidence::record(
+            successor.tail().sequence().get(),
+            hold.fence().sequence().get(),
+        );
         Ok(Some(AcknowledgementPublication {
             successor: Some(AcknowledgementSuccessor {
                 predecessor,
@@ -860,6 +865,22 @@ pub(crate) mod qualification_evidence {
             return;
         };
         TOTALS[index].fetch_add(1, Ordering::Relaxed);
+        publish();
+    }
+
+    /// Whether the totals file has been written by this process.
+    static PUBLISHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// Writes the totals once, all zero, at the first acknowledgement
+    /// submission, so a test reads an existing file even when nothing
+    /// yielded and can tell a fixture daemon from one without the counter.
+    pub(crate) fn publish_initial() {
+        if !PUBLISHED.load(Ordering::Acquire) {
+            publish();
+        }
+    }
+
+    fn publish() {
         let Some(path) = std::env::var_os("RIFFDB_TEST_QUALIFICATION_YIELDS") else {
             return;
         };
@@ -871,6 +892,10 @@ pub(crate) mod qualification_evidence {
             "IndependentOnlyWindows\t{}\n",
             INDEPENDENT_ONLY.load(Ordering::Relaxed)
         ));
+        lines.push_str(&format!(
+            "WindowsOverflowed\t{}\n",
+            WINDOWS_OVERFLOWED.load(Ordering::Relaxed)
+        ));
         if let Ok(windows) = WINDOWS.lock() {
             for ((database, label), (yields, receipts)) in windows.iter() {
                 lines.push_str(&format!(
@@ -878,12 +903,20 @@ pub(crate) mod qualification_evidence {
                 ));
             }
         }
-        let _ = std::fs::write(path, lines);
+        if std::fs::write(path, lines).is_ok() {
+            PUBLISHED.store(true, Ordering::Release);
+        }
     }
 
     /// The receipts one yield's window may read: far above the writes one
     /// acknowledgement turn can see, and a bound on the evidence's cost.
     const WINDOW_RECEIPTS: usize = 512;
+    /// The distinct (database, label) entries kept; a label past this bound
+    /// is counted in `WINDOWS_OVERFLOWED` instead, so the evidence never
+    /// grows without bound in a long-lived daemon.
+    const MAX_WINDOW_ENTRIES: usize = 1_024;
+    /// The databases kept by index; any later database shares one index.
+    const MAX_DATABASES: usize = 64;
 
     /// Per database (by order of first yield) and window label: the yields
     /// whose window held it, and its receipts across them.
@@ -891,6 +924,8 @@ pub(crate) mod qualification_evidence {
         std::sync::Mutex::new(std::collections::BTreeMap::new());
     static DATABASES: std::sync::Mutex<Vec<riffdb_types::DatabaseId>> =
         std::sync::Mutex::new(Vec::new());
+    /// Window labels not kept because `WINDOWS` was full.
+    static WINDOWS_OVERFLOWED: AtomicU64 = AtomicU64::new(0);
     /// Yields whose window moved the epoch yet held only `Independent`
     /// writes and continuation's appends (`ADR-0416` Amendment 1).
     static INDEPENDENT_ONLY: AtomicU64 = AtomicU64::new(0);
@@ -1016,6 +1051,9 @@ pub(crate) mod qualification_evidence {
                 .iter()
                 .position(|known| *known == database)
                 .unwrap_or_else(|| {
+                    if known.len() == MAX_DATABASES {
+                        return usize::MAX;
+                    }
                     known.push(database);
                     known.len() - 1
                 })
@@ -1024,9 +1062,72 @@ pub(crate) mod qualification_evidence {
             return;
         };
         for (label, receipts) in labels {
-            let entry = windows.entry((index, label)).or_default();
+            let key = (index, label);
+            if windows.len() >= MAX_WINDOW_ENTRIES && !windows.contains_key(&key) {
+                WINDOWS_OVERFLOWED.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            let entry = windows.entry(key).or_default();
             entry.0 += 1;
             entry.1 += receipts;
+        }
+    }
+
+    // req: REP-006
+    /// The window evidence stays bounded however many labels and databases a
+    /// long-lived daemon charges.
+    #[cfg(test)]
+    #[test]
+    fn the_window_evidence_is_bounded() {
+        for database in 0..(MAX_DATABASES as u64 + 8) {
+            let id = riffdb_types::DatabaseId::from_unix_milliseconds_and_random(
+                1_700_000_000_000 + database,
+                [0x5b; 10],
+            )
+            .unwrap();
+            let labels = (0..64)
+                .map(|label| (format!("epoch moves Some({label})"), 1))
+                .collect();
+            charge(Some(id), labels, false);
+        }
+        assert!(WINDOWS.lock().unwrap().len() <= MAX_WINDOW_ENTRIES);
+        assert!(DATABASES.lock().unwrap().len() <= MAX_DATABASES);
+        assert!(WINDOWS_OVERFLOWED.load(Ordering::Relaxed) > 0);
+    }
+}
+
+/// Test-only evidence for exact acknowledgement checks: with
+/// `RIFFDB_TEST_HOLD_ADVANCES=<file>`, each committed follower
+/// acknowledgement appends one line, the sequence of its hold receipt and the
+/// acknowledged sequence its hold row now records. A hold receipt carries no
+/// mutation (`ReplicationSourceHolds` is source-only), so a real-daemon test
+/// reads the recorded position here. Absent from default builds.
+#[cfg(feature = "test-fixtures")]
+pub(crate) mod hold_evidence {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// Lines appended per process; the last one says the record is
+    /// truncated, so the file stays bounded.
+    const MAX_LINES: u64 = 262_144;
+    static LINES: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) fn record(receipt: u64, acknowledged: u64) {
+        use std::io::Write as _;
+        let Some(path) = std::env::var_os("RIFFDB_TEST_HOLD_ADVANCES") else {
+            return;
+        };
+        let line = LINES.fetch_add(1, Ordering::Relaxed);
+        let text = match line.cmp(&MAX_LINES) {
+            std::cmp::Ordering::Less => format!("{receipt}\t{acknowledged}\n"),
+            std::cmp::Ordering::Equal => "truncated\n".to_owned(),
+            std::cmp::Ordering::Greater => return,
+        };
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = file.write_all(text.as_bytes());
         }
     }
 }
