@@ -103,6 +103,8 @@ struct HostedHttpRoutes {
 struct AdmittedDatabaseRequest {
     deps: HostedHttpDependencies,
     principal: riffdb_auth::AuthenticatedPrincipal,
+    /// The request's one deadline, taken on arrival (`ADR-0380` Amendment 3).
+    deadline: Instant,
 }
 
 #[derive(Clone)]
@@ -305,13 +307,15 @@ impl axum::serve::Listener for DirectTlsHttpListener {
                                     Ok(Ok(tls_stream)) => {
                                         let pre_auth_deadline =
                                             tokio::time::Instant::now() + pre_auth_timeout;
+                                        let auth = crate::connection_auth::ConnectionAuthState::unauthenticated(
+                                            pre_auth_permit,
+                                        );
+                                        auth.record_pre_auth_deadline(pre_auth_deadline);
                                         Some((
                                             PermittedTlsStream {
                                                 inner: tls_stream,
                                                 _permit: permit,
-                                                auth: crate::connection_auth::ConnectionAuthState::unauthenticated(
-                                                    pre_auth_permit,
-                                                ),
+                                                auth,
                                                 idle_timeout,
                                                 read_idle: Box::pin(tokio::time::sleep(idle_timeout)),
                                                 write_idle: Box::pin(tokio::time::sleep(idle_timeout)),
@@ -827,6 +831,15 @@ async fn admit_and_authenticate_database_request(
     request: Request,
     next: Next,
 ) -> Response<Body> {
+    // One deadline per request, from its arrival: a wait for a cutover swap
+    // before authentication spends it, and the service call gets the rest.
+    let Some(deadline) = Instant::now().checked_add(HOSTED_HTTP_CALL_TIMEOUT) else {
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_defect",
+            "internal error",
+        );
+    };
     if !routes.allow_remote_peers && !peer.ip().is_loopback() {
         return json_error(StatusCode::FORBIDDEN, "forbidden", "peer is not permitted");
     }
@@ -847,12 +860,13 @@ async fn admit_and_authenticate_database_request(
         return unauthorized_response();
     };
     let deps = route.deps;
-    wait_for_cutover_before_authentication(&deps).await;
-    let Ok(principal) = deps
+    wait_for_cutover_before_authentication(&deps, deadline, auth.as_deref()).await;
+    let principal = match deps
         .authenticator
         .authenticate(retained.borrow(), &deps.authentication)
-    else {
-        return unauthorized_response();
+    {
+        Ok(principal) => principal,
+        Err(failure) => return authentication_failure_response(failure),
     };
     if let Some(auth) = auth {
         auth.mark_authenticated();
@@ -916,20 +930,46 @@ async fn admit_and_authenticate_database_request(
         parts.extensions.insert(CollectedHttpBody(collected));
     }
 
-    parts
-        .extensions
-        .insert(AdmittedDatabaseRequest { deps, principal });
+    parts.extensions.insert(AdmittedDatabaseRequest {
+        deps,
+        principal,
+        deadline,
+    });
     next.run(Request::from_parts(parts, Body::empty())).await
 }
 
 /// Waits, without holding a thread, while a committed cutover swaps this
 /// database's generation, at most until the request's own deadline
 /// (`ADR-0380` Amendment 3 item 3); authentication itself never waits.
-async fn wait_for_cutover_before_authentication(deps: &HostedHttpDependencies) {
+///
+/// On a connection that has not authenticated yet the wait also ends shortly
+/// before the connection's pre-authentication deadline, so the request is
+/// still answered, retryably if no route is installed by then.
+async fn wait_for_cutover_before_authentication(
+    deps: &HostedHttpDependencies,
+    deadline: Instant,
+    connection: Option<&crate::connection_auth::ConnectionAuthState>,
+) {
     if let Some(route) = deps.cutover_route.as_ref() {
-        route
-            .wait_for_authentication(tokio::time::Instant::now() + HOSTED_HTTP_CALL_TIMEOUT)
-            .await;
+        let request = tokio::time::Instant::from_std(deadline);
+        let until = connection
+            .and_then(crate::connection_auth::ConnectionAuthState::pre_auth_answer_deadline)
+            .map_or(request, |connection| connection.min(request));
+        route.wait_for_authentication(until).await;
+    }
+}
+
+/// A failed authentication's answer: retryable storage unavailability when no
+/// authenticator is installed for now (a cutover swap, `ADR-0380` Amendment 3
+/// item 8), otherwise `401`.
+fn authentication_failure_response(failure: riffdb_auth::AuthenticationFailure) -> Response<Body> {
+    match failure {
+        riffdb_auth::AuthenticationFailure::Unavailable => {
+            map_public_error_response(&PublicError::storage_unavailable())
+        }
+        riffdb_auth::AuthenticationFailure::Unauthenticated
+        | riffdb_auth::AuthenticationFailure::CapabilityRevoked
+        | riffdb_auth::AuthenticationFailure::Internal => unauthorized_response(),
     }
 }
 
@@ -969,6 +1009,13 @@ async fn handle_health(
     uri: Uri,
     mut headers: HeaderMap,
 ) -> Response<Body> {
+    let Some(deadline) = Instant::now().checked_add(HOSTED_HTTP_CALL_TIMEOUT) else {
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_defect",
+            "internal error",
+        );
+    };
     if !headers.contains_key(AUTHORIZATION) {
         return json_response(StatusCode::OK, &serde_json::json!({ "status": "alive" }));
     }
@@ -991,13 +1038,14 @@ async fn handle_health(
         return unauthorized_response();
     };
     let deps = route.deps;
-    wait_for_cutover_before_authentication(&deps).await;
+    wait_for_cutover_before_authentication(&deps, deadline, None).await;
 
-    let Ok(principal) = deps
+    let principal = match deps
         .authenticator
         .authenticate(retained.borrow(), &deps.authentication)
-    else {
-        return unauthorized_response();
+    {
+        Ok(principal) => principal,
+        Err(failure) => return authentication_failure_response(failure),
     };
     if let Some(response) = admit_rest_post_authentication(
         &route.rate_limiter,
@@ -1007,7 +1055,7 @@ async fn handle_health(
         return response;
     }
 
-    let Ok((ctx, _cancel)) = build_request_context(&deps, principal) else {
+    let Ok((ctx, _cancel)) = build_request_context(&deps, principal, deadline) else {
         return json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_defect",
@@ -1055,7 +1103,11 @@ async fn handle_health(
 async fn handle_execute_command(
     Path((_database, command)): Path<(String, String)>,
     headers: HeaderMap,
-    Extension(AdmittedDatabaseRequest { deps, principal }): Extension<AdmittedDatabaseRequest>,
+    Extension(AdmittedDatabaseRequest {
+        deps,
+        principal,
+        deadline,
+    }): Extension<AdmittedDatabaseRequest>,
     Extension(CollectedHttpBody(body)): Extension<CollectedHttpBody>,
 ) -> Response<Body> {
     let header_idempotency = match extract_idempotency_header(&headers) {
@@ -1203,7 +1255,7 @@ async fn handle_execute_command(
         );
     };
 
-    let Ok((ctx, _cancel)) = build_request_context(&deps, principal) else {
+    let Ok((ctx, _cancel)) = build_request_context(&deps, principal, deadline) else {
         return json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_defect",
@@ -1226,7 +1278,11 @@ async fn handle_execute_command(
 
 async fn handle_execute_query(
     Path((_database, module_segment, query_name)): Path<(String, String, String)>,
-    Extension(AdmittedDatabaseRequest { deps, principal }): Extension<AdmittedDatabaseRequest>,
+    Extension(AdmittedDatabaseRequest {
+        deps,
+        principal,
+        deadline,
+    }): Extension<AdmittedDatabaseRequest>,
     Extension(CollectedHttpBody(body)): Extension<CollectedHttpBody>,
 ) -> Response<Body> {
     let payload: serde_json::Value = if body.is_empty() {
@@ -1334,7 +1390,7 @@ async fn handle_execute_query(
         }
     }
 
-    let Ok((ctx, _cancel)) = build_request_context(&deps, principal) else {
+    let Ok((ctx, _cancel)) = build_request_context(&deps, principal, deadline) else {
         return json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_defect",
@@ -1362,7 +1418,11 @@ async fn handle_execute_query(
 async fn handle_resolve_outcome(
     Path((_database, idempotency_key_raw)): Path<(String, String)>,
     uri: Uri,
-    Extension(AdmittedDatabaseRequest { deps, principal }): Extension<AdmittedDatabaseRequest>,
+    Extension(AdmittedDatabaseRequest {
+        deps,
+        principal,
+        deadline,
+    }): Extension<AdmittedDatabaseRequest>,
 ) -> Response<Body> {
     let mut params = parse_query_params(&uri);
     let query = OutcomeQueryParams {
@@ -1379,7 +1439,7 @@ async fn handle_resolve_outcome(
                 "invalid outcome_uri",
             );
         };
-        let Ok((ctx, _cancel)) = build_request_context(&deps, principal) else {
+        let Ok((ctx, _cancel)) = build_request_context(&deps, principal, deadline) else {
             return json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal_defect",
@@ -1421,6 +1481,7 @@ async fn handle_resolve_outcome(
     let candidates = match resolve_outcome_candidates(
         &deps,
         &principal,
+        deadline,
         query.lineage.as_deref(),
         query.command.as_deref(),
     )
@@ -1440,7 +1501,7 @@ async fn handle_resolve_outcome(
 
     let mut last_failure: Option<ServiceFailure> = None;
     for (lineage, command_name) in candidates {
-        let Ok((ctx, _cancel)) = build_request_context(&deps, principal.clone()) else {
+        let Ok((ctx, _cancel)) = build_request_context(&deps, principal.clone(), deadline) else {
             return json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal_defect",
@@ -1482,6 +1543,7 @@ async fn handle_resolve_outcome(
 async fn resolve_outcome_candidates(
     deps: &HostedHttpDependencies,
     principal: &riffdb_auth::AuthenticatedPrincipal,
+    deadline: Instant,
     lineage_filter: Option<&str>,
     command_filter: Option<&str>,
 ) -> Result<Vec<(ContractLineage, SourceName)>, Response<Body>> {
@@ -1527,7 +1589,7 @@ async fn resolve_outcome_candidates(
     if let Some(command_name) = explicit_command.clone()
         && explicit_lineage.is_none()
     {
-        let Ok((ctx, _cancel)) = build_request_context(deps, principal.clone()) else {
+        let Ok((ctx, _cancel)) = build_request_context(deps, principal.clone(), deadline) else {
             return Err(json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal_defect",
@@ -1557,7 +1619,7 @@ async fn resolve_outcome_candidates(
         ) else {
             break;
         };
-        let Ok((ctx, _cancel)) = build_request_context(deps, principal.clone()) else {
+        let Ok((ctx, _cancel)) = build_request_context(deps, principal.clone(), deadline) else {
             return Err(json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal_defect",
@@ -1810,11 +1872,9 @@ fn decode_hex_16(text: &str) -> Option<[u8; 16]> {
 fn build_request_context(
     deps: &HostedHttpDependencies,
     principal: riffdb_auth::AuthenticatedPrincipal,
+    deadline: Instant,
 ) -> Result<(RequestContext, riffdb_service::RequestCancellationHandle), ()> {
     let request_id = deps.request_ids.next_request_id().map_err(|_| ())?;
-    let deadline = Instant::now()
-        .checked_add(HOSTED_HTTP_CALL_TIMEOUT)
-        .ok_or(())?;
     let (control, cancellation) = RequestControl::new(deadline);
     let context =
         RequestContext::from_authenticated_rest_http(request_id, principal, control, None);

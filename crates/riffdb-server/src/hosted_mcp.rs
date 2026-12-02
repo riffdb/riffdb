@@ -120,7 +120,7 @@ impl riffdb_auth::CredentialAuthenticator for SwappableHostedMcpSlot {
             .read()
             .ok()
             .and_then(|guard| guard.clone())
-            .ok_or(riffdb_auth::AuthenticationFailure::Internal)?;
+            .ok_or(riffdb_auth::AuthenticationFailure::Unavailable)?;
         authenticator.authenticate(credential, context)
     }
 }
@@ -441,13 +441,15 @@ impl axum::serve::Listener for DirectTlsMcpListener {
                                     Ok(Ok(tls_stream)) => {
                                         let pre_auth_deadline =
                                             tokio::time::Instant::now() + pre_auth_timeout;
+                                        let auth = crate::connection_auth::ConnectionAuthState::unauthenticated(
+                                            pre_auth_permit,
+                                        );
+                                        auth.record_pre_auth_deadline(pre_auth_deadline);
                                         Some((
                                             PermittedTlsStream {
                                                 inner: tls_stream,
                                                 _permit: permit,
-                                                auth: crate::connection_auth::ConnectionAuthState::unauthenticated(
-                                                    pre_auth_permit,
-                                                ),
+                                                auth,
                                                 idle_timeout,
                                                 read_idle: Box::pin(tokio::time::sleep(idle_timeout)),
                                                 write_idle: Box::pin(tokio::time::sleep(idle_timeout)),
@@ -842,8 +844,14 @@ impl fmt::Debug for HostedMcp {
 async fn proxy(
     State(routes): State<HostedMcpRoutes>,
     ConnectInfo(McpPeerAddr { peer, auth }): ConnectInfo<McpPeerAddr>,
-    request: Request<Body>,
+    mut request: Request<Body>,
 ) -> Response<Body> {
+    // One deadline per request, from its arrival: the wait below spends it,
+    // and every service call the MCP request makes gets the rest.
+    let arrival_deadline = std::time::Instant::now() + HOSTED_MCP_CALL_TIMEOUT;
+    request
+        .extensions_mut()
+        .insert(riffdb_api_mcp::HostedRequestDeadline::new(arrival_deadline));
     let mut values = request.headers().get_all(DATABASE_METADATA_KEY).iter();
     let selected = values.next();
     if values.next().is_some() {
@@ -873,10 +881,18 @@ async fn proxy(
     // While a committed cutover swaps this database's generation the request
     // waits here, without holding a thread, at most until its own deadline;
     // authentication inside the MCP service never waits (`ADR-0380`
-    // Amendment 3 item 3).
+    // Amendment 3 item 3). On a connection not yet authenticated it also
+    // stops shortly before the connection's pre-authentication deadline, so
+    // the request is answered, retryably if no route is installed by then.
     if let Some(route) = cutover_route {
         route
-            .wait_for_authentication(Instant::now() + HOSTED_MCP_CALL_TIMEOUT)
+            .wait_for_authentication(
+                auth.as_deref()
+                    .and_then(crate::connection_auth::ConnectionAuthState::pre_auth_answer_deadline)
+                    .map_or(Instant::from_std(arrival_deadline), |connection| {
+                        connection.min(Instant::from_std(arrival_deadline))
+                    }),
+            )
             .await;
     }
     let Ok(mut connection) = registration.service_for_peer(peer) else {

@@ -759,3 +759,179 @@ async fn opening_streams_while_cutover_route_is_cleared_for_swap_parks_instead_o
     shutdown_sender.send(()).expect("server running");
     server.await.expect("server task").expect("clean shutdown");
 }
+
+/// A loopback event server over `route`, with its address and shutdown.
+async fn serve_events(
+    route: Arc<SwappableEventRoute>,
+) -> (
+    EventServiceClient<tonic::transport::Channel>,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
+) {
+    let application = GrpcApplication::new(
+        route as Arc<dyn GrpcLifecycleRoute>,
+        GrpcRequestLimits::new(Duration::from_secs(30)).unwrap(),
+    );
+    let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = incoming.local_addr().unwrap();
+    let (shutdown_sender, shutdown_receiver) = oneshot::channel();
+    let server = tokio::spawn(
+        Server::builder()
+            .add_service(application.event_server())
+            .serve_with_incoming_shutdown(incoming, async move {
+                let _ = shutdown_receiver.await;
+            }),
+    );
+    let channel = Endpoint::from_shared(format!("http://{address}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    (EventServiceClient::new(channel), shutdown_sender, server)
+}
+
+fn consume_request(id: u8, deadline: Duration) -> Request<v1::ConsumeEventStreamRequest> {
+    let mut request = Request::new(v1::ConsumeEventStreamRequest {
+        request_id: request_id(id).into_bytes().to_vec(),
+        selection: Some(v1::EventConsumerSelection {
+            reactive_module_hash: vec![0x77; 32],
+            operation_name: "OrdersStream".to_owned(),
+            parameters: Vec::new(),
+            consumer_name: "deadline_worker".to_owned(),
+        }),
+        batch_limit: 4,
+        in_flight_limit: 4,
+        lease_seconds: 30,
+        maximum_wait_nanos: 50_000_000,
+        progress_cursor: Vec::new(),
+    });
+    request.set_timeout(deadline);
+    authorize(&mut request);
+    request
+}
+
+fn deadline_security(seed: u8) -> CheckedGrpcSecurityContext {
+    let database_id =
+        DatabaseId::from_unix_milliseconds_and_random(u64::from(seed), [seed; 10]).unwrap();
+    let environment = Environment::new("grpc-cutover-deadline").unwrap();
+    let audience = Audience::new("grpc-loopback").unwrap();
+    CheckedGrpcSecurityContext::new(
+        Arc::new(CountingAcceptingAuthenticator {
+            principal: authenticated_principal(database_id, environment.clone(), audience.clone()),
+            calls: AtomicUsize::new(0),
+        }),
+        AuthenticationContext::new(database_id, environment, audience),
+        Arc::new(
+            CapabilityDigestKeyProvider::parse_document(CAPABILITY_KEYS).expect("capability keys"),
+        ),
+    )
+}
+
+// A unary request parked behind a cutover gate keeps the deadline it arrived
+// with (`ADR-0380` Amendment 3 item 3): released one second into its two,
+// it reaches the service with about one second left, not a fresh two from
+// its `grpc-timeout`, so a request released near its deadline gets the
+// deadline outcome rather than the transport's cancellation.
+// req: MIG-022
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_unary_request_released_from_a_park_keeps_its_arrival_deadline() {
+    const PARKED_FOR: Duration = Duration::from_secs(1);
+    let gate = DeterministicCutoverGate::new();
+    let mut service = ProjectionService::new();
+    service.event_stream_handler = Some(Arc::new(|| {
+        Box::pin(async {
+            Ok(riffdb_service::ConsumeEventStreamResult::empty_wait_timed_out_for_test(1))
+        })
+    }));
+    let service = Arc::new(service);
+    gate.begin_hold();
+    let route = SwappableEventRoute::new(
+        Arc::clone(&service) as Arc<dyn ApplicationService>,
+        deadline_security(0x71),
+        Arc::clone(&gate),
+    );
+    let (mut client, shutdown, server) = serve_events(route).await;
+    let parked = gate.parked_notify.notified();
+    let call = tokio::spawn(async move {
+        client
+            .consume_event_stream(consume_request(0x71, Duration::from_secs(2)))
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), parked)
+        .await
+        .expect("the request parks on the cutover gate");
+    // The time the request spends parked, measured, not a synchronization.
+    tokio::time::sleep(PARKED_FOR).await;
+    gate.release_hold();
+    let response = call.await.expect("call task");
+    assert!(
+        response.is_ok(),
+        "released with time left, the request is served: {response:?}"
+    );
+    let remaining = service.remaining_deadlines();
+    assert_eq!(remaining.len(), 1, "{remaining:?}");
+    assert!(
+        remaining[0] < Duration::from_millis(1_100),
+        "the service got what was left of the arrival deadline, not a fresh one: {remaining:?}"
+    );
+    shutdown.send(()).expect("server running");
+    server.await.expect("server task").expect("clean shutdown");
+}
+
+// A stream pull parked behind a cutover gate never waits past the stream's
+// own deadline, taken on its arrival (`ADR-0380` Amendment 3 item 3): with
+// one second to live and its first pull taking 300 ms, the second pull,
+// parked behind a hold that never releases, ends with the deadline outcome
+// at the stream's deadline, not a fresh second after it began.
+// req: MIG-022
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_parked_stream_pull_ends_at_the_streams_own_deadline() {
+    /// The first pull's work, measured, not a synchronization.
+    const FIRST_PULL: Duration = Duration::from_millis(300);
+    let gate = DeterministicCutoverGate::new();
+    let mut service = ProjectionService::new();
+    let hold = Arc::clone(&gate);
+    service.event_stream_handler = Some(Arc::new(move || {
+        let hold = Arc::clone(&hold);
+        Box::pin(async move {
+            tokio::time::sleep(FIRST_PULL).await;
+            // The next pull finds the gate holding.
+            hold.begin_hold();
+            Ok(riffdb_service::ConsumeEventStreamResult::empty_wait_timed_out_for_test(1))
+        })
+    }));
+    let route = SwappableEventRoute::new(
+        Arc::new(service) as Arc<dyn ApplicationService>,
+        deadline_security(0x72),
+        Arc::clone(&gate),
+    );
+    let (mut client, shutdown, server) = serve_events(route).await;
+    let started = Instant::now();
+    let mut stream = client
+        .stream_event_consumer(consume_request(0x72, Duration::from_secs(1)))
+        .await
+        .expect("open the stream")
+        .into_inner();
+    let first = stream
+        .message()
+        .await
+        .expect("pull #1")
+        .expect("pull #1 item");
+    assert!(first.wait_timed_out);
+    let second = stream.message().await;
+    let took = started.elapsed();
+    match second {
+        Err(status) => assert_eq!(
+            status.code(),
+            tonic::Code::DeadlineExceeded,
+            "the parked pull gets the deadline outcome: {status:?}"
+        ),
+        Ok(other) => panic!("the parked pull was answered: {other:?}"),
+    }
+    assert!(
+        took < Duration::from_millis(1_150),
+        "the parked pull ended at the stream's own deadline, not a fresh one: {took:?}"
+    );
+    shutdown.send(()).expect("server running");
+    server.await.expect("server task").expect("clean shutdown");
+}

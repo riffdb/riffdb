@@ -132,6 +132,10 @@ fn authentication_failure(failure: AuthenticationFailure) -> Status {
             )
         }
         AuthenticationFailure::Internal => Status::internal(EMERGENCY_INTERNAL_MESSAGE),
+        // Retryable: no authenticator is installed for now (a cutover swap).
+        AuthenticationFailure::Unavailable => crate::error::status_from_public_error(
+            &riffdb_errors::PublicError::storage_unavailable(),
+        ),
     }
 }
 

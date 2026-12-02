@@ -595,8 +595,14 @@ impl CutoverHoldRoute {
     /// permit is returned before the caller authenticates, so no request
     /// holds the swap's drain. Authentication itself never waits
     /// ([`CredentialAuthenticator::authenticate`] on this route reads the
-    /// installed routes and refuses retryably when none is), so no thread is
-    /// held across a swap.
+    /// installed routes), so no thread is held across a swap.
+    ///
+    /// However the wait ends (released, its deadline passed, the gate's
+    /// waiter cap full, or the hold failed), the caller then authenticates:
+    /// when no route is installed by then, that answers
+    /// [`AuthenticationFailure::Unavailable`], which every transport answers
+    /// as retryable storage unavailability (`ADR-0380` Amendment 3 item 8),
+    /// never as a refused credential.
     pub(crate) async fn wait_for_authentication(&self, deadline: tokio::time::Instant) {
         match self.gate.try_acquire(CutoverHoldClassV1::Read) {
             CutoverPermitAttempt::Immediate(guard) => drop(guard),
@@ -619,7 +625,7 @@ impl CredentialAuthenticator for CutoverHoldRoute {
         // Never waits: a hosted transport waits asynchronously first
         // (`Self::wait_for_authentication`).
         let Some(active) = self.current_active() else {
-            return Err(AuthenticationFailure::Internal);
+            return Err(AuthenticationFailure::Unavailable);
         };
         active
             .hosted_authenticator

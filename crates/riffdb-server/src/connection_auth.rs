@@ -176,7 +176,15 @@ impl Drop for PreAuthPermit {
 pub(crate) struct ConnectionAuthState {
     authenticated: AtomicBool,
     pre_auth_permit: Mutex<Option<PreAuthPermit>>,
+    /// When the connection's stream stops admitting I/O unless it has
+    /// authenticated by then; set once the stream is wrapped.
+    pre_auth_deadline: Mutex<Option<tokio::time::Instant>>,
 }
+
+/// How long before a connection's pre-authentication deadline a request
+/// waiting to authenticate stops waiting, so its retryable answer is written
+/// before the stream refuses I/O (`ADR-0380` Amendment 3 item 8).
+pub(crate) const PRE_AUTH_ANSWER_MARGIN: Duration = Duration::from_millis(250);
 
 impl ConnectionAuthState {
     /// Creates an unauthenticated connection state holding its pre-auth permit.
@@ -184,7 +192,36 @@ impl ConnectionAuthState {
         Arc::new(Self {
             authenticated: AtomicBool::new(false),
             pre_auth_permit: Mutex::new(Some(pre_auth_permit)),
+            pre_auth_deadline: Mutex::new(None),
         })
+    }
+
+    /// Records when the connection's stream stops admitting I/O unless it
+    /// has authenticated.
+    pub(crate) fn record_pre_auth_deadline(&self, deadline: tokio::time::Instant) {
+        if let Ok(mut recorded) = self.pre_auth_deadline.lock() {
+            *recorded = Some(deadline);
+        }
+    }
+
+    /// The latest instant a request on this still unauthenticated connection
+    /// may wait before authenticating and still be answered: the stream's
+    /// pre-authentication deadline less [`PRE_AUTH_ANSWER_MARGIN`]. `None`
+    /// once the connection has authenticated, or before its stream is
+    /// wrapped.
+    pub(crate) fn pre_auth_answer_deadline(&self) -> Option<tokio::time::Instant> {
+        if self.is_authenticated() {
+            return None;
+        }
+        self.pre_auth_deadline
+            .lock()
+            .ok()
+            .and_then(|deadline| *deadline)
+            .map(|deadline| {
+                deadline
+                    .checked_sub(PRE_AUTH_ANSWER_MARGIN)
+                    .unwrap_or(deadline)
+            })
     }
 
     /// Marks the connection authenticated and releases its pre-auth slot.
@@ -258,6 +295,7 @@ impl<IO> PermittedStream<IO> {
     ) -> Self {
         let idle_deadline = tokio::time::Instant::now() + idle_timeout;
         let pre_auth_deadline = tokio::time::Instant::now() + pre_auth_timeout;
+        auth.record_pre_auth_deadline(pre_auth_deadline);
         Self {
             inner,
             _permit: permit,

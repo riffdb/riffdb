@@ -1092,3 +1092,169 @@ async fn attempts_ending_before_proposed_pause_with_the_cause_in_status() {
     local.assert_successor_serves().await;
     local.fixture.stop(&mut local.primary);
 }
+
+/// One HTTP/1.1 response read from a kept-alive connection: its status and
+/// text, read to the end of its `Content-Length` body.
+fn read_kept_alive_response(stream: &mut std::net::TcpStream) -> (u16, String) {
+    use std::io::Read as _;
+    let mut response = Vec::new();
+    let mut byte = [0_u8; 1];
+    while !response.ends_with(b"\r\n\r\n") {
+        match stream.read(&mut byte) {
+            Ok(1) => response.push(byte[0]),
+            _ => return (0, String::from_utf8_lossy(&response).into_owned()),
+        }
+    }
+    let head = String::from_utf8_lossy(&response).into_owned();
+    let length = head
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            if name.eq_ignore_ascii_case("content-length") {
+                value.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+    let mut body = vec![0_u8; length];
+    if stream.read_exact(&mut body).is_err() {
+        return (0, head);
+    }
+    let status = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .unwrap_or(0);
+    (status, format!("{head}{}", String::from_utf8_lossy(&body)))
+}
+
+/// A `SaveRow` request for a kept-alive connection.
+fn http_keep_alive_save_row(token: &str, id: u64, value: i64) -> String {
+    let body = format!(
+        r#"{{"expected_contract_version":1,"arguments":{{"idempotency_key":"http-{id}","id":{id},"value":{value}}}}}"#
+    );
+    format!(
+        "POST /v1/databases/default/commands/SaveRow HTTP/1.1\r\nHost: localhost\r\n\
+         Authorization: Bearer {token}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+// A committed swap held longer than an HTTP request may wait before
+// authenticating (`ADR-0380` Amendment 3 items 3 and 8). Nothing about a
+// valid credential was decided, so the request is answered `503`
+// `storage_unavailable`, retryable, never `401` nor a dropped connection: on
+// a connection that already authenticated, once the request's own deadline,
+// taken on arrival, passes; on a fresh connection, shortly before its 15 s
+// pre-authentication deadline. The same writes retried once the swap
+// completes are served.
+// req: MIG-022
+#[cfg(feature = "test-fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_outwaited_by_a_committed_swap_is_answered_retryably() {
+    /// Longer than the 30 s an HTTP request may take.
+    const HELD_PAST_THE_WAIT_MS: &str = "32000";
+    let mut local = LocalPrimary::start_with_http(
+        "hold-deadline-outwaited",
+        0xc1,
+        &[
+            ("RIFFDB_CUTOVER_DELAY_AT", "CutoverCommittedBeforeRename"),
+            ("RIFFDB_CUTOVER_DELAY_MS", HELD_PAST_THE_WAIT_MS),
+            ("RIFFDB_CUTOVER_DELAY_TIMES", "1"),
+        ],
+    )
+    .await;
+    let port = local.http_port.expect("HTTP");
+    // A connection that authenticates before the migration and is kept
+    // alive for a write during the swap.
+    let (go, wait_for_go) = std::sync::mpsc::channel::<()>();
+    let kept_alive = {
+        let token = local.token.clone();
+        tokio::task::spawn_blocking(move || {
+            use std::io::Write as _;
+            let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(90)))
+                .expect("read timeout");
+            stream
+                .write_all(http_keep_alive_save_row(&token, 8_001, 2).as_bytes())
+                .expect("send");
+            let first = read_kept_alive_response(&mut stream);
+            if wait_for_go.recv().is_err() {
+                return (first, (0, String::new()), Duration::ZERO);
+            }
+            let started = std::time::Instant::now();
+            stream
+                .write_all(http_keep_alive_save_row(&token, 8_003, 4).as_bytes())
+                .expect("send");
+            let second = read_kept_alive_response(&mut stream);
+            (first, second, started.elapsed())
+        })
+    };
+    local.apply().await;
+    wait_marker(
+        &local.barrier_dir,
+        "delaying.CutoverCommittedBeforeRename@1",
+        STARTUP_TIMEOUT,
+    )
+    .await;
+    go.send(()).expect("the kept-alive connection waits");
+    let started = std::time::Instant::now();
+    let (status, response) = local.http_save_row(8_002, 3).await;
+    let took = started.elapsed();
+    let ((first, first_response), (second, second_response), second_took) =
+        kept_alive.await.expect("kept-alive connection task");
+    assert_eq!(first, 200, "HTTP ingress serves writes: {first_response}");
+    assert_eq!(
+        (status, second),
+        (503, 503),
+        "writes outwaited by the swap, on a fresh connection after {took:?} and on an \
+         authenticated one after {second_took:?}, are answered retryably: \
+         {response} / {second_response}"
+    );
+    assert_eq!(
+        status, 503,
+        "a write on a fresh connection outwaited by the swap is answered retryably \
+         after {took:?}: {response}"
+    );
+    assert!(
+        response.contains("storage_unavailable"),
+        "the answer is retryable storage unavailability: {response}"
+    );
+    assert!(
+        took < Duration::from_secs(15),
+        "answered before the connection's pre-authentication deadline: {took:?}"
+    );
+    assert_eq!(
+        second, 503,
+        "a write on an authenticated connection outwaited by the swap is answered \
+         retryably after {second_took:?}: {second_response}"
+    );
+    assert!(
+        second_response.contains("storage_unavailable"),
+        "the answer is retryable storage unavailability: {second_response}"
+    );
+    assert!(
+        second_took >= Duration::from_millis(29_900) && second_took < Duration::from_secs(31),
+        "answered at the request's own deadline, counted from its arrival: {second_took:?}"
+    );
+    let terminal = tokio::time::timeout(
+        Duration::from_secs(60),
+        wait_for_migration_terminal(&mut local.client, &local.app_meta, local.operation_id),
+    )
+    .await
+    .expect("the swap completed");
+    assert_eq!(
+        terminal.phase,
+        v1::ContractMigrationPhase::Succeeded as i32,
+        "{terminal:?}"
+    );
+    for (id, value) in [(8_002, 3), (8_003, 4)] {
+        let (status, response) = local.http_save_row(id, value).await;
+        assert_eq!(status, 200, "the retried write {id} is served: {response}");
+    }
+    local.assert_successor_serves().await;
+    local.fixture.stop(&mut local.primary);
+}

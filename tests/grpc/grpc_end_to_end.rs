@@ -211,6 +211,8 @@ struct ProjectionService {
     command_discovery_prior: Mutex<Vec<bool>>,
     outcome_locators: Mutex<Vec<String>>,
     shortened_deadline_observed: Mutex<bool>,
+    /// What was left of each invocation's deadline when it reached the service.
+    remaining_deadlines: Mutex<Vec<Duration>>,
     pending_probe: Mutex<Option<PendingProbe>>,
     current_authority: Option<Arc<AuthorizationFixture>>,
     resource_cursors: Mutex<ResourceCursorState>,
@@ -358,6 +360,7 @@ impl ProjectionService {
             command_discovery_prior: Mutex::new(Vec::new()),
             outcome_locators: Mutex::new(Vec::new()),
             shortened_deadline_observed: Mutex::new(false),
+            remaining_deadlines: Mutex::new(Vec::new()),
             pending_probe: Mutex::new(None),
             read_stage_telemetry: None,
             current_authority: None,
@@ -392,6 +395,15 @@ impl ProjectionService {
     }
 
     fn observe(&self, context: &RequestContext, operation: ServiceOperationV1) {
+        self.remaining_deadlines
+            .lock()
+            .expect("deadline observation lock remains available")
+            .push(
+                context
+                    .control()
+                    .deadline()
+                    .saturating_duration_since(Instant::now()),
+            );
         self.observed
             .lock()
             .expect("observation lock remains available")
@@ -415,6 +427,13 @@ impl ProjectionService {
         self.outcome_locators
             .lock()
             .expect("outcome observation lock remains available")
+            .clone()
+    }
+
+    fn remaining_deadlines(&self) -> Vec<Duration> {
+        self.remaining_deadlines
+            .lock()
+            .expect("deadline observation lock remains available")
             .clone()
     }
 

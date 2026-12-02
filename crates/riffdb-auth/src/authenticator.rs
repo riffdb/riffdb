@@ -479,6 +479,11 @@ pub enum AuthenticationFailure {
     CapabilityRevoked,
     /// Authentication could not safely determine a result.
     Internal,
+    /// No authenticator is installed for the database for now, as while a
+    /// contract cutover swaps generations (`ADR-0380` Amendment 3 item 8):
+    /// nothing was decided about the credential, and the caller retries.
+    /// Transports answer it as retryable storage unavailability.
+    Unavailable,
 }
 
 impl fmt::Display for AuthenticationFailure {
@@ -487,6 +492,7 @@ impl fmt::Display for AuthenticationFailure {
             Self::Unauthenticated => "credential was not accepted",
             Self::CapabilityRevoked => "capability was revoked",
             Self::Internal => "authentication is unavailable",
+            Self::Unavailable => "authentication is temporarily unavailable; retry",
         })
     }
 }

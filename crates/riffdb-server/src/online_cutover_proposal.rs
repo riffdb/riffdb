@@ -186,8 +186,9 @@ pub(crate) struct ActivatingOnlineCutover {
 /// nothing is activated; one that reaches the coordinator after it is refused
 /// retryably and completes on the successor.
 ///
-/// D is checked twice (Amendment 3 items 3 and 4): before the lease, so an
-/// attempt already past it publishes and checkpoints nothing, and under the
+/// D is checked twice (Amendment 3 items 3 and 4), each time after the tail:
+/// before the lease against the published tail, so an attempt already past
+/// it publishes and checkpoints nothing, and under the
 /// lease once the tail is found at `P`, before the store flag or the
 /// coordinator backstop is raised to the activation's level. Past D nothing
 /// is raised, so a fence is never refused for an attempt that then
@@ -219,6 +220,17 @@ pub(crate) fn activate_held_cutover(
             return Ok(ActivationDecision::Withdraw(cause));
         }
         if deadline.passed() {
+            // The tail is checked before D, as under the lease: an attempt
+            // that a commit after `P` already ended is superseded, whatever
+            // the clock says. This reads the published tail only, so nothing
+            // is published or checkpointed for an attempt past D.
+            if predecessor_ports
+                .changelog_history_tail_v3()
+                .map_err(|_| ())?
+                != predecessor
+            {
+                return Ok(ActivationDecision::Ended);
+            }
             return Ok(ActivationDecision::Withdraw(
                 CutoverWithdrawalCause::Deadline,
             ));

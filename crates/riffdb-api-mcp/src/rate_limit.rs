@@ -337,14 +337,15 @@ where
         &self,
         trusted_peer_ip: IpAddr,
     ) -> Result<bool, McpRateLimitError> {
-        let now = self
-            .clock
-            .now()
-            .map_err(|_| McpRateLimitError::ClockUnavailable)?;
         let mut registry = self
             .registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Under the lock, as in `admit`.
+        let now = self
+            .clock
+            .now()
+            .map_err(|_| McpRateLimitError::ClockUnavailable)?;
         if registry
             .last_observed_time
             .is_some_and(|previous| now < previous)
@@ -580,6 +581,112 @@ mod tests {
     impl McpRateClock for TestClock {
         fn now(&self) -> Result<Duration, McpRateClockError> {
             Ok(Duration::from_nanos(self.0.load(Ordering::SeqCst)))
+        }
+    }
+
+    /// A stepped clock: each reading is one tick later than the last. The
+    /// first reading is held back after it is taken until a second thread has
+    /// taken and used its own reading, or `HOLD` passes, which is how a
+    /// reading taken outside the registry lock goes stale.
+    #[derive(Clone)]
+    struct SteppedClock {
+        next: Arc<AtomicU64>,
+        first_taken: Arc<std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>>,
+        second_done: Arc<std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+    }
+
+    const HOLD: Duration = Duration::from_millis(300);
+
+    impl McpRateClock for SteppedClock {
+        fn now(&self) -> Result<Duration, McpRateClockError> {
+            let reading = Duration::from_nanos(self.next.fetch_add(1, Ordering::SeqCst) + 1);
+            let first = self.first_taken.lock().expect("clock state").take();
+            if let Some(first) = first {
+                let _ = first.send(());
+                if let Some(done) = self.second_done.lock().expect("clock state").take() {
+                    let _ = done.recv_timeout(HOLD);
+                }
+            }
+            Ok(reading)
+        }
+    }
+
+    // Two admissions race: the first reading is taken, then a second thread
+    // takes a later one and records it before the first is used. Each entry
+    // point must read the clock under the registry lock, so the race orders
+    // the readings and neither admission sees a regression.
+    // req: MIG-022
+    #[test]
+    fn concurrent_admissions_never_see_their_own_readings_regress() {
+        type Entry = fn(&McpRateLimiter<SteppedClock>) -> Result<(), McpRateLimitError>;
+        let peer: IpAddr = "127.0.0.1".parse().expect("loopback");
+        let entries: [(&str, Entry); 4] = [
+            ("is_pre_authentication_exhausted", |limiter| {
+                limiter
+                    .is_pre_authentication_exhausted("127.0.0.1".parse().expect("loopback"))
+                    .map(|_| ())
+            }),
+            ("admit_pre_authentication", |limiter| {
+                limiter.admit_pre_authentication("127.0.0.1".parse().expect("loopback"))
+            }),
+            ("try_admit_existing_pre_authentication", |limiter| {
+                limiter
+                    .try_admit_existing_pre_authentication("127.0.0.1".parse().expect("loopback"))
+                    .unwrap_or(Ok(()))
+            }),
+            ("admit_hosted_post_authentication", |limiter| {
+                limiter.admit_hosted_post_authentication(
+                    principal("racing-principal"),
+                    TenantScope::Global,
+                    target(),
+                )
+            }),
+        ];
+        for (name, entry) in entries {
+            let (first_tx, first_rx) = std::sync::mpsc::channel();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let clock = SteppedClock {
+                next: Arc::new(AtomicU64::new(0)),
+                first_taken: Arc::new(std::sync::Mutex::new(Some(first_tx))),
+                second_done: Arc::new(std::sync::Mutex::new(Some(done_rx))),
+            };
+            let limiter = Arc::new(McpRateLimiter::new(
+                clock,
+                McpRateLimitConfig::poc_default(),
+            ));
+            // A bucket for the peer exists, so every entry point reads it.
+            let _ = limiter.registry.lock().map(|mut registry| {
+                registry.buckets.insert(
+                    McpRateKey::PreAuthentication(peer),
+                    Bucket {
+                        credit: 32 * CREDIT_SCALE,
+                        last_refill: Duration::ZERO,
+                        last_seen: Duration::ZERO,
+                        authenticated: false,
+                    },
+                );
+            });
+            let first = {
+                let limiter = Arc::clone(&limiter);
+                std::thread::spawn(move || entry(&limiter))
+            };
+            first_rx.recv().expect("the first reading is taken");
+            let second = {
+                let limiter = Arc::clone(&limiter);
+                std::thread::spawn(move || {
+                    let result = entry(&limiter);
+                    let _ = done_tx.send(());
+                    result
+                })
+            };
+            assert_eq!(
+                (
+                    first.join().expect("first admission"),
+                    second.join().expect("second admission")
+                ),
+                (Ok(()), Ok(())),
+                "{name} took a reading outside the registry lock"
+            );
         }
     }
 

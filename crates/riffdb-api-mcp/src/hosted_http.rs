@@ -580,7 +580,11 @@ where
         {
             Ok(principal) => principal,
             Err(error) => {
-                if suspended && matches!(error, AuthenticationFailure::Internal) {
+                // No authenticator is installed for now (a contract cutover
+                // swap): retryable, without charging the peer either.
+                if matches!(error, AuthenticationFailure::Unavailable)
+                    || suspended && matches!(error, AuthenticationFailure::Internal)
+                {
                     // Storage is unavailable during cutover/suspension; fail
                     // closed with 503 without charging the peer's auth-failure
                     // bucket or buffering the body (F-81, #15b).
@@ -755,6 +759,27 @@ where
             shared: Arc::clone(&self.shared),
             allowed_origin,
         })
+    }
+}
+
+/// The deadline of one hosted MCP HTTP request, taken by the host on its
+/// arrival and carried as a request extension: every service call the
+/// request makes ends by it, after any wait the host spent before passing
+/// the request on (`ADR-0380` Amendment 3 item 3).
+#[derive(Clone, Copy, Debug)]
+pub struct HostedRequestDeadline(std::time::Instant);
+
+impl HostedRequestDeadline {
+    /// Marks `deadline` as the request's own.
+    #[must_use]
+    pub const fn new(deadline: std::time::Instant) -> Self {
+        Self(deadline)
+    }
+
+    /// The deadline.
+    #[must_use]
+    pub const fn instant(&self) -> std::time::Instant {
+        self.0
     }
 }
 
@@ -1616,7 +1641,7 @@ fn valid_effective_authority<B>(request: &Request<B>, expected: &str) -> bool {
 const fn credential_was_rejected(failure: AuthenticationFailure) -> bool {
     match failure {
         AuthenticationFailure::Unauthenticated | AuthenticationFailure::CapabilityRevoked => true,
-        AuthenticationFailure::Internal => false,
+        AuthenticationFailure::Internal | AuthenticationFailure::Unavailable => false,
     }
 }
 

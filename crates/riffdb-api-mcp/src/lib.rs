@@ -56,8 +56,9 @@ pub use hosted_http::{
     HostedMcpHttpConfiguration, HostedMcpHttpConfigurationError, HostedMcpHttpConnection,
     HostedMcpHttpPeerError, HostedMcpHttpRegistration, HostedMcpHttpResponseBody,
     HostedMcpHttpResponseBodyError, HostedMcpInvocationError, HostedMcpSessionMaintenanceError,
-    MAX_ALLOWED_ORIGIN_AGGREGATE_BYTES, MAX_ALLOWED_ORIGINS, MAX_ORIGIN_BYTES,
-    hosted_mcp_request_context, register_hosted_mcp_http, register_hosted_service_mcp_http,
+    HostedRequestDeadline, MAX_ALLOWED_ORIGIN_AGGREGATE_BYTES, MAX_ALLOWED_ORIGINS,
+    MAX_ORIGIN_BYTES, hosted_mcp_request_context, register_hosted_mcp_http,
+    register_hosted_service_mcp_http,
 };
 #[cfg(feature = "streamable-http")]
 pub use hosted_session::{McpMonotonicClock, McpMonotonicClockError, SystemMcpMonotonicClock};

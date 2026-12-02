@@ -1739,6 +1739,15 @@ where
                                 return Ok(status.into_http());
                             }
                         };
+                        // The deadline after the park is the arrival's, not
+                        // a fresh one from `grpc-timeout`.
+                        let mut req = req;
+                        if !restate_grpc_timeout_after_park(req.headers_mut(), deadline) {
+                            drop(guard);
+                            return Ok(ParkedCutoverEnd::DeadlineExceeded
+                                .status(|err| cutover_rejection_status(req.uri().path(), err))
+                                .into_http());
+                        }
                         let pre_admitted = match app.pre_admit_http_request(
                             req.uri().path(),
                             req.headers(),
@@ -2612,7 +2621,10 @@ fn application_session_operation(
         let Ok(_permit) = application.inbound_permits.try_acquire() else {
             return application_session_overloaded(correlation_id, kind);
         };
-        let op_metadata = metadata.copy_for_operation();
+        let mut op_metadata = metadata.copy_for_operation();
+        // The operation's deadline from its arrival, for the park and after.
+        let op_deadline = application.limits.parked_cutover_deadline(&op_metadata);
+        let mut parked = false;
         let hold_class = match kind {
             SessionOperationKind::Command => ServiceOperationV1::ExecuteCommand,
             SessionOperationKind::Query => ServiceOperationV1::ExecuteQuery,
@@ -2627,9 +2639,23 @@ fn application_session_operation(
             Some(CutoverPermitAttempt::Immediate(guard)) => Ok(Some(guard)),
             Some(CutoverPermitAttempt::Rejected(err)) => Err(ParkedCutoverEnd::Refused(err)),
             Some(CutoverPermitAttempt::Parked(parked_fut)) => {
-                let deadline = application.limits.parked_cutover_deadline(&op_metadata);
-                park_within_deadline(parked_fut, deadline).await.map(Some)
+                parked = true;
+                park_within_deadline(parked_fut, op_deadline)
+                    .await
+                    .map(Some)
             }
+        };
+        let cutover_guard = match cutover_guard {
+            Ok(guard) if parked => {
+                let mut headers = op_metadata.clone().into_headers();
+                if restate_grpc_timeout_after_park(&mut headers, op_deadline) {
+                    op_metadata = MetadataMap::from_headers(headers);
+                    Ok(guard)
+                } else {
+                    Err(ParkedCutoverEnd::DeadlineExceeded)
+                }
+            }
+            other => other,
         };
         let _cutover_guard = match cutover_guard {
             Ok(guard) => guard,
@@ -3351,6 +3377,40 @@ pub(crate) fn requested_stream_lifetime(metadata: &MetadataMap) -> Result<Option
                 .ok_or_else(invalid_request)
         })
         .transpose()
+}
+
+/// After a request was parked behind a cutover gate until `released`, restates
+/// its `grpc-timeout` as what is left of its arrival deadline `deadline` (the
+/// parked deadline), so every deadline derived after the park counts the time
+/// spent parked (`ADR-0380` Amendment 3 item 3). A malformed `grpc-timeout`
+/// is left as it is, to be refused after authentication (`ADR-0391`
+/// decision 4). Returns `false` when nothing is left: the caller answers the
+/// deadline outcome.
+fn restate_grpc_timeout_after_park(
+    headers: &mut tonic::codegen::http::HeaderMap,
+    deadline: Instant,
+) -> bool {
+    let metadata = MetadataMap::from_headers(headers.clone());
+    if grpc_timeout(&metadata).is_err() {
+        return true;
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return false;
+    }
+    let micros = remaining.as_micros();
+    let value = if micros <= 99_999_999 {
+        format!("{micros}u")
+    } else {
+        format!("{}m", remaining.as_millis().min(99_999_999))
+    };
+    match tonic::codegen::http::HeaderValue::from_str(&value) {
+        Ok(value) => {
+            headers.insert(GRPC_TIMEOUT_METADATA_KEY, value);
+            true
+        }
+        Err(_) => true,
+    }
 }
 
 fn grpc_timeout(metadata: &MetadataMap) -> Result<Option<Duration>, Status> {
@@ -4495,6 +4555,18 @@ impl EventService for GrpcApplication {
         if request.maximum_wait().is_zero() {
             return Err(invalid_request());
         }
+        // The stream's own deadline from its arrival, when the caller set
+        // one: a pull parked behind a cutover gate never waits past it, so it
+        // ends with the deadline outcome rather than the transport's
+        // cancellation (`ADR-0380` Amendment 3 item 3).
+        let stream_deadline = requested_stream_lifetime(&metadata)
+            .ok()
+            .flatten()
+            .map(|deadline| {
+                deadline
+                    .checked_sub(PARKED_CUTOVER_DEADLINE_LEAD)
+                    .unwrap_or(deadline)
+            });
         let first_auth = if let Some(pre_admitted) =
             take_pre_admitted_invocation(ServiceOperationV1::ConsumeEventStream)
         {
@@ -4556,6 +4628,7 @@ impl EventService for GrpcApplication {
             pull_ordinal: 0,
             request,
             first_auth,
+            stream_deadline,
             stopped: false,
         };
         let stream = futures_util::stream::unfold(state, |mut state| async move {
@@ -4585,10 +4658,13 @@ impl EventService for GrpcApplication {
                             break Err(status_from_public_error(&err));
                         }
                         Some(CutoverPermitAttempt::Parked(parked_fut)) => {
-                            let deadline = state
+                            let per_pull = state
                                 .application
                                 .limits
                                 .parked_cutover_deadline(&state.metadata);
+                            let deadline = state
+                                .stream_deadline
+                                .map_or(per_pull, |stream| stream.min(per_pull));
                             match park_within_deadline(parked_fut, deadline).await {
                                 Ok(guard) => Some(guard),
                                 Err(end) => {
@@ -4927,6 +5003,8 @@ struct EventConsumerStreamState {
     pull_ordinal: u64,
     request: riffdb_service::ConsumeEventStreamRequest,
     first_auth: Option<(AuthenticatedPrincipal, Instant, Option<[u8; 16]>)>,
+    /// The stream's own deadline from its arrival, less the park lead.
+    stream_deadline: Option<Instant>,
     stopped: bool,
 }
 
