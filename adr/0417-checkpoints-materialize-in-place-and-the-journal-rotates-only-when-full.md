@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-12-02
 accepted: 2026-12-02
-acceptance: 'maintainer, in session, 2026-12-02: exact text, with its marked amendments to ADR-0317, accepted as it stands at 12cbd79bd'
+acceptance: 'maintainer, in session, 2026-12-02: exact text, with its marked amendments to ADR-0317, accepted as it stands at 12cbd79bd; Amendment 1 accepted in session, 2026-12-02, exact text as it stands at feaa44292'
 requires: [ADR-0263, ADR-0271, ADR-0317, ADR-0280, ADR-0416, ADR-0399]
 amends:
   - ADR-0263's checkpoint rotation and decision 7, by checkpointing every suffix in place and rotating only a full extent; decision 7's suffix ceilings start in-place checkpoints only (decisions 1 to 3).
@@ -78,7 +78,7 @@ complementary record drafted separately.
    for the rotation and writes the frame whole into the new extent; a frame
    is never split. A rotation checkpoints its remaining suffix and seals the
    extent as today, completing a missing spare under ADR-0317 Amendment 1
-   item 4 as amended. *(Amended by Amendment 1, proposed: the threshold
+   item 4 as amended. *(Amended by Amendment 1, accepted 2026-12-02: the threshold
    also reserves the padded sealed footer for the extent's frame count plus
    one.)*
 4. **In-place cut.** A checkpoint takes the published suffix's frames and
@@ -145,7 +145,7 @@ complementary record drafted separately.
     Fill writes fall from at least 2.5 times frame bytes to about 1.05 times.
     A footer holds at most capacity over the 4 KiB frame alignment, 77,824
     entries, against at most 32,768 before. *(Amended by Amendment 1,
-    proposed: the frames and their footer fit the extent file, so a footer
+    accepted 2026-12-02: the frames and their footer fit the extent file, so a footer
     holds at most about 74,340 entries Standard; the reader's bound stands.)* Backup and restore copy and
     validate the same sealed and live extents (ADR-0263 Amendment 1 A5): the
     same bytes in fewer files, and the live extent carries more checkpointed
@@ -160,7 +160,7 @@ complementary record drafted separately.
     every in-lease drain leaves. No durable encoding, configuration or public
     operation changes.
 
-### Amendment 1: fullness reserves the sealed footer (proposed)
+### Amendment 1: fullness reserves the sealed footer (accepted 2026-12-02)
 
 WP-1010's adversarial review found on 2026-12-02 that decision 3 reserves one
 maximum padded frame but not the sealed footer. The seal
