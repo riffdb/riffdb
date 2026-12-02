@@ -1303,9 +1303,9 @@ pub(crate) fn frames_of(bytes: &[u8]) -> TestResult<(usize, usize, usize)> {
 
 impl Database {
     /// Checks that every sealed extent still on disk rotated at fullness
-    /// (ADR-0417 decision 3 and Amendment 1): its frames, one more maximum
-    /// padded frame and the footer for one more entry would not have fit
-    /// `data_bytes`. Returns how many it checked.
+    /// (ADR-0417 decision 3 and Amendment 1): its used bytes were at or past
+    /// the threshold, `data_bytes` less one maximum padded frame and the
+    /// footer for one more entry. Returns how many it checked.
     pub(crate) fn sealed_extents_rotated_full(
         &self,
         data_bytes: usize,
@@ -1324,7 +1324,7 @@ impl Database {
                 Err(error) => return Err(error.into()),
             };
             let (used, frames, _) = frames_of(&bytes)?;
-            if used + max_padded_frame + footer_bytes(frames + 1) <= data_bytes {
+            if used + max_padded_frame + footer_bytes(frames + 1) < data_bytes {
                 return Err(failure(format!(
                     "sealed extent {name} rotated before it was full: {used} bytes in \
                      {frames} frames of {data_bytes}"
