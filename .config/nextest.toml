@@ -98,11 +98,14 @@ slow-timeout = { period = "30s", terminate-after = 8, grace-period = "10s" }
 # deadline (after `Proposed` in one campaign, before it in the other), with the
 # retry backoff between them (1 s doubling to 60 s, about 243 s in all) before
 # the migration pauses, then a resume that cuts over. About 280 s alone; keep
-# every attempt and assertion with a bounded margin. Listed before the
-# binary-wide override below, so these mostly idle campaigns take one test
-# thread rather than the whole runner for five minutes: neither restarts its
-# daemon or releases its ports, and every attempt is slowed past its deadline
-# whatever the load.
+# every attempt and assertion within 600 s (20 periods of 30 s) and a 10 s
+# grace. Listed before the binary-wide override below, so these mostly idle
+# campaigns take one test thread rather than the whole runner for five
+# minutes. Each restarts its primary once, on the same port, while setting up:
+# that port stays reserved through `DAEMON_PORT_RESERVATIONS`, which every
+# daemon fixture of this binary and of `replication_follower` honours, below
+# the kernel's ephemeral range, so no test running alongside can take it.
+# Every attempt is slowed past its deadline whatever the load.
 filter = 'binary_id(=riffdb-server::online_migration_cutover_matrix) & (test(=hold_deadline::exhausted_attempts_pause_with_the_cause_in_status) | test(=hold_deadline::attempts_ending_before_proposed_pause_with_the_cause_in_status))'
 threads-required = 1
 slow-timeout = { period = "30s", terminate-after = 20, grace-period = "10s" }

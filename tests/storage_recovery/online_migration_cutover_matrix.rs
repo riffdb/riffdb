@@ -3785,7 +3785,7 @@ impl ClusterFixture {
             .path()
             .parent()
             .expect("scratch parent")
-            .join("online-cutover-port-reservations-v1");
+            .join(DAEMON_PORT_RESERVATIONS);
         let (p_listener, primary) = reserve_non_ephemeral_listener(&reservation_root, None);
         let (f_listener, follower) =
             reserve_non_ephemeral_listener(&reservation_root, Some(primary.port));
@@ -4741,6 +4741,14 @@ fn release_barrier_file(dir: &Path, name: &str) {
     fs::write(&pending, b"1").expect("write pending release marker");
     fs::rename(pending, target).expect("publish release marker");
 }
+
+/// The one directory, beside every test's scratch directory, through which
+/// the daemon fixtures of the replication follower and online cutover
+/// binaries reserve their ports for their whole lifetime. A daemon restarted
+/// on its reserved port can then never lose it to a fixture of either
+/// binary running alongside: both skip every port reserved here, and the
+/// range is below the kernel's ephemeral ports.
+const DAEMON_PORT_RESERVATIONS: &str = "daemon-test-port-reservations-v1";
 
 fn reserve_non_ephemeral_listener(
     reservation_root: &Path,

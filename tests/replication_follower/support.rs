@@ -87,7 +87,7 @@ impl Fixture {
             .path()
             .parent()
             .expect("scratch parent")
-            .join("replication-process-port-reservations-v1");
+            .join(DAEMON_PORT_RESERVATIONS);
         // Reserve non-ephemeral user ports (< 32768) across the fixture's full
         // lifetime so concurrent outbound connections, bind(":0") calls, or
         // sibling fixtures cannot claim a port while a daemon restarts.
@@ -155,7 +155,7 @@ impl Fixture {
             .path()
             .parent()
             .expect("scratch parent")
-            .join("replication-process-port-reservations-v1");
+            .join(DAEMON_PORT_RESERVATIONS);
         let (listener, port) =
             reserve_non_ephemeral_listener(&reservation_root, Some(self.primary.port));
         drop(listener);
@@ -536,6 +536,14 @@ pub(super) fn closed_failure_evidence(
     }
     Err(ChildProcessError::UnexpectedReadiness)
 }
+
+/// The one directory, beside every test's scratch directory, through which
+/// the daemon fixtures of the replication follower and online cutover
+/// binaries reserve their ports for their whole lifetime. A daemon restarted
+/// on its reserved port can then never lose it to a fixture of either
+/// binary running alongside: both skip every port reserved here, and the
+/// range is below the kernel's ephemeral ports.
+const DAEMON_PORT_RESERVATIONS: &str = "daemon-test-port-reservations-v1";
 
 fn reserve_non_ephemeral_listener(
     reservation_root: &Path,
