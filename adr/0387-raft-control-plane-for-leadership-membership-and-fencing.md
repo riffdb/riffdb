@@ -212,6 +212,11 @@ annex sections 4 and 5 are normative parts of this record.
   WP-985 (earlier receipts are `partial`); profile A is three voters plus one
   learner (maintainer, 2026-11-21). Deferred: lost-majority recovery, automatic
   replacement, route placement, mixed-version clusters.
+- Control RPCs are not audited (WP-984): they run at heartbeat rate, are
+  served while no data generation (which holds the audit log) serves
+  (ADR-0393 Amendment 1), and confer no authority: only the audited `member
+  add` and the member CA confer it (ADR-0393). Their `UNAUTHENTICATED` and
+  `NOT_MEMBER` refusals are counted per refusal and method, with no identity.
 
 ## Standing design tests
 
