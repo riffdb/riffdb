@@ -134,7 +134,9 @@ pub mod test_fixtures {
     pub use crate::maintenance_status_probe::{
         MaintenanceStatusTestPoint, install_maintenance_status_probe, set_terminal_release_wait,
     };
-    pub use crate::online_cutover_probe::{OnlineCutoverTestPoint, install_online_cutover_probe};
+    pub use crate::online_cutover_probe::{
+        OnlineCutoverTestPoint, credit_cutover_park, install_online_cutover_probe,
+    };
     pub use crate::projection_checkpoint_probe::{
         ProjectionCheckpointRead, ProjectionProbeRetentionStep, ProjectionValidationEvent,
         install_projection_checkpoint_read_probe, install_projection_validation_probe,

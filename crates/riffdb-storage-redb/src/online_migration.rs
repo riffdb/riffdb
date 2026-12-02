@@ -774,6 +774,26 @@ impl RedbOnlineMigrationController {
         Self::transition_phase(maintenance, operation_id, OnlineMigrationPhaseV1::Paused)
     }
 
+    /// Pauses a `CatchingUp` online migration after ten consecutive cutover
+    /// attempts ended before activating, keeping the V3 source hold and the
+    /// stage, with `reason` the last attempt's cause (`ADR-0380` Amendment 3
+    /// item 6).
+    pub fn pause_after_ended_attempts(
+        maintenance: &RedbMaintenanceStorage,
+        operation_id: ContractMigrationOperationId,
+        reason: OnlineMigrationWithdrawalReasonV1,
+    ) -> Result<OnlineContractMigrationReceiptV1, StorageError> {
+        let current = maintenance
+            .read_online_contract_migration_receipt(operation_id)?
+            .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+        let paused = current
+            .clone()
+            .pause_after_ended_attempts(reason)
+            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
+        maintenance.replace_online_contract_migration_receipt(&paused, &current)?;
+        Ok(paused)
+    }
+
     /// Resumes a `Paused` online migration into `Backfilling` or `CatchingUp`
     /// based on the stage's durable `StoredContractMigrationJournalV2` (`MIG-021`, `MIG-024`).
     pub fn resume(

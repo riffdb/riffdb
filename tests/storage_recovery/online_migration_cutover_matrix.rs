@@ -376,11 +376,11 @@ mod rebuilt_projection;
 mod proposal_driver;
 
 #[cfg(feature = "test-fixtures")]
-#[path = "online_cutover_quorum_proposal.rs"]
-mod quorum_proposal;
-#[cfg(feature = "test-fixtures")]
 #[path = "online_cutover_hold_deadline.rs"]
 mod hold_deadline;
+#[cfg(feature = "test-fixtures")]
+#[path = "online_cutover_quorum_proposal.rs"]
+mod quorum_proposal;
 
 #[cfg(feature = "test-fixtures")]
 #[path = "online_cutover_write_park.rs"]
@@ -1481,14 +1481,16 @@ async fn local_acknowledgement_cutover_with(
         "{terminal:?}"
     );
     if first_proposal {
-        assert_eq!(
-            terminal.last_withdrawal,
-            v1::OnlineContractMigrationWithdrawal::Unspecified as i32,
-            "no proposal may be withdrawn, superseded by a commit after P least of all: {terminal:?}"
-        );
-        assert_eq!(
-            terminal.proposal_attempts, 1,
-            "the first proposal activates: {terminal:?}"
+        // No proposal is superseded by a commit after P. An attempt that a
+        // loaded host keeps from activating by its hold deadline withdraws
+        // and retries (`ADR-0380` Amendment 3); every one before the last
+        // ended so, and none failed a write.
+        assert!(
+            terminal.last_withdrawal == v1::OnlineContractMigrationWithdrawal::Unspecified as i32
+                && terminal.proposal_attempts == 1
+                || terminal.last_withdrawal
+                    == v1::OnlineContractMigrationWithdrawal::Deadline as i32,
+            "the first proposal activates, or each earlier one ended at its deadline: {terminal:?}"
         );
     }
     assert_eq!(active_contract_version(&mut client, &app_meta).await, 2);
@@ -3583,7 +3585,7 @@ reactive RowActivity version 1 {
         !barrier_dir
             .join("reached.DeferredBackToCatchingUp")
             .exists(),
-        "idle 30s StreamEventConsumer pull must release its permit within the first 250ms drain budget with zero cutover deferrals!"
+        "idle 30s StreamEventConsumer pull must release its permit before the first attempt's hold deadline, with no attempt ended!"
     );
     assert_eq!(
         active_contract_version(&mut admin_client, &app_meta).await,
@@ -3612,10 +3614,16 @@ reactive RowActivity version 1 {
     fixture.stop(&mut primary);
 }
 
+// An admitted write that outlasts the attempt's hold deadline D ends the
+// attempt before `Proposed` (`ADR-0380` Amendment 3 items 1 and 3): the gate
+// releases onto v1 with zero failed requests, and the next attempt, after
+// the backoff, cuts over once the write finished.
+// req: MIG-022
 #[cfg(feature = "test-fixtures")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn online_cutover_defers_to_catching_up_when_drain_exceeds_250ms_budget_with_zero_errors() {
-    let fixture = ClusterFixture::new("online-cutover-250ms-deferral");
+async fn online_cutover_ends_the_attempt_when_the_drain_outlasts_the_hold_deadline_with_zero_errors()
+ {
+    let fixture = ClusterFixture::new("online-cutover-drain-deadline");
     let barrier_dir = fixture.root.path().join("deferral-barriers");
     fs::create_dir_all(&barrier_dir).expect("create barrier dir");
 
@@ -3687,10 +3695,11 @@ async fn online_cutover_defers_to_catching_up_when_drain_exceeds_250ms_budget_wi
         exec_save_row(&mut fg_client, &fg_meta, Some(1), 9_101, 77).await;
     });
 
-    // Without releasing `SlowPermit`, `CuttingOver` MUST defer back to `CatchingUp`
-    // after its 250ms budget and release `CutoverHoldGate` with zero failed requests!
+    // Without releasing `SlowPermit`, the attempt MUST end at its hold
+    // deadline (1,450 ms after the proposal opened) before `Proposed` and
+    // release `CutoverHoldGate` with zero failed requests.
     let deferred = tokio::time::timeout(
-        Duration::from_millis(900),
+        Duration::from_millis(2_500),
         wait_for_barrier_file(&barrier_dir, "reached.DeferredBackToCatchingUp"),
     )
     .await
@@ -3701,16 +3710,14 @@ async fn online_cutover_defers_to_catching_up_when_drain_exceeds_250ms_budget_wi
         release_barrier_file(&barrier_dir, "release.SlowPermit");
         let _ = parked_fg.await;
         fixture.stop(&mut primary);
-        panic!(
-            "CuttingOver did not defer back to CatchingUp after exceeding the 250ms hold budget"
-        );
+        panic!("the attempt did not end at its hold deadline while the drain was blocked");
     }
 
     // Because `CutoverHoldGate` released back onto `v1`, `SaveRow(9101)` completes on `v1`
     // with zero errors even BEFORE `SlowPermit` finishes!
     tokio::time::timeout(Duration::from_secs(2), parked_fg)
         .await
-        .expect("parked foreground SaveRow(9101) must unpark onto v1 after 250ms deferral")
+        .expect("parked foreground SaveRow(9101) must unpark onto v1 once the attempt ended")
         .expect("SaveRow(9101) task must succeed with zero errors");
 
     // Now release the slow in-flight permit so the next CatchingUp -> CuttingOver pass converges!
@@ -3725,7 +3732,7 @@ async fn online_cutover_defers_to_catching_up_when_drain_exceeds_250ms_budget_wi
     assert_eq!(
         read_row_i64_fields(&mut admin_client, &app_meta, 9_101, &[2, 3]).await,
         Some(vec![77, 154]),
-        "row written after 250ms deferral must be caught up and migrated into v2"
+        "row written after the ended attempt must be caught up and migrated into v2"
     );
 
     fixture.stop(&mut primary);

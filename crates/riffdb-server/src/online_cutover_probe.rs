@@ -1,7 +1,9 @@
 //! Explicit fixture-only schedule observations for online contract migration cutover;
 //! normal builds contain no probe or hook.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use crate::cutover_hold_gate::CutoverHoldGate;
 
@@ -104,6 +106,21 @@ pub fn install_online_cutover_probe(
     probe: impl Fn(OnlineCutoverTestPoint, Option<&Arc<CutoverHoldGate>>) + Send + Sync + 'static,
 ) -> bool {
     PROBE.set(Box::new(probe)).is_ok()
+}
+
+static CREDITED_PARK_MICROS: AtomicU64 = AtomicU64::new(0);
+
+/// Credits `parked`, the time a test held the cutover driver at a barrier,
+/// so that time is not counted against the attempt's hold deadline
+/// (`ADR-0380` Amendment 3). A fixture's induced slowness is never credited.
+pub fn credit_cutover_park(parked: Duration) {
+    let micros = u64::try_from(parked.as_micros()).unwrap_or(u64::MAX);
+    CREDITED_PARK_MICROS.fetch_add(micros, Ordering::AcqRel);
+}
+
+/// The barrier time credited so far.
+pub(crate) fn credited_parks() -> Duration {
+    Duration::from_micros(CREDITED_PARK_MICROS.load(Ordering::Acquire))
 }
 
 pub(crate) fn observe(point: OnlineCutoverTestPoint, gate: Option<&Arc<CutoverHoldGate>>) {

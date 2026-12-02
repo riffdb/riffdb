@@ -265,17 +265,33 @@ fn a_refusal_of_this_attempt_ends_the_wait_and_every_set_must_hold() {
     assert_eq!(outside.held_state(&binding, now), HeldState::Waiting);
 }
 
+// One deadline per attempt (`ADR-0380` Amendment 3 item 1): the instant the
+// gate enters proposal mode plus the park ceiling less the swap budget.
+// req: MIG-022
 #[test]
-fn the_proposal_deadline_is_the_park_ceiling_less_the_swap_budget_and_at_most_the_quorum_timeout() {
-    assert_eq!(
-        proposal_deadline(Duration::from_secs(30)),
-        Duration::from_millis(riffdb_storage_api::CUTOVER_HOLD_MAX_DURATION_MS)
-            - PROPOSAL_SWAP_BUDGET
-    );
-    assert_eq!(
-        proposal_deadline(Duration::from_millis(500)),
-        Duration::from_millis(500)
-    );
+fn the_hold_deadline_is_the_park_ceiling_less_the_swap_budget_after_the_proposal_opens() {
+    let budget = Duration::from_millis(riffdb_storage_api::CUTOVER_HOLD_MAX_DURATION_MS)
+        - PROPOSAL_SWAP_BUDGET;
+    assert_eq!(budget, Duration::from_millis(1_450));
+    let before = Instant::now();
+    let deadline = HoldDeadline::starting_now();
+    let after = Instant::now();
+    assert!(deadline.instant() >= before + budget);
+    assert!(deadline.instant() <= after + budget);
+    assert!(!deadline.passed());
+}
+
+// A step bounded by the deadline ends when it passes, and one that finishes
+// first returns its output.
+// req: MIG-022
+#[tokio::test]
+async fn a_step_bounded_by_the_hold_deadline_stops_at_it() {
+    let deadline = HoldDeadline::starting_now();
+    assert_eq!(deadline.bound(async { 7 }).await, Some(7));
+    let started = Instant::now();
+    assert_eq!(deadline.bound(std::future::pending::<()>()).await, None);
+    assert!(deadline.passed());
+    assert!(started.elapsed() < Duration::from_secs(3));
 }
 
 // req: MIG-023

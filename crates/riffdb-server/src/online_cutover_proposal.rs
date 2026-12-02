@@ -70,7 +70,7 @@ pub(crate) enum CutoverWithdrawalCause {
 }
 
 impl CutoverWithdrawalCause {
-    const fn reason(self) -> OnlineMigrationWithdrawalReasonV1 {
+    pub(crate) const fn reason(self) -> OnlineMigrationWithdrawalReasonV1 {
         match self {
             Self::Pause => OnlineMigrationWithdrawalReasonV1::Paused,
             Self::Abort => OnlineMigrationWithdrawalReasonV1::Aborted,
@@ -172,7 +172,8 @@ pub(crate) struct ActivatingOnlineCutover {
 
 /// Writes `Activating` for a held attempt on the live predecessor
 /// (`ADR-0380` decisions 1, 5 and 10), unless an operator's withdrawal
-/// request came first or the predecessor moved past `P`.
+/// request came first, the predecessor moved past `P`, or the attempt's hold
+/// deadline D has passed (Amendment 3 item 3).
 ///
 /// The choice is made under the online receipt lock, the lock pause and
 /// abort take to read the phase, so an operator either sees `Proposed` and
@@ -184,12 +185,19 @@ pub(crate) struct ActivatingOnlineCutover {
 /// between the check and the phase, or after it. A fence committed before the lease leaves the tail past `P`, so
 /// nothing is activated; one that reaches the coordinator after it is refused
 /// retryably and completes on the successor.
+///
+/// D is checked last inside the critical section, immediately before the
+/// `Activating` write, so a crash leaves either `Proposed` or `Activating`
+/// (Amendment 3 item 4). An attempt past D has its backstops put back to the
+/// proposal's, and is withdrawn with reason `Deadline`.
 pub(crate) fn activate_held_cutover(
     maintenance_storage: &SharedMaintenanceStorage,
     signal: &CutoverProposalSignal,
     predecessor_ports: &RedbSharedPorts,
     proposed: ProposedOnlineCutover,
-    seal_coordinator: impl FnOnce(),
+    coordinator: &riffdb_commit::CoordinatorCutoverSealHandle,
+    deadline: crate::cutover_quorum::HoldDeadline,
+    gate: &crate::cutover_hold_gate::CutoverHoldGate,
 ) -> Result<ActivationDecision, ()> {
     let ProposedOnlineCutover {
         operation_id,
@@ -205,7 +213,7 @@ pub(crate) fn activate_held_cutover(
             return Ok(ActivationDecision::Withdraw(cause));
         }
         predecessor_ports
-            .seal_for_held_cutover(predecessor, || -> Result<(), ()> {
+            .seal_for_held_cutover(predecessor, || -> Result<bool, ()> {
                 let slot = maintenance_storage.read().map_err(|_| ())?;
                 let maintenance = slot.ordinary_ref().map_err(|_| ())?;
                 let current = maintenance
@@ -217,22 +225,35 @@ pub(crate) fn activate_held_cutover(
                 {
                     return Err(());
                 }
-                seal_coordinator();
+                coordinator.seal();
                 #[cfg(feature = "test-fixtures")]
                 crate::online_cutover_probe::observe(
                     crate::online_cutover_probe::OnlineCutoverTestPoint::SealedBeforeActivating,
                     None,
                 );
+                if deadline.passed() {
+                    // Nothing is written: back to the proposal's backstops,
+                    // which admit a fence and the withdrawal.
+                    predecessor_ports.seal_for_cutover_proposal();
+                    coordinator.seal_proposal();
+                    return Ok(false);
+                }
                 let _ = RedbOnlineMigrationController::activate_cutover(maintenance, operation_id)
                     .map_err(|_| ())?;
-                Ok(())
+                Ok(true)
             })
             .map_err(|_| ())?
     };
     match sealed {
         CutoverSealOutcome::TailMoved => Ok(ActivationDecision::Ended),
         CutoverSealOutcome::Sealed(Err(())) => Err(()),
-        CutoverSealOutcome::Sealed(Ok(())) => {
+        CutoverSealOutcome::Sealed(Ok(false)) => Ok(ActivationDecision::Withdraw(
+            CutoverWithdrawalCause::Deadline,
+        )),
+        CutoverSealOutcome::Sealed(Ok(true)) => {
+            // Amendment 3 item 3: the swap is committed, so the parked
+            // callers wait for the release, not the park ceiling.
+            gate.commit_hold();
             #[cfg(feature = "test-fixtures")]
             crate::online_cutover_probe::observe(
                 crate::online_cutover_probe::OnlineCutoverTestPoint::ActivatingDurable,

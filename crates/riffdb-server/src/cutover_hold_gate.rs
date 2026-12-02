@@ -81,6 +81,12 @@ struct GateState {
     mode: GateMode,
     /// Parked callers are being let through at the release pace.
     releasing: bool,
+    /// The attempt is durably `Activating` (`ADR-0380` Amendment 3 item 3):
+    /// its swap is committed, so a parked caller waits for the release or
+    /// its own deadline, never the park ceiling. Kept through the paced
+    /// release, and cleared once it ends, by a failed hold, or by the next
+    /// proposal.
+    committed: bool,
     in_flight_writes: usize,
     in_flight_reads: usize,
     next_waiter_id: u64,
@@ -164,8 +170,9 @@ pub const CUTOVER_RELEASE_WINDOW: usize = 256;
 /// 1.4, `ADR-0380` decisions 3 and 10).
 ///
 /// While a proposal is open, write-class callers park (`<= 4,096` waiters,
-/// the hold ceiling before retryable `StorageUnavailable`) and reads and
-/// controls pass; during the swap every class parks. Release is paced: at
+/// the hold ceiling before retryable `StorageUnavailable` until the cutover
+/// activates, then the caller's own deadline) and reads and controls pass;
+/// during the swap every class parks. Release is paced: at
 /// most [`CUTOVER_RELEASE_WINDOW`] callers are in flight while parked callers
 /// remain, and each one that finishes lets the next through. No sleep is used
 /// and no mutex is held across `.await`.
@@ -224,6 +231,7 @@ impl CutoverHoldGate {
             state: Mutex::new(GateState {
                 mode: GateMode::Open,
                 releasing: false,
+                committed: false,
                 in_flight_writes: 0,
                 in_flight_reads: 0,
                 next_waiter_id: 1,
@@ -246,7 +254,24 @@ impl CutoverHoldGate {
     /// controls pass, and [`Self::wait_for_in_flight_drain`] waits for the
     /// writes admitted before it.
     pub fn begin_proposal(&self) {
+        self.lock_state().committed = false;
         self.enter(GateMode::Proposal);
+    }
+
+    /// Marks the attempt durably `Activating` (`ADR-0380` Amendment 3 item
+    /// 3): from now on the park ceiling no longer applies, and every parked
+    /// caller waits for the release or its own deadline.
+    pub fn commit_hold(&self) {
+        let mut state = self.lock_state();
+        if state.mode != GateMode::Open {
+            state.committed = true;
+        }
+    }
+
+    /// Whether the held attempt is committed to its swap.
+    #[must_use]
+    pub fn is_committed(&self) -> bool {
+        self.lock_state().committed
     }
 
     fn enter(&self, mode: GateMode) {
@@ -335,6 +360,7 @@ impl CutoverHoldGate {
         }
         if state.waiters.is_empty() {
             state.releasing = false;
+            state.committed = false;
         }
         released
     }
@@ -353,6 +379,7 @@ impl CutoverHoldGate {
             let mut state = self.lock_state();
             state.mode = GateMode::Open;
             state.releasing = false;
+            state.committed = false;
             std::mem::take(&mut state.waiters)
         };
         for (_, tx) in pending {
@@ -382,17 +409,22 @@ impl CutoverHoldGate {
 
         let mut waiter_cleanup = ParkedWaiterCleanupGuard::new(Arc::clone(self), waiter_id);
         let timeout = self.max_hold_duration;
+        let gate = Arc::clone(self);
         CutoverPermitAttempt::Parked(Box::pin(async move {
-            match tokio::time::timeout(timeout, rx).await {
-                Ok(Ok(result)) => {
-                    waiter_cleanup.disarm();
-                    result
-                }
-                Ok(Err(_closed)) => {
-                    waiter_cleanup.disarm();
-                    Err(PublicError::storage_unavailable())
-                }
-                Err(_elapsed) => Err(PublicError::storage_unavailable()),
+            let mut rx = rx;
+            let received = match tokio::time::timeout(timeout, &mut rx).await {
+                Ok(received) => received,
+                // Past the ceiling, a caller parked behind a committed swap
+                // waits for the release; its own deadline, enforced by the
+                // transport dropping this future, is the backstop
+                // (`ADR-0380` Amendment 3 item 3).
+                Err(_elapsed) if gate.is_committed() => rx.await,
+                Err(_elapsed) => return Err(PublicError::storage_unavailable()),
+            };
+            waiter_cleanup.disarm();
+            match received {
+                Ok(result) => result,
+                Err(_closed) => Err(PublicError::storage_unavailable()),
             }
         }))
     }
@@ -438,6 +470,9 @@ impl CutoverHoldGate {
         }
         if state.waiters.is_empty() {
             state.releasing = false;
+            if state.mode == GateMode::Open {
+                state.committed = false;
+            }
         }
     }
 
@@ -572,14 +607,20 @@ impl CutoverHoldRoute {
                 if !self.gate.is_holding() {
                     return None;
                 }
+                // A committed swap is waited out (`ADR-0380` Amendment 3
+                // item 3): it installs the successor or fails the hold.
                 let now = Instant::now();
-                let rem = deadline.checked_duration_since(now)?;
+                let rem = match deadline.checked_duration_since(now) {
+                    Some(rem) => rem,
+                    None if self.gate.is_committed() => self.gate.max_hold_duration,
+                    None => return None,
+                };
                 let (next_slot, timeout) = self
                     .active_condvar
                     .wait_timeout(slot, rem)
                     .unwrap_or_else(PoisonError::into_inner);
                 slot = next_slot;
-                if timeout.timed_out() {
+                if timeout.timed_out() && !self.gate.is_committed() {
                     return slot.clone();
                 }
             }

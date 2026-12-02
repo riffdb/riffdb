@@ -91,13 +91,69 @@ pub(crate) const PROPOSAL_SWAP_BUDGET: Duration = Duration::from_millis(1_550);
 /// report first. Registrations are bounded far below it in practice.
 const MAX_TRACKED_MEMBERS: usize = 256;
 
-/// The proposal deadline: the park ceiling minus the swap budget, and at most
-/// the quorum acknowledgement timeout (`ADR-0380` decision 11).
-#[must_use]
-pub(crate) fn proposal_deadline(quorum_ack_timeout: Duration) -> Duration {
-    Duration::from_millis(riffdb_storage_api::CUTOVER_HOLD_MAX_DURATION_MS)
-        .saturating_sub(PROPOSAL_SWAP_BUDGET)
-        .min(quorum_ack_timeout)
+/// One cutover attempt's hold deadline D (`ADR-0380` Amendment 3 item 1):
+/// the instant the gate entered proposal mode, plus the park ceiling, minus
+/// [`PROPOSAL_SWAP_BUDGET`]. Every write parks at or after that instant, so D
+/// leaves each one the whole swap budget. The drain, the final replay,
+/// compose and the quorum wait each stop at D, and `Activating` is written
+/// only before it. In fixture builds the time a test holds the driver at a
+/// barrier is not counted (`online_cutover_probe::credited_parks`); induced
+/// slowness is.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HoldDeadline {
+    at: Instant,
+    #[cfg(feature = "test-fixtures")]
+    credited_at_start: Duration,
+}
+
+impl HoldDeadline {
+    /// The deadline of an attempt whose gate enters proposal mode now.
+    #[must_use]
+    pub(crate) fn starting_now() -> Self {
+        Self {
+            at: Instant::now()
+                + Duration::from_millis(riffdb_storage_api::CUTOVER_HOLD_MAX_DURATION_MS)
+                    .saturating_sub(PROPOSAL_SWAP_BUDGET),
+            #[cfg(feature = "test-fixtures")]
+            credited_at_start: crate::online_cutover_probe::credited_parks(),
+        }
+    }
+
+    /// The deadline's instant.
+    #[must_use]
+    pub(crate) fn instant(&self) -> Instant {
+        #[cfg(feature = "test-fixtures")]
+        {
+            self.at
+                + crate::online_cutover_probe::credited_parks()
+                    .saturating_sub(self.credited_at_start)
+        }
+        #[cfg(not(feature = "test-fixtures"))]
+        {
+            self.at
+        }
+    }
+
+    /// Whether the deadline has passed.
+    #[must_use]
+    pub(crate) fn passed(&self) -> bool {
+        Instant::now() >= self.instant()
+    }
+
+    /// Runs `step` until it finishes or the deadline passes; `None` when the
+    /// deadline passed first.
+    pub(crate) async fn bound<F: std::future::Future>(&self, step: F) -> Option<F::Output> {
+        let mut step = std::pin::pin!(step);
+        loop {
+            let at = tokio::time::Instant::from_std(self.instant());
+            if let Ok(output) = tokio::time::timeout_at(at, &mut step).await {
+                return Some(output);
+            }
+            if self.passed() {
+                return None;
+            }
+        }
+    }
 }
 
 /// The activation threshold of a counting set of `size` members under the

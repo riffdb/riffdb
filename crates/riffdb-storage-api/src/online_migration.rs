@@ -974,6 +974,23 @@ impl OnlineContractMigrationReceiptV1 {
         Ok(self)
     }
 
+    /// Pauses a `CatchingUp` migration after ten consecutive cutover attempts
+    /// ended before activating (`ADR-0380` Amendment 3 item 6), as an
+    /// operator's pause does, keeping the stage, with `reason` the last
+    /// attempt's cause. An attempt that ended before `Proposed` counts as
+    /// well, so the cause may stand with no attempt ever proposed.
+    pub fn pause_after_ended_attempts(
+        mut self,
+        reason: OnlineMigrationWithdrawalReasonV1,
+    ) -> Result<Self, StorageValueError> {
+        if self.phase != OnlineMigrationPhaseV1::CatchingUp {
+            return Err(StorageValueError::InvalidShape);
+        }
+        self.phase = OnlineMigrationPhaseV1::Paused;
+        self.last_withdrawal = Some(reason);
+        Ok(self)
+    }
+
     /// Moves a held proposal to `Activating` (`ADR-0380` decision 10). Only a
     /// `Proposed` receipt activates, and nothing withdraws after this.
     pub fn activate(mut self) -> Result<Self, StorageValueError> {
@@ -1399,11 +1416,13 @@ impl OnlineContractMigrationReceiptV1 {
         {
             return Err(StorageValueError::InvalidShape);
         }
-        if (matches!(
+        // A cause may stand with no attempt proposed: a migration paused
+        // after its attempts all ended before `Proposed` (`ADR-0380`
+        // Amendment 3 item 6).
+        if matches!(
             phase,
             OnlineMigrationPhaseV1::Proposed | OnlineMigrationPhaseV1::Activating
-        ) && proposal_attempts == 0)
-            || (last_withdrawal.is_some() && proposal_attempts == 0)
+        ) && proposal_attempts == 0
         {
             return Err(StorageValueError::InvalidShape);
         }

@@ -25,13 +25,10 @@ use riffdb_types::{ContractMigrationOperationId, ContractMigrationValidationDige
 use crate::maintenance_adapter::SharedMaintenanceStorage;
 use crate::projection_worker::MigrationProjectionBuilder;
 
-/// Default pre-finalization drain-and-convergence budget during `CuttingOver`
-/// before deferring back to `CatchingUp` with zero failed requests (`MIG-022`).
-pub(crate) const CUTOVER_CONVERGENCE_BUDGET: Duration = Duration::from_millis(250);
-
-/// Maximum number of `250ms` cutover deferrals before allowing the full
-/// `CutoverHoldGate` safety ceiling (`3,000ms`) so sustained load converges.
-pub(crate) const MAX_DEFERRED_CUTOVER_ATTEMPTS: u8 = 3;
+/// After this many consecutive cutover attempts ended before activating, the
+/// driver pauses the migration with the last cause in its status (`ADR-0380`
+/// Amendment 3 item 6). A constant: nothing configures it.
+pub(crate) const MAX_CONSECUTIVE_ENDED_CUTOVER_ATTEMPTS: u32 = 10;
 
 /// Converged online stage state ready for `<500ms` final delta replay and swap
 /// behind `CutoverHoldGate` (`ADR-0352` Decision 1.4).
@@ -40,7 +37,31 @@ pub(crate) struct PreparedOnlineMigrationCutover {
     pub(crate) plan: ValidatedMigrationPlan,
     pub(crate) required_projections: Vec<ProjectionId>,
     pub(crate) validation_digest: ContractMigrationValidationDigest,
-    pub(crate) deferred_attempts: u8,
+    /// Consecutive cutover attempts that ended before activating, counted in
+    /// memory since the process started or the migration last resumed
+    /// (`ADR-0380` Amendment 3 item 6).
+    pub(crate) ended_attempts: u32,
+    /// The worker's handle, holding the converged source stage it left open
+    /// for the cutover (Amendment 3 item 2).
+    pub(crate) handover: StageHandover,
+}
+
+/// The converged source stage a catch-up worker left open for the cutover
+/// (`ADR-0380` Amendment 3 item 2). The cutover takes it; a stop request
+/// before then closes it, and so does dropping this unused.
+pub(crate) struct StageHandover(Arc<OnlineWorkerSyncHandle>);
+
+impl StageHandover {
+    /// The open stage, unless a stop request closed it first.
+    pub(crate) fn take(&self) -> Option<Box<RedbContractMigrationStage>> {
+        self.0.take_handed_stage()
+    }
+}
+
+impl Drop for StageHandover {
+    fn drop(&mut self) {
+        drop(self.0.take_handed_stage());
+    }
 }
 
 /// Outcome of the non-blocking background `Snapshotting -> Backfilling -> CatchingUp` worker.
@@ -61,9 +82,10 @@ pub(crate) enum OnlineCutoverStageOutcome {
     /// Final delta frames replayed, `C` composed at `P` and the receipt
     /// durably `Proposed`; nothing is committed yet (`ADR-0380` decision 7).
     Proposed(Box<crate::online_cutover_proposal::ProposedOnlineCutover>),
-    /// Multi-slice delta catch-up exceeded the `250ms` pre-finalization budget;
-    /// reopen `v1` and resume `CatchingUp` with zero failed requests.
-    DeferredBudgetExceededKeepV1,
+    /// The attempt's hold deadline passed before `Proposed` (`ADR-0380`
+    /// Amendment 3 item 3): nothing is durable, the receipt stays
+    /// `CatchingUp`, and the parked callers proceed on `v1`.
+    DeadlineBeforeProposal,
     /// Operator paused the online migration before `CuttingOver` began; keep `v1`
     /// running and keep migration exclusion held.
     PausedKeepV1,
@@ -76,7 +98,7 @@ pub(crate) enum OnlineCutoverStageOutcome {
 /// worker thread without draining or blocking live `v1` reads or writes (`MIG-021`, `MIG-022`).
 #[expect(
     clippy::too_many_arguments,
-    reason = "online catch-up worker binds maintenance storage, shared ports, operation identity, commit profile, build metadata, cancellation, sync handle, and deferral count"
+    reason = "online catch-up worker binds maintenance storage, shared ports, operation identity, commit profile, build metadata, cancellation, sync handle, and the ended-attempt count"
 )]
 pub(crate) fn drive_online_migration_to_convergence(
     maintenance_storage: &SharedMaintenanceStorage,
@@ -85,8 +107,8 @@ pub(crate) fn drive_online_migration_to_convergence(
     commit_profile: RedbCommitProfile,
     build: &BackupBuildMetadataV1,
     cancel: &AtomicBool,
-    sync_handle: &OnlineWorkerSyncHandle,
-    deferred_attempts: u8,
+    sync_handle: &Arc<OnlineWorkerSyncHandle>,
+    ended_attempts: u32,
     cutover_quorum: Option<&crate::cutover_quorum::CutoverQuorum>,
 ) -> Result<OnlineMigrationBackgroundOutcome, ()> {
     let (mut receipt, candidate_bytes, migration_bytes) = {
@@ -569,14 +591,23 @@ pub(crate) fn drive_online_migration_to_convergence(
                         cutover_quorum.and_then(|quorum| quorum.acknowledged_points()),
                     );
                     drop(projections);
-                    drop(stage);
+                    // `ADR-0380` Amendment 3 item 2: the converged stage is
+                    // handed to the cutover open, and the journal suffix is
+                    // checkpointed now, so the hold opens with neither left
+                    // to do but the frames since. A pause or abort before the
+                    // cutover takes the stage closes it.
+                    shared_ports
+                        .flush_journal_checkpoint_for_online_cutover()
+                        .map_err(|_| ())?;
+                    sync_handle.hand_over_stage(stage);
                     return Ok(OnlineMigrationBackgroundOutcome::ReadyForCutover(Box::new(
                         PreparedOnlineMigrationCutover {
                             operation_id,
                             plan,
                             required_projections,
                             validation_digest,
-                            deferred_attempts,
+                            ended_attempts,
+                            handover: StageHandover(Arc::clone(sync_handle)),
                         },
                     )));
                 }
@@ -604,6 +635,8 @@ pub(crate) fn drive_online_migration_to_convergence(
 /// Replays the final `<= 32` delta frames `(stage_seq .. final_seq]` while `v1`
 /// is held quiescent behind `CutoverHoldGate`, composes `ContractMigrationCutover`
 /// at the final tail `P` and proposes it (`ADR-0380` decision 7, `MIG-022`).
+/// Each step stops at the attempt's hold deadline, which ends the attempt
+/// before `Proposed` with nothing durable (Amendment 3 items 1 and 3).
 ///
 /// If any final delta row or pending-admission check fails, the sibling stage
 /// fails closed before `v1` is closed, preserving `v1` availability with zero errors.
@@ -612,16 +645,22 @@ pub(crate) fn propose_online_stage_under_cutover_hold(
     v1_shared_ports: &RedbSharedPorts,
     prepared: PreparedOnlineMigrationCutover,
     commit_profile: RedbCommitProfile,
-    convergence_deadline: Option<Instant>,
+    deadline: crate::cutover_quorum::HoldDeadline,
     coordinator_seal: Option<&riffdb_commit::CoordinatorCutoverSealHandle>,
 ) -> Result<OnlineCutoverStageOutcome, ()> {
     let operation_id = prepared.operation_id;
     let plan = prepared.plan;
+    // Taken first, so every early return closes it.
+    let handed_stage = prepared.handover.take();
 
-    // Materialize any Group-durability journal suffix on quiescent v1 first.
+    // Materialize any Group-durability journal suffix on quiescent v1 first:
+    // P is read after it (decision 5).
     v1_shared_ports
         .flush_journal_checkpoint_for_online_cutover()
         .map_err(|_| ())?;
+    if deadline.passed() {
+        return Ok(OnlineCutoverStageOutcome::DeadlineBeforeProposal);
+    }
 
     if v1_shared_ports
         .has_pending_idempotency_admissions()
@@ -654,15 +693,18 @@ pub(crate) fn propose_online_stage_under_cutover_hold(
             _ => return Err(()),
         }
     }
-    let mut stage = match open_stage_or_fail_closed(
-        maintenance_storage,
-        v1_shared_ports,
-        operation_id,
-        commit_profile,
-    )? {
-        StageOpen::Opened(stage) => *stage,
-        StageOpen::Paused => return Ok(OnlineCutoverStageOutcome::PausedKeepV1),
-        StageOpen::Terminal => return Ok(OnlineCutoverStageOutcome::FailedClosedKeepV1),
+    let mut stage = match handed_stage {
+        Some(stage) => *stage,
+        None => match open_stage_or_fail_closed(
+            maintenance_storage,
+            v1_shared_ports,
+            operation_id,
+            commit_profile,
+        )? {
+            StageOpen::Opened(stage) => *stage,
+            StageOpen::Paused => return Ok(OnlineCutoverStageOutcome::PausedKeepV1),
+            StageOpen::Terminal => return Ok(OnlineCutoverStageOutcome::FailedClosedKeepV1),
+        },
     };
 
     let lineage = stage
@@ -708,10 +750,10 @@ pub(crate) fn propose_online_stage_under_cutover_hold(
                     lag_commits,
                     catch_up_lagging,
                 )?;
-                if convergence_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                if deadline.passed() {
                     drop(projections);
                     drop(stage);
-                    return Ok(OnlineCutoverStageOutcome::DeferredBudgetExceededKeepV1);
+                    return Ok(OnlineCutoverStageOutcome::DeadlineBeforeProposal);
                 }
             }
             Ok(MigrationDeltaStepOutcome::Converged {
@@ -735,10 +777,10 @@ pub(crate) fn propose_online_stage_under_cutover_hold(
                     final_point = lp;
                     break;
                 }
-                if convergence_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                if deadline.passed() {
                     drop(projections);
                     drop(stage);
-                    return Ok(OnlineCutoverStageOutcome::DeferredBudgetExceededKeepV1);
+                    return Ok(OnlineCutoverStageOutcome::DeadlineBeforeProposal);
                 }
             }
             Err(finding) => {
@@ -782,6 +824,10 @@ pub(crate) fn propose_online_stage_under_cutover_hold(
             return Ok(OnlineCutoverStageOutcome::FailedClosedKeepV1);
         }
     };
+    if deadline.passed() {
+        drop(stage);
+        return Ok(OnlineCutoverStageOutcome::DeadlineBeforeProposal);
+    }
 
     // ADR-0380 decision 7: compose C at P, sync the sidecar, then make the
     // receipt Proposed. Nothing is committed on the stage or the database.
@@ -1152,6 +1198,10 @@ pub(crate) struct OnlineWorkerSyncHandle {
     stop_reason: AtomicU8,
     finished: (Mutex<bool>, Condvar),
     wake: (Mutex<bool>, Condvar),
+    /// The converged source stage the worker left open for the cutover
+    /// (`ADR-0380` Amendment 3 item 2), until the cutover takes it or a stop
+    /// request closes it.
+    handed_stage: Mutex<Option<Box<RedbContractMigrationStage>>>,
 }
 
 impl OnlineWorkerSyncHandle {
@@ -1161,7 +1211,25 @@ impl OnlineWorkerSyncHandle {
             stop_reason: AtomicU8::new(0),
             finished: (Mutex::new(false), Condvar::new()),
             wake: (Mutex::new(false), Condvar::new()),
+            handed_stage: Mutex::new(None),
         })
+    }
+
+    /// Leaves the converged stage open for the cutover.
+    fn hand_over_stage(&self, stage: RedbContractMigrationStage) {
+        let mut slot = self
+            .handed_stage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *slot = Some(Box::new(stage));
+    }
+
+    /// The stage the worker left open, if no stop request closed it.
+    pub(crate) fn take_handed_stage(&self) -> Option<Box<RedbContractMigrationStage>> {
+        self.handed_stage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 
     /// Wakes a worker waiting out its retry delay.
@@ -1230,6 +1298,10 @@ impl OnlineWorkerSyncHandle {
             };
             done = guard;
         }
+        drop(done);
+        // A worker that handed its stage over closes it here, as it closes
+        // its stage before honouring the request itself.
+        drop(self.take_handed_stage());
         true
     }
 
@@ -1271,7 +1343,7 @@ impl RunningOnlineMigrationWorker {
     /// for the followers' readiness in `cutover_quorum` (decision 2).
     #[expect(
         clippy::too_many_arguments,
-        reason = "the worker binds maintenance storage, shared ports, operation identity, commit profile, build metadata, deferral count, retry delay and the cutover quorum"
+        reason = "the worker binds maintenance storage, shared ports, operation identity, commit profile, build metadata, ended-attempt count, retry delay and the cutover quorum"
     )]
     pub(crate) fn spawn_after_delay(
         maintenance_storage: SharedMaintenanceStorage,
@@ -1279,7 +1351,7 @@ impl RunningOnlineMigrationWorker {
         operation_id: ContractMigrationOperationId,
         commit_profile: RedbCommitProfile,
         build: BackupBuildMetadataV1,
-        deferred_attempts: u8,
+        ended_attempts: u32,
         retry_delay: Duration,
         cutover_quorum: Option<Arc<crate::cutover_quorum::CutoverQuorum>>,
     ) -> Self {
@@ -1302,7 +1374,7 @@ impl RunningOnlineMigrationWorker {
                 &build,
                 &worker_cancel,
                 &worker_sync,
-                deferred_attempts,
+                ended_attempts,
                 cutover_quorum.as_deref(),
             )
         });

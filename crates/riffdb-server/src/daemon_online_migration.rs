@@ -3,13 +3,14 @@
 
 use super::*;
 use crate::cutover_hold_gate::CutoverHoldRoute;
+use crate::cutover_quorum::HoldDeadline;
 use crate::online_cutover_proposal::{
     ActivatingOnlineCutover, ActivationDecision, CutoverProposalSignal, CutoverWithdrawalCause,
     activate_held_cutover, commit_activated_cutover_on_stage, complete_on_successor,
     proposal_retry_delay, publish_activated_cutover, withdraw_proposed_cutover,
 };
 use crate::online_migration_driver::{
-    CUTOVER_CONVERGENCE_BUDGET, MAX_DEFERRED_CUTOVER_ATTEMPTS, OnlineCutoverStageOutcome,
+    MAX_CONSECUTIVE_ENDED_CUTOVER_ATTEMPTS, OnlineCutoverStageOutcome,
     OnlineMigrationBackgroundOutcome, PreparedOnlineMigrationCutover, RunningOnlineMigrationWorker,
     propose_online_stage_under_cutover_hold,
 };
@@ -28,7 +29,9 @@ enum CutoverSwap {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum KeepV1Reason {
-    Deferred,
+    /// The hold deadline passed before `Proposed` (`ADR-0380` Amendment 3
+    /// item 3): nothing was durable.
+    DeadlineBeforeProposal,
     Paused,
     Terminal,
     /// The predecessor moved past `P` and refused the withdrawal: a fenced
@@ -53,12 +56,19 @@ enum Settled {
 /// Settles the proposal on the live predecessor. Under local
 /// acknowledgement, or without replication, `Held(C)` is immediate (decision
 /// 13). Under quorum acknowledgement the proposal waits, with writes parked,
-/// for the followers' prepared reports until its deadline (decisions 1, 11
-/// and 12); a deadline or a refusal withdraws it. A held attempt is then
-/// activated in the critical section of [`activate_held_cutover`], unless an
-/// operator's pause or abort reached it first or the predecessor committed
-/// past `P`. Either of those is a withdrawal committed on the predecessor,
-/// which keeps serving.
+/// for the followers' prepared reports until the hold deadline D, or the
+/// quorum acknowledgement timeout from the wait's start if sooner (decisions
+/// 1, 11 and 12, Amendment 3 item 1); a deadline or a refusal withdraws it.
+/// A held attempt is then activated in the critical section of
+/// [`activate_held_cutover`], unless an operator's pause or abort reached it
+/// first, the predecessor committed past `P`, or D passed. Each of those is a
+/// withdrawal committed on the predecessor, which keeps serving. Once
+/// `Activating` is durable the gate is committed to the swap (Amendment 3
+/// item 3).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "settling binds the maintenance controller, predecessor, signal, backstops, quorum, audits, gate, deadline and the stage outcome"
+)]
 async fn settle_on_live_predecessor(
     maintenance: &MaintenanceController,
     predecessor_ports: riffdb_storage_redb::RedbSharedPorts,
@@ -66,12 +76,16 @@ async fn settle_on_live_predecessor(
     coordinator_seal: Option<riffdb_commit::CoordinatorCutoverSealHandle>,
     cutover_quorum: Option<Arc<crate::cutover_quorum::CutoverQuorum>>,
     audits: &crate::proposal_audit::ProposalAuditDiversion,
+    gate: &Arc<crate::cutover_hold_gate::CutoverHoldGate>,
+    deadline: HoldDeadline,
     stage_outcome: OnlineCutoverStageOutcome,
 ) -> Result<Settled, ()> {
     let proposed = match stage_outcome {
         OnlineCutoverStageOutcome::Proposed(proposed) => proposed,
-        OnlineCutoverStageOutcome::DeferredBudgetExceededKeepV1 => {
-            return Ok(Settled::Ended(CutoverSwap::KeepV1(KeepV1Reason::Deferred)));
+        OnlineCutoverStageOutcome::DeadlineBeforeProposal => {
+            return Ok(Settled::Ended(CutoverSwap::KeepV1(
+                KeepV1Reason::DeadlineBeforeProposal,
+            )));
         }
         OnlineCutoverStageOutcome::PausedKeepV1 => {
             return Ok(Settled::Ended(CutoverSwap::KeepV1(KeepV1Reason::Paused)));
@@ -87,12 +101,15 @@ async fn settle_on_live_predecessor(
         Some(quorum) => {
             let binding = proposal_binding(&predecessor_ports, &proposed)?;
             quorum.set_proposal(Some(binding));
-            let deadline = tokio::time::Instant::now()
-                + crate::cutover_quorum::proposal_deadline(quorum.policy().quorum_ack_timeout);
+            let wait_deadline = tokio::time::Instant::from_std(
+                deadline
+                    .instant()
+                    .min(std::time::Instant::now() + quorum.policy().quorum_ack_timeout),
+            );
             let waited = quorum
                 .wait_held(
                     &binding,
-                    deadline,
+                    wait_deadline,
                     || signal.requested().is_some(),
                     signal.notified(),
                 )
@@ -132,10 +149,17 @@ async fn settle_on_live_predecessor(
     let storage = maintenance.storage();
     let ports = predecessor_ports.clone();
     let activation_signal = Arc::clone(signal);
+    let activation_gate = Arc::clone(gate);
     let decision = tokio::task::spawn_blocking(move || {
-        activate_held_cutover(&storage, &activation_signal, &ports, *proposed, || {
-            coordinator_seal.seal();
-        })
+        activate_held_cutover(
+            &storage,
+            &activation_signal,
+            &ports,
+            *proposed,
+            &coordinator_seal,
+            deadline,
+            &activation_gate,
+        )
     })
     .await
     .map_err(|_| ())??;
@@ -279,23 +303,80 @@ async fn withdraw(
     Ok(())
 }
 
-/// The retry delay before the next proposal after a withdrawn attempt.
-fn withdrawn_retry_delay(
+/// What follows an attempt that ended on the live predecessor (`ADR-0380`
+/// Amendment 3 item 6).
+enum AfterEndedAttempt {
+    /// Propose again after the backoff, with this many consecutive attempts
+    /// ended.
+    Retry {
+        ended_attempts: u32,
+        delay: std::time::Duration,
+    },
+    /// The migration was paused after ten consecutive ended attempts.
+    Paused,
+    /// Nothing to retry: an operator's pause or abort, a fenced predecessor
+    /// or a terminal receipt.
+    Done,
+}
+
+/// Counts an attempt that ended before activating. One ended at D, by a
+/// prepare refusal or as superseded, before or after `Proposed`, retries
+/// after the backoff (1 s doubling to 60 s); the tenth in a row pauses the
+/// migration as an operator's pause does, keeping the stage, with the cause
+/// in `last_withdrawal`. The count is the driver's, in memory.
+async fn after_ended_attempt(
     maintenance: &MaintenanceController,
     operation_id: riffdb_types::ContractMigrationOperationId,
-) -> std::time::Duration {
+    swap: CutoverSwap,
+    ended_before: u32,
+) -> AfterEndedAttempt {
+    let cause = match swap {
+        CutoverSwap::KeepV1(KeepV1Reason::DeadlineBeforeProposal) => {
+            CutoverWithdrawalCause::Deadline
+        }
+        CutoverSwap::Withdrawn(cause) if cause.retries() => cause,
+        CutoverSwap::Withdrawn(_) | CutoverSwap::KeepV1(_) | CutoverSwap::Activated => {
+            return AfterEndedAttempt::Done;
+        }
+    };
+    let ended_attempts = ended_before.saturating_add(1);
+    if ended_attempts < MAX_CONSECUTIVE_ENDED_CUTOVER_ATTEMPTS {
+        return AfterEndedAttempt::Retry {
+            ended_attempts,
+            delay: proposal_retry_delay(ended_attempts),
+        };
+    }
     let storage = maintenance.storage();
-    let attempts = storage
-        .read()
-        .ok()
-        .and_then(|slot| {
-            slot.ordinary_ref()
-                .ok()?
-                .read_online_contract_migration_receipt(operation_id)
-                .ok()?
-        })
-        .map_or(1, |receipt| receipt.proposal_attempts());
-    proposal_retry_delay(u32::try_from(attempts).unwrap_or(u32::MAX))
+    let paused = tokio::task::spawn_blocking(move || -> Result<bool, ()> {
+        let _receipt_guard = storage.lock_online_receipt().map_err(|_| ())?;
+        let slot = storage.read().map_err(|_| ())?;
+        let maintenance = slot.ordinary_ref().map_err(|_| ())?;
+        let phase = maintenance
+            .read_online_contract_migration_receipt(operation_id)
+            .map_err(|_| ())?
+            .ok_or(())?
+            .current_phase();
+        // An operator's pause or abort that came first stands.
+        if phase != riffdb_storage_api::OnlineMigrationPhaseV1::CatchingUp {
+            return Ok(false);
+        }
+        riffdb_storage_redb::RedbOnlineMigrationController::pause_after_ended_attempts(
+            maintenance,
+            operation_id,
+            cause.reason(),
+        )
+        .map_err(|_| ())?;
+        Ok(true)
+    })
+    .await;
+    match paused {
+        Ok(Ok(_)) => AfterEndedAttempt::Paused,
+        // Unrecorded: keep retrying at the longest backoff rather than stop.
+        Ok(Err(())) | Err(_) => AfterEndedAttempt::Retry {
+            ended_attempts,
+            delay: proposal_retry_delay(ended_attempts),
+        },
+    }
 }
 
 /// After the target generation opened: on the successor, commit the
@@ -325,7 +406,7 @@ async fn finish_swap(
         }
         CutoverSwap::Withdrawn(_)
         | CutoverSwap::KeepV1(
-            KeepV1Reason::Deferred | KeepV1Reason::Paused | KeepV1Reason::Fenced,
+            KeepV1Reason::DeadlineBeforeProposal | KeepV1Reason::Paused | KeepV1Reason::Fenced,
         ) => {}
     }
     Ok(())
@@ -500,14 +581,14 @@ fn spawn_online_migration_with_attempts(
     graph: &RunningProductionGraph,
     maintenance: &MaintenanceController,
     operation_id: riffdb_types::ContractMigrationOperationId,
-    deferred_attempts: u8,
+    ended_attempts: u32,
 ) -> Result<RunningOnlineMigrationWorker, DaemonError> {
     spawn_online_migration_after_delay(
         config,
         graph,
         maintenance,
         operation_id,
-        deferred_attempts,
+        ended_attempts,
         std::time::Duration::ZERO,
     )
 }
@@ -517,7 +598,7 @@ fn spawn_online_migration_after_delay(
     graph: &RunningProductionGraph,
     maintenance: &MaintenanceController,
     operation_id: riffdb_types::ContractMigrationOperationId,
-    deferred_attempts: u8,
+    ended_attempts: u32,
     retry_delay: std::time::Duration,
 ) -> Result<RunningOnlineMigrationWorker, DaemonError> {
     let build =
@@ -528,7 +609,7 @@ fn spawn_online_migration_after_delay(
         operation_id,
         config.redb_commit_profile(),
         build,
-        deferred_attempts,
+        ended_attempts,
         retry_delay,
         graph.cutover_quorum(),
     );
@@ -562,32 +643,26 @@ pub(crate) async fn execute_single_db_online_cutover(
     DaemonError,
 > {
     let operation_id = prepared.operation_id;
-    let deferred_attempts = prepared.deferred_attempts;
-    let enforce_convergence_budget = deferred_attempts < MAX_DEFERRED_CUTOVER_ATTEMPTS;
-    let drain_budget = if enforce_convergence_budget {
-        CUTOVER_CONVERGENCE_BUDGET
-    } else {
-        std::time::Duration::from_millis(riffdb_storage_api::CUTOVER_HOLD_MAX_DURATION_MS)
-    };
+    let ended_attempts = prepared.ended_attempts;
     let commit_profile = config.redb_commit_profile();
 
     // 1. Open the proposal (`ADR-0380` decisions 3 and 4): writes park, reads
     // and controls keep being answered by the live predecessor, and the
     // writers outside the gate are held once the admitted writes drained
-    // within the convergence budget (deferring cleanly to CatchingUp on
-    // timeout).
+    // by the hold deadline D (Amendment 3 item 1; ending the attempt
+    // cleanly before `Proposed` otherwise).
     #[cfg(feature = "test-fixtures")]
     crate::online_cutover_probe::observe(
         crate::online_cutover_probe::OnlineCutoverTestPoint::BeforeHoldBegin,
         Some(cutover_route.gate()),
     );
     cutover_route.gate().begin_proposal();
+    let deadline = HoldDeadline::starting_now();
     let _ = graph.begin_cutover_idle_drain();
     let holds = graph.writer_holds();
     let audits = graph.proposal_audit();
     let mut audit_freeze = None;
     let mut hold_row_freeze = None;
-    let hold_started = std::time::Instant::now();
     #[cfg(feature = "test-fixtures")]
     crate::online_cutover_probe::observe(
         crate::online_cutover_probe::OnlineCutoverTestPoint::HoldBegunBeforeDrain,
@@ -598,40 +673,38 @@ pub(crate) async fn execute_single_db_online_cutover(
     // already routed to the coordinator are answered before P is read.
     // Decisions 5 and 8: hold rows freeze, and acknowledgements admitted
     // before the freeze finish before P is read.
-    if tokio::time::timeout(drain_budget, async {
-        cutover_route.gate().wait_for_in_flight_drain().await;
-        holds.hold().await;
-        audit_freeze = Some(audits.freeze());
-        audits.drain_in_flight().await;
-        hold_row_freeze = freeze_hold_rows(&graph).await;
-    })
-    .await
-    .is_err()
+    if deadline
+        .bound(async {
+            cutover_route.gate().wait_for_in_flight_drain().await;
+            holds.hold().await;
+            audit_freeze = Some(audits.freeze());
+            audits.drain_in_flight().await;
+            hold_row_freeze = freeze_hold_rows(&graph).await;
+        })
+        .await
+        .is_none()
     {
         drop(hold_row_freeze);
         drop(audit_freeze);
+        drop(prepared);
         holds.resume();
         let _ = graph.end_cutover_idle_drain();
         cutover_route.gate().release_hold();
-        #[cfg(feature = "test-fixtures")]
-        crate::online_cutover_probe::observe(
-            crate::online_cutover_probe::OnlineCutoverTestPoint::DeferredBackToCatchingUp,
-            Some(cutover_route.gate()),
-        );
-        let worker = spawn_online_migration_with_attempts(
+        let worker = retry_after_ended_single_db(
             config,
             &graph,
             maintenance,
+            cutover_route,
             operation_id,
-            deferred_attempts.saturating_add(1),
-        )?;
-        return Ok((graph, routing, Some(worker)));
+            CutoverSwap::KeepV1(KeepV1Reason::DeadlineBeforeProposal),
+            ended_attempts,
+        )
+        .await?;
+        return Ok((graph, routing, worker));
     }
 
     let v1_shared_ports = graph.shared_read_ports();
     let storage = maintenance.storage();
-    let convergence_deadline =
-        enforce_convergence_budget.then(|| hold_started + CUTOVER_CONVERGENCE_BUDGET);
 
     // 2. Replay the final <= 32 delta commits, compose C at P and propose it
     // while the predecessor keeps serving reads.
@@ -645,7 +718,7 @@ pub(crate) async fn execute_single_db_online_cutover(
             &v1_shared_ports,
             prepared,
             commit_profile,
-            convergence_deadline,
+            deadline,
             proposal_seal.as_ref(),
         );
         if let Ok(OnlineCutoverStageOutcome::Proposed(proposed)) = &outcome {
@@ -692,6 +765,8 @@ pub(crate) async fn execute_single_db_online_cutover(
         graph.coordinator_cutover_seal(),
         graph.cutover_quorum(),
         &audits,
+        cutover_route.gate(),
+        deadline,
         stage_outcome,
     )
     .await
@@ -706,33 +781,16 @@ pub(crate) async fn execute_single_db_online_cutover(
             holds.resume();
             let _ = graph.end_cutover_idle_drain();
             cutover_route.gate().release_hold();
-            let worker = match swap {
-                CutoverSwap::KeepV1(KeepV1Reason::Deferred) => {
-                    #[cfg(feature = "test-fixtures")]
-                    crate::online_cutover_probe::observe(
-                        crate::online_cutover_probe::OnlineCutoverTestPoint::DeferredBackToCatchingUp,
-                        Some(cutover_route.gate()),
-                    );
-                    Some(spawn_online_migration_with_attempts(
-                        config,
-                        &graph,
-                        maintenance,
-                        operation_id,
-                        deferred_attempts.saturating_add(1),
-                    )?)
-                }
-                CutoverSwap::Withdrawn(cause) if cause.retries() => {
-                    Some(spawn_online_migration_after_delay(
-                        config,
-                        &graph,
-                        maintenance,
-                        operation_id,
-                        0,
-                        withdrawn_retry_delay(maintenance, operation_id),
-                    )?)
-                }
-                _ => None,
-            };
+            let worker = retry_after_ended_single_db(
+                config,
+                &graph,
+                maintenance,
+                cutover_route,
+                operation_id,
+                swap,
+                ended_attempts,
+            )
+            .await?;
             return Ok((graph, routing, worker));
         }
         Err(()) => {
@@ -896,6 +954,47 @@ pub(crate) async fn execute_single_db_online_cutover(
     Ok((next_graph, next_routing, None))
 }
 
+/// After an attempt ended on the live predecessor of a single database: the
+/// next worker after the backoff, or none once the migration paused, an
+/// operator ended it, or it is terminal (`ADR-0380` Amendment 3 item 6).
+async fn retry_after_ended_single_db(
+    config: &ServerConfig,
+    graph: &RunningProductionGraph,
+    maintenance: &MaintenanceController,
+    cutover_route: &Arc<CutoverHoldRoute>,
+    operation_id: riffdb_types::ContractMigrationOperationId,
+    swap: CutoverSwap,
+    ended_before: u32,
+) -> Result<Option<RunningOnlineMigrationWorker>, DaemonError> {
+    if matches!(
+        swap,
+        CutoverSwap::KeepV1(KeepV1Reason::DeadlineBeforeProposal)
+    ) {
+        #[cfg(feature = "test-fixtures")]
+        crate::online_cutover_probe::observe(
+            crate::online_cutover_probe::OnlineCutoverTestPoint::DeferredBackToCatchingUp,
+            Some(cutover_route.gate()),
+        );
+    }
+    #[cfg(not(feature = "test-fixtures"))]
+    let _ = cutover_route;
+    match after_ended_attempt(maintenance, operation_id, swap, ended_before).await {
+        AfterEndedAttempt::Retry {
+            ended_attempts,
+            delay,
+        } => spawn_online_migration_after_delay(
+            config,
+            graph,
+            maintenance,
+            operation_id,
+            ended_attempts,
+            delay,
+        )
+        .map(Some),
+        AfterEndedAttempt::Paused | AfterEndedAttempt::Done => Ok(None),
+    }
+}
+
 /// Commits `C` on the stage once the predecessor's graph has stopped.
 async fn commit_on_stage(
     maintenance: &MaintenanceController,
@@ -933,7 +1032,7 @@ pub(crate) fn spawn_multi_db_online_migration_with_attempts(
     generation: &mut MultiDatabaseGraph,
     event_sender: tokio::sync::mpsc::Sender<MultiDatabaseEvent>,
     operation_id: riffdb_types::ContractMigrationOperationId,
-    deferred_attempts: u8,
+    ended_attempts: u32,
     retry_delay: std::time::Duration,
 ) -> Result<tokio::task::JoinHandle<()>, DaemonError> {
     let maintenance = generation
@@ -950,7 +1049,7 @@ pub(crate) fn spawn_multi_db_online_migration_with_attempts(
         v1_graph,
         &maintenance,
         operation_id,
-        deferred_attempts,
+        ended_attempts,
         retry_delay,
     )?;
     let expected_generation = generation.generation;
@@ -996,19 +1095,13 @@ pub(crate) async fn execute_multi_db_online_cutover(
 ) -> Result<
     Option<(
         riffdb_types::ContractMigrationOperationId,
-        u8,
+        u32,
         std::time::Duration,
     )>,
     DaemonError,
 > {
     let operation_id = prepared.operation_id;
-    let deferred_attempts = prepared.deferred_attempts;
-    let enforce_convergence_budget = deferred_attempts < MAX_DEFERRED_CUTOVER_ATTEMPTS;
-    let drain_budget = if enforce_convergence_budget {
-        CUTOVER_CONVERGENCE_BUDGET
-    } else {
-        std::time::Duration::from_millis(riffdb_storage_api::CUTOVER_HOLD_MAX_DURATION_MS)
-    };
+    let ended_attempts = prepared.ended_attempts;
     let maintenance = generation
         .maintenance
         .as_ref()
@@ -1071,31 +1164,30 @@ pub(crate) async fn execute_multi_db_online_cutover(
         Some(cutover_route.gate()),
     );
     cutover_route.gate().begin_proposal();
+    let deadline = HoldDeadline::starting_now();
     let _ = live_graph.begin_cutover_idle_drain();
     let audits = live_graph.proposal_audit();
     let mut audit_freeze = None;
     let mut hold_row_freeze = None;
-    let hold_started = std::time::Instant::now();
     #[cfg(feature = "test-fixtures")]
     crate::online_cutover_probe::observe(
         crate::online_cutover_probe::OnlineCutoverTestPoint::HoldBegunBeforeDrain,
         Some(cutover_route.gate()),
     );
-    let drained = tokio::time::timeout(drain_budget, async {
-        cutover_route.gate().wait_for_in_flight_drain().await;
-        holds.hold().await;
-        audit_freeze = Some(audits.freeze());
-        audits.drain_in_flight().await;
-        hold_row_freeze = freeze_hold_rows(live_graph).await;
-    })
-    .await
-    .is_ok();
+    let drained = deadline
+        .bound(async {
+            cutover_route.gate().wait_for_in_flight_drain().await;
+            holds.hold().await;
+            audit_freeze = Some(audits.freeze());
+            audits.drain_in_flight().await;
+            hold_row_freeze = freeze_hold_rows(live_graph).await;
+        })
+        .await
+        .is_some();
     let settled = if drained {
         let v1_shared_ports = predecessor_ports.clone();
         let storage = maintenance.storage();
         let commit_profile = config.redb_commit_profile();
-        let convergence_deadline =
-            enforce_convergence_budget.then(|| hold_started + CUTOVER_CONVERGENCE_BUDGET);
         let signal = maintenance.begin_cutover_proposal(operation_id);
         let _freeze = hold_row_freeze;
         let opening_audits = audits.clone();
@@ -1106,7 +1198,7 @@ pub(crate) async fn execute_multi_db_online_cutover(
                 &v1_shared_ports,
                 prepared,
                 commit_profile,
-                convergence_deadline,
+                deadline,
                 proposal_seal.as_ref(),
             );
             if let Ok(OnlineCutoverStageOutcome::Proposed(proposed)) = &outcome {
@@ -1147,6 +1239,8 @@ pub(crate) async fn execute_multi_db_online_cutover(
             live_graph.coordinator_cutover_seal(),
             live_graph.cutover_quorum(),
             &audits,
+            cutover_route.gate(),
+            deadline,
             stage_outcome,
         )
         .await
@@ -1155,7 +1249,7 @@ pub(crate) async fn execute_multi_db_online_cutover(
             Ok(Settled::Ended(swap)) => {
                 maintenance.end_cutover_proposal(operation_id);
                 finish_swap(&maintenance, predecessor_ports.clone(), operation_id, swap).await?;
-                Err(Some(swap))
+                Err(swap)
             }
             Err(()) => {
                 // Neither withdrawn nor activated: the parked callers get a typed
@@ -1170,7 +1264,8 @@ pub(crate) async fn execute_multi_db_online_cutover(
         }
     } else {
         drop(hold_row_freeze);
-        Err(None)
+        drop(prepared);
+        Err(CutoverSwap::KeepV1(KeepV1Reason::DeadlineBeforeProposal))
     };
     let activating = match settled {
         Ok(activating) => activating,
@@ -1184,26 +1279,25 @@ pub(crate) async fn execute_multi_db_online_cutover(
             if persistent_cutover.is_none() {
                 restore_multi_db_routes(generation, routes, hosted_mcp, hosted_http)?;
             }
-            return Ok(match swap {
-                None | Some(CutoverSwap::KeepV1(KeepV1Reason::Deferred)) => {
-                    #[cfg(feature = "test-fixtures")]
-                    crate::online_cutover_probe::observe(
-                        crate::online_cutover_probe::OnlineCutoverTestPoint::DeferredBackToCatchingUp,
-                        Some(cutover_route.gate()),
-                    );
-                    Some((
-                        operation_id,
-                        deferred_attempts.saturating_add(1),
-                        std::time::Duration::ZERO,
-                    ))
-                }
-                Some(CutoverSwap::Withdrawn(cause)) if cause.retries() => Some((
-                    operation_id,
-                    0,
-                    withdrawn_retry_delay(&maintenance, operation_id),
-                )),
-                Some(_) => None,
-            });
+            #[cfg(feature = "test-fixtures")]
+            if matches!(
+                swap,
+                CutoverSwap::KeepV1(KeepV1Reason::DeadlineBeforeProposal)
+            ) {
+                crate::online_cutover_probe::observe(
+                    crate::online_cutover_probe::OnlineCutoverTestPoint::DeferredBackToCatchingUp,
+                    Some(cutover_route.gate()),
+                );
+            }
+            return Ok(
+                match after_ended_attempt(&maintenance, operation_id, swap, ended_attempts).await {
+                    AfterEndedAttempt::Retry {
+                        ended_attempts,
+                        delay,
+                    } => Some((operation_id, ended_attempts, delay)),
+                    AfterEndedAttempt::Paused | AfterEndedAttempt::Done => None,
+                },
+            );
         }
     };
 

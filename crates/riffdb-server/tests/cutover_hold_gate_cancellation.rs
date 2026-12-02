@@ -107,6 +107,63 @@ async fn cancelling_queued_parked_waiters_reclaims_waiter_slots_immediately() {
     assert_eq!(gate.in_flight_count(), 0);
 }
 
+// Before the cutover activates a parked write is refused retryably at the
+// park ceiling; once the hold is committed to its swap (`ADR-0380`
+// Amendment 3 item 3) it waits past the ceiling for the release, and the
+// next proposal restores the ceiling.
+// req: MIG-022
+#[tokio::test(start_paused = true)]
+async fn a_committed_hold_keeps_parked_writes_past_the_ceiling_until_the_release() {
+    let gate = Arc::new(CutoverHoldGate::with_bounds(8, Duration::from_secs(3)));
+    let park = |gate: &Arc<CutoverHoldGate>| match gate
+        .try_acquire(riffdb_types::CutoverHoldClassV1::Write)
+    {
+        CutoverPermitAttempt::Parked(fut) => fut,
+        other => panic!("expected Parked while proposing, got {}", describe(&other)),
+    };
+
+    gate.begin_proposal();
+    let uncommitted = park(&gate);
+    let refused = tokio::time::timeout(Duration::from_secs(4), uncommitted)
+        .await
+        .expect("the ceiling answers an uncommitted park");
+    assert_eq!(
+        refused.err().map(|error| error.kind()),
+        Some(riffdb_errors::PublicErrorKind::StorageUnavailable)
+    );
+    gate.release_hold();
+    assert!(!gate.is_committed());
+
+    gate.begin_proposal();
+    let committed = tokio::spawn(park(&gate));
+    tokio::task::yield_now().await;
+    gate.commit_hold();
+    assert!(gate.is_committed());
+    gate.begin_hold();
+    tokio::time::advance(Duration::from_secs(10)).await;
+    assert!(
+        !committed.is_finished(),
+        "a write parked behind a committed swap outlives the ceiling"
+    );
+    gate.release_hold();
+    let guard = committed
+        .await
+        .expect("the parked task")
+        .expect("released onto the successor");
+    drop(guard);
+    assert!(!gate.is_committed(), "the release ended the commitment");
+
+    gate.begin_proposal();
+    let next = park(&gate);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(4), next)
+            .await
+            .expect("the next proposal's ceiling applies")
+            .is_err()
+    );
+    gate.release_hold();
+}
+
 fn describe(attempt: &CutoverPermitAttempt) -> &'static str {
     match attempt {
         CutoverPermitAttempt::Immediate(_) => "Immediate",

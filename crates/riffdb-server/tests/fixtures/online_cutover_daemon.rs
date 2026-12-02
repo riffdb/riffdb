@@ -12,7 +12,7 @@ use riffdb_api_grpc::CutoverPermitAttempt;
 use riffdb_server::cutover_hold_gate::CutoverHoldGate;
 use riffdb_server::test_fixtures::{
     FollowerBackfillTestPoint, MaintenanceStatusTestPoint, OnlineCutoverTestPoint as Point,
-    install_follower_backfill_probe, install_maintenance_status_probe,
+    credit_cutover_park, install_follower_backfill_probe, install_maintenance_status_probe,
     install_online_cutover_probe, set_terminal_release_wait,
 };
 
@@ -221,11 +221,13 @@ fn main() -> std::process::ExitCode {
                 Point::AfterFinalTailCapture => {
                     write_marker(&dir, "reached.AfterFinalTailCapture");
                     if pause_after_tail && !tail_paused_once.swap(true, Ordering::AcqRel) {
+                        let parked = Instant::now();
                         wait_for_marker(
                             &dir,
                             "release.AfterFinalTailCapture",
                             Duration::from_secs(30),
                         );
+                        credit_cutover_park(parked.elapsed());
                     }
                 }
                 Point::DeferredBackToCatchingUp => {
@@ -265,12 +267,16 @@ fn main() -> std::process::ExitCode {
                     if let Some(entry) = entry {
                         write_marker(&dir, &format!("parked.{entry}"));
                         let gate = captured_gate.lock().expect("captured gate lock").clone();
+                        // A barrier park is the test's, not the cutover's:
+                        // its time is not counted against the hold deadline.
+                        let parked = Instant::now();
                         wait_for_release_reporting(
                             &dir,
                             &format!("release.{entry}"),
                             Duration::from_secs(120),
                             gate.as_ref(),
                         );
+                        credit_cutover_park(parked.elapsed());
                     }
                 }
                 // Parks until the test kills the process: the backup is
