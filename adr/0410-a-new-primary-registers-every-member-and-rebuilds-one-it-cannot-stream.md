@@ -12,11 +12,16 @@ amends:
   - SPEC CPC-011, CPC-012 and CPC-018, and new CPC-029 (decision 5).
   - SPEC CPC-029, and the replication refusal enum by `REPLICATION_REFUSAL_BOOTSTRAP_NOT_PERMITTED` (Amendment 3 decisions 6 and 8).
   - ADR-0414 Amendment 1 decision 2, Amendment 2 decision 3 and Amendment 3 decision 2, and SPEC CPC-029 (Amendment 4 decisions 4, 6 and 8).
+  - SPEC CPC-029, and the replication refusal enum by `REPLICATION_REFUSAL_BEHIND_FORK_ANCHOR` (Amendment 5 decisions 2 and 6, proposed).
 supersedes: []
 requirements: [CPC-011, CPC-012, CPC-018, CPC-029]
 packages: [WP-984]
 # The planned proof is registered at acceptance as pending requirement CPC-029,
 # owned by WP-984 and worded in decision 5, until it lands.
+# Amendment 5's proofs, listed in its decision 8, become obligations once they
+# exist: a_member_behind_minimum_resume_bootstraps_under_its_anchor_registration,
+# a_member_at_the_tail_crosses_in_place_after_a_slow_promotion and
+# a_foreign_lineage_is_refused_and_neither_crossed_nor_rebuilt.
 obligations: []
 review_triggers:
   - A member's store is replaced, wiped or rewound while it holds a frame past its fork point, other than by decision 10's truncation after its receipt.
@@ -27,6 +32,7 @@ review_triggers:
   - A rebuild bypasses the bootstrap transfer limits, or a node runs two at once.
   - Under Amendment 3, a registration that acknowledged a point past the anchor is bootstrapped again, one awaiting bootstrap counts toward a release, barrier, cutover or catch-up check, or a hold id holds two bootstrap holds or both stream and bootstrap custody.
   - Under Amendment 4, a bootstrap is admitted for a request lineage other than the source's current lineage or the one predecessor its minting fact names, or an artifact is cut on any lineage but the source's current one; or an empty node opens to anything but the members its join file records, or is admitted by one that is not the applied designee.
+  - Under Amendment 5, a designee answers `BEHIND_FORK_ANCHOR` or `FOREIGN_LINEAGE` before it is ready, a member rebuilds on any other answer or swaps in a store its own tail is not a prefix of, or `FOREIGN_LINEAGE` starts a crossing or a rebuild.
 ---
 # ADR-0410: A New Primary Registers Every Member And Rebuilds One It Cannot Stream
 
@@ -473,6 +479,151 @@ only has to rule out another database or history.
       and writes no bootstrap hold. With every member but the dead one
       answering `NOT_DESIGNEE`, from a file that lacks the designee, start is
       refused as `JoinFileStale`.
+
+### Amendment 5: a designee tells a member to retry, cross or rebuild (proposed)
+
+WP-984 found at 00106e9c0 that a member behind a `Fork` anchor never
+rebuilds. Its follower open of the predecessor lineage is refused
+`FOREIGN_LINEAGE`, which starts a crossing (`replication_follower_worker.rs:164-182`).
+The designee sends the anchor only to a `Tail` open exactly at the
+predecessor tail its inheritance fact names (`replication_source.rs:913-934`,
+`changelog_v3_cursor.rs:1169`). It refuses every other point with
+`FOREIGN_LINEAGE` again. Over gRPC that refusal is the stream's first item,
+which `try_cross_fork_anchor` maps to `Unavailable` (`daemon_follower.rs:727-731`).
+The member logs `fork-crossing-unreachable` and retries forever. The same
+answer also came, transiently, from a designee that was still promoting: in
+32 of 35 crossing attempts in a passing test, a later retry crossed. One
+code meant both "wait" and "rebuild". Raft separates them: a follower that
+lacks entries the leader has compacted gets `InstallSnapshot`, and a node
+that is not yet serving as leader answers nothing a follower acts on.
+
+1. **Ready.** A `Fork` designee is ready for its new lineage when its
+   applied latest designation names it, its promotion for that designation
+   has succeeded, its published snapshot's lineage is the designation's, and its
+   registrations (decision 4) have committed. Until then it answers every
+   member stream (tail, follower, bootstrap and attach) `UNAVAILABLE`, with
+   nothing written. A designee whose generation is still promoting has no
+   replication service and already answers unavailable at the transport
+   (`stream_changelog`'s not-ready status), which the member reads the same
+   way. A designee that serves a snapshot which cannot yet give the answers
+   below, because its lineage is not the designation's or it cannot read its
+   anchor and minting fact, answers `UNAVAILABLE` too. It never answers
+   `BEHIND_FORK_ANCHOR` or `FOREIGN_LINEAGE` before it is ready.
+2. **The answers.** A ready designee classifies a tail or follower open from
+   its own retained state. The request gives a lineage L and a point p. The
+   inheritance fact that minted the designee's incarnation (Amendment 4
+   decision 1) names a predecessor lineage P and its tail T.
+   - If L continues into the designee's current lineage, the open proceeds
+     as today.
+   - If L has P's database, catalog and incarnation, continues into P
+     (ADR-0403 decision 6), and p is exactly T, the designee sends the
+     anchor alone (decision 2). This now applies to a follower open as well,
+     with no acknowledgement half.
+   - If L has P's database, catalog and incarnation, continues into P, and
+     p's sequence is below T's, the designee answers
+     `REPLICATION_REFUSAL_BEHIND_FORK_ANCHOR = 14` (`behind_fork_anchor`).
+     Under decision 1 the node is a prefix, so a rebuild discards nothing.
+     The answer writes nothing and comes before any hold check.
+   - Any other open is answered `FOREIGN_LINEAGE`: another database or
+     catalog, a sibling incarnation, one two or more `Fork`s old, or a newer
+     one. A point on P at or past T's sequence other than T is past its fork
+     point. Decision 10 governs it, and until its truncation path gives it
+     an answer of its own it is refused `FOREIGN_LINEAGE`. That fails closed
+     with the node's data kept.
+   Bootstrap admission is Amendment 4's, unchanged.
+3. **The member's action.**
+   - **Anchor.** The member crosses in place (decision 2). The receiver
+     already ends its stream on a frame of another incarnation
+     (`replication_follower_receiver.rs:738`), and that frame alone now
+     starts a crossing.
+   - **`BEHIND_FORK_ANCHOR`.** The member does not retry the open. It writes
+     `RDB-LOG-0309` once, with `retry=false`, reason `behind_fork_anchor` and
+     fix `check_cluster_status_for_the_rebuild_from_the_designee`. Then it
+     rebuilds under its anchor registration (decision 3, Amendment 3)
+     without an operator step, naming its own lineage P (Amendment 4). It
+     writes `RDB-LOG-0310` once it re-attaches. Before the swap the receiver
+     checks that its own tail is a prefix of the validated store's
+     predecessor tail (Amendment 4 decision 2). Otherwise it fails closed and
+     keeps its store.
+   - **`UNAVAILABLE`**, a typed refusal or the transport's. The member keeps
+     its store and retries the open at the worker's bounded backoff (250 ms
+     doubling to 30 s). It neither crosses nor rebuilds. A refusal lasting
+     `STALL_PERIOD` writes `RDB-LOG-0309` with `retry=true` and reason
+     `unavailable`, as today.
+   - **`FOREIGN_LINEAGE`.** The member neither crosses nor rebuilds. It keeps
+     its store and stops replicating, and it writes `RDB-LOG-0309` at once
+     with `retry=false` and reason `foreign_lineage`, as other terminal
+     refusals do. `FOREIGN_LINEAGE` no longer starts a crossing.
+   - A typed refusal that arrives as a stream's first item is the same
+     answer as one returned by the open. `try_cross_fork_anchor` and the
+     worker decode it rather than map it to `Unavailable`.
+4. **`BOOTSTRAP_NOT_PERMITTED`.** The two refusals do not overlap.
+   `BEHIND_FORK_ANCHOR` answers a stream open, and `BOOTSTRAP_NOT_PERMITTED`
+   answers the bootstrap that follows it. A member behind the anchor has
+   streamed nothing under the new epoch, so its registration is still at
+   the anchor and Amendment 3 decision 1 admits its bootstrap. If that
+   bootstrap is refused `BOOTSTRAP_NOT_PERMITTED`, its registration has
+   progress, so its store was lost or replaced. Amendment 3 decision 6
+   applies: the member is terminal and is removed and added again. A
+   bootstrap refused `UNAVAILABLE`, or over the source's limits, is retried
+   (decision 3). If the vote moves to a newer designee during the rebuild,
+   the member discards the sibling (decision 3) and starts again at decision
+   2 with the newer designee.
+5. **Crash.** The answer writes nothing on either side. A member killed
+   after `BEHIND_FORK_ANCHOR` reopens, gets the same answer, and resumes any
+   rebuild from its durable intent and page (decision 3, Amendment 3
+   decision 7).
+6. **Text.** The acceptance commit appends to SPEC `CPC-029`: "Until its
+   applied latest designation names it, its promotion has succeeded, its
+   published lineage is that designation's and its registrations under
+   `CPC-012` have committed, a `Fork` designee MUST answer every member
+   stream `UNAVAILABLE`. A ready designee MUST answer a tail or follower open
+   of the predecessor lineage its minting inheritance fact names with that
+   anchor alone at exactly the fact's predecessor tail, and as
+   `BEHIND_FORK_ANCHOR` below it. It MUST answer any other tail or follower
+   open of an incarnation other than its own as `FOREIGN_LINEAGE`, writing
+   nothing for any of these. A member MUST rebuild under this requirement on
+   `BEHIND_FORK_ANCHOR`, MUST retry `UNAVAILABLE` with bounded backoff
+   without crossing or rebuilding, and MUST neither cross nor rebuild on
+   `FOREIGN_LINEAGE`."
+7. **Design tests.** Interface safety: the only change to the application,
+   CLI, MCP or SDK surface is one output-only refusal value on the member
+   replication protocol, with its descriptor, client vectors and schema
+   hashes. No caller, member or setting chooses between crossing, retrying
+   and rebuilding. The source decides from its own retained fact, and the
+   receiver checks again that its tail is a prefix before it discards
+   anything. No answer lets a member discard a frame past its fork point.
+   Scale: the minting-fact read Amendment 4 already makes, once per open of
+   the predecessor lineage, and an in-memory readiness check.
+8. **Package and checks.** WP-984 implements this amendment within its
+   allowed paths. The proofs are real-daemon tests in
+   `tests/replication_control_plane/`, RED on the unpatched build first and
+   tagged `CPC-029` and `CPC-011`:
+   - `a_member_behind_minimum_resume_bootstraps_under_its_anchor_registration`
+     (Amendment 3, not yet written) also asserts the following. Once the
+     designee is ready, the member's open is answered
+     `BEHIND_FORK_ANCHOR`. It logs `RDB-LOG-0309` once with `retry=false`
+     and reason `behind_fork_anchor`, and never retries a crossing. It is rebuilt and
+     attaches. RED: it retries the crossing forever.
+   - `a_member_at_the_tail_crosses_in_place_after_a_slow_promotion`: the
+     designee is held after its cutover commits and before it is ready.
+     While it is held, a voter exactly at the predecessor tail is answered
+     only `UNAVAILABLE` and does not cross. After release it crosses in
+     place, writes no bootstrap hold or rebuild intent, and its
+     acknowledgement releases the retried write. RED: the held designee
+     answers `FOREIGN_LINEAGE`, or sends the anchor before it is ready.
+   - `a_foreign_lineage_is_refused_and_neither_crossed_nor_rebuilt`: after
+     a `Fork`, the designee answers `FOREIGN_LINEAGE` as the first item to
+     each of these member streams: another database, another catalog, and
+     an incarnation that is neither its own nor the one its fact names. It
+     writes no bootstrap hold, and the registration bytes are unchanged. In
+     `tests/replication_follower/`, a follower whose source answers its
+     crossing `FOREIGN_LINEAGE` logs `RDB-LOG-0309` at once with
+     `retry=false`, writes no rebuild intent, and leaves its store
+     byte-identical. RED: it retries forever.
+   The fixtures commit adds `REPLICATION_REFUSAL_BEHIND_FORK_ANCHOR = 14`
+   with its descriptors, client vectors and schema hashes for human fixture
+   review. The handbook's `RDB-LOG-0309` reasons gain `behind_fork_anchor`.
 
 ## Options considered
 
