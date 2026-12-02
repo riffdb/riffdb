@@ -305,61 +305,41 @@ async fn replication_tls_real_source_transfers_complete_bootstrap_and_attaches_e
         .authoritative_state_v3()
         .unwrap()
         .history();
-    let mut after = before;
+    // The point this primary process counted in memory for the follower's
+    // hold (`ADR-0413` Amendment 1 decision 1).
+    let hold = manifest.fence().hold_id();
+    let counted = || {
+        hook.source
+            .acknowledged_points()
+            .counted()
+            .into_iter()
+            .find(|(id, _, _)| *id == hold)
+            .map(|(_, _, point)| point)
+    };
     for attempt in 0..2 {
         applier.resume_stream().unwrap();
-        let mut tail = peer.open(claim.clone()).await.unwrap();
+        let tail = peer.open(claim.clone()).await.unwrap();
         // The open's acknowledgement is applied beside the stream (ADR-0416
-        // decision 2): the first one mints the hold receipt the stream then
-        // serves.
-        if attempt == 0 {
-            bounded(async {
-                while ports
-                    .published_changelog_snapshot_v3()
-                    .unwrap()
-                    .authoritative_state_v3()
-                    .unwrap()
-                    .history()
-                    == before
-                {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await;
-        }
-        publisher.observe_published_snapshot_v3(ports.published_changelog_snapshot_v3().unwrap());
-        let Some(ReplicationItem::Frame(bytes)) = bounded(tail.next_item()).await.unwrap() else {
-            panic!("acknowledgement tail")
-        };
-        let receipt = ChangelogFrameV3::decode(&bytes).unwrap();
+        // decision 2) and counted in memory after its read-only checks
+        // (ADR-0413 Amendment 1 decision 1). It appends no hold receipt
+        // (Amendment 2 decision 3), so the source's history is unchanged and
+        // the follower's exact successor is the next real commit, below.
+        bounded(async {
+            while counted() != Some(applied) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
         assert_eq!(
-            receipt.receipts()[0].binding().predecessor,
-            Some(applied.sequence())
-        );
-        if attempt == 0 {
-            applier.apply_frame(&bytes).unwrap();
-            applier.acknowledge_durable_position().unwrap();
-            after = ports
+            ports
                 .published_changelog_snapshot_v3()
                 .unwrap()
                 .authoritative_state_v3()
                 .unwrap()
-                .history();
-            assert_eq!(
-                after.tail().sequence(),
-                before.tail().sequence().checked_next().unwrap()
-            );
-        } else {
-            assert_eq!(
-                ports
-                    .published_changelog_snapshot_v3()
-                    .unwrap()
-                    .authoritative_state_v3()
-                    .unwrap()
-                    .history(),
-                after
-            );
-        }
+                .history(),
+            before,
+            "acknowledgement {attempt} appended nothing"
+        );
         drop(tail);
     }
     let locally_durable = applier.durable_position().unwrap();
@@ -408,7 +388,8 @@ async fn replication_tls_real_source_transfers_complete_bootstrap_and_attaches_e
     assert!(applied.sequence() > locally_durable.sequence());
     // ADR-0413 decision 1: the audit-only frame just applied is acknowledged
     // on the open stream within the quiet window, over the real wire, and the
-    // source records it as the hold's next receipt. Nothing reopens.
+    // source counts it in memory without a hold receipt (ADR-0413 Amendment 1
+    // decision 1, Amendment 2 decision 3). Nothing reopens.
     let history = || {
         ports
             .published_changelog_snapshot_v3()
@@ -419,10 +400,10 @@ async fn replication_tls_real_source_transfers_complete_bootstrap_and_attaches_e
     };
     assert_eq!(history().tail(), applied);
     // The open's own acknowledgement is the stream's first (ADR-0416
-    // decision 2) and may notify first; wait for the one that records
-    // `applied`.
+    // decision 2) and may notify first; wait for the one that counts
+    // `applied` in memory.
     let acknowledged = async {
-        while history().tail() == applied {
+        while counted() != Some(applied) {
             hook.acknowledged.notified().await;
         }
     };
@@ -436,9 +417,9 @@ async fn replication_tls_real_source_transfers_complete_bootstrap_and_attaches_e
         "acknowledging never reopens the stream"
     );
     assert_eq!(
-        history().tail().sequence(),
-        applied.sequence().checked_next().unwrap(),
-        "one hold receipt records the acknowledgement"
+        history().tail(),
+        applied,
+        "the acknowledgement is counted in memory and appends no hold receipt"
     );
     // The receive this test abandoned holds the writer's custody; the
     // receiver is dropped rather than closed.
