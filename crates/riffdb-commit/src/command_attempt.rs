@@ -2114,7 +2114,7 @@ impl ProvenanceBoundCommandAttempt {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{
         cell::{Cell, RefCell},
         collections::BTreeMap,
@@ -2472,6 +2472,16 @@ contract AttemptMaterialization version {version} {{
                 last_rejection: None,
             }),
         }
+    }
+
+    /// One fresh terminal-admission `CreateBudget` attempt, eligible for a
+    /// transaction-local serial micro-batch. Every call declares the same
+    /// conflict keys.
+    pub(crate) fn serial_group_attempt() -> PendingCommandAttempts {
+        let (mut pending, _) = execution_fixture();
+        pending.core.terminal_admission = true;
+        assert!(pending.serial_micro_batch_eligible());
+        pending
     }
 
     fn execution_fixture() -> (PendingCommandAttempts, ReadSnapshot) {

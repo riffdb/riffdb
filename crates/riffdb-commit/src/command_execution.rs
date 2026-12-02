@@ -2888,6 +2888,11 @@ where
     let empty = match opened {
         Ok(empty) => empty,
         Err(error) => {
+            // The refused first attempt still owns its conflict authority.
+            // Release it before the rest of the group retries one by one: a
+            // peer that needs one of its keys would otherwise wait on it
+            // until its request deadline.
+            drop(first_slot.take());
             let mut completed = vec![(first_index_for_open, Err(storage_error(error, lifecycle)))];
             let fallback = acquired
                 .into_iter()
@@ -3517,6 +3522,9 @@ where
                 Ok(snapshot) => snapshot,
                 Err(error) => {
                     empty.rollback();
+                    // Release the first attempt's conflict authority before
+                    // the rest of the group retries without it.
+                    drop(first);
                     let mut completed = vec![(first_index, Err(storage_error(error, lifecycle)))];
                     let fallback = acquired
                         .into_iter()
@@ -6697,6 +6705,9 @@ fn conflict_failure(
         detail: CommandExecutionErrorDetail::Conflict(error),
     }
 }
+
+#[cfg(test)]
+mod refused_open_tests;
 
 #[cfg(test)]
 mod tests {
