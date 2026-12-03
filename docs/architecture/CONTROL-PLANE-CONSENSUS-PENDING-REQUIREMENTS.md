@@ -512,7 +512,7 @@ may have observed the suffix; causal tokens naming it fail closed after the
 
 *Order.* (1) Under its exclusive owner the node computes the fork point, the
 range and the history hashes at the fork point, the first suffix frame and the
-head. (2) It asks the primary to record `SuffixDiscarded`; the primary checks
+head. (2) Its follower open past the fork point asks the primary to record the receipt (ADR-0410 Amendment 8); the primary checks
 that the fork point is on its lineage with a matching hash and commits an
 audit receipt through the coordinator, idempotent by node id, incarnation and
 range, and quorum-acknowledged. (3) The node writes a CRC intent file naming

@@ -1670,7 +1670,14 @@ amend Stage B so the asynchronous tier precedes and does not require consensus.
   all designated under quorum acknowledgement MUST truncate exactly that suffix
   and re-attach without operator action; any other diverged node MUST be refused
   as `history_diverged` with its data kept and MUST rejoin only through `riffdb
-  follower rebootstrap`, whose receipt records accepted loss.
+  follower rebootstrap`, whose receipt records accepted loss. `riffdb follower
+  rebootstrap` MUST commit on the designated primary, under the operator
+  authority and never an application role, an audited accepted-loss permission
+  naming the node, at most one outstanding per node, which lapses when consumed,
+  at the next designation, or when the node leaves the membership; the node's
+  next follower open past its fork point MUST consume it by `CPC-019`'s receipt
+  marked accepted loss, in one transaction, before the node rebuilds whole from
+  the designee.
 - `CPC-012`: A new primary MUST register every member and learner at its own
   lineage, with the hold at its anchor, through the audited registration
   operation before admitting writes, and the registration of a current member
@@ -1714,7 +1721,14 @@ amend Stage B so the asynchronous tier precedes and does not require consensus.
   chained digests; MUST remove only frames past the fork point; MUST complete or
   resume after a crash at any step without serving, acknowledging or reporting a
   position the receipt does not cover; and resume MUST NOT remove a frame
-  outside the receipt's range.
+  outside the receipt's range. A ready `Fork` designee MUST commit that receipt,
+  and only then answer `TRUNCATE_SUFFIX`, for a follower open bound to a member
+  that names the predecessor incarnation its minting fact names above that
+  fact's predecessor tail, when every epoch from that tail's through the open's
+  lineage epoch was designated under quorum or an accepted-loss permission under
+  `CPC-011` covers the node; it MUST answer every other open above that tail
+  `HISTORY_DIVERGED`. The receipt's first digest MUST be the history hash at the
+  fork point, and its last and chained digest the node's tail history hash.
 - `CPC-020`: A linearizable read MUST be answered, and a local-acknowledgement
   write released, only after a heartbeat round broadcast after the read's
   snapshot or the write's durability is acknowledged by a majority of every
@@ -1859,18 +1873,19 @@ amend Stage B so the asynchronous tier precedes and does not require consensus.
   every member stream `UNAVAILABLE`. A ready designee MUST answer a tail or
   follower open of the predecessor lineage its minting inheritance fact names
   with that anchor alone at exactly the fact's predecessor tail, and as
-  `BEHIND_FORK_ANCHOR` below it. It MUST answer any other tail or follower open
-  of an incarnation other than its own as `FOREIGN_LINEAGE`, writing nothing for
-  any of these. A member MUST rebuild under this requirement on
-  `BEHIND_FORK_ANCHOR`, MUST retry `UNAVAILABLE` with bounded backoff without
-  crossing or rebuilding, and MUST neither cross nor rebuild on
-  `FOREIGN_LINEAGE`. Every bootstrap stream, at its begin and at each resume,
-  MUST state the sender's current lineage with its manifest. A receiver MUST
-  accept the artifact only when its vote admits the stated epoch and the
-  manifest's lineage continues into the stated lineage, MUST NOT refuse an
-  artifact because the artifact's own epoch is below its vote, and MUST NOT
-  persist a statement; the source's epoch under which a rebuilt store is swapped
-  in is the epoch the latest stream stated.
+  `BEHIND_FORK_ANCHOR` below it. It MUST answer a tail or follower open of that
+  predecessor incarnation above that tail under `CPC-019`, and any other tail or
+  follower open of an incarnation other than its own as `FOREIGN_LINEAGE`,
+  writing nothing for any of these except `CPC-019`'s receipt. A member MUST
+  rebuild under this requirement on `BEHIND_FORK_ANCHOR`, MUST retry
+  `UNAVAILABLE` with bounded backoff without crossing or rebuilding, and MUST
+  neither cross nor rebuild on `FOREIGN_LINEAGE`. Every bootstrap stream, at its
+  begin and at each resume, MUST state the sender's current lineage with its
+  manifest. A receiver MUST accept the artifact only when its vote admits the
+  stated epoch and the manifest's lineage continues into the stated lineage,
+  MUST NOT refuse an artifact because the artifact's own epoch is below its
+  vote, and MUST NOT persist a statement; the source's epoch under which a
+  rebuilt store is swapped in is the epoch the latest stream stated.
 - `CPC-030`: A node MUST join a control-plane cluster only by starting with the
   join file that `member add` or `cluster status` wrote. `member add` MUST mint
   the joiner's node id and registration hold on the designated primary from
