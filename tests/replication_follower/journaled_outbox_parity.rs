@@ -348,9 +348,7 @@ async fn follower_applies_journaled_transitions_as_ordinary_history() {
     stop(&mut primary);
     let (lineage, admin, _) = seed_primary(&fixture.database("primary"));
     let baseline = oracle::baseline(&fixture.database("primary"));
-    let yields = fixture.root().join("qualification-yields.tsv");
-    let yields_env = [("RIFFDB_TEST_QUALIFICATION_YIELDS", yields.to_str().unwrap())];
-    primary = fixture.start_with_env("primary", None, &yields_env);
+    primary = fixture.start("primary", None);
     let mut client = fixture.client("primary").await;
     let replication = create_replication_capability(&mut client, &admin).await;
     let (module_hash, actor) = deploy(&mut client, &admin).await;
@@ -384,7 +382,7 @@ async fn follower_applies_journaled_transitions_as_ordinary_history() {
     // The transitions: claims and successes for every allocation, and a
     // consumer's leases and acknowledgements, with the follower stopped so
     // no acknowledgement turn interleaves a direct receipt.
-    primary = fixture.start_with_env("primary", None, &yields_env);
+    primary = fixture.start("primary", None);
     let mut client = fixture.client("primary").await;
     for ordinal in 0..DELIVERED {
         allocate(&mut client, &actor, ordinal).await;
@@ -405,7 +403,7 @@ async fn follower_applies_journaled_transitions_as_ordinary_history() {
     // Events the promoted follower must deliver: committed with no outbox
     // worker running, so they stay pending.
     without_outbox(&fixture, "primary");
-    primary = fixture.start_with_env("primary", None, &yields_env);
+    primary = fixture.start("primary", None);
     let mut client = fixture.client("primary").await;
     let mut last_commit = 0;
     for ordinal in DELIVERED..DELIVERED + REMAINING {
@@ -425,16 +423,18 @@ async fn follower_applies_journaled_transitions_as_ordinary_history() {
         &fixture.database("follower"),
         last_commit,
     );
-    let counted = std::fs::read_to_string(&yields).unwrap_or_default();
-    let moved = counted
-        .lines()
-        .filter_map(|line| line.split_once('\t'))
-        .filter_map(|(_, count)| count.split('\t').next()?.trim().parse::<u64>().ok())
-        .sum::<u64>();
-    assert_eq!(
-        moved, 0,
-        "a transition frame moved the qualification epoch:\n{counted}"
-    );
+    // The qualification epoch (ADR-0416) is consulted only when a prepared
+    // follower acknowledgement is submitted at a writer turn. Under Standard
+    // an attached follower's acknowledgements take no turn: its hold rides
+    // hold-advance offers on materializing commits (ADR-0413 Amendment 2),
+    // and this follower's bootstrap attach drains under the barrier, so no
+    // submission happens here and the daemon's test-only yield counter is
+    // never written. That transition frames keep the epoch is proven where
+    // the epoch is read directly: `an_independent_write_keeps_the_
+    // qualification_epoch::{on_a_journaled_outbox_transition,
+    // on_a_journaled_event_consumer_transition}` journal each kind, then
+    // materialize it in place, and assert the epoch and a bound validation
+    // unchanged after both.
 
     // Promote the follower; it then delivers the pending events.
     primary = fixture.start("primary", None);
