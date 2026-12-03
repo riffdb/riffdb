@@ -15,9 +15,22 @@ amends:
 supersedes: []
 requirements: [EFF-002, CON-002, CON-003, CON-004, CON-006, REC-001, REC-002, REP-002]
 packages: [WP-1012]
-# Obligations are added at WP-1012 closure, as ADR-0317 and ADR-0410 did:
-# no proof exists before building. Planned proofs (Checks): sustained_delivery_beside_ordered_writes_never_drains, journaled_transition_crash_at_each_step_applies_exactly_once, follower_applies_journaled_transitions_as_ordinary_history.
-obligations: []
+# Obligations were added at WP-1012 closure, as ADR-0317 and ADR-0410 did:
+# no proof existed before building. OBL-0418-1 replaces ADR-0417's withdrawn
+# OBL-0417-1 (ADR-0417 Amendment 2 item 6).
+obligations:
+  - id: OBL-0418-1
+    package: WP-1012
+    summary: Through a real daemon under production durability, outbox delivery and consumer acknowledgement beside ordered writes keep commit-to-sink delivery lag p99 at most 1 s and maximum at most 2 s during load, empty the backlog within 5 s of load stopping, and take no drain, checkpoint wait, direct commit, on-demand checkpoint or rotation before fullness
+    proof: sustained_delivery_beside_ordered_writes_never_drains
+  - id: OBL-0418-2
+    package: WP-1012
+    summary: A process kill at every step of a journaled outbox or event-consumer transition, from staging through the checkpoint commit, applies each acknowledged transition exactly once; two recoveries agree, create no commit, event or receipt, and the sink never receives an event whose claim was not durable
+    proof: journaled_transition_crash_at_each_step_applies_exactly_once
+  - id: OBL-0418-3
+    package: WP-1012
+    summary: Journaled outbox and event-consumer transitions reach a follower as ordinary history through its one applier; its outbox status, consumer and delivery rows and receipt chain equal the primary's, no transition frame moves the qualification epoch, and once promoted it delivers the events still pending
+    proof: follower_applies_journaled_transitions_as_ordinary_history
 review_triggers:
   - A Standard outbox or event-consumer transition commits directly to redb, materializes journal frames, or waits for a checkpoint, under the writer lease or otherwise.
   - A claim, lease, acknowledgement or status change is returned, or an event is delivered, before the frame carrying it is durable and published.
