@@ -26,3 +26,4 @@ RDB-PROJECTION-0103	query	retry	retry_later	no query snapshot satisfies the requ
 RDB-PROJECTION-0104	query	refresh_contract	pin_active_module	nearest query requires a compiler-owned projected source
 RDB-REP-0101	control	correct_request		operation is unavailable in follower mode
 RDB-REP-0102	control	contact_operator		primary is durably fenced
+RDB-CAPACITY-0102	capacity	contact_operator	free_storage_or_retain_less	database storage capacity is exhausted

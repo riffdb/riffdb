@@ -505,6 +505,7 @@ enum-value riffdb.v1.PublicErrorKind 11 PUBLIC_ERROR_KIND_OVERLOADED
 enum-value riffdb.v1.PublicErrorKind 12 PUBLIC_ERROR_KIND_HISTORY_PRUNED
 enum-value riffdb.v1.PublicErrorKind 13 PUBLIC_ERROR_KIND_FOLLOWER_MODE
 enum-value riffdb.v1.PublicErrorKind 14 PUBLIC_ERROR_KIND_PRIMARY_FENCED
+enum-value riffdb.v1.PublicErrorKind 15 PUBLIC_ERROR_KIND_STORAGE_CAPACITY_EXHAUSTED
 enum-value riffdb.v1.ReplicationRefusal 0 REPLICATION_REFUSAL_UNSPECIFIED
 enum-value riffdb.v1.ReplicationRefusal 1 REPLICATION_REFUSAL_FOREIGN_LINEAGE
 enum-value riffdb.v1.ReplicationRefusal 10 REPLICATION_REFUSAL_AUTHORIZATION_DENIED

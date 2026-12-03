@@ -58,7 +58,7 @@
     {
       "kind": "typescript",
       "path": "fixtures/driver/conformance-app/generated/typescript/client.ts",
-      "sha256": "8f9daab4834bdcd3bd8d75f4c5d0be03d8183638bc3307bb0bf6faa242519a40"
+      "sha256": "f588a603583f4e7dcf136d81969628390f990bf788942d4807922c8e232a432d"
     }
   ],
   "observation": {
@@ -81,7 +81,7 @@
   "schema": "riffdb.unary-delete-preimage-external-acceptance/v1",
   "source_lock": {
     "path": "fixtures/driver/conformance-app/riffdb.application.lock.json",
-    "sha256": "2f6e54d609381329a78b9eac48777eb675e0cf7b7836db1d85f2c8055fa36605"
+    "sha256": "bd396540e4a35ad015485a959a46686a23424360f136b45dd8c0a85069c8e3e6"
   },
   "status": "passed",
   "verified_semantics": {
