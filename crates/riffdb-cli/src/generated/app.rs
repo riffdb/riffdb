@@ -18222,6 +18222,10 @@ fn render_cluster_refusal(identity: CommandIdentity, refusal: i32) -> Terminal {
         Ok(Refusal::InvalidPolicy) => ("cluster_invalid_policy", "the policy is invalid"),
         Ok(Refusal::AlreadyInitialised) => ("cluster_already_initialised", "this node already holds a control store or belongs to a cluster"),
         Ok(Refusal::TargetBehind) => ("cluster_target_behind", "the switchover target did not acknowledge the hand-off point in time; nothing was written"),
+        Ok(Refusal::Designated) => ("cluster_designated", "a primary is already designated in this term; use cluster switchover to move it"),
+        Ok(Refusal::NoMajority) => ("cluster_no_majority", "frontier reports from a majority of every voter configuration could not be collected; nothing was written"),
+        Ok(Refusal::TargetNotFrontier) => ("cluster_target_not_frontier", "another voter's frontier ranks above the target's; nothing was written"),
+        Ok(Refusal::LossNotAccepted) => ("cluster_loss_not_accepted", "the promotion could lose writes acknowledged under local acknowledgement; repeat with --accept-loss to accept it"),
         Ok(Refusal::Unspecified) | Err(_) => ("output_render_failed", "output rendering failed"),
     };
     local_error(identity, code, message)

@@ -68,7 +68,9 @@ pub fn change_cluster_request_from_proto(
         )?),
         // ADR-0387 Amendment 2 and ADR-0410 Amendment 8 decision 10: refused
         // until the service carries the arms.
-        Change::SwitchoverTo(_) | Change::RebootstrapMember(_) => return Err(invalid_request()),
+        Change::SwitchoverTo(_) | Change::RebootstrapMember(_) | Change::Promote(_) => {
+            return Err(invalid_request());
+        }
     };
     let request = ChangeClusterRequest::new(change).map_err(|_| invalid_request())?;
     Ok((request_id, request))

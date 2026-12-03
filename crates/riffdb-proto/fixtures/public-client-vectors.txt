@@ -318,7 +318,11 @@ enum-value riffdb.v1.ClusterRefusal 14 CLUSTER_REFUSAL_BARRIER_NOT_COVERED
 enum-value riffdb.v1.ClusterRefusal 15 CLUSTER_REFUSAL_INVALID_POLICY
 enum-value riffdb.v1.ClusterRefusal 16 CLUSTER_REFUSAL_ALREADY_INITIALISED
 enum-value riffdb.v1.ClusterRefusal 17 CLUSTER_REFUSAL_TARGET_BEHIND
+enum-value riffdb.v1.ClusterRefusal 18 CLUSTER_REFUSAL_DESIGNATED
+enum-value riffdb.v1.ClusterRefusal 19 CLUSTER_REFUSAL_NO_MAJORITY
 enum-value riffdb.v1.ClusterRefusal 2 CLUSTER_REFUSAL_NOT_LEADER
+enum-value riffdb.v1.ClusterRefusal 20 CLUSTER_REFUSAL_TARGET_NOT_FRONTIER
+enum-value riffdb.v1.ClusterRefusal 21 CLUSTER_REFUSAL_LOSS_NOT_ACCEPTED
 enum-value riffdb.v1.ClusterRefusal 3 CLUSTER_REFUSAL_IN_PROGRESS
 enum-value riffdb.v1.ClusterRefusal 4 CLUSTER_REFUSAL_ALREADY_MEMBER
 enum-value riffdb.v1.ClusterRefusal 5 CLUSTER_REFUSAL_INVALID_RECORD

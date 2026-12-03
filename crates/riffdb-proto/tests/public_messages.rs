@@ -3127,3 +3127,42 @@ fn fence_evidence_phase_checks_selection_and_complete_wire_bounds() {
     mixed.extend_from_slice(&[0x0a, 1, 5]); // another oneof item
     assert!(decode_public_message::<v1::StreamChangelogResponse>(&mixed).is_err());
 }
+
+/// ADR-0387 decision 12, Amendment 2 item 4, Amendment 3 item 1 and
+/// ADR-0410 Amendment 8 decision 10: `switchover_to` (8),
+/// `rebootstrap_member` (9) and `promote` (10) pass public validation with a
+/// nonzero node, and a zero node is refused.
+// req: CPC-013
+#[test]
+fn change_cluster_admits_switchover_rebootstrap_and_promote_arms() {
+    use v1::change_cluster_request::Change;
+    let request = |change| v1::ChangeClusterRequest {
+        request_id: uuid_v7(),
+        change: Some(change),
+    };
+    for change in [
+        Change::SwitchoverTo(2),
+        Change::RebootstrapMember(3),
+        Change::Promote(v1::ClusterPromotion {
+            target: 2,
+            accept_loss: true,
+        }),
+    ] {
+        let encoded = request(change.clone()).encode_to_vec();
+        assert_eq!(
+            decode_public_message::<v1::ChangeClusterRequest>(&encoded).ok(),
+            Some(request(change)),
+        );
+    }
+    for change in [
+        Change::SwitchoverTo(0),
+        Change::RebootstrapMember(0),
+        Change::Promote(v1::ClusterPromotion {
+            target: 0,
+            accept_loss: false,
+        }),
+    ] {
+        let encoded = request(change).encode_to_vec();
+        assert!(decode_public_message::<v1::ChangeClusterRequest>(&encoded).is_err());
+    }
+}

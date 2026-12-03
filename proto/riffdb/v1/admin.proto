@@ -1329,6 +1329,18 @@ enum ClusterRefusal {
   // The switchover target did not acknowledge the hand-off point within the
   // lease duration; nothing was written (ADR-0387 Amendment 2 item 4).
   CLUSTER_REFUSAL_TARGET_BEHIND = 17;
+  // `cluster promote`: this term already holds a designation of another
+  // node; a serving primary is moved by `cluster switchover` (ADR-0387
+  // Amendment 3 item 2).
+  CLUSTER_REFUSAL_DESIGNATED = 18;
+  // `cluster promote`: frontier reports from a majority of every voter
+  // configuration could not be collected; nothing was written.
+  CLUSTER_REFUSAL_NO_MAJORITY = 19;
+  // `cluster promote`: another reporter's frontier ranks above the target's.
+  CLUSTER_REFUSAL_TARGET_NOT_FRONTIER = 20;
+  // `cluster promote`: an epoch designated under local acknowledgement could
+  // lose an acknowledged write; repeat with `--accept-loss` to accept it.
+  CLUSTER_REFUSAL_LOSS_NOT_ACCEPTED = 21;
 }
 
 message GetClusterStatusRequest {
@@ -1382,7 +1394,20 @@ message ChangeClusterRequest {
     // 10): an audited accepted-loss permission for the node, consumed by
     // its next follower open past its fork point.
     uint64 rebootstrap_member = 9;
+    // `riffdb cluster promote --target <node> [--accept-loss]` (ADR-0387
+    // decision 12 and Amendment 3): designates the voter whose frontier
+    // ranks highest, recording accepted loss only when it is needed.
+    ClusterPromotion promote = 10;
   }
+}
+
+// An operator promotion (ADR-0387 Amendment 3 item 1).
+message ClusterPromotion {
+  // The voter to designate; nonzero.
+  uint64 target = 1;
+  // Accepts the loss of writes acknowledged only under local
+  // acknowledgement, which the designation then records.
+  bool accept_loss = 2;
 }
 
 message ChangeClusterResponse {

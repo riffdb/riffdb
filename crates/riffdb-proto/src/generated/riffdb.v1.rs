@@ -1403,7 +1403,10 @@ pub struct ClusterInitialization {
 pub struct ChangeClusterRequest {
     #[prost(bytes = "vec", tag = "1")]
     pub request_id: ::prost::alloc::vec::Vec<u8>,
-    #[prost(oneof = "change_cluster_request::Change", tags = "2, 3, 4, 5, 6, 7, 8, 9")]
+    #[prost(
+        oneof = "change_cluster_request::Change",
+        tags = "2, 3, 4, 5, 6, 7, 8, 9, 10"
+    )]
     pub change: ::core::option::Option<change_cluster_request::Change>,
 }
 /// Nested message and enum types in `ChangeClusterRequest`.
@@ -1426,7 +1429,16 @@ pub mod change_cluster_request {
         SwitchoverTo(u64),
         #[prost(uint64, tag = "9")]
         RebootstrapMember(u64),
+        #[prost(message, tag = "10")]
+        Promote(super::ClusterPromotion),
     }
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ClusterPromotion {
+    #[prost(uint64, tag = "1")]
+    pub target: u64,
+    #[prost(bool, tag = "2")]
+    pub accept_loss: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ChangeClusterResponse {
@@ -3399,6 +3411,10 @@ pub enum ClusterRefusal {
     InvalidPolicy = 15,
     AlreadyInitialised = 16,
     TargetBehind = 17,
+    Designated = 18,
+    NoMajority = 19,
+    TargetNotFrontier = 20,
+    LossNotAccepted = 21,
 }
 impl ClusterRefusal {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -3429,6 +3445,10 @@ impl ClusterRefusal {
             Self::InvalidPolicy => "CLUSTER_REFUSAL_INVALID_POLICY",
             Self::AlreadyInitialised => "CLUSTER_REFUSAL_ALREADY_INITIALISED",
             Self::TargetBehind => "CLUSTER_REFUSAL_TARGET_BEHIND",
+            Self::Designated => "CLUSTER_REFUSAL_DESIGNATED",
+            Self::NoMajority => "CLUSTER_REFUSAL_NO_MAJORITY",
+            Self::TargetNotFrontier => "CLUSTER_REFUSAL_TARGET_NOT_FRONTIER",
+            Self::LossNotAccepted => "CLUSTER_REFUSAL_LOSS_NOT_ACCEPTED",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -3456,6 +3476,10 @@ impl ClusterRefusal {
             "CLUSTER_REFUSAL_INVALID_POLICY" => Some(Self::InvalidPolicy),
             "CLUSTER_REFUSAL_ALREADY_INITIALISED" => Some(Self::AlreadyInitialised),
             "CLUSTER_REFUSAL_TARGET_BEHIND" => Some(Self::TargetBehind),
+            "CLUSTER_REFUSAL_DESIGNATED" => Some(Self::Designated),
+            "CLUSTER_REFUSAL_NO_MAJORITY" => Some(Self::NoMajority),
+            "CLUSTER_REFUSAL_TARGET_NOT_FRONTIER" => Some(Self::TargetNotFrontier),
+            "CLUSTER_REFUSAL_LOSS_NOT_ACCEPTED" => Some(Self::LossNotAccepted),
             _ => None,
         }
     }

@@ -12551,6 +12551,9 @@ fn preflight_cluster_learner(input: &[u8]) -> Result<(), PublicWireError> {
 fn preflight_cluster_voter_replacement(input: &[u8]) -> Result<(), PublicWireError> {
     preflight_nested_message(input, 2, &[], &[], &[], &[])
 }
+fn preflight_cluster_promotion(input: &[u8]) -> Result<(), PublicWireError> {
+    preflight_nested_message(input, 2, &[], &[], &[], &[])
+}
 fn preflight_get_cluster_status(input: &[u8]) -> Result<(), PublicWireError> {
     preflight_nested_message(input, 1, &[], &[], &[], &[])
 }
@@ -12578,14 +12581,15 @@ fn preflight_change_cluster(input: &[u8]) -> Result<(), PublicWireError> {
     preflight_nested_message_with_limit(
         input,
         MAX_PUBLIC_REQUEST_BYTES,
-        7,
+        10,
         &[],
-        &[&[2, 3, 4, 5, 6, 7]],
+        &[&[2, 3, 4, 5, 6, 7, 8, 9, 10]],
         &[
             NestedRule { field: 2, preflight: preflight_cluster_learner },
             NestedRule { field: 5, preflight: preflight_cluster_voter_replacement },
             NestedRule { field: 6, preflight: preflight_cluster_policy },
             NestedRule { field: 7, preflight: preflight_cluster_initialization },
+            NestedRule { field: 10, preflight: preflight_cluster_promotion },
         ],
         &[],
     )
@@ -12675,6 +12679,7 @@ fn validate_change_cluster(message: &v1::ChangeClusterRequest) -> Result<(), Pub
         | v1::change_cluster_request::Change::RemoveMember(node)
         | v1::change_cluster_request::Change::RebootstrapMember(node)
         | v1::change_cluster_request::Change::SwitchoverTo(node) => cluster_node(*node),
+        v1::change_cluster_request::Change::Promote(promotion) => cluster_node(promotion.target),
         v1::change_cluster_request::Change::ReplaceVoter(replacement) => {
             cluster_node(replacement.voter_node_id)?;
             cluster_node(replacement.learner_node_id)
@@ -12693,7 +12698,7 @@ fn validate_change_cluster_response(message: &v1::ChangeClusterResponse) -> Resu
 }
 impl_public_message!(v1::GetClusterStatusRequest, MAX_PUBLIC_REQUEST_BYTES, 1, &[], &[], preflight_get_cluster_status, validate_get_cluster_status);
 impl_public_message!(v1::GetClusterStatusResponse, MAX_PUBLIC_RESPONSE_BYTES, 2, &[], &[&[1, 2]], preflight_get_cluster_status_response, validate_get_cluster_status_response);
-impl_public_message!(v1::ChangeClusterRequest, MAX_PUBLIC_REQUEST_BYTES, 7, &[], &[&[2, 3, 4, 5, 6, 7]], preflight_change_cluster, validate_change_cluster);
+impl_public_message!(v1::ChangeClusterRequest, MAX_PUBLIC_REQUEST_BYTES, 10, &[], &[&[2, 3, 4, 5, 6, 7, 8, 9, 10]], preflight_change_cluster, validate_change_cluster);
 impl_public_message!(v1::ChangeClusterResponse, MAX_PUBLIC_RESPONSE_BYTES, 2, &[], &[&[1, 2]], preflight_change_cluster_response, validate_change_cluster_response);
 
 #[cfg(test)]
@@ -13136,7 +13141,7 @@ pub const GENERATED_PUBLIC_VALIDATION_MESSAGES: &[GeneratedPublicValidationMessa
     GeneratedPublicValidationMessage { tag: 64, operation: "AbandonSaga", request: "riffdb.v1.AbandonSagaRequest", request_fields: 3, response: "riffdb.v1.AbandonSagaResponse", response_fields: 2, request_bytes: 1048576, response_bytes: 4194304 },
     GeneratedPublicValidationMessage { tag: 65, operation: "AcknowledgePromotionReceiptLoss", request: "riffdb.v1.AcknowledgePromotionReceiptLossRequest", request_fields: 1, response: "riffdb.v1.AcknowledgePromotionReceiptLossResponse", response_fields: 1, request_bytes: 1048576, response_bytes: 4194304 },
     GeneratedPublicValidationMessage { tag: 66, operation: "GetClusterStatus", request: "riffdb.v1.GetClusterStatusRequest", request_fields: 1, response: "riffdb.v1.GetClusterStatusResponse", response_fields: 2, request_bytes: 1048576, response_bytes: 4194304 },
-    GeneratedPublicValidationMessage { tag: 67, operation: "ChangeCluster", request: "riffdb.v1.ChangeClusterRequest", request_fields: 9, response: "riffdb.v1.ChangeClusterResponse", response_fields: 2, request_bytes: 1048576, response_bytes: 4194304 },
+    GeneratedPublicValidationMessage { tag: 67, operation: "ChangeCluster", request: "riffdb.v1.ChangeClusterRequest", request_fields: 10, response: "riffdb.v1.ChangeClusterResponse", response_fields: 2, request_bytes: 1048576, response_bytes: 4194304 },
 ];
 /// Descriptor-checked audit-exempt maintenance declaration (ADR-0203).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
