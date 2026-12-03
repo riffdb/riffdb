@@ -44109,6 +44109,7 @@ work_packages:
   - tests/storage_recovery/journal_daemon_support.rs
   - tests/replication_follower.rs
   - tests/replication_follower/journaled_outbox_parity.rs
+  - tests/replication_follower/stream_lifetime.rs
   - benchmarks/perf-surface/**
   - docs/backup-restore.md
   - docs/compatibility.md
