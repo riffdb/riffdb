@@ -598,15 +598,17 @@ pub(super) async fn open_managed_with_maintenance(
         // (rebuild), foreign (terminal) or unavailable (retried by the next
         // anchor it sends) (Amendment 5 decision 3).
         if crate::control_plane_host::take_fork_crossing() {
-            use crate::control_plane_host::CrossingOutcome;
             let outcome = try_cross_fork_anchor(maint, peer).await;
             #[cfg(feature = "test-fixtures")]
-            crate::control_plane_host::fixture::observe(match outcome {
-                CrossingOutcome::Crossed => "fork-crossed",
-                CrossingOutcome::Behind => "fork-crossing-behind",
-                CrossingOutcome::Foreign => "fork-crossing-refused",
-                CrossingOutcome::Unavailable => "fork-crossing-unavailable",
-            });
+            {
+                use crate::control_plane_host::CrossingOutcome;
+                crate::control_plane_host::fixture::observe(match outcome {
+                    CrossingOutcome::Crossed => "fork-crossed",
+                    CrossingOutcome::Behind => "fork-crossing-behind",
+                    CrossingOutcome::Foreign => "fork-crossing-refused",
+                    CrossingOutcome::Unavailable => "fork-crossing-unavailable",
+                });
+            }
             crate::control_plane_host::fork_crossing_done(outcome);
         }
         // Under a control plane the store's own lineage governs: it moves
