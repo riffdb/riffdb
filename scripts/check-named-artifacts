@@ -127,7 +127,17 @@ def package_states(root)
   states
 end
 
-RETIRED_ARTIFACTS = Set["docs/known-limitations.md"].freeze
+# Artifacts an accepted record deleted on purpose. An earlier record may still
+# name one as history; the name is not a claim that it exists. ADR-0399
+# decision 8 deletes the pinned earlier binaries and the main record registries
+# (WP-998), which ADR-0384's Consequences describe.
+RETIRED_ARTIFACTS = Set[
+  "docs/known-limitations.md",
+  "fixtures/compatibility/previous-binaries-v1.json",
+  "fixtures/compatibility/main-record-registries-v1.txt",
+  "scripts/build-previous-binaries",
+  "scripts/generate-main-record-registries"
+].freeze
 
 def missing_artifacts(root)
   missing = []
