@@ -861,9 +861,12 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // no table recipe changed. Renewed for WP-1012: offline archive
         // restore and contract migration open through
         // `open_with_commit_and_extent_profile`, a wrapper over the existing
-        // extent-profile open; no table recipe changed.
+        // extent-profile open; no table recipe changed. Renewed for ADR-0418
+        // Amendment 1: frame headroom reports whether the frame took the
+        // bounded backpressure, and offline maintenance opens in the extent
+        // profile the store records; no table recipe changed.
         "store.rs",
-        "6995c30ecb252c82cb55f00c64b658c3ee16bc28ca5206352e55e5bbbca7affa",
+        "d2a84c774a3c3f8bbc6b25c8511a698be9453412709c017cef6962c70ff39f42",
     ),
     (
         // Renewed for WP-978 (ADR-0399): `SourceCreation::LegacyFixture`,
