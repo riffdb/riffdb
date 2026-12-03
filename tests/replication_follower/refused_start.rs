@@ -26,13 +26,22 @@ pub(super) async fn stopped_populated_primary(fixture: &Fixture) -> (ChangelogLi
     (lineage, replication)
 }
 
-/// Every file and directory under the fixture root, with exact file bytes.
+/// Every file and directory under the fixture root, with exact file bytes,
+/// but the test kit's own bounded daemon log (and its rotated sibling),
+/// which records every start, refused or not, and is not the node's.
 pub(super) fn snapshot(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     let mut entries = BTreeMap::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(directory) = pending.pop() {
         for entry in fs::read_dir(&directory).unwrap() {
             let path = entry.unwrap().path();
+            if path
+                .file_name()
+                .and_then(|file| file.to_str())
+                .is_some_and(|file| file.contains(".stderr.log"))
+            {
+                continue;
+            }
             let relative = path.strip_prefix(root).unwrap().to_path_buf();
             let metadata = fs::symlink_metadata(&path).unwrap();
             if metadata.is_dir() {

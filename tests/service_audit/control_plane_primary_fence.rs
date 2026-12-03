@@ -143,9 +143,11 @@ fn prepare(profile: RedbCommitProfile) -> (TestDatabase, FenceFixture, PrimaryFe
     repository
         .attach(manifest, manifest.fence().history().tail())
         .unwrap();
+    // An attached registration that has acknowledged past the anchor is
+    // never bootstrapped again (ADR-0410 Amendment 3 decisions 2 and 6).
     assert!(matches!(
         repository.begin(target().hold_id()),
-        Err(riffdb_storage_api::ChangelogCursorErrorV3::InvalidPosition)
+        Err(riffdb_storage_api::ChangelogCursorErrorV3::BootstrapNotPermitted)
     ));
     let request = PrimaryFenceRequestV1::new(
         request_id(0x72),
