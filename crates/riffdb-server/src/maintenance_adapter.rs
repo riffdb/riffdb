@@ -443,6 +443,36 @@ pub(crate) struct PublishedCutoverQuorum {
     ports: riffdb_storage_redb::RedbSharedPorts,
 }
 
+/// One generation's published follower quorum, withdrawn when the
+/// generation drops it unless a later generation published its own.
+pub(crate) struct CutoverQuorumPublication {
+    slot: std::sync::Weak<Mutex<Option<PublishedCutoverQuorum>>>,
+    own: Option<std::sync::Weak<crate::cutover_quorum::CutoverQuorum>>,
+}
+
+impl Drop for CutoverQuorumPublication {
+    fn drop(&mut self) {
+        let (Some(slot), Some(own)) = (self.slot.upgrade(), self.own.take()) else {
+            return;
+        };
+        let mut published = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if published
+            .as_ref()
+            .is_some_and(|current| std::ptr::eq(Arc::as_ptr(&current.quorum), own.as_ptr()))
+        {
+            *published = None;
+        }
+    }
+}
+
+impl std::fmt::Debug for CutoverQuorumPublication {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CutoverQuorumPublication")
+            .finish_non_exhaustive()
+    }
+}
+
 impl MaintenanceController {
     pub(crate) fn new(
         storage: SharedMaintenanceStorage,
@@ -479,16 +509,26 @@ impl MaintenanceController {
 
     /// Publishes the serving generation's follower quorum (`None` without
     /// one), which the status read counts against (`ADR-0380` decision 17).
+    /// The generation holds the returned publication: when it stops, the
+    /// publication is withdrawn, so the controller, which outlives every
+    /// generation, keeps no handle on a stopped graph's store and a later
+    /// owner can open it (`ADR-0410` Amendment 9 decision 6).
+    #[must_use = "dropping the publication withdraws it"]
     pub(crate) fn publish_cutover_quorum(
         &self,
         quorum: Option<Arc<crate::cutover_quorum::CutoverQuorum>>,
         ports: riffdb_storage_redb::RedbSharedPorts,
-    ) {
+    ) -> CutoverQuorumPublication {
+        let own = quorum.as_ref().map(Arc::downgrade);
         let published = quorum.map(|quorum| PublishedCutoverQuorum { quorum, ports });
         *self
             .cutover_quorum
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = published;
+        CutoverQuorumPublication {
+            slot: Arc::downgrade(&self.cutover_quorum),
+            own,
+        }
     }
 
     /// The ready, prepared and required follower counts for `operation`, read
@@ -4373,3 +4413,7 @@ mod tests {
         waiter.join().expect("second writer");
     }
 }
+
+#[cfg(test)]
+#[path = "maintenance_adapter_cutover_quorum_tests.rs"]
+mod cutover_quorum_publication_tests;

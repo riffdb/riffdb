@@ -1066,7 +1066,8 @@ impl ProductionGraphBuilder {
             Arc::new(TokioRequestDeadlineScheduler);
         let cursor_tokens: Arc<dyn CursorTokenGenerator> =
             Arc::new(ProductionCursorTokenGenerator::new());
-        maintenance.publish_cutover_quorum(cutover_quorum.clone(), storage.shared_read_ports());
+        let cutover_publication = maintenance
+            .publish_cutover_quorum(cutover_quorum.clone(), storage.shared_read_ports());
         let migration = maintenance.migration_coordinator(&blocking, storage.clone());
         let offline_maintenance = maintenance.coordinator(&blocking);
         let installation = Arc::new(ServerApplicationInstallationCoordinator::new(
@@ -1559,6 +1560,7 @@ impl ProductionGraphBuilder {
         );
         Ok(RunningProductionGraph {
             control_binding,
+            cutover_publication: Some(cutover_publication),
             raw_service,
             registration_worker,
             saga_worker,
@@ -1653,6 +1655,10 @@ pub(crate) struct RunningProductionGraph {
     /// This graph's binding to the control plane, released first as the
     /// graph stops so the plane keeps no handle on its store.
     control_binding: Option<crate::control_plane_host::ControlGraphBinding>,
+    /// This graph's follower quorum as the maintenance controller publishes
+    /// it, withdrawn with the control binding so the controller, which
+    /// outlives the graph, keeps no handle on its store.
+    cutover_publication: Option<crate::maintenance_adapter::CutoverQuorumPublication>,
     raw_service: Option<Arc<riffdb_service::RiffDbService>>,
     registration_worker: crate::replication_registration_worker::RunningRegistrationMaintenance,
     saga_worker: crate::saga_worker::RunningSagaWorker,
@@ -1716,6 +1722,7 @@ impl Drop for RunningProductionGraph {
             return;
         }
         drop(self.control_binding.take());
+        drop(self.cutover_publication.take());
         self.lifecycle.stop();
         self.notify_replication_unavailable();
         if let Some(worker) = &mut self.outbox_worker {
@@ -2045,6 +2052,7 @@ impl RunningProductionGraph {
         let mut elapsed_us = [0_u64; PRODUCTION_SHUTDOWN_STAGE_COUNT];
         self.flush_follower_holds().await;
         drop(self.control_binding.take());
+        drop(self.cutover_publication.take());
         self.lifecycle.stop();
         self.notify_replication_unavailable();
         if let Some(worker) = &mut self.outbox_worker {
@@ -2292,6 +2300,7 @@ impl RunningProductionGraph {
         let mut elapsed_us = [0_u64; PRODUCTION_SHUTDOWN_STAGE_COUNT];
         self.flush_follower_holds().await;
         drop(self.control_binding.take());
+        drop(self.cutover_publication.take());
         self.lifecycle.stop();
         self.notify_replication_unavailable();
         if let Some(worker) = &mut self.outbox_worker {

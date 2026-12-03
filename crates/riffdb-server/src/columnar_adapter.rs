@@ -2643,7 +2643,7 @@ contract VectorBoard version 1 {
         bytes
     }
 
-    fn open_operational(store: RedbStore) -> RedbOperationalPorts {
+    pub(crate) fn open_operational(store: RedbStore) -> RedbOperationalPorts {
         let key = ReadableDigestKey::v1(DigestKeyId::new(1).expect("digest key ID"));
         let inputs = StartupValidationInputs::new(
             Timestamp::new(1_700_200_000, 0).expect("timestamp"),
