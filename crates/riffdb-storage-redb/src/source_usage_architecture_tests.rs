@@ -475,6 +475,14 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         &["1c704a4753670482e5fab00006044aae9fb82262ca1433f299a929a7a554e0e2"],
     ),
     (
+        // ADR-0418 decision 6: a raw status write under a journaled claim
+        // changes the before-image the checkpoint then refuses as corruption.
+        "derived/tests/journaled_transition_receipts.rs",
+        "a_checkpoint_refuses_a_changed_before_image_as_corruption",
+        1,
+        &["bd1a11ed6053a5f55bac8d5175e33df69224820c90f8fd42a02436ae57a3a930"],
+    ),
+    (
         // WP-1000 (ADR-0407): one empty durable commit on an initialized
         // test store, proving a full evidence outlet never blocks a writer.
         // It opens no table and writes no Source row.
@@ -847,8 +855,12 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // decisions 1 and 4: the service-audit publication applies a
         // journaled outbox transition's transient delta and its fence wait
         // reaches the transition kill points; no table recipe changed.
+        // Renewed for ADR-0418 decision 9: Standard refuses a direct outbox
+        // or event-consumer transition, the admission drain and its census
+        // stages are deleted, and follower mode refuses both transitions;
+        // no table recipe changed.
         "store.rs",
-        "b4a9f0cd97779b2279902b291fa7804b5b1fb9fa18ee25f9d1e296d135d52f52",
+        "abcfc030b04c36264b3b0b0ef430d3ef3c10ea367d805b1ad6fa2010313ecf20",
     ),
     (
         // Renewed for WP-978 (ADR-0399): `SourceCreation::LegacyFixture`,
