@@ -233,6 +233,8 @@ struct Case {
     /// The allocations committed by a dying daemon and adopted after it,
     /// whose ordinal the next step retries.
     adopted: Vec<u64>,
+    /// The budget's commit, the last commit before any allocation.
+    budget: u64,
     next_ordinal: u64,
 }
 
@@ -258,7 +260,9 @@ impl Case {
             .await?;
         let metadata = database.authenticated()?;
         let mut client = connect(address).await?;
-        execute_raw(&mut client, &budget_for(0), &metadata).await?;
+        let budget = execute_raw(&mut client, &budget_for(0), &metadata)
+            .await?
+            .commit_sequence;
         let (module_hash, consumer) = consumer_metadata(&database, address).await?;
         daemon.shutdown()?;
         Ok(Self {
@@ -268,6 +272,7 @@ impl Case {
             consumer,
             allocated: Vec::new(),
             adopted: Vec::new(),
+            budget,
             next_ordinal: 0,
         })
     }
@@ -315,10 +320,11 @@ impl Case {
 
     /// Adopts each allocation the dying daemon committed but never
     /// acknowledged: only allocations commit while a case is driven, so they
-    /// are the commits after the last acknowledged one.
+    /// are the commits after the last acknowledged one, or after the budget
+    /// when the kill came before the first allocation's response.
     fn adopt_unacknowledged(&mut self) -> TestResult<()> {
         let ports = open_operational(&self.database)?;
-        let mut next = self.allocated.last().copied().unwrap_or(0) + 1;
+        let mut next = self.allocated.last().copied().unwrap_or(self.budget) + 1;
         loop {
             let event_id = EventId::new(
                 CommitSequence::new(next).ok_or_else(|| failure("sequence"))?,
@@ -473,7 +479,8 @@ impl Case {
             )));
         }
         drop(daemon);
-        self.adopt_unacknowledged()?;
+        self.adopt_unacknowledged()
+            .map_err(|error| failure(format!("adoption after the kill: {error:?}")))?;
 
         // The sink never receives an event whose claim was not yet durable
         // and returned: a kill before the claim's return delivers nothing.
@@ -493,8 +500,10 @@ impl Case {
 
         // Two recoveries agree: recovery is idempotent and creates no
         // commit, event, outcome or receipt.
-        let first = recovered(&self.database, &self.allocated)?;
-        let second = recovered(&self.database, &self.allocated)?;
+        let first = recovered(&self.database, &self.allocated)
+            .map_err(|error| failure(format!("first recovery: {error:?}")))?;
+        let second = recovered(&self.database, &self.allocated)
+            .map_err(|error| failure(format!("second recovery: {error:?}")))?;
         if first != second {
             return Err(failure(format!(
                 "{point}: the second recovery differs from the first:\n{first:?}\n{second:?}"
@@ -564,9 +573,13 @@ impl Case {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn journaled_transition_crash_at_each_step_applies_exactly_once() -> TestResult<()> {
     for transition in Transition::ALL {
-        let mut case = Case::prepare(transition).await?;
+        let mut case = Case::prepare(transition)
+            .await
+            .map_err(|error| failure(format!("{}: prepare: {error}", transition.name())))?;
         for step in STEPS {
-            case.kill_and_recover(step).await?;
+            case.kill_and_recover(step)
+                .await
+                .map_err(|error| failure(format!("{}:{step}: {error}", transition.name())))?;
         }
     }
     Ok(())
