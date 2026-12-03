@@ -44119,6 +44119,7 @@ work_packages:
   - .config/nextest.toml
   - release/RELEASE_NOTES.md
   - release/durable-format-manifest-v1.json
+  - release/version-topology-v1.json
   - release/distribution/manifest-v1.json
   deliverables:
   - "Decision 2: frame version 7 with closed kinds OutboxTransition = 6 and EventConsumerTransition = 7, table tags EventConsumers = 24 and EventConsumerDeliveries = 25, encoder and decoder shape refusals, frozen vectors for both kinds, and a fixture showing the maximal consumer frame fits the compact 4 MiB frame bound."
