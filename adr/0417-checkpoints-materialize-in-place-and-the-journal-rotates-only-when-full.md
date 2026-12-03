@@ -398,8 +398,8 @@ WP-1010 writes each test first, runs it RED on its paused head (a668647b5), and 
   find an oversized suffix. Every event is delivered once, and no extent
   rotates, is prepared or is sealed before fullness; a consumer variant too.
   *(Amended by ADR-0418: deleted with WP-1012, whose drains no longer exist;
-  `journal_rotates_only_when_the_extent_is_full` still covers in-place
-  a follower's delta-switchover attach request, as corrected by
+  `journal_rotates_only_when_the_extent_is_full` still covers a follower's
+  delta-switchover attach request, served in place, as corrected by
   Amendment 2.)*
 - `in_place_checkpoint_crash_recovers_every_acknowledged_command`
   (`tests/storage_recovery/in_place_checkpoint_crash.rs`): kills before the
