@@ -1,11 +1,11 @@
 ---
 adr: "0419"
 title: Storage Engine Moves To redb 5.0
-status: proposed
+status: accepted
 tier: guarantee
 date: 2026-12-02
-accepted: null
-acceptance: null
+accepted: '2026-12-03'
+acceptance: 'maintainer, in session, 2026-12-03: exact text accepted as it stands at dfca11f01, with the riffdb-v5 fork branch pushed at d4a20fb'
 requires: [ADR-0399, ADR-0418, ADR-0384]
 amends: []
 supersedes: []
