@@ -244,7 +244,7 @@ fn a_checkpoint_carrying_a_hold_advance_recovers_the_old_or_the_new_hold() {
 fn a_direct_write_drain_and_a_clean_close_carry_the_advance_and_an_idle_store_none() {
     let path = TestDatabasePath::new("hold-advance-carrying-sites");
     let (registered, _, baseline) = prepare(&path.0);
-    let mut ports = open_operational_completed_fixture(RedbStore::open(&path.0).expect("open"));
+    let ports = open_operational_completed_fixture(RedbStore::open(&path.0).expect("open"));
 
     // An idle store has nothing to materialize, so a drain carries nothing.
     let idle = history(&ports);
@@ -260,15 +260,15 @@ fn a_direct_write_drain_and_a_clean_close_carry_the_advance_and_an_idle_store_no
     seal(&ports, 2).wait().expect("journal a command");
     let journaled = history(&ports);
     offer(&ports, journaled);
-    let claim = OutboxClaimV1::new(
-        command_fixture_at(2).records.events()[0].event_id(),
-        OutboxStatusObservationV1::AbsentInitialPending,
-        OutboxDestinationIdV1::new("hold-advance").unwrap(),
-        Timestamp::new(1_700_000_010, 0).unwrap(),
-        Timestamp::new(1_700_000_020, 0).unwrap(),
-    )
-    .unwrap();
-    ports.claim_outbox(&claim).expect("a direct write");
+    // An outbox claim is no longer a direct write under Standard: it commits
+    // as a journal frame (ADR-0418 decisions 1 and 9). The direct write here
+    // re-records the application sequence allocator the command left.
+    ports
+        .shared_ports()
+        .record_application_commit_sequence_for_test(
+            riffdb_types::CommitSequence::new(2).expect("sequence"),
+        )
+        .expect("a direct write");
     assert_eq!(
         persisted(&ports),
         journaled.tail(),
