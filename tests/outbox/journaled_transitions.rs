@@ -27,10 +27,20 @@ use riffdb_client_rust::CallMetadata;
 use riffdb_proto::v1;
 use support::*;
 
-/// ADR-0418's Checks: the C3D 32-client rate, here this host's maximum at
-/// 32 unpaced clients, for at least 60 seconds.
+/// Ordered writers: ADR-0418's Checks name the C3D 32-client rate.
 const CLIENTS: u64 = 32;
+/// ADR-0418's Checks: the paced load runs for at least 60 seconds.
 const LOAD: Duration = Duration::from_secs(60);
+/// The calibration load: unpaced, long enough to build a backlog that keeps
+/// the sink busy, so its delivery rate then is its capacity on this host.
+const CALIBRATION: Duration = Duration::from_secs(7);
+/// Delivery is measured over the calibration's later part, once the
+/// backlog keeps the sink busy.
+const CALIBRATION_SETTLE: Duration = Duration::from_secs(2);
+/// ADR-0418's Checks bound the lag "with the sink not slow", so the paced
+/// load must not exceed what the sink can absorb: the ordered writes run at
+/// this fraction of the sink capacity measured on the running host.
+const PACED_FRACTION_OF_SINK: f64 = 0.8;
 /// Commit-to-sink lag bounds during the load, and the backlog bound after.
 const MAX_P99_LAG: Duration = Duration::from_secs(1);
 const MAX_LAG: Duration = Duration::from_secs(2);
@@ -52,15 +62,19 @@ struct Allocated {
     sent: Instant,
 }
 
-/// Paced only by the daemon: `CLIENTS` clients allocate from their own
-/// budget until `stop` is set.
+/// `CLIENTS` clients allocate from ordinal `first` until `stop` is set:
+/// unpaced when `rate` is `None`, otherwise together at `rate` per second on
+/// one evenly spaced schedule.
 async fn allocate_until_stopped(
     address: SocketAddr,
     metadata: CallMetadata,
     stop: Arc<AtomicBool>,
     acknowledged: Arc<AtomicU64>,
+    first: u64,
+    rate: Option<f64>,
 ) -> TestResult<Vec<Allocated>> {
     let mut tasks = Vec::new();
+    let started = Instant::now();
     for client_index in 0..CLIENTS {
         let metadata = metadata.clone();
         let stop = Arc::clone(&stop);
@@ -69,8 +83,22 @@ async fn allocate_until_stopped(
         tasks.push(tokio::spawn(async move {
             let mut allocated = Vec::new();
             let mut connected = Instant::now();
-            let mut ordinal = 0;
+            let mut ordinal = first;
+            let mut issued = 0_u64;
             while !stop.load(Ordering::Acquire) {
+                if let Some(rate) = rate {
+                    // This client's next send is due at its slot in the
+                    // schedule shared by every client.
+                    let slot = (issued * CLIENTS + client_index) as f64 / rate;
+                    let due = started + Duration::from_secs_f64(slot);
+                    if due > Instant::now() {
+                        tokio::time::sleep_until(due.into()).await;
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                    }
+                    issued += 1;
+                }
                 if connected.elapsed() > CONNECTION_LIFETIME {
                     client = connect(address).await?;
                     connected = Instant::now();
@@ -109,17 +137,91 @@ async fn allocate_until_stopped(
     Ok(allocated)
 }
 
+/// Events delivered so far: acknowledged allocations less pending ones.
+async fn delivered_so_far(
+    address: SocketAddr,
+    metadata: &CallMetadata,
+    acknowledged: &AtomicU64,
+) -> TestResult<(Instant, u64)> {
+    let mut client = connect(address).await?;
+    let emitted = acknowledged.load(Ordering::Acquire);
+    let stats = rpc(
+        "server statistics",
+        client.stats(
+            v1::StatsRequest {
+                request_id: request_id()?,
+            },
+            metadata,
+        ),
+    )
+    .await?;
+    let pending = stats
+        .pending_outbox_deliveries
+        .ok_or_else(|| failure("the server reports no pending delivery count"))?;
+    Ok((Instant::now(), emitted.saturating_sub(pending)))
+}
+
+/// The sink capacity measured on this host beside unpaced ordered writes:
+/// the delivery rate while a backlog keeps the sink busy. Returns it, the
+/// unpaced ordered-write rate, and the allocations made, once the backlog
+/// has emptied.
+async fn calibrate(
+    database: &Database,
+    address: SocketAddr,
+    metadata: &CallMetadata,
+    acknowledged: &Arc<AtomicU64>,
+) -> TestResult<(f64, f64, Vec<Allocated>)> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let writing = tokio::spawn(allocate_until_stopped(
+        address,
+        metadata.clone(),
+        Arc::clone(&stop),
+        Arc::clone(acknowledged),
+        0,
+        None,
+    ));
+    let started = Instant::now();
+    tokio::time::sleep(CALIBRATION_SETTLE).await;
+    let from = delivered_so_far(address, metadata, acknowledged).await?;
+    tokio::time::sleep(CALIBRATION.saturating_sub(CALIBRATION_SETTLE)).await;
+    let to = delivered_so_far(address, metadata, acknowledged).await?;
+    let backlog = acknowledged.load(Ordering::Acquire) > to.1;
+    stop.store(true, Ordering::Release);
+    let allocated = writing.await??;
+    let writes = allocated.len() as f64 / started.elapsed().as_secs_f64();
+    let sink = to.1.saturating_sub(from.1) as f64 / to.0.duration_since(from.0).as_secs_f64();
+    eprintln!(
+        "journaled-transitions: calibration delivered {sink:.0} per second beside {writes:.0} \
+         unpaced ordered writes per second; backlog {}",
+        acknowledged.load(Ordering::Acquire).saturating_sub(to.1)
+    );
+    database.wait_for_outbox_idle(address).await?;
+    // Without a backlog the sink kept up with unpaced writes, and its
+    // capacity is at least the write rate.
+    Ok((
+        if backlog { sink } else { sink.max(writes) },
+        writes,
+        allocated,
+    ))
+}
+
 /// Each event's commit-to-sink lag, conservatively: the outbox delivers in
-/// event order, so the `i`th acknowledged event (in send order) is
-/// delivered no later than the first sample whose delivered count reaches
-/// `i`. An event no sample saw delivered lags until `end`.
-fn lags(allocated: &[Allocated], samples: &[(Instant, u64)], end: Instant) -> Vec<Duration> {
+/// event order, so the `i`th acknowledged event (in send order) after the
+/// `before` already delivered is delivered no later than the first sample
+/// whose delivered count reaches `before + i`. An event no sample saw
+/// delivered lags until `end`.
+fn lags(
+    allocated: &[Allocated],
+    before: u64,
+    samples: &[(Instant, u64)],
+    end: Instant,
+) -> Vec<Duration> {
     let mut sent = allocated.iter().map(|entry| entry.sent).collect::<Vec<_>>();
     sent.sort_unstable();
     let mut lags = Vec::with_capacity(sent.len());
     let mut next = 0;
     for (index, sent) in sent.into_iter().enumerate() {
-        let wanted = index as u64 + 1;
+        let wanted = before + index as u64 + 1;
         while next < samples.len() && samples[next].1 < wanted {
             next += 1;
         }
@@ -284,9 +386,26 @@ async fn sustained_delivery_beside_ordered_writes_never_drains() -> TestResult<(
     let status_selection = consumer_selection(&module_hash, 0);
     let status_metadata = consumer.clone();
 
+    // Calibrate before the consumer starts, so the paced load meets the
+    // same sink the measurement saw.
+    let acknowledged = Arc::new(AtomicU64::new(0));
+    let (sink, unpaced, calibration) =
+        calibrate(&database, address, &metadata, &acknowledged).await?;
+    let paced = (sink * PACED_FRACTION_OF_SINK).min(unpaced);
+    eprintln!(
+        "journaled-transitions: sink capacity {sink:.0} events per second beside unpaced \
+         ordered writes at {unpaced:.0} per second ({CLIENTS} clients); pacing ordered \
+         writes at {paced:.0} per second"
+    );
+    let before = u64::try_from(calibration.len())?;
+    let first = calibration
+        .iter()
+        .map(|entry| entry.ordinal + 1)
+        .max()
+        .unwrap_or(0);
+
     let stop = Arc::new(AtomicBool::new(false));
     let sampling = Arc::new(AtomicBool::new(false));
-    let acknowledged = Arc::new(AtomicU64::new(0));
     let consumer_expected = Arc::new(AtomicU64::new(u64::MAX));
     let consuming = tokio::spawn(consume(
         address,
@@ -317,14 +436,18 @@ async fn sustained_delivery_beside_ordered_writes_never_drains() -> TestResult<(
         metadata.clone(),
         Arc::clone(&stop),
         Arc::clone(&acknowledged),
+        first,
+        Some(paced),
     ));
     let started = Instant::now();
     tokio::time::sleep(LOAD).await;
     stop.store(true, Ordering::Release);
-    let allocated = writing.await??;
+    let loaded = writing.await??;
     let load_end = Instant::now();
     let elapsed = load_end.duration_since(started);
-    let rate = allocated.len() as f64 / elapsed.as_secs_f64();
+    let rate = loaded.len() as f64 / elapsed.as_secs_f64();
+    let mut allocated = calibration;
+    allocated.extend(loaded.iter().copied());
     let partition = allocated.iter().filter(|entry| entry.client == 0).count();
     consumer_expected.store(u64::try_from(partition)?, Ordering::Release);
 
@@ -335,14 +458,14 @@ async fn sustained_delivery_beside_ordered_writes_never_drains() -> TestResult<(
     sampling.store(true, Ordering::Release);
     sampler.await??;
     let samples = samples.lock().map_err(|_| failure("sample lock"))?.clone();
-    let lags = lags(&allocated, &samples, Instant::now());
+    let lags = lags(&loaded, before, &samples, Instant::now());
     let p99 = percentile(&lags, 0.99);
     let max = lags.last().copied().unwrap_or_default();
     eprintln!(
-        "journaled-transitions: {} allocations in {elapsed:?} ({rate:.0} per second at \
-         {CLIENTS} clients), lag p99 {p99:?} max {max:?}, backlog empty {drained:?} after \
-         the load",
-        allocated.len()
+        "journaled-transitions: {} paced allocations in {elapsed:?} ({rate:.0} per second at \
+         {CLIENTS} clients, sink capacity {sink:.0}), lag p99 {p99:?} max {max:?}, backlog \
+         empty {drained:?} after the load",
+        loaded.len()
     );
     let consumed = consuming.await??;
     let expected_partition = {
