@@ -27,14 +27,14 @@ use riffdb_service::{
     AuthoritativeIndexRow, AuthoritativeIndexSchemaBinding, AuthoritativeJournaledOutcome,
     AuthoritativeOutcomeFacts, AuthoritativeOutcomeRequest, AuthoritativeOutcomeSelectorRef,
     AuthoritativeOutcomeSnapshot, AuthoritativeProvenanceSnapshot,
-    AuthoritativeReactiveEventWindow, AuthoritativeReactiveEventWindowRequest,
-    AuthoritativeReadError, AuthoritativeReadPort, AuthoritativeVectorEvidencePage,
-    AuthoritativeVectorEvidenceRequest, AuthoritativeVectorEvidenceRow,
-    AuthoritativeVectorObservation, AuthoritativeVectorTarget, BoxPortCapacityPermit,
-    CapabilityRevokeTargetSnapshot, CatalogExecutablePlanRequest, CatalogReadPort,
-    CommandDurability, CommitNotificationSource, ContractVersionReadPermit, DeclaredOutcomeView,
-    DurableEventView, ExactNamedQueryRequest, OutcomeLocatorDigestEvidence, PortAdmissionError,
-    PortCapacityPermit, PortDriverStopped, PortFuture, PortReceipt,
+    AuthoritativeReactiveAcknowledgementPrefixRequest, AuthoritativeReactiveEventWindow,
+    AuthoritativeReactiveEventWindowRequest, AuthoritativeReadError, AuthoritativeReadPort,
+    AuthoritativeVectorEvidencePage, AuthoritativeVectorEvidenceRequest,
+    AuthoritativeVectorEvidenceRow, AuthoritativeVectorObservation, AuthoritativeVectorTarget,
+    BoxPortCapacityPermit, CapabilityRevokeTargetSnapshot, CatalogExecutablePlanRequest,
+    CatalogReadPort, CommandDurability, CommitNotificationSource, ContractVersionReadPermit,
+    DeclaredOutcomeView, DurableEventView, ExactNamedQueryRequest, OutcomeLocatorDigestEvidence,
+    PortAdmissionError, PortCapacityPermit, PortDriverStopped, PortFuture, PortReceipt,
     PresentCapabilityRevokeTargetSnapshot, ProvenanceClaimsView, QueryModuleReadError,
     QueryModuleReadPort, ReactiveModuleReadError, ReactiveModuleReadPort, RequestControl,
     ResolvedNamedQuery, SnapshotHeadProbe,
@@ -1154,6 +1154,11 @@ pub(crate) struct ServerAuthoritativeReadPort {
         AuthoritativeReactiveEventWindow,
         AuthoritativeReadError,
     >,
+    reactive_acknowledgement_prefix: BlockingPortExecutor<
+        AuthoritativeReactiveAcknowledgementPrefixRequest,
+        Option<riffdb_catalog::ReactiveAcknowledgementPrefix>,
+        AuthoritativeReadError,
+    >,
     entity: BlockingPortExecutor<
         (AuthoritativeEntityRequest, Option<Arc<SnapshotHeadProbe>>),
         Option<AuthoritativeEntitySnapshot>,
@@ -1356,6 +1361,12 @@ impl ServerAuthoritativeReadPort {
             driver.executor(move |request: AuthoritativeReactiveEventWindowRequest| {
                 read_reactive_event_window(&reactive_event_storage, request)
             });
+        let acknowledgement_prefix_storage = storage.clone();
+        let reactive_acknowledgement_prefix = driver.executor(
+            move |request: AuthoritativeReactiveAcknowledgementPrefixRequest| {
+                read_reactive_acknowledgement_prefix(&acknowledgement_prefix_storage, request)
+            },
+        );
 
         let index_storage = storage.clone();
         let index = driver.executor(
@@ -1444,6 +1455,7 @@ impl ServerAuthoritativeReadPort {
             application_head,
             event_replay,
             reactive_event_window,
+            reactive_acknowledgement_prefix,
             entity,
             index,
             outcome,
@@ -1515,6 +1527,21 @@ impl AuthoritativeReadPort for ServerAuthoritativeReadPort {
         PortAdmissionError,
     > {
         ready_port_reservation(self.reactive_event_window.reserve_async(control))
+    }
+
+    fn reserve_reactive_acknowledgement_prefix<'a>(
+        &'a self,
+        control: &'a RequestControl,
+    ) -> PortFuture<
+        'a,
+        BoxPortCapacityPermit<
+            AuthoritativeReactiveAcknowledgementPrefixRequest,
+            Option<riffdb_catalog::ReactiveAcknowledgementPrefix>,
+            AuthoritativeReadError,
+        >,
+        PortAdmissionError,
+    > {
+        ready_port_reservation(self.reactive_acknowledgement_prefix.reserve_async(control))
     }
 
     fn reserve_replay_events<'a>(
@@ -1723,6 +1750,43 @@ fn read_reactive_event_window(
     // non-matching prefix and never skip matching events past page 256.
     AuthoritativeReactiveEventWindow::new(selected, last_scanned_upper)
         .ok_or(AuthoritativeReadError::Integrity)
+}
+
+/// Reads the selected prefix one acknowledgement proves. It pages exactly as
+/// [`read_reactive_event_window`] does for the 65-event acknowledgement
+/// window, keeps that window's retired-history handover answer (an empty
+/// window, so no prefix), and stops at the acknowledged event.
+fn read_reactive_acknowledgement_prefix(
+    storage: &SharedRedbOperationalPorts,
+    request: AuthoritativeReactiveAcknowledgementPrefixRequest,
+) -> Result<Option<riffdb_catalog::ReactiveAcknowledgementPrefix>, AuthoritativeReadError> {
+    let (stream, after, event_id, history_incarnation) = request.into_parts();
+    let limit = std::num::NonZeroU16::new(riffdb_service::MAX_CONSUMER_EVENT_WINDOW_ITEMS)
+        .ok_or(AuthoritativeReadError::Integrity)?;
+    match stream.read_acknowledgement_prefix(
+        storage,
+        after,
+        event_id,
+        limit,
+        MAX_REACTIVE_EVENT_WINDOW_ROUTE_PAGES,
+    ) {
+        Ok(prefix) => Ok(prefix),
+        Err(error)
+            if after.is_none()
+                && !error.selected_any()
+                && error.kind()
+                    == riffdb_catalog::EventReplayErrorKind::Storage(
+                        StorageErrorKind::HistoryPruned,
+                    )
+                && storage.has_retired_consumer_handover(
+                    stream.partition_hash(),
+                    history_incarnation,
+                ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(map_event_replay_error(error.kind())),
+    }
 }
 
 impl fmt::Debug for ServerAuthoritativeReadPort {

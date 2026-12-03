@@ -122,6 +122,8 @@ impl ServerAuthoritativeReadPort {
             index,
             event_replay: driver.executor(|_| Err(AuthoritativeReadError::Unavailable)),
             reactive_event_window: driver.executor(|_| Err(AuthoritativeReadError::Unavailable)),
+            reactive_acknowledgement_prefix: driver
+                .executor(|_| Err(AuthoritativeReadError::Unavailable)),
             outcome: driver.executor(|_| Err(AuthoritativeReadError::Unavailable)),
             commit: driver.executor(|_| Err(AuthoritativeReadError::Unavailable)),
             commit_scan: driver.executor(|_| Err(AuthoritativeReadError::Unavailable)),

@@ -188,24 +188,10 @@ impl ResolvedReactiveEventStream {
             else {
                 continue;
             };
-            let event = reader
-                .read_durable_event(route.event_id())
-                .map_err(|error| EventReplayError {
-                    kind: EventReplayErrorKind::Storage(error.kind()),
-                })?
-                .ok_or_else(EventReplayError::integrity)?;
-            let cached = commit_cache.get(reader, route.event_id().commit_sequence())?;
+            let (event, cached) =
+                checked_route_join(reader, &mut commit_cache, self.partition_hash, route)?;
             let commit = &cached.commit;
             let (root_request_id, causing_event_id) = cached.correlation;
-            if route.event_id() != event.event_id()
-                || route.event_type_id() != event.event_type_id()
-                || route.event_hash() != event.event_hash()
-                || commit.commit_sequence() != route.event_id().commit_sequence()
-                || commit.partition_hash() != self.partition_hash
-                || !commit.events().iter().any(|candidate| candidate == &event)
-            {
-                return Err(EventReplayError::integrity());
-            }
             let view =
                 materializer.materialize(commit.plan(), self.partition_hash, route, &event)?;
             if !predicate_matches(&self.predicate, &self.parameters, &view)? {
@@ -381,6 +367,43 @@ impl fmt::Debug for ResolvedEventReplay {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("ResolvedEventReplay([CHECKED])")
     }
+}
+
+/// Joins one route to its immutable event and enclosing commit, and checks
+/// the reciprocal route, event, commit and partition evidence.
+fn checked_route_join<'cache, R>(
+    reader: &R,
+    commit_cache: &'cache mut ReplayCommitCache,
+    partition_hash: PartitionKeyHash,
+    route: riffdb_storage_api::StoredEventRouteV1,
+) -> Result<
+    (
+        riffdb_storage_api::StoredDurableEventV1,
+        &'cache CheckedReplayCommit,
+    ),
+    EventReplayError,
+>
+where
+    R: AuthoritativePointReader,
+{
+    let event = reader
+        .read_durable_event(route.event_id())
+        .map_err(|error| EventReplayError {
+            kind: EventReplayErrorKind::Storage(error.kind()),
+        })?
+        .ok_or_else(EventReplayError::integrity)?;
+    let cached = commit_cache.get(reader, route.event_id().commit_sequence())?;
+    let commit = &cached.commit;
+    if route.event_id() != event.event_id()
+        || route.event_type_id() != event.event_type_id()
+        || route.event_hash() != event.event_hash()
+        || commit.commit_sequence() != route.event_id().commit_sequence()
+        || commit.partition_hash() != partition_hash
+        || !commit.events().iter().any(|candidate| candidate == &event)
+    {
+        return Err(EventReplayError::integrity());
+    }
+    Ok((event, cached))
 }
 
 // One page-local entry bounds retained history independently of page size.
@@ -900,6 +923,17 @@ fn scalar_order(left: &CanonicalValue, right: &CanonicalValue) -> Option<Orderin
         _ => None,
     }
 }
+
+#[path = "event_replay_acknowledgement.rs"]
+mod acknowledgement;
+
+pub use acknowledgement::{
+    AcknowledgementPrefixError, ReactiveAcknowledgementPrefix, ReplayedEventIdentity,
+};
+/// The compiler-owned anchor replayed events carry, named for first-party
+/// callers that validate it without a storage dependency.
+#[doc(hidden)]
+pub use riffdb_storage_api::StoredEventPolicyAnchorV1;
 
 #[cfg(test)]
 #[path = "event_replay_cache_tests.rs"]

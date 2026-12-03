@@ -1985,6 +1985,7 @@ dependencies = [
  "riffdb-query-compiler",
  "riffdb-query-ir",
  "riffdb-query-module",
+ "riffdb-reactive-syntax",
  "riffdb-riffql-syntax",
  "riffdb-storage-api",
  "riffdb-types",

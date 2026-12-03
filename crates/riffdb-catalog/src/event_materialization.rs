@@ -199,6 +199,31 @@ impl RoutedEventMaterializer<'_> {
         route: StoredEventRouteV1,
         event: &StoredDurableEventV1,
     ) -> Result<SymbolicEventView, EventMaterializationError> {
+        let owner = self.owner;
+        let plan = self.checked_writer_plan(writer, route, event)?;
+        owner.materialize_checked_writer(plan, route_partition_hash, event)
+    }
+
+    /// Makes every check [`Self::materialize`] makes, with the same
+    /// failure, and builds no symbolic view.
+    pub(crate) fn validate(
+        &mut self,
+        writer: &ExecutablePlanRef,
+        route_partition_hash: PartitionKeyHash,
+        route: StoredEventRouteV1,
+        event: &StoredDurableEventV1,
+    ) -> Result<(), EventMaterializationError> {
+        let owner = self.owner;
+        let plan = self.checked_writer_plan(writer, route, event)?;
+        owner.check_writer_event(plan, route_partition_hash, event, None)
+    }
+
+    fn checked_writer_plan(
+        &mut self,
+        writer: &ExecutablePlanRef,
+        route: StoredEventRouteV1,
+        event: &StoredDurableEventV1,
+    ) -> Result<&crate::ResolvedExecutablePlan, EventMaterializationError> {
         if route.event_id() != event.event_id()
             || route.event_type_id() != event.event_type_id()
             || route.event_hash() != event.event_hash()
@@ -227,12 +252,9 @@ impl RoutedEventMaterializer<'_> {
             }
             self.writer_plan = Some(plan);
         }
-        let plan = self
-            .writer_plan
+        self.writer_plan
             .as_ref()
-            .ok_or_else(EventMaterializationError::integrity)?;
-        self.owner
-            .materialize_checked_writer(plan, route_partition_hash, event)
+            .ok_or_else(EventMaterializationError::integrity)
     }
 }
 
@@ -335,6 +357,21 @@ impl ResolvedEventMaterializer {
             .materialize(writer, route_partition_hash, route, event)
     }
 
+    /// Validates one immutable routed event exactly as
+    /// [`Self::materialize_routed_event`] does, with the same failure,
+    /// without building its symbolic view.
+    #[doc(hidden)]
+    pub fn validate_routed_event(
+        &self,
+        writer: &ExecutablePlanRef,
+        route_partition_hash: PartitionKeyHash,
+        route: StoredEventRouteV1,
+        event: &StoredDurableEventV1,
+    ) -> Result<(), EventMaterializationError> {
+        self.page_materializer()
+            .validate(writer, route_partition_hash, route, event)
+    }
+
     pub(crate) fn page_materializer(&self) -> RoutedEventMaterializer<'_> {
         RoutedEventMaterializer {
             owner: self,
@@ -348,6 +385,38 @@ impl ResolvedEventMaterializer {
         route_partition_hash: PartitionKeyHash,
         event: &StoredDurableEventV1,
     ) -> Result<SymbolicEventView, EventMaterializationError> {
+        let mut fields = Vec::with_capacity(self.selected_fields.len());
+        self.check_writer_event(writer_plan, route_partition_hash, event, Some(&mut fields))?;
+        let writer = writer_plan.reference();
+        let command_name = self
+            .active_bundle
+            .bundle()
+            .command(writer.command_id())
+            .map_or_else(|| writer_plan.plan().name(), |command| command.name())
+            .to_owned();
+
+        Ok(SymbolicEventView {
+            event_id: event.event_id(),
+            event_type_id: event.event_type_id(),
+            event_name: self.event_name.clone(),
+            writer_contract_version: writer.contract_version(),
+            writer_plan_hash: writer.command_plan_hash(),
+            command_name,
+            fields,
+            enum_variant_names: (self.active_bundle.enum_variant_names()).clone(),
+        })
+    }
+
+    /// Checks one event against its historical writer schema, the active
+    /// partition and every selected field, pushing the selected values into
+    /// `fields` when the caller builds a view.
+    fn check_writer_event(
+        &self,
+        writer_plan: &crate::ResolvedExecutablePlan,
+        route_partition_hash: PartitionKeyHash,
+        event: &StoredDurableEventV1,
+        mut fields: Option<&mut Vec<SymbolicEventField>>,
+    ) -> Result<(), EventMaterializationError> {
         let writer = writer_plan.reference();
         let writer_bundle = writer_plan.bundle();
         let writer_schema = writer_bundle
@@ -441,32 +510,16 @@ impl ResolvedEventMaterializer {
             return Err(EventMaterializationError::integrity());
         }
 
-        let mut fields = Vec::with_capacity(self.selected_fields.len());
         for selected in &self.selected_fields {
             let value = active_value(&selected.schema)?;
-            fields.push(SymbolicEventField {
-                name: selected.schema.name().to_owned(),
-                value,
-            });
+            if let Some(fields) = fields.as_deref_mut() {
+                fields.push(SymbolicEventField {
+                    name: selected.schema.name().to_owned(),
+                    value,
+                });
+            }
         }
-
-        let command_name = self
-            .active_bundle
-            .bundle()
-            .command(writer.command_id())
-            .map_or_else(|| writer_plan.plan().name(), |command| command.name())
-            .to_owned();
-
-        Ok(SymbolicEventView {
-            event_id: event.event_id(),
-            event_type_id: event.event_type_id(),
-            event_name: self.event_name.clone(),
-            writer_contract_version: writer.contract_version(),
-            writer_plan_hash: writer.command_plan_hash(),
-            command_name,
-            fields,
-            enum_variant_names: (self.active_bundle.enum_variant_names()).clone(),
-        })
+        Ok(())
     }
 }
 

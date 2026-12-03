@@ -46,11 +46,11 @@ use crate::{
     AuthoritativeEntityRequest, AuthoritativeEntitySnapshot, AuthoritativeEventReplayRequest,
     AuthoritativeIndexPage, AuthoritativeIndexRequest, AuthoritativeOutcomeRequest,
     AuthoritativeOutcomeSnapshot, AuthoritativeProvenanceSnapshot,
-    AuthoritativeReactiveEventWindow, AuthoritativeReactiveEventWindowRequest,
-    CapabilityRevokeTargetSnapshot, CheckContractMigrationRequest,
-    ContractMigrationOperationObservation, ContractMigrationStartResult,
-    CreateOfflineBackupRequest, EventConsumerPortError, EventConsumerPortRequest,
-    EventConsumerPortResponse, GetOfflineMaintenanceOperationRequest,
+    AuthoritativeReactiveAcknowledgementPrefixRequest, AuthoritativeReactiveEventWindow,
+    AuthoritativeReactiveEventWindowRequest, CapabilityRevokeTargetSnapshot,
+    CheckContractMigrationRequest, ContractMigrationOperationObservation,
+    ContractMigrationStartResult, CreateOfflineBackupRequest, EventConsumerPortError,
+    EventConsumerPortRequest, EventConsumerPortResponse, GetOfflineMaintenanceOperationRequest,
     OfflineMaintenanceOperationObservation, OfflineMaintenanceStartResult,
     OperationalHealthSnapshot, OperationalStatisticsSnapshot, OutboxStatusRequest,
     OutboxStatusSnapshot, PageLimit, ProjectionPortRequest, ProjectionPortResult,
@@ -1237,6 +1237,23 @@ pub trait AuthoritativeReadPort: Send + Sync {
         BoxPortCapacityPermit<
             AuthoritativeReactiveEventWindowRequest,
             AuthoritativeReactiveEventWindow,
+            AuthoritativeReadError,
+        >,
+        PortAdmissionError,
+    > {
+        Box::pin(async { Err(PortAdmissionError::Stopped) })
+    }
+
+    /// Reserves capacity for the selected prefix one event-consumer
+    /// acknowledgement proves.
+    fn reserve_reactive_acknowledgement_prefix<'a>(
+        &'a self,
+        _control: &'a RequestControl,
+    ) -> PortFuture<
+        'a,
+        BoxPortCapacityPermit<
+            AuthoritativeReactiveAcknowledgementPrefixRequest,
+            Option<riffdb_catalog::ReactiveAcknowledgementPrefix>,
             AuthoritativeReadError,
         >,
         PortAdmissionError,

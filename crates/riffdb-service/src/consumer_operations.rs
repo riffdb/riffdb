@@ -10,7 +10,10 @@ use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use riffdb_catalog::{ResolvedReactiveEventStream, SymbolicEventEnvelope, ValidatedContractBundle};
+use riffdb_catalog::{
+    ReactiveAcknowledgementPrefix, ResolvedReactiveEventStream, SymbolicEventEnvelope,
+    ValidatedContractBundle,
+};
 use riffdb_contract_ir::ExecutionClass;
 use riffdb_errors::PublicError;
 use riffdb_errors::{ApplicationErrorCode, ValidationCode};
@@ -1521,11 +1524,75 @@ async fn read_window(
     }
 }
 
+/// Reads only the selected prefix from the consumer checkpoint through the
+/// acknowledged event. It answers exactly as locating that event in the
+/// 65-event window [`read_window`] reads would, without reading or
+/// materializing the window past it.
+async fn read_acknowledgement_prefix(
+    service: &RiffDbServiceInner,
+    context: &RequestContext,
+    begun: &BegunInvocation,
+    prepared: &PreparedConsumer,
+    after: Option<EventId>,
+    event_id: EventId,
+) -> ServiceResult<Option<ReactiveAcknowledgementPrefix>> {
+    let permit = wait_with_control(
+        context.control(),
+        service.providers.deadline_scheduler.as_ref(),
+        service
+            .providers
+            .authoritative
+            .reserve_reactive_acknowledgement_prefix(context.control()),
+    )
+    .await
+    .map_err(controlled_failure)?
+    .map_err(map_admission)?;
+    let authorization = begun.reauthorize(service, context).await?;
+    ensure_consumer_authorization(
+        service,
+        &authorization,
+        begun.initial_authorization().operation(),
+        prepared,
+    )?;
+    let request = AuthoritativeReactiveAcknowledgementPrefixRequest::new(
+        prepared.resolve_stream()?,
+        after,
+        event_id,
+        service.identity.history_incarnation(),
+    )
+    .ok_or_else(invalid_consumer_request)?;
+    let receipt = permit.submit(request).map_err(map_admission)?;
+    match receipt.completion().await {
+        Ok(Ok(prefix)) => Ok(prefix),
+        Ok(Err(crate::AuthoritativeReadError::Cancelled)) => Err(ServiceFailure::Cancelled),
+        Ok(Err(crate::AuthoritativeReadError::DeadlineExceeded)) => {
+            Err(ServiceFailure::DeadlineExceeded)
+        }
+        Ok(Err(crate::AuthoritativeReadError::Unavailable)) | Err(PortDriverStopped) => {
+            Err(PublicError::storage_unavailable().into())
+        }
+        // As for the window: retired history is a correct-request outcome.
+        Ok(Err(crate::AuthoritativeReadError::HistoryPruned)) => {
+            Err(PublicError::history_pruned().into())
+        }
+        Ok(Err(crate::AuthoritativeReadError::ContractMismatch {
+            active_contract_version,
+        })) => Err(PublicError::contract_mismatch(active_contract_version).into()),
+        Ok(Err(_)) => Err(service.internal_failure(
+            begun.initial_authorization().operation(),
+            InternalDefect::ProofMismatch,
+        )),
+    }
+}
+
 async fn validate_event_policy_anchors(
     service: &RiffDbServiceInner,
     context: &RequestContext,
     prepared: &PreparedConsumer,
-    events: &[SymbolicEventEnvelope],
+    events: &[(
+        riffdb_types::EventTypeId,
+        Option<&riffdb_catalog::StoredEventPolicyAnchorV1>,
+    )],
 ) -> ServiceResult<Vec<EntityTypeId>> {
     #[expect(
         clippy::mutable_key_type,
@@ -1533,15 +1600,15 @@ async fn validate_event_policy_anchors(
     )]
     let mut retained = BTreeMap::new();
     let mut entities = Vec::new();
-    for event in events {
-        let Some(anchor) = event.policy_anchor() else {
+    for &(event_type_id, anchor) in events {
+        let Some(anchor) = anchor else {
             // Readable predecessor records have no compiler-owned anchor and
             // remain indistinguishable policy-hidden history.
             continue;
         };
         let binding = anchor.contract();
         if binding.lineage() != prepared.catalog.pointer().lineage()
-            || anchor.event_type_id() != event.event_type_id()
+            || anchor.event_type_id() != event_type_id
             || anchor.source().entity_type_id() != anchor.source().key().entity_type_id()
         {
             return Err(service.internal_failure(
@@ -1598,7 +1665,7 @@ async fn validate_event_policy_anchors(
         let declared = schema
             .events()
             .iter()
-            .find(|declared| declared.id() == event.event_type_id())
+            .find(|declared| declared.id() == event_type_id)
             .and_then(|declared| declared.policy_anchor())
             .ok_or_else(|| {
                 service.internal_failure(
@@ -1626,7 +1693,7 @@ async fn validate_event_policy_anchors(
         let declared_event = schema
             .events()
             .iter()
-            .find(|candidate| candidate.id() == event.event_type_id())
+            .find(|candidate| candidate.id() == event_type_id)
             .ok_or_else(|| {
                 service.internal_failure(
                     event_delivery_operation(prepared),
@@ -2099,15 +2166,21 @@ async fn consume_dispatch(
             .map(SymbolicEventEnvelope::event_id)
             .collect::<Vec<_>>();
         let response = if protected_delivery {
-            let entities =
-                match validate_event_policy_anchors(&service, &context, &prepared, window.events())
-                    .await
-                {
-                    Ok(entities) => entities,
-                    Err(failure) => {
-                        return Err(finish_failure(&service, &context, &begun, failure).await);
-                    }
-                };
+            let anchors = window
+                .events()
+                .iter()
+                .map(|event| (event.event_type_id(), event.policy_anchor()))
+                .collect::<Vec<_>>();
+            let entities = match validate_event_policy_anchors(
+                &service, &context, &prepared, &anchors,
+            )
+            .await
+            {
+                Ok(entities) => entities,
+                Err(failure) => {
+                    return Err(finish_failure(&service, &context, &begun, failure).await);
+                }
+            };
             let scanned_upper = event_ids
                 .is_empty()
                 .then(|| window.observed_upper())
@@ -3160,31 +3233,24 @@ async fn acknowledge(
         }
         Err(failure) => return Err(finish_failure(&service, &context, &begun, failure).await),
     };
-    let window = match read_window(
+    let prefix = match read_acknowledgement_prefix(
         &service,
         &context,
         &begun,
         &prepared,
         prepared.checkpoint_after(Some(&status)),
-        MAX_CONSUMER_EVENT_WINDOW_ITEMS,
+        event_id,
     )
     .await
     {
-        Ok(window) => window,
+        Ok(prefix) => prefix,
         Err(failure) => return Err(finish_failure(&service, &context, &begun, failure).await),
     };
-    let Some(selected_index) = window
-        .events()
-        .iter()
-        .position(|event| event.event_id() == event_id)
-    else {
+    let Some(prefix) = prefix.filter(|prefix| prefix.selected().event_id() == event_id) else {
         let failure = invalid_consumer_request();
         return Err(finish_failure(&service, &context, &begun, failure).await);
     };
-    let selected_prefix = window.events()[..=selected_index]
-        .iter()
-        .map(SymbolicEventEnvelope::event_id)
-        .collect::<Vec<_>>();
+    let selected_prefix = prefix.event_ids();
     let observed_at = service
         .providers
         .consumer_clock
@@ -3203,12 +3269,15 @@ async fn acknowledge(
         .internal_row_policy_authority()
         .is_some()
     {
-        let selected_event = &window.events()[selected_index];
+        let selected_event = prefix.selected();
         let entities = match validate_event_policy_anchors(
             &service,
             &context,
             &prepared,
-            std::slice::from_ref(selected_event),
+            &[(
+                selected_event.event_type_id(),
+                selected_event.policy_anchor(),
+            )],
         )
         .await
         {
@@ -3710,6 +3779,52 @@ impl AuthoritativeReactiveEventWindowRequest {
 impl std::fmt::Debug for AuthoritativeReactiveEventWindowRequest {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("AuthoritativeReactiveEventWindowRequest([CHECKED])")
+    }
+}
+
+/// Lower checked request for the selected prefix one acknowledgement proves:
+/// the consumer stream from its checkpoint through the acknowledged event,
+/// bounded by the same window the pull reads.
+pub struct AuthoritativeReactiveAcknowledgementPrefixRequest {
+    stream: ResolvedReactiveEventStream,
+    after: Option<EventId>,
+    event_id: EventId,
+    history_incarnation: u64,
+}
+
+impl AuthoritativeReactiveAcknowledgementPrefixRequest {
+    /// Constructs one request after the selected consumer checkpoint.
+    pub fn new(
+        stream: ResolvedReactiveEventStream,
+        after: Option<EventId>,
+        event_id: EventId,
+        history_incarnation: u64,
+    ) -> Option<Self> {
+        (history_incarnation > 0).then_some(Self {
+            stream,
+            after,
+            event_id,
+            history_incarnation,
+        })
+    }
+
+    /// Decomposes this move-only request for a blocking authoritative
+    /// adapter: the stream, the checkpoint, the acknowledged event, and the
+    /// history incarnation.
+    #[must_use]
+    pub fn into_parts(self) -> (ResolvedReactiveEventStream, Option<EventId>, EventId, u64) {
+        (
+            self.stream,
+            self.after,
+            self.event_id,
+            self.history_incarnation,
+        )
+    }
+}
+
+impl std::fmt::Debug for AuthoritativeReactiveAcknowledgementPrefixRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("AuthoritativeReactiveAcknowledgementPrefixRequest([CHECKED])")
     }
 }
 
