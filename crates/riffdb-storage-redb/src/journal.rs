@@ -1302,6 +1302,7 @@ fn logical_command_audits_in_commit_value(value: &[u8]) -> Result<u16, JournalCo
 #[path = "journal/retention_frame.rs"]
 mod retention_frame;
 
+mod lane_hold;
 #[path = "journal/saga_frame.rs"]
 mod saga_frame;
 mod transition_frame;
@@ -3687,6 +3688,7 @@ fn journal_worker(
     // The last group, when it carried only transition frames: when its
     // encoding started and its sync ended, for the outbox frame census.
     let mut transition_only_sync: Option<(Instant, Instant)> = None;
+    let mut hold = lane_hold::TransitionHold::default();
     loop {
         let first = match deferred.take() {
             Some(value) => value,
@@ -3714,7 +3716,45 @@ fn journal_worker(
             byte_count = next_bytes;
             batch.push(next);
         }
-
+        // A group of transition frames alone shares an active ordered
+        // writer's group sync (ADR-0418 decision 1): it waits a bounded time
+        // for that writer's next command. A command ends the wait.
+        let transitions_alone = deferred.is_none()
+            && batch
+                .iter()
+                .all(|submission| submission.frame.kind().is_transition());
+        if let Some(deadline) = transitions_alone
+            .then(|| hold.deadline(Instant::now()))
+            .flatten()
+        {
+            let waited = lane_hold::hold_for_command(
+                deadline,
+                Instant::now,
+                |remaining| receiver.recv_timeout(remaining),
+                |next| {
+                    let next_transitions =
+                        transition_count.saturating_add(usize::from(next.frame.transition_count()));
+                    let next_bytes = byte_count.saturating_add(next.frame.as_bytes().len());
+                    if batch.len() >= MAX_JOURNAL_TRANSITIONS
+                        || next_transitions > MAX_JOURNAL_TRANSITIONS
+                        || next_bytes > MAX_JOURNAL_FRAME_BYTES
+                    {
+                        deferred = Some(next);
+                        return lane_hold::Admitted::SyncNow;
+                    }
+                    transition_count = next_transitions;
+                    byte_count = next_bytes;
+                    let command = !next.frame.kind().is_transition();
+                    batch.push(next);
+                    if command {
+                        lane_hold::Admitted::SyncNow
+                    } else {
+                        lane_hold::Admitted::Transition
+                    }
+                },
+            );
+            crate::outbox_frame_census::FRAMES.transition_hold(waited);
+        }
         let encode_started = Instant::now();
         let mut physical = Vec::with_capacity(batch.len());
         let mut encode_error = None;
@@ -3788,6 +3828,11 @@ fn journal_worker(
                 .all(|submission| submission.frame.kind().is_transition());
             let census = &crate::outbox_frame_census::FRAMES;
             census.lane_sync(commands > 0, transition_only, commands);
+            if commands > 0 {
+                // The ordered writer is answered now; its next command
+                // follows within a client round trip.
+                hold.note_command(synced);
+            }
             if let Some((started, ended)) = transition_only_sync {
                 for submission in batch
                     .iter()
