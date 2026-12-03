@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-12-02
 accepted: 2026-12-02
-acceptance: 'maintainer, in session, 2026-12-02: exact text accepted as it stands at 89ae39464; Amendment 1 accepted in session, 2026-12-03, exact text as it stands at 702028a35'
+acceptance: 'maintainer, in session, 2026-12-02: exact text accepted as it stands at 89ae39464; Amendment 1 accepted in session, 2026-12-03, exact text as it stands at 702028a35; Amendment 2 accepted in session, 2026-12-03, exact text as it stands at baaa7ef55'
 requires: [ADR-0263, ADR-0271, ADR-0284, ADR-0354, ADR-0399, ADR-0416, ADR-0417]
 amends:
   - ADR-0263 Amendment 1, which lists consumer and outbox transitions among the direct lanes; under Standard they become journaled history (decision 1).
@@ -62,7 +62,7 @@ change the same way: it is a WAL record like any other row update.
    `EventConsumerTransition = 7`, with the existing header, hash chain and changelog binding.
    New table tags `EventConsumers = 24` and `EventConsumerDeliveries = 25` join
    `OutboxStatus = 22`. Versions 2 to 6, kinds 1 to 5 and their encodings are unchanged.
-   - An outbox frame holds 1 to 16 `OutboxStatus` puts on distinct event keys, one per
+   - An outbox frame holds 1 to 16 (Amendment 2: 64, or 128 in a combined frame) `OutboxStatus` puts on distinct event keys, one per
      transition (`MAX_OUTBOX_CLAIM_GROUP_ENTRIES`, `MAX_OUTBOX_SUCCESS_GROUP_ENTRIES`), each
      decoding to a status for its key's event and carrying the exact prior-value hash, or
      absence for an initial pending event.
@@ -165,7 +165,7 @@ still fires on any other checkpoint wait, and
 `sustained_delivery_beside_ordered_writes_never_drains` asserts through a census counter that
 steady-state delivery never reaches the ceilings.
 
-### Amendment 2: 64-event pages and one frame for success and the next claim (proposed)
+### Amendment 2: 64-event pages and one frame for success and the next claim (accepted 2026-12-03)
 
 Measured in WP-1012 (release, local host, 32 unpaced writers): the delivery worker is
 serial and spends 76 percent of its time in claim and success frames, about 2.5 ms each
@@ -227,7 +227,7 @@ second against 4,589 committed. The maintainer chose larger pages and one sync p
 
 - Outbox delivery and consumer acknowledgement have no throughput limit relative to ordered
   writes; their frames share group syncs and the ordinary asynchronous checkpoint.
-- A delivered outbox event adds about two frames (claim and success, each grouped up to 16)
+- A delivered outbox event adds about two frames (claim and success, each grouped up to 16; Amendment 2: 64, one combined frame per page)
   to the journal suffix; suffix, overlay and checkpoint ceilings are unchanged.
 - A format break: earlier stores are refused, and a new database is required.
 - ADR-0417's outbox-based test and gate are replaced, so WP-1012 follows WP-1010, which
@@ -239,7 +239,7 @@ second against 4,589 committed. The maintainer chose larger pages and one sync p
   caller can choose a direct or journaled commit, supply an expected hash, skip a precondition
   or receive a claim, lease or acknowledgement before it is durable. Durability of
   acknowledged writes, org scoping, typed freshness and bounded queries are untouched.
-- **Scale:** each transition stages at most 16 outbox rows, or one consumer with at most
+- **Scale:** each transition stages at most 16 (Amendment 2: 64, or 128 in a combined frame) outbox rows, or one consumer with at most
   4,096 delivery rows within one frame's byte bound; the lease is held for in-memory staging
   and one lane append only; one receipt per frame; the journal suffix, overlay and checkpoint
   ceilings are the existing ones.
