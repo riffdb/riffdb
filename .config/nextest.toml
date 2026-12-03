@@ -165,6 +165,16 @@ filter = 'binary_id(=riffdb-server::journaled_transitions) | binary_id(=riffdb-s
 slow-timeout = { period = "30s", terminate-after = 20, grace-period = "10s" }
 
 [[profile.ci.overrides]]
+# The sustained case bounds commit-to-sink lag "with the sink not slow"
+# (ADR-0418 Checks): it calibrates the sink on this host and paces the
+# ordered writes below that capacity. Tests sharing the host during its
+# 60 s load change the sink's capacity after calibration, which is the slow
+# sink the bound excludes. It runs alone; keep its bounds and load.
+filter = 'binary_id(=riffdb-server::journaled_transitions)'
+threads-required = "num-test-threads"
+priority = 90
+
+[[profile.ci.overrides]]
 # ADR-0317's lazy-spare daemon cases drive several fullness rotations or a
 # failed in-line fill each, 45 to 70 s alone; a loaded runner needs margin
 # over 120 s. Keep every rotation and assertion.
