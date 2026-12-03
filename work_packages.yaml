@@ -44397,6 +44397,10 @@ work_packages:
       batched or cumulative acknowledgement (coordinator follow-up, a proposed ADR). Under
       Amendment 2 a delivered event waits one page scan longer for its success, so a crash in
       that window re-delivers it under a higher attempt, deduplicated by event id.
+      an_ordered_writer_seldom_waits_behind_a_transition_only_sync failed once in the full debug
+      acceptance run (210 of 4,114 commands behind a transition-only sync against at most 45 per
+      thousand) and passed three of three runs alone; its ratio is sensitive to host contention,
+      and the bound is unchanged.
       read_outbox_status returns CorruptData,
       not AuthoritativeIntentMissing, for an event ordinal its command lacks. perf-surface's
       ordered variant fails StorageUnavailable near 900,000 writes on both this head and WP-1010's
