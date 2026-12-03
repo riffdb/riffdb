@@ -119,6 +119,7 @@ impl BootstrapReceiverJobs {
         Ok(BootstrapReceiverTransferJob {
             owner: Some(owner),
             requested: None,
+            stated: None,
         })
     }
 }
@@ -181,6 +182,10 @@ pub struct BootstrapReceiverTransferJob {
     /// publication checks it against the validated store (ADR-0410
     /// Amendment 4 decision 2).
     requested: Option<riffdb_storage_api::ChangelogLineageV3>,
+    /// The lineage the latest stream's sender stated, when it came from
+    /// one: a rebuild swaps in only while the vote maps to its epoch
+    /// (ADR-0410 Amendment 6 decision 5). Never persisted.
+    stated: Option<riffdb_storage_api::ChangelogLineageV3>,
 }
 impl BootstrapReceiverTransferJob {
     /// Last durable page boundary, never a source acknowledgement.
@@ -229,6 +234,7 @@ impl BootstrapReceiverTransferJob {
             inputs,
             store_instance,
             requested: self.requested,
+            stated: self.stated,
             rebuilding: None,
         })
     }
@@ -262,6 +268,7 @@ impl BootstrapReceiverTransferJob {
             inputs,
             store_instance,
             requested: self.requested,
+            stated: self.stated,
             rebuilding: None,
         })
     }
@@ -280,6 +287,7 @@ pub struct BootstrapReceiverBuildJob {
     inputs: StartupValidationInputs,
     store_instance: StoreInstanceId,
     requested: Option<riffdb_storage_api::ChangelogLineageV3>,
+    stated: Option<riffdb_storage_api::ChangelogLineageV3>,
     /// The history of the store this candidate rebuilds, when it replaces
     /// one (ADR-0410 decision 3): publication requires that store to be a
     /// prefix of the candidate's history and the vote to map to its epoch.
@@ -408,6 +416,7 @@ impl BootstrapReceiverBuildJob {
         let inputs = self.inputs;
         let requested = self.requested;
         let rebuilding = self.rebuilding;
+        let stated = self.stated;
         let returned = run_step(owner, move |state, cancellation| {
             let Build::Ready(candidate) = state else {
                 return Err(StorageError::new(StorageErrorKind::CorruptData, None));
@@ -436,10 +445,14 @@ impl BootstrapReceiverBuildJob {
                         return Err(StorageError::new(StorageErrorKind::CorruptData, None));
                     }
                     // Swapped in under the report lock only while the vote
-                    // maps to the source's epoch; otherwise the sibling is
-                    // not published and the next open follows the newer
-                    // designee.
-                    let epoch = history.lineage().leadership_epoch();
+                    // maps to the source's epoch: the epoch the latest
+                    // stream stated (ADR-0410 Amendment 6 decision 5). A
+                    // rebuild with no statement, or one the vote moved
+                    // above, is not swapped; the next attempt resumes at its
+                    // final page for a fresh statement, and only a serving
+                    // member that disowns the sibling discards it (decision
+                    // 6).
+                    let epoch = stated.ok_or_else(unavailable)?.leadership_epoch();
                     match crate::control_plane_host::vote_cell() {
                         Some(vote) => vote
                             .under_report_lock(|voted| {

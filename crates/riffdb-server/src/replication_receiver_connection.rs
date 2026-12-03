@@ -74,7 +74,7 @@ impl BootstrapReceiverJobs {
         let deadline = owner.deadline;
         let recovery_path = path.clone();
         let repository = self.repository.clone();
-        let mut owner = run_step(owner, move |(), _| match (repository, recovery_path) {
+        let owner = run_step(owner, move |(), _| match (repository, recovery_path) {
             (Some(repository), None) => repository.recover_transfer(),
             (None, Some(path)) if resume => RedbBootstrapStage::recover(&path).map(Some),
             (None, Some(_)) => Ok(None),
@@ -82,67 +82,91 @@ impl BootstrapReceiverJobs {
         })
         .await
         .map_err(storage)?;
-        let mut expected = owner
+        let expected = owner
             .value
             .as_ref()
             .map(|stage| stage.progress().manifest());
+        // The pre-contact check of a recovered transfer runs only the request
+        // and manifest checks (ADR-0410 Amendment 6 decision 3 step 5 and
+        // decision 6): no epoch judges it before a sender states its lineage,
+        // and nothing is discarded here.
         if let Some(manifest) = expected {
-            match validate_manifest(&request, manifest) {
-                Ok(()) => {
-                    request.phase = ReplicationPhase::Bootstrap {
-                        hold_id: *manifest.fence().hold_id().as_bytes(),
-                        resume_manifest: manifest.encode().map_err(|_| corrupt())?,
-                        after_page: owner
-                            .value
-                            .as_ref()
-                            .ok_or_else(busy)?
-                            .progress()
-                            .page_count(),
-                    };
-                }
-                Err(Failure::Source(riffdb_errors::ReplicationStreamErrorV3::StaleEpoch))
-                    if self.repository.is_some()
-                        && manifest
-                            .fence()
-                            .history()
-                            .lineage()
-                            .leadership_epoch()
-                            .get()
-                            < request.leadership_epoch =>
-                {
-                    // F-196: a partial bootstrap from a superseded leadership
-                    // epoch can never complete; discard it and start fresh.
-                    let repo = self.repository.clone();
-                    owner = run_step(owner, move |stage, _| {
-                        if let (Some(repo), Some(stage)) = (repo, stage) {
-                            repo.discard_transfer(stage)?;
-                        }
-                        Ok(None)
-                    })
-                    .await
-                    .map_err(storage)?;
-                    expected = None;
-                }
-                Err(err) => return Err(err),
-            }
+            validate_manifest(&request, manifest)?;
+            request.phase = ReplicationPhase::Bootstrap {
+                hold_id: *manifest.fence().hold_id().as_bytes(),
+                resume_manifest: manifest.encode().map_err(|_| corrupt())?,
+                after_page: owner
+                    .value
+                    .as_ref()
+                    .ok_or_else(busy)?
+                    .progress()
+                    .page_count(),
+            };
         }
-        let mut stream = tokio::time::timeout_at(deadline, peer.open(request.clone()))
-            .await
-            .map_err(|_| busy())??;
-        let first = tokio::time::timeout_at(deadline, stream.next_item())
-            .await
-            .map_err(|_| busy())??;
-        let Some(Item::BootstrapManifest(bytes)) = first else {
+        let opened = async {
+            let mut stream = tokio::time::timeout_at(deadline, peer.open(request.clone()))
+                .await
+                .map_err(|_| busy())??;
+            let first = tokio::time::timeout_at(deadline, stream.next_item())
+                .await
+                .map_err(|_| busy())??;
+            Ok::<_, Failure>((stream, first))
+        }
+        .await;
+        let (stream, first) = match opened {
+            Ok(opened) => opened,
+            // ADR-0410 Amendment 6 decision 6: a member serving the bootstrap
+            // that does not hold the artifact a resume names answers it
+            // `INVALID_POSITION`, as a new designee does after a `Fork`. The
+            // sibling is discarded, writing nothing else, and the next
+            // attempt begins again (Amendment 3 decision 1). No other answer
+            // discards it.
+            Err(Failure::Source(riffdb_errors::ReplicationStreamErrorV3::InvalidPosition))
+                if expected.is_some() && self.repository.is_some() =>
+            {
+                let repo = self.repository.clone();
+                run_step(owner, move |stage, _| {
+                    if let (Some(repo), Some(stage)) = (repo, stage) {
+                        repo.discard_transfer(stage)?;
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(storage)?;
+                #[cfg(feature = "test-fixtures")]
+                crate::control_plane_host::fixture::observe("bootstrap-sibling-discarded");
+                return Err(Failure::Source(
+                    riffdb_errors::ReplicationStreamErrorV3::Unavailable,
+                ));
+            }
+            Err(error) => return Err(error),
+        };
+        let Some(Item::BootstrapManifest {
+            manifest: bytes,
+            sender,
+        }) = first
+        else {
             return Err(corrupt());
         };
         if bytes.is_empty() || bytes.len() > 512 {
             return Err(corrupt());
         }
         let manifest = Manifest::decode(&bytes).map_err(|_| corrupt())?;
-        validate_manifest(&request, manifest)?;
-        if expected.is_some_and(|expected| expected != manifest) {
-            return Err(corrupt());
-        }
+        let stated = judge_sender(&request, manifest, sender, expected)?;
+        // The statement a test reads: the stated epoch, the artifact's own,
+        // and whether this stream resumed a recovered transfer.
+        #[cfg(feature = "test-fixtures")]
+        crate::control_plane_host::fixture::observe(&format!(
+            "bootstrap-stated\t{}\t{}\t{}",
+            stated.leadership_epoch().get(),
+            manifest
+                .fence()
+                .history()
+                .lineage()
+                .leadership_epoch()
+                .get(),
+            u8::from(expected.is_some()),
+        ));
         let repository = self.repository.clone();
         let owner = run_step(owner, move |stage, _| match (stage, repository, path) {
             (Some(stage), _, _) => Ok(stage),
@@ -156,12 +180,76 @@ impl BootstrapReceiverJobs {
             transfer: Some(BootstrapReceiverTransferJob {
                 owner: Some(owner),
                 requested: Some(crate::replication_source::request_lineage(&request)?),
+                stated: Some(stated),
             }),
             stream: Some(stream),
+            stated,
             deadline,
             eof: false,
         })
     }
+}
+
+/// The receiver's checks of a bootstrap stream's manifest item, in ADR-0410
+/// Amendment 6 decision 3's order, after the transport authenticated the
+/// member: format (decision 2, at the wire), catalog, database, sender,
+/// request and manifest, manifest and sender, and on a resume the recovered
+/// manifest. Each runs before anything is written. Returns the stated
+/// lineage, which holds for this stream only and is never persisted.
+fn judge_sender(
+    request: &ReplicationRequest,
+    manifest: Manifest,
+    sender: riffdb_service::ReplicationSenderLineage,
+    expected: Option<Manifest>,
+) -> Result<riffdb_storage_api::ChangelogLineageV3, Failure> {
+    use riffdb_errors::ReplicationStreamErrorV3 as R;
+    // 2. Catalog: the stated digest is this binary's catalog V3.
+    if sender.catalog_digest != riffdb_storage_api::AuthoritativeStateCatalogV3.digest() {
+        return Err(Failure::Source(R::UnsupportedCatalog));
+    }
+    // 3. Database: the stated database is the request's.
+    if sender.database_id != request.database_id {
+        return Err(Failure::Source(R::ForeignLineage));
+    }
+    let stated = riffdb_storage_api::LeadershipEpochV1::new(sender.leadership_epoch)
+        .and_then(|epoch| {
+            riffdb_storage_api::ChangelogLineageV3::new_with_catalog(
+                sender.database_id,
+                sender.history_incarnation,
+                epoch,
+                sender.catalog_digest,
+            )
+            .ok()
+        })
+        .ok_or_else(corrupt)?;
+    // 4. Sender: under a control plane the vote admits the stated epoch.
+    // Not terminal: the transfer is kept, and the answer is unavailable, so
+    // the receiver moves to the next member or retries with backoff.
+    if !vote_admits_stated(stated) {
+        #[cfg(feature = "test-fixtures")]
+        crate::control_plane_host::fixture::observe("bootstrap-sender-not-admitted");
+        return Err(Failure::Source(R::Unavailable));
+    }
+    // 5. Request and manifest, and the hold id, as before; the manifest's
+    // own epoch is no longer judged against the vote.
+    validate_manifest(request, manifest)?;
+    // 6. Manifest and sender: the artifact continues into the stated
+    // lineage, or the statement comes from a faulty source.
+    if !manifest.fence().history().lineage().continues_into(stated) {
+        return Err(corrupt());
+    }
+    // 7. On a resume, the manifest is the recovered one.
+    if expected.is_some_and(|expected| expected != manifest) {
+        return Err(corrupt());
+    }
+    Ok(stated)
+}
+
+/// Whether this member's persisted vote, when a control plane keeps one,
+/// admits the epoch a sender stated (ADR-0410 Amendment 6 decision 3 step 4).
+pub(super) fn vote_admits_stated(stated: riffdb_storage_api::ChangelogLineageV3) -> bool {
+    crate::control_plane_host::vote_cell()
+        .is_none_or(|vote| vote.admits_frame_epoch(stated.leadership_epoch()))
 }
 
 /// Move-only network/transfer custody. Losing any receive wait requires durable
@@ -169,6 +257,8 @@ impl BootstrapReceiverJobs {
 pub struct BootstrapReceiverConnection {
     transfer: Option<BootstrapReceiverTransferJob>,
     stream: Option<Box<dyn ReplicationItemSource>>,
+    /// The lineage this stream's sender stated (ADR-0410 Amendment 6).
+    stated: riffdb_storage_api::ChangelogLineageV3,
     deadline: Instant,
     eof: bool,
 }
@@ -194,6 +284,16 @@ impl BootstrapReceiverConnection {
         }
         let mut stream = self.stream.take().ok_or_else(busy)?;
         let progress = transfer.progress().map_err(storage)?;
+        // ADR-0410 Amendment 6 decision 4: before each page, the vote still
+        // admits the stated epoch. Otherwise the stream ends, its durable
+        // pages kept, and the resume states the lineage again.
+        if !vote_admits_stated(self.stated) {
+            #[cfg(feature = "test-fixtures")]
+            crate::control_plane_host::fixture::observe("bootstrap-sender-not-admitted");
+            return Err(Failure::Source(
+                riffdb_errors::ReplicationStreamErrorV3::Unavailable,
+            ));
+        }
         let next = tokio::time::timeout_at(self.deadline, stream.next_item())
             .await
             .map_err(|_| busy())??;
@@ -256,13 +356,12 @@ pub(super) fn validate_manifest(
     }
     // A bootstrap installs the source's current state, at an epoch a
     // continued designation stepped to since this receiver's lineage was
-    // configured, never below that lineage or this member's vote (ADR-0403
-    // decision 6, as Raft's InstallSnapshot carries its term).
+    // configured, never below that lineage (ADR-0403 decision 6). The
+    // artifact's own epoch is not judged against the vote: the sender's
+    // stated lineage is (ADR-0410 Amendment 6 decision 3, as Raft's
+    // InstallSnapshot carries the leader's term).
     let epoch = history.lineage().leadership_epoch();
-    if (!forked && epoch < lineage.leadership_epoch())
-        || crate::control_plane_host::vote_cell()
-            .is_some_and(|vote| !vote.admits_frame_epoch(epoch))
-    {
+    if !forked && epoch < lineage.leadership_epoch() {
         return Err(Failure::Source(R::StaleEpoch));
     }
     if history.lineage().catalog_digest() != lineage.catalog_digest() {

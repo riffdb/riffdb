@@ -427,7 +427,7 @@ async fn continuous_receiver_wrong_phase_or_corrupt_frame_fuses_without_advancin
         .await
         .unwrap();
     for (index, item) in [
-        ReplicationItem::BootstrapManifest(vec![1]),
+        crate::replication_bootstrap::manifest_item(vec![1]),
         ReplicationItem::Frame(vec![1].into()),
         ReplicationItem::Frame(vec![].into()),
     ]
@@ -617,6 +617,7 @@ async fn continuous_receiver_cancelled_blocking_apply_retains_the_sole_writer_un
         .source
         .open(ReplicationRequest {
             cutover_reports: Default::default(),
+            replication_protocol: riffdb_service::REPLICATION_PROTOCOL_REVISION,
             database_id: lineage.database_id(),
             history_incarnation: lineage.history_incarnation(),
             leadership_epoch: lineage.leadership_epoch().get(),

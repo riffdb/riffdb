@@ -110,21 +110,21 @@ impl ReplicationRequest {
     }
 
     /// A resumed bootstrap's manifest. The request names the receiver's own
-    /// lineage epoch. A source that stepped its epoch since the receiver
-    /// registered serves its current state, so the manifest's epoch may be
-    /// above it, never below (ADR-0403 decision 6).
+    /// lineage. A source cuts the artifact on its lineage when the bootstrap
+    /// hold is written: on a later incarnation a `Fork` minted after the one
+    /// the request names (ADR-0410 Amendment 4 decision 2), which the source
+    /// checks against its own minting fact, or within the request's
+    /// incarnation at or above the request's epoch (ADR-0403 decision 6,
+    /// ADR-0410 Amendment 6 decision 3 step 5).
     fn checked_manifest(
         &self,
         bytes: &[u8],
     ) -> Result<ReplicationBootstrapManifestV1, ReplicationFailure> {
-        let manifest = self.decoded_manifest(bytes)?;
-        if manifest
-            .fence()
-            .history()
-            .lineage()
-            .leadership_epoch()
-            .get()
-            < self.leadership_epoch
+        let manifest = self.bounded_manifest(bytes)?;
+        let lineage = manifest.fence().history().lineage();
+        if lineage.history_incarnation() < self.history_incarnation
+            || (lineage.history_incarnation() == self.history_incarnation
+                && lineage.leadership_epoch().get() < self.leadership_epoch)
         {
             return Err(invalid());
         }
@@ -159,6 +159,18 @@ impl ReplicationRequest {
         &self,
         bytes: &[u8],
     ) -> Result<ReplicationBootstrapManifestV1, ReplicationFailure> {
+        let manifest = self.bounded_manifest(bytes)?;
+        if manifest.fence().history().lineage().history_incarnation() != self.history_incarnation {
+            return Err(invalid());
+        }
+        Ok(manifest)
+    }
+
+    /// A bounded manifest of this request's database and catalog.
+    fn bounded_manifest(
+        &self,
+        bytes: &[u8],
+    ) -> Result<ReplicationBootstrapManifestV1, ReplicationFailure> {
         // Keep the API-neutral bound independent of the lower decoder's ceiling.
         if bytes.is_empty() || bytes.len() > 512 {
             return Err(invalid());
@@ -166,7 +178,6 @@ impl ReplicationRequest {
         let manifest = ReplicationBootstrapManifestV1::decode(bytes).map_err(|_| invalid())?;
         let lineage = manifest.fence().history().lineage();
         if lineage.database_id() != self.database_id
-            || lineage.history_incarnation() != self.history_incarnation
             || lineage.catalog_digest() != self.catalog_digest
         {
             return Err(invalid());

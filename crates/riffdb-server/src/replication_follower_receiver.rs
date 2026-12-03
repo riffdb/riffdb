@@ -1201,6 +1201,7 @@ impl FollowerReceiver {
         let mut reports_position = true;
         let mut request = ReplicationRequest {
             cutover_reports: Default::default(),
+            replication_protocol: riffdb_service::REPLICATION_PROTOCOL_REVISION,
             database_id: lineage.database_id(),
             history_incarnation: lineage.history_incarnation(),
             leadership_epoch: lineage.leadership_epoch().get(),
@@ -1404,7 +1405,7 @@ fn transient(error: Failure) -> bool {
         error,
         Failure::Unavailable
             | Failure::NotMember
-            | Failure::NotDesignee
+            | Failure::NotDesignee(_)
             | Failure::Source(riffdb_service::ReplicationStreamErrorV3::Unavailable)
     )
 }

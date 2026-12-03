@@ -1366,15 +1366,32 @@ pub(crate) fn first_bootstrap_from_join_file() -> bool {
 }
 
 /// The endpoints an empty joiner opens to in one round before its first
-/// bootstrap (ADR-0410 Amendment 4 decision 4): the designee
-/// [`designee_endpoint`] names, then every other member its join file
-/// records, in node id order, never itself; at most
-/// `MAX_CONTROL_MEMBERS_V1 - 1` opens.
-pub(crate) fn bootstrap_round() -> Vec<String> {
+/// bootstrap (ADR-0410 Amendment 4 decision 4): the member the previous
+/// round's agreeing hints named when its join file records it (Amendment 7
+/// decision 4), else the designee [`designee_endpoint`] names, then every
+/// other member its join file records, in node id order, never itself; at
+/// most `MAX_CONTROL_MEMBERS_V1 - 1` opens.
+pub(crate) fn bootstrap_round(hinted: Option<std::num::NonZeroU64>) -> Vec<String> {
     let Some(settings) = SETTINGS.get() else {
         return Vec::new();
     };
-    let mut round: Vec<String> = designee_endpoint().into_iter().collect();
+    let first = hinted
+        .and_then(|hinted| {
+            let initial = settings.initial.as_ref()?;
+            initial
+                .membership
+                .members()
+                .iter()
+                .find(|(id, _)| id.get() == hinted.get())
+                .map(|(_, member)| member)
+                .filter(|member| {
+                    member.tls_identity != settings.own.tls_identity
+                        && member.endpoint != settings.own.endpoint
+                })
+                .map(|member| member.endpoint.clone())
+        })
+        .or_else(designee_endpoint);
+    let mut round: Vec<String> = first.into_iter().collect();
     if let Some(initial) = settings.initial.as_ref() {
         // Node id order: the membership map's own order.
         for member in initial.membership.members().values() {
@@ -1398,6 +1415,21 @@ pub(crate) fn bootstrap_round() -> Vec<String> {
 /// also requires its published lineage to be at E. Before that it is not
 /// ready (`Err`), and answers every member stream `UNAVAILABLE`. Any other
 /// node, or one whose plane does not run, is not gated (`Ok(None)`).
+/// Whether this node's join file records a member with node id `node`
+/// (ADR-0410 Amendment 7 decision 4).
+pub(crate) fn join_file_records(node: std::num::NonZeroU64) -> bool {
+    SETTINGS
+        .get()
+        .and_then(|settings| settings.initial.as_ref())
+        .is_some_and(|initial| {
+            initial
+                .membership
+                .members()
+                .keys()
+                .any(|id| id.get() == node.get())
+        })
+}
+
 pub(crate) fn fork_designee_readiness() -> Result<Option<riffdb_types::LeadershipEpochV1>, ()> {
     let Some(plane) = running() else {
         return Ok(None);
@@ -2125,7 +2157,12 @@ impl ControlPlaneRpcHandler for ControlPlaneEndpoint {
             Some(designation) if designation.node_id == self.plane.node_id() => {
                 DesigneeStanding::Designee
             }
-            Some(_) => DesigneeStanding::NotDesignee,
+            // ADR-0410 Amendment 7 decision 1: the designee this same view
+            // names, the hint a joiner orders its opens by.
+            Some(designation) => DesigneeStanding::NotDesignee(fixture_hint(
+                std::num::NonZeroU64::new(designation.node_id.get())
+                    .unwrap_or(std::num::NonZeroU64::MIN),
+            )),
         }
     }
 
@@ -2557,6 +2594,17 @@ impl ControlPeerTransport for GrpcControlTransport {
             wire::decode_reply(method, &response)
         })
     }
+}
+
+/// The designee hint this member gives in a `NOT_DESIGNEE` answer: the node
+/// its applied latest designation names (ADR-0410 Amendment 7 decision 1),
+/// which a test fixture may replace.
+fn fixture_hint(designee: std::num::NonZeroU64) -> std::num::NonZeroU64 {
+    #[cfg(feature = "test-fixtures")]
+    if let Some(hint) = std::num::NonZeroU64::new(fixture::designee_hint(designee.get())) {
+        return hint;
+    }
+    designee
 }
 
 #[cfg(feature = "test-fixtures")]
@@ -3014,6 +3062,20 @@ pub(crate) mod fixture {
         }
     }
 
+    /// The test's designee hint: while the file named by
+    /// `RIFFDB_TEST_DESIGNEE_HINT` exists and holds a nonzero node id, this
+    /// member names that node in its `NOT_DESIGNEE` answers instead of the
+    /// designee its view names, so a test can make two members' hints
+    /// disagree (ADR-0410 Amendment 7 decision 4). Its removal is the
+    /// release.
+    pub(crate) fn designee_hint(named: u64) -> u64 {
+        std::env::var_os("RIFFDB_TEST_DESIGNEE_HINT")
+            .and_then(|path| std::fs::read_to_string(PathBuf::from(path)).ok())
+            .and_then(|text| text.trim().parse::<u64>().ok())
+            .filter(|hint| *hint != 0)
+            .unwrap_or(named)
+    }
+
     /// The test's foreign answer: while the file named by
     /// `RIFFDB_TEST_FORK_ANSWER_FOREIGN` exists, a ready designee answers
     /// every tail or follower open of another incarnation `FOREIGN_LINEAGE`,
@@ -3092,6 +3154,45 @@ pub(crate) mod fixture {
             } else if !reported && plane.held_lease_expired() {
                 observe(&format!("{PREFIX}\tlease-expired"));
                 reported = true;
+            }
+            tick.tick().await;
+        }
+    }
+
+    /// The test's hold on a joiner's rounds: while the file named by
+    /// `RIFFDB_TEST_JOIN_ROUND_HOLD` exists, an empty joiner waits before
+    /// its next round and reports `join-round-held` once. Its removal is the
+    /// release; it gives up after two minutes, so a lost release cannot hold
+    /// a daemon forever.
+    pub(crate) async fn hold_join_round() {
+        let Some(path) = std::env::var_os("RIFFDB_TEST_JOIN_ROUND_HOLD").map(PathBuf::from) else {
+            return;
+        };
+        if !path.exists() {
+            return;
+        }
+        observe("join-round-held");
+        let give_up = tokio::time::Instant::now() + Duration::from_secs(120);
+        while path.exists() && tokio::time::Instant::now() < give_up {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// The test's hold on elections: while the file named by
+    /// `RIFFDB_TEST_ELECTION_HOLD` exists, this node starts no term, so a
+    /// survivor of a killed leader keeps its vote, and its answers, in the
+    /// dead leader's term. Its removal is the release.
+    async fn watch_election_hold(plane: Arc<ControlPlane>) {
+        let Some(path) = std::env::var_os("RIFFDB_TEST_ELECTION_HOLD").map(PathBuf::from) else {
+            return;
+        };
+        let mut tick = tokio::time::interval(Duration::from_millis(10));
+        let mut was = None;
+        loop {
+            let held = path.exists();
+            if was != Some(held) {
+                plane.hold_elections(held);
+                was = Some(held);
             }
             tick.tick().await;
         }
@@ -3258,6 +3359,8 @@ pub(crate) mod fixture {
         observe(&format!("{PREFIX}\tstarted\t{id}"));
         let lease_hold = tokio::spawn(watch_lease_hold(Arc::clone(&plane), observe));
         let _lease_hold = AbortOnDrop(lease_hold);
+        let election_hold = tokio::spawn(watch_election_hold(Arc::clone(&plane)));
+        let _election_hold = AbortOnDrop(election_hold);
         let apply_hold = tokio::spawn(watch_apply_hold(Arc::clone(&plane), observe));
         let _apply_hold = AbortOnDrop(apply_hold);
         let transfer = tokio::spawn(watch_transfer(Arc::clone(&plane), observe));

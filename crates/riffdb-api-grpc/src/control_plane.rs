@@ -93,8 +93,9 @@ pub enum DesigneeStanding {
     NoDesignation,
     /// The applied designation names this node.
     Designee,
-    /// The applied designation names another member.
-    NotDesignee,
+    /// The applied designation names another member: this node id (ADR-0410
+    /// Amendment 7 decision 1), from the same read as the known-leader check.
+    NotDesignee(std::num::NonZeroU64),
     /// This node's view is not current by the Raft known-leader rule: it
     /// knows no leader of its vote's term, or its applied latest designation
     /// was not made in that term. It says neither who is the designee nor

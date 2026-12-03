@@ -452,6 +452,7 @@ fn request() -> Request<v1::StreamChangelogRequest> {
         bootstrap: None,
         attachment: None,
         follower_hold_id: vec![],
+        replication_protocol: riffdb_service::REPLICATION_PROTOCOL_REVISION,
         ..Default::default()
     });
     request
@@ -944,7 +945,9 @@ async fn replication_tls_bootstrap_maps_resume_and_withholds_manifest_or_page_af
         if withhold_page {
             harness
                 .frames
-                .try_send(Ok(Some(ReplicationItem::BootstrapManifest(vec![1, 2, 3]))))
+                .try_send(Ok(Some(crate::replication_bootstrap::manifest_item(vec![
+                    1, 2, 3,
+                ]))))
                 .unwrap();
             assert_eq!(
                 bounded(stream.message()).await.unwrap().unwrap().item,
@@ -958,7 +961,7 @@ async fn replication_tls_bootstrap_maps_resume_and_withholds_manifest_or_page_af
         let item = if withhold_page {
             ReplicationItem::BootstrapPage(vec![4, 5])
         } else {
-            ReplicationItem::BootstrapManifest(vec![1, 2, 3])
+            crate::replication_bootstrap::manifest_item(vec![1, 2, 3])
         };
         harness.frames.try_send(Ok(Some(item))).unwrap();
         assert_eq!(
@@ -1139,7 +1142,9 @@ async fn replication_tls_delivers_the_full_bootstrap_page_ceiling_then_ends_with
     bounded(harness.entered.recv()).await.unwrap();
     harness
         .frames
-        .try_send(Ok(Some(ReplicationItem::BootstrapManifest(vec![1; 512]))))
+        .try_send(Ok(Some(crate::replication_bootstrap::manifest_item(
+            vec![1; 512],
+        ))))
         .unwrap();
     assert_eq!(
         bounded(stream.message()).await.unwrap().unwrap().item,

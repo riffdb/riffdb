@@ -147,6 +147,7 @@ impl PublishedReplicationSource {
             handshake,
             next_page: after_page + 1,
             emit_manifest: true,
+            stated: None,
             permit,
             expires,
         };
@@ -161,11 +162,19 @@ struct BootstrapItems {
     handshake: ReplicationHandshakeV3,
     next_page: u32,
     emit_manifest: bool,
+    /// The lineage this stream stated with its manifest (ADR-0410 Amendment
+    /// 6 decision 1); `None` until the first `check_current` reads one.
+    stated: Option<ChangelogLineageV3>,
     permit: Arc<OwnedSemaphorePermit>,
     expires: Instant,
 }
 impl BootstrapItems {
-    async fn check_current(&mut self) -> Result<(), ReplicationFailure> {
+    /// Checks the published snapshot still serves this transfer, and returns
+    /// its lineage: the sender's current lineage. Once the stream stated a
+    /// lineage, a published lineage that moved ends the stream unavailable,
+    /// writing nothing (ADR-0410 Amendment 6 decision 4); the receiver
+    /// resumes and the resume states the lineage again.
+    async fn check_current(&mut self) -> Result<ChangelogLineageV3, ReplicationFailure> {
         if Instant::now() >= self.expires {
             return Err(ReplicationFailure::Unavailable);
         }
@@ -175,13 +184,23 @@ impl BootstrapItems {
             .map_err(ReplicationFailure::Source)?
             .ok_or(ReplicationFailure::Unavailable)?;
         let handshake = self.handshake;
-        bounded_read(Arc::clone(&self.permit), move || {
+        let current = bounded_read(Arc::clone(&self.permit), move || {
             ChangelogFrameCursorV3::open(pin.as_ref(), handshake)
+                .map_err(ReplicationFailure::Source)?;
+            Ok::<_, ReplicationFailure>(
+                pin.authoritative_state_v3()
+                    .map_err(storage_failure)?
+                    .history()
+                    .lineage(),
+            )
         })
         .await
-        .map_err(|_| ReplicationFailure::Unavailable)?
-        .map_err(ReplicationFailure::Source)?;
-        Ok(())
+        .map_err(|_| ReplicationFailure::Unavailable)??;
+        let stated = *self.stated.get_or_insert(current);
+        if stated != current {
+            return Err(ReplicationFailure::Unavailable);
+        }
+        Ok(current)
     }
 }
 impl ReplicationItemSource for BootstrapItems {
@@ -202,13 +221,23 @@ impl ReplicationItemSource for BootstrapItems {
             if !self.emit_manifest && self.next_page > self.manifest.page_count() {
                 return Ok(None);
             }
-            self.check_current().await?;
+            let current = self.check_current().await?;
             let item = if self.emit_manifest {
                 if held.manifest().await.map_err(storage_failure)? != self.manifest {
                     return Err(invalid());
                 }
                 self.emit_manifest = false;
-                ReplicationItem::BootstrapManifest(self.manifest.encode().map_err(|_| invalid())?)
+                // ADR-0410 Amendment 6 decision 1: the lineage this item's
+                // check read, the sender's current lineage.
+                ReplicationItem::BootstrapManifest {
+                    manifest: self.manifest.encode().map_err(|_| invalid())?,
+                    sender: riffdb_service::ReplicationSenderLineage {
+                        database_id: current.database_id(),
+                        history_incarnation: current.history_incarnation(),
+                        leadership_epoch: current.leadership_epoch().get(),
+                        catalog_digest: current.catalog_digest(),
+                    },
+                }
             } else {
                 let page = held
                     .read_page(self.next_page)

@@ -339,6 +339,7 @@ fn source() -> (
 fn request() -> ReplicationRequest {
     ReplicationRequest {
         cutover_reports: Default::default(),
+        replication_protocol: riffdb_service::REPLICATION_PROTOCOL_REVISION,
         database_id: database(1),
         history_incarnation: 1,
         leadership_epoch: 1,
@@ -538,12 +539,10 @@ fn bootstrap_manifest_and_pages_recheck_current_authority_after_every_wait() {
                     ready(service.stream_changelog(policy.principal(), bootstrap_request()))
                         .unwrap();
                 if page {
-                    sender
-                        .try_send(Ok(Some(ReplicationItem::BootstrapManifest(vec![1]))))
-                        .unwrap();
+                    sender.try_send(Ok(Some(manifest_item(vec![1])))).unwrap();
                     assert_eq!(
                         ready(subscription.next_item()),
-                        Ok(Some(ReplicationItem::BootstrapManifest(vec![1])))
+                        Ok(Some(manifest_item(vec![1])))
                     );
                 }
                 let mut pending = Box::pin(subscription.next_item());
@@ -552,7 +551,7 @@ fn bootstrap_manifest_and_pages_recheck_current_authority_after_every_wait() {
                 let item = if page {
                     ReplicationItem::BootstrapPage(vec![2])
                 } else {
-                    ReplicationItem::BootstrapManifest(vec![1])
+                    manifest_item(vec![1])
                 };
                 sender.try_send(Ok(Some(item))).unwrap();
                 assert_eq!(ready(pending), Err(expected));
@@ -569,7 +568,7 @@ fn bootstrap_manifest_and_pages_recheck_current_authority_after_every_wait() {
 fn bootstrap_rejects_wrong_phase_items_duplicate_manifest_and_oversized_pages() {
     support::run_async(async move {
         for (requested, prefix, item) in [
-            (request(), None, ReplicationItem::BootstrapManifest(vec![1])),
+            (request(), None, manifest_item(vec![1])),
             (
                 bootstrap_request(),
                 None,
@@ -580,24 +579,20 @@ fn bootstrap_rejects_wrong_phase_items_duplicate_manifest_and_oversized_pages() 
                 None,
                 ReplicationItem::Frame(vec![2].into()),
             ),
+            (bootstrap_request(), None, manifest_item(vec![1; 513])),
             (
                 bootstrap_request(),
-                None,
-                ReplicationItem::BootstrapManifest(vec![1; 513]),
+                Some(manifest_item(vec![1])),
+                manifest_item(vec![1]),
             ),
             (
                 bootstrap_request(),
-                Some(ReplicationItem::BootstrapManifest(vec![1])),
-                ReplicationItem::BootstrapManifest(vec![1]),
-            ),
-            (
-                bootstrap_request(),
-                Some(ReplicationItem::BootstrapManifest(vec![1])),
+                Some(manifest_item(vec![1])),
                 ReplicationItem::Frame(vec![2].into()),
             ),
             (
                 bootstrap_request(),
-                Some(ReplicationItem::BootstrapManifest(vec![1])),
+                Some(manifest_item(vec![1])),
                 ReplicationItem::BootstrapPage(vec![2; 32 * 1024 * 1024 + 513]),
             ),
         ] {
@@ -779,3 +774,21 @@ impl ReplicationService {
 
 #[path = "replication_authorization/audit.rs"]
 mod audit_tests;
+
+/// A bootstrap manifest item with a fixed stated sender lineage (ADR-0410
+/// Amendment 6 decision 1); the service checks neither.
+fn manifest_item(manifest: Vec<u8>) -> ReplicationItem {
+    ReplicationItem::BootstrapManifest {
+        manifest,
+        sender: riffdb_service::ReplicationSenderLineage {
+            database_id: riffdb_types::DatabaseId::from_bytes([
+                0x01, 0x8f, 0x00, 0x00, 0x00, 0x00, 0x70, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x01,
+            ])
+            .unwrap(),
+            history_incarnation: 1,
+            leadership_epoch: 1,
+            catalog_digest: [3; 32],
+        },
+    }
+}

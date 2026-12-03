@@ -135,14 +135,16 @@ async fn a_not_member_stall_is_reported_with_its_reason() {
             "fix": "check_cluster_status_that_this_node_is_a_member_or_learner",
         })
     );
-    assert!(monitor.refused(ReplicationFailure::NotDesignee));
+    assert!(monitor.refused(ReplicationFailure::NotDesignee(std::num::NonZeroU64::MIN)));
     let reported = records.take();
     assert_eq!(reported.len(), 1);
     assert_eq!(reported[0].1["reason"], "not_designee");
     assert_eq!(reported[0].1["retry"], true);
     // Neither is terminal: the worker retries both (`transient`).
     assert!(!monitor.refused_terminally(ReplicationFailure::NotMember));
-    assert!(!monitor.refused_terminally(ReplicationFailure::NotDesignee));
+    assert!(
+        !monitor.refused_terminally(ReplicationFailure::NotDesignee(std::num::NonZeroU64::MIN))
+    );
     assert!(records.take().is_empty());
 }
 
@@ -165,7 +167,7 @@ fn every_refusal_has_its_own_reason() {
         ReplicationFailure::Source(E::InvalidPosition),
         ReplicationFailure::Source(E::CorruptHistory),
         ReplicationFailure::NotMember,
-        ReplicationFailure::NotDesignee,
+        ReplicationFailure::NotDesignee(std::num::NonZeroU64::MIN),
         ReplicationFailure::BootstrapNotPermitted,
         ReplicationFailure::BehindForkAnchor,
     ];

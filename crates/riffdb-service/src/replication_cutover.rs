@@ -8,7 +8,10 @@ use std::num::NonZeroU64;
 
 /// The replication protocol revision of this release (`ADR-0380` decision
 /// 18). A follower sends it on every open and a source on every response.
-pub const REPLICATION_PROTOCOL_REVISION: u32 = 2;
+/// Revision 3 states the sender's lineage on every bootstrap manifest
+/// (`ADR-0410` Amendment 6 decision 2); under `REP-010` a peer of any other
+/// revision is refused as an unsupported format, in both directions.
+pub const REPLICATION_PROTOCOL_REVISION: u32 = 3;
 
 /// One proposal attempt of a contract cutover `C`: its operation, attempt,
 /// and `C`'s position and history hash.

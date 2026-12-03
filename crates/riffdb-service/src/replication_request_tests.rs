@@ -17,6 +17,7 @@ fn attachment() -> ReplicationRequest {
     let lineage = history.lineage();
     ReplicationRequest {
         cutover_reports: Default::default(),
+        replication_protocol: crate::REPLICATION_PROTOCOL_REVISION,
         database_id: lineage.database_id(),
         history_incarnation: lineage.history_incarnation(),
         leadership_epoch: lineage.leadership_epoch().get(),

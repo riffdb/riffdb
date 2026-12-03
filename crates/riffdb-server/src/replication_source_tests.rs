@@ -60,6 +60,7 @@ async fn production_source_bootstrap_resumes_exact_pages_and_attaches_to_retaine
     let id = [0x62; 16];
     let request = ReplicationRequest {
         cutover_reports: Default::default(),
+        replication_protocol: riffdb_service::REPLICATION_PROTOCOL_REVISION,
         database_id: history.lineage().database_id(),
         phase: ReplicationPhase::Bootstrap {
             hold_id: id,
@@ -88,7 +89,10 @@ async fn production_source_bootstrap_resumes_exact_pages_and_attaches_to_retaine
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
     }
     let mut stream = source.open(request.clone()).await.unwrap();
-    let Some(ReplicationItem::BootstrapManifest(bytes)) = stream.next_item().await.unwrap() else {
+    let Some(ReplicationItem::BootstrapManifest {
+        manifest: bytes, ..
+    }) = stream.next_item().await.unwrap()
+    else {
         panic!("manifest first")
     };
     let manifest = Manifest::decode(&bytes).unwrap();
@@ -111,7 +115,7 @@ async fn production_source_bootstrap_resumes_exact_pages_and_attaches_to_retaine
     let mut stream = source.open(resume.clone()).await.unwrap();
     assert_eq!(
         stream.next_item().await.unwrap(),
-        Some(ReplicationItem::BootstrapManifest(
+        Some(crate::replication_bootstrap::manifest_item(
             manifest.encode().unwrap()
         ))
     );
@@ -135,7 +139,7 @@ async fn production_source_bootstrap_resumes_exact_pages_and_attaches_to_retaine
     let mut stream = source.open(interrupted).await.unwrap();
     assert!(matches!(
         stream.next_item().await.unwrap(),
-        Some(ReplicationItem::BootstrapManifest(_))
+        Some(ReplicationItem::BootstrapManifest { .. })
     ));
     publisher.observe_source_unavailable_v3();
     assert_eq!(
@@ -1058,6 +1062,7 @@ async fn carrying_commit_during_an_open_proposal(quorum_acknowledgement: bool) {
     }
     let request = ReplicationRequest {
         cutover_reports: Default::default(),
+        replication_protocol: riffdb_service::REPLICATION_PROTOCOL_REVISION,
         database_id: written.lineage().database_id(),
         phase: ReplicationPhase::Follower { hold_id: id },
         history_incarnation: written.lineage().history_incarnation(),

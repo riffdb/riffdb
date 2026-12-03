@@ -810,3 +810,32 @@ pub(crate) mod tests {
 #[cfg(test)]
 #[path = "replication_projection_recovery_tests.rs"]
 pub(crate) mod projection_recovery_tests;
+
+/// A bootstrap manifest item stating, as a sender's lineage, the lineage the
+/// manifest records when its bytes decode, and a fixed lineage otherwise
+/// (ADR-0410 Amendment 6 decision 1).
+#[cfg(test)]
+pub(crate) fn manifest_item(manifest: Vec<u8>) -> riffdb_service::ReplicationItem {
+    let sender = match riffdb_storage_api::ReplicationBootstrapManifestV1::decode(&manifest) {
+        Ok(decoded) => {
+            let lineage = decoded.fence().history().lineage();
+            riffdb_service::ReplicationSenderLineage {
+                database_id: lineage.database_id(),
+                history_incarnation: lineage.history_incarnation(),
+                leadership_epoch: lineage.leadership_epoch().get(),
+                catalog_digest: lineage.catalog_digest(),
+            }
+        }
+        Err(_) => riffdb_service::ReplicationSenderLineage {
+            database_id: riffdb_types::DatabaseId::from_bytes([
+                0x01, 0x8f, 0x00, 0x00, 0x00, 0x00, 0x70, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x01,
+            ])
+            .expect("a UUIDv7 database id"),
+            history_incarnation: 1,
+            leadership_epoch: 1,
+            catalog_digest: riffdb_storage_api::AuthoritativeStateCatalogV3.digest(),
+        },
+    };
+    riffdb_service::ReplicationItem::BootstrapManifest { manifest, sender }
+}

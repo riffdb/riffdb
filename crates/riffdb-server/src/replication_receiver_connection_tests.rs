@@ -42,6 +42,7 @@ async fn receiver_connection_recovers_exact_durable_pages_and_requires_source_eo
     let peer = PublishedReplicationSource::new(publications, jobs);
     let request = ReplicationRequest {
         cutover_reports: Default::default(),
+        replication_protocol: riffdb_service::REPLICATION_PROTOCOL_REVISION,
         database_id: history.lineage().database_id(),
         phase: ReplicationPhase::Bootstrap {
             hold_id: [0x65; 16],
@@ -198,6 +199,7 @@ fn wire_fixture() -> (Manifest, Vec<u8>, ReplicationRequest) {
     let lineage = manifest.fence().history().lineage();
     let request = ReplicationRequest {
         cutover_reports: Default::default(),
+        replication_protocol: riffdb_service::REPLICATION_PROTOCOL_REVISION,
         database_id: lineage.database_id(),
         history_incarnation: lineage.history_incarnation(),
         leadership_epoch: lineage.leadership_epoch().get(),
@@ -245,7 +247,9 @@ async fn receiver_connection_cancellation_releases_stream_file_and_capacity_befo
     let path = db.parent().unwrap().join("transfer");
     let (manifest, _, request) = wire_fixture();
     let (peer, dropped) = scripted(
-        vec![Item::BootstrapManifest(manifest.encode().unwrap())],
+        vec![crate::replication_bootstrap::manifest_item(
+            manifest.encode().unwrap(),
+        )],
         true,
     );
     let jobs = BootstrapReceiverJobs::new();
@@ -279,11 +283,11 @@ async fn receiver_connection_cancellation_releases_stream_file_and_capacity_befo
 #[tokio::test]
 async fn receiver_connection_refuses_wrong_phases_truncation_and_repeated_pages_without_progress() {
     let (manifest, page, request) = wire_fixture();
-    let first = Item::BootstrapManifest(manifest.encode().unwrap());
+    let first = crate::replication_bootstrap::manifest_item(manifest.encode().unwrap());
     for items in [
         vec![Item::BootstrapPage(page.clone())],
-        vec![Item::BootstrapManifest(vec![1])],
-        vec![Item::BootstrapManifest(vec![1; 513])],
+        vec![crate::replication_bootstrap::manifest_item(vec![1])],
+        vec![crate::replication_bootstrap::manifest_item(vec![1; 513])],
         vec![first.clone()],
         vec![first.clone(), first.clone()],
         vec![first.clone(), Item::Frame(vec![1].into())],
@@ -354,7 +358,9 @@ async fn receiver_connection_deadline_drops_pending_peer_without_modifying_local
     let path = db.parent().unwrap().join("transfer");
     let (manifest, _, request) = wire_fixture();
     let (peer, dropped) = scripted(
-        vec![Item::BootstrapManifest(manifest.encode().unwrap())],
+        vec![crate::replication_bootstrap::manifest_item(
+            manifest.encode().unwrap(),
+        )],
         true,
     );
     let jobs = BootstrapReceiverJobs::new();

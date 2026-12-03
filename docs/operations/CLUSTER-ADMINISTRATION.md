@@ -114,7 +114,7 @@ the store governs. The node refuses to start, changing nothing, when:
 | A join marker exists without its control store | `control_plane_join_marker_without_store` |
 | A control store records no membership | `control_store_without_membership` |
 | The designated member refuses the file's history as `FOREIGN_LINEAGE` on the first bootstrap: another database, or a history that is neither the designee's own nor the one its last failover forked from | `control_plane_join_file_stale` |
-| In one round of the first bootstrap, every member the file records other than the one it names as designee answers `NOT_DESIGNEE`: the file lacks the designated primary | `control_plane_join_file_stale` |
+| In one round of the first bootstrap, every other member the file records answers `NOT_DESIGNEE` naming the same node, which the file does not record: the file lacks the designated primary | `control_plane_join_file_stale` |
 
 On its first bootstrap the joiner tries the designee the file names, then
 every other member the file records in node id order, and repeats the round

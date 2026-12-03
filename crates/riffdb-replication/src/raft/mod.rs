@@ -384,7 +384,16 @@ impl Binding {
             state.serving = serving;
             state.stopped_at = (!serving).then(tokio::time::Instant::now);
         }
-        self.raft.runtime_config().elect(serving);
+        self.raft
+            .runtime_config()
+            .elect(serving && !election_hold::held());
+    }
+
+    /// Holds or releases this node's automatic elections (test-only).
+    #[cfg(feature = "test-fixtures")]
+    pub(crate) fn hold_elections(&self, held: bool) {
+        election_hold::set(held);
+        self.raft.runtime_config().elect(self.serving() && !held);
     }
 
     /// Whether a data generation serves on this node.
@@ -904,3 +913,25 @@ impl Drop for Binding {
 
 #[cfg(test)]
 mod tests;
+
+/// The test's hold on automatic elections: never set by a production build.
+mod election_hold {
+    #[cfg(feature = "test-fixtures")]
+    static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    #[cfg(feature = "test-fixtures")]
+    pub(super) fn set(held: bool) {
+        HELD.store(held, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(super) fn held() -> bool {
+        #[cfg(feature = "test-fixtures")]
+        {
+            HELD.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        #[cfg(not(feature = "test-fixtures"))]
+        {
+            false
+        }
+    }
+}

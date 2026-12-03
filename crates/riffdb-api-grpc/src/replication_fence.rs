@@ -76,6 +76,8 @@ fn validate(value: &v1::ReplicationFenceEvidence) -> Result<(), Failure> {
             value.clone(),
         )),
         source_head: None,
+        sender_lineage: None,
+        designee_node_id: 0,
     })
     .map_err(|_| corrupt())
 }

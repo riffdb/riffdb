@@ -170,13 +170,22 @@ async fn start_inner(
     let mut retry = OPEN_RETRY_INITIAL;
     // A refusal that lasts the stall period is reported (RDB-LOG-0309).
     let mut refusals = crate::replication_follower_refusal::SourceRefusalMonitor::new();
+    // The designee the previous round's members agreed on and the file
+    // records, which this round opens to first (ADR-0410 Amendment 7
+    // decision 4).
+    let mut hinted = None;
     let mut receiver = 'rounds: loop {
         // An empty node joining from its file opens, in one round, to the
-        // designee the file names and then to every other member it records,
-        // in node id order (ADR-0410 Amendment 4 decision 4). Any other start
+        // designee the members' hint names, else the one the file names, and
+        // then to every other member it records, in node id order (ADR-0410
+        // Amendment 4 decision 4, Amendment 7 decision 4). Any other start
         // opens to the member its plane designates.
+        #[cfg(feature = "test-fixtures")]
+        if first_bootstrap {
+            crate::control_plane_host::fixture::hold_join_round().await;
+        }
         let targets: Vec<Option<String>> = if first_bootstrap {
-            let round = crate::control_plane_host::bootstrap_round();
+            let round = crate::control_plane_host::bootstrap_round(hinted);
             if round.is_empty() {
                 vec![None]
             } else {
@@ -185,11 +194,11 @@ async fn start_inner(
         } else {
             vec![None]
         };
-        let others = targets.len().saturating_sub(1);
-        let mut others_not_designee = 0_usize;
-        let mut named_not_designee = false;
+        let members = targets.len();
+        // The hints of this round's `NOT_DESIGNEE` answers.
+        let mut hints = Vec::with_capacity(members);
         let mut latest = None;
-        for (index, target) in targets.into_iter().enumerate() {
+        for target in targets {
             let target_peer: Arc<dyn ReplicationSourcePort> = match target {
                 Some(endpoint) => Arc::new(DesigneePeer {
                     source: source.clone(),
@@ -248,7 +257,7 @@ async fn start_inner(
                 DaemonError::Replication(
                     ReplicationFailure::Unavailable
                         | ReplicationFailure::NotMember
-                        | ReplicationFailure::NotDesignee
+                        | ReplicationFailure::NotDesignee(_)
                         | ReplicationFailure::Source(
                             riffdb_service::ReplicationStreamErrorV3::Unavailable,
                         ),
@@ -282,29 +291,42 @@ async fn start_inner(
                 }
                 return Err(error);
             }
-            if matches!(
-                error,
-                DaemonError::Replication(ReplicationFailure::NotDesignee)
-            ) {
-                if index == 0 {
-                    named_not_designee = true;
-                } else {
-                    others_not_designee += 1;
-                }
+            if let DaemonError::Replication(ReplicationFailure::NotDesignee(hint)) = error {
+                hints.push(hint);
             }
             if let DaemonError::Replication(failure) = error {
                 latest = Some(failure);
             }
         }
-        // A round in which every member the file records other than this
-        // node, the one it names among them, answers NOT_DESIGNEE means the
-        // file lacks the designee (ADR-0410 Amendment 4 decisions 4 and 6).
-        // A named designee that is unavailable for now may still be the
-        // designee, so the file is current and the round repeats.
-        if first_bootstrap && named_not_designee && others_not_designee == others {
-            return Err(DaemonError::Config(ServerConfigError::ControlPlaneJoin(
-                crate::config::ControlPlaneJoinRefusal::JoinFileStale,
-            )));
+        // ADR-0410 Amendment 7 decision 4: a round shows the file stale only
+        // when every other member it records answers NOT_DESIGNEE, every
+        // hint names the same node, and the file records no member with that
+        // node id. Agreeing hints naming a recorded member show the file
+        // current, and the next round opens to that member first; hints that
+        // disagree, or any other answer, show nothing. A member with a store
+        // ignores the hint.
+        let agreed = hints
+            .first()
+            .copied()
+            .filter(|first| hints.iter().all(|hint| hint == first));
+        hinted = None;
+        if first_bootstrap && let Some(designee) = agreed {
+            if crate::control_plane_host::join_file_records(designee) {
+                hinted = Some(designee);
+            } else if hints.len() == members {
+                return Err(DaemonError::Config(ServerConfigError::ControlPlaneJoin(
+                    crate::config::ControlPlaneJoinRefusal::JoinFileStale,
+                )));
+            }
+        }
+        // A test observes each retried join round and the hint it agreed on.
+        #[cfg(feature = "test-fixtures")]
+        if first_bootstrap {
+            crate::control_plane_host::fixture::observe(&format!(
+                "join-round-retried\t{}\t{}",
+                hints.len(),
+                hinted.map_or(0, std::num::NonZeroU64::get)
+            ));
         }
         if let Some(failure) = latest {
             refusals.refused(failure);
@@ -681,6 +703,7 @@ pub(super) async fn open_managed_with_maintenance(
     }
     let request = ReplicationRequest {
         cutover_reports: Default::default(),
+        replication_protocol: riffdb_service::REPLICATION_PROTOCOL_REVISION,
         database_id: source.lineage.database_id(),
         history_incarnation: source.lineage.history_incarnation(),
         leadership_epoch: source.lineage.leadership_epoch().get(),
@@ -733,6 +756,7 @@ async fn rebuild_from_designee(
     let lineage = local.lineage();
     let request = ReplicationRequest {
         cutover_reports: Default::default(),
+        replication_protocol: riffdb_service::REPLICATION_PROTOCOL_REVISION,
         database_id: lineage.database_id(),
         history_incarnation: lineage.history_incarnation(),
         leadership_epoch: lineage.leadership_epoch().get(),
@@ -823,6 +847,7 @@ async fn try_cross_fork_anchor(
     let lineage = local.lineage();
     let request = ReplicationRequest {
         cutover_reports: Default::default(),
+        replication_protocol: riffdb_service::REPLICATION_PROTOCOL_REVISION,
         database_id: lineage.database_id(),
         history_incarnation: lineage.history_incarnation(),
         leadership_epoch: lineage.leadership_epoch().get(),
@@ -907,6 +932,7 @@ async fn try_repoint_follower_across_switchover(
     }
     let tail_req = ReplicationRequest {
         cutover_reports: Default::default(),
+        replication_protocol: riffdb_service::REPLICATION_PROTOCOL_REVISION,
         database_id: source.lineage.database_id(),
         history_incarnation: source.lineage.history_incarnation(),
         leadership_epoch: source.lineage.leadership_epoch().get(),

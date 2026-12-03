@@ -511,6 +511,14 @@ impl ControlPlane {
         crate::raft::renewal_hold::set(held);
     }
 
+    /// Holds or releases this node's automatic elections: while held, it
+    /// starts no term whether or not a generation serves, so its vote stays
+    /// in the term it last saw. Test-only.
+    #[cfg(feature = "test-fixtures")]
+    pub fn hold_elections(&self, held: bool) {
+        self.binding.hold_elections(held);
+    }
+
     /// Holds or releases this process's apply: while held, committed
     /// entries wait before they are applied, so the applied state stays
     /// behind the log while the node votes and appends. Test-only.

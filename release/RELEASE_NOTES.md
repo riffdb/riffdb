@@ -918,6 +918,18 @@ are not part of the `v0.2.5` artifacts.
   with a store re-reads its applied designation and streams from the member
   it names. Clients that do not know the value treat it as an unknown
   refusal, which fails closed.
+- **Replication protocol revision 3 (`ADR-0410` Amendments 6 and 7).**
+  `StreamChangelogResponse` gains `sender_lineage` (field 10, the new
+  `ReplicationSenderLineage`), set only on a bootstrap manifest, and
+  `designee_node_id` (field 11), set only on a `NOT_DESIGNEE` refusal. A
+  bootstrap receiver judges the sender's stated history against its control
+  vote and requires the artifact to continue into it, so a bootstrap
+  interrupted across a leadership epoch step resumes instead of failing as
+  `STALE_EPOCH`. A joiner retries a round whose `NOT_DESIGNEE` answers name a
+  member its file records, or name different nodes, and refuses start as
+  `control_plane_join_file_stale` only when they all name one node the file
+  does not record. Both ends refuse a peer of another revision as
+  `UNSUPPORTED_FORMAT`: upgrade every member of a cluster together.
 - **Replication before the first deployment.** A primary that awaits its
   first contract deployment now serves `ReplicationService/StreamChangelog`,
   as it already served follower registration. It used to refuse every stream

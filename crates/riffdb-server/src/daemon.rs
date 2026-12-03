@@ -709,6 +709,10 @@ fn test_failure_evidence(error: &DaemonError) -> String {
             use std::fmt::Write as _;
             let _ = write!(evidence, " class={}", source.class());
         }
+        DaemonError::Replication(riffdb_service::ReplicationFailure::Source(source)) => {
+            use std::fmt::Write as _;
+            let _ = write!(evidence, " refusal={source:?}");
+        }
         DaemonError::MaintenanceStorage(source)
         | DaemonError::MaintenanceStorageStartup { source, .. } => {
             use std::fmt::Write as _;
@@ -8003,7 +8007,7 @@ impl DaemonError {
             Self::Replication(riffdb_service::ReplicationFailure::NotMember) => {
                 "replication_not_member"
             }
-            Self::Replication(riffdb_service::ReplicationFailure::NotDesignee) => {
+            Self::Replication(riffdb_service::ReplicationFailure::NotDesignee(_)) => {
                 "replication_not_designee"
             }
             Self::Replication(riffdb_service::ReplicationFailure::BootstrapNotPermitted) => {

@@ -106,6 +106,14 @@ pub(super) async fn establish(
         finish(&service, &context, &begun, failure_phase(error)).await?;
         return Err(error);
     }
+    // REP-010, ADR-0410 Amendment 6 decision 2: a peer of another protocol
+    // revision is refused after authentication and authorization, before
+    // any lineage is read or anything written. No shim serves it.
+    if request.replication_protocol != super::REPLICATION_PROTOCOL_REVISION {
+        let error = ReplicationFailure::Source(ReplicationStreamErrorV3::UnsupportedFormat);
+        finish(&service, &context, &begun, failure_phase(error)).await?;
+        return Err(error);
+    }
     if context.control().is_cancelled() || context.control().is_deadline_exceeded() {
         finish(&service, &context, &begun, ServiceAuditPhaseV1::Cancelled).await?;
         return Err(ReplicationFailure::Unavailable);

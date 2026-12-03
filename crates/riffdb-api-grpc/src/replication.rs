@@ -62,9 +62,12 @@ impl ReplicationService for GrpcApplication {
         if standing == Some(DesigneeStanding::Unsettled) {
             return Err(service_not_ready());
         }
-        let not_designee = standing == Some(DesigneeStanding::NotDesignee);
+        let not_designee = match standing {
+            Some(DesigneeStanding::NotDesignee(designee)) => Some(designee),
+            _ => None,
+        };
         let service = lifecycle.admit_replication();
-        if service.is_none() && !not_designee {
+        if service.is_none() && not_designee.is_none() {
             return Err(service_not_ready());
         }
         let security = lifecycle.security_context().ok_or_else(service_not_ready)?;
@@ -102,8 +105,10 @@ impl ReplicationService for GrpcApplication {
             Ok(member) => member,
             Err(error) => return Ok(Response::new(terminal(error))),
         };
-        if not_designee {
-            return Ok(Response::new(terminal(ReplicationFailure::NotDesignee)));
+        if let Some(designee) = not_designee {
+            return Ok(Response::new(terminal(ReplicationFailure::NotDesignee(
+                designee,
+            ))));
         }
         let service = service.ok_or_else(service_not_ready)?;
         let (context, cancellation) =
@@ -257,7 +262,10 @@ impl GrpcApplication {
     /// another member's designation (ADR-0414 Amendment 3): it answers a
     /// bound member stream `NOT_DESIGNEE`, whatever its lifecycle admits.
     pub(crate) fn answers_not_designee(&self, lifecycle: &dyn GrpcLifecycleRoute) -> bool {
-        self.cluster_designee_standing(lifecycle) == Some(DesigneeStanding::NotDesignee)
+        matches!(
+            self.cluster_designee_standing(lifecycle),
+            Some(DesigneeStanding::NotDesignee(_))
+        )
     }
 
     /// This member's designee standing, read once, on the cluster listener
@@ -485,6 +493,8 @@ fn handshake(
     )
     .map_err(|_| invalid())?;
     let cutover_reports = crate::replication_cutover::decode_reports(&message)?;
+    // The service refuses another revision after authorization (REP-010).
+    let replication_protocol = message.replication_protocol;
     let (phase, position) = match (
         message.after,
         message.bootstrap,
@@ -544,6 +554,7 @@ fn handshake(
         .unwrap_or((0, [0; 32], DualFrontier::INITIAL));
     Ok(ReplicationRequest {
         cutover_reports,
+        replication_protocol,
         database_id,
         history_incarnation: message.history_incarnation,
         leadership_epoch: message.leadership_epoch,
@@ -604,6 +615,7 @@ fn terminal(error: ReplicationFailure) -> ReplicationResponseStream {
 
 fn encode_item(item: ReplicationItem) -> Result<v1::StreamChangelogResponse, ReplicationFailure> {
     use v1::stream_changelog_response::Item;
+    let mut sender_lineage = None;
     let (item, source_head) = match item {
         ReplicationItem::FenceEvidence(evidence) => (
             Item::FenceEvidence(crate::replication_fence::encode(&evidence)?),
@@ -616,7 +628,16 @@ fn encode_item(item: ReplicationItem) -> Result<v1::StreamChangelogResponse, Rep
                 head.map(crate::replication_progress::encode),
             )
         }
-        ReplicationItem::BootstrapManifest(bytes) => (Item::BootstrapManifest(bytes), None),
+        ReplicationItem::BootstrapManifest { manifest, sender } => {
+            // ADR-0410 Amendment 6 decision 1: on the manifest item only.
+            sender_lineage = Some(v1::ReplicationSenderLineage {
+                database_id: sender.database_id.into_bytes().to_vec(),
+                history_incarnation: sender.history_incarnation,
+                leadership_epoch: sender.leadership_epoch,
+                catalog_digest: sender.catalog_digest.to_vec(),
+            });
+            (Item::BootstrapManifest(manifest), None)
+        }
         ReplicationItem::BootstrapPage(bytes) => (Item::BootstrapPage(bytes), None),
         ReplicationItem::CutoverHeld(attempt) => (
             Item::CutoverHeld(crate::replication_cutover::encode_attempt(attempt)),
@@ -627,17 +648,25 @@ fn encode_item(item: ReplicationItem) -> Result<v1::StreamChangelogResponse, Rep
         replication_protocol: riffdb_service::REPLICATION_PROTOCOL_REVISION,
         item: Some(item),
         source_head,
+        sender_lineage,
+        designee_node_id: 0,
     })
 }
 
 fn refusal(error: ReplicationFailure) -> v1::StreamChangelogResponse {
     use ReplicationStreamErrorV3 as S;
     use v1::ReplicationRefusal as R;
+    // ADR-0410 Amendment 7 decision 1: the designee hint, on NOT_DESIGNEE
+    // alone.
+    let designee_node_id = match error {
+        ReplicationFailure::NotDesignee(designee) => designee.get(),
+        _ => 0,
+    };
     let code = match error {
         ReplicationFailure::AuthorizationDenied => R::AuthorizationDenied,
         ReplicationFailure::Unavailable => R::Unavailable,
         ReplicationFailure::NotMember => R::NotMember,
-        ReplicationFailure::NotDesignee => R::NotDesignee,
+        ReplicationFailure::NotDesignee(_) => R::NotDesignee,
         ReplicationFailure::BootstrapNotPermitted => R::BootstrapNotPermitted,
         ReplicationFailure::BehindForkAnchor => R::BehindForkAnchor,
         ReplicationFailure::Source(source) => match source {
@@ -656,5 +685,7 @@ fn refusal(error: ReplicationFailure) -> v1::StreamChangelogResponse {
         replication_protocol: riffdb_service::REPLICATION_PROTOCOL_REVISION,
         item: Some(v1::stream_changelog_response::Item::Refusal(code.into())),
         source_head: None,
+        sender_lineage: None,
+        designee_node_id,
     }
 }

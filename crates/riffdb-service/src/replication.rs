@@ -58,6 +58,33 @@ pub struct ReplicationRequest {
     /// Contract cutover reports (`ADR-0380` decisions 2 and 8), admissible
     /// only on a registered follower's acknowledged open.
     pub cutover_reports: CutoverStreamReportsV1,
+    /// The peer's replication protocol revision (`ADR-0380` decision 18).
+    /// A source refuses any revision but [`REPLICATION_PROTOCOL_REVISION`]
+    /// as an unsupported format after authorization and before any lineage
+    /// read (`REP-010`, `ADR-0410` Amendment 6 decision 2).
+    pub replication_protocol: u32,
+}
+
+/// The sender's current lineage, stated with a bootstrap manifest on every
+/// bootstrap stream, at begin and at each resume (`ADR-0410` Amendment 6
+/// decision 1). It is the lineage of the published snapshot the source read
+/// when it emitted the manifest, holds for one stream and is never
+/// persisted. It comes from the source's own state, never from a request.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct ReplicationSenderLineage {
+    /// The source's database.
+    pub database_id: DatabaseId,
+    /// The source's current nonzero history incarnation.
+    pub history_incarnation: u64,
+    /// The source's current nonzero leadership epoch.
+    pub leadership_epoch: u64,
+    /// The source's catalog digest.
+    pub catalog_digest: [u8; 32],
+}
+impl std::fmt::Debug for ReplicationSenderLineage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReplicationSenderLineage([redacted])")
+    }
 }
 
 /// API-neutral phase selection. Manifest bytes use the accepted external V1
@@ -100,8 +127,14 @@ pub enum ReplicationItem {
     FenceEvidence(Box<PrimaryFenceSourceEvidenceV1>),
     /// Complete checksummed V3 tail frame.
     Frame(ReplicationFrame),
-    /// Exact checksummed V1 bootstrap manifest.
-    BootstrapManifest(Vec<u8>),
+    /// Exact checksummed V1 bootstrap manifest, with the sender's current
+    /// lineage (`ADR-0410` Amendment 6 decision 1).
+    BootstrapManifest {
+        /// The manifest bytes; a resume echoes them exactly.
+        manifest: Vec<u8>,
+        /// The sender's current lineage, stated for this stream only.
+        sender: ReplicationSenderLineage,
+    },
     /// Complete bounded bootstrap page.
     BootstrapPage(Vec<u8>),
     /// The source holds this cutover and is activating it (`ADR-0380`
@@ -126,7 +159,7 @@ impl ReplicationItem {
             Self::FenceEvidence(_) => return false,
             Self::CutoverHeld(_) => return true,
             Self::Frame(bytes) => (bytes.as_ref(), 32 * 1024 * 1024),
-            Self::BootstrapManifest(bytes) => (bytes.as_slice(), 512),
+            Self::BootstrapManifest { manifest, .. } => (manifest.as_slice(), 512),
             Self::BootstrapPage(bytes) => (bytes.as_slice(), 32 * 1024 * 1024 + 512),
         };
         !bytes.is_empty() && bytes.len() <= limit
@@ -153,9 +186,12 @@ pub enum ReplicationFailure {
     NotMember,
     /// Under a control plane, the member answering a bound stream on its
     /// cluster listener is not the designated primary its plane applied
-    /// (ADR-0414 Amendment 3). A member with a store re-reads its applied
-    /// designation; a joiner's first bootstrap refuses start.
-    NotDesignee,
+    /// (ADR-0414 Amendment 3). It names the node id of the designee that
+    /// member's applied latest designation names (ADR-0410 Amendment 7): a
+    /// hint that orders a joiner's opens and gates its stale verdict, and
+    /// grants nothing. A member with a store ignores it and re-reads its
+    /// applied designation.
+    NotDesignee(std::num::NonZeroU64),
     /// A bootstrap for an attached registration that has acknowledged a point
     /// past the history's anchor (ADR-0410 Amendment 3 decision 6): the
     /// member is never bootstrapped again, does not retry, and is removed and
@@ -485,7 +521,7 @@ impl Emission {
                 true
             }
             (Self::HeldEnd, None) => true,
-            (Self::Manifest, Some(ReplicationItem::BootstrapManifest(_))) => {
+            (Self::Manifest, Some(ReplicationItem::BootstrapManifest { .. })) => {
                 *self = Self::Pages(0);
                 true
             }

@@ -73,7 +73,7 @@ impl SourceRefusalReason {
             ReplicationFailure::AuthorizationDenied => Self::AuthorizationDenied,
             ReplicationFailure::Unavailable => Self::TransportUnavailable,
             ReplicationFailure::NotMember => Self::NotMember,
-            ReplicationFailure::NotDesignee => Self::NotDesignee,
+            ReplicationFailure::NotDesignee(_) => Self::NotDesignee,
             ReplicationFailure::BootstrapNotPermitted => Self::BootstrapNotPermitted,
             ReplicationFailure::BehindForkAnchor => Self::BehindForkAnchor,
             ReplicationFailure::Source(source) => match source {

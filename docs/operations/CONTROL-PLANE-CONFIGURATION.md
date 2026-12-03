@@ -115,16 +115,30 @@ rules on the application listener.
 
 A member that is not the designated primary its control plane has applied
 answers a bound stream on its cluster listener with the replication refusal
-`NOT_DESIGNEE`, naming no other node. A member still starting, or one whose
-plane has applied no designation yet, answers `UNAVAILABLE`. A follower that
-holds a store and receives `NOT_DESIGNEE` reads its applied designation again
-and streams from the member it names. A node joining into an empty directory
-tries, in one round, the designee its join file names and then every other
-member the file records, in node id order, waiting 100 ms doubling to 2 s
-between rounds. It refuses to start with `control_plane_join_file_stale` only
-when every member other than the one the file names answers `NOT_DESIGNEE` in
-one round, or when the designee refuses the file's history as
+`NOT_DESIGNEE`, naming the node id of the designee it has applied and no
+endpoint. A member still starting, one whose plane has applied no designation
+yet, or one that does not know its term's leader, answers `UNAVAILABLE`. A
+follower that holds a store and receives `NOT_DESIGNEE` ignores the named node,
+reads its applied designation again and streams from the member it names. A
+node joining into an empty directory tries, in one round, the designee its
+join file names and then every other member the file records, in node id
+order, waiting 100 ms doubling to 2 s between rounds. When every
+`NOT_DESIGNEE` answer of a round names the same member and the file records
+it, the next round tries that member first. The node refuses to start with
+`control_plane_join_file_stale` only when every other member the file records
+answers `NOT_DESIGNEE` in one round naming the same node and the file records
+no member with that id, or when the designee refuses the file's history as
 `FOREIGN_LINEAGE` (see [Cluster Administration](CLUSTER-ADMINISTRATION.md)).
+Answers that name different nodes, or any `UNAVAILABLE` answer, are retried,
+so a join file whose designee is restarting stays current.
+
+Replication streams carry protocol revision 3. Each bootstrap stream states
+the sending member's current history with its manifest, and the receiver
+checks that its control vote admits that member and that the artifact it is
+sent, or the one it resumes, continues into that history; a bootstrap
+interrupted across a leadership epoch step resumes rather than starting over.
+Both ends refuse a peer of another revision as `UNSUPPORTED_FORMAT`, so every
+member of a cluster must run a release with the same revision.
 A join file written before a failover stays current while it records the new
 designee and names the history that failover forked from.
 

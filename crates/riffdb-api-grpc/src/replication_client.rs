@@ -130,6 +130,9 @@ impl ReplicationWireClient {
         };
         // ADR-0380 decisions 2 and 8: the cutover reports ride on the open.
         crate::replication_cutover::encode_reports(&input.cutover_reports, &mut open);
+        // The open states the request's protocol revision, which a source
+        // refuses unless it is its own (REP-010).
+        open.replication_protocol = input.replication_protocol;
         // ADR-0413 decision 2: the open, then the latest acknowledgement each
         // time the transport takes one. A watch keeps at most one waiting and
         // coalesces the rest; dropping the sender half-closes the stream.
@@ -240,10 +243,30 @@ impl ReplicationItemSource for WireItems {
             let Some(message) = message else {
                 return Ok(None);
             };
+            // REP-010, ADR-0410 Amendment 6 decision 2: a response of
+            // another protocol revision, a refusal included, is an
+            // unsupported format, whatever it carries. No shim reads it.
+            if message.replication_protocol != riffdb_service::REPLICATION_PROTOCOL_REVISION {
+                return Err(Failure::Source(
+                    riffdb_errors::ReplicationStreamErrorV3::UnsupportedFormat,
+                ));
+            }
             riffdb_proto::validate_public_message(&message).map_err(|_| {
                 Failure::Source(riffdb_errors::ReplicationStreamErrorV3::CorruptHistory)
             })?;
             use v1::stream_changelog_response::Item as Wire;
+            // The sender's lineage rides only on a manifest (validated
+            // above); a manifest without it is another format.
+            if (message.sender_lineage.is_some()
+                && !matches!(message.item, Some(Wire::BootstrapManifest(_))))
+                || (message.designee_node_id != 0
+                    && message.item
+                        != Some(Wire::Refusal(v1::ReplicationRefusal::NotDesignee as i32)))
+            {
+                return Err(Failure::Source(
+                    riffdb_errors::ReplicationStreamErrorV3::CorruptHistory,
+                ));
+            }
             if message.source_head.is_some() && !matches!(message.item, Some(Wire::Frame(_))) {
                 return Err(Failure::Source(
                     riffdb_errors::ReplicationStreamErrorV3::CorruptHistory,
@@ -260,12 +283,29 @@ impl ReplicationItemSource for WireItems {
                 Some(Wire::Frame(bytes)) => {
                     Item::Frame(riffdb_service::ReplicationFrame::new(bytes, head))
                 }
-                Some(Wire::BootstrapManifest(bytes)) => Item::BootstrapManifest(bytes),
+                Some(Wire::BootstrapManifest(manifest)) => Item::BootstrapManifest {
+                    manifest,
+                    sender: sender_lineage(message.sender_lineage)?,
+                },
                 Some(Wire::BootstrapPage(bytes)) => Item::BootstrapPage(bytes),
                 Some(Wire::CutoverHeld(attempt)) => {
                     Item::CutoverHeld(crate::replication_cutover::decode_attempt(&attempt)?)
                 }
-                Some(Wire::Refusal(code)) => return Err(refusal(code)),
+                Some(Wire::Refusal(code)) => {
+                    return Err(match refusal(code) {
+                        // ADR-0410 Amendment 7 decision 2: NOT_DESIGNEE names
+                        // the designee; without it, it is another format.
+                        Failure::NotDesignee(_) => {
+                            std::num::NonZeroU64::new(message.designee_node_id).map_or(
+                                Failure::Source(
+                                    riffdb_errors::ReplicationStreamErrorV3::UnsupportedFormat,
+                                ),
+                                Failure::NotDesignee,
+                            )
+                        }
+                        other => other,
+                    });
+                }
                 None => {
                     return Err(Failure::Source(
                         riffdb_errors::ReplicationStreamErrorV3::CorruptHistory,
@@ -293,13 +333,42 @@ fn wire_position(sequence: u64, hash: [u8; 32], frontier: DualFrontier) -> v1::R
         administration_frontier: position(frontier.administration().map(|v| v.get())),
     }
 }
+/// The sender's lineage a manifest item states (ADR-0410 Amendment 6
+/// decision 1). Its absence is an unsupported format (decision 2); its
+/// bounds were checked by public validation.
+fn sender_lineage(
+    sender: Option<v1::ReplicationSenderLineage>,
+) -> Result<riffdb_service::ReplicationSenderLineage, Failure> {
+    let corrupt = || Failure::Source(riffdb_errors::ReplicationStreamErrorV3::CorruptHistory);
+    let sender = sender.ok_or(Failure::Source(
+        riffdb_errors::ReplicationStreamErrorV3::UnsupportedFormat,
+    ))?;
+    Ok(riffdb_service::ReplicationSenderLineage {
+        database_id: riffdb_types::DatabaseId::from_bytes(
+            sender
+                .database_id
+                .as_slice()
+                .try_into()
+                .map_err(|_| corrupt())?,
+        )
+        .map_err(|_| corrupt())?,
+        history_incarnation: sender.history_incarnation,
+        leadership_epoch: sender.leadership_epoch,
+        catalog_digest: sender
+            .catalog_digest
+            .as_slice()
+            .try_into()
+            .map_err(|_| corrupt())?,
+    })
+}
 fn refusal(code: i32) -> Failure {
     use riffdb_errors::ReplicationStreamErrorV3 as E;
     use v1::ReplicationRefusal as R;
     let error = match R::try_from(code) {
         Ok(R::AuthorizationDenied) => return Failure::AuthorizationDenied,
         Ok(R::NotMember) => return Failure::NotMember,
-        Ok(R::NotDesignee) => return Failure::NotDesignee,
+        // The hint is read from the response by the caller.
+        Ok(R::NotDesignee) => return Failure::NotDesignee(std::num::NonZeroU64::MIN),
         Ok(R::BootstrapNotPermitted) => return Failure::BootstrapNotPermitted,
         Ok(R::BehindForkAnchor) => return Failure::BehindForkAnchor,
         Ok(R::ForeignLineage) => E::ForeignLineage,
