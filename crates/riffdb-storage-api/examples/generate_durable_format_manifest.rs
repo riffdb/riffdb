@@ -235,6 +235,10 @@ fn render_fixture_inventory(
         // transition frames.
         "fixtures/compatibility/journal-frame-v7-outbox-transition.hex",
         "fixtures/compatibility/journal-frame-v7-event-consumer-transition.hex",
+        // `ADR-0418` Amendment 2: the 64-put and combined success-and-claim
+        // outbox frames.
+        "fixtures/compatibility/journal-frame-v7-outbox-transition-64.hex",
+        "fixtures/compatibility/journal-frame-v7-outbox-success-and-claim.hex",
         "fixtures/storage/writer-3-native-commands-and-backup.sparsehex",
         // `ADR-0381` decision 11: the frozen V2 saga rows and the V1 row kept
         // as conversion input.

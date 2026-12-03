@@ -18,7 +18,7 @@ use super::super::{
     HASH_BYTES, JournalCodecError, JournalFrame, JournalFrameKind, JournalMutation,
     JournalMutationBuffer, JournalTable, logical_frame_digest,
 };
-use super::MAX_OUTBOX_FRAME_TRANSITIONS;
+use super::{MAX_OUTBOX_COMBINED_GROUP_ENTRIES, MAX_OUTBOX_FRAME_TRANSITIONS};
 use crate::keys::{encode_event_consumer_delivery_key, encode_event_consumer_key};
 
 const REGENERATE: &str = "RIFFDB_REGENERATE_TRANSITION_FRAME_VECTORS";
@@ -91,6 +91,59 @@ fn status_put(event_id: EventId, prior: Option<&StoredOutboxStatusV1>) -> Journa
         ),
     }
     .unwrap()
+}
+
+fn delivered(event_id: EventId) -> StoredOutboxStatusV1 {
+    StoredOutboxStatusV1::delivered(
+        event_id,
+        NonZeroU32::MIN,
+        OutboxDestinationIdV1::new("primary").unwrap(),
+        at(1_800_000_010),
+    )
+}
+
+/// A put of `updated` over its event's Delivering row (a success).
+fn success_put(event_id: EventId) -> JournalMutation {
+    JournalMutation::replace(
+        JournalTable::OutboxStatus,
+        crate::keys::encode_event_key(event_id).to_vec(),
+        crate::codec::encode_outbox_status_v1(&delivering(event_id))
+            .unwrap()
+            .as_bytes(),
+        crate::codec::encode_outbox_status_v1(&delivered(event_id))
+            .unwrap()
+            .into_bytes(),
+    )
+    .unwrap()
+}
+
+/// `successes` success puts then `claims` claim puts on disjoint events
+/// (ADR-0418 Amendment 2's combined frame).
+fn combined_mutations(successes: usize, claims: usize) -> Vec<JournalMutation> {
+    let mut mutations = Vec::with_capacity(1 + successes + claims);
+    for ordinal in 0..successes {
+        mutations.push(success_put(event(1_000 + u64::try_from(ordinal).unwrap())));
+    }
+    for ordinal in 0..claims {
+        mutations.push(status_put(
+            event(2_000 + u64::try_from(ordinal).unwrap()),
+            None,
+        ));
+    }
+    mutations.push(allocator());
+    mutations
+}
+
+/// `count` claim puts on distinct events, the largest plain outbox frame.
+fn plain_mutations(count: usize) -> Vec<JournalMutation> {
+    let mut mutations = vec![allocator()];
+    for ordinal in 0..count {
+        mutations.push(status_put(
+            event(3_000 + u64::try_from(ordinal).unwrap()),
+            None,
+        ));
+    }
+    mutations
 }
 
 fn identity(seed: u8) -> EventConsumerIdentityV1 {
@@ -224,6 +277,24 @@ fn transition_v7_vectors_are_frozen_with_closed_versions_and_kinds() {
             "journal-frame-v7-outbox-transition.hex",
             include_str!(
                 "../../../../fixtures/compatibility/journal-frame-v7-outbox-transition.hex"
+            ),
+        ),
+        (
+            JournalFrameKind::OutboxTransition,
+            64,
+            plain_mutations(MAX_OUTBOX_FRAME_TRANSITIONS),
+            "journal-frame-v7-outbox-transition-64.hex",
+            include_str!(
+                "../../../../fixtures/compatibility/journal-frame-v7-outbox-transition-64.hex"
+            ),
+        ),
+        (
+            JournalFrameKind::OutboxTransition,
+            128,
+            combined_mutations(64, 64),
+            "journal-frame-v7-outbox-success-and-claim.hex",
+            include_str!(
+                "../../../../fixtures/compatibility/journal-frame-v7-outbox-success-and-claim.hex"
             ),
         ),
         (
@@ -431,4 +502,111 @@ fn the_largest_consumer_frame_fits_the_compact_frame_bound() {
         encode(JournalFrameKind::OutboxTransition, count, statuses).unwrap_err(),
         JournalCodecError::InvalidValue
     );
+}
+
+// req: CON-004, EFF-002
+#[test]
+fn outbox_frames_take_exactly_the_two_amended_shapes() {
+    use JournalFrameKind::OutboxTransition as Outbox;
+    let count = |mutations: &[JournalMutation]| u16::try_from(mutations.len() - 1).unwrap();
+    // Accepted: 1 to 64 puts of any states, and 1 to 64 successes followed
+    // by 1 to 64 claims (ADR-0418 Amendment 2 decision 2).
+    for mutations in [
+        plain_mutations(1),
+        plain_mutations(MAX_OUTBOX_FRAME_TRANSITIONS),
+        combined_mutations(1, 0),
+        combined_mutations(64, 0),
+        combined_mutations(1, 1),
+        combined_mutations(1, 64),
+        combined_mutations(64, 1),
+        combined_mutations(64, 64),
+    ] {
+        let bytes = encode(Outbox, count(&mutations), mutations.clone()).unwrap();
+        let (frame, _) = JournalFrame::decode(&bytes).unwrap();
+        assert_eq!(frame.mutations(), mutations.as_slice());
+    }
+    assert_eq!(MAX_OUTBOX_FRAME_TRANSITIONS, 64);
+    assert_eq!(MAX_OUTBOX_COMBINED_GROUP_ENTRIES, 64);
+
+    let mut claims_then_successes = combined_mutations(0, 40);
+    claims_then_successes.pop();
+    for ordinal in 0..40 {
+        claims_then_successes.push(success_put(event(1_000 + ordinal)));
+    }
+    claims_then_successes.push(allocator());
+    let mut interleaved = combined_mutations(40, 0);
+    interleaved.pop();
+    interleaved.push(status_put(event(2_000), None));
+    for ordinal in 40..80 {
+        interleaved.push(success_put(event(1_000 + ordinal)));
+    }
+    interleaved.push(allocator());
+    let mut retry_in_combined = combined_mutations(40, 40);
+    let retry = StoredOutboxStatusV1::pending(
+        event(9_000),
+        riffdb_storage_api::OutboxRetryMetadataV1::new(
+            NonZeroU32::MIN,
+            at(1_800_000_000),
+            Some(at(1_800_000_100)),
+            OutboxDestinationIdV1::new("primary").unwrap(),
+            None,
+        ),
+    );
+    retry_in_combined.insert(
+        0,
+        JournalMutation::replace(
+            JournalTable::OutboxStatus,
+            crate::keys::encode_event_key(event(9_000)).to_vec(),
+            crate::codec::encode_outbox_status_v1(&delivering(event(9_000)))
+                .unwrap()
+                .as_bytes(),
+            crate::codec::encode_outbox_status_v1(&retry)
+                .unwrap()
+                .into_bytes(),
+        )
+        .unwrap(),
+    );
+    let mut duplicate_across_groups = combined_mutations(40, 0);
+    duplicate_across_groups.pop();
+    duplicate_across_groups.push(status_put(event(1_000), None));
+    for ordinal in 0..25 {
+        duplicate_across_groups.push(status_put(event(2_000 + ordinal), None));
+    }
+    duplicate_across_groups.push(allocator());
+    let refused: Vec<(&str, u16, Vec<JournalMutation>)> = vec![
+        (
+            "65 puts of one state",
+            65,
+            plain_mutations(MAX_OUTBOX_FRAME_TRANSITIONS + 1),
+        ),
+        ("65 successes", 65, combined_mutations(65, 0)),
+        ("65 successes then a claim", 66, combined_mutations(65, 1)),
+        ("a success then 65 claims", 66, combined_mutations(1, 65)),
+        (
+            "64 successes then 65 claims",
+            129,
+            combined_mutations(64, 65),
+        ),
+        ("claims before successes", 80, claims_then_successes),
+        ("a claim between successes", 81, interleaved),
+        ("a retry in a combined frame", 81, retry_in_combined),
+        ("an event in both groups", 66, duplicate_across_groups),
+        ("count below the puts", 127, combined_mutations(64, 64)),
+        ("count above the puts", 129, combined_mutations(64, 64)),
+    ];
+    for (case, transitions, mutations) in refused {
+        assert_eq!(
+            encode(Outbox, transitions, mutations).unwrap_err(),
+            JournalCodecError::InvalidValue,
+            "{case} was encoded"
+        );
+    }
+
+    // The decoder refuses what the encoder would: a frozen combined frame
+    // whose header count is altered no longer decodes.
+    let bytes = encode(Outbox, 128, combined_mutations(64, 64)).unwrap();
+    // The header's transition count is the big-endian u16 at bytes 60..62.
+    assert_eq!(&bytes[60..62], &128_u16.to_be_bytes());
+    let altered = reseal(bytes, 61, 0x7f);
+    assert!(JournalFrame::decode(&altered).is_err());
 }

@@ -7,7 +7,7 @@ use crate::{
 };
 
 /// ADR-0284 hard bound; this is not an operator or application selector.
-pub const MAX_OUTBOX_CLAIM_GROUP_ENTRIES: usize = 16;
+pub const MAX_OUTBOX_CLAIM_GROUP_ENTRIES: usize = 64;
 
 /// Canonically ordered, checked pending-to-delivering claims.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -75,7 +75,7 @@ impl OutboxClaimGroupV1 {
         Ok(Self { claims })
     }
 
-    /// Borrows at most sixteen exact claims.
+    /// Borrows at most sixty-four exact claims.
     #[must_use]
     pub fn claims(&self) -> &[OutboxClaimV1] {
         &self.claims

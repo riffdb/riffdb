@@ -1508,7 +1508,9 @@
         "fixtures/compatibility/journal-frame-v5-source-reclamation.hex",
         "fixtures/compatibility/journal-frame-v6-saga.hex",
         "fixtures/compatibility/journal-frame-v7-outbox-transition.hex",
-        "fixtures/compatibility/journal-frame-v7-event-consumer-transition.hex"
+        "fixtures/compatibility/journal-frame-v7-event-consumer-transition.hex",
+        "fixtures/compatibility/journal-frame-v7-outbox-transition-64.hex",
+        "fixtures/compatibility/journal-frame-v7-outbox-success-and-claim.hex"
       ],
       "checks": [
         "./scripts/check-durable-format-manifest"

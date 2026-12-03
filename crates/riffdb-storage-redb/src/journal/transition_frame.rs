@@ -1,31 +1,55 @@
 //! Closed frame shapes for journaled outbox and event-consumer transitions
 //! (ADR-0418 decision 2).
 //!
-//! An outbox frame holds one to sixteen `OutboxStatus` puts on distinct event
-//! keys, each decoding to a status for its key's event. A consumer frame holds
+//! An outbox frame holds `OutboxStatus` puts on distinct event keys, each
+//! decoding to a status for its key's event, in exactly one of two shapes
+//! (Amendment 2): one to sixty-four puts of any states, or a combined frame
+//! of one to sixty-four puts to `Delivered` followed by one to sixty-four
+//! puts to `Delivering`. A consumer frame holds
 //! the net change of one consumer identity: one put or delete of its
 //! `EventConsumers` row and puts or deletes of only its changed delivery rows.
 //! Both hold exactly one changelog allocator assignment and no other table.
 
 use std::collections::BTreeSet;
 
-use riffdb_storage_api::{MAX_CONSUMER_DELIVERY_RECORDS, MAX_OUTBOX_CLAIM_GROUP_ENTRIES};
+use riffdb_storage_api::{
+    MAX_CONSUMER_DELIVERY_RECORDS, MAX_OUTBOX_CLAIM_GROUP_ENTRIES, OutboxDeliveryStateV1,
+};
 use riffdb_types::{DatabaseId, EventConsumerIdentityHash};
 
 use super::{JournalFrameKind, JournalMutation, JournalTable};
 
-/// The most outbox transitions one frame carries: the larger of the claim and
-/// success group bounds.
+/// The most outbox transitions a frame of any states carries: the larger of
+/// the claim and success group bounds.
 pub(super) const MAX_OUTBOX_FRAME_TRANSITIONS: usize = {
     let claim = MAX_OUTBOX_CLAIM_GROUP_ENTRIES;
     let success = riffdb_storage_api::MAX_OUTBOX_SUCCESS_GROUP_ENTRIES;
     if claim > success { claim } else { success }
 };
 
+/// The most successes, and separately the most claims, a combined frame
+/// carries (`ADR-0418` Amendment 2).
+pub(super) const MAX_OUTBOX_COMBINED_GROUP_ENTRIES: usize = {
+    let claim = MAX_OUTBOX_CLAIM_GROUP_ENTRIES;
+    let success = riffdb_storage_api::MAX_OUTBOX_SUCCESS_GROUP_ENTRIES;
+    if claim < success { claim } else { success }
+};
+
+/// The state class of one outbox put, in frame order, for the combined
+/// shape.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OutboxPutState {
+    Delivered,
+    Delivering,
+    Other,
+}
+
 /// Streaming observation of one transition frame's mutations.
 #[derive(Debug, Default)]
 pub(super) struct TransitionFrameShape {
     outbox_keys: BTreeSet<Box<[u8]>>,
+    /// Each outbox put's state class, in frame order.
+    outbox_states: Vec<OutboxPutState>,
     consumer: Option<EventConsumerIdentityHash>,
     consumer_rows: usize,
     delivery_keys: BTreeSet<Box<[u8]>>,
@@ -70,9 +94,23 @@ impl TransitionFrameShape {
             .and_then(|(event_id, value)| {
                 crate::codec::decode_outbox_status_v1(value)
                     .ok()
-                    .map(|status| status.value().event_id() == event_id)
+                    .filter(|status| status.value().event_id() == event_id)
             })
-            .unwrap_or(false);
+            .map(|status| match status.value().state() {
+                OutboxDeliveryStateV1::Delivered { .. } => OutboxPutState::Delivered,
+                OutboxDeliveryStateV1::Delivering { .. } => OutboxPutState::Delivering,
+                OutboxDeliveryStateV1::Pending(_) | OutboxDeliveryStateV1::DeadLetter { .. } => {
+                    OutboxPutState::Other
+                }
+            });
+        // Bounded: past the largest shape the frame is refused anyway.
+        if self.outbox_states.len()
+            <= MAX_OUTBOX_FRAME_TRANSITIONS + MAX_OUTBOX_COMBINED_GROUP_ENTRIES
+        {
+            self.outbox_states
+                .push(valid.unwrap_or(OutboxPutState::Other));
+        }
+        let valid = valid.is_some();
         self.outbox_invalid |= !valid || !self.outbox_keys.insert(mutation.key().into());
     }
 
@@ -124,6 +162,27 @@ impl TransitionFrameShape {
         }
     }
 
+    /// Whether the outbox puts form one of the two closed shapes: one to
+    /// sixty-four of any states, or one to sixty-four `Delivered` followed by
+    /// one to sixty-four `Delivering` (`ADR-0418` Amendment 2).
+    fn outbox_shape_closed(&self) -> bool {
+        let puts = self.outbox_states.len();
+        if (1..=MAX_OUTBOX_FRAME_TRANSITIONS).contains(&puts) {
+            return true;
+        }
+        let successes = self
+            .outbox_states
+            .iter()
+            .take_while(|state| **state == OutboxPutState::Delivered)
+            .count();
+        let claims = &self.outbox_states[successes..];
+        (1..=MAX_OUTBOX_COMBINED_GROUP_ENTRIES).contains(&successes)
+            && (1..=MAX_OUTBOX_COMBINED_GROUP_ENTRIES).contains(&claims.len())
+            && claims
+                .iter()
+                .all(|state| *state == OutboxPutState::Delivering)
+    }
+
     /// Whether the frame carried a consumer table, which no other kind may.
     pub(super) const fn consumer_tables_present(&self) -> bool {
         self.consumer_tables
@@ -144,9 +203,9 @@ impl TransitionFrameShape {
             JournalFrameKind::OutboxTransition => {
                 !self.outbox_invalid
                     && self.consumer.is_none()
-                    && !self.outbox_keys.is_empty()
-                    && self.outbox_keys.len() <= MAX_OUTBOX_FRAME_TRANSITIONS
+                    && self.outbox_keys.len() == self.outbox_states.len()
                     && self.outbox_keys.len() == usize::from(transition_count)
+                    && self.outbox_shape_closed()
             }
             JournalFrameKind::EventConsumerTransition => {
                 !self.consumer_invalid

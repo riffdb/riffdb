@@ -249,7 +249,10 @@ fn success_group_missing_authority_or_corruption_aborts_every_match() {
 #[test]
 fn success_group_rejects_empty_duplicate_unordered_and_oversized_inputs() {
     let (_path, mut ports) = operational("outbox-group-inputs");
-    let transitions = claimed_successes(&mut ports, 17);
+    let transitions = claimed_successes(
+        &mut ports,
+        u32::try_from(riffdb_storage_api::MAX_OUTBOX_SUCCESS_GROUP_ENTRIES + 1).unwrap(),
+    );
     let before = ports.shared.outbox_stage_census.snapshot();
     assert_eq!(
         OutboxSucceedGroupV1::new(vec![]),

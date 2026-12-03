@@ -7,7 +7,7 @@ use crate::{
 };
 
 /// ADR-0273 hard bound; this is not an operator or application selector.
-pub const MAX_OUTBOX_SUCCESS_GROUP_ENTRIES: usize = 16;
+pub const MAX_OUTBOX_SUCCESS_GROUP_ENTRIES: usize = 64;
 
 /// Canonically ordered, checked delivering-to-delivered transitions.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -61,7 +61,7 @@ impl OutboxSucceedGroupV1 {
         Ok(Self { transitions })
     }
 
-    /// Borrows at most sixteen exact success transitions.
+    /// Borrows at most sixty-four exact success transitions.
     #[must_use]
     pub fn transitions(&self) -> &[OutboxSucceedV1] {
         &self.transitions
