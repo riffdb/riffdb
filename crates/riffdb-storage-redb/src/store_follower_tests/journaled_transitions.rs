@@ -69,8 +69,7 @@ fn a_follower_applies_transition_receipts_through_its_one_applier() {
                 ChangelogAttributionV3::EventConsumerTransition,
                 vec![
                     Mutation::put(N::EventConsumers, b"consumer", None, b"leased").unwrap(),
-                    Mutation::put(N::EventConsumerDeliveries, b"delivery", None, b"lease")
-                        .unwrap(),
+                    Mutation::put(N::EventConsumerDeliveries, b"delivery", None, b"lease").unwrap(),
                 ],
             ),
             (
@@ -125,8 +124,7 @@ fn follower_mode_refuses_outbox_and_consumer_transitions_unavailable() {
     let mut ports = RedbOperationalPorts {
         shared: follower.0.shared,
     };
-    let event_id =
-        riffdb_types::EventId::new(riffdb_types::CommitSequence::first(), 0);
+    let event_id = riffdb_types::EventId::new(riffdb_types::CommitSequence::first(), 0);
     let claim = OutboxClaimV1::new(
         event_id,
         OutboxStatusObservationV1::AbsentInitialPending,
@@ -156,5 +154,9 @@ fn follower_mode_refuses_outbox_and_consumer_transitions_unavailable() {
             .kind(),
         StorageErrorKind::Unavailable
     );
-    assert_eq!(ports.shared.durable_commit_epoch(), 0, "nothing was written");
+    assert_eq!(
+        ports.shared.durable_commit_epoch(),
+        0,
+        "nothing was written"
+    );
 }

@@ -59,7 +59,8 @@ fn outbox_completion_group_preserves_exact_status_cas_and_atomic_receipt() {
             .unwrap(),
         16
     );
-    let before = ports.shared.outbox_stage_census.snapshot()[crate::outbox_stage_census::Stage::CommitFinish as usize][0];
+    let before = ports.shared.outbox_stage_census.snapshot()
+        [crate::outbox_stage_census::Stage::CommitFinish as usize][0];
     let prior_history = history(&ports);
     let results = complete_group(&mut ports, transitions.clone());
     assert_eq!(results.len(), 16);
@@ -127,7 +128,9 @@ fn outbox_completion_group_preserves_exact_status_cas_and_atomic_receipt() {
         );
     }
     assert_eq!(
-        ports.shared.outbox_stage_census.snapshot()[crate::outbox_stage_census::Stage::CommitFinish as usize][0] - before,
+        ports.shared.outbox_stage_census.snapshot()
+            [crate::outbox_stage_census::Stage::CommitFinish as usize][0]
+            - before,
         0,
         "sixteen accepted successes are one journaled frame, with no direct commit"
     );
@@ -146,7 +149,9 @@ fn outbox_completion_group_preserves_exact_status_cas_and_atomic_receipt() {
         0
     );
     assert_eq!(
-        ports.shared.outbox_stage_census.snapshot()[crate::outbox_stage_census::Stage::CommitFinish as usize][0] - before,
+        ports.shared.outbox_stage_census.snapshot()
+            [crate::outbox_stage_census::Stage::CommitFinish as usize][0]
+            - before,
         0
     );
 }

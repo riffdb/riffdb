@@ -112,7 +112,10 @@ mod tests {
             [2, u64::MAX, u64::MAX - 1]
         );
         assert_eq!(values[..3], [[0; 3]; 3]);
-        assert_eq!(Census::default().snapshot(), [[0; 3]; OUTBOX_NATIVE_STAGES_V1]);
+        assert_eq!(
+            Census::default().snapshot(),
+            [[0; 3]; OUTBOX_NATIVE_STAGES_V1]
+        );
     }
 
     // req: STO-030, STO-031, END-008

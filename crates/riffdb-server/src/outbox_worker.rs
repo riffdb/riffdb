@@ -1196,7 +1196,10 @@ impl Drop for NativeStageDiagnostics {
         self.emit();
     }
 }
-pub(crate) fn emit_native_censuses(native: [[u64; 3]; riffdb_storage_redb::OUTBOX_NATIVE_STAGES_V1], archive: Option<[[u64; 3]; 3]>) {
+pub(crate) fn emit_native_censuses(
+    native: [[u64; 3]; riffdb_storage_redb::OUTBOX_NATIVE_STAGES_V1],
+    archive: Option<[[u64; 3]; 3]>,
+) {
     use crate::operational_logging::diagnostics::{Diagnostic, emit};
     emit(Diagnostic::OutboxNative(native));
     if let Some(archive) = archive {
@@ -1204,7 +1207,9 @@ pub(crate) fn emit_native_censuses(native: [[u64; 3]; riffdb_storage_redb::OUTBO
     }
 }
 
-pub(crate) fn format_native_stages(values: [[u64; 3]; riffdb_storage_redb::OUTBOX_NATIVE_STAGES_V1]) -> String {
+pub(crate) fn format_native_stages(
+    values: [[u64; 3]; riffdb_storage_redb::OUTBOX_NATIVE_STAGES_V1],
+) -> String {
     use std::fmt::Write as _;
     let mut line = String::from("riffdb-outbox-native-stages-v1");
     for (label, [count, sum, maximum]) in riffdb_storage_redb::OUTBOX_NATIVE_STAGE_LABELS_V1

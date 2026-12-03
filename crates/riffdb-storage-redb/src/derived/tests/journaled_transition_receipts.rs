@@ -102,7 +102,10 @@ fn transitions(ports: &mut RedbOperationalPorts) -> riffdb_storage_api::Changelo
     write.commit(TransitionLabel::Seek).unwrap();
     let write = ConsumerWrite::begin(ports).unwrap();
     write
-        .remove(Some(&created), created.consumer().identity().identity_hash())
+        .remove(
+            Some(&created),
+            created.consumer().identity().identity_hash(),
+        )
         .unwrap();
     write.commit(TransitionLabel::Seek).unwrap();
     seeded
@@ -124,8 +127,8 @@ fn receipts_after(
     }
     let snapshot =
         crate::changelog::RedbPublishedSnapshot::new(ports.begin_composite_read().unwrap());
-    let history = crate::changelog_v3_cursor::history(&ports.begin_composite_read().unwrap())
-        .unwrap();
+    let history =
+        crate::changelog_v3_cursor::history(&ports.begin_composite_read().unwrap()).unwrap();
     let mut receipts = snapshot
         .changelog_receipts_v3(history.lineage(), seeded)
         .unwrap();
@@ -220,9 +223,7 @@ fn a_checkpoint_refuses_a_changed_before_image_as_corruption() {
             .unwrap()
             .insert(
                 encode_event_key(events[0].event_id()).as_slice(),
-                encode_outbox_status_v1(claim.updated())
-                    .unwrap()
-                    .as_bytes(),
+                encode_outbox_status_v1(claim.updated()).unwrap().as_bytes(),
             )
             .unwrap();
         ports.shared.commit_durable(raw).unwrap();

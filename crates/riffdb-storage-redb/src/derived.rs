@@ -99,8 +99,7 @@ impl OutboxRepository for RedbOperationalPorts {
     ) -> Result<OutboxStatusReadResultV1, StorageError> {
         let transaction = self.begin_composite_read()?;
         Ok(
-            reciprocal_outbox_item_access(&transaction, event_id, &SegmentMemo::default())?
-                .map_or(
+            reciprocal_outbox_item_access(&transaction, event_id, &SegmentMemo::default())?.map_or(
                 OutboxStatusReadResultV1::AuthoritativeIntentMissing,
                 |item| OutboxStatusReadResultV1::Status(item.status),
             ),

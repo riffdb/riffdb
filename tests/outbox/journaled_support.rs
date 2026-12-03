@@ -26,7 +26,8 @@ pub(crate) const ORGANIZATION_PREFIX: u8 = 0x6d;
 /// Every outbox native census stage. They time only a direct commit (the
 /// drain stages were deleted with the drain, `ADR-0418` decision 9), so none
 /// may run for a Standard outbox transition.
-pub(crate) const DRAIN_STAGES: [&str; 4] = ["gate_wait", "engine_open", "begin_held", "commit_finish"];
+pub(crate) const DRAIN_STAGES: [&str; 4] =
+    ["gate_wait", "engine_open", "begin_held", "commit_finish"];
 
 pub(crate) fn organization(client: u64) -> [u8; 16] {
     let mut organization_id = [ORGANIZATION_PREFIX; 16];
