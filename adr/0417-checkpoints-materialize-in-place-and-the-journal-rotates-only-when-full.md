@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-12-02
 accepted: 2026-12-02
-acceptance: 'maintainer, in session, 2026-12-02: exact text, with its marked amendments to ADR-0317, accepted as it stands at 12cbd79bd; Amendment 1 accepted in session, 2026-12-02, exact text as it stands at feaa44292; Amendment 1 item 1 Compact range correction accepted in session, 2026-12-02, exact text as it stands at 46655dfe0'
+acceptance: 'maintainer, in session, 2026-12-02: exact text, with its marked amendments to ADR-0317, accepted as it stands at 12cbd79bd; Amendment 1 accepted in session, 2026-12-02, exact text as it stands at feaa44292; Amendment 1 item 1 Compact range correction accepted in session, 2026-12-02, exact text as it stands at 46655dfe0; Amendment 2 accepted in session, 2026-12-03, exact text as it stands at be49ad47f'
 requires: [ADR-0263, ADR-0271, ADR-0317, ADR-0280, ADR-0416, ADR-0399]
 amends:
   - ADR-0263's checkpoint rotation and decision 7, by checkpointing every suffix in place and rotating only a full extent; decision 7's suffix ceilings start in-place checkpoints only (decisions 1 to 3).
@@ -256,7 +256,7 @@ asserts the typed refusal, the unrenamed sealing name and unchanged bytes.
 through a real daemon with many small commands and then a large one, rotates
 it, and reads, backs up, restores and retires the sealed extent.
 
-### Amendment 2: OBL-0417-1 is withdrawn, and a delta-switchover attach is the one on-demand trigger (proposed)
+### Amendment 2: OBL-0417-1 is withdrawn, and a delta-switchover attach is the one on-demand trigger (accepted 2026-12-03)
 
 ADR-0418 decision 9 (accepted 2026-12-02) deletes
 `sustained_outbox_delivery_never_rotates_the_journal` and its storage-level
