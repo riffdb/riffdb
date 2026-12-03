@@ -14,6 +14,7 @@ amends:
   - ADR-0414 Amendment 1 decision 2, Amendment 2 decision 3 and Amendment 3 decision 2, and SPEC CPC-029 (Amendment 4 decisions 4, 6 and 8).
   - SPEC CPC-029, and the replication refusal enum by `REPLICATION_REFUSAL_BEHIND_FORK_ANCHOR` (Amendment 5 decisions 2 and 6, accepted 2026-12-02).
   - SPEC CPC-029, the replication stream response by `sender_lineage` (field 10) and the replication protocol revision to 3 (Amendment 6 decisions 1, 2 and 8, proposed).
+  - ADR-0414 Amendment 3 decision 1, decision 6 and Amendment 4 decisions 4 and 10 here, SPEC CPC-030, and the replication stream response by `designee_node_id` (field 11) within protocol revision 3 (Amendment 7 decisions 1 to 6, proposed).
 supersedes: []
 requirements: [CPC-011, CPC-012, CPC-018, CPC-029]
 packages: [WP-984]
@@ -27,6 +28,10 @@ packages: [WP-984]
 # exist: a_bootstrap_resumed_across_an_epoch_step_completes,
 # a_bootstrap_from_a_sender_the_vote_does_not_admit_writes_nothing and
 # a_sender_statement_the_artifact_does_not_continue_into_is_refused.
+# Amendment 7's proofs, listed in its decision 8, become obligations once they
+# exist: an_empty_joiner_whose_named_designee_is_restarting_joins_after_it_returns,
+# a_join_file_lacking_the_designee_is_refused_on_agreeing_hints and
+# an_empty_joiner_retries_a_round_whose_designee_hints_disagree.
 obligations: []
 review_triggers:
   - A member's store is replaced, wiped or rewound while it holds a frame past its fork point, other than by decision 10's truncation after its receipt.
@@ -39,6 +44,7 @@ review_triggers:
   - Under Amendment 4, a bootstrap is admitted for a request lineage other than the source's current lineage or the one predecessor its minting fact names, or an artifact is cut on any lineage but the source's current one; or an empty node opens to anything but the members its join file records, or is admitted by one that is not the applied designee.
   - Under Amendment 5, a designee answers `BEHIND_FORK_ANCHOR` or `FOREIGN_LINEAGE` before it is ready, a member rebuilds on any other answer or swaps in a store its own tail is not a prefix of, or `FOREIGN_LINEAGE` starts a crossing or a rebuild.
   - Under Amendment 6, a receiver judges a bootstrap artifact by its own epoch instead of the stated sender lineage, accepts a sender its vote does not admit or an artifact that does not continue into the stated lineage, persists a statement, or discards a sibling on any answer but the one decision 6 names.
+  - Under Amendment 7, a member names a designee without passing the known-leader rule or on a stream not bound to a member, the hint is taken from a request, persisted or carries an endpoint, or a joiner refuses start on a round whose hints name a member its file records or disagree.
 ---
 # ADR-0410: A New Primary Registers Every Member And Rebuilds One It Cannot Stream
 
@@ -794,6 +800,121 @@ sender by that term, not by the snapshot's age.
       and writes no stage or page. With the statement unchanged, the
       bootstrap completes. RED: the unpatched receiver ignores the field and
       completes.
+
+### Amendment 7: a member that is not the designee names it (proposed)
+
+WP-984 found on 2026-12-03 that Amendment 4 decision 10's dead-designee test
+contradicts decision 6. The test refuses start as `JoinFileStale` when every
+member but the dead one answers `NOT_DESIGNEE`. A crash test showed that rule
+firing falsely. The named designee was the real designee, killed and
+restarting, and the survivors, still within the lease of its contact (ADR-0414
+Amendment 4 decision 1), truthfully answered `NOT_DESIGNEE`. That answer names
+no node (ADR-0414 Amendment 3 decision 1), so the joiner cannot tell this
+round from one whose file lacks the designee. Across an epoch step two members
+can also each truthfully answer `NOT_DESIGNEE` for different designations.
+WP-984 retries unless every other member, the named one included, answers
+`NOT_DESIGNEE` (`daemon_follower.rs`), which is decision 6. A Raft follower
+that refuses a client names the leader it knows (`leaderHint`), as etcd's
+not-leader answer does. This applies that hint.
+
+1. **The hint.** `StreamChangelogResponse` gains `uint64 designee_node_id =
+   11`. It is set, nonzero, exactly when the item is `refusal` with
+   `REPLICATION_REFUSAL_NOT_DESIGNEE`, and is absent on every other response.
+   Its value is the `ControlNodeIdV1` (a nonzero `u64`) that the answering
+   member's applied latest `DesignatePrimary` names. That is the designation
+   the same standing read found current under ADR-0414 Amendment 4 decision 2.
+   `DesigneeStanding::NotDesignee` and `ReplicationFailure::NotDesignee` carry
+   the id, so the value and the known-leader check come from one read. A
+   member that fails that rule answers `UNAVAILABLE` with no hint, as today.
+   The hint is never taken from a request, never persisted, and names no
+   endpoint, address or TLS identity.
+2. **Revision 3, no shim.** The field is part of
+   `REPLICATION_PROTOCOL_REVISION` 3 (Amendment 6 decision 2). Neither has
+   shipped, so no further revision is taken. A receiver refuses a
+   `NOT_DESIGNEE` refusal without `designee_node_id` as `UNSUPPORTED_FORMAT`,
+   and the field on any other response as `CORRUPT_HISTORY`, as Amendment 6
+   decision 2 does for `sender_lineage`.
+3. **Who sees it.** `NOT_DESIGNEE` keeps its place in the order (ADR-0414
+   Amendment 3 decision 1): it is given only on the cluster listener, after
+   authentication, the revision check and the member binding of ADR-0393
+   decisions 4(e) and 8. A non-member, a caller on the application listener,
+   or a stream refused earlier gets that earlier answer and no hint. The hint
+   is a member's node id, which the bound member's applied membership, or a
+   joiner's file, already records. ADR-0414 Amendment 3 decision 1's "It names
+   no other node and no endpoint." becomes "It names the designee's node id
+   (ADR-0410 Amendment 7) and no endpoint."
+4. **The joiner's rule.** Decision 6's stale condition, and Amendment 4
+   decision 4's "Giving up" bullet with it, now read: a round shows the file
+   stale when every other member the file records answers `NOT_DESIGNEE`,
+   every hint names the same node, and the file records no member with that
+   node id; or when the designee answers `FOREIGN_LINEAGE` under decision 1.
+   Every other round is retried with the existing backoff and `RDB-LOG-0309`
+   stall reporting, and never refuses start:
+   - A hint naming a member the file records means the file is current. The
+     next round opens first to that member, under its recorded TLS identity,
+     then to the rest in node id order. A node never opens to itself.
+   - Hints that name different nodes, which can happen across an epoch step,
+     show nothing. That round is retried.
+   - A round with any `UNAVAILABLE` answer is not stale (ADR-0414 Amendment 4
+     decision 4, unchanged). So a named designee that is down never makes its
+     file stale: the survivors' hints name it, and the joiner joins once it,
+     or another designee the file records, admits it.
+   The hint orders opens and gates the verdict, and grants nothing. The
+   joiner opens only to members its file records, and only the applied
+   designee admits (Amendment 4 decision 4). A member with a store ignores
+   the hint and re-reads its applied designation (ADR-0414 Amendment 3
+   decision 3).
+5. **Amendment 4 decision 10.** In its third proof, "With every member but
+   the dead one answering `NOT_DESIGNEE`, from a file that lacks the
+   designee, start is refused as `JoinFileStale`." becomes: "Every
+   `NOT_DESIGNEE` answer the joiner receives names the new designee, which
+   the file records, and the joiner never refuses start as `JoinFileStale`.
+   A file that lacks the designee is Amendment 7's second proof."
+6. **Text.** The acceptance commit appends to SPEC `CPC-030`: "A member that
+   answers `NOT_DESIGNEE` MUST name in that answer the node id of the
+   designee its applied latest designation names, from the view the
+   known-leader rule admitted, and MUST give it only on a stream bound to a
+   member on its cluster listener. A joiner MUST treat a round as showing its
+   join file stale only when every other member the file records answers
+   `NOT_DESIGNEE` naming the same node and the file records no member with
+   that node id, or when the designee answers `FOREIGN_LINEAGE`; a round
+   whose answers name a member the file records, or name different nodes,
+   MUST be retried."
+7. **Design tests.** Interface safety: no application, CLI, MCP, SDK or
+   configuration surface changes. The change is one output-only field on the
+   member replication protocol, within revision 3. The source sets it from
+   its own applied state under the known-leader rule, never from a request.
+   No caller or setting chooses it, and it lets no joiner open to a node its
+   file does not record or skip any check. A stale verdict now needs strictly
+   more evidence than before. Scale: at most 11 bytes on a terminal refusal,
+   and one comparison per answer in a round of at most
+   `MAX_CONTROL_MEMBERS_V1 - 1` opens.
+8. **Package and checks.** WP-984 implements this amendment within its
+   allowed paths. The fixtures commit regenerates, with Amendment 6's, the
+   `riffdb.v1` descriptor sets, schema hashes, schema inventory and public
+   validation fixtures, and the generated `riffdb-proto` sources, for human
+   fixture review. The proofs are real-daemon tests in
+   `tests/replication_control_plane/`, each RED on the unpatched build first
+   and tagged `CPC-030`:
+   - `an_empty_joiner_whose_named_designee_is_restarting_joins_after_it_returns`.
+     Three voters run, and a join file names the designee A. A is killed and
+     a test hook holds the survivors' election. Within the lease an empty
+     joiner starts from the file. Each survivor answers it `NOT_DESIGNEE`
+     naming A, and the joiner does not refuse start. A restarts and the hook
+     is released. The joiner bootstraps from the member then designated and
+     attaches. RED: the answers carry no designee node id.
+   - `a_join_file_lacking_the_designee_is_refused_on_agreeing_hints`. The
+     joiner's file omits the designee D's member record and names a live
+     voter as designee. Every member the file records answers `NOT_DESIGNEE`
+     naming D. The joiner refuses start as `JoinFileStale` with the remedy.
+     No bootstrap hold is written, and the registration bytes are unchanged.
+     RED: the answers carry no designee node id.
+   - `an_empty_joiner_retries_a_round_whose_designee_hints_disagree`. With
+     the second proof's file, a test hook makes one member name another node
+     the file does not record. The joiner retries for at least two rounds
+     without refusing start. After the hook is released, the hints agree and
+     it refuses start as `JoinFileStale`. RED: the joiner refuses start in
+     the first round.
 
 ## Options considered
 
