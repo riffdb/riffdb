@@ -365,7 +365,18 @@ impl Case {
     /// Drives this case's transition until the armed daemon dies. Errors
     /// from the dying daemon are expected and ignored.
     async fn drive(&mut self, daemon: &mut Daemon) -> TestResult<()> {
-        let address = started(daemon)?;
+        let address = match started(daemon) {
+            Ok(address) => address,
+            // The armed daemon can reach its kill point during start-up, as
+            // when its worker retries an event the previous case left due;
+            // the caller then checks the exit and the kill marker.
+            Err(error) => {
+                return match daemon.wait_for_exit(PROCESS_KILL_TIMEOUT) {
+                    Ok(_) => Ok(()),
+                    Err(_) => Err(error),
+                };
+            }
+        };
         let started = Instant::now();
         let mut last = Ok(());
         while !daemon.exited() {
@@ -620,7 +631,9 @@ impl Case {
     }
 
     /// A combined frame killed before its group sync leaves the first page
-    /// delivered and Delivering, and the next page never claimed; after it,
+    /// delivered and Delivering, and the next page never claimed, unless the
+    /// kill came after the frame's lane append and its written bytes
+    /// survived, which applies it whole; after the sync,
     /// the first page is Delivered and the next page Delivering. Either way
     /// the sink holds no event of the next page, whose delivery waits for
     /// the frame's return.
@@ -642,16 +655,21 @@ impl Case {
         let (delivered, delivering) = (count("Delivered"), count("Delivering"));
         let absent = count("AbsentInitialPending");
         // The backlog fills two pages before the worker dispatches, so its
-        // first page is full: a durable combined frame delivered all of it
-        // and claimed the next full page; one lost at the kill leaves the
-        // first page claimed alone.
+        // first page is full: a combined frame that survived delivered all of
+        // it and claimed the next full page; one lost at the kill leaves the
+        // first page claimed alone. A frame appended but not yet synced may
+        // survive a process kill, whose written bytes the kernel keeps, so
+        // either whole outcome is valid there and nothing in between.
+        let applied = delivered == PAGE && delivering == PAGE && absent == batch.len() - 2 * PAGE;
+        let lost = delivered == 0 && delivering == PAGE && absent == batch.len() - PAGE;
         let expected = if durable {
-            delivered == PAGE && delivering == PAGE
+            applied
+        } else if point.ends_with(":after_lane_append") {
+            applied || lost
         } else {
-            delivered == 0 && delivering == PAGE
+            lost
         };
-        let claimed = if durable { 2 * PAGE } else { PAGE };
-        if !expected || absent != batch.len() - claimed {
+        if !expected {
             return Err(failure(format!(
                 "{point}: {delivered} Delivered, {delivering} Delivering, {absent} absent of {}",
                 batch.len()
