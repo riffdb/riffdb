@@ -406,6 +406,23 @@ const SYSTEM_CA_BUNDLE_CANDIDATES: &[&str] = &[
     "/etc/ssl/ca-bundle.pem",
 ];
 
+/// The identity (size, modification time and file identity) of the trust
+/// root [`build_tls_client_config`] would load for `ca_certificate_path`: the
+/// configured file, or the first system bundle present. `None` when it is
+/// unavailable, which no loaded trust root's identity equals.
+pub(crate) fn tls_trust_root_identity(
+    ca_certificate_path: Option<&Path>,
+) -> Option<crate::daemon::TransportFileIdentity> {
+    let path = match ca_certificate_path {
+        Some(path) => path,
+        None => SYSTEM_CA_BUNDLE_CANDIDATES
+            .iter()
+            .map(Path::new)
+            .find(|candidate| candidate.is_file())?,
+    };
+    crate::daemon::transport_file_identity(path, false).ok()
+}
+
 pub(crate) fn build_tls_client_config(
     ca_certificate_path: Option<&Path>,
 ) -> Result<Arc<tokio_rustls::rustls::ClientConfig>, ()> {

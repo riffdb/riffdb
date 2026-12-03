@@ -21,15 +21,22 @@ use tokio_rustls::rustls::{ClientConnection, StreamOwned};
 
 use crate::clocks::ServerOutboxClock;
 use crate::config::{ConfiguredOutbox, ConfiguredWebhookOutbox, TelemetryPushEndpoint};
+use crate::daemon::TransportFileIdentity;
 use crate::outbox_adapter::{NoDestinationOutboxHealth, OutboxWorkerWake};
 use crate::storage::SharedRedbOperationalPorts;
-use crate::telemetry_exporter::{build_tls_client_config, load_bearer_token};
+use crate::telemetry_exporter::{
+    build_tls_client_config, load_bearer_token, tls_trust_root_identity,
+};
 
 const MAX_WEBHOOK_RESPONSE_BYTES: u64 = 65_536;
 /// How long an idle kept-alive webhook connection may be reused. A peer that
-/// closed it sooner is found by the liveness probe before reuse; this bound
-/// also limits how long a connection verified under an older trust root lives.
+/// closed it sooner is found by the liveness probe before reuse.
 const WEBHOOK_POOL_IDLE: Duration = Duration::from_secs(30);
+/// The longest a webhook connection is reused, measured from its handshake,
+/// however often it carries a request. With the trust-root identity check at
+/// each checkout, this bounds how long a connection verified under an earlier
+/// trust root, or resolved to an earlier address, keeps delivering.
+const WEBHOOK_CONNECTION_MAX_AGE: Duration = Duration::from_secs(60);
 const WEBHOOK_JSON_CONTENT_TYPE: &str = "application/json";
 
 #[cfg(test)]
@@ -55,6 +62,8 @@ pub(crate) struct VerifiedWebhookConnector {
     timeout_override: Option<Duration>,
     #[cfg(test)]
     resolver_hook: Option<WebhookResolverHook>,
+    #[cfg(test)]
+    max_age_override: Option<Duration>,
 }
 
 impl VerifiedWebhookConnector {
@@ -68,6 +77,8 @@ impl VerifiedWebhookConnector {
             timeout_override: None,
             #[cfg(test)]
             resolver_hook: None,
+            #[cfg(test)]
+            max_age_override: None,
         }
     }
 
@@ -83,6 +94,7 @@ impl VerifiedWebhookConnector {
             resolver_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             timeout_override: Some(timeout),
             resolver_hook: None,
+            max_age_override: None,
         }
     }
 
@@ -99,6 +111,7 @@ impl VerifiedWebhookConnector {
             resolver_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             timeout_override: Some(timeout),
             resolver_hook: Some(resolver_hook),
+            max_age_override: None,
         }
     }
 
@@ -106,34 +119,125 @@ impl VerifiedWebhookConnector {
         self.last_failed
     }
 
-    /// Connects to the destination: loopback cleartext, or TLS verified
-    /// against the configured trust root.
-    fn open_stream(&self, deadline: std::time::Instant) -> Result<WebhookStream, &'static str> {
+    /// Replaces [`WEBHOOK_CONNECTION_MAX_AGE`] for this connector's tests.
+    #[cfg(test)]
+    pub(crate) fn with_max_age(mut self, max_age: Duration) -> Self {
+        self.max_age_override = Some(max_age);
+        self
+    }
+
+    fn max_age(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(max_age) = self.max_age_override {
+            return max_age;
+        }
+        WEBHOOK_CONNECTION_MAX_AGE
+    }
+
+    /// The identity of the trust root a new TLS connection would load now,
+    /// or `None` for loopback cleartext.
+    fn current_trust_root(&self) -> Option<Option<TransportFileIdentity>> {
         match self.config.endpoint() {
-            TelemetryPushEndpoint::LoopbackHttp { address, .. } => Ok(WebhookStream::Plain(
-                DeadlineTcpStream::connect(address, deadline)?,
+            TelemetryPushEndpoint::LoopbackHttp { .. } => None,
+            TelemetryPushEndpoint::Https {
+                ca_certificate_path,
+                ..
+            } => Some(tls_trust_root_identity(
+                ca_certificate_path
+                    .as_ref()
+                    .map(riffdb_config::ProtectedFilePath::as_path),
             )),
+        }
+    }
+
+    /// The pooled connection, if it may carry another request: younger than
+    /// the maximum age, idle within its bound, verified under the trust root
+    /// configured now, and with nothing left to read.
+    fn checkout(&mut self) -> Option<WebhookConnection> {
+        let mut pooled = self.idle.take()?;
+        let max_age = self.max_age();
+        let trust_root = self.current_trust_root();
+        (pooled.connection.opened_at.elapsed() < max_age
+            && pooled.connection.trust_root == trust_root
+            && pooled.is_live())
+        .then_some(pooled.connection)
+    }
+
+    /// Connects to the destination: loopback cleartext, or TLS verified
+    /// against the configured trust root, whose identity the connection
+    /// keeps so a later change of it retires the connection.
+    fn open_stream(&self, deadline: std::time::Instant) -> Result<WebhookConnection, &'static str> {
+        match self.config.endpoint() {
+            TelemetryPushEndpoint::LoopbackHttp { address, .. } => Ok(WebhookConnection {
+                stream: WebhookStream::Plain(DeadlineTcpStream::connect(address, deadline)?),
+                opened_at: std::time::Instant::now(),
+                trust_root: None,
+            }),
             TelemetryPushEndpoint::Https {
                 host,
                 port,
                 ca_certificate_path,
                 ..
             } => {
-                let client_config = build_tls_client_config(
-                    ca_certificate_path
-                        .as_ref()
-                        .map(riffdb_config::ProtectedFilePath::as_path),
-                )
-                .map_err(|()| "webhook TLS trust root unavailable")?;
+                let ca_certificate_path = ca_certificate_path
+                    .as_ref()
+                    .map(riffdb_config::ProtectedFilePath::as_path);
+                // Taken before the trust root is loaded, so a change racing
+                // the load leaves an older identity and retires the
+                // connection at its next checkout.
+                let trust_root = tls_trust_root_identity(ca_certificate_path);
+                let client_config = build_tls_client_config(ca_certificate_path)
+                    .map_err(|()| "webhook TLS trust root unavailable")?;
                 let server_name = ServerName::try_from(host.clone())
                     .map_err(|_| "webhook TLS server name invalid")?;
                 let addr = self.resolve_https_addr(host.as_str(), *port, deadline)?;
                 let tcp = DeadlineTcpStream::connect(&addr, deadline)?;
                 let conn = ClientConnection::new(client_config, server_name)
                     .map_err(|_| "webhook TLS connection init failed")?;
-                Ok(WebhookStream::Tls(Box::new(StreamOwned::new(conn, tcp))))
+                Ok(WebhookConnection {
+                    stream: WebhookStream::Tls(Box::new(StreamOwned::new(conn, tcp))),
+                    opened_at: std::time::Instant::now(),
+                    trust_root: Some(trust_root),
+                })
             }
         }
+    }
+
+    /// Sends `request` on `connection` and reads its response, pooling the
+    /// connection when the response leaves it reusable. The response comes
+    /// with whether any byte of it arrived; a failure reports the same.
+    fn exchange(
+        &mut self,
+        mut connection: WebhookConnection,
+        request: &[u8],
+    ) -> Result<(Vec<u8>, bool), ExchangeFailure> {
+        let (write_failed, flush_failed, read_failed) = connection.stream.failures();
+        let before_response = |reason| ExchangeFailure {
+            reason,
+            responded: false,
+        };
+        connection
+            .stream
+            .write_all(request)
+            .map_err(|_| before_response(write_failed))?;
+        connection
+            .stream
+            .flush()
+            .map_err(|_| before_response(flush_failed))?;
+        let mut counted = CountingReader {
+            inner: &mut connection.stream,
+            read: 0,
+        };
+        let response = read_webhook_response(&mut counted, read_failed);
+        let responded = counted.read > 0;
+        let (head, reusable) = response.map_err(|reason| ExchangeFailure { reason, responded })?;
+        if reusable {
+            self.idle = Some(PooledWebhookConnection {
+                connection,
+                idle_since: std::time::Instant::now(),
+            });
+        }
+        Ok((head, responded))
     }
 
     fn resolve_https_addr(
@@ -259,21 +363,58 @@ impl std::io::Write for WebhookStream {
     }
 }
 
+/// One open webhook connection: its stream, when its handshake began, and
+/// the identity of the trust root it was verified under (`None` for
+/// loopback cleartext).
+struct WebhookConnection {
+    stream: WebhookStream,
+    opened_at: std::time::Instant,
+    trust_root: Option<Option<TransportFileIdentity>>,
+}
+
+/// Why one request's exchange failed, and whether any response byte had
+/// arrived before it did.
+struct ExchangeFailure {
+    reason: &'static str,
+    responded: bool,
+}
+
+/// Counts the bytes read through it.
+struct CountingReader<'a, S> {
+    inner: &'a mut S,
+    read: usize,
+}
+
+impl<S: std::io::Read> std::io::Read for CountingReader<'_, S> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.inner.read(buf)?;
+        self.read = self.read.saturating_add(read);
+        Ok(read)
+    }
+}
+
 /// A kept-alive connection whose last response was read to its framed end.
 struct PooledWebhookConnection {
-    stream: WebhookStream,
+    connection: WebhookConnection,
     idle_since: std::time::Instant,
 }
 
 impl PooledWebhookConnection {
     /// Whether the connection may carry another request: idle within
-    /// [`WEBHOOK_POOL_IDLE`], and with nothing to read, since a peer that
-    /// closed it or sent anything unsolicited makes it unusable.
+    /// [`WEBHOOK_POOL_IDLE`], and with nothing to read, neither on the
+    /// socket nor decrypted and buffered by TLS, since a peer that closed it
+    /// or sent anything unsolicited makes it unusable.
     fn is_live(&mut self) -> bool {
         if self.idle_since.elapsed() >= WEBHOOK_POOL_IDLE {
             return false;
         }
-        let tcp = &self.stream.tcp().stream;
+        if let WebhookStream::Tls(tls) = &mut self.connection.stream {
+            match tls.conn.process_new_packets() {
+                Ok(state) if state.plaintext_bytes_to_read() == 0 && !state.peer_has_closed() => {}
+                Ok(_) | Err(_) => return false,
+            }
+        }
+        let tcp = &self.connection.stream.tcp().stream;
         if tcp.set_nonblocking(true).is_err() {
             return false;
         }
@@ -706,32 +847,34 @@ impl OutboxConnector for VerifiedWebhookConnector {
         #[cfg(not(test))]
         let timeout = Duration::from_secs(u64::from(attempt.timeout_seconds().get()));
         let deadline = std::time::Instant::now() + timeout;
-        let reused = self
-            .idle
-            .take()
-            .and_then(|mut pooled| pooled.is_live().then_some(pooled.stream));
-        let response_result = match reused {
-            Some(mut stream) => {
-                stream.tcp().set_deadline(deadline);
-                Ok(stream)
+        // A reused connection the peer closed while the request was in
+        // flight fails before any response byte; the request is sent once
+        // more on a fresh connection, within the same attempt and deadline,
+        // as mainstream HTTP clients resend a request carrying an
+        // idempotency key. Any other failure ends the attempt, and the
+        // outbox retries it under the same event id.
+        let fresh = |connector: &mut Self| {
+            connector.open_stream(deadline).and_then(|connection| {
+                connector
+                    .exchange(connection, request.as_bytes())
+                    .map(|(head, _)| head)
+                    .map_err(|failure| failure.reason)
+            })
+        };
+        let response_result = match self.checkout() {
+            Some(mut connection) => {
+                connection.stream.tcp().set_deadline(deadline);
+                match self.exchange(connection, request.as_bytes()) {
+                    Ok((head, true)) => Ok(head),
+                    Ok((_, false))
+                    | Err(ExchangeFailure {
+                        responded: false, ..
+                    }) => fresh(self),
+                    Err(failure) => Err(failure.reason),
+                }
             }
-            None => self.open_stream(deadline),
-        }
-        .and_then(|mut stream| {
-            let (write_failed, flush_failed, read_failed) = stream.failures();
-            stream
-                .write_all(request.as_bytes())
-                .map_err(|_| write_failed)?;
-            stream.flush().map_err(|_| flush_failed)?;
-            let (head, reusable) = read_webhook_response(&mut stream, read_failed)?;
-            if reusable {
-                self.idle = Some(PooledWebhookConnection {
-                    stream,
-                    idle_since: std::time::Instant::now(),
-                });
-            }
-            Ok(head)
-        });
+            None => fresh(self),
+        };
 
         let response_bytes = match response_result {
             Ok(bytes) => bytes,
@@ -2045,32 +2188,57 @@ mod native_stage_diagnostic_tests {
 
 /// The webhook connector keeps its destination's connection alive between
 /// deliveries, as HTTP/1.1 clients do, and reuses it only when the last
-/// response was read to its framed end and the peer has not closed it.
+/// response was read to its framed end, the peer has not closed it, it is
+/// younger than its maximum age and its trust root is unchanged.
 #[cfg(test)]
 mod webhook_keep_alive_tests {
-    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+    use std::io::{BufRead as _, BufReader, Read, Write};
     use std::num::NonZeroU32;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
+    use std::time::Duration;
 
     use riffdb_outbox::{ConnectorDisposition, DeliveryAttempt, OutboxConnector as _};
     use riffdb_storage_api::{OutboxDestinationIdV1, StoredDurableEventV1, derive_event_hash_v1};
     use riffdb_types::{
         CanonicalRecord, CanonicalValue, CommitSequence, EventId, EventTypeId, FieldId,
     };
+    use tokio_rustls::rustls::{ServerConfig as TlsServerConfig, ServerConnection, StreamOwned};
 
     use crate::config::{ConfiguredOutbox, ConfiguredWebhookOutbox, ServerConfig};
 
     /// What the test server does with the request it numbers `n` from zero.
     enum Reply {
         /// Writes these bytes and keeps the connection.
-        Keep(&'static [u8]),
+        Keep(Vec<u8>),
         /// Writes these bytes, closes the connection, and signals it closed.
-        ThenClose(&'static [u8]),
+        ThenClose(Vec<u8>),
         /// Closes the connection without answering.
         Drop,
     }
+
+    /// One accepted server connection, cleartext or TLS.
+    trait Duplex: Read + Write + Send {
+        /// Closes the connection, TLS first when it has a session.
+        fn close(&mut self);
+    }
+
+    impl Duplex for std::net::TcpStream {
+        fn close(&mut self) {
+            let _ = self.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    impl Duplex for StreamOwned<ServerConnection, std::net::TcpStream> {
+        fn close(&mut self) {
+            self.conn.send_close_notify();
+            let _ = self.flush();
+            let _ = self.sock.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    type Accept = Arc<dyn Fn(std::net::TcpStream) -> Option<Box<dyn Duplex>> + Send + Sync>;
 
     struct Server {
         address: std::net::SocketAddr,
@@ -2081,6 +2249,24 @@ mod webhook_keep_alive_tests {
 
     /// A loopback webhook server answering request `n` with `reply(n)`.
     fn serve(reply: fn(usize) -> Reply) -> Server {
+        serve_with(
+            reply,
+            Arc::new(|tcp| Some(Box::new(tcp) as Box<dyn Duplex>)),
+        )
+    }
+
+    /// As [`serve`], over TLS with `config`.
+    fn serve_tls(reply: fn(usize) -> Reply, config: Arc<TlsServerConfig>) -> Server {
+        serve_with(
+            reply,
+            Arc::new(move |tcp| {
+                let connection = ServerConnection::new(Arc::clone(&config)).ok()?;
+                Some(Box::new(StreamOwned::new(connection, tcp)) as Box<dyn Duplex>)
+            }),
+        )
+    }
+
+    fn serve_with(reply: fn(usize) -> Reply, accept: Accept) -> Server {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let address = listener.local_addr().expect("address");
         let connections = Arc::new(AtomicUsize::new(0));
@@ -2091,8 +2277,10 @@ mod webhook_keep_alive_tests {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { return };
                 accepted.fetch_add(1, Ordering::SeqCst);
-                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
-                let mut writer = stream;
+                let Some(stream) = accept(stream) else {
+                    continue;
+                };
+                let mut reader = BufReader::new(stream);
                 loop {
                     let mut length = 0;
                     let mut line = String::new();
@@ -2110,17 +2298,23 @@ mod webhook_keep_alive_tests {
                         }
                     }
                     let mut body = vec![0_u8; length];
-                    reader.read_exact(&mut body).expect("body");
+                    if reader.read_exact(&mut body).is_err() {
+                        break;
+                    }
+                    let writer = reader.get_mut();
                     match reply(served.fetch_add(1, Ordering::SeqCst)) {
-                        Reply::Keep(bytes) => writer.write_all(bytes).expect("reply"),
+                        Reply::Keep(bytes) => {
+                            writer.write_all(&bytes).expect("reply");
+                            writer.flush().expect("flush");
+                        }
                         Reply::ThenClose(bytes) => {
-                            writer.write_all(bytes).expect("reply");
-                            let _ = writer.shutdown(std::net::Shutdown::Both);
+                            writer.write_all(&bytes).expect("reply");
+                            writer.close();
                             let _ = closed_tx.send(());
                             break;
                         }
                         Reply::Drop => {
-                            let _ = writer.shutdown(std::net::Shutdown::Both);
+                            writer.close();
                             let _ = closed_tx.send(());
                             break;
                         }
@@ -2157,6 +2351,98 @@ mod webhook_keep_alive_tests {
         (temp, webhook)
     }
 
+    /// A verified HTTPS destination on loopback: its server's TLS
+    /// configuration, the trust root's path, and a connector configuration
+    /// that trusts it.
+    struct TlsDestination {
+        temp: tempfile::TempDir,
+        ca: std::path::PathBuf,
+        server: Arc<TlsServerConfig>,
+    }
+
+    fn tls_destination() -> TlsDestination {
+        use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _};
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp = tempfile::TempDir::with_prefix("riffdb-webhook-tls-keep-alive-").expect("temp");
+        #[cfg(unix)]
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("chmod");
+        let endpoint = riffdb_config::CanonicalHttpsEndpoint::parse("https://127.0.0.1:8443")
+            .expect("endpoint");
+        let bundle = riffdb_config::issue_tls_bundle(
+            &riffdb_config::SystemRandom::new(),
+            &endpoint,
+            30,
+            false,
+        )
+        .expect("bundle");
+        let ca = temp.path().join("ca.pem");
+        riffdb_config::write_protected_pem_file(&ca, bundle.ca().certificate_pem(), false)
+            .expect("ca");
+        let chain = CertificateDer::pem_slice_iter(bundle.server().certificate_pem().as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .expect("chain");
+        let key = PrivateKeyDer::from_pem_slice(bundle.server().private_key_pem().as_bytes())
+            .expect("key");
+        let server = TlsServerConfig::builder_with_provider(Arc::new(
+            tokio_rustls::rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("versions")
+        .with_no_client_auth()
+        .with_single_cert(chain, key)
+        .expect("server config");
+        TlsDestination {
+            temp,
+            ca,
+            server: Arc::new(server),
+        }
+    }
+
+    impl TlsDestination {
+        fn connector(&self, address: std::net::SocketAddr) -> super::VerifiedWebhookConnector {
+            let path = self.temp.path().join("outbox.toml");
+            std::fs::write(
+                &path,
+                format!(
+                    "[server]\ndatabase = '{0}/db.redb'\ncapability_keys = '{0}/cap.keys'\nidempotency_keys = '{0}/idem.keys'\n\
+                     [maintenance]\nbackup_root = '{0}/backups'\nprojections_root = '{0}/projections'\n\
+                     [maintenance.outbox]\nkind = 'http_webhook'\ndestination_id = 'broker/orders'\nendpoint = 'https://{address}/v1/events'\nca_certificate_path = '{1}'\ntimeout_seconds = 5\nmax_attempts = 8\n",
+                    self.temp.path().display(),
+                    self.ca.display(),
+                ),
+            )
+            .expect("config");
+            let parsed = ServerConfig::parse_config_file(&path, self.temp.path()).expect("parse");
+            let Some(ConfiguredOutbox::HttpWebhook(webhook)) =
+                parsed.databases()[0].outbox().cloned()
+            else {
+                panic!("expected a webhook outbox");
+            };
+            super::VerifiedWebhookConnector::new(webhook)
+        }
+
+        /// Replaces the trust root with another authority's certificate, by
+        /// renaming a new file over it as an operator's rotation does. The
+        /// destination's certificate does not chain to it.
+        fn rotate_trust_root(&self) {
+            let endpoint = riffdb_config::CanonicalHttpsEndpoint::parse("https://127.0.0.1:8443")
+                .expect("endpoint");
+            let other = riffdb_config::issue_tls_bundle(
+                &riffdb_config::SystemRandom::new(),
+                &endpoint,
+                30,
+                false,
+            )
+            .expect("bundle");
+            let staged = self.temp.path().join("ca.pem.next");
+            riffdb_config::write_protected_pem_file(&staged, other.ca().certificate_pem(), false)
+                .expect("staged ca");
+            std::fs::rename(&staged, &self.ca).expect("rotate ca");
+        }
+    }
+
     fn deliver(
         connector: &mut super::VerifiedWebhookConnector,
         sequence: u64,
@@ -2179,12 +2465,14 @@ mod webhook_keep_alive_tests {
         ))
     }
 
-    const NO_CONTENT: &[u8] = b"HTTP/1.1 204 No Content\r\n\r\n";
+    fn no_content() -> Vec<u8> {
+        b"HTTP/1.1 204 No Content\r\n\r\n".to_vec()
+    }
 
     // req: EFF-001, NET-003
     #[test]
     fn serial_deliveries_share_one_kept_alive_connection() {
-        let server = serve(|_| Reply::Keep(NO_CONTENT));
+        let server = serve(|_| Reply::Keep(no_content()));
         let (_temp, webhook) = config(server.address);
         let mut connector = super::VerifiedWebhookConnector::new(webhook);
         for sequence in 1..=8 {
@@ -2209,13 +2497,14 @@ mod webhook_keep_alive_tests {
     fn a_closed_or_closing_connection_is_replaced_without_a_failure() {
         let server = serve(|request| match request {
             0 => Reply::Keep(
-                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n"
+                    .to_vec(),
             ),
-            1 => {
-                Reply::Keep(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
-            }
-            2 => Reply::ThenClose(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"),
-            _ => Reply::Keep(NO_CONTENT),
+            1 => Reply::Keep(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_vec(),
+            ),
+            2 => Reply::ThenClose(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".to_vec()),
+            _ => Reply::Keep(no_content()),
         });
         let (_temp, webhook) = config(server.address);
         let mut connector = super::VerifiedWebhookConnector::new(webhook);
@@ -2235,35 +2524,173 @@ mod webhook_keep_alive_tests {
         assert_eq!(server.connections.load(Ordering::SeqCst), 3);
     }
 
-    /// A kept-alive connection that fails mid-exchange reports the attempt
-    /// retryable, as a fresh connection failing would, and never resends it
-    /// inline: the retry is the outbox's next attempt under the same event id.
-    // req: EFF-001, EFF-002
+    /// A kept-alive connection the peer closes while the request is in
+    /// flight, before any response byte, is a stale pooled connection: the
+    /// connector sends the request once more on a fresh connection within
+    /// the same attempt, as mainstream HTTP clients do for a request with an
+    /// idempotency key, and the destination deduplicates by event id.
+    // req: EFF-001, EFF-002, EFF-003
     #[test]
-    fn a_reused_connection_failing_mid_exchange_is_retryable_and_not_resent() {
+    fn a_reused_connection_closed_before_any_response_byte_is_resent_once_on_a_fresh_one() {
         let server = serve(|request| match request {
-            0 => Reply::Keep(NO_CONTENT),
+            0 => Reply::Keep(no_content()),
             1 => Reply::Drop,
-            _ => Reply::Keep(NO_CONTENT),
+            _ => Reply::Keep(no_content()),
         });
         let (_temp, webhook) = config(server.address);
         let mut connector = super::VerifiedWebhookConnector::new(webhook);
         assert_eq!(deliver(&mut connector, 1), ConnectorDisposition::Accepted);
-        assert!(matches!(
-            deliver(&mut connector, 2),
-            ConnectorDisposition::Retryable { .. }
-        ));
+        assert_eq!(deliver(&mut connector, 2), ConnectorDisposition::Accepted);
         server
             .closed
             .recv()
             .expect("the server dropped the connection");
         assert_eq!(
             server.requests.load(Ordering::SeqCst),
-            2,
-            "the attempt was resent"
+            3,
+            "the dropped request was sent once more"
         );
-        assert_eq!(server.connections.load(Ordering::SeqCst), 1);
-        assert_eq!(deliver(&mut connector, 2), ConnectorDisposition::Accepted);
         assert_eq!(server.connections.load(Ordering::SeqCst), 2);
+        assert!(!connector.last_failed());
+    }
+
+    /// The resend is for a stale pooled connection only: a fresh connection
+    /// closed without a response, and a reused one that failed after a
+    /// response byte arrived, end the attempt retryable without a resend;
+    /// the outbox retries under the same event id.
+    // req: EFF-001, EFF-002
+    #[test]
+    fn a_fresh_or_partly_answered_connection_failing_is_retryable_and_not_resent() {
+        let server = serve(|request| match request {
+            0 => Reply::Drop,
+            1 => Reply::Keep(no_content()),
+            2 => Reply::ThenClose(b"HTTP/1.1 2".to_vec()),
+            _ => Reply::Keep(no_content()),
+        });
+        let (_temp, webhook) = config(server.address);
+        let mut connector = super::VerifiedWebhookConnector::new(webhook);
+        assert!(matches!(
+            deliver(&mut connector, 1),
+            ConnectorDisposition::Retryable { .. }
+        ));
+        server.closed.recv().expect("the server dropped it");
+        assert_eq!(
+            server.requests.load(Ordering::SeqCst),
+            1,
+            "a fresh one resent"
+        );
+        assert_eq!(deliver(&mut connector, 1), ConnectorDisposition::Accepted);
+        assert!(matches!(
+            deliver(&mut connector, 2),
+            ConnectorDisposition::Retryable { .. }
+        ));
+        server.closed.recv().expect("the server closed it");
+        assert_eq!(
+            server.requests.load(Ordering::SeqCst),
+            3,
+            "a partly answered request was resent"
+        );
+        assert_eq!(server.connections.load(Ordering::SeqCst), 2);
+    }
+
+    /// Verified TLS connections are reused like cleartext ones.
+    // req: EFF-001, NET-002, NET-003
+    #[test]
+    fn a_tls_connection_is_reused_within_its_maximum_age() {
+        let destination = tls_destination();
+        let server = serve_tls(
+            |_| Reply::Keep(no_content()),
+            Arc::clone(&destination.server),
+        );
+        let mut connector = destination.connector(server.address);
+        for sequence in 1..=4 {
+            assert_eq!(
+                deliver(&mut connector, sequence),
+                ConnectorDisposition::Accepted
+            );
+        }
+        assert_eq!(server.requests.load(Ordering::SeqCst), 4);
+        assert_eq!(server.connections.load(Ordering::SeqCst), 1);
+    }
+
+    /// A connection at its maximum age, measured from its handshake, is not
+    /// reused however recently it carried a request: here the age is zero,
+    /// so every delivery verifies a new handshake.
+    // req: EFF-001, NET-002, NET-003
+    #[test]
+    fn a_tls_connection_past_its_maximum_age_is_not_reused() {
+        let destination = tls_destination();
+        let server = serve_tls(
+            |_| Reply::Keep(no_content()),
+            Arc::clone(&destination.server),
+        );
+        let mut connector = destination
+            .connector(server.address)
+            .with_max_age(Duration::ZERO);
+        for sequence in 1..=3 {
+            assert_eq!(
+                deliver(&mut connector, sequence),
+                ConnectorDisposition::Accepted
+            );
+        }
+        assert_eq!(server.requests.load(Ordering::SeqCst), 3);
+        assert_eq!(server.connections.load(Ordering::SeqCst), 3);
+    }
+
+    /// Rotating the configured trust root retires the pooled connection
+    /// verified under the old one: the next delivery handshakes again under
+    /// the new root, which the destination's certificate does not chain to,
+    /// so it is refused rather than carried by the old session.
+    // req: EFF-001, NET-002, NET-003
+    #[test]
+    fn a_tls_connection_is_not_reused_after_the_trust_root_changes() {
+        let destination = tls_destination();
+        let server = serve_tls(
+            |_| Reply::Keep(no_content()),
+            Arc::clone(&destination.server),
+        );
+        let mut connector = destination.connector(server.address);
+        assert_eq!(deliver(&mut connector, 1), ConnectorDisposition::Accepted);
+        destination.rotate_trust_root();
+        assert!(matches!(
+            deliver(&mut connector, 2),
+            ConnectorDisposition::Retryable { .. }
+        ));
+        assert_eq!(server.requests.load(Ordering::SeqCst), 1);
+        assert_eq!(server.connections.load(Ordering::SeqCst), 2);
+    }
+
+    /// Bytes TLS has decrypted and buffered past the end of a response make
+    /// the connection unusable, as unread bytes on the socket do: a response
+    /// whose framed end falls exactly at the reader's 4 KiB read boundary,
+    /// sent with one stray byte in the same record, leaves that byte in the
+    /// TLS session's plaintext buffer, not on the socket.
+    // req: EFF-001, NET-003
+    #[test]
+    fn plaintext_buffered_by_tls_past_a_response_retires_the_connection() {
+        fn trailing_byte(request: usize) -> Reply {
+            if request > 0 {
+                return Reply::Keep(no_content());
+            }
+            let mut head = b"HTTP/1.1 200 OK\r\nContent-Length: 0000\r\n\r\n".to_vec();
+            let body = 8_192 - head.len();
+            let length = format!("{body:04}");
+            let at = head.len() - 8;
+            head[at..at + 4].copy_from_slice(length.as_bytes());
+            head.resize(8_192, b'x');
+            head.push(b'!');
+            Reply::Keep(head)
+        }
+        let destination = tls_destination();
+        let server = serve_tls(trailing_byte, Arc::clone(&destination.server));
+        let mut connector = destination.connector(server.address);
+        assert_eq!(deliver(&mut connector, 1), ConnectorDisposition::Accepted);
+        assert_eq!(deliver(&mut connector, 2), ConnectorDisposition::Accepted);
+        assert_eq!(server.requests.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            server.connections.load(Ordering::SeqCst),
+            2,
+            "a connection with buffered plaintext was reused"
+        );
     }
 }
