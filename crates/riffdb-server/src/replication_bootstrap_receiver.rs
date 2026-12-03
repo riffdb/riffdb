@@ -487,6 +487,7 @@ impl BootstrapReceiverBuildJob {
         let requested = self.requested;
         let rebuilding = self.rebuilding;
         let rebuilding_primary = self.rebuilding_primary;
+        let receipt = self.suffix_receipt;
         let stated = self.stated;
         let returned = run_step(owner, move |state, cancellation| {
             let Build::Ready(candidate) = state else {
@@ -510,9 +511,17 @@ impl BootstrapReceiverBuildJob {
                 Some(old) => {
                     // A rebuild replaces only a prefix of the candidate's
                     // history: a store holding a frame past its fork point is
-                    // never rebuilt (ADR-0410 decision 3, CPC-029).
+                    // never rebuilt (ADR-0410 decision 3, CPC-029), except
+                    // the range a suffix receipt names, which the rebuild
+                    // under it truncates (Amendment 8 decision 5), as
+                    // `rebuilds_a_prefix` admitted before publication.
                     let history = manifest.fence().history();
-                    if !rebuilds_a_prefix(old, history, candidate.minting_predecessor_history()?) {
+                    let predecessor = candidate.minting_predecessor_history()?;
+                    if !rebuilds_a_prefix(old, history, predecessor)
+                        && !receipt.is_some_and(|receipt| {
+                            within_suffix_receipt(old, history, predecessor, receipt)
+                        })
+                    {
                         return Err(StorageError::new(StorageErrorKind::CorruptData, None));
                     }
                     // Swapped in under the report lock only while the vote
