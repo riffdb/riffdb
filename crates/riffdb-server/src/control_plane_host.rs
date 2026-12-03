@@ -1518,6 +1518,35 @@ fn deposing_designation(
     })
 }
 
+/// Test fixtures only: holds a primary store's start before its primary
+/// open (`RIFFDB_TEST_HOLD_PRIMARY_OPEN_UNTIL_DEPOSED`) until this node's
+/// control plane has durably applied a `Fork` of another node, then exits.
+/// Restarted, the node is deposed at start and runs no primary open, so its
+/// tail stays where it stopped (ADR-0410 Amendment 9 decision 1, Amendment
+/// 10 decision 1). Without the variable nothing changes.
+#[cfg(feature = "test-fixtures")]
+pub(crate) async fn hold_primary_open_until_deposed() {
+    if std::env::var_os("RIFFDB_TEST_HOLD_PRIMARY_OPEN_UNTIL_DEPOSED").is_none() || !hosted() {
+        return;
+    }
+    start_held();
+    loop {
+        let deposed = running().is_some_and(|plane| {
+            let me = plane.node_id();
+            let store = STORE.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            store
+                .and_then(|store| store.read_state_machine().ok())
+                .and_then(|state| deposing_designation(state.designation, me))
+                .is_some()
+        });
+        if deposed {
+            fixture::observe("primary-open-held\tdeposed");
+            std::process::exit(0);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
 /// The receipt key's inputs this node computes from its own state on
 /// `TRUNCATE_SUFFIX` (ADR-0410 Amendment 8 decision 5): its node id, and the
 /// fork point T, sequence and history hash, from its applied `Fork`

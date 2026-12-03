@@ -77,6 +77,7 @@ pub(super) async fn start(
         Some(signal),
         promotion,
         maintenance_storage,
+        (None, ProbeRounds::UntilDecided),
     )
     .await
 }
@@ -94,6 +95,25 @@ pub(super) async fn start_online(
     promotion: Arc<crate::promotion_admission::PromotionController>,
     maintenance_storage: crate::maintenance_adapter::SharedMaintenanceStorage,
 ) -> Result<RunningFollowerGeneration, DaemonError> {
+    // A deposed primary's probe is bounded on its own, by one probe, and
+    // never by the readiness timeout below: an undecided probe is
+    // `Unavailable`, which the caller retries at its own bounded backoff
+    // without failing the generation (ADR-0410 Amendment 9 decision 2).
+    let source = database.follower().ok_or(DaemonError::Config(
+        ServerConfigError::InvalidFollowerConfiguration,
+    ))?;
+    let settled = if fs::symlink_metadata(database.database_path()).is_ok_and(|m| m.is_file()) {
+        settle_deposed_primary(
+            &maintenance_storage,
+            database.database_path(),
+            source,
+            ProbeRounds::Once,
+        )
+        .await
+        .map_err(DaemonError::Replication)?
+    } else {
+        None
+    };
     tokio::time::timeout(
         Duration::from_secs(30),
         start_inner(
@@ -107,11 +127,26 @@ pub(super) async fn start_online(
             None,
             promotion,
             maintenance_storage,
+            (settled, ProbeRounds::Once),
         ),
     )
     .await
     .map_err(|_| DaemonError::Replication(ReplicationFailure::Unavailable))?
     .and_then(|opt| opt.ok_or(DaemonError::Replication(ReplicationFailure::Unavailable)))
+}
+
+/// Whether a follower generation's runtime start that failed with `failure`
+/// is retried rather than left failed: a source unavailable for now, or a
+/// deposed primary's probe that decided nothing yet (ADR-0410 Amendment 9
+/// decision 2).
+pub(super) fn start_retried(failure: ReplicationFailure) -> bool {
+    matches!(
+        failure,
+        ReplicationFailure::Unavailable
+            | ReplicationFailure::NotMember
+            | ReplicationFailure::NotDesignee(_)
+            | ReplicationFailure::Source(riffdb_service::ReplicationStreamErrorV3::Unavailable)
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -126,6 +161,7 @@ async fn start_inner(
     mut signal: Option<&mut ProductionShutdownSignal>,
     promotion: Arc<crate::promotion_admission::PromotionController>,
     maintenance_storage: crate::maintenance_adapter::SharedMaintenanceStorage,
+    (mut settled, rounds): (Option<DeposedSettled>, ProbeRounds),
 ) -> Result<Option<RunningFollowerGeneration>, DaemonError> {
     let source = database.follower().ok_or(DaemonError::Config(
         ServerConfigError::InvalidFollowerConfiguration,
@@ -222,6 +258,7 @@ async fn start_inner(
                 source,
                 Some(&maintenance_storage),
                 store_instance,
+                (settled.take(), rounds),
             );
             let opened = if let Some(sig) = signal.as_deref_mut() {
                 tokio::select! {
@@ -558,6 +595,7 @@ pub(super) async fn open_managed(
         source,
         None,
         store_instance,
+        (None, ProbeRounds::UntilDecided),
     )
     .await
 }
@@ -572,6 +610,7 @@ pub(super) async fn open_managed_with_maintenance(
     source: &FollowerSourceConfig,
     maintenance_storage: Option<&crate::maintenance_adapter::SharedMaintenanceStorage>,
     store_instance: riffdb_types::StoreInstanceId,
+    (settled, rounds): (Option<DeposedSettled>, ProbeRounds),
 ) -> Result<FollowerReceiver, ReplicationFailure> {
     let probe_path = path.clone();
     let exists = tokio::task::spawn_blocking(move || match fs::symlink_metadata(probe_path) {
@@ -591,24 +630,18 @@ pub(super) async fn open_managed_with_maintenance(
     let mut rebuilding = None;
     let mut rebuilding_primary = false;
     let mut suffix_receipt = None;
-    let deposed = if exists
-        && crate::control_plane_host::hosted()
-        && let Some(maint) = maintenance_storage
-    {
-        let _ = crate::control_plane_host::take_deposed_restart();
-        // A primary store, closed: a deposed primary's, which this start
-        // decides by its designee's answer before anything is written
-        // (ADR-0410 Amendment 9 decisions 2 to 4, Amendment 10).
-        if local_follower_history(maint).await?.is_none() {
-            local_primary_history(maint).await?
-        } else {
-            None
-        }
-    } else {
-        None
+    let settled = match settled {
+        Some(settled) => Some(settled),
+        None => match maintenance_storage {
+            Some(maint) if exists => {
+                settle_deposed_primary(maint, &path, source, rounds)
+                    .await?
+            }
+            _ => None,
+        },
     };
-    if let (Some(primary), Some(maint)) = (deposed, maintenance_storage) {
-        match deposed_primary_start(maint, &path, source, primary).await? {
+    if let Some(DeposedSettled { primary, start }) = settled {
+        match start {
             DeposedStart::Converted(converted) => lineage = converted,
             DeposedStart::Rebuild(receipt) => {
                 lineage = primary.lineage();
@@ -940,6 +973,39 @@ async fn convert_deposed_primary(
     .flatten()
 }
 
+/// A deposed primary's closed store, and what its designee decided for it.
+pub(super) struct DeposedSettled {
+    primary: riffdb_storage_api::ChangelogHistoryStateV3,
+    start: DeposedStart,
+}
+
+/// Decides the start of a deposed primary's closed store by its designee's
+/// answer, before anything is written to it (ADR-0410 Amendment 9 decisions
+/// 2 to 4, Amendment 10). `Ok(None)` when no control plane hosts this node or
+/// the store is not a closed primary store; `Unavailable` when `rounds`
+/// probes decided nothing, which the caller retries.
+async fn settle_deposed_primary(
+    maintenance_storage: &crate::maintenance_adapter::SharedMaintenanceStorage,
+    path: &std::path::Path,
+    source: &FollowerSourceConfig,
+    rounds: ProbeRounds,
+) -> Result<Option<DeposedSettled>, ReplicationFailure> {
+    if !crate::control_plane_host::hosted() {
+        return Ok(None);
+    }
+    let _ = crate::control_plane_host::take_deposed_restart();
+    if local_follower_history(maintenance_storage).await?.is_some() {
+        return Ok(None);
+    }
+    let Some(primary) = local_primary_history(maintenance_storage).await? else {
+        return Ok(None);
+    };
+    match deposed_primary_start(maintenance_storage, path, source, primary, rounds).await? {
+        Some(start) => Ok(Some(DeposedSettled { primary, start })),
+        None => Err(ReplicationFailure::Unavailable),
+    }
+}
+
 /// What a deposed primary's follower start does with its store once its
 /// designee decided.
 enum DeposedStart {
@@ -984,7 +1050,8 @@ async fn deposed_primary_start(
     path: &std::path::Path,
     source: &FollowerSourceConfig,
     primary: riffdb_storage_api::ChangelogHistoryStateV3,
-) -> Result<DeposedStart, ReplicationFailure> {
+    rounds: ProbeRounds,
+) -> Result<Option<DeposedStart>, ReplicationFailure> {
     use crate::replication_role_state::SuffixDiscardPathV1 as Path;
     let alias = &source.database;
     let intent = crate::replication_role_state::load_verified_suffix_intent(path, alias)
@@ -995,37 +1062,44 @@ async fn deposed_primary_start(
         let (fork_point, range_end) = intent_points(maintenance_storage, &intent, primary).await?;
         return match intent.path {
             Path::InPlace => {
-                discard_in_place(maintenance_storage, path, source, primary, fork_point).await
+                discard_in_place(maintenance_storage, path, source, primary, fork_point, rounds)
+                    .await
             }
-            Path::Sibling => Ok(DeposedStart::Rebuild(Some((fork_point, range_end)))),
+            Path::Sibling => Ok(Some(DeposedStart::Rebuild(Some((fork_point, range_end))))),
         };
     }
     let mut retry = DEPOSED_PROBE_INITIAL;
     loop {
         #[cfg(feature = "test-fixtures")]
         crate::control_plane_host::fixture::observe(&format!(
-            "deposed-probe\t{}",
-            primary.tail().sequence().get()
+            "deposed-probe\t{}\t{}",
+            primary.tail().sequence().get(),
+            primary
+                .tail()
+                .history_hash()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
         ));
         match probe_designee(source, (primary.lineage(), primary.tail())).await {
             DeposedProbe::Cross(anchor) => {
                 #[cfg(feature = "test-fixtures")]
                 crate::control_plane_host::fixture::observe("deposed-answer\tanchor");
-                return convert(maintenance_storage, anchor, None).await;
+                return convert(maintenance_storage, anchor, None).await.map(Some);
             }
             DeposedProbe::Behind => {
                 #[cfg(feature = "test-fixtures")]
                 crate::control_plane_host::fixture::observe("deposed-answer\tbehind");
-                return Ok(DeposedStart::Rebuild(None));
+                return Ok(Some(DeposedStart::Rebuild(None)));
             }
             DeposedProbe::Truncate => {
                 #[cfg(feature = "test-fixtures")]
                 crate::control_plane_host::fixture::observe("deposed-answer\ttruncate");
                 suffix_edge("receipt");
                 if let Some(decided) =
-                    truncate(maintenance_storage, path, source, primary).await?
+                    truncate(maintenance_storage, path, source, primary, rounds).await?
                 {
-                    return Ok(decided);
+                    return Ok(Some(decided));
                 }
             }
             DeposedProbe::Diverged => {
@@ -1039,9 +1113,24 @@ async fn deposed_primary_start(
             }
             DeposedProbe::Retry => {}
         }
+        if rounds == ProbeRounds::Once {
+            return Ok(None);
+        }
         tokio::time::sleep(retry).await;
         retry = retry.saturating_mul(2).min(DEPOSED_PROBE_MAXIMUM);
     }
+}
+
+/// How many probes one deposed start sends before it returns undecided.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ProbeRounds {
+    /// Until an answer decides, at a bounded backoff: the process start,
+    /// which a shutdown signal cancels.
+    UntilDecided,
+    /// One probe: a runtime restart, whose caller retries an undecided
+    /// start at its own bounded backoff without holding the server loop
+    /// (ADR-0410 Amendment 9 decision 2).
+    Once,
 }
 
 /// On `TRUNCATE_SUFFIX`: computes the receipt's key from this node's own
@@ -1055,6 +1144,7 @@ async fn truncate(
     path: &std::path::Path,
     source: &FollowerSourceConfig,
     primary: riffdb_storage_api::ChangelogHistoryStateV3,
+    rounds: ProbeRounds,
 ) -> Result<Option<DeposedStart>, ReplicationFailure> {
     use crate::replication_role_state::SuffixDiscardPathV1 as Path;
     let Some((node, fork_sequence, fork_hash)) = crate::control_plane_host::deposed_fork_point()
@@ -1100,12 +1190,12 @@ async fn truncate(
     #[cfg(feature = "test-fixtures")]
     crate::control_plane_host::fixture::observe(&format!("suffix-intent\t{discard:?}"));
     suffix_edge("intent");
-    Ok(Some(match discard {
+    match discard {
         Path::InPlace => {
-            discard_in_place(maintenance_storage, path, source, primary, fork_point).await?
+            discard_in_place(maintenance_storage, path, source, primary, fork_point, rounds).await
         }
-        Path::Sibling => DeposedStart::Rebuild(Some((fork_point, primary.tail()))),
-    }))
+        Path::Sibling => Ok(Some(DeposedStart::Rebuild(Some((fork_point, primary.tail()))))),
+    }
 }
 
 /// The fork point and range end an intent names, checked against the store:
@@ -1152,8 +1242,11 @@ async fn discard_in_place(
     source: &FollowerSourceConfig,
     primary: riffdb_storage_api::ChangelogHistoryStateV3,
     fork_point: riffdb_storage_api::ChangelogHistoryPointV3,
-) -> Result<DeposedStart, ReplicationFailure> {
+    rounds: ProbeRounds,
+) -> Result<Option<DeposedStart>, ReplicationFailure> {
     let mut retry = DEPOSED_PROBE_INITIAL;
+    // Undecided, the intent stays and the next start resumes from it
+    // (Amendment 10 decision 5).
     let anchor = loop {
         match probe_designee(source, (primary.lineage(), fork_point)).await {
             DeposedProbe::Cross(anchor) => break anchor,
@@ -1162,6 +1255,7 @@ async fn discard_in_place(
                     riffdb_service::ReplicationStreamErrorV3::ForeignLineage,
                 ));
             }
+            _ if rounds == ProbeRounds::Once => return Ok(None),
             _ => {
                 tokio::time::sleep(retry).await;
                 retry = retry.saturating_mul(2).min(DEPOSED_PROBE_MAXIMUM);
@@ -1173,7 +1267,7 @@ async fn discard_in_place(
     suffix_edge("anchor");
     let converted = convert(maintenance_storage, anchor, Some(primary.tail())).await?;
     remove_suffix_intent(path, &source.database).await?;
-    Ok(converted)
+    Ok(Some(converted))
 }
 
 /// Removes the suffix intent once the store re-attaches.
@@ -1268,6 +1362,21 @@ pub(super) async fn probe_designee(
         riffdb_storage_api::ChangelogHistoryPointV3,
     ),
 ) -> DeposedProbe {
+    // A test makes the designee's first answers `UNAVAILABLE`
+    // (`RIFFDB_DEPOSED_PROBE_UNAVAILABLE` probes); never outside test
+    // fixtures.
+    #[cfg(feature = "test-fixtures")]
+    {
+        static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let refusals = std::env::var("RIFFDB_DEPOSED_PROBE_UNAVAILABLE")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0);
+        if REFUSED.fetch_add(1, Ordering::SeqCst) < refusals {
+            crate::control_plane_host::fixture::observe("deposed-answer\tunavailable");
+            return DeposedProbe::Retry;
+        }
+    }
     let answered = |failure: ReplicationFailure| match failure {
         ReplicationFailure::BehindForkAnchor => DeposedProbe::Behind,
         ReplicationFailure::TruncateSuffix => DeposedProbe::Truncate,
@@ -1299,12 +1408,12 @@ pub(super) async fn probe_designee(
         maximum_frame_bytes: MAX_CHANGELOG_FRAME_BYTES as u64,
         maximum_transitions: MAX_STAGED_COMMANDS as u64,
     };
-    let mut stream = match tokio::time::timeout(Duration::from_secs(30), peer.open(request)).await {
+    let mut stream = match tokio::time::timeout(DEPOSED_PROBE_OPEN, peer.open(request)).await {
         Err(_) => return DeposedProbe::Retry,
         Ok(Err(failure)) => return answered(failure),
         Ok(Ok(stream)) => stream,
     };
-    let first = match tokio::time::timeout(Duration::from_secs(10), stream.next_item()).await {
+    let first = match tokio::time::timeout(DEPOSED_PROBE_ANSWER, stream.next_item()).await {
         Err(_) => return DeposedProbe::Retry,
         Ok(Err(failure)) => return answered(failure),
         Ok(Ok(first)) => first,
@@ -1502,6 +1611,11 @@ async fn try_repoint_follower_across_switchover(
 /// The first and largest waits between a deposed primary's probes.
 const DEPOSED_PROBE_INITIAL: Duration = Duration::from_millis(250);
 const DEPOSED_PROBE_MAXIMUM: Duration = Duration::from_secs(5);
+/// The bounds of one probe: its open, and the designee's first answer. One
+/// probe is bounded by their sum, never by a follower start's readiness
+/// timeout.
+const DEPOSED_PROBE_OPEN: Duration = Duration::from_secs(10);
+const DEPOSED_PROBE_ANSWER: Duration = Duration::from_secs(10);
 
 /// Watches the control-plane database for a primary deposed by a `Fork` of
 /// another node once it applies that designation (ADR-0410 Amendment 9

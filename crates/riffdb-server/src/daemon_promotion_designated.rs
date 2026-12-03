@@ -161,7 +161,14 @@ pub(crate) async fn restore_follower(
         maintenance.storage(),
     )
     .await
-    .map_err(|_| DaemonError::MaintenanceDriver)?;
+    .map_err(|error| match error {
+        // Undecided for now, as a deposed primary's probe the designee
+        // answers `UNAVAILABLE`: the caller retries the start.
+        DaemonError::Replication(failure) if follower::start_retried(failure) => {
+            DaemonError::Replication(failure)
+        }
+        _ => DaemonError::MaintenanceDriver,
+    })?;
     generation.follower = Some(started);
     generation._promotion = Some(promotion);
     generation.promotion_receiver = Some(promotion_receiver);

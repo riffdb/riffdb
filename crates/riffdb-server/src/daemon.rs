@@ -1589,6 +1589,14 @@ pub(crate) enum MultiDatabaseEvent {
     },
     /// A deposed primary's decisive answer and source (ADR-0410 Amendment 9).
     Deposed(usize, Box<follower::DeposedRestart>),
+    /// A follower restart over the store of generation `generation` that
+    /// decided nothing yet, retried after its backoff (ADR-0410 Amendment 9
+    /// decision 2).
+    RetryFollowerRestart {
+        database_index: usize,
+        generation: u64,
+        attempt: u32,
+    },
 }
 
 enum MultiDatabaseStop {
@@ -1868,6 +1876,16 @@ async fn run_multi_database_server(
         ) {
             shutdown_multi_before_ready(&mut transport, graphs).await?;
             return Err(control_plane_start_error(error));
+        }
+        #[cfg(feature = "test-fixtures")]
+        if std::env::var_os("RIFFDB_TEST_HOLD_PRIMARY_OPEN_UNTIL_DEPOSED").is_some()
+            && crate::control_plane_host::hosted()
+        {
+            if let Err(source) = bind_transport(&mut transport) {
+                shutdown_multi_before_ready(&mut transport, graphs).await?;
+                return Err(source);
+            }
+            crate::control_plane_host::hold_primary_open_until_deposed().await;
         }
         if let Err(error) = online_migration::resolve_activating_cutover_at_startup(
             &maintenance_storage,
@@ -2605,55 +2623,47 @@ async fn run_multi_database_server(
                             // it reopens (ADR-0410 decision 2). A start that
                             // fails leaves the generation quarantined.
                             if crossing {
-                                let restarted = match config
-                                    .databases()
-                                    .iter()
-                                    .find(|db| db.alias() == &graphs[database_index].alias)
-                                    .cloned()
-                                {
-                                    Some(database) => promotion::designated::restore_follower(
-                                        &config,
-                                        &database,
-                                        &mut graphs[database_index],
-                                        &routes,
-                                        &hosted_mcp,
-                                        &hosted_http,
-                                    )
-                                    .await
-                                    .map_err(|error| error.kind()),
-                                    None => Err("no_database"),
-                                };
-                                #[cfg(feature = "test-fixtures")]
-                                crate::control_plane_host::fixture::observe(&format!(
-                                    "follower-restarted\t{restarted:?}"
-                                ));
-                                if restarted.is_ok()
-                                    && let Some(mut promo_rx) =
-                                        graphs[database_index].promotion_receiver.take()
-                                {
-                                    let sender = event_sender.clone();
-                                    monitors.push(tokio::spawn(async move {
-                                        while let Some(trigger) = promo_rx.recv().await {
-                                            if sender
-                                                .send(MultiDatabaseEvent::Promotion {
-                                                    database_index,
-                                                    trigger,
-                                                })
-                                                .await
-                                                .is_err()
-                                            {
-                                                return;
-                                            }
-                                        }
-                                    }));
-                                    monitors.push(spawn_multi_runtime_monitor(
-                                        database_index,
-                                        graphs[database_index].generation,
-                                        graphs[database_index].routing.clone(),
-                                        event_sender.clone(),
-                                    ));
-                                }
+                                restart_follower_generation(
+                                    &config,
+                                    database_index,
+                                    0,
+                                    &mut graphs,
+                                    &routes,
+                                    &hosted_mcp,
+                                    &hosted_http,
+                                    &mut monitors,
+                                    &event_sender,
+                                )
+                                .await;
                             }
+                        }
+                        continue;
+                    }
+                    MultiDatabaseEvent::RetryFollowerRestart {
+                        database_index,
+                        generation,
+                        attempt,
+                    } => {
+                        // Only the same stopped generation is retried: a
+                        // later event that restarted or replaced it wins.
+                        if graphs.get(database_index).is_some_and(|graph| {
+                            graph.generation == generation
+                                && graph.graph.is_none()
+                                && graph.follower.is_none()
+                                && !graph.deprovisioned
+                        }) {
+                            restart_follower_generation(
+                                &config,
+                                database_index,
+                                attempt,
+                                &mut graphs,
+                                &routes,
+                                &hosted_mcp,
+                                &hosted_http,
+                                &mut monitors,
+                                &event_sender,
+                            )
+                            .await;
                         }
                         continue;
                     }
@@ -3171,6 +3181,103 @@ pub(crate) fn spawn_multi_runtime_monitor(
             })
             .await;
     })
+}
+
+/// The first and largest waits before a follower restart that decided
+/// nothing yet is retried.
+const FOLLOWER_RESTART_RETRY_INITIAL: Duration = Duration::from_millis(250);
+const FOLLOWER_RESTART_RETRY_MAXIMUM: Duration = Duration::from_secs(5);
+
+/// Restarts a stopped generation as a follower over its store (ADR-0410
+/// decision 2, Amendment 9 decision 6). A start that decided nothing yet,
+/// such as a deposed primary's probe its designee answers `UNAVAILABLE`, is
+/// retried after a bounded backoff through the server loop, which it never
+/// holds for longer than one bounded attempt; the generation stays offline,
+/// serving no read, until a start succeeds. Any other failure leaves it
+/// quarantined.
+#[allow(clippy::too_many_arguments)]
+async fn restart_follower_generation(
+    config: &ServerConfig,
+    database_index: usize,
+    attempt: u32,
+    graphs: &mut [MultiDatabaseGraph],
+    routes: &GrpcDatabaseRoutes,
+    hosted_mcp: &Option<HostedMcp>,
+    hosted_http: &Option<HostedHttp>,
+    monitors: &mut Vec<TokioJoinHandle<()>>,
+    event_sender: &tokio::sync::mpsc::Sender<MultiDatabaseEvent>,
+) {
+    let Some(graph) = graphs.get_mut(database_index) else {
+        return;
+    };
+    let restarted = match config
+        .databases()
+        .iter()
+        .find(|db| db.alias() == &graph.alias)
+        .cloned()
+    {
+        Some(database) => {
+            promotion::designated::restore_follower(
+                config,
+                &database,
+                graph,
+                routes,
+                hosted_mcp,
+                hosted_http,
+            )
+            .await
+        }
+        None => Err(DaemonError::MaintenanceDriver),
+    };
+    #[cfg(feature = "test-fixtures")]
+    crate::control_plane_host::fixture::observe(&format!(
+        "follower-restarted\t{:?}",
+        restarted.as_ref().map(|_| ()).map_err(DaemonError::kind)
+    ));
+    match restarted {
+        Ok(()) => {
+            if let Some(mut promo_rx) = graph.promotion_receiver.take() {
+                let sender = event_sender.clone();
+                monitors.push(tokio::spawn(async move {
+                    while let Some(trigger) = promo_rx.recv().await {
+                        if sender
+                            .send(MultiDatabaseEvent::Promotion {
+                                database_index,
+                                trigger,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }));
+                monitors.push(spawn_multi_runtime_monitor(
+                    database_index,
+                    graph.generation,
+                    graph.routing.clone(),
+                    event_sender.clone(),
+                ));
+            }
+        }
+        Err(DaemonError::Replication(failure)) if follower::start_retried(failure) => {
+            let wait = FOLLOWER_RESTART_RETRY_INITIAL
+                .saturating_mul(2_u32.saturating_pow(attempt.min(8)))
+                .min(FOLLOWER_RESTART_RETRY_MAXIMUM);
+            let (sender, generation) = (event_sender.clone(), graph.generation);
+            monitors.push(tokio::spawn(async move {
+                tokio::time::sleep(wait).await;
+                let _ = sender
+                    .send(MultiDatabaseEvent::RetryFollowerRestart {
+                        database_index,
+                        generation,
+                        attempt: attempt.saturating_add(1),
+                    })
+                    .await;
+            }));
+        }
+        Err(_) => {}
+    }
 }
 
 async fn quarantine_multi_database_generation(
