@@ -176,6 +176,11 @@ path = "../../tests/outbox/sustained_delivery_in_place.rs"
 required-features = ["test-fixtures"]
 
 [[test]]
+name = "consumer_acknowledgement_prefix"
+path = "../../tests/event_consumers/acknowledgement_prefix.rs"
+required-features = ["test-fixtures"]
+
+[[test]]
 name = "replication_follower"
 path = "../../tests/replication_follower.rs"
 
