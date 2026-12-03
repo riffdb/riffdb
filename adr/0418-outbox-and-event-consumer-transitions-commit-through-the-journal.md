@@ -29,8 +29,13 @@ obligations:
     proof: journaled_transition_crash_at_each_step_applies_exactly_once
   - id: OBL-0418-3
     package: WP-1012
-    summary: Journaled outbox and event-consumer transitions reach a follower as ordinary history through its one applier; its outbox status, consumer and delivery rows and receipt chain equal the primary's, no transition frame moves the qualification epoch, and once promoted it delivers the events still pending
+    summary: Journaled outbox and event-consumer transitions reach a follower as ordinary history through its one applier; its outbox status, consumer and delivery rows and receipt chain equal the primary's, and once promoted it delivers the events still pending
     proof: follower_applies_journaled_transitions_as_ordinary_history
+  - id: OBL-0418-4
+    package: WP-1012
+    summary: No transition frame moves the ADR-0416 qualification epoch - a claim group, a combined success-and-claim frame, a success group and a consumer transition, each journaled and materialized in place, leave the epoch and a bound validation unchanged (Amendment 3 item 1)
+    proof: every_transition_frame_kind_keeps_the_qualification_epoch
+    boundary_exempt_reason: The ADR-0416 qualification epoch is read only when a prepared follower acknowledgement is submitted at a writer turn. Under Standard a follower's acknowledgements advance its hold through hold-advance offers carried by materializing commits and take no turn (ADR-0413 Amendment 2), and a bootstrap attach drains under the barrier; under Hardened, which submits, no transition frame exists. No public path submits an acknowledgement beside a transition frame, so the follower parity test cannot observe the clause.
 review_triggers:
   - A Standard outbox or event-consumer transition commits directly to redb, materializes journal frames, or waits for a checkpoint, under the writer lease or otherwise.
   - A claim, lease, acknowledgement or status change is returned, or an event is delivered, before the frame carrying it is durable and published.
