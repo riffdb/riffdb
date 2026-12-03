@@ -97,6 +97,17 @@ pub(crate) struct Database {
     pub(crate) next_allocation: u64,
     /// The activated contract's lineage, version and bundle hash.
     pub(crate) active_contract: Option<(String, u64, Vec<u8>)>,
+    /// The configuration document's parts: the extent profile, whether the
+    /// durable local outbox delivers, and any further sections.
+    pub(crate) profile: Profile,
+    pub(crate) outbox: bool,
+    pub(crate) extra: String,
+    /// A direct-TLS application listener on a reserved port, for a node of
+    /// a replicated pair (replication runs only over verified TLS).
+    pub(crate) tls: Option<TlsListener>,
+    /// The `[server.replication_source]` section a follower node starts
+    /// with; `None` for a primary, and once a switchover promotes the node.
+    pub(crate) source: Option<String>,
 }
 
 impl Database {
@@ -137,28 +148,61 @@ impl Database {
         let root = scratch.path().to_path_buf();
         write_protected_file(&root.join("capability.keys"), CAPABILITY_KEY_DOCUMENT)?;
         write_protected_file(&root.join("idempotency.keys"), IDEMPOTENCY_KEY_DOCUMENT)?;
-        let mut configuration = String::new();
-        if profile == Profile::Compact {
-            configuration.push_str(COMPACT_CONFIGURATION);
-        }
-        if outbox {
-            configuration.push_str(OUTBOX_CONFIGURATION);
-        }
-        configuration.push_str(extra);
-        let configured = !configuration.is_empty();
-        if configured {
-            write_protected_file(&root.join("riffdbd.toml"), configuration.as_bytes())?;
-        }
-        Ok(Self {
+        let mut database = Self {
             _scratch: scratch,
             database: root.join("riffdb.redb"),
             root,
-            configured,
+            configured: false,
             token: None,
             next_command: 0,
             next_allocation: 0,
             active_contract: None,
-        })
+            profile,
+            outbox,
+            extra: extra.to_owned(),
+            tls: None,
+            source: None,
+        };
+        database.write_configuration()?;
+        Ok(database)
+    }
+
+    /// The daemon's configuration document for its current role: a follower
+    /// runs no outbox (`riffdbd` refuses one in follower mode), and a
+    /// promoted node delivers again once it restarts as a primary.
+    pub(crate) fn configuration(&self) -> String {
+        let mut configuration = String::new();
+        if self.profile == Profile::Compact {
+            configuration.push_str(COMPACT_CONFIGURATION);
+        }
+        if self.outbox && self.source.is_none() {
+            configuration.push_str(OUTBOX_CONFIGURATION);
+        }
+        configuration.push_str(&self.extra);
+        if let Some(tls) = &self.tls {
+            configuration.push_str(&tls.section(&self.root));
+        }
+        if let Some(source) = &self.source {
+            configuration.push_str(source);
+        }
+        configuration
+    }
+
+    /// Writes [`Self::configuration`] to `riffdbd.toml`, replacing any
+    /// earlier document, or removes it when there is nothing to configure.
+    pub(crate) fn write_configuration(&mut self) -> TestResult<()> {
+        let path = self.root.join("riffdbd.toml");
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let configuration = self.configuration();
+        self.configured = !configuration.is_empty();
+        if self.configured {
+            write_protected_file(&path, configuration.as_bytes())?;
+        }
+        Ok(())
     }
 
     pub(crate) fn spawn(&self, failpoint: Option<&str>) -> TestResult<Daemon> {
@@ -215,7 +259,7 @@ impl Database {
     /// maintenance API and returns its directory once it has succeeded.
     pub(crate) async fn backup(&self, address: SocketAddr, name: &str) -> TestResult<PathBuf> {
         let metadata = self.authenticated()?;
-        let mut client = connect(address).await?;
+        let mut client = self.connect(address).await?;
         let operation = request_id()?;
         let started = rpc(
             "CreateOfflineBackup",
@@ -305,6 +349,11 @@ impl Database {
             next_command: self.next_command,
             next_allocation: self.next_allocation,
             active_contract: self.active_contract.clone(),
+            profile: self.profile,
+            outbox: self.outbox,
+            extra: self.extra.clone(),
+            tls: None,
+            source: None,
         })
     }
 
@@ -445,7 +494,7 @@ impl Database {
         drop(generated);
         let retained = load_bootstrap_credential_file(&path)?;
         let token = str::from_utf8(retained.token().expose_secret())?.to_owned();
-        let mut client = connect(address).await?;
+        let mut client = self.connect(address).await?;
         let started = Instant::now();
         rpc(
             "bootstrap capability creation",
@@ -570,12 +619,14 @@ impl Database {
         refusals: Refusals,
     ) -> TestResult<Submitted> {
         let metadata = self.authenticated()?;
+        let connector = self.connector(address)?;
         let mut tasks = Vec::with_capacity(WRITERS);
         for writer in 0..WRITERS {
             let metadata = metadata.clone();
+            let connector = connector.clone();
             tasks.push(tokio::spawn(async move {
                 let mut submitted = Submitted::default();
-                let mut client = match connect(address).await {
+                let mut client = match connector.connect().await {
                     Ok(client) => client,
                     Err(_) if refusals == Refusals::EndWriter => return Ok(submitted),
                     Err(error) => return Err(error),
@@ -660,7 +711,7 @@ impl Database {
         for chunk in chunks {
             let chunk = chunk.to_vec();
             let metadata = metadata.clone();
-            let mut client = connect(address).await?;
+            let mut client = self.connect(address).await?;
             tasks.push(tokio::spawn(async move {
                 for entry in chunk {
                     let (status, commit_sequence) = rpc(
@@ -691,7 +742,7 @@ impl Database {
     /// a stalled outbox.
     pub(crate) async fn wait_for_outbox_idle(&self, address: SocketAddr) -> TestResult<()> {
         let metadata = self.authenticated()?;
-        let mut client = connect(address).await?;
+        let mut client = self.connect(address).await?;
         let started = Instant::now();
         loop {
             let stats = rpc(
@@ -719,7 +770,7 @@ impl Database {
 
     /// The server's statistics: its commit tail and history incarnation.
     pub(crate) async fn stats(&self, address: SocketAddr) -> TestResult<v1::StatsResponse> {
-        let mut client = connect(address).await?;
+        let mut client = self.connect(address).await?;
         rpc(
             "server statistics",
             client.stats(
@@ -1113,11 +1164,16 @@ impl Daemon {
         if database.configured {
             command.arg("--config").arg(root.join("riffdbd.toml"));
         }
+        // A replicated node's direct-TLS listener is in its configuration.
+        if database.tls.is_none() {
+            command.arg("--listen").arg("127.0.0.1:0");
+        }
+        if database.source.is_some() {
+            command.arg("--mode").arg("follower");
+        }
         command
             .arg("--database")
             .arg(&database.database)
-            .arg("--listen")
-            .arg("127.0.0.1:0")
             .arg("--environment")
             .arg(ENVIRONMENT)
             .arg("--audience")
@@ -1397,5 +1453,543 @@ impl Database {
             checked += 1;
         }
         Ok(checked)
+    }
+}
+
+/// Connects to one daemon: in cleartext over loopback, or over the verified
+/// TLS listener of a replicated node.
+#[derive(Clone)]
+pub(crate) enum Connector {
+    Cleartext(SocketAddr),
+    Tls(riffdb_config::TlsClientConfig),
+}
+
+impl Connector {
+    pub(crate) async fn connect(&self) -> TestResult<RiffDbClient> {
+        match self {
+            Self::Cleartext(address) => connect(*address).await,
+            Self::Tls(config) => {
+                rpc(
+                    "verified TLS connection",
+                    RiffDbClient::connect_verified_tls(config),
+                )
+                .await
+            }
+        }
+    }
+}
+
+/// The fixture TLS identity every replicated node serves, and the trust
+/// root its peers and clients verify it with (the replication follower
+/// tests use the same files).
+const TLS_PRIVATE_KEY: &[u8] =
+    include_bytes!("../../crates/riffdb-server/tests/fixtures/localhost-key.pem");
+const TLS_CERTIFICATE: &[u8] =
+    include_bytes!("../../crates/riffdb-server/tests/fixtures/localhost-cert.pem");
+const TLS_TRUST_ROOT: &[u8] =
+    include_bytes!("../../crates/riffdb-server/tests/fixtures/test-ca.pem");
+/// The directory beside every test's scratch directory through which the
+/// daemon fixtures reserve their ports (shared with the replication follower
+/// tests, so neither can take a port the other reserved).
+const DAEMON_PORT_RESERVATIONS: &str = "daemon-test-port-reservations-v1";
+/// The hold a follower registers first, and the hold its demoted primary
+/// re-attaches under after a switchover.
+const FOLLOWER_HOLD: u8 = 0x01;
+const REATTACH_HOLD: u8 = 0x5e;
+/// Sequences a registered hold may hold back.
+const HOLD_BUDGET_SEQUENCES: u64 = 4_096;
+/// Bound on a follower catching up with its primary.
+const CATCH_UP_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// A loopback port reserved below the ephemeral range for the owner's
+/// lifetime, so a restarted daemon finds it free again.
+pub(crate) struct ReservedPort {
+    pub(crate) port: u16,
+    reservation: PathBuf,
+}
+
+impl Drop for ReservedPort {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.reservation);
+    }
+}
+
+impl ReservedPort {
+    fn reserve(scratch: &Path) -> TestResult<Self> {
+        const BASE_PORT: u32 = 10_000;
+        const PORT_SPAN: u32 = 22_000;
+        let directory = scratch
+            .parent()
+            .ok_or_else(|| failure("scratch parent"))?
+            .join(DAEMON_PORT_RESERVATIONS);
+        std::fs::create_dir_all(&directory)?;
+        let process = std::process::id().to_string();
+        let random = generate_request_id()?.into_bytes();
+        let start =
+            u32::from_le_bytes([random[12], random[13], random[14], random[15]]) % PORT_SPAN;
+        for offset in 0..PORT_SPAN {
+            let port = u16::try_from(BASE_PORT + (start + offset) % PORT_SPAN)?;
+            let reservation = directory.join(format!("port-{port}.pid"));
+            let claim = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&reservation);
+            let mut claim = match claim {
+                Ok(file) => file,
+                Err(_) => {
+                    // Reclaim a dead process's reservation under the one
+                    // lock every reclaimer takes.
+                    let Ok(lock) = OpenOptions::new()
+                        .create(true)
+                        .truncate(false)
+                        .write(true)
+                        .mode(0o600)
+                        .open(directory.join("reclaim.lock"))
+                    else {
+                        continue;
+                    };
+                    if lock.lock().is_err() {
+                        continue;
+                    }
+                    let stale = std::fs::read_to_string(&reservation)
+                        .ok()
+                        .and_then(|text| text.trim().parse::<u32>().ok())
+                        .is_some_and(|pid| !Path::new("/proc").join(pid.to_string()).exists());
+                    if stale {
+                        let _ = std::fs::remove_file(&reservation);
+                    }
+                    match OpenOptions::new()
+                        .create_new(true)
+                        .write(true)
+                        .mode(0o600)
+                        .open(&reservation)
+                    {
+                        Ok(file) => file,
+                        Err(_) => continue,
+                    }
+                }
+            };
+            if claim.write_all(process.as_bytes()).is_err() {
+                let _ = std::fs::remove_file(&reservation);
+                continue;
+            }
+            drop(claim);
+            if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                return Ok(Self { port, reservation });
+            }
+            let _ = std::fs::remove_file(&reservation);
+        }
+        Err(failure("no loopback port could be reserved"))
+    }
+}
+
+/// A replicated node's direct-TLS application listener.
+pub(crate) struct TlsListener {
+    port: ReservedPort,
+}
+
+impl TlsListener {
+    /// Reserves a port and writes the fixture TLS identity and trust root
+    /// into `root`.
+    fn reserve(root: &Path) -> TestResult<Self> {
+        for (name, bytes) in [
+            ("tls.key", TLS_PRIVATE_KEY),
+            ("tls.crt", TLS_CERTIFICATE),
+            ("ca.crt", TLS_TRUST_ROOT),
+        ] {
+            write_protected_file(&root.join(name), bytes)?;
+        }
+        Ok(Self {
+            port: ReservedPort::reserve(root)?,
+        })
+    }
+
+    pub(crate) fn endpoint(&self) -> String {
+        format!("https://127.0.0.1:{}", self.port.port)
+    }
+
+    fn section(&self, root: &Path) -> String {
+        format!(
+            "[server.application_listener]\nmode = \"direct_tls\"\nlisten = \"127.0.0.1:{port}\"\n\
+             public_endpoint = {endpoint:?}\ncertificate_chain = {certificate:?}\n\
+             private_key = {key:?}\n",
+            port = self.port.port,
+            endpoint = self.endpoint(),
+            certificate = root.join("tls.crt"),
+            key = root.join("tls.key"),
+        )
+    }
+
+    fn client(&self, root: &Path) -> TestResult<riffdb_config::TlsClientConfig> {
+        use riffdb_config::{
+            CanonicalHttpsEndpoint, ProtectedFilePath, TlsClientConfig, TlsServerIdentity,
+        };
+        Ok(TlsClientConfig::new(
+            CanonicalHttpsEndpoint::parse(&self.endpoint())?,
+            ProtectedFilePath::new(root.join("ca.crt"))?,
+            TlsServerIdentity::parse("127.0.0.1")?,
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+            std::num::NonZeroU32::MIN,
+            std::num::NonZeroU32::MIN,
+        )?)
+    }
+}
+
+/// A replicated primary's replication authority: the follower credential,
+/// the fence operator, and its follower's first registration.
+pub(crate) struct Replication {
+    pub(crate) token: String,
+    pub(crate) fence: CallMetadata,
+    pub(crate) target: v1::ReplicationFollowerTarget,
+    pub(crate) generation: u64,
+}
+
+/// The second phase of a switchover begun by [`Database::switchover_to`]:
+/// the demoted primary's delta attach to the promoted node.
+pub(crate) struct Switchover {
+    request: v1::DemotePrimaryToFollowerRequest,
+    fence: CallMetadata,
+}
+
+impl Database {
+    /// How a client reaches this database's daemon serving at `address`.
+    pub(crate) fn connector(&self, address: SocketAddr) -> TestResult<Connector> {
+        Ok(match &self.tls {
+            Some(tls) => Connector::Tls(tls.client(&self.root)?),
+            None => Connector::Cleartext(address),
+        })
+    }
+
+    pub(crate) async fn connect(&self, address: SocketAddr) -> TestResult<RiffDbClient> {
+        self.connector(address)?.connect().await
+    }
+
+    /// A primary that serves verified TLS, so a follower can replicate it
+    /// and a switchover can promote that follower.
+    pub(crate) fn replicated(label: &str, profile: Profile, outbox: bool) -> TestResult<Self> {
+        let mut database = Self::configured_with(label, profile, outbox, "")?;
+        database.tls = Some(TlsListener::reserve(&database.root)?);
+        database.write_configuration()?;
+        Ok(database)
+    }
+
+    /// Creates the replication and fence capabilities on this primary,
+    /// serving at `address`, and registers its follower's hold.
+    pub(crate) async fn replication(&self, address: SocketAddr) -> TestResult<Replication> {
+        let admin = self.authenticated()?;
+        let mut client = self.connect(address).await?;
+        let health = rpc(
+            "authenticated health",
+            client.health(
+                v1::HealthRequest {
+                    request_id: Some(request_id()?),
+                },
+                &admin,
+            ),
+        )
+        .await?;
+        let Some(v1::health_response::Result::Authenticated(health)) = health.result else {
+            return Err(failure("the primary's health was not authenticated"));
+        };
+        let lineage = health
+            .database_lineage
+            .ok_or_else(|| failure("the primary reported no lineage"))?;
+        let target = v1::ReplicationFollowerTarget {
+            database_id: lineage.database_id,
+            history_incarnation: health.history_incarnation,
+            leadership_epoch: lineage.leadership_epoch,
+            hold_id: vec![FOLLOWER_HOLD; 16],
+        };
+        let token = create_capability(
+            &mut client,
+            &admin,
+            "journal-test-follower",
+            v1::capability_permission::Permission::ReplicateChangelog(v1::Unit {}),
+        )
+        .await?;
+        let fence = create_capability(
+            &mut client,
+            &admin,
+            "journal-test-fence-operator",
+            v1::capability_permission::Permission::FenceReplicationPrimary(v1::Unit {}),
+        )
+        .await?;
+        let generation = register_follower(&mut client, &admin, target.clone()).await?;
+        write_protected_file(&self.root.join("replication.token"), token.as_bytes())?;
+        Ok(Replication {
+            token,
+            fence: CallMetadata::authenticated(BearerCredential::new(&fence)?),
+            target,
+            generation,
+        })
+    }
+
+    /// A follower of `primary`, in a fresh directory with the same keys,
+    /// extent profile, outbox and further configuration, replicating it
+    /// under its registered hold. Its spawns run in follower mode until a
+    /// switchover promotes it.
+    pub(crate) fn follower_of(primary: &Self, replication: &Replication) -> TestResult<Self> {
+        let source_tls = primary
+            .tls
+            .as_ref()
+            .ok_or_else(|| failure("a follower needs a TLS primary"))?;
+        let mut follower = Self::configured_with(
+            "journal-follower",
+            primary.profile,
+            primary.outbox,
+            &primary.extra,
+        )?;
+        let tls = TlsListener::reserve(&follower.root)?;
+        write_protected_file(
+            &follower.root.join("replication.token"),
+            replication.token.as_bytes(),
+        )?;
+        let database_id = riffdb_types::DatabaseId::from_bytes(
+            replication
+                .target
+                .database_id
+                .as_slice()
+                .try_into()
+                .map_err(|_| failure("database identity length"))?,
+        )
+        .map_err(|_| failure("database identity"))?;
+        follower.source = Some(format!(
+            "[server.replication_source]\nendpoint = {endpoint:?}\ntrust_root = {trust:?}\n\
+             server_name = \"127.0.0.1\"\ncredential_file = {credential:?}\n\
+             database = \"default\"\ndatabase_id = \"{database_id}\"\n\
+             history_incarnation = {incarnation}\nleadership_epoch = {epoch}\n\
+             hold_id = \"{hold}\"\n",
+            endpoint = source_tls.endpoint(),
+            trust = follower.root.join("ca.crt"),
+            credential = follower.root.join("replication.token"),
+            incarnation = replication.target.history_incarnation,
+            epoch = replication.target.leadership_epoch,
+            hold = format!("{FOLLOWER_HOLD:02x}").repeat(16),
+        ));
+        follower.tls = Some(tls);
+        follower.token = primary.token.clone();
+        follower.active_contract = primary.active_contract.clone();
+        follower.next_command = primary.next_command;
+        follower.next_allocation = primary.next_allocation;
+        follower.write_configuration()?;
+        Ok(follower)
+    }
+
+    /// Phase 1 of a lossless switchover from this primary, serving at
+    /// `address`, to `follower`, serving at `follower_address`: once the
+    /// follower has caught up, demote this primary to a fenced standby,
+    /// promote the follower, and register this node's re-attach hold on it.
+    /// The promoted node keeps its process, environment and configuration;
+    /// its later spawns run as a primary. The demoted primary attaches by
+    /// delta through [`Switchover::attach`].
+    pub(crate) async fn switchover_to(
+        &self,
+        address: SocketAddr,
+        follower: &mut Self,
+        follower_address: SocketAddr,
+        replication: &Replication,
+    ) -> TestResult<Switchover> {
+        let admin = self.authenticated()?;
+        self.caught_up(address, follower, follower_address).await?;
+        let fence_operation_id = request_id()?;
+        let prepare = v1::DemotePrimaryToFollowerRequest {
+            request_id: request_id()?,
+            fence_operation_id: fence_operation_id.clone(),
+            target: Some(replication.target.clone()),
+            registration_generation: replication.generation,
+            ..Default::default()
+        };
+        let mut primary = self.connect(address).await?;
+        let handoff = rpc(
+            "switchover preparation",
+            primary.demote_primary_to_follower(prepare.clone(), &replication.fence),
+        )
+        .await?;
+        match handoff.result {
+            Some(v1::demote_primary_to_follower_response::Result::Receipt(handoff))
+                if !handoff.attached_as_follower => {}
+            other => {
+                return Err(failure(format!(
+                    "the primary was not demoted to a standby: {other:?}"
+                )));
+            }
+        }
+        let mut promoted = follower.connect(follower_address).await?;
+        let receipt = rpc(
+            "lossless promotion",
+            promoted.promote_follower(
+                v1::PromoteFollowerRequest {
+                    request_id: request_id()?,
+                    operation_id: request_id()?,
+                    fence_operation_id,
+                    target: Some(replication.target.clone()),
+                    registration_generation: replication.generation,
+                    lossless_switchover: true,
+                },
+                &admin,
+            ),
+        )
+        .await?
+        .receipt
+        .ok_or_else(|| failure("the promotion returned no receipt"))?;
+        register_follower(
+            &mut promoted,
+            &admin,
+            v1::ReplicationFollowerTarget {
+                leadership_epoch: receipt.leadership_epoch,
+                hold_id: vec![REATTACH_HOLD; 16],
+                ..replication.target.clone()
+            },
+        )
+        .await?;
+        follower.source = None;
+        follower.write_configuration()?;
+        follower.next_command = follower.next_command.max(self.next_command);
+        follower.next_allocation = follower.next_allocation.max(self.next_allocation);
+        let tls = follower
+            .tls
+            .as_ref()
+            .ok_or_else(|| failure("a promoted follower serves TLS"))?;
+        Ok(Switchover {
+            request: v1::DemotePrimaryToFollowerRequest {
+                request_id: request_id()?,
+                new_source_endpoint: tls.endpoint(),
+                new_source_server_name: "127.0.0.1".into(),
+                new_follower_hold_id: vec![REATTACH_HOLD; 16],
+                new_leadership_epoch: receipt.leadership_epoch,
+                handoff_promotion_receipt: receipt.handoff_promotion_receipt,
+                new_source_trust_root_path: self.root.join("ca.crt").display().to_string(),
+                new_source_credential_path: self
+                    .root
+                    .join("replication.token")
+                    .display()
+                    .to_string(),
+                ..prepare
+            },
+            fence: replication.fence.clone(),
+        })
+    }
+
+    /// Waits until `follower` has applied every commit this primary reports.
+    pub(crate) async fn caught_up(
+        &self,
+        address: SocketAddr,
+        follower: &Self,
+        follower_address: SocketAddr,
+    ) -> TestResult<()> {
+        let target = self.stats(address).await?.last_commit_sequence;
+        let deadline = Instant::now() + CATCH_UP_TIMEOUT;
+        loop {
+            if follower
+                .stats(follower_address)
+                .await
+                .is_ok_and(|stats| stats.last_commit_sequence >= target)
+            {
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                return Err(failure(format!(
+                    "the follower never applied the primary's commits through {target:?}"
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+impl Switchover {
+    /// Sends phase 2 to the demoted `primary`, serving at `address`: it
+    /// re-attaches to the promoted node by delta, from its handoff point.
+    pub(crate) async fn attach(self, primary: &Database, address: SocketAddr) -> TestResult<()> {
+        let mut client = primary.connect(address).await?;
+        let attached = rpc(
+            "demoted primary attachment",
+            client.demote_primary_to_follower(self.request, &self.fence),
+        )
+        .await?;
+        match attached.result {
+            Some(v1::demote_primary_to_follower_response::Result::Receipt(attached))
+                if attached.attached_as_follower =>
+            {
+                Ok(())
+            }
+            other => Err(failure(format!(
+                "the demoted primary did not attach: {other:?}"
+            ))),
+        }
+    }
+}
+
+/// Creates a capability holding exactly `permission` and returns its token.
+async fn create_capability(
+    client: &mut RiffDbClient,
+    admin: &CallMetadata,
+    principal: &str,
+    permission: v1::capability_permission::Permission,
+) -> TestResult<String> {
+    let response = rpc(
+        "capability creation",
+        client.create_capability(
+            v1::CreateCapabilityRequest {
+                request_id: request_id()?,
+                mode: v1::CapabilityCreateMode::Normal as i32,
+                capability_id: request_id()?,
+                principal_id: principal.to_owned(),
+                actor_kind: v1::ActorKind::Service as i32,
+                requested_lifetime_seconds: CAPABILITY_LIFETIME_SECONDS,
+                audiences: vec![AUDIENCE.to_owned()],
+                grant: Some(v1::CapabilityGrant {
+                    tenant_scope: Some(v1::TenantScope {
+                        scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),
+                    }),
+                    partition_scope: Some(v1::PartitionScope {
+                        scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
+                    }),
+                    permissions: vec![v1::CapabilityPermission {
+                        permission: Some(permission),
+                    }],
+                    max_scan_rows: 100,
+                    ..Default::default()
+                }),
+            },
+            admin,
+        ),
+    )
+    .await?;
+    let Some(v1::create_capability_response::Result::Normal(normal)) = response.result else {
+        return Err(failure("capability creation was not a normal creation"));
+    };
+    match normal.result {
+        Some(v1::normal_create_capability_result::Result::Created(created)) => Ok(created.token),
+        other => Err(failure(format!("no fresh capability: {other:?}"))),
+    }
+}
+
+/// Registers a follower hold for `target` and returns its generation.
+async fn register_follower(
+    client: &mut RiffDbClient,
+    admin: &CallMetadata,
+    target: v1::ReplicationFollowerTarget,
+) -> TestResult<u64> {
+    let response = rpc(
+        "follower registration",
+        client.register_follower(
+            v1::RegisterFollowerRequest {
+                request_id: request_id()?,
+                target: Some(target),
+                hold_budget_sequences: HOLD_BUDGET_SEQUENCES,
+                expires_at_application_sequence: None,
+            },
+            admin,
+        ),
+    )
+    .await?;
+    match response.result {
+        Some(v1::register_follower_response::Result::Receipt(registered)) => {
+            Ok(registered.registration_generation)
+        }
+        other => Err(failure(format!("no follower registration: {other:?}"))),
     }
 }

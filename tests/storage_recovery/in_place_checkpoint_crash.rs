@@ -17,9 +17,8 @@ mod support;
 use riffdb_proto::v1;
 use support::*;
 
-/// Ordered commands written before each round's allocations: past the
-/// 256-transition source bound, so the outbox admission that follows
-/// checkpoints the suffix in place.
+/// Ordered commands of one round: past the 256-transition source bound, so
+/// a delta-switchover attach after one round finds an oversized suffix.
 const ORDERED_PER_ROUND: u64 = 320;
 /// Allocations per round; each emits one event the outbox delivers.
 const ALLOCATIONS_PER_ROUND: u64 = 64;
@@ -30,17 +29,19 @@ const MAX_ROUNDS: usize = 200;
 /// `test-fixtures` build lowers the trigger to reach a scheduled cut within
 /// a few rounds. The trigger is the only thing it changes.
 const LOWERED_SCHEDULED_TRANSITIONS: u64 = 512;
-/// The scheduled trigger of the fullness test: above one round's suffix, so
-/// the outbox's on-demand cuts keep their place, and below the extra ordered
-/// writes of every fourth round, so those start a scheduled cut.
+/// The scheduled trigger of the fullness test: above the promoted primary's
+/// suffix when its demoted primary attaches, so the attach's on-demand cut
+/// keeps its place, and below the extra ordered writes of every fourth
+/// round, so those start a scheduled cut.
 const FULLNESS_SCHEDULED_TRANSITIONS: u64 = 600;
 
 // req: STO-032, REC-001, REC-002
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn in_place_checkpoint_crash_recovers_every_acknowledged_command() -> TestResult<()> {
     // A scheduled cut is started by ordered writes alone, at a lowered
-    // trigger; an on-demand one by an outbox admission that finds an
-    // oversized suffix.
+    // trigger; an on-demand one by a follower's delta-switchover attach to
+    // a primary promoted under load that finds an oversized suffix (ADR-0417
+    // Amendment 2).
     for trigger in ["scheduled", "on_demand"] {
         for point in [
             "abort_before_commit",
@@ -57,21 +58,73 @@ async fn in_place_checkpoint_crash_recovers_every_acknowledged_command() -> Test
     Ok(())
 }
 
-/// Kills the first in-place checkpoint with `trigger` at `point`. An
-/// on-demand checkpoint is started by an outbox admission that finds an
-/// oversized suffix; a scheduled one by ordered writes alone reaching the
-/// lowered transition trigger.
-async fn crash_at(point: &str, trigger: &str) -> TestResult<()> {
-    let mut database = Database::with_outbox("in-place-crash", Profile::Standard)?;
-    let armed = format!("{point}:{trigger}");
-    let mut daemon = if trigger == "scheduled" {
-        database.spawn_killing_scheduled_anchor(&armed, LOWERED_SCHEDULED_TRANSITIONS)?
-    } else {
-        database.spawn_killing_in_place_anchor(&armed)?
-    };
+/// A primary serving at its address, with the commands it acknowledged and
+/// the demoted primary of its switchover, if it was promoted by one.
+type Loaded = (
+    Database,
+    Daemon,
+    std::net::SocketAddr,
+    Vec<Acknowledged>,
+    Option<(Daemon, Database)>,
+);
+
+/// A follower spawned with `armed` and promoted by a lossless switchover,
+/// then loaded past the 256-transition source bound before its demoted
+/// primary attaches by delta: that attach's first acknowledgement finds the
+/// oversized suffix and starts the promoted node's first on-demand in-place
+/// checkpoint (ADR-0417 Amendment 2), which the kill point aborts.
+async fn switched_over_killing_on_demand(armed: &str) -> TestResult<Loaded> {
+    let mut primary = Database::replicated("in-place-crash-primary", Profile::Standard, false)?;
+    let primary_daemon = primary.spawn(None)?;
+    let primary_address = primary_daemon.address()?;
+    primary.bootstrap_and_deploy(primary_address).await?;
+    let mut acknowledged = primary
+        .write(primary_address, WRITERS as u64, false)
+        .await?;
+    let replication = primary.replication(primary_address).await?;
+    let mut database = Database::follower_of(&primary, &replication)?;
+    // The promoted node delivers its pending events once it reopens as a
+    // primary; in follower mode it runs no outbox.
+    database.outbox = true;
+    let mut daemon = database.spawn_killing_in_place_anchor(armed)?;
     let address = daemon.address()?;
-    database.bootstrap_and_deploy(address).await?;
-    let mut acknowledged = database.write(address, WRITERS as u64, false).await?;
+    let switchover = primary
+        .switchover_to(primary_address, &mut database, address, &replication)
+        .await?;
+    acknowledged.extend(database.write(address, ORDERED_PER_ROUND, false).await?);
+    acknowledged.extend(database.allocate(address, ALLOCATIONS_PER_ROUND).await?);
+    // The kill may land before the attach reports, ending its call.
+    if let Err(error) = switchover.attach(&primary, primary_address).await
+        && !daemon.exited()
+    {
+        return Err(error);
+    }
+    Ok((
+        database,
+        daemon,
+        address,
+        acknowledged,
+        Some((primary_daemon, primary)),
+    ))
+}
+
+/// Kills the first in-place checkpoint with `trigger` at `point`. An
+/// on-demand checkpoint is started by a delta-switchover attach to a
+/// primary promoted under load; a scheduled one by ordered writes alone
+/// reaching the lowered transition trigger.
+async fn crash_at(point: &str, trigger: &str) -> TestResult<()> {
+    let armed = format!("{point}:{trigger}");
+    let (mut database, mut daemon, address, mut acknowledged, demoted) = if trigger == "scheduled" {
+        let mut database = Database::with_outbox("in-place-crash", Profile::Standard)?;
+        let daemon =
+            database.spawn_killing_scheduled_anchor(&armed, LOWERED_SCHEDULED_TRANSITIONS)?;
+        let address = daemon.address()?;
+        database.bootstrap_and_deploy(address).await?;
+        let acknowledged = database.write(address, WRITERS as u64, false).await?;
+        (database, daemon, address, acknowledged, None)
+    } else {
+        switched_over_killing_on_demand(&armed).await?
+    };
     // Commands in flight when the daemon died: their outcome is unknown
     // until a reopen resolves it.
     let mut unresolved = Vec::new();
@@ -116,6 +169,8 @@ async fn crash_at(point: &str, trigger: &str) -> TestResult<()> {
     if database.sealed_extents()? != 0 || database.checkpoint_extent().exists() {
         return Err(failure("the killed checkpoint rotated the journal"));
     }
+    // The demoted primary has lost its source; only the killed node reopens.
+    drop(demoted);
     // Recovery creates no commit, event or outcome: on each reopen the
     // commit tail before any new write is exactly the last durable command
     // (on the first reopen, the last acknowledged or durable in-flight one),
@@ -246,32 +301,48 @@ async fn crash_at(point: &str, trigger: &str) -> TestResult<()> {
 // req: STO-032, REC-001, PERF-008
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn journal_rotates_only_when_the_extent_is_full() -> TestResult<()> {
-    // Compact extents fill in a few thousand frames, so load with on-demand
-    // checkpoints between rotations reaches several of each. The retention
-    // lane runs throughout, so its source checkpoint requests are served
-    // beside the outbox's. The scheduled transition trigger is lowered so
-    // it falls inside a compact extent; the byte and overlay triggers, at
-    // 128 MiB, never can, and start the same in-place checkpoint.
-    let mut database = Database::with_outbox_and_retention(
-        "in-place-fullness",
-        Profile::Compact,
-        RETAINED_SEQUENCES,
-    )?;
+    // Under Standard the one on-demand trigger is a follower's
+    // delta-switchover attach (ADR-0417 Amendment 2). Switch over early and
+    // load the promoted primary past the source bound, so its demoted
+    // primary's attach finds an oversized suffix; then keep loading it with
+    // that follower attached. Compact extents fill in a few thousand frames.
+    // The scheduled transition trigger is lowered so it falls inside a
+    // compact extent; the byte and overlay triggers, at 128 MiB, never can,
+    // and start the same in-place checkpoint.
+    let mut primary = Database::replicated("in-place-fullness-primary", Profile::Compact, false)?;
+    let primary_daemon = primary.spawn(None)?;
+    let primary_address = primary_daemon.address()?;
+    primary.bootstrap_and_deploy(primary_address).await?;
+    let mut acknowledged = primary
+        .write(primary_address, WRITERS as u64, false)
+        .await?;
+    let replication = primary.replication(primary_address).await?;
+    let mut database = Database::follower_of(&primary, &replication)?;
     let daemon = database.spawn_with_scheduled_transitions(FULLNESS_SCHEDULED_TRANSITIONS)?;
     let address = daemon.address()?;
-    database.bootstrap_and_deploy(address).await?;
-    let mut acknowledged = database.write(address, WRITERS as u64, false).await?;
-    // One round is a small fraction of a compact extent: it checkpoints in
-    // place and never rotates.
+    let switchover = primary
+        .switchover_to(primary_address, &mut database, address, &replication)
+        .await?;
+    // The promoted node journals in its configured compact extents from
+    // the promotion on, and again once it restarts as a primary, whose
+    // shutdown reports the writer's checkpoint starts.
+    acknowledged.extend(database.write(address, WRITERS as u64, false).await?);
+    compact_active_extent(&database, "after the promotion")?;
+    daemon.shutdown()?;
+    let daemon = database.spawn_with_scheduled_transitions(FULLNESS_SCHEDULED_TRANSITIONS)?;
+    let address = daemon.address()?;
+    compact_active_extent(&database, "after the promoted node restarted")?;
+    // One round passes the source bound but not the scheduled trigger, and
+    // is a small fraction of a compact extent: the attach that follows
+    // checkpoints it in place and nothing rotates.
     acknowledged.extend(database.write(address, ORDERED_PER_ROUND, false).await?);
-    acknowledged.extend(database.allocate(address, ALLOCATIONS_PER_ROUND).await?);
+    switchover.attach(&primary, primary_address).await?;
     if database.sealed_extents()? != 0 || database.checkpoint_extent().exists() {
         return Err(failure(
             "an on-demand checkpoint rotated an extent that was not full",
         ));
     }
     let mut rounds = 1;
-    // Retention may retire a sealed extent, so count every one ever seen.
     let mut sealed = std::collections::BTreeSet::new();
     while {
         sealed.extend(database.sealed_extent_names()?);
@@ -280,11 +351,8 @@ async fn journal_rotates_only_when_the_extent_is_full() -> TestResult<()> {
         if rounds >= MAX_ROUNDS {
             return Err(failure("two fullness rotations never came"));
         }
-        // With the outbox idle, no drain runs while the ordered writes grow
-        // the suffix past the source bound.
-        database.wait_for_outbox_idle(address).await?;
         // Every fourth round, ordered writes alone pass the lowered
-        // scheduled trigger before the round's own writes and allocations.
+        // scheduled trigger before the round's own writes.
         if rounds % 4 == 0 {
             acknowledged.extend(
                 database
@@ -293,7 +361,6 @@ async fn journal_rotates_only_when_the_extent_is_full() -> TestResult<()> {
             );
         }
         acknowledged.extend(database.write(address, ORDERED_PER_ROUND, false).await?);
-        acknowledged.extend(database.allocate(address, ALLOCATIONS_PER_ROUND).await?);
         rounds += 1;
     }
     // Every frame landed whole: each sealed extent is its whole frames and
@@ -310,11 +377,12 @@ async fn journal_rotates_only_when_the_extent_is_full() -> TestResult<()> {
     let rotations = census.get("rotations_fullness")?;
     let in_place = census.get("in_place_on_demand")?;
     let scheduled = census.get("in_place_scheduled")?;
-    // Every rotation was by fullness, and several in-place checkpoints ran
-    // within each extent before it filled.
+    // Every rotation was by fullness, and the attach's checkpoint request was
+    // served in place: at least one on-demand cut (ADR-0417 Amendment 2
+    // item 4).
     if rotations < 2
         || census.get("rotations_reanchor")? != 0
-        || in_place < 2 * rotations
+        || in_place == 0
         || census.get("rotation_waits")? != 0
     {
         return Err(failure(format!(
@@ -336,6 +404,8 @@ async fn journal_rotates_only_when_the_extent_is_full() -> TestResult<()> {
              in-place cuts and {rotations} rotations: {census:?}"
         )));
     }
+    // The promoted node reopens as a primary and recovers the same commands.
+    drop(primary_daemon);
     let daemon = database.spawn(None)?;
     let address = daemon.address()?;
     database.verify_recovered(address, &recent).await?;
@@ -468,6 +538,18 @@ async fn a_refused_seal_refuses_the_next_rotations_typed_and_never_fences() -> T
     }
     database.verify_recovered(address, &acknowledged).await?;
     daemon.shutdown()?;
+    Ok(())
+}
+
+/// Fails unless the active journal extent is a compact extent file.
+fn compact_active_extent(database: &Database, moment: &str) -> TestResult<()> {
+    let length = file_length(&database.active_extent())?;
+    if length != Some(COMPACT_EXTENT_FILE_BYTES) {
+        return Err(failure(format!(
+            "{moment}, the active extent is {length:?} bytes, not a compact extent file of \
+             {COMPACT_EXTENT_FILE_BYTES}"
+        )));
+    }
     Ok(())
 }
 
