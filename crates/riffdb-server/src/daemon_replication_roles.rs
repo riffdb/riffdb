@@ -30,8 +30,17 @@ pub(crate) fn prepare(
     source: Option<&FollowerSourceConfig>,
     inputs: StartupValidationInputs,
     profile: RedbCommitProfile,
+    extent_profile: riffdb_storage_redb::JournalExtentProfile,
 ) -> Result<PreparedMaintenanceStartup, DaemonError> {
-    match prepare_role(path, alias, backup_root, source, inputs, profile)? {
+    match prepare_role(
+        path,
+        alias,
+        backup_root,
+        source,
+        inputs,
+        profile,
+        extent_profile,
+    )? {
         PreparedReplicationRole::Ready(prepared) => Ok(*prepared),
         PreparedReplicationRole::Retry(_) => Err(DaemonError::MaintenanceDriver),
     }
@@ -44,6 +53,7 @@ pub(super) fn prepare_role(
     source: Option<&FollowerSourceConfig>,
     inputs: StartupValidationInputs,
     profile: RedbCommitProfile,
+    extent_profile: riffdb_storage_redb::JournalExtentProfile,
 ) -> Result<PreparedReplicationRole, DaemonError> {
     // The read-only format gate runs first on the configured store, before
     // the maintenance owner creates its backup-root layout or lock, so a
@@ -55,6 +65,9 @@ pub(super) fn prepare_role(
         .map_err(|source| {
             DaemonError::maintenance_startup(source, MaintenanceStartupOrigin::BackupRootDirectory)
         })?;
+    // A store this owner opens as a promoted source, at start-up or by a
+    // later live promotion, keeps the configured journal extent profile.
+    owner.set_journal_extent_profile(extent_profile);
     // The format is decided first, under the exclusive owner, on every role
     // path: a follower refuses another release's store with the same
     // RDB-FORMAT-0101 line and event as a primary (AFC-002, ADR-0401).

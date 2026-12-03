@@ -535,6 +535,7 @@ pub(crate) fn build_provisioned_database_graph(
         None,
         prepared.startup_inputs.clone(),
         config.redb_commit_profile(),
+        database.limits().extent_profile(),
     )
     .map_err(|err| err.with_database_backup_root(database.alias().clone()))?;
 

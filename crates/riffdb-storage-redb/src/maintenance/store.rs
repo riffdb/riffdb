@@ -347,6 +347,9 @@ pub struct RedbMaintenanceStorage {
     test_controller: Option<RedbMaintenanceTestController>,
     retained_publication: super::retained_publication::RetainedPublicationSlot,
     receipt_reader: MaintenanceReceiptReader,
+    /// The journal extent profile the configured database runs with; every
+    /// source this owner opens for a promotion uses it.
+    journal_extent_profile: crate::journal::JournalExtentProfile,
 }
 
 impl std::fmt::Debug for RedbMaintenanceStorage {
@@ -554,6 +557,7 @@ impl RedbMaintenanceStorage {
             test_controller,
             retained_publication: super::retained_publication::RetainedPublicationSlot::default(),
             receipt_reader,
+            journal_extent_profile: crate::journal::JournalExtentProfile::Standard,
         };
         storage.verify_path_custody()?;
         Ok(storage)
@@ -628,6 +632,20 @@ impl RedbMaintenanceStorage {
     #[must_use]
     pub fn configured_database_file(&self) -> &Path {
         &self.database_file
+    }
+
+    /// Selects the journal extent profile the configured database runs
+    /// with, so a store this owner opens for a promotion keeps the profile
+    /// an ordinary open of the same configuration selects. The default is
+    /// [`crate::journal::JournalExtentProfile::Standard`].
+    pub fn set_journal_extent_profile(&mut self, profile: crate::journal::JournalExtentProfile) {
+        self.journal_extent_profile = profile;
+    }
+
+    /// The journal extent profile this owner opens promoted sources with.
+    #[must_use]
+    pub const fn journal_extent_profile(&self) -> crate::journal::JournalExtentProfile {
+        self.journal_extent_profile
     }
 
     /// Returns whether an offline failpoint test controller is bound to this storage owner.

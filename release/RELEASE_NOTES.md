@@ -182,6 +182,10 @@ are not part of the `v0.2.5` artifacts.
   durable format to writer 5, minimum reader 5, so a store written by a
   writer-4 build is refused with `RDB-FORMAT-0101 unsupported_format`; create
   a new database. No API, CLI, MCP, SDK or configuration surface changes.
+  Fixed: a promoted follower, live or at a later start, opened its journal
+  with the `standard` extent profile whatever `extent_profile` it was
+  configured with; it now uses its configured profile, as an offline
+  maintenance reopen of a primary now does too.
 - **Checkpoints advance the journal in place, and it rotates only when full
   (`ADR-0417`, `ADR-0317` Amendments 1 and 2 as amended, `WP-1010`).** Every
   checkpoint used to move the journal to a fresh extent, and a `standard`

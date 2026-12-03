@@ -145,6 +145,7 @@ impl RedbMaintenanceStorage {
             &self.database_file,
             &file,
             profile,
+            self.journal_extent_profile,
             publication,
         )?;
         let store = crate::startup::validate_reconciled_promotion(store, inputs, cancellation)?;

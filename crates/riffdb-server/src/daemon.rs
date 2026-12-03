@@ -886,6 +886,7 @@ async fn run_server(
         None,
         startup_inputs.clone(),
         config.redb_commit_profile(),
+        config.limits().extent_profile(),
     )
     .map_err(|err| err.with_database_backup_root(default_database_alias.clone()))?;
     let migration_startup = match incomplete_contract_migration(&reconciliation)? {
@@ -1657,6 +1658,7 @@ async fn run_multi_database_server(
             database.follower(),
             startup_inputs.clone(),
             config.redb_commit_profile(),
+            database.limits().extent_profile(),
         ) {
             Ok(replication_roles::PreparedReplicationRole::Ready(value)) => *value,
             Ok(replication_roles::PreparedReplicationRole::Retry(value)) => {

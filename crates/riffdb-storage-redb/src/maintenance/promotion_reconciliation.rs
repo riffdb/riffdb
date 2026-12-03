@@ -647,6 +647,7 @@ impl RedbMaintenanceStorage {
             &self.database_file,
             &file,
             profile,
+            self.journal_extent_profile,
             publication,
         )?;
         self.verify_promotion_files(&file, &marker)?;
@@ -927,6 +928,7 @@ impl RedbMaintenanceStorage {
             &file,
             binding,
             profile,
+            self.journal_extent_profile,
             publication,
         )?;
         edge("source-open-begun");

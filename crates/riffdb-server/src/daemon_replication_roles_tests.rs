@@ -41,6 +41,7 @@ fn daemon_recovers_committed_promotion_without_reading_old_peer_credentials() {
                 follower_configured.then_some(&source),
                 inputs(),
                 profile,
+                riffdb_storage_redb::JournalExtentProfile::Standard,
             )
             .unwrap();
             let mut startup = prepared
@@ -85,7 +86,8 @@ fn daemon_does_not_resume_old_applier_over_an_unfinished_promotion_attempt() {
             &backups,
             Some(&source),
             inputs(),
-            RedbCommitProfile::Standard
+            RedbCommitProfile::Standard,
+            riffdb_storage_redb::JournalExtentProfile::Standard,
         )
         .is_err()
     );
@@ -99,6 +101,7 @@ fn daemon_does_not_resume_old_applier_over_an_unfinished_promotion_attempt() {
         Some(&source),
         inputs(),
         RedbCommitProfile::Standard,
+        riffdb_storage_redb::JournalExtentProfile::Standard,
     )
     .unwrap() else {
         panic!("pending cutover must select restricted admission")
@@ -141,7 +144,8 @@ fn daemon_does_not_resume_old_applier_after_a_selected_attempt_fails_or_is_denie
                     &backups,
                     Some(&source),
                     inputs(),
-                    profile
+                    profile,
+                    riffdb_storage_redb::JournalExtentProfile::Standard,
                 )
                 .is_err()
             );
@@ -178,7 +182,8 @@ fn daemon_refuses_foreign_follower_configuration_before_reconciling_cutover() {
             &backups,
             Some(&source),
             inputs(),
-            RedbCommitProfile::Standard
+            RedbCommitProfile::Standard,
+            riffdb_storage_redb::JournalExtentProfile::Standard,
         )
         .is_err()
     );
@@ -215,6 +220,7 @@ fn daemon_refuses_committed_promotion_when_external_attempt_is_missing() {
             Some(&source),
             inputs(),
             RedbCommitProfile::Standard,
+            riffdb_storage_redb::JournalExtentProfile::Standard,
         )
         .is_err()
     );
@@ -247,6 +253,7 @@ fn restart_closes_a_designation_attempt_that_never_selected() {
         Some(&source),
         inputs(),
         RedbCommitProfile::Standard,
+        riffdb_storage_redb::JournalExtentProfile::Standard,
     )
     .expect("a stale designation attempt does not block the follower");
     assert!(prepared.promoted.is_none(), "no promotion happened");
@@ -319,8 +326,16 @@ fn restart_completes_a_designation_at_cutover_pending_exactly_once() {
                 restart == 1,
                 "the restart that completed the promotion persisted its Primary role"
             );
-            let mut prepared = prepare(&path, &alias, &backups, configured, inputs(), profile)
-                .expect("a designation at CutoverPending completes at restart");
+            let mut prepared = prepare(
+                &path,
+                &alias,
+                &backups,
+                configured,
+                inputs(),
+                profile,
+                riffdb_storage_redb::JournalExtentProfile::Standard,
+            )
+            .expect("a designation at CutoverPending completes at restart");
             assert!(
                 crate::replication_role_state::load_verified_role_state(&path, &alias).unwrap()
                     == Some(
@@ -399,6 +414,7 @@ fn restart_refuses_a_partial_designation_attempt() {
                         Some(&source),
                         inputs(),
                         RedbCommitProfile::Standard,
+                        riffdb_storage_redb::JournalExtentProfile::Standard,
                     ),
                     Err(DaemonError::MaintenanceDriver)
                 ),

@@ -58,7 +58,10 @@ use crate::maintenance_lifecycle::{
 use crate::maintenance_recovery_controller::{
     MaintenanceRecoveryBoundary, MaintenanceRecoveryController,
 };
-use crate::startup::{CheckedRedbStartup, open_redb_startup_with_commit_profile};
+use crate::startup::{
+    CheckedRedbStartup, open_redb_startup_with_commit_profile,
+    open_redb_startup_with_extent_profile,
+};
 
 /// Production dependencies needed only while a private staged database is open.
 pub(crate) struct MaintenanceDriverDependencies<'a> {
@@ -1732,11 +1735,12 @@ fn reopen_current_source(
                 dependencies.application_commit_profile,
             )
         }
-        riffdb_storage_redb::PromotionDiscoveryV1::None => open_redb_startup_with_commit_profile(
+        riffdb_storage_redb::PromotionDiscoveryV1::None => open_redb_startup_with_extent_profile(
             storage.ordinary_ref().configured_database_file(),
             dependencies.startup_inputs.clone(),
             &dependencies.database_ids,
             dependencies.application_commit_profile,
+            storage.ordinary_ref().journal_extent_profile(),
         ),
     }
 }
