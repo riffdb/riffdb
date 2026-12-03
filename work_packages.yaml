@@ -44298,8 +44298,8 @@ work_packages:
       GREEN at 0 for 464 events. I-C (d31f9de18) - a probe of the follower parity test with the
       yields file armed never wrote it under Standard, so no boundary path reaches submission;
       every_transition_frame_kind_keeps_the_qualification_epoch covers a claim group, a combined
-      frame, a success group alone and a consumer transition, and ADR-0418 Amendment 3 (proposed,
-      aaa0c1e27) gives OBL-0418-4 a boundary_exempt_reason. I-E (70b3f39b5) -
+      frame, a success group alone and a consumer transition, and ADR-0418 Amendment 3 (accepted 2026-12-03,
+      87195d799) gives OBL-0418-4 a boundary_exempt_reason. I-E (70b3f39b5) -
       a_command_is_never_held_and_a_transition_group_is_held_at_most_the_bound drives the lane's
       group loop over an explicit schedule with a virtual clock; holding every gathered group or
       letting a command keep a hold waiting both turn it RED ('a command waited behind a hold'). The
@@ -44421,9 +44421,9 @@ work_packages:
     - Provisional (c9) - the single resend covers only a reused pooled connection that failed before
       any response byte, as the same delivery attempt; a fresh or partly answered connection's
       failure stays retryable.
-    - Maintainer ruling 2026-12-03 (I-D), recorded in ADR-0418 Amendment 3 (proposed, aaa0c1e27) -
+    - Maintainer ruling 2026-12-03 (I-D), recorded in ADR-0418 Amendment 3 (accepted 2026-12-03, 87195d799) -
       the sustained Check's sink is the in-memory keep-alive webhook test sink, unpaced.
-    - Provisional (c9) - the qualification-epoch clause moves to OBL-0418-4 with a
+    - Accepted with Amendment 3 (c9) - the qualification-epoch clause moves to OBL-0418-4 with a
       boundary_exempt_reason (Amendment 3), since no boundary path submits a prepared
       acknowledgement under Standard.
     - Provisional (c9) - the hold test's tolerance is 60 per thousand above the in-run baseline; the
@@ -44432,6 +44432,7 @@ work_packages:
       stop the daemon once so it checkpoints, then retry) stated in RedbOfflineRetention::status's
       documentation. Status over an unrepaired engine holds a shared whole-file range lock through
       redb's FileBackend; the caller holds either lock until status returns.
+    - Fixtures approved by the maintainer 2026-12-03, including WP-1012's frozen vectors.
     - Provisional (c9) - refusal vectors are encoded past the encoder's shape check through a
       unit-test-only JournalMutationBuffer switch; the decoder's check is unchanged.
     hazards: The barrier-drain error path returns CorruptData without fencing. copy_progress fails
