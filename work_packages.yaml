@@ -44203,9 +44203,13 @@ work_packages:
       refused as before. c48989372 opens offline archive restore and contract migration in the
       configured extent profile. 1ad2177ab - real_riffdbd_serves_typed_history_pruned_replay_and_consumer_after_offline_prune
       was RED as "fencing must permit the durable head" (Some(1) against Some(4)) - offline outbox
-      transitions are journal frames and RedbOfflineRetention::status read only the engine; it now
-      opens the store, which recovers the checkpoint and suffix, under the offline retention
-      witness, and the test is GREEN. d2b2ef3d5 - the journaled transition crash test's
+      transitions are journal frames and RedbOfflineRetention::status read only the engine. Opening
+      the store instead mutated it - offline_retention_status_on_a_stopped_compact_store_writes_nothing
+      was RED on that status as a new sealed extent, the active Compact extent restamped from
+      8,396,800 to 41,951,232 bytes and a rewritten riffdb.redb; status now replays the
+      checkpointing and active extents into copy-on-write views of the engine and sidecar
+      (JournalInspection::View) and both tests are GREEN, the new one over two repeated status
+      reads. d2b2ef3d5 - the journaled transition crash test's
       CorruptData was its own bookkeeping (adoption began at the eventless budget commit when the
       kill preceded the first allocation's response); GREEN in 15 loops of 12 concurrent copies.
       1c366cce9 runs the journaled transitions binary alone under the ci profile (the sustained
@@ -44234,6 +44238,20 @@ work_packages:
       a transition-only sync were 0.03 to 0.15 percent in every outbox run (6 to 24 of about
       23,500 at 1 client and 10 ms). The WP-1010 head delivering at 20 ms ran 2,304 per second at
       32 clients with 12,240 drains (c4).
+      Memo bound - a_dispatch_page_memo_charges_stubbed_segments_their_decoded_bytes was RED with
+      entries charged their row bytes alone (sixteen 100-byte stubs of 1 MiB segments all kept,
+      1,600 bytes charged) and is GREEN charging decoded bytes (three kept within 4 MiB). Follower
+      parity - the yield-counter check read a missing file as zero; under Standard no
+      acknowledgement is submitted, so the file is never written and the check is removed (see
+      decisions). ADR-0418 Amendment 1 (accepted 2026-12-03) - ceiling_waits censuses transition
+      frames backpressured at a journal ceiling; the sustained test asserts it zero.
+      Webhook keep-alive (46c7a61f1) - three connector tests RED on the close-per-request
+      connector and GREEN after; the sustained test's sink took 275,382 connections for 275,382
+      deliveries before and 1 for 305,171 after. Sustained delivery (d09901b39) - with an
+      in-memory sink and unpaced writers the test is still RED in release on this host at
+      5,085 writes per second (lag p99 67.3 s, backlog 67.6 s; drains, ceiling waits, on-demand
+      checkpoints and early rotations 0); the serial worker waits for two group syncs per
+      16-event page (2,160 events per second), which ADR-0418 Amendment 2 (proposed) addresses.
     decisions_taken:
     - The segment memo reuses only identical row bytes, one memo per request or page; a
       cross-request cache was rejected because it changes refusal timing for reclaimed stubs.
@@ -44248,9 +44266,6 @@ work_packages:
       its writer's, whose FIFO publication starts the checkpoint.
     - The source_turn_evidence hook (RIFFDB_TEST_SOURCE_TURNS) is compiled only with
       test-fixtures and writes nothing without the variable.
-    - sustained_delivery_beside_ordered_writes_never_drains paces ordered writes at 80 percent of
-      the sink capacity it first measures on the running host (ADR-0418's "with the sink not
-      slow"); its lag, backlog, drain and rotation bounds are unchanged.
     - The slow consumer acknowledgement re-reads a 65-event window; its remaining cost (one
       decode per event in distinct segments and view materialization) belongs to the separate
       acknowledgement-window fix outside this package.
@@ -44289,9 +44304,21 @@ work_packages:
       commits once per event on its own device and ADR-0418 bounds lag with the sink not slow;
       the database and its journal stay on disk, and the hold test puts its database on the target
       directory's disk because CI's test root is RAM-backed and a sync there costs nothing.
-    - Offline retention status opens the recovered store under the offline retention witness;
-      the reopen paths of archive restore and contract migration carry the configured extent
-      profile.
+    - Offline retention status writes nothing - the engine and derived sidecar open over
+      store_identity_probe's copy-on-write overlay (bounded at 1 GiB and 64 MiB), the checkpointing
+      and active extents replay into it without any journal file change, and a shared read-only
+      open is held so a running daemon still excludes it. The path-only offline tools (retention
+      holds, projection administration, prune, compaction) open in the extent profile the store's
+      active extent records, Standard when none; the reopen paths of archive restore and contract
+      migration carry the configured extent profile.
+    - The page segment memo charges each entry its row bytes plus its decoded segment's canonical
+      encoded bytes, evicts oldest first, and replaces an entry for the same segment (first commit
+      sequence) decoded from other bytes.
+    - The follower parity test does not read the ADR-0416 yield counter - the epoch is consulted
+      only at a prepared acknowledgement's submission, which under Standard an attached follower
+      never makes (ADR-0413 Amendment 2) and a bootstrap attach does not reach; the proof that
+      transition frames keep the epoch is an_independent_write_keeps_the_qualification_epoch for
+      both kinds, which reads the epoch across journaling and in-place materialization.
     - Transition frames share the ordered writer's group sync (decision 1) through a fixed hold,
       PostgreSQL's commit_delay with commit_siblings - a group of transition frames alone waits up
       to 2 ms for a command when a group carrying a command finished its sync within 2 ms; a
@@ -44308,15 +44335,17 @@ work_packages:
     hazards: The barrier-drain error path returns CorruptData without fencing. copy_progress fails
       5 of 6 runs on main, and the native_source_row_commitment counter tests flake under
       parallelism. A checkpoint-publication yield while only the sealer's publication is pending
-      retries at once until the seal publishes. sustained_delivery_beside_ordered_writes_never_drains
-      stays RED at consumer acknowledgement lease expiry until the separate
-      acknowledgement-window fix merges. A process that started as a follower emits no writer
+      retries at once until the seal publishes. A process that started as a follower emits no writer
       checkpoint census even after promotion. The durable_local sink commits once per event on the
       database's device, so on a shared device its syncs contend with the journal's (locally the
       1-client write p50 rose from 1.6 to 2.4 ms with the archive beside the database). Delivery
-      latency rises by up to 2 ms, the transition hold. With outbox transitions journaled and no
-      follower, a Compact node installs checkpoints only at fullness rotations, so an idle node's
-      source reclamation waits for the next extent to fill. read_outbox_status returns CorruptData,
+      latency rises by up to 2 ms, the transition hold. Behaviour change - with outbox transitions journaled and no
+      follower, an idle Compact node checkpoints only at fullness rotations, so its source
+      reclamation waits for the next extent to fill; the retirement test was reshaped to keep
+      extents filling and covers this. Offline retention status refuses LimitExceeded if replaying
+      the suffix writes more than 1 GiB of engine pages into its in-memory view. OPEN - the sustained test stays RED until
+      ADR-0418 Amendment 2 is accepted and built; the event consumer acknowledges about 100
+      events per second serially (9,333 of 9,537 in a 60 s drain), a defect under investigation. read_outbox_status returns CorruptData,
       not AuthoritativeIntentMissing, for an event ordinal its command lacks. perf-surface's
       ordered variant fails StorageUnavailable near 900,000 writes on both this head and WP-1010's
       (separate investigation).
