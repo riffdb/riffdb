@@ -1152,6 +1152,35 @@ fn deposed_at_start(
     }))
 }
 
+/// Whether `database`'s store exists and is an attached follower, read under
+/// the maintenance owner after recovery of committed transactions only.
+fn holds_attached_follower(
+    database: &crate::config::DatabaseConfig,
+) -> Result<bool, MemberSourceError> {
+    let store_path = database.database_path();
+    match std::fs::symlink_metadata(store_path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => {
+            return Err(MemberSourceError::Store(
+                riffdb_storage_api::StorageError::new(
+                    riffdb_storage_api::StorageErrorKind::Unavailable,
+                    None,
+                ),
+            ));
+        }
+    }
+    let mut owner = riffdb_storage_redb::RedbMaintenanceStorage::acquire_for_startup_recovery(
+        store_path,
+        database.backup_root(),
+    )
+    .map_err(MemberSourceError::Store)?;
+    Ok(owner
+        .read_attached_follower_history_state()
+        .map_err(MemberSourceError::Store)?
+        .is_some())
+}
+
 /// Binds the follower source of a node whose control plane the public
 /// configuration names, before any role starts (ADR-0414 decision 4(f) and
 /// Amendments 1 and 2). Such a node configures no source: it streams under
@@ -1187,12 +1216,19 @@ pub(crate) fn bind_member_source(
         // A primary store a `Fork` of another node deposed starts no
         // primary: its follower start probes that designee over the closed
         // store (ADR-0410 Amendment 9 decision 1, Amendment 10 decision 1).
-        let Some(source) = deposed_at_start(settings, database)? else {
+        if let Some(source) = deposed_at_start(settings, database)? {
+            database.set_follower_override(Some(source));
+            config.set_mode_override(ServerMode::Follower);
             return Ok(());
-        };
-        database.set_follower_override(Some(source));
-        config.set_mode_override(ServerMode::Follower);
-        return Ok(());
+        }
+        // The store a deposed primary was converted or rebuilt into is an
+        // attached follower: restarted, it starts as the member it became,
+        // its source bound below as any member's, never as the primary its
+        // configuration names (Amendment 9 decisions 3, 4 and 6). Any other
+        // store starts as its configuration says.
+        if !holds_attached_follower(database)? {
+            return Ok(());
+        }
     }
     // A join file that could not be read for this node is the reason no
     // source can be named; its refusal carries the remedy.
