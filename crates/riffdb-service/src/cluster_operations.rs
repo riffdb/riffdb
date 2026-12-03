@@ -127,6 +127,18 @@ pub enum ClusterRefusal {
     /// `cluster init` on a node that already holds a control store, seeds or
     /// joins a cluster, or was initialised since it started.
     AlreadyInitialised,
+    /// `cluster promote`: this term already holds a designation of another
+    /// node (ADR-0387 Amendment 3 item 2).
+    Designated,
+    /// `cluster promote`: frontier reports from a majority of every voter
+    /// configuration could not be collected.
+    NoMajority,
+    /// `cluster promote`: another reporter's frontier ranks above the
+    /// target's.
+    TargetNotFrontier,
+    /// `cluster promote`: the promotion can lose a write acknowledged under
+    /// local acknowledgement, and the request does not accept it.
+    LossNotAccepted,
 }
 
 /// One explicit membership or policy change.
@@ -156,6 +168,15 @@ pub enum ClusterChange {
     /// `cluster init`: a one-voter cluster of the answering node under a new
     /// cluster id, with this policy, which must fit one voter.
     Initialize(ClusterPolicy),
+    /// `cluster promote --target [--accept-loss]` (ADR-0387 decision 12 and
+    /// Amendment 3): designates the target, which must rank highest.
+    Promote {
+        /// The voter to designate.
+        target: NonZeroU64,
+        /// Accepts the loss of writes acknowledged under local
+        /// acknowledgement; recorded only when such a loss is possible.
+        accept_loss: bool,
+    },
 }
 
 /// A checked `ChangeCluster` request.

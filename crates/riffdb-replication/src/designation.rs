@@ -160,10 +160,34 @@ pub fn automatic_fork_permitted(
     chain: &[ControlDesignationLinkV1],
     head: &ControlFrontierPosition,
 ) -> bool {
+    fork_discards_only(chain, head, automatic_failover)
+}
+
+/// Whether a `Fork` to a designee at `head` discards only epochs designated
+/// under quorum acknowledgement, by annex 4.8's walk with the mode alone
+/// (ADR-0387 Amendment 3 item 3): when it does not, an operator promotion
+/// can lose a write acknowledged under local acknowledgement.
+#[must_use]
+pub fn fork_discards_only_quorum_epochs(
+    chain: &[ControlDesignationLinkV1],
+    head: &ControlFrontierPosition,
+) -> bool {
+    fork_discards_only(chain, head, |policy| {
+        policy.mode == ControlAcknowledgementModeV1::Quorum
+    })
+}
+
+/// Annex 4.8's walk: whether every epoch a `Fork` at `head` can discard was
+/// designated under a policy `admits`.
+fn fork_discards_only(
+    chain: &[ControlDesignationLinkV1],
+    head: &ControlFrontierPosition,
+    admits: impl Fn(&ControlReplicationPolicyV1) -> bool,
+) -> bool {
     let Some(latest) = chain.last() else {
         return true;
     };
-    if !automatic_failover(&latest.policy) {
+    if !admits(&latest.policy) {
         return false;
     }
     let epoch = head.leadership_epoch;
@@ -181,7 +205,7 @@ pub fn automatic_fork_permitted(
     if !chain
         .iter()
         .filter(|link| (epoch..=anchor_epoch).contains(&link.epoch.get()))
-        .all(|link| automatic_failover(&link.policy))
+        .all(|link| admits(&link.policy))
     {
         return false;
     }
@@ -203,13 +227,13 @@ pub fn automatic_fork_permitted(
                 // the head are discarded too.
                 return match head.transaction_sequence.cmp(&anchor.transaction_sequence) {
                     Ordering::Less => link_of(chain, anchor.leadership_epoch)
-                        .is_some_and(|link| automatic_failover(&link.policy)),
+                        .is_some_and(|link| admits(&link.policy)),
                     Ordering::Equal => head.history_hash == anchor.history_hash,
                     Ordering::Greater => true,
                 };
             }
             Ordering::Less => match link_of(chain, anchor.leadership_epoch) {
-                Some(previous) if automatic_failover(&previous.policy) => current = previous,
+                Some(previous) if admits(&previous.policy) => current = previous,
                 _ => return false,
             },
         }

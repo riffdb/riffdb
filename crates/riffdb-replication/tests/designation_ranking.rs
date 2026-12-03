@@ -8,8 +8,8 @@ use riffdb_replication::rpc::{
     ControlFrontierPosition, ControlFrontierReport, ControlPreparedCutoverRank,
 };
 use riffdb_replication::{
-    ControlRankingRefusal, ControlReportLineage, automatic_fork_permitted, rank_reports,
-    report_lineage,
+    ControlRankingRefusal, ControlReportLineage, automatic_fork_permitted,
+    fork_discards_only_quorum_epochs, rank_reports, report_lineage,
 };
 use riffdb_storage_api::control_store::{
     ControlAcknowledgementModeV1, ControlDesignationAnchorV1, ControlDesignationKindV1,
@@ -436,4 +436,31 @@ fn a_ranking_names_exactly_the_sealed_reports_it_used() {
             .collect::<Vec<_>>(),
         [1]
     );
+}
+
+/// ADR-0387 Amendment 3 item 3: an operator promotion can lose an
+/// acknowledged write only when its `Fork` can discard an epoch designated
+/// under local acknowledgement. The walk is annex 4.8's, by the mode alone:
+/// quorum epochs without automatic failover discard nothing acknowledged.
+// req: CPC-013, REP-005
+#[test]
+fn an_operator_fork_loses_acknowledged_writes_only_across_a_local_epoch() {
+    use ControlDesignationKindV1::{Continue, Fork};
+    let chain = vec![
+        link_by(1, 5, Continue, (4, 10, 0x41)),
+        link_by(3, 7, Fork, (5, 36, 0x36)),
+        link_by(3, 9, Continue, (7, 37, 0x37)),
+    ];
+    let head = at(5, 56, 0x56);
+    let mut manual = chain.clone();
+    for link in &mut manual {
+        link.policy.auto_failover = false;
+    }
+    assert!(fork_discards_only_quorum_epochs(&manual, &head));
+    assert!(!automatic_fork_permitted(&manual, &head), "never automatic");
+    let mut local = manual.clone();
+    local[1].policy = LOCAL;
+    assert!(!fork_discards_only_quorum_epochs(&local, &head));
+    // A head at the latest epoch discards nothing.
+    assert!(fork_discards_only_quorum_epochs(&local, &at(9, 40, 0x40)));
 }

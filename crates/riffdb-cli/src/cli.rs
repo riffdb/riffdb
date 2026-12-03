@@ -1635,6 +1635,24 @@ pub(crate) enum ClusterCommand {
         #[command(subcommand)]
         command: ClusterMemberCommand,
     },
+    /// Designates a voter as primary when no primary is designated in the
+    /// current term (ADR-0387 decision 12). Run it on the control-plane
+    /// leader. The target must be a voter whose frontier ranks highest among
+    /// the reports of a live majority. When an epoch designated under local
+    /// acknowledgement could lose an acknowledged write, it is refused unless
+    /// `--accept-loss` is given, and the designation then records the
+    /// accepted loss. A leader that is not the target hands leadership to the
+    /// target and answers `cluster_not_leader`: run the command again on the
+    /// target.
+    Promote {
+        /// The node id of the voter to designate.
+        #[arg(long, value_name = "NONZERO_U64")]
+        target: std::num::NonZeroU64,
+        /// Accepts the loss of writes acknowledged only under local
+        /// acknowledgement.
+        #[arg(long)]
+        accept_loss: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]

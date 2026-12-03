@@ -27,7 +27,11 @@ use riffdb_storage_api::control_store::{
 use super::Binding;
 use crate::control_plane::ControlDesignationAttempt as Attempt;
 use crate::control_plane::{ControlDesignationRequest, ControlDesignee, ControlPlaneError};
-use crate::designation::{automatic_failover, automatic_fork_permitted, rank_reports};
+use crate::designation::{
+    ControlRankingRefusal, automatic_failover, automatic_fork_permitted,
+    fork_discards_only_quorum_epochs, rank_reports,
+};
+use crate::membership::ControlPromotionRefusal;
 use crate::rpc::{ControlFrontierPosition, ControlFrontierReport};
 
 /// Designation attempts within one term while the new leader's lease is
@@ -122,21 +126,7 @@ impl Binding {
         };
         let chain = state.designation_chain;
         let latest = chain.last().map(|link| link.node_id);
-        let Ok(collected) = self.collect_frontier_reports(self.lease_duration).await else {
-            return Attempt::Failed;
-        };
-        let reports = collected
-            .into_iter()
-            .filter_map(|(id, report)| report.ok().map(|report| (id, report)))
-            .collect();
-        let configurations = metrics
-            .membership_config
-            .membership()
-            .get_joint_config()
-            .iter()
-            .map(|config| config.iter().copied().collect::<BTreeSet<_>>())
-            .collect::<Vec<_>>();
-        let Ok(ranking) = rank_reports(term, &configurations, &reports) else {
+        let Ok(ranking) = self.ranked(term, &metrics).await else {
             return Attempt::Failed;
         };
         // A tied latest designee is chosen and, when it is not this node,
@@ -153,21 +143,67 @@ impl Binding {
         // epoch; designating any other node forks it (ADR-0387 decision 9,
         // ADR-0405 decision 7).
         let continuing = continues(chain.last(), chosen, head.leadership_epoch);
-        if !continuing && !(automatic_failover(&policy) && automatic_fork_permitted(&chain, &head))
-        {
-            return Attempt::Operator;
-        }
+        let automatic =
+            continuing || (automatic_failover(&policy) && automatic_fork_permitted(&chain, &head));
+        // A strictly better reporter is reached by decision 6(c)'s transfer
+        // whatever the policy, so a designation left to an operator is left
+        // on the node whose frontier ranks highest (ADR-0387 Amendment 3
+        // item 4).
         if chosen != self.me {
             return match self.transfer_leadership(chosen).await {
                 Ok(()) => Attempt::Transferred,
                 Err(_) => Attempt::Failed,
             };
         }
+        if !automatic {
+            return Attempt::Operator;
+        }
         let kind = if continuing {
             ControlDesignationKindV1::Continue
         } else {
             ControlDesignationKindV1::Fork
         };
+        self.designate_ranked(designee, term, &ranking, head, kind, false)
+            .await
+    }
+
+    /// Collects frontier reports in `term` and ranks them over every voter
+    /// configuration of `metrics` (decision 6b and 6c).
+    async fn ranked(
+        &self,
+        term: u64,
+        metrics: &openraft::RaftMetrics<super::types::ControlConfig>,
+    ) -> Result<crate::designation::ControlRanking, Option<ControlRankingRefusal>> {
+        let collected = self
+            .collect_frontier_reports(self.lease_duration)
+            .await
+            .map_err(|_| None)?;
+        let reports = collected
+            .into_iter()
+            .filter_map(|(id, report)| report.ok().map(|report| (id, report)))
+            .collect();
+        let configurations = metrics
+            .membership_config
+            .membership()
+            .get_joint_config()
+            .iter()
+            .map(|config| config.iter().copied().collect::<BTreeSet<_>>())
+            .collect::<Vec<_>>();
+        rank_reports(term, &configurations, &reports).map_err(Some)
+    }
+
+    /// Drains this node and appends its designation of `kind` at its head in
+    /// `term`, which must equal `head`, the head its ranked report stated,
+    /// then promotes on a `Fork` or steps on a `Continue`.
+    async fn designate_ranked(
+        &self,
+        designee: &dyn ControlDesignee,
+        term: u64,
+        ranking: &crate::designation::ControlRanking,
+        head: ControlFrontierPosition,
+        kind: ControlDesignationKindV1,
+        accepted_loss: bool,
+    ) -> Attempt {
         // The drain applies only frames this node already reported durable:
         // a head other than the reported one fails closed (decision 6a). The
         // designation is appended only after the drain returns (U11).
@@ -192,7 +228,7 @@ impl Binding {
             kind,
             anchor: anchor(&drained),
             reports_digest: digest,
-            accepted_loss: false,
+            accepted_loss,
         };
         // A new leader's writes are refused until a heartbeat round has
         // credited its lease; retry within the term, bounded by L. The
@@ -224,6 +260,99 @@ impl Binding {
             }
         }
         Attempt::Failed
+    }
+
+    /// `cluster promote --target` on this leader (ADR-0387 decision 12 and
+    /// Amendment 3 items 2 to 4): the checks, each refusing with nothing
+    /// written, then this node's designation of the target, or a transfer to
+    /// a target that ranks highest and does not lead.
+    pub(crate) async fn promote_operator(
+        &self,
+        designee: &dyn ControlDesignee,
+        target: ControlNodeIdV1,
+        accept_loss: bool,
+    ) -> Result<(), ControlPromotionRefusal> {
+        let metrics = self
+            .leader_metrics()
+            .map_err(|_| ControlPromotionRefusal::NotLeader)?;
+        let term = metrics.current_term;
+        match self.applied_through_own_term(term).await {
+            Ok(()) => {}
+            Err(ControlPlaneError::ApplyBehind) => {
+                return Err(ControlPromotionRefusal::Unavailable);
+            }
+            Err(_) => return Err(ControlPromotionRefusal::NotLeader),
+        }
+        let designated_in_term =
+            |state: &riffdb_storage_api::control_store::ControlStateMachineV1| {
+                state.designation_log_id.is_some_and(|id| id.term == term)
+            };
+        let state = self.shared.state();
+        if designated_in_term(&state) {
+            return match state.designation {
+                Some(designation) if designation.node_id == target => Ok(()),
+                _ => Err(ControlPromotionRefusal::Designated),
+            };
+        }
+        let chain = state.designation_chain;
+        let latest = chain.last().map(|link| link.node_id);
+        let ranking = self
+            .ranked(term, &metrics)
+            .await
+            .map_err(|refusal| match refusal {
+                Some(ControlRankingRefusal::NoQuorum) | None => ControlPromotionRefusal::NoMajority,
+                Some(ControlRankingRefusal::Corrupt) => ControlPromotionRefusal::Unavailable,
+            })?;
+        if !ranking.top.contains(&target) {
+            return Err(ControlPromotionRefusal::TargetNotFrontier);
+        }
+        let head = ranking
+            .used
+            .get(&target)
+            .map(|report| report.position)
+            .ok_or(ControlPromotionRefusal::TargetNotFrontier)?;
+        // Item 3: loss is possible only when the Fork can discard an epoch
+        // designated under local acknowledgement and the previous primary
+        // did not report the target's frontier.
+        let lossless = fork_discards_only_quorum_epochs(&chain, &head)
+            || latest.is_some_and(|latest| ranking.top.contains(&latest));
+        if !lossless && !accept_loss {
+            return Err(ControlPromotionRefusal::LossNotAccepted);
+        }
+        if target != self.me {
+            return match self.transfer_leadership(target).await {
+                Ok(()) => Err(ControlPromotionRefusal::NotLeader),
+                Err(_) => Err(ControlPromotionRefusal::Unavailable),
+            };
+        }
+        let kind = if continues(chain.last(), target, head.leadership_epoch) {
+            ControlDesignationKindV1::Continue
+        } else {
+            ControlDesignationKindV1::Fork
+        };
+        let attempt = self
+            .designate_ranked(designee, term, &ranking, head, kind, !lossless)
+            .await;
+        self.attempts.send_replace(Some((term, attempt)));
+        match attempt {
+            Attempt::Designated => Ok(()),
+            // The driver may have designated this term first.
+            Attempt::Idle => {
+                let state = self.shared.state();
+                match state.designation {
+                    Some(designation)
+                        if designated_in_term(&state) && designation.node_id == target =>
+                    {
+                        Ok(())
+                    }
+                    _ if designated_in_term(&state) => Err(ControlPromotionRefusal::Designated),
+                    _ => Err(ControlPromotionRefusal::NotLeader),
+                }
+            }
+            Attempt::Operator | Attempt::Transferred | Attempt::Failed => {
+                Err(ControlPromotionRefusal::Unavailable)
+            }
+        }
     }
 
     /// Steps the store to this node's applied `Continue` designation of

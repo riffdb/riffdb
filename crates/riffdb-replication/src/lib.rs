@@ -28,9 +28,10 @@ pub use control_plane::{
 };
 pub use designation::{
     ControlRanking, ControlRankingRefusal, ControlReportLineage, automatic_failover,
-    automatic_fork_permitted, rank_reports, report_lineage,
+    automatic_fork_permitted, fork_discards_only_quorum_epochs, rank_reports, report_lineage,
 };
 pub use membership::{
     ControlMembershipBarrier, ControlMembershipChange, ControlMembershipRefusal,
-    ControlPolicyRefusal, NoMembershipBarrier, acknowledgement_in_range, policy_well_formed,
+    ControlPolicyRefusal, ControlPromotionRefusal, NoMembershipBarrier, acknowledgement_in_range,
+    policy_well_formed,
 };

@@ -265,6 +265,9 @@ pub trait ControlDesignee: Send + Sync + 'static {
 pub struct ControlPlane {
     pub(crate) binding: Arc<Binding>,
     driver: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// The data plane designation drives, once started; an operator
+    /// promotion designates through it too.
+    designee: Mutex<Option<Arc<dyn ControlDesignee>>>,
     /// Serialises operator membership and policy changes on this node.
     pub(crate) changes: tokio::sync::Mutex<()>,
 }
@@ -381,6 +384,7 @@ impl ControlPlane {
                 .await?,
             ),
             driver: Mutex::new(None),
+            designee: Mutex::new(None),
             changes: tokio::sync::Mutex::new(()),
         })
     }
@@ -439,8 +443,18 @@ impl ControlPlane {
     pub fn start_designation(&self, designee: Arc<dyn ControlDesignee>) {
         let mut driver = self.driver.lock().unwrap_or_else(PoisonError::into_inner);
         if driver.is_none() {
+            *self.designee.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some(Arc::clone(&designee));
             *driver = Some(self.binding.spawn_driver(designee));
         }
+    }
+
+    /// The data plane designation drives, once started.
+    pub(crate) fn designee(&self) -> Option<Arc<dyn ControlDesignee>> {
+        self.designee
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Appends `proposed` as the next membership, on the leader only. A new

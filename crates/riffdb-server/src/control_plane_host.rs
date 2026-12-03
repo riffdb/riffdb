@@ -780,7 +780,9 @@ pub(crate) enum DesignationRefusal {
 
 /// ADR-0405 decision 3: the evidence against this node's applied control
 /// state. The latest applied designation must name this node, be a `Fork`
-/// at the evidence's epoch accepting no loss, with the evidence's anchor and
+/// at the evidence's epoch, accepting no loss unless `cluster promote
+/// --accept-loss` appended it (ADR-0387 Amendment 3 item 5: the entry records
+/// it), with the evidence's anchor and
 /// reports digest; `ClusterInit` must name `database_id` and the cluster id
 /// must be the control store's. Current leadership is not required: the
 /// committed entry is the fence.
@@ -801,7 +803,6 @@ pub(crate) fn verify_designation(
             && designation.node_id == evidence.designee()
             && designation.kind == riffdb_storage_api::control_store::ControlDesignationKindV1::Fork
             && designation.epoch == evidence.epoch()
-            && !designation.accepted_loss
             && designation.anchor == evidence.anchor()
             && designation.reports_digest == evidence.reports_digest()
     });

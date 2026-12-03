@@ -23,7 +23,7 @@ use std::time::Duration;
 use crate::storage::SharedRedbOperationalPorts;
 use riffdb_replication::{
     ControlMembershipBarrier, ControlMembershipChange, ControlMembershipRefusal,
-    ControlPolicyRefusal,
+    ControlPolicyRefusal, ControlPromotionRefusal,
 };
 use riffdb_service::{
     ClusterAcknowledgementMode, ClusterAdministrationPort, ClusterAdministrationPortError,
@@ -457,6 +457,21 @@ const fn policy_refusal(refusal: ControlPolicyRefusal) -> Option<ClusterRefusal>
     })
 }
 
+const fn promotion_refusal(refusal: ControlPromotionRefusal) -> Option<ClusterRefusal> {
+    Some(match refusal {
+        ControlPromotionRefusal::NotLeader => ClusterRefusal::NotLeader,
+        ControlPromotionRefusal::NotVoter => ClusterRefusal::NotVoter,
+        ControlPromotionRefusal::InProgress => ClusterRefusal::InProgress,
+        ControlPromotionRefusal::Designated => ClusterRefusal::Designated,
+        ControlPromotionRefusal::NoMajority => ClusterRefusal::NoMajority,
+        ControlPromotionRefusal::TargetNotFrontier => ClusterRefusal::TargetNotFrontier,
+        ControlPromotionRefusal::LossNotAccepted => ClusterRefusal::LossNotAccepted,
+        // A designation may have been appended and its promotion not
+        // confirmed.
+        ControlPromotionRefusal::Unavailable => return None,
+    })
+}
+
 /// Runs one change on `plane` to completion.
 async fn change(
     plane: Arc<riffdb_replication::ControlPlane>,
@@ -478,6 +493,20 @@ async fn change(
                     .map(ClusterResult::Status)
                     .ok_or(ClusterAdministrationPortError::OutcomeUnknown),
                 Err(refusal) => policy_refusal(refusal)
+                    .map(ClusterResult::Refused)
+                    .ok_or(ClusterAdministrationPortError::OutcomeUnknown),
+            };
+        }
+        ClusterChange::Promote {
+            target,
+            accept_loss,
+        } => {
+            let target = unknown(node(target))?;
+            return match plane.promote(target, accept_loss).await {
+                Ok(()) => status_of(&plane)
+                    .map(ClusterResult::Status)
+                    .ok_or(ClusterAdministrationPortError::OutcomeUnknown),
+                Err(refusal) => promotion_refusal(refusal)
                     .map(ClusterResult::Refused)
                     .ok_or(ClusterAdministrationPortError::OutcomeUnknown),
             };

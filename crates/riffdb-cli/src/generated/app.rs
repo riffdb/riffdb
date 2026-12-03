@@ -17989,6 +17989,7 @@ const fn cluster_identity(command: &ClusterCommand) -> CommandIdentity {
         ClusterCommand::Init { .. } => CommandIdentity::ClusterInit,
         ClusterCommand::Status { .. } => CommandIdentity::ClusterStatus,
         ClusterCommand::Policy { .. } => CommandIdentity::ClusterPolicy,
+        ClusterCommand::Promote { .. } => CommandIdentity::ClusterPromote,
         ClusterCommand::Member { command } => match command {
             ClusterMemberCommand::Add { .. } => CommandIdentity::ClusterMemberAdd,
             ClusterMemberCommand::Promote { .. } => CommandIdentity::ClusterMemberPromote,
@@ -18057,6 +18058,13 @@ async fn cluster_command(
             } as i32,
             acknowledgement_count,
             auto_failover,
+        })),
+        ClusterCommand::Promote {
+            target,
+            accept_loss,
+        } => Some(Change::Promote(v1::ClusterPromotion {
+            target: target.get(),
+            accept_loss,
         })),
         ClusterCommand::Member { command } => Some(match command {
             ClusterMemberCommand::Add {

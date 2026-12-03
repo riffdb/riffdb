@@ -442,7 +442,17 @@ async fn an_automatic_fork_never_discards_an_epoch_designated_under_local_acknow
     let term_b = nodes[0].plane().applied().designation_log_id.unwrap().term;
     nodes[0].stop(&net).await;
 
-    let (_, attempt) = first_outcome(&[nodes[1].plane(), nodes[2].plane()], term_b).await;
+    // A leader behind the best reporter first transfers to it (decision
+    // 6(c), ADR-0387 Amendment 3 item 4), which then leaves it to an
+    // operator.
+    let mut after = term_b;
+    let attempt = loop {
+        let (term, attempt) = first_outcome(&[nodes[1].plane(), nodes[2].plane()], after).await;
+        if attempt != riffdb_replication::ControlDesignationAttempt::Transferred {
+            break attempt;
+        }
+        after = term;
+    };
     assert_eq!(
         attempt,
         riffdb_replication::ControlDesignationAttempt::Operator,

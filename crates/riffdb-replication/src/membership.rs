@@ -145,6 +145,50 @@ impl std::fmt::Display for ControlPolicyRefusal {
 
 impl std::error::Error for ControlPolicyRefusal {}
 
+/// Why `cluster promote --target` was refused (ADR-0387 decision 12 and
+/// Amendment 3); nothing was written.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ControlPromotionRefusal {
+    /// This node does not lead the control plane. When the target ranks
+    /// highest and another node led, leadership was handed to the target,
+    /// which now serves the command.
+    NotLeader,
+    /// The target is not a voter.
+    NotVoter,
+    /// A membership change is in flight.
+    InProgress,
+    /// This term already holds a designation of another node.
+    Designated,
+    /// Frontier reports from a majority of every voter configuration could
+    /// not be collected in this term.
+    NoMajority,
+    /// Another reporter's frontier ranks above the target's.
+    TargetNotFrontier,
+    /// The promotion can lose a write acknowledged under local
+    /// acknowledgement and the request does not accept it.
+    LossNotAccepted,
+    /// The control plane stopped or failed, or the designation was not
+    /// confirmed; whether it was appended is unknown.
+    Unavailable,
+}
+
+impl std::fmt::Display for ControlPromotionRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotLeader => "this node does not lead the control plane",
+            Self::NotVoter => "the target is not a voter",
+            Self::InProgress => "a membership change is in progress",
+            Self::Designated => "this term already holds a designation of another node",
+            Self::NoMajority => "frontier reports from a majority could not be collected",
+            Self::TargetNotFrontier => "another reporter's frontier ranks above the target's",
+            Self::LossNotAccepted => "the promotion can lose an acknowledged write",
+            Self::Unavailable => "the control plane is unavailable",
+        })
+    }
+}
+
+impl std::error::Error for ControlPromotionRefusal {}
+
 /// The data plane's side of a membership change, on the primary.
 pub trait ControlMembershipBarrier: Send + Sync {
     /// Annex 4.10: withdraws an open `Proposed` contract cutover and waits,
@@ -346,6 +390,45 @@ impl ControlPlane {
                 ControlPlaneError::NotLeader => ControlPolicyRefusal::NotLeader,
                 _ => ControlPolicyRefusal::Unavailable,
             })
+    }
+
+    /// `cluster promote --target` (ADR-0387 decision 12 and Amendment 3):
+    /// on the leader, designates `target`, which must rank highest among
+    /// the frontier reports of a live majority, recording accepted loss only
+    /// when the `Fork` can discard an epoch designated under local
+    /// acknowledgement that the previous primary's report does not cover.
+    /// A leader other than the target transfers leadership to it and
+    /// answers [`ControlPromotionRefusal::NotLeader`].
+    pub async fn promote(
+        &self,
+        target: ControlNodeIdV1,
+        accept_loss: bool,
+    ) -> Result<(), ControlPromotionRefusal> {
+        let _change = self
+            .changes
+            .try_lock()
+            .map_err(|_| ControlPromotionRefusal::InProgress)?;
+        if !self.is_leader() {
+            return Err(ControlPromotionRefusal::NotLeader);
+        }
+        if !self.binding.membership_committed() {
+            return Err(ControlPromotionRefusal::InProgress);
+        }
+        let view = self
+            .membership()
+            .map_err(|_| ControlPromotionRefusal::Unavailable)?;
+        if view.is_joint() {
+            return Err(ControlPromotionRefusal::InProgress);
+        }
+        if !view.voters().contains(&target) {
+            return Err(ControlPromotionRefusal::NotVoter);
+        }
+        let designee = self
+            .designee()
+            .ok_or(ControlPromotionRefusal::Unavailable)?;
+        self.binding
+            .promote_operator(designee.as_ref(), target, accept_loss)
+            .await
     }
 
     fn binding_membership_record(
