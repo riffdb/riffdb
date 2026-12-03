@@ -165,6 +165,49 @@ still fires on any other checkpoint wait, and
 `sustained_delivery_beside_ordered_writes_never_drains` asserts through a census counter that
 steady-state delivery never reaches the ceilings.
 
+### Amendment 2: 64-event pages and one frame for success and the next claim (proposed)
+
+Measured in WP-1012 (release, local host, 32 unpaced writers): the delivery worker is
+serial and spends 76 percent of its time in claim and success frames, about 2.5 ms each
+waiting for the group sync, two per 16-event page, so it delivers about 2,160 events per
+second against 4,589 committed. The maintainer chose larger pages and one sync per page.
+
+1. **Bounds.** The delivery worker's outbox page (the webhook and durable-local policies'
+   `OutboxPageLimit`), `MAX_OUTBOX_CLAIM_GROUP_ENTRIES` and
+   `MAX_OUTBOX_SUCCESS_GROUP_ENTRIES` are 64. The scan's encoded-byte bound, lease renewal,
+   attempt limits and the no-destination recovery scan are unchanged.
+2. **The combined frame.** After delivering page n the worker scans page n+1 and submits the
+   success group of page n with the claim group of page n+1 as one outbox frame, one atomic
+   journal frame with one allocator assignment and one receipt. Under the writer lease the
+   storage owner evaluates the success group first, then the claim group against the view
+   including those successes, each with today's checks and typed results; the frame carries
+   whatever applies, and a refused claim group leaves a frame of the success group alone
+   (no frame if neither applies). Decision 2's outbox shape becomes exactly one of: 1 to 64
+   `OutboxStatus` puts of any states (every other outbox frame, as today); or a combined
+   frame of 1 to 64 puts each to `Delivered` followed by 1 to 64 puts each to `Delivering`.
+   Keys are distinct and the header count equals the puts. The encoder and decoder refuse
+   anything else, so no frame mixes successes with retries, dead letters or renewals, or
+   exceeds 64 of either state.
+3. **Ordering and crash.** success(n) is durable no later than claim(n+1): they share a frame.
+   Page n+1 is delivered only after that frame returns `Applied` (decision 5 unchanged). A
+   crash before the frame is durable leaves page n `Delivering` and delivered but
+   unacknowledged, which lease expiry re-delivers under a higher attempt, deduplicated by
+   event id (EFF-002, EFF-003): today's window between delivery and success, now held
+   for one page scan longer. Page n+1 was never claimed, so it is not delivered. After the
+   frame, both apply exactly once (decision 6). No new duplicate window exists.
+4. **Format.** The identity stays writer 5 and minimum reader 5, this record's own and
+   unreleased, and the frame version stays 7. The new shapes are a strict superset of the
+   old: every frame a writer-5 build wrote (1 to 16 puts of any states) remains valid, so no
+   store needs refusing. Frozen vectors are added for the 64-put and combined shapes and their refusals; the
+   existing outbox vectors are kept.
+5. **SPEC.** SPEC.md names no outbox page or group bound, so it needs no edit. The acceptance
+   commit marks decision 2's "1 to 16", the Consequences' "grouped up to 16" and the Scale
+   test's "at most 16 outbox rows" as amended to 64 (128 in a combined frame).
+6. **Checks.** Unchanged bounds and load: `sustained_delivery_beside_ordered_writes_never_drains`
+   passes in release with margin on the WP-1012 host. The crash test adds kills before and
+   after the combined frame's group sync. Storage tests prove both shapes, the refusals above,
+   and a refused claim group carrying the success group alone.
+
 ## Options considered
 
 1. **Keep direct commits, with ADR-0417's in-place checkpoints:** the liveness limit moves to
