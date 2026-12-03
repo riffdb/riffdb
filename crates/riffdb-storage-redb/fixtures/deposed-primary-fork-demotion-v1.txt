@@ -1,0 +1,53 @@
+# before
+role: primary
+incarnation: base+0
+epoch: base+0
+anchor: 1
+minimum_resume: 1
+tail: 2
+tail_is_base_tail: false
+rows history: 2
+rows source_holds: 1
+rows audit: 1
+rows commits: 0
+meta: authoritative_state_catalog/v1
+meta: changelog_history_state/v3
+meta: changelog_v2_rotation_receipt/v1
+meta: database_id
+meta: format_version
+meta: history_incarnation/v1
+meta: index_epoch_rows_repaired/v1
+meta: leadership_epoch/v1
+meta: next_administration_sequence
+meta: next_application_sequence
+meta: next_changelog_transaction/v3
+meta: projection_checkpoint_ordinal/v1
+meta: record_registry/v2
+meta: replication_follower_state/v3
+meta: replication_primary_admission/v1
+# after
+role: attached follower
+incarnation: base+1
+epoch: base+3
+anchor: 1
+minimum_resume: 1
+tail: 1
+tail_is_base_tail: false
+rows history: 0
+rows source_holds: 0
+rows audit: 5
+rows commits: 0
+meta: authoritative_state_catalog/v1
+meta: changelog_history_state/v3
+meta: changelog_v2_rotation_receipt/v1
+meta: database_id
+meta: format_version
+meta: history_incarnation/v1
+meta: index_epoch_rows_repaired/v1
+meta: leadership_epoch/v1
+meta: next_administration_sequence
+meta: next_application_sequence
+meta: next_changelog_transaction/v3
+meta: projection_checkpoint_ordinal/v1
+meta: record_registry/v2
+meta: replication_follower_state/v3
