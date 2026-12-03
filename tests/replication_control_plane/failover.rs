@@ -473,6 +473,36 @@ pub(super) fn await_designee(
     }
 }
 
+/// Waits until one of the running nodes `ids` reports its designation;
+/// a failure or exit of any of them fails the test.
+pub(super) fn await_designee_among(voters: &Voters, ids: &[u64], deadline: Instant) -> u64 {
+    loop {
+        assert!(Instant::now() < deadline, "none of {ids:?} was designated");
+        for &id in ids {
+            let Some(process) = voters.nodes[usize::try_from(id - 1).unwrap()].as_ref() else {
+                continue;
+            };
+            match seen(process, Duration::from_millis(100)) {
+                Seen::Line(line) => {
+                    assert!(
+                        !line.starts_with("riffdbd-test-failure-v1")
+                            && !line.ends_with("\tfailed")
+                            && !line.ends_with("\tform-failed"),
+                        "node {id}: {line}"
+                    );
+                    if line.starts_with(&format!("{OBSERVED}\tdesignation\t"))
+                        && line.ends_with("\tDesignated")
+                    {
+                        return id;
+                    }
+                }
+                Seen::Exited => panic!("node {id} exited"),
+                Seen::Quiet => {}
+            }
+        }
+    }
+}
+
 /// One write of `probe` released by node `id` (retried while its outcome
 /// is unknown or the node unavailable): its result.
 pub(super) async fn released_on(
@@ -617,6 +647,36 @@ pub(super) async fn unreleased_on(voters: &Voters, id: u64, probe: u8, deadline:
             "node {id} never admitted probe {probe:02x} after {attempts} attempts; last answer {error:?}"
         );
     }
+}
+
+/// Waits until running member `id`, started with
+/// `RIFFDB_TEST_OBSERVE_APPLIED`, reports a durable applied application
+/// commit head at or above `sequence`.
+pub(super) fn await_member_holds(voters: &Voters, id: u64, sequence: u64, deadline: Instant) {
+    loop {
+        let line = expect_line(
+            voters.node(id),
+            &format!("{OBSERVED}\tmember-applied\t"),
+            deadline,
+        );
+        let head = line
+            .rsplit('\t')
+            .next()
+            .and_then(|head| head.parse::<u64>().ok())
+            .expect("an applied head");
+        if head >= sequence {
+            return;
+        }
+    }
+}
+
+/// The published lineage of primary node `id`'s store, read while it is
+/// stopped.
+pub(super) fn primary_lineage(voters: &Voters, id: u64) -> ChangelogLineageV3 {
+    open_primary(&voters.fixture.database(name(id)))
+        .read_replication_primary_admission()
+        .unwrap()
+        .lineage()
 }
 
 /// The application commit head of node `id`'s store, read while it is
@@ -767,8 +827,14 @@ pub(super) fn assert_registered_at_anchor(
         .map(|record| *record.after().hold().id().as_bytes())
         .collect::<Vec<_>>();
     registered.sort_unstable();
-    let mut expected = [1, 2, 3]
-        .into_iter()
+    let members: &[u64] = if voters.learner {
+        &[1, 2, 3, LEARNER]
+    } else {
+        &[1, 2, 3]
+    };
+    let mut expected = members
+        .iter()
+        .copied()
         .filter(|id| *id != designee)
         .map(hold)
         .collect::<Vec<_>>();
@@ -1124,8 +1190,9 @@ async fn a_fork_with_an_empty_learner_bootstraps_it_and_then_counts_it() {
 /// store, releases nothing: every write it answers is refused, never a fresh
 /// commit, while the designee keeps admitting; it releases once the
 /// surviving voter re-attaches, which it does without operator action, and
-/// that voter loses no quorum-acknowledged commit (CPC-007). Before its
-/// first write the designee
+/// that voter loses no quorum-acknowledged commit (CPC-007). The learner
+/// re-attaches to the new primary too, and holds every released commit in
+/// the designee's incarnation (CPC-007). Before its first write the designee
 /// registers every other member at its anchor under the control plane's
 /// service principal (ADR-0410 decision 4, CPC-012), and restarted it writes
 /// no registration again.
@@ -1134,7 +1201,8 @@ async fn a_fork_with_an_empty_learner_bootstraps_it_and_then_counts_it() {
 async fn two_of_three_voters_designate_a_new_primary_after_the_primary_dies() {
     use riffdb_ticketdesk::*;
     let deadline = Instant::now() + 6 * GROUP_TIMEOUT;
-    let mut voters = Voters::prepare(47).await;
+    let mut voters = Voters::prepare_with_learner(47).await;
+    voters.learner_environment = vec![("RIFFDB_TEST_OBSERVE_APPLIED".into(), "1".into())];
     voters.form(&[], deadline).await;
     let acknowledged = released_on(&voters, 1, 0x72, deadline).await;
     assert!(!acknowledged.replayed);
@@ -1235,27 +1303,36 @@ async fn two_of_three_voters_designate_a_new_primary_after_the_primary_dies() {
     );
     let after_restart = released_on(&voters, designee, 0x74, deadline).await;
     assert!(!after_restart.replayed);
+    // CPC-007: the learner re-attaches to the new primary without operator
+    // action, by crossing the anchor or a rebuild, and is caught up with the
+    // released write before it stops.
+    let released = after_restart.commit_sequence.expect("a released commit");
+    await_member_holds(&voters, LEARNER, released, deadline);
+    voters.stop(LEARNER);
     voters.stop(5 - designee);
     voters.stop(designee);
     let lineage = assert_promoted_once(&voters, designee);
-    // CPC-007: the re-attached voter is in the designee's incarnation and
-    // lost no quorum-acknowledged commit.
-    let history = super::oracle::follower(&voters.fixture.database(name(5 - designee)))
-        .durable_history()
-        .unwrap();
-    assert_eq!(
-        history.lineage().history_incarnation(),
-        lineage.history_incarnation()
-    );
-    assert!(
-        history
-            .tail()
-            .frontier()
-            .application()
-            .map(|head| head.get())
-            >= after_restart.commit_sequence,
-        "the re-attached voter holds every released commit"
-    );
+    // CPC-007: the re-attached voter and learner are in the designee's
+    // incarnation and lost no quorum-acknowledged commit.
+    for member in [5 - designee, LEARNER] {
+        let history = super::oracle::follower(&voters.fixture.database(name(member)))
+            .durable_history()
+            .unwrap();
+        assert_eq!(
+            history.lineage().history_incarnation(),
+            lineage.history_incarnation(),
+            "member {member} re-attached in the designee's incarnation"
+        );
+        assert!(
+            history
+                .tail()
+                .frontier()
+                .application()
+                .map(|head| head.get())
+                >= after_restart.commit_sequence,
+            "member {member} holds every released commit"
+        );
+    }
     // CPC-012: before its first write the designee registered every other
     // member, the deposed primary among them, at its anchor, exactly once
     // across both designations.

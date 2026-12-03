@@ -136,7 +136,13 @@ async fn run(
             .advance_until_stopped(peer.as_ref(), &mut stopped)
             .await;
         match result {
-            Ok(Some(_)) => {
+            Ok(Some(_point)) => {
+                // A test's view of this member's durable applied application
+                // commit head.
+                #[cfg(feature = "test-fixtures")]
+                crate::control_plane_host::fixture::observe_applied(
+                    _point.frontier().application().map_or(0, |head| head.get()),
+                );
                 retry = initial_retry;
                 refused_behind_a_step = 0;
                 receiver.report_source_stall(false);

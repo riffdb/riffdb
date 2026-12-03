@@ -2891,6 +2891,15 @@ pub(crate) mod fixture {
         }
     }
 
+    /// Reports a member's durable applied application commit head, only
+    /// when the test asked for it with `RIFFDB_TEST_OBSERVE_APPLIED`, so no
+    /// other test sees the lines.
+    pub(crate) fn observe_applied(head: u64) {
+        if std::env::var_os("RIFFDB_TEST_OBSERVE_APPLIED").is_some() {
+            observe(&format!("member-applied\t{head}"));
+        }
+    }
+
     /// Whether the file named by the environment variable `name` exists.
     fn held(name: &str) -> bool {
         std::env::var_os(name).is_some_and(|path| PathBuf::from(path).exists())
