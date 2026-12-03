@@ -67,7 +67,20 @@ async fn report_of(
     id: u64,
     deadline: Instant,
 ) -> riffdb_proto::control::v1::ControlFrontierReportV1 {
+    report_by(voters, 1, id, deadline).await
+}
+
+/// Node `id`'s frontier report, asked by member `sender` under its own leaf
+/// and the replication credential; retried while the node does not answer
+/// one.
+pub(super) async fn report_by(
+    voters: &Voters,
+    sender: u64,
+    id: u64,
+    deadline: Instant,
+) -> riffdb_proto::control::v1::ControlFrontierReportV1 {
     let token = std::fs::read_to_string(voters.fixture.root().join("replication.token")).unwrap();
+    let leaf = &voters.certificates.nodes[usize::try_from(sender - 1).unwrap()];
     loop {
         assert!(Instant::now() < deadline, "node {id} never reported");
         if let Outcome::Answered(control_frontier_report_response_v1::Result::Report(report)) =
@@ -75,9 +88,9 @@ async fn report_of(
                 &voters.certificates,
                 id,
                 voters.cluster(id),
-                Some(&voters.certificates.nodes[0]),
+                Some(leaf),
                 Some(token.trim()),
-                1,
+                sender,
                 id,
             )
             .await
@@ -85,6 +98,43 @@ async fn report_of(
             return report;
         }
         // Each request is one bounded round trip; a refusal is asked again.
+        tokio::task::yield_now().await;
+    }
+}
+
+/// A frontier report's durable head: its epoch, sequence and history hash.
+pub(super) fn head_of(
+    report: &riffdb_proto::control::v1::ControlFrontierReportV1,
+) -> (u64, u64, Vec<u8>) {
+    (
+        report.leadership_epoch,
+        report.transaction_sequence,
+        report.history_hash.clone(),
+    )
+}
+
+/// Waits until nodes 2 and 3 both report primary node 1's own durable head,
+/// read from node 1 itself before and after theirs, so the followers hold
+/// exactly the primary's tail at that moment and neither is behind the
+/// other. Returns that head. The reports are read, not slept on.
+pub(super) async fn followers_hold_primary_tail(
+    voters: &Voters,
+    deadline: Instant,
+) -> (u64, u64, Vec<u8>) {
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "the followers never held the primary's tail"
+        );
+        let primary = head_of(&report_by(voters, 2, 1, deadline).await);
+        let held = [
+            head_of(&report_of(voters, 2, deadline).await),
+            head_of(&report_of(voters, 3, deadline).await),
+        ];
+        let after = head_of(&report_by(voters, 2, 1, deadline).await);
+        if held.iter().all(|head| *head == primary) && after == primary {
+            return primary;
+        }
         tokio::task::yield_now().await;
     }
 }

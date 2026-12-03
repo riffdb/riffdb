@@ -55,7 +55,8 @@ fn attached_in_incarnation_of(voters: &Voters, id: u64, designee: u64, sequence:
     );
 }
 
-/// Kills node 1 with both followers holding its last write, waits for
+/// Kills node 1 once both followers report its own durable tail, so it
+/// dies at T with no frame past it, waits for
 /// one follower to be designated by `Fork` and the other to cross, and
 /// returns the designee, the other follower, node 1's instance and its
 /// tail as killed.
@@ -72,9 +73,15 @@ async fn killed_at_the_fork_point(
     let acknowledged = released_on(voters, 1, 0x72, deadline).await;
     let written = acknowledged.commit_sequence.unwrap();
     applied_by_both(voters, written, deadline).await;
+    let held = super::fences::followers_hold_primary_tail(voters, deadline).await;
     voters.kill(1);
     let before = instance(voters, 1);
     let stopped = primary_history(voters, 1).tail();
+    assert_eq!(
+        (stopped.sequence().get(), stopped.history_hash().to_vec()),
+        (held.1, held.2),
+        "node 1 dies at the tail both followers hold"
+    );
     let (designee, _) = await_designee(voters, None, deadline);
     let other = 5 - designee;
     expect_line(
@@ -904,6 +911,9 @@ async fn primary_with_unreleased_suffix(
     let acknowledged = released_on(voters, 1, 0x72, deadline).await;
     let written = acknowledged.commit_sequence.unwrap();
     applied_by_both(voters, written, deadline).await;
+    // Both followers hold the primary's own tail before the hold, so each
+    // holds the same next frame and neither is behind the other's anchor.
+    super::fences::followers_hold_primary_tail(voters, deadline).await;
     std::fs::write(&stream, b"").unwrap();
     super::failover::unreleased_on(voters, 1, 0x73, deadline).await;
     for id in [2, 3] {
