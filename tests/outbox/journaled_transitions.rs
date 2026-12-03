@@ -27,31 +27,25 @@ use riffdb_client_rust::CallMetadata;
 use riffdb_proto::v1;
 use support::*;
 
-/// Ordered writers: ADR-0418's Checks name the C3D 32-client rate.
+/// Ordered writers: ADR-0418's Checks name the C3D 32-client rate, or this
+/// host's maximum if lower; the writers run unpaced, at this host's maximum.
 const CLIENTS: u64 = 32;
-/// ADR-0418's Checks: the paced load runs for at least 60 seconds.
+/// ADR-0418's Checks: the load runs for at least 60 seconds.
 const LOAD: Duration = Duration::from_secs(60);
-/// The calibration load: unpaced, long enough to build a backlog that keeps
-/// the sink busy, so its delivery rate then is its capacity on this host.
-const CALIBRATION: Duration = Duration::from_secs(7);
-/// Delivery is measured over the calibration's later part, once the
-/// backlog keeps the sink busy.
-const CALIBRATION_SETTLE: Duration = Duration::from_secs(2);
-/// ADR-0418's Checks bound the lag "with the sink not slow", so the paced
-/// load must not exceed what the sink can absorb: the ordered writes run at
-/// this fraction of the sink capacity measured on the running host.
-const PACED_FRACTION_OF_SINK: f64 = 0.8;
 /// Commit-to-sink lag bounds during the load, and the backlog bound after.
 const MAX_P99_LAG: Duration = Duration::from_secs(1);
 const MAX_LAG: Duration = Duration::from_secs(2);
 const BACKLOG_EMPTIES_WITHIN: Duration = Duration::from_secs(5);
-/// How often the pending delivery count is sampled.
-const SAMPLE_PERIOD: Duration = Duration::from_millis(20);
 /// The consumer's pull bounds.
 const CONSUMER_BATCH: u32 = 64;
 const CONSUMER_DRAIN_DEADLINE: Duration = Duration::from_secs(60);
 /// Each client reconnects this often, as a long-running application would.
 const CONNECTION_LIFETIME: Duration = Duration::from_secs(60);
+/// The largest webhook request the memory sink reads.
+const MAX_SINK_REQUEST_BYTES: usize = 1 << 20;
+/// The webhook connector keeps its connection alive: at most one connection
+/// per this many deliveries (the run's first connection is one).
+const DELIVERIES_PER_CONNECTION: u64 = 100;
 /// One acknowledged allocation: its client, ordinal, commit sequence, and
 /// when its request was sent (an upper bound on its commit's start).
 #[derive(Clone, Copy)]
@@ -62,43 +56,226 @@ struct Allocated {
     sent: Instant,
 }
 
-/// `CLIENTS` clients allocate from ordinal `first` until `stop` is set:
-/// unpaced when `rate` is `None`, otherwise together at `rate` per second on
-/// one evenly spaced schedule.
+/// One webhook delivery the memory sink accepted.
+struct Received {
+    commit_sequence: u64,
+    payload_canonical_hex: String,
+    at: Instant,
+}
+
+/// What the memory sink saw: its deliveries, the connections they came on,
+/// and the time it spent serving them.
+struct SinkRecord {
+    received: Vec<Received>,
+    connections: u64,
+    service: Duration,
+}
+
+/// An in-memory webhook sink on a loopback port. It runs on its own runtime,
+/// apart from the test's clients, keeps each delivery in memory and answers
+/// `204` as soon as a request is read, so it accepts events at least as fast
+/// as the daemon produces them and is never the bottleneck (ADR-0418's
+/// Checks bound the lag "with the sink not slow"). It serves every request a
+/// connection carries, so it also counts connections per delivered event.
+struct MemorySink {
+    address: SocketAddr,
+    record: Arc<Mutex<SinkRecord>>,
+    faults: Arc<Mutex<Vec<String>>>,
+    /// Taken at drop and shut down in the background, since the test drops
+    /// the sink inside its own runtime.
+    runtime: Option<tokio::runtime::Runtime>,
+}
+
+impl Drop for MemorySink {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
+impl MemorySink {
+    fn start() -> TestResult<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("memory-sink")
+            .enable_all()
+            .build()?;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let address = listener.local_addr()?;
+        let record = Arc::new(Mutex::new(SinkRecord {
+            received: Vec::new(),
+            connections: 0,
+            service: Duration::ZERO,
+        }));
+        let faults = Arc::new(Mutex::new(Vec::new()));
+        {
+            let record = Arc::clone(&record);
+            let faults = Arc::clone(&faults);
+            runtime.spawn(async move {
+                let Ok(listener) = tokio::net::TcpListener::from_std(listener) else {
+                    if let Ok(mut faults) = faults.lock() {
+                        faults.push("the sink could not listen".to_owned());
+                    }
+                    return;
+                };
+                loop {
+                    let Ok((socket, _)) = listener.accept().await else {
+                        continue;
+                    };
+                    let record = Arc::clone(&record);
+                    let faults = Arc::clone(&faults);
+                    tokio::spawn(async move {
+                        if let Err(error) = Self::serve(socket, &record).await
+                            && let Ok(mut faults) = faults.lock()
+                        {
+                            faults.push(error.to_string());
+                        }
+                    });
+                }
+            });
+        }
+        Ok(Self {
+            address,
+            record,
+            faults,
+            runtime: Some(runtime),
+        })
+    }
+
+    /// Serves every webhook request one connection carries, recording each
+    /// and acknowledging it, until the client closes the connection or asks
+    /// for it to close.
+    async fn serve(
+        mut socket: tokio::net::TcpStream,
+        record: &Mutex<SinkRecord>,
+    ) -> TestResult<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        record.lock().map_err(|_| failure("sink lock"))?.connections += 1;
+        let mut buffer = Vec::new();
+        let mut chunk = [0_u8; 16 * 1024];
+        loop {
+            let (head_end, length, close) = loop {
+                if let Some(end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+                    let head = std::str::from_utf8(&buffer[..end])?;
+                    let header = |wanted: &str| {
+                        head.lines().find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case(wanted)
+                                .then(|| value.trim().to_owned())
+                        })
+                    };
+                    let length = header("content-length")
+                        .and_then(|value| value.parse::<usize>().ok())
+                        .ok_or_else(|| failure("a webhook request has no content length"))?;
+                    let close = header("connection")
+                        .is_some_and(|value| value.eq_ignore_ascii_case("close"));
+                    break (end + 4, length, close);
+                }
+                if buffer.len() > MAX_SINK_REQUEST_BYTES {
+                    return Err(failure("a webhook request exceeded the sink's bound"));
+                }
+                let read = socket.read(&mut chunk).await?;
+                if read == 0 {
+                    return if buffer.is_empty() {
+                        Ok(())
+                    } else {
+                        Err(failure("a webhook request ended before its head"))
+                    };
+                }
+                buffer.extend_from_slice(&chunk[..read]);
+            };
+            let started = Instant::now();
+            if head_end + length > MAX_SINK_REQUEST_BYTES {
+                return Err(failure("a webhook body exceeded the sink's bound"));
+            }
+            while buffer.len() < head_end + length {
+                let read = socket.read(&mut chunk).await?;
+                if read == 0 {
+                    return Err(failure("a webhook request ended before its body"));
+                }
+                buffer.extend_from_slice(&chunk[..read]);
+            }
+            let at = Instant::now();
+            let body: serde_json::Value =
+                serde_json::from_slice(&buffer[head_end..head_end + length])?;
+            buffer.drain(..head_end + length);
+            let commit_sequence = body["commit_sequence"]
+                .as_u64()
+                .ok_or_else(|| failure("a webhook body has no commit sequence"))?;
+            let payload_canonical_hex = body["payload_canonical_hex"]
+                .as_str()
+                .ok_or_else(|| failure("a webhook body has no canonical payload"))?
+                .to_owned();
+            let response: &[u8] = if close {
+                b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            } else {
+                b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"
+            };
+            socket.write_all(response).await?;
+            {
+                let mut record = record.lock().map_err(|_| failure("sink lock"))?;
+                record.received.push(Received {
+                    commit_sequence,
+                    payload_canonical_hex,
+                    at,
+                });
+                record.service += started.elapsed();
+            }
+            if close {
+                socket.shutdown().await?;
+                return Ok(());
+            }
+        }
+    }
+
+    /// The daemon's outbox section delivering to this sink.
+    fn configuration(&self) -> String {
+        format!(
+            "[maintenance.outbox]\nkind = \"http_webhook\"\nendpoint = \"http://{}/events\"\n",
+            self.address
+        )
+    }
+
+    /// Stops the sink and returns what it saw, failing on any malformed
+    /// request.
+    fn finish(mut self) -> TestResult<SinkRecord> {
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
+        let faults = std::mem::take(&mut *self.faults.lock().map_err(|_| failure("sink lock"))?);
+        if let Some(fault) = faults.first() {
+            return Err(failure(format!(
+                "the memory sink refused {} requests, first: {fault}",
+                faults.len()
+            )));
+        }
+        let mut record = self.record.lock().map_err(|_| failure("sink lock"))?;
+        Ok(SinkRecord {
+            received: std::mem::take(&mut record.received),
+            connections: record.connections,
+            service: record.service,
+        })
+    }
+}
+
+/// `CLIENTS` clients allocate unpaced from ordinal 0 until `stop` is set.
 async fn allocate_until_stopped(
     address: SocketAddr,
     metadata: CallMetadata,
     stop: Arc<AtomicBool>,
-    acknowledged: Arc<AtomicU64>,
-    first: u64,
-    rate: Option<f64>,
 ) -> TestResult<Vec<Allocated>> {
     let mut tasks = Vec::new();
-    let started = Instant::now();
     for client_index in 0..CLIENTS {
         let metadata = metadata.clone();
         let stop = Arc::clone(&stop);
-        let acknowledged = Arc::clone(&acknowledged);
         let mut client = connect(address).await?;
         tasks.push(tokio::spawn(async move {
             let mut allocated = Vec::new();
             let mut connected = Instant::now();
-            let mut ordinal = first;
-            let mut issued = 0_u64;
+            let mut ordinal = 0;
             while !stop.load(Ordering::Acquire) {
-                if let Some(rate) = rate {
-                    // This client's next send is due at its slot in the
-                    // schedule shared by every client.
-                    let slot = (issued * CLIENTS + client_index) as f64 / rate;
-                    let due = started + Duration::from_secs_f64(slot);
-                    if due > Instant::now() {
-                        tokio::time::sleep_until(due.into()).await;
-                        if stop.load(Ordering::Acquire) {
-                            break;
-                        }
-                    }
-                    issued += 1;
-                }
                 if connected.elapsed() > CONNECTION_LIFETIME {
                     client = connect(address).await?;
                     connected = Instant::now();
@@ -118,7 +295,6 @@ async fn allocate_until_stopped(
                         response.status
                     )));
                 }
-                acknowledged.fetch_add(1, Ordering::AcqRel);
                 allocated.push(Allocated {
                     client: client_index,
                     ordinal,
@@ -137,99 +313,59 @@ async fn allocate_until_stopped(
     Ok(allocated)
 }
 
-/// Events delivered so far: acknowledged allocations less pending ones.
-async fn delivered_so_far(
-    address: SocketAddr,
-    metadata: &CallMetadata,
-    acknowledged: &AtomicU64,
-) -> TestResult<(Instant, u64)> {
-    let mut client = connect(address).await?;
-    let emitted = acknowledged.load(Ordering::Acquire);
-    let stats = rpc(
-        "server statistics",
-        client.stats(
-            v1::StatsRequest {
-                request_id: request_id()?,
-            },
-            metadata,
-        ),
-    )
-    .await?;
-    let pending = stats
-        .pending_outbox_deliveries
-        .ok_or_else(|| failure("the server reports no pending delivery count"))?;
-    Ok((Instant::now(), emitted.saturating_sub(pending)))
-}
-
-/// The sink capacity measured on this host beside unpaced ordered writes:
-/// the delivery rate while a backlog keeps the sink busy. Returns it, the
-/// unpaced ordered-write rate, and the allocations made, once the backlog
-/// has emptied.
-async fn calibrate(
-    database: &Database,
-    address: SocketAddr,
-    metadata: &CallMetadata,
-    acknowledged: &Arc<AtomicU64>,
-) -> TestResult<(f64, f64, Vec<Allocated>)> {
-    let stop = Arc::new(AtomicBool::new(false));
-    let writing = tokio::spawn(allocate_until_stopped(
-        address,
-        metadata.clone(),
-        Arc::clone(&stop),
-        Arc::clone(acknowledged),
-        0,
-        None,
-    ));
-    let started = Instant::now();
-    tokio::time::sleep(CALIBRATION_SETTLE).await;
-    let from = delivered_so_far(address, metadata, acknowledged).await?;
-    tokio::time::sleep(CALIBRATION.saturating_sub(CALIBRATION_SETTLE)).await;
-    let to = delivered_so_far(address, metadata, acknowledged).await?;
-    let backlog = acknowledged.load(Ordering::Acquire) > to.1;
-    stop.store(true, Ordering::Release);
-    let allocated = writing.await??;
-    let writes = allocated.len() as f64 / started.elapsed().as_secs_f64();
-    let sink = to.1.saturating_sub(from.1) as f64 / to.0.duration_since(from.0).as_secs_f64();
-    eprintln!(
-        "journaled-transitions: calibration delivered {sink:.0} per second beside {writes:.0} \
-         unpaced ordered writes per second; backlog {}",
-        acknowledged.load(Ordering::Acquire).saturating_sub(to.1)
-    );
-    database.wait_for_outbox_idle(address).await?;
-    // Without a backlog the sink kept up with unpaced writes, and its
-    // capacity is at least the write rate.
-    Ok((
-        if backlog { sink } else { sink.max(writes) },
-        writes,
-        allocated,
-    ))
-}
-
-/// Each event's commit-to-sink lag, conservatively: the outbox delivers in
-/// event order, so the `i`th acknowledged event (in send order) after the
-/// `before` already delivered is delivered no later than the first sample
-/// whose delivered count reaches `before + i`. An event no sample saw
-/// delivered lags until `end`.
-fn lags(
+/// Every allocation's event reached the sink exactly once with its own
+/// matter and the sink received nothing else. Returns each event's lag from
+/// its command's send (no later than its commit) to the sink's acceptance,
+/// sorted.
+fn delivered_exactly_once(
     allocated: &[Allocated],
-    before: u64,
-    samples: &[(Instant, u64)],
-    end: Instant,
-) -> Vec<Duration> {
-    let mut sent = allocated.iter().map(|entry| entry.sent).collect::<Vec<_>>();
-    sent.sort_unstable();
-    let mut lags = Vec::with_capacity(sent.len());
-    let mut next = 0;
-    for (index, sent) in sent.into_iter().enumerate() {
-        let wanted = before + index as u64 + 1;
-        while next < samples.len() && samples[next].1 < wanted {
-            next += 1;
+    received: &[Received],
+) -> TestResult<Vec<Duration>> {
+    let mut by_sequence = std::collections::BTreeMap::new();
+    for delivery in received {
+        if by_sequence
+            .insert(delivery.commit_sequence, delivery)
+            .is_some()
+        {
+            return Err(failure(format!(
+                "the event at sequence {} reached the sink twice",
+                delivery.commit_sequence
+            )));
         }
-        let delivered = samples.get(next).map_or(end, |(at, _)| *at);
-        lags.push(delivered.saturating_duration_since(sent));
+    }
+    if by_sequence.len() != allocated.len() {
+        return Err(failure(format!(
+            "the sink received {} events for {} allocations",
+            by_sequence.len(),
+            allocated.len()
+        )));
+    }
+    let mut lags = Vec::with_capacity(allocated.len());
+    for entry in allocated {
+        let delivery = by_sequence.get(&entry.commit_sequence).ok_or_else(|| {
+            failure(format!(
+                "allocation {}/{} at sequence {} was never delivered",
+                entry.client, entry.ordinal, entry.commit_sequence
+            ))
+        })?;
+        let matter_hex = matter(entry.client, entry.ordinal)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let carries = delivery
+            .payload_canonical_hex
+            .match_indices(&matter_hex)
+            .any(|(at, _)| at % 2 == 0);
+        if !carries {
+            return Err(failure(format!(
+                "the event at sequence {} does not carry its matter",
+                entry.commit_sequence
+            )));
+        }
+        lags.push(delivery.at.saturating_duration_since(entry.sent));
     }
     lags.sort_unstable();
-    lags
+    Ok(lags)
 }
 
 fn percentile(sorted: &[Duration], fraction: f64) -> Duration {
@@ -249,23 +385,49 @@ async fn consume(
     metadata: CallMetadata,
     stop: Arc<AtomicBool>,
     expected: Arc<AtomicU64>,
-) -> TestResult<Vec<u64>> {
+) -> TestResult<(Vec<u64>, Option<String>)> {
     let mut client = connect(address).await?;
     let mut acknowledged = Vec::new();
     let mut progress_cursor = Vec::new();
     let mut stopped_at = None;
+    let mut at_stop = 0;
+    // Pulls after the load stops, by disposition, and the last status seen.
+    let mut dispositions = [0_u64; 4];
+    let mut empty_pulls = 0_u64;
+    let mut last_status = None;
+    // Acknowledgement round trips, reported when the consumer finishes.
+    let mut ack_latencies = Vec::new();
+    let report = |latencies: &mut Vec<Duration>, acknowledged: usize| {
+        latencies.sort_unstable();
+        eprintln!(
+            "journaled-transitions: consumer acknowledged {acknowledged}; acknowledgement p50 \
+             {:?} p99 {:?} max {:?}",
+            percentile(latencies, 0.50),
+            percentile(latencies, 0.99),
+            latencies.last().copied().unwrap_or_default()
+        );
+    };
     loop {
         if stop.load(Ordering::Acquire) {
-            let stopped = *stopped_at.get_or_insert_with(Instant::now);
+            let stopped = *stopped_at.get_or_insert_with(|| {
+                at_stop = acknowledged.len();
+                Instant::now()
+            });
             if acknowledged.len() as u64 >= expected.load(Ordering::Acquire) {
-                return Ok(acknowledged);
+                report(&mut ack_latencies, acknowledged.len());
+                return Ok((acknowledged, None));
             }
             if stopped.elapsed() > CONSUMER_DRAIN_DEADLINE {
-                return Err(failure(format!(
-                    "the consumer acknowledged {} of {} events",
+                let shortfall = format!(
+                    "the consumer acknowledged {} of {} events ({at_stop} when the load \
+                     stopped); pulls since, by disposition [unspecified, ready, timed out, \
+                     bounded progress]: {dispositions:?}, {empty_pulls} empty; last status \
+                     {last_status:?}",
                     acknowledged.len(),
                     expected.load(Ordering::Acquire)
-                )));
+                );
+                report(&mut ack_latencies, acknowledged.len());
+                return Ok((acknowledged, Some(shortfall)));
             }
         }
         let response = rpc(
@@ -287,6 +449,14 @@ async fn consume(
         if let Some(status) = response.protected_status.as_ref() {
             progress_cursor.clone_from(&status.progress_cursor);
         }
+        if stopped_at.is_some() {
+            let slot = usize::try_from(response.disposition).unwrap_or(0).min(3);
+            dispositions[slot] += 1;
+            if response.events.is_empty() {
+                empty_pulls += 1;
+            }
+            last_status.clone_from(&response.status);
+        }
         let history_incarnation = response
             .status
             .as_ref()
@@ -298,6 +468,7 @@ async fn consume(
             let event_id = event
                 .event_id
                 .ok_or_else(|| failure("a consumed event has no id"))?;
+            let sent = Instant::now();
             let result = rpc(
                 "consumer acknowledgement",
                 client.acknowledge_event_stream(
@@ -312,6 +483,7 @@ async fn consume(
                 ),
             )
             .await?;
+            ack_latencies.push(sent.elapsed());
             if result.result != v1::EventConsumerMutationResult::Applied as i32 {
                 return Err(failure(format!(
                     "acknowledging event {} returned {}",
@@ -323,58 +495,56 @@ async fn consume(
     }
 }
 
-/// Every allocation's event is in the local archive once, with its own
-/// matter, and the archive holds nothing else.
-fn delivered_exactly_once(
-    database: &Database,
-    incarnation: u64,
-    allocated: &[Allocated],
-) -> TestResult<()> {
-    let (archive, binding) = database.archive()?;
-    let records = archive.observation()?.records();
-    if records != u64::try_from(allocated.len())? {
-        return Err(failure(format!(
-            "the archive holds {records} records for {} allocations",
-            allocated.len()
-        )));
-    }
-    for entry in allocated {
-        let mut key = [0; 36];
-        key[..16].copy_from_slice(binding.as_bytes());
-        key[16..24].copy_from_slice(&incarnation.to_be_bytes());
-        key[24..32].copy_from_slice(&entry.commit_sequence.to_be_bytes());
-        let record = archive.read(&key)?.ok_or_else(|| {
-            failure(format!(
-                "allocation {}/{} at sequence {} was never delivered",
-                entry.client, entry.ordinal, entry.commit_sequence
-            ))
-        })?;
-        let matter_id = matter(entry.client, entry.ordinal);
-        if !record
-            .event()
-            .payload_encoded()
-            .windows(matter_id.len())
-            .any(|window| window == matter_id)
-        {
-            return Err(failure(format!(
-                "the event at sequence {} does not carry its matter",
-                entry.commit_sequence
-            )));
-        }
-    }
-    Ok(())
+/// Whether the consumer checkpoint is short of its partition's `head`.
+async fn consumer_checkpoint_defect(
+    address: SocketAddr,
+    selection: v1::EventConsumerSelection,
+    metadata: &CallMetadata,
+    head: Option<u64>,
+) -> TestResult<Option<String>> {
+    let mut client = connect(address).await?;
+    let status = rpc(
+        "consumer status",
+        client.get_event_stream_consumer_status(
+            v1::GetEventStreamConsumerStatusRequest {
+                request_id: request_id()?,
+                selection: Some(selection),
+            },
+            metadata,
+        ),
+    )
+    .await?;
+    let checkpoint = match status.result {
+        Some(v1::get_event_stream_consumer_status_response::Result::Found(found)) => found
+            .checkpoint
+            .and_then(|checkpoint| checkpoint.position)
+            .and_then(|position| match position {
+                v1::event_consumer_checkpoint::Position::AfterEventId(event_id) => {
+                    Some(event_id.commit_sequence)
+                }
+                v1::event_consumer_checkpoint::Position::BeforeFirst(_) => None,
+            }),
+        other => return Ok(Some(format!("the consumer status was {other:?}"))),
+    };
+    Ok((checkpoint != head).then(|| {
+        format!("the consumer checkpoint {checkpoint:?} is not its partition head {head:?}")
+    }))
 }
 
 // req: EFF-002, CON-002, CON-003, CON-004, REC-001
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sustained_delivery_beside_ordered_writes_never_drains() -> TestResult<()> {
-    let mut database = Database::with_outbox("journaled-transitions", Profile::Standard)?;
-    // ADR-0418's Checks bound the lag "with the sink not slow". The durable
-    // local sink commits each event with its own Immediate commit, so on the
-    // database's device its capacity follows that device's flush latency and
-    // falls below the paced rate whenever other I/O shares the device; the
-    // spool goes to memory, and the database and its journal stay on disk.
-    database.spool_outbox_in_memory("journaled-transitions-spool")?;
+    // ADR-0418's Checks bound the lag "with the sink not slow": the outbox
+    // delivers to an in-memory webhook sink that accepts every event as soon
+    // as it is read, so delivery, not the sink, is measured. The database and
+    // its journal stay on disk.
+    let sink = MemorySink::start()?;
+    let mut database = Database::configured_with(
+        "journaled-transitions",
+        Profile::Standard,
+        false,
+        &sink.configuration(),
+    )?;
     let daemon = database.spawn(None)?;
     let address = daemon.address()?;
     database
@@ -392,26 +562,7 @@ async fn sustained_delivery_beside_ordered_writes_never_drains() -> TestResult<(
     let status_selection = consumer_selection(&module_hash, 0);
     let status_metadata = consumer.clone();
 
-    // Calibrate before the consumer starts, so the paced load meets the
-    // same sink the measurement saw.
-    let acknowledged = Arc::new(AtomicU64::new(0));
-    let (sink, unpaced, calibration) =
-        calibrate(&database, address, &metadata, &acknowledged).await?;
-    let paced = (sink * PACED_FRACTION_OF_SINK).min(unpaced);
-    eprintln!(
-        "journaled-transitions: sink capacity {sink:.0} events per second beside unpaced \
-         ordered writes at {unpaced:.0} per second ({CLIENTS} clients); pacing ordered \
-         writes at {paced:.0} per second"
-    );
-    let before = u64::try_from(calibration.len())?;
-    let first = calibration
-        .iter()
-        .map(|entry| entry.ordinal + 1)
-        .max()
-        .unwrap_or(0);
-
     let stop = Arc::new(AtomicBool::new(false));
-    let sampling = Arc::new(AtomicBool::new(false));
     let consumer_expected = Arc::new(AtomicU64::new(u64::MAX));
     let consuming = tokio::spawn(consume(
         address,
@@ -420,40 +571,17 @@ async fn sustained_delivery_beside_ordered_writes_never_drains() -> TestResult<(
         Arc::clone(&stop),
         Arc::clone(&consumer_expected),
     ));
-    let samples = Arc::new(Mutex::new(Vec::new()));
-    let sampler = {
-        let sampling = Arc::clone(&sampling);
-        let acknowledged = Arc::clone(&acknowledged);
-        let samples = Arc::clone(&samples);
-        let metadata = database.authenticated()?;
-        let token = database.token.clone();
-        tokio::spawn(async move {
-            let shadow = SamplerDatabase {
-                metadata,
-                _token: token,
-            };
-            let taken = shadow.sample(address, sampling, acknowledged).await?;
-            *samples.lock().map_err(|_| failure("sample lock"))? = taken;
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
-        })
-    };
     let writing = tokio::spawn(allocate_until_stopped(
         address,
         metadata.clone(),
         Arc::clone(&stop),
-        Arc::clone(&acknowledged),
-        first,
-        Some(paced),
     ));
     let started = Instant::now();
     tokio::time::sleep(LOAD).await;
     stop.store(true, Ordering::Release);
-    let loaded = writing.await??;
-    let load_end = Instant::now();
-    let elapsed = load_end.duration_since(started);
-    let rate = loaded.len() as f64 / elapsed.as_secs_f64();
-    let mut allocated = calibration;
-    allocated.extend(loaded.iter().copied());
+    let allocated = writing.await??;
+    let elapsed = started.elapsed();
+    let rate = allocated.len() as f64 / elapsed.as_secs_f64();
     let partition = allocated.iter().filter(|entry| entry.client == 0).count();
     consumer_expected.store(u64::try_from(partition)?, Ordering::Release);
 
@@ -461,19 +589,6 @@ async fn sustained_delivery_beside_ordered_writes_never_drains() -> TestResult<(
     let drain_started = Instant::now();
     database.wait_for_outbox_idle(address).await?;
     let drained = drain_started.elapsed();
-    sampling.store(true, Ordering::Release);
-    sampler.await??;
-    let samples = samples.lock().map_err(|_| failure("sample lock"))?.clone();
-    let lags = lags(&loaded, before, &samples, Instant::now());
-    let p99 = percentile(&lags, 0.99);
-    let max = lags.last().copied().unwrap_or_default();
-    eprintln!(
-        "journaled-transitions: {} paced allocations in {elapsed:?} ({rate:.0} per second at \
-         {CLIENTS} clients, sink capacity {sink:.0}), lag p99 {p99:?} max {max:?}, backlog \
-         empty {drained:?} after the load",
-        loaded.len()
-    );
-    let consumed = consuming.await??;
     let expected_partition = {
         let mut sequences = allocated
             .iter()
@@ -483,47 +598,60 @@ async fn sustained_delivery_beside_ordered_writes_never_drains() -> TestResult<(
         sequences.sort_unstable();
         sequences
     };
-    if consumed != expected_partition {
-        return Err(failure(format!(
+    // The consumer's outcome is a defect beside the delivery measurements,
+    // so a failing consumer still reports how delivery fared.
+    let consumer_defect = match consuming.await? {
+        Err(error) => Some(error.to_string()),
+        Ok((consumed, Some(shortfall))) => {
+            let acknowledged = consumed
+                .iter()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>();
+            let missing = expected_partition
+                .iter()
+                .copied()
+                .filter(|sequence| !acknowledged.contains(sequence))
+                .collect::<Vec<_>>();
+            Some(format!(
+                "{shortfall}; {} unacknowledged, first {:?}, last {:?}; acknowledged in order: {}; \
+                 last acknowledged {:?}",
+                missing.len(),
+                &missing[..missing.len().min(8)],
+                missing.last(),
+                consumed.windows(2).all(|pair| pair[0] < pair[1]),
+                consumed.last()
+            ))
+        }
+        Ok((consumed, None)) if consumed != expected_partition => Some(format!(
             "the consumer acknowledged {} events, not its partition's {} in order",
             consumed.len(),
             expected_partition.len()
-        )));
-    }
-    // The consumer checkpoint reaches the partition's head.
-    let mut status_client = connect(address).await?;
-    let status = rpc(
-        "consumer status",
-        status_client.get_event_stream_consumer_status(
-            v1::GetEventStreamConsumerStatusRequest {
-                request_id: request_id()?,
-                selection: Some(status_selection),
-            },
-            &status_metadata,
-        ),
-    )
-    .await?;
-    let head = expected_partition.last().copied();
-    let checkpoint = match status.result {
-        Some(v1::get_event_stream_consumer_status_response::Result::Found(found)) => found
-            .checkpoint
-            .and_then(|checkpoint| checkpoint.position)
-            .and_then(|position| match position {
-                v1::event_consumer_checkpoint::Position::AfterEventId(event_id) => {
-                    Some(event_id.commit_sequence)
-                }
-                v1::event_consumer_checkpoint::Position::BeforeFirst(_) => None,
-            }),
-        other => return Err(failure(format!("the consumer status was {other:?}"))),
+        )),
+        Ok(_) => {
+            consumer_checkpoint_defect(
+                address,
+                status_selection,
+                &status_metadata,
+                expected_partition.last().copied(),
+            )
+            .await?
+        }
     };
-    if checkpoint != head {
-        return Err(failure(format!(
-            "the consumer checkpoint {checkpoint:?} is not its partition head {head:?}"
-        )));
-    }
 
-    let incarnation = database.stats(address).await?.history_incarnation;
     let (stdout, stderr) = daemon.shutdown()?;
+    let sink = sink.finish()?;
+    let lags = delivered_exactly_once(&allocated, &sink.received)?;
+    let p99 = percentile(&lags, 0.99);
+    let max = lags.last().copied().unwrap_or_default();
+    eprintln!(
+        "journaled-transitions: {} unpaced allocations in {elapsed:?} ({rate:.0} per second at \
+         {CLIENTS} clients), lag p99 {p99:?} max {max:?}, backlog empty {drained:?} after the \
+         load; the sink took {} connections for {} deliveries and served them in {:?}",
+        allocated.len(),
+        sink.connections,
+        sink.received.len(),
+        sink.service
+    );
     let census = SpareCensus::parse(&stderr)?;
     let all = stdout
         .iter()
@@ -538,7 +666,25 @@ async fn sustained_delivery_beside_ordered_writes_never_drains() -> TestResult<(
         .collect::<Vec<_>>();
     let sealed = database
         .sealed_extents_rotated_full(TEST_STANDARD_DATA_BYTES, STANDARD_MAX_PADDED_FRAME)?;
-    let mut defects = Vec::new();
+    let mut defects = consumer_defect.into_iter().collect::<Vec<_>>();
+    if p99 > MAX_P99_LAG || max > MAX_LAG {
+        defects.push(format!(
+            "delivery lagged the ordered writes: p99 {p99:?}, max {max:?}"
+        ));
+    }
+    // The webhook connector keeps its connection alive: a reconnect is the
+    // exception (the peer closed it, or it idled out), never per event.
+    let deliveries = u64::try_from(sink.received.len())?;
+    if sink.connections > 1 + deliveries / DELIVERIES_PER_CONNECTION {
+        defects.push(format!(
+            "the connector opened {} connections for {} deliveries",
+            sink.connections,
+            sink.received.len()
+        ));
+    }
+    if drained > BACKLOG_EMPTIES_WITHIN {
+        defects.push(format!("the backlog took {drained:?} to empty"));
+    }
     if !drains.is_empty() {
         defects.push(format!(
             "outbox or consumer transitions drained or committed directly: {drains:?}"
@@ -547,18 +693,32 @@ async fn sustained_delivery_beside_ordered_writes_never_drains() -> TestResult<(
     if census.get("in_place_on_demand")? != 0 {
         defects.push("a transition requested an on-demand checkpoint".to_owned());
     }
-    // Writer-lease cost per delivered event: the reciprocal check decodes an
-    // event's command segment under the lease; a claim and its success
-    // observing the same unchanged row bytes decode it once between them.
-    let frames = frame_census(&all)?;
-    eprintln!("journaled-transitions: {frames:?}");
-    let delivered_events = frames.get("success_transitions").copied().unwrap_or(0);
-    let decodes = frames.get("observe_decodes").copied().unwrap_or(u64::MAX);
-    if delivered_events == 0 || decodes > delivered_events {
-        defects.push(format!(
-            "{decodes} full segment decodes under the writer lease for {delivered_events} \
-             delivered events; at most one per event"
-        ));
+    match frame_census(&all) {
+        Ok(frames) => {
+            eprintln!("journaled-transitions: {frames:?}");
+            // ADR-0418 Amendment 1: a transition frame that meets a journal
+            // ceiling takes every journaled write's bounded backpressure;
+            // steady-state delivery never meets one.
+            let ceiling_waits = frames.get("ceiling_waits").copied().unwrap_or(u64::MAX);
+            if ceiling_waits != 0 {
+                defects.push(format!(
+                    "{ceiling_waits} transition frames waited at a journal ceiling"
+                ));
+            }
+            // Writer-lease cost per delivered event: the reciprocal check
+            // decodes an event's command segment under the lease; a claim and
+            // its success observing the same unchanged row bytes decode it
+            // once between them.
+            let delivered_events = frames.get("success_transitions").copied().unwrap_or(0);
+            let decodes = frames.get("observe_decodes").copied().unwrap_or(u64::MAX);
+            if delivered_events == 0 || decodes > delivered_events {
+                defects.push(format!(
+                    "{decodes} full segment decodes under the writer lease for \
+                     {delivered_events} delivered events; at most one per event"
+                ));
+            }
+        }
+        Err(error) => defects.push(error.to_string()),
     }
     // ADR-0418's Checks: "no extent rotates before fullness". A fullness
     // rotation that finds its spare unready and completes one on its own path
@@ -573,18 +733,9 @@ async fn sustained_delivery_beside_ordered_writes_never_drains() -> TestResult<(
     {
         defects.push("the journal rotated before an extent was full".to_owned());
     }
-    if p99 > MAX_P99_LAG || max > MAX_LAG {
-        defects.push(format!(
-            "delivery lagged the ordered writes: p99 {p99:?}, max {max:?}"
-        ));
-    }
-    if drained > BACKLOG_EMPTIES_WITHIN {
-        defects.push(format!("the backlog took {drained:?} to empty"));
-    }
     if !defects.is_empty() {
         return Err(failure(defects.join("; ")));
     }
-    delivered_exactly_once(&database, incarnation, &allocated)?;
     Ok(())
 }
 
@@ -610,45 +761,6 @@ fn frame_census(lines: &[String]) -> TestResult<std::collections::BTreeMap<Strin
         values.insert(label.to_owned(), value);
     }
     Ok(values)
-}
-
-/// The sampler's own credentials, so the sampling task owns no `Database`.
-struct SamplerDatabase {
-    metadata: CallMetadata,
-    _token: Option<String>,
-}
-
-impl SamplerDatabase {
-    async fn sample(
-        &self,
-        address: SocketAddr,
-        stop: Arc<AtomicBool>,
-        acknowledged: Arc<AtomicU64>,
-    ) -> TestResult<Vec<(Instant, u64)>> {
-        let mut client = connect(address).await?;
-        let mut samples = Vec::new();
-        let mut tick = tokio::time::interval(SAMPLE_PERIOD);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        while !stop.load(Ordering::Acquire) {
-            tick.tick().await;
-            let emitted = acknowledged.load(Ordering::Acquire);
-            let stats = rpc(
-                "server statistics",
-                client.stats(
-                    v1::StatsRequest {
-                        request_id: request_id()?,
-                    },
-                    &self.metadata,
-                ),
-            )
-            .await?;
-            let pending = stats
-                .pending_outbox_deliveries
-                .ok_or_else(|| failure("the server reports no pending delivery count"))?;
-            samples.push((Instant::now(), emitted.saturating_sub(pending)));
-        }
-        Ok(samples)
-    }
 }
 
 /// The serial emitter's load: ordered writers beside it for this long.
@@ -920,7 +1032,9 @@ async fn an_ordered_writer_seldom_waits_behind_a_transition_only_sync() -> TestR
 }
 
 /// Every file under `root`, by relative path, with its bytes.
-fn file_snapshot(root: &std::path::Path) -> TestResult<std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>> {
+fn file_snapshot(
+    root: &std::path::Path,
+) -> TestResult<std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>> {
     let mut files = std::collections::BTreeMap::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(directory) = pending.pop() {
