@@ -1707,14 +1707,16 @@ pub(crate) type EpochStepper = Arc<
 /// start before the daemon builds its routes, and a single-database daemon
 /// builds a new registry for each generation it starts. The endpoint is
 /// created once, when the plane starts, and every registry the daemon
-/// serves from then on selects it.
+/// serves from then on selects it. The registry is held weakly: it owns the
+/// generation's lifecycle and through it the store, which a stopping
+/// generation must release so the store closes cleanly.
 static ENDPOINT_HOLD: Mutex<EndpointHold> = Mutex::new(EndpointHold {
     routes: None,
     endpoint: None,
 });
 
 struct EndpointHold {
-    routes: Option<Arc<riffdb_api_grpc::GrpcDatabaseRoutes>>,
+    routes: Option<std::sync::Weak<riffdb_api_grpc::GrpcDatabaseRoutes>>,
     endpoint: Option<(
         riffdb_types::DatabaseAlias,
         Arc<dyn riffdb_api_grpc::ControlPlaneRpcHandler>,
@@ -1727,7 +1729,10 @@ impl EndpointHold {
     /// one it already holds) leaves it as it was: a registry without the
     /// endpoint refuses every control RPC as not ready.
     fn register(&self) {
-        if let (Some(routes), Some((alias, endpoint))) = (&self.routes, &self.endpoint) {
+        if let (Some(routes), Some((alias, endpoint))) = (
+            self.routes.as_ref().and_then(std::sync::Weak::upgrade),
+            &self.endpoint,
+        ) {
             let _ = routes.hold_control_endpoint(alias.clone(), Arc::clone(endpoint));
         }
     }
@@ -1738,7 +1743,7 @@ impl EndpointHold {
 /// started, else when it starts.
 pub(crate) fn serve_on(routes: &Arc<riffdb_api_grpc::GrpcDatabaseRoutes>) {
     let mut hold = ENDPOINT_HOLD.lock().unwrap_or_else(PoisonError::into_inner);
-    hold.routes = Some(Arc::clone(routes));
+    hold.routes = Some(Arc::downgrade(routes));
     hold.register();
 }
 
