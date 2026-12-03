@@ -780,3 +780,141 @@ async fn a_serial_emitter_decodes_each_segment_at_most_once_per_delivered_event(
     }
     Ok(())
 }
+
+/// The emitter's pause between event-emitting commands in the paced shape
+/// below, perf-surface's outbox variant at a 10 ms pause.
+const EMITTER_PAUSE: Duration = Duration::from_millis(10);
+/// Most commands, in parts per thousand, the census may find submitted
+/// while a group of transition frames alone was syncing: 84 without the
+/// hold and 26 to 29 with it in this shape on a debug build locally.
+const BEHIND_TRANSITION_SYNC_PERMILLE: u64 = 45;
+/// Ordered writers beside the emitter. Perf-surface measures one in a
+/// release build; a debug daemon spends several milliseconds of CPU on each
+/// command, so one writer seldom has a command in flight when a transition
+/// group syncs, and four restore the release build's command cadence.
+const HOLD_WRITERS: u64 = 4;
+
+/// Ordered writers commit without pause beside an emitter that commits an
+/// event every 10 ms. Without a hold each delivered event's claim and
+/// success frames sync on their own and the next ordered command waits
+/// behind that sync. Transition frames share the ordered writer's group sync
+/// (`ADR-0418` decision 1): a group of transition frames alone waits up to
+/// 2 ms for an active writer's next command and syncs
+/// with it, so few commands wait behind one.
+// req: EFF-002, CON-002
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ordered_writer_seldom_waits_behind_a_transition_only_sync() -> TestResult<()> {
+    // The database and its journal sit on a disk, whose syncs the census
+    // measures; the sink's own commits stay off it, as in the sustained
+    // case, so only the journal lane's syncs are measured.
+    let mut database = Database::with_outbox_on_disk("transition-hold", Profile::Standard)?;
+    database.spool_outbox_in_memory("transition-hold-spool")?;
+    let daemon = database.spawn(None)?;
+    let address = daemon.address()?;
+    database
+        .bootstrap_and_deploy_source(address, STREAMABLE_BUDGET_CONTRACT)
+        .await?;
+    let metadata = database.authenticated()?;
+    let mut client = connect(address).await?;
+    for client_index in 0..=HOLD_WRITERS {
+        let response = execute_raw(&mut client, &budget_for(client_index), &metadata).await?;
+        if response.status != v1::execute_command_response::CompletionStatus::Committed as i32 {
+            return Err(failure(format!("budget {client_index} was not created")));
+        }
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut writers = Vec::new();
+    for writer in 1..=HOLD_WRITERS {
+        let stop = Arc::clone(&stop);
+        let metadata = metadata.clone();
+        let mut client = connect(address).await?;
+        writers.push(tokio::spawn(async move {
+            let mut ordinal = 0_u64;
+            while !stop.load(Ordering::Acquire) {
+                let response =
+                    execute_raw(&mut client, &silent_budget_for(writer, ordinal), &metadata)
+                        .await?;
+                if response.status
+                    != v1::execute_command_response::CompletionStatus::Committed as i32
+                {
+                    return Err(failure(format!(
+                        "ordered write {writer}/{ordinal} completed as {}",
+                        response.status
+                    )));
+                }
+                ordinal += 1;
+            }
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(ordinal)
+        }));
+    }
+    let emitter = {
+        let stop = Arc::clone(&stop);
+        let metadata = metadata.clone();
+        let mut client = connect(address).await?;
+        tokio::spawn(async move {
+            let mut emitted = 0_u64;
+            while !stop.load(Ordering::Acquire) {
+                let response = execute_raw(
+                    &mut client,
+                    &allocation_for(SERIAL_EMITTER, emitted),
+                    &metadata,
+                )
+                .await?;
+                if response.status
+                    != v1::execute_command_response::CompletionStatus::Committed as i32
+                {
+                    return Err(failure(format!(
+                        "emission {emitted} completed as {}",
+                        response.status
+                    )));
+                }
+                emitted += 1;
+                // The workload's pacing, not a synchronization.
+                tokio::time::sleep(EMITTER_PAUSE).await;
+            }
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(emitted)
+        })
+    };
+    tokio::time::sleep(SERIAL_LOAD).await;
+    stop.store(true, Ordering::Release);
+    let emitted = emitter.await??;
+    let mut ordered = 0;
+    for writer in writers {
+        ordered += writer.await??;
+    }
+    database.wait_for_outbox_idle(address).await?;
+
+    let (stdout, stderr) = daemon.shutdown()?;
+    let all = stdout
+        .iter()
+        .chain(stderr.iter())
+        .cloned()
+        .collect::<Vec<_>>();
+    let frames = frame_census(&all)?;
+    eprintln!(
+        "journaled-transitions: paced emitter, {emitted} events beside {ordered} ordered \
+         writes: {frames:?}"
+    );
+    let field = |name: &str| {
+        frames
+            .get(name)
+            .copied()
+            .ok_or_else(|| failure(format!("the frame census has no {name}")))
+    };
+    let delivered = field("success_transitions")?;
+    if emitted == 0 || delivered < emitted {
+        return Err(failure(format!(
+            "{delivered} events delivered of {emitted} emitted"
+        )));
+    }
+    let commands = field("synced_commands")?;
+    let behind = field("commands_behind_transition_sync")?;
+    if commands == 0 || behind.saturating_mul(1_000) > commands * BEHIND_TRANSITION_SYNC_PERMILLE {
+        return Err(failure(format!(
+            "{behind} of {commands} commands were submitted while a group of transition frames \
+             alone was syncing; at most {BEHIND_TRANSITION_SYNC_PERMILLE} per thousand"
+        )));
+    }
+    Ok(())
+}

@@ -142,13 +142,37 @@ impl Database {
         Self::configured_with(label, profile, true, &retention)
     }
 
+    /// As [`Self::with_outbox`], in a scratch directory under the build's
+    /// target directory rather than the test data root, which may be
+    /// RAM-backed: for a test that measures the cost of the device's syncs.
+    pub(crate) fn with_outbox_on_disk(label: &str, profile: Profile) -> TestResult<Self> {
+        let scratch = riffdb_testkit::scratch::ScratchDir::new_in(
+            Path::new(env!("CARGO_TARGET_TMPDIR")).join("riffdb-disk-tests"),
+            label,
+        )?;
+        Self::in_scratch(scratch, profile, true, "")
+    }
+
     pub(crate) fn configured_with(
         label: &str,
         profile: Profile,
         outbox: bool,
         extra: &str,
     ) -> TestResult<Self> {
-        let scratch = riffdb_testkit::scratch::ScratchDir::new(label)?;
+        Self::in_scratch(
+            riffdb_testkit::scratch::ScratchDir::new(label)?,
+            profile,
+            outbox,
+            extra,
+        )
+    }
+
+    fn in_scratch(
+        scratch: riffdb_testkit::scratch::ScratchDir,
+        profile: Profile,
+        outbox: bool,
+        extra: &str,
+    ) -> TestResult<Self> {
         let root = scratch.path().to_path_buf();
         write_protected_file(&root.join("capability.keys"), CAPABILITY_KEY_DOCUMENT)?;
         write_protected_file(&root.join("idempotency.keys"), IDEMPOTENCY_KEY_DOCUMENT)?;
