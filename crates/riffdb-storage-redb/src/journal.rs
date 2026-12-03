@@ -3689,6 +3689,12 @@ fn journal_worker(
     // encoding started and its sync ended, for the outbox frame census.
     let mut transition_only_sync: Option<(Instant, Instant)> = None;
     let mut hold = lane_hold::TransitionHold::default();
+    // Test fixtures can switch the hold off, so a daemon test measures the
+    // ordered writer's waits against a baseline without it.
+    #[cfg(feature = "test-fixtures")]
+    let hold_enabled = std::env::var_os("RIFFDB_TEST_DISABLE_TRANSITION_HOLD").is_none();
+    #[cfg(not(feature = "test-fixtures"))]
+    let hold_enabled = true;
     loop {
         let first = match deferred.take() {
             Some(value) => value,
@@ -3719,14 +3725,14 @@ fn journal_worker(
         // A group of transition frames alone shares an active ordered
         // writer's group sync (ADR-0418 decision 1): it waits a bounded time
         // for that writer's next command. A command ends the wait.
-        let transitions_alone = deferred.is_none()
-            && batch
+        let deadline = hold.group_deadline(
+            batch
                 .iter()
-                .all(|submission| submission.frame.kind().is_transition());
-        if let Some(deadline) = transitions_alone
-            .then(|| hold.deadline(Instant::now()))
-            .flatten()
-        {
+                .map(|submission| submission.frame.kind().is_transition()),
+            deferred.is_some(),
+            Instant::now(),
+        );
+        if let Some(deadline) = deadline.filter(|_| hold_enabled) {
             let waited = lane_hold::hold_for_command(
                 deadline,
                 Instant::now,
@@ -3744,13 +3750,9 @@ fn journal_worker(
                     }
                     transition_count = next_transitions;
                     byte_count = next_bytes;
-                    let command = !next.frame.kind().is_transition();
+                    let transition = next.frame.kind().is_transition();
                     batch.push(next);
-                    if command {
-                        lane_hold::Admitted::SyncNow
-                    } else {
-                        lane_hold::Admitted::Transition
-                    }
+                    lane_hold::admission(transition)
                 },
             );
             crate::outbox_frame_census::FRAMES.transition_hold(waited);
