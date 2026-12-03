@@ -7953,9 +7953,12 @@ pub(crate) fn recorded_extent_profile_with_media(
         return Ok(None);
     }
     let data_bytes = read_selected_extent_header(&mut file, false)?.data_bytes;
-    Ok([JournalExtentProfile::Standard, JournalExtentProfile::Compact]
-        .into_iter()
-        .find(|profile| profile.extent_data_bytes() == data_bytes))
+    Ok([
+        JournalExtentProfile::Standard,
+        JournalExtentProfile::Compact,
+    ]
+    .into_iter()
+    .find(|profile| profile.extent_data_bytes() == data_bytes))
 }
 
 pub(crate) fn extent_uses_configured_capacity_with_media(

@@ -177,7 +177,13 @@ impl RedbOfflineRetention {
     /// daemon's exclusive open refuses it.
     fn recovered_view(
         &self,
-    ) -> Result<(Database, std::sync::Arc<crate::history_stub::HistoryResolver>), StorageError> {
+    ) -> Result<
+        (
+            Database,
+            std::sync::Arc<crate::history_stub::HistoryResolver>,
+        ),
+        StorageError,
+    > {
         let media = crate::media::RealJournalMedia;
         match crate::format_preflight::preflight_durable_format_path_with_media(
             &media,
@@ -218,13 +224,8 @@ impl RedbOfflineRetention {
             let present = crate::media::JournalMedia::try_exists(&media, &extent)
                 .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
             if present {
-                crate::journal::view_journal_path_with_media(
-                    &media,
-                    &engine,
-                    &extent,
-                    database_id,
-                )
-                .map_err(crate::store::recovery_journal_error)?;
+                crate::journal::view_journal_path_with_media(&media, &engine, &extent, database_id)
+                    .map_err(crate::store::recovery_journal_error)?;
             }
         }
         Ok((engine, history))

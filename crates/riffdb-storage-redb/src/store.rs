@@ -2704,10 +2704,12 @@ impl RedbStore {
     /// records none. Opening in another profile would restamp the active
     /// extent's capacity.
     pub(crate) fn open_offline_in_recorded_profile(path: &Path) -> Result<Self, StorageError> {
-        let profile =
-            crate::journal::recorded_extent_profile_with_media(&crate::media::RealJournalMedia, path)
-                .map_err(recovery_journal_error)?
-                .unwrap_or_default();
+        let profile = crate::journal::recorded_extent_profile_with_media(
+            &crate::media::RealJournalMedia,
+            path,
+        )
+        .map_err(recovery_journal_error)?
+        .unwrap_or_default();
         Self::open_with_commit_and_extent_profile(path, RedbCommitProfile::Standard, profile)
     }
 

@@ -566,7 +566,9 @@ fn a_dispatch_page_memo_charges_stubbed_segments_their_decoded_bytes() {
     };
     let page = SegmentMemo::page();
     for index in 0..PAGE_SEGMENTS {
-        let decoded = page.decode_through(&stub(index, 0), resolve(index)).unwrap();
+        let decoded = page
+            .decode_through(&stub(index, 0), resolve(index))
+            .unwrap();
         assert_eq!(*decoded, segments[index]);
         assert!(
             page.charged_bytes() <= PAGE_SEGMENT_BYTES,

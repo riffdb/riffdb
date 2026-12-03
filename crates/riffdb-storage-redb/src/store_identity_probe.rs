@@ -414,7 +414,8 @@ mod tests {
         let path = scratch.join("file");
         let original: Vec<u8> = (0..10_000_u32).map(|value| value as u8).collect();
         std::fs::write(&path, &original).unwrap();
-        let overlay = ReadOnlyOverlay::new(File::open(&path).unwrap(), OVERLAY_LIMIT_BYTES).unwrap();
+        let overlay =
+            ReadOnlyOverlay::new(File::open(&path).unwrap(), OVERLAY_LIMIT_BYTES).unwrap();
         let backend: &dyn redb::StorageBackend = &overlay;
 
         backend.write(4090, &[0xAA; 12]).unwrap();
