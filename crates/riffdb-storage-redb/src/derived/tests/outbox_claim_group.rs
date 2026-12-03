@@ -370,11 +370,12 @@ fn owned_outbox_port_preserves_atomic_claim_group_receipt() {
     assert!(dispatcher.has_undelivered_outbox().unwrap());
 }
 
-/// A dispatch page's memo (`ADR-0418` decision 3): its scan, claim and
-/// success re-read the rows of up to sixteen segments, and each row decodes
-/// once while its bytes are unchanged. A segment is served only for its own
-/// exact bytes; a refused decode drops every entry and is refused again on
-/// the next lookup; a row beyond the page's sixteen drops the memo first.
+/// A dispatch scope's memo (`ADR-0418` decision 3 and Amendment 2): its
+/// scans, claims and successes re-read the rows of up to two pages'
+/// segments, and each row decodes once while its bytes are unchanged. A
+/// segment is served only for its own exact bytes; a refused decode drops
+/// every entry and is refused again on the next lookup; a row beyond the
+/// bound evicts the oldest entry first.
 // req: EFF-002, REC-001
 #[test]
 fn a_dispatch_page_memo_decodes_each_segment_row_once() {
@@ -382,8 +383,9 @@ fn a_dispatch_page_memo_decodes_each_segment_row_once() {
     use crate::command_authority::{PAGE_SEGMENTS, SegmentMemo};
     let rows = (0..=PAGE_SEGMENTS as u64)
         .map(|index| {
-            let first = 1 + index * 4;
-            let commands = (first..first + 4)
+            // One command each: the fixture's capsules number at most 255.
+            let first = 1 + index;
+            let commands = (first..=first)
                 .map(|sequence| capsule(CommitSequence::new(sequence).unwrap()))
                 .collect::<Vec<_>>();
             segment(commands, None).1.as_bytes().to_vec()
@@ -423,7 +425,7 @@ fn a_dispatch_page_memo_decodes_each_segment_row_once() {
         after_refusal + 1,
         "a refusal drops the memo"
     );
-    // Sixteen rows fill the page; a seventeenth drops it before it is kept.
+    // The bound's rows fill the memo; one more evicts the oldest first.
     for row in &rows[1..PAGE_SEGMENTS] {
         page.decode(row).unwrap();
     }
@@ -433,6 +435,45 @@ fn a_dispatch_page_memo_decodes_each_segment_row_once() {
     assert_eq!(page.decodes(), full + 1);
     page.decode(&rows[0]).unwrap();
     assert_eq!(page.decodes(), full + 2, "a full page drops before keeping");
+}
+
+/// A page ends keeping only the next page's segments, for that page's
+/// success in the next dispatch: an entry whose segment holds a kept commit
+/// stays and is served without a decode; every other entry is dropped.
+// req: EFF-002, REC-001
+#[test]
+fn a_dispatch_scope_carries_only_the_next_page_segments() {
+    use super::follower_indexes::{capsule, segment};
+    use crate::command_authority::SegmentMemo;
+    let rows = (0..4_u64)
+        .map(|index| {
+            let first = 1 + index * 4;
+            let commands = (first..first + 4)
+                .map(|sequence| capsule(CommitSequence::new(sequence).unwrap()))
+                .collect::<Vec<_>>();
+            segment(commands, None).1.as_bytes().to_vec()
+        })
+        .collect::<Vec<_>>();
+    let page = SegmentMemo::page();
+    for row in &rows {
+        page.decode(row).unwrap();
+    }
+    assert_eq!(page.decodes(), 4);
+    // The next page's events sit in the second (commits 5 to 8) and fourth
+    // (13 to 16) segments.
+    page.retain_commits(&[
+        CommitSequence::new(6).unwrap(),
+        CommitSequence::new(16).unwrap(),
+    ]);
+    page.decode(&rows[1]).unwrap();
+    page.decode(&rows[3]).unwrap();
+    assert_eq!(page.decodes(), 4, "the kept segments are served");
+    page.decode(&rows[0]).unwrap();
+    page.decode(&rows[2]).unwrap();
+    assert_eq!(page.decodes(), 6, "the others were dropped");
+    page.retain_commits(&[]);
+    page.decode(&rows[1]).unwrap();
+    assert_eq!(page.decodes(), 7, "nothing kept, nothing served");
 }
 
 /// Replaces, or with `None` removes, the `COMMITS` row of the segment
@@ -542,8 +583,9 @@ fn a_dispatch_page_memo_charges_stubbed_segments_their_decoded_bytes() {
     const DECODED_BYTES: usize = 1024 * 1024;
     let segments = (0..PAGE_SEGMENTS as u64)
         .map(|index| {
-            let first = 1 + index * 4;
-            let commands = (first..first + 4)
+            // One command each: the fixture's capsules number at most 255.
+            let first = 1 + index;
+            let commands = (first..=first)
                 .map(|sequence| capsule(CommitSequence::new(sequence).unwrap()))
                 .collect::<Vec<_>>();
             segment(commands, None).0

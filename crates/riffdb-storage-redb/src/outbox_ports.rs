@@ -29,10 +29,11 @@ use crate::journal::transition_kill::TransitionLabel;
 /// ```
 pub struct RedbOutboxPorts {
     ports: RedbOperationalPorts,
-    /// The open dispatch page's decoded command segments (`ADR-0418`
-    /// decision 3): at most sixteen segments within a byte cap, matched on
-    /// the exact row bytes each scan and write re-reads, and dropped when the
-    /// page ends.
+    /// The open dispatch scope's decoded command segments (`ADR-0418`
+    /// decision 3): at most two pages' segments within a byte cap, matched
+    /// on the exact row bytes each scan and write re-reads. When a page ends
+    /// only the next page's segments are kept, for its success; the rest are
+    /// dropped.
     page: Option<SegmentMemo>,
 }
 
@@ -52,11 +53,22 @@ impl RedbOperationalPorts {
 
 impl OutboxRepository for RedbOutboxPorts {
     fn begin_outbox_page(&mut self) {
-        self.page = Some(SegmentMemo::page());
+        if self.page.is_none() {
+            self.page = Some(SegmentMemo::page());
+        }
     }
 
-    fn end_outbox_page(&mut self) {
-        self.page = None;
+    fn end_outbox_page(&mut self, next: &[EventId]) {
+        match &self.page {
+            Some(page) if !next.is_empty() => {
+                let commits = next
+                    .iter()
+                    .map(|event| event.commit_sequence())
+                    .collect::<Vec<_>>();
+                page.retain_commits(&commits);
+            }
+            Some(_) | None => self.page = None,
+        }
     }
 
     fn supports_outbox_claim_groups(&self) -> bool {

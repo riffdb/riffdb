@@ -1034,12 +1034,18 @@ pub trait OutboxRepository {
     /// page's scan and its claim, renew, success, retry and dead-letter writes
     /// may reuse work that depends only on bytes each re-reads, such as a
     /// decoded command segment. Every result and refusal is the one it
-    /// yields without the scope. The default keeps no scope.
+    /// yields without the scope. A scope the last page carried over
+    /// continues. The default keeps no scope.
     fn begin_outbox_page(&mut self) {}
 
-    /// Closes the scope [`Self::begin_outbox_page`] opened, dropping
-    /// whatever it held. Closing without an open scope does nothing.
-    fn end_outbox_page(&mut self) {}
+    /// Closes the scope [`Self::begin_outbox_page`] opened, keeping only
+    /// what it holds for the `next` page's events, whose scan and claim this
+    /// page made and whose success the next page makes, and dropping the
+    /// rest; with no `next` events it drops everything. Closing without an
+    /// open scope does nothing.
+    fn end_outbox_page(&mut self, next: &[EventId]) {
+        let _ = next;
+    }
 
     /// Declares real atomic successful-completion support. A repository that
     /// retains individual commits must keep this false.

@@ -437,9 +437,13 @@ type RememberedSegment = (Box<[u8]>, std::sync::Arc<StoredCommandSegmentV1>);
 /// memo holds one segment, so its memory is bounded by the largest segment.
 ///
 /// [`SegmentMemo::page`] holds up to [`PAGE_SEGMENTS`] segments charged
-/// within [`PAGE_SEGMENT_BYTES`], for one outbox dispatch page whose claim
-/// and success writes each re-read the same rows under their own writer
-/// lease (`ADR-0418` decision 3). Each entry is charged its row bytes plus
+/// within [`PAGE_SEGMENT_BYTES`], for the outbox dispatch scope from one
+/// page's scan and claim to its success, which re-read the same rows under
+/// their own writer leases (`ADR-0418` decision 3). With Amendment 2 a page's
+/// claim commits in the previous page's frame, so that scope spans two
+/// dispatches: [`SegmentMemo::retain_commits`] carries the next page's
+/// entries from one into the other, and every other entry is dropped. Each
+/// entry is charged its row bytes plus
 /// its decoded segment's canonical encoded bytes, so a history-stub row of
 /// about a hundred bytes is charged for the segment of up to 16 MiB it
 /// resolves to. Lookups still match on the exact bytes re-read, so a row
@@ -463,9 +467,12 @@ struct RememberedEntry {
     charge: usize,
 }
 
-/// The most segments one dispatch page's memo holds: a claim or success
-/// group observes at most sixteen events (`MAX_OUTBOX_CLAIM_GROUP_ENTRIES`).
-pub(crate) const PAGE_SEGMENTS: usize = 16;
+/// The most segments one dispatch scope's memo holds: two full pages of
+/// sixty-four events (`MAX_OUTBOX_CLAIM_GROUP_ENTRIES`), since one frame
+/// carries a page's successes and the next page's claims, after that next
+/// page's scan (`ADR-0418` Amendment 2), each event in its own segment at
+/// worst.
+pub(crate) const PAGE_SEGMENTS: usize = 2 * riffdb_storage_api::MAX_OUTBOX_CLAIM_GROUP_ENTRIES;
 /// The most bytes one dispatch page's memo is charged: row bytes plus
 /// decoded segment bytes over its entries.
 pub(crate) const PAGE_SEGMENT_BYTES: usize = 4 * 1024 * 1024;
@@ -562,6 +569,20 @@ impl SegmentMemo {
             charge,
         });
         Ok(segment)
+    }
+
+    /// Keeps only the entries whose segment holds one of `commits`, so a
+    /// dispatch scope carries the next page's segments and nothing else.
+    pub(crate) fn retain_commits(&self, commits: &[riffdb_types::CommitSequence]) {
+        let Ok(mut entries) = self.entries.lock() else {
+            return;
+        };
+        entries.retain(|entry| {
+            let segment = &entry.segment.1;
+            commits.iter().any(|commit| {
+                (segment.first_commit_sequence()..=segment.last_commit_sequence()).contains(commit)
+            })
+        });
     }
 
     /// The bytes the remembered entries are charged.

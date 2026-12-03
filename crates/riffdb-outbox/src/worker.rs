@@ -188,7 +188,13 @@ where
     pub fn dispatch_once(&mut self) -> Result<OutboxDispatchReport, OutboxWorkerError> {
         self.repository.begin_outbox_page();
         let dispatched = self.dispatch_page();
-        self.repository.end_outbox_page();
+        let next = self.lookahead.as_ref().map_or_else(Vec::new, |page| {
+            page.items
+                .iter()
+                .map(PendingOutboxItemV1::event_id)
+                .collect()
+        });
+        self.repository.end_outbox_page(&next);
         dispatched
     }
 

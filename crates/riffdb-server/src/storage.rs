@@ -2696,11 +2696,11 @@ impl OutboxRepository for SharedRedbOperationalPorts {
             .is_ok();
     }
 
-    fn end_outbox_page(&mut self) {
+    fn end_outbox_page(&mut self, next: &[riffdb_types::EventId]) {
         self.outbox_page = false;
         // A poisoned bridge holds no usable page; there is nothing to drop.
         let _ = self.with_outbox(|ports| {
-            ports.end_outbox_page();
+            ports.end_outbox_page(next);
             Ok(())
         });
     }

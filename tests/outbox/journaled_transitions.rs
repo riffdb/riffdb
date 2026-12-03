@@ -893,6 +893,87 @@ async fn a_serial_emitter_decodes_each_segment_at_most_once_per_delivered_event(
     Ok(())
 }
 
+/// Events one serial emitter leaves pending: more than two full 64-event
+/// pages, so delivering them commits combined success-and-claim frames.
+const BACKLOG_EVENTS: u64 = 140;
+
+/// One emitter commits event-emitting allocations one at a time with no
+/// outbox configured, so each event sits pending in its own command segment;
+/// the daemon then restarts with its outbox and delivers the backlog in full
+/// pages. A page's claim commits in the previous page's frame and its success
+/// in its own (`ADR-0418` Amendment 2), so the dispatch scope that reuses a
+/// decoded segment spans two dispatches. The census still counts at most one
+/// full segment decode under the writer lease per delivered event.
+// req: EFF-002, CON-002, CON-004
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backlog_of_single_command_segments_decodes_each_at_most_once() -> TestResult<()> {
+    let mut database = Database::new("serial-backlog", Profile::Standard)?;
+    let daemon = database.spawn(None)?;
+    let address = daemon.address()?;
+    database
+        .bootstrap_and_deploy_source(address, STREAMABLE_BUDGET_CONTRACT)
+        .await?;
+    let metadata = database.authenticated()?;
+    let mut client = connect(address).await?;
+    let response = execute_raw(&mut client, &budget_for(SERIAL_EMITTER), &metadata).await?;
+    if response.status != v1::execute_command_response::CompletionStatus::Committed as i32 {
+        return Err(failure("the emitter's budget was not created"));
+    }
+    for ordinal in 0..BACKLOG_EVENTS {
+        let response = execute_raw(
+            &mut client,
+            &allocation_for(SERIAL_EMITTER, ordinal),
+            &metadata,
+        )
+        .await?;
+        if response.status != v1::execute_command_response::CompletionStatus::Committed as i32 {
+            return Err(failure(format!(
+                "emission {ordinal} completed as {}",
+                response.status
+            )));
+        }
+    }
+    drop(client);
+    daemon.shutdown()?;
+
+    database.outbox = true;
+    database.write_configuration()?;
+    let daemon = database.spawn(None)?;
+    let address = daemon.address()?;
+    database.wait_for_outbox_idle(address).await?;
+    let (stdout, stderr) = daemon.shutdown()?;
+    let all = stdout
+        .iter()
+        .chain(stderr.iter())
+        .cloned()
+        .collect::<Vec<_>>();
+    let frames = frame_census(&all)?;
+    eprintln!("journaled-transitions: backlog of {BACKLOG_EVENTS} events: {frames:?}");
+    let field = |name: &str| {
+        frames
+            .get(name)
+            .copied()
+            .ok_or_else(|| failure(format!("the frame census has no {name}")))
+    };
+    let delivered = field("success_transitions")?;
+    let decodes = field("observe_decodes")?;
+    if delivered < BACKLOG_EVENTS {
+        return Err(failure(format!(
+            "{delivered} events delivered of {BACKLOG_EVENTS} pending"
+        )));
+    }
+    if field("combined_frames")? == 0 {
+        return Err(failure("the backlog committed no combined frame"));
+    }
+    if decodes > delivered {
+        return Err(failure(format!(
+            "{decodes} full segment decodes under the writer lease for {delivered} delivered \
+             events; at most one per event"
+        )));
+    }
+    Ok(())
+}
+
 /// The emitter's pause between event-emitting commands in the paced shape
 /// below, perf-surface's outbox variant at a 10 ms pause.
 const EMITTER_PAUSE: Duration = Duration::from_millis(10);
