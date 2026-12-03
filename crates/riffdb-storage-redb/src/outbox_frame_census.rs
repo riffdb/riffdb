@@ -6,7 +6,7 @@ use std::time::Instant;
 
 /// The number of outbox transition frame census fields.
 #[doc(hidden)]
-pub const OUTBOX_FRAME_CENSUS_FIELDS_V1: usize = 21;
+pub const OUTBOX_FRAME_CENSUS_FIELDS_V1: usize = 23;
 
 /// Closed field labels, in snapshot order: claim frames and the transitions
 /// they carry, success frames and theirs, every other outbox frame (renew,
@@ -25,7 +25,9 @@ pub const OUTBOX_FRAME_CENSUS_FIELDS_V1: usize = 21;
 /// an active ordered writer's command, and the microseconds they waited.
 /// Last, the outbox or event-consumer transition frames that met a journal
 /// suffix, overlay or checkpoint ceiling and took its bounded backpressure
-/// before admission (`ADR-0418` Amendment 1).
+/// before admission (`ADR-0418` Amendment 1). Then the combined frames of a
+/// success group and the next page's claim group, and the transitions they
+/// carry (`ADR-0418` Amendment 2).
 #[doc(hidden)]
 pub const OUTBOX_FRAME_CENSUS_LABELS_V1: [&str; OUTBOX_FRAME_CENSUS_FIELDS_V1] = [
     "claim_frames",
@@ -49,6 +51,8 @@ pub const OUTBOX_FRAME_CENSUS_LABELS_V1: [&str; OUTBOX_FRAME_CENSUS_FIELDS_V1] =
     "transition_holds",
     "transition_hold_us",
     "ceiling_waits",
+    "combined_frames",
+    "combined_transitions",
 ];
 
 pub(crate) static FRAMES: Census = Census::new();
@@ -93,6 +97,7 @@ impl Census {
         let base = match label {
             TransitionLabel::Claim => 0,
             TransitionLabel::Success => 2,
+            TransitionLabel::SuccessAndClaim => 21,
             _ => 4,
         };
         self.add(base, 1);
@@ -157,6 +162,7 @@ mod tests {
         census.frame(TransitionLabel::Claim, 3);
         census.frame(TransitionLabel::Success, 16);
         census.frame(TransitionLabel::Renew, 1);
+        census.frame(TransitionLabel::SuccessAndClaim, 128);
         let now = Instant::now();
         census.span(Phase::Stage, now, now);
         let values = census.snapshot();
@@ -167,7 +173,10 @@ mod tests {
         census.behind_transition_sync(std::time::Duration::from_micros(7));
         census.transition_hold(std::time::Duration::from_micros(900));
         census.ceiling_wait();
-        assert_eq!(&census.snapshot()[12..], &[2, 1, 1, 2, 1, 7, 1, 900, 1]);
+        assert_eq!(
+            &census.snapshot()[12..],
+            &[2, 1, 1, 2, 1, 7, 1, 900, 1, 1, 128]
+        );
         assert_eq!(
             OUTBOX_FRAME_CENSUS_LABELS_V1.len(),
             OUTBOX_FRAME_CENSUS_FIELDS_V1

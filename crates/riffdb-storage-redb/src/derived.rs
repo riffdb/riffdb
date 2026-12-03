@@ -3,6 +3,7 @@
 mod batch;
 pub(crate) mod checkpoint;
 mod outbox_claim_group;
+mod outbox_success_and_claim;
 mod outbox_success_group;
 mod outbox_write;
 pub(crate) mod source_base;
@@ -84,6 +85,24 @@ impl OutboxRepository for RedbOperationalPorts {
         group: &riffdb_storage_api::OutboxClaimGroupV1,
     ) -> Result<riffdb_storage_api::OutboxClaimGroupResultV1, StorageError> {
         outbox_claim_group::claim(self, None, group)
+    }
+
+    fn supports_outbox_succeed_and_claim(&self) -> bool {
+        true
+    }
+
+    fn succeed_and_claim_outbox(
+        &mut self,
+        successes: &riffdb_storage_api::OutboxSucceedGroupV1,
+        claims: &riffdb_storage_api::OutboxClaimGroupV1,
+    ) -> Result<
+        (
+            riffdb_storage_api::OutboxSucceedGroupResultV1,
+            riffdb_storage_api::OutboxClaimGroupResultV1,
+        ),
+        StorageError,
+    > {
+        outbox_success_and_claim::complete_and_claim(self, None, successes, claims)
     }
 
     fn has_undelivered_outbox(&self) -> Result<bool, StorageError> {
@@ -318,6 +337,23 @@ impl RedbOperationalPorts {
         page: Option<&SegmentMemo>,
     ) -> Result<riffdb_storage_api::OutboxSucceedGroupResultV1, StorageError> {
         outbox_success_group::complete(self, page, group)
+    }
+
+    /// [`OutboxRepository::succeed_and_claim_outbox`] through the open
+    /// dispatch page's memo.
+    pub(crate) fn succeed_and_claim_outbox_in(
+        &self,
+        successes: &riffdb_storage_api::OutboxSucceedGroupV1,
+        claims: &riffdb_storage_api::OutboxClaimGroupV1,
+        page: Option<&SegmentMemo>,
+    ) -> Result<
+        (
+            riffdb_storage_api::OutboxSucceedGroupResultV1,
+            riffdb_storage_api::OutboxClaimGroupResultV1,
+        ),
+        StorageError,
+    > {
+        outbox_success_and_claim::complete_and_claim(self, page, successes, claims)
     }
 }
 
@@ -2297,6 +2333,7 @@ mod tests {
     mod outbox_completion;
     #[cfg(target_os = "linux")]
     mod outbox_delivery_native;
+    mod outbox_success_and_claim;
     mod projection_batch;
     mod recovery_checkpoint_retention;
     mod source_base;

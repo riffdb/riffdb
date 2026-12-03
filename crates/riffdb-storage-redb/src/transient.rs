@@ -718,12 +718,18 @@ pub(crate) enum TransientIndexState {
 
 pub(crate) enum TransientIndexDelta {
     PendingOutboxInserted(Vec<EventId>),
-    /// At most sixteen exact Delivering-to-Delivered transitions committed
+    /// At most sixty-four exact Delivering-to-Delivered transitions committed
     /// together under the sole writer's mutation lease.
     OutboxSucceeded(Vec<EventId>),
-    /// At most sixteen exact pending-to-Delivering claims committed together
-    /// under the sole writer's mutation lease (ADR-0284).
+    /// At most sixty-four exact pending-to-Delivering claims committed
+    /// together under the sole writer's mutation lease (ADR-0284).
     OutboxClaimed(Vec<EventId>),
+    /// One success group then one claim group committed as one frame
+    /// (ADR-0418 Amendment 2), applied in that order.
+    OutboxSucceededAndClaimed {
+        succeeded: Vec<EventId>,
+        claimed: Vec<EventId>,
+    },
     /// A published command segment, with the exact canonical `COMMITS` row
     /// bytes the writer encoded when it has them. Those bytes seed the
     /// byte-checked payload cache, so the next writer's tail lookup does not
@@ -752,6 +758,7 @@ impl TransientIndexDelta {
             Self::PendingOutboxInserted(_)
             | Self::OutboxSucceeded(_)
             | Self::OutboxClaimed(_)
+            | Self::OutboxSucceededAndClaimed { .. }
             | Self::PendingOutboxMembership { .. }
             | Self::HistoryPruned { .. } => None,
         }
@@ -1393,6 +1400,10 @@ impl TransientIndexes {
                         undelivered: false,
                     });
                 }
+            }
+            TransientIndexDelta::OutboxSucceededAndClaimed { succeeded, claimed } => {
+                self.apply_disposable_delta(TransientIndexDelta::OutboxSucceeded(succeeded));
+                self.apply_disposable_delta(TransientIndexDelta::OutboxClaimed(claimed));
             }
             TransientIndexDelta::OutboxClaimed(events) => {
                 for event_id in events {

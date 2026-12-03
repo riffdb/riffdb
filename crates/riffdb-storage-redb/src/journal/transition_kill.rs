@@ -13,6 +13,9 @@ pub(crate) enum TransitionLabel {
     Renew,
     /// An outbox success or success group.
     Success,
+    /// One frame of a success group and the next page's claim group
+    /// (`ADR-0418` Amendment 2).
+    SuccessAndClaim,
     /// An outbox retry.
     Retry,
     /// An outbox dead letter.
@@ -32,6 +35,7 @@ impl TransitionLabel {
             Self::Claim => "claim",
             Self::Renew => "renew",
             Self::Success => "success",
+            Self::SuccessAndClaim => "success_and_claim",
             Self::Retry => "retry",
             Self::DeadLetter => "dead_letter",
             Self::Lease => "lease",

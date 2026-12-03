@@ -1077,6 +1077,36 @@ pub trait OutboxRepository {
         ))
     }
 
+    /// Declares real atomic success-and-claim support (`ADR-0418`
+    /// Amendment 2). A repository without one frame or transaction for both
+    /// groups must keep this false.
+    fn supports_outbox_succeed_and_claim(&self) -> bool {
+        false
+    }
+
+    /// Completes `successes`, then claims `claims` against the state those
+    /// successes leave, as one durable write: each group with its own checks
+    /// and typed result, carrying whatever applies. A group that applies
+    /// nothing (refused or wholly changed) leaves the other alone, and no
+    /// write when neither applies. The default refuses; it never disguises
+    /// separate commits as one.
+    fn succeed_and_claim_outbox(
+        &mut self,
+        _successes: &crate::OutboxSucceedGroupV1,
+        _claims: &crate::OutboxClaimGroupV1,
+    ) -> Result<
+        (
+            crate::OutboxSucceedGroupResultV1,
+            crate::OutboxClaimGroupResultV1,
+        ),
+        StorageError,
+    > {
+        Err(StorageError::new(
+            crate::StorageErrorKind::InvariantViolation,
+            None,
+        ))
+    }
+
     /// Returns whether any reciprocal authoritative intent remains undelivered.
     ///
     /// The default uses the bounded status scan. Stores with an exact

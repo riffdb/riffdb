@@ -82,6 +82,25 @@ impl OutboxRepository for RedbOutboxPorts {
             .succeed_outbox_group_in(group, self.page.as_ref())
     }
 
+    fn supports_outbox_succeed_and_claim(&self) -> bool {
+        OutboxRepository::supports_outbox_succeed_and_claim(&self.ports)
+    }
+
+    fn succeed_and_claim_outbox(
+        &mut self,
+        successes: &riffdb_storage_api::OutboxSucceedGroupV1,
+        claims: &riffdb_storage_api::OutboxClaimGroupV1,
+    ) -> Result<
+        (
+            riffdb_storage_api::OutboxSucceedGroupResultV1,
+            riffdb_storage_api::OutboxClaimGroupResultV1,
+        ),
+        StorageError,
+    > {
+        self.ports
+            .succeed_and_claim_outbox_in(successes, claims, self.page.as_ref())
+    }
+
     fn has_undelivered_outbox(&self) -> Result<bool, StorageError> {
         OutboxRepository::has_undelivered_outbox(&self.ports)
     }

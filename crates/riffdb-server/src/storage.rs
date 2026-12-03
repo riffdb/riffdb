@@ -2727,6 +2727,26 @@ impl OutboxRepository for SharedRedbOperationalPorts {
         self.with_outbox(|ports| OutboxRepository::claim_outbox_group(ports, group))
     }
 
+    fn supports_outbox_succeed_and_claim(&self) -> bool {
+        true
+    }
+
+    fn succeed_and_claim_outbox(
+        &mut self,
+        successes: &riffdb_storage_api::OutboxSucceedGroupV1,
+        claims: &riffdb_storage_api::OutboxClaimGroupV1,
+    ) -> Result<
+        (
+            riffdb_storage_api::OutboxSucceedGroupResultV1,
+            riffdb_storage_api::OutboxClaimGroupResultV1,
+        ),
+        StorageError,
+    > {
+        self.with_outbox(|ports| {
+            OutboxRepository::succeed_and_claim_outbox(ports, successes, claims)
+        })
+    }
+
     fn has_undelivered_outbox(&self) -> Result<bool, StorageError> {
         OutboxRepository::has_undelivered_outbox(&self.shared)
     }
