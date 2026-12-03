@@ -45,6 +45,8 @@ mod membership;
 #[allow(dead_code)]
 #[path = "replication_follower/oracle.rs"]
 mod oracle;
+#[path = "replication_control_plane/promote.rs"]
+mod promote;
 #[path = "replication_control_plane/reads.rs"]
 mod reads;
 #[allow(dead_code)]

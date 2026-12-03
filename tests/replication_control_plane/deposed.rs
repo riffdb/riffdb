@@ -18,7 +18,7 @@ fn instance(voters: &Voters, id: u64) -> Option<riffdb_types::StoreInstanceId> {
 
 /// Waits until nodes 2 and 3 both applied commit `written`, so the one not
 /// designated is exactly at the designee's predecessor tail.
-async fn applied_by_both(voters: &Voters, written: u64, deadline: Instant) {
+pub(super) async fn applied_by_both(voters: &Voters, written: u64, deadline: Instant) {
     for id in [2, 3] {
         while super::fences::applied_on(voters, id)
             .await
@@ -1110,9 +1110,12 @@ async fn a_truncation_killed_at_each_step_resumes_inside_its_receipt() {
 
 /// Amendment 8 decisions 4, 5 and 9: the deposed primary's epoch was
 /// designated under local acknowledgement, and its clean-close receipt is
-/// past T. The open is answered `HISTORY_DIVERGED`: no receipt is written,
-/// the store's bytes and tail are unchanged, and the node keeps reopening.
-/// RED: the answer is `FOREIGN_LINEAGE`.
+/// past T. Under local acknowledgement no designation is automatic: the
+/// operator forks it away with `cluster promote --target --accept-loss`
+/// (ADR-0387 decision 12 and Amendment 3). The open is answered
+/// `HISTORY_DIVERGED`: no receipt is written, the store's bytes and tail are
+/// unchanged, and the node keeps reopening. RED: the answer is
+/// `FOREIGN_LINEAGE`.
 // req: CPC-011, CPC-019
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_local_acknowledgement_suffix_is_refused_as_history_diverged() {
@@ -1121,21 +1124,6 @@ async fn a_local_acknowledgement_suffix_is_refused_as_history_diverged() {
     voters.form(&[], deadline).await;
     let acknowledged = released_on(&voters, 1, 0x72, deadline).await;
     applied_by_both(&voters, acknowledged.commit_sequence.unwrap(), deadline).await;
-    // Automatic failover from here on; node 1's designation keeps its local
-    // acknowledgement.
-    super::membership::change(
-        &voters,
-        1,
-        Some(v1::change_cluster_request::Change::SetPolicy(
-            v1::ClusterPolicy {
-                mode: v1::ClusterAcknowledgementMode::Quorum as i32,
-                acknowledgement_count: 1,
-                auto_failover: true,
-            },
-        )),
-    )
-    .await
-    .expect("the policy changes");
     voters.stop(1);
     let tail = primary_history(&voters, 1).tail();
     let bytes = store_files(&voters, 1)
@@ -1145,7 +1133,13 @@ async fn a_local_acknowledgement_suffix_is_refused_as_history_diverged() {
             (path, content)
         })
         .collect::<Vec<_>>();
-    let (designee, _) = await_designee(&voters, None, deadline);
+    // The survivors leave the designation to an operator, whose promotion
+    // records the accepted loss of node 1's local epoch.
+    let designee = super::promote::await_operator(&voters, deadline);
+    let designated = super::promote::promote(&voters, designee, designee, true)
+        .await
+        .expect("the operator promotes the leader");
+    assert_eq!(designated.designated_node_id, designee);
     // Node 1 applies the designation before any primary open, so its store
     // is deposed at start and its primary open writes no frame.
     voters.start(1, &[("RIFFDB_TEST_HOLD_PRIMARY_OPEN_UNTIL_DEPOSED", "1")]);
