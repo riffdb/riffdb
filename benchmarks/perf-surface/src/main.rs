@@ -91,6 +91,9 @@ fn main() -> std::process::ExitCode {
 }
 
 fn report_row(measurement: &VariantMeasurement) {
+    if let Some(census) = &measurement.frame_census {
+        println!("perf-surface {name} {census}", name = measurement.name);
+    }
     println!(
         "perf-surface {name} documents={documents} clients={clients} \
          docs_per_s={rate:.0} \

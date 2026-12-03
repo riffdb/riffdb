@@ -111,6 +111,10 @@ pub struct VariantMeasurement {
     /// Event-emitting commands the paced emitter committed in the window, for
     /// the outbox and emitting variants; `None` without an emitter.
     pub emitted: Option<u64>,
+    /// The last `riffdb-outbox-transition-frames-v1` census line, as emitted:
+    /// outbox frames by kind, their transitions, and their writer-lease and
+    /// wait microseconds. `None` when the daemon emitted none.
+    pub frame_census: Option<String>,
     /// Median and 99th percentile latency of the timed writes.
     pub write_p50: Duration,
     /// See [`Self::write_p50`].
@@ -602,6 +606,10 @@ pub async fn measure_variant_with(
     let in_place_on_demand = parse_spare_census_field(&stderr, "in_place_on_demand");
     let checkpoint_rotation_waits = parse_spare_census_field(&stderr, "checkpoint_rotation_waits");
     let outbox_drains = parse_outbox_drains(stderr.iter().chain(stdout.iter()));
+    let frame_census = stderr.iter().chain(stdout.iter()).rev().find_map(|line| {
+        line.find("riffdb-outbox-transition-frames-v1\t")
+            .map(|start| line[start..].trim_end_matches(['"', '}']).to_owned())
+    });
 
     Ok(VariantMeasurement {
         name: name.to_owned(),
@@ -617,6 +625,7 @@ pub async fn measure_variant_with(
         checkpoint_rotation_waits,
         outbox_drains,
         emitted: emitted_events,
+        frame_census,
         write_p50,
         write_p99,
         write_max,
