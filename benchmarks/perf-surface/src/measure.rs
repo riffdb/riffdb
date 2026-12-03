@@ -103,6 +103,11 @@ pub struct VariantMeasurement {
     /// (ADR-0417 decisions 3 and 6), from the journal spare census. `None`
     /// for a daemon that does not report them.
     pub checkpoint_rotation_waits: Option<u64>,
+    /// Outbox or consumer transitions that drained the journal suffix or
+    /// committed directly (the gate_wait, engine_open, begin_held and
+    /// commit_finish counts of the last outbox native stage census), which
+    /// ADR-0418 requires to be zero. `None` when no census was emitted.
+    pub outbox_drains: Option<u64>,
     /// Median and 99th percentile latency of the timed writes.
     pub write_p50: Duration,
     /// See [`Self::write_p50`].
@@ -243,6 +248,38 @@ pub async fn measure_variant_delivering(
     source: &str,
     documents: u64,
     concurrency: usize,
+    outbox: bool,
+) -> Result<VariantMeasurement, SessionError> {
+    measure_variant_with(
+        binary,
+        run_dir,
+        name,
+        source,
+        documents,
+        concurrency,
+        outbox,
+        outbox,
+    )
+    .await
+}
+
+/// As [`measure_variant_delivering`], choosing the timed writers' workload
+/// apart from delivery: with `ordered` they create workspaces, which emit
+/// nothing. The ordered variant runs that workload with no outbox and no
+/// emitter, the same build's no-outbox comparison for the outbox variant
+/// (ADR-0418's perf gate).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the measurement's inputs are independent and explicit"
+)]
+pub async fn measure_variant_with(
+    binary: &Path,
+    run_dir: &Path,
+    name: &str,
+    source: &str,
+    documents: u64,
+    concurrency: usize,
+    ordered: bool,
     outbox: bool,
 ) -> Result<VariantMeasurement, SessionError> {
     let concurrency = concurrency.max(1);
@@ -388,7 +425,7 @@ pub async fn measure_variant_delivering(
             let mut index = start;
             let mut latencies = Vec::new();
             while index < documents {
-                if outbox {
+                if ordered {
                     let mut created = [0_u8; 16];
                     created[..8].copy_from_slice(&index.to_be_bytes());
                     created[8] = 0x0B;
@@ -547,8 +584,8 @@ pub async fn measure_variant_delivering(
     let rotation_waits = parse_rotation_waits(&stderr);
     let rotations = parse_rotations(&stderr).or_else(|| parse_checkpoint_starts(&stdout));
     let in_place_on_demand = parse_spare_census_field(&stderr, "in_place_on_demand");
-    let checkpoint_rotation_waits =
-        parse_spare_census_field(&stderr, "checkpoint_rotation_waits");
+    let checkpoint_rotation_waits = parse_spare_census_field(&stderr, "checkpoint_rotation_waits");
+    let outbox_drains = parse_outbox_drains(stderr.iter().chain(stdout.iter()));
 
     Ok(VariantMeasurement {
         name: name.to_owned(),
@@ -562,6 +599,7 @@ pub async fn measure_variant_delivering(
         rotations,
         in_place_on_demand,
         checkpoint_rotation_waits,
+        outbox_drains,
         write_p50,
         write_p99,
         write_max,
@@ -628,6 +666,28 @@ fn outbox_delivery(
 }
 
 /// Reads one numeric field of the journal spare census on stderr.
+/// The outbox native stages that drain the journal suffix or commit a
+/// transition directly (ADR-0418).
+const DRAIN_STAGES: [&str; 4] = ["gate_wait", "engine_open", "begin_held", "commit_finish"];
+
+/// Sums the drain stage counts of the last outbox native stage census.
+fn parse_outbox_drains<'a>(lines: impl Iterator<Item = &'a String>) -> Option<u64> {
+    let line = lines
+        .filter_map(|line| {
+            line.find("riffdb-outbox-native-stages-v1\t")
+                .map(|start| &line[start..])
+        })
+        .last()?;
+    let mut drains = 0_u64;
+    for field in line.split('\t').skip(1) {
+        let (label, values) = field.split_once('=')?;
+        if DRAIN_STAGES.contains(&label) {
+            drains += values.split(',').next()?.trim().parse::<u64>().ok()?;
+        }
+    }
+    Some(drains)
+}
+
 fn parse_spare_census_field(stderr: &[String], name: &str) -> Option<u64> {
     stderr
         .iter()
