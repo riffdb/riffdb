@@ -34,8 +34,15 @@ impl SharedRedb {
             return Err(storage_error(StorageErrorKind::Unavailable));
         }
         // Check before capturing a root: that operation can otherwise wait for
-        // native publication. No receiver or sealer is joined under this lease.
-        // Foreground checkpoint installation keeps its existing protocol.
+        // native publication. No receiver or sealer is joined under this
+        // lease. A finished checkpoint is installed here without waiting, as
+        // a writer's begin installs it, so a source turn on an idle primary
+        // does not wait for a writer (ADR-0417 decision 9); an unfinished one
+        // yields, and the caller waits for it off the lease. Installation
+        // still requires quiescence: a writer's unpublished frame defers it.
+        if self.async_checkpoint_in_flight()? {
+            self.poll_async_checkpoint_locked(false)?;
+        }
         if self.source_checkpoint_publication_pending()? {
             return Ok(Readiness::CheckpointPublication);
         }
@@ -66,11 +73,11 @@ impl SharedRedb {
             // Inspect the existing publication metadata only. The general
             // accessor can create a journal lane; absence here proves no
             // in-memory suffix and must not initialize one during admission.
-            let runtime = self
+            let runtime_guard = self
                 .journal_runtime
                 .lock()
                 .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
-            let Some(runtime) = runtime.as_ref() else {
+            let Some(runtime) = runtime_guard.as_ref() else {
                 self.mutation_gate.clear_source_publication_request()?;
                 return Ok(Readiness::Ready);
             };
@@ -79,10 +86,15 @@ impl SharedRedb {
                 counts[0] <= crate::journal::SOURCE_SUFFIX_TRANSITIONS
                     && counts[3] <= crate::journal::SOURCE_SUFFIX_BYTES
             }) {
-                if unpublished_suffix_is_accounted(runtime) || counts.is_some() {
-                    // Only suggest the existing ordinary checkpoint. This
-                    // refused source turn does not materialize, rotate, join
-                    // or alter the authority of any acknowledged frame.
+                let requested = unpublished_suffix_is_accounted(runtime) || counts.is_some();
+                if requested {
+                    // ADR-0417 decision 9: an oversized suffix yields, and the
+                    // checkpoint is started if none is in flight; the caller
+                    // releases the lease, waits off it for that checkpoint and
+                    // retries. This refused source turn does not materialize,
+                    // rotate, join or alter the authority of any acknowledged
+                    // frame: it only starts the ordinary in-place checkpoint,
+                    // which runs off the lease.
                     self.mutation_gate.note_source_publication_request()?;
                 }
                 let unpublished = runtime.unpublished_transitions != 0
@@ -112,6 +124,15 @@ impl SharedRedb {
                         u64::try_from(runtime.suffix_frames.len()).unwrap_or(u64::MAX),
                     ],
                 )?;
+                let published = counts.is_some();
+                drop(runtime_guard);
+                if published {
+                    // A published oversized suffix: start the checkpoint
+                    // under this exclusive lease, as a writer's begin would,
+                    // never waiting for it. An unpublished frame belongs to
+                    // its writer, whose FIFO publication starts it instead.
+                    self.maybe_start_async_checkpoint()?;
+                }
                 return Ok(Readiness::PendingJournal);
             }
             if runtime.suffix_transitions == 0 {
@@ -316,5 +337,34 @@ impl SharedRedb {
         let _ = completion.poll(true);
         let _lease = self.mutation_gate.acquire()?;
         self.poll_async_checkpoint_locked(false)
+    }
+}
+
+impl SharedRedb {
+    /// After a source turn yielded, waits off the lease until the checkpoint
+    /// it is waiting for finishes or `deadline` passes (ADR-0417 decision 9).
+    /// Returns false at once when the turn did not yield for a checkpoint, so
+    /// a busy-writer or qualification yield retries as before.
+    pub(crate) fn wait_for_source_checkpoint(
+        &self,
+        deadline: std::time::Instant,
+    ) -> Result<bool, StorageError> {
+        if !self.mutation_gate.source_checkpoint_requested()?
+            && !self.source_checkpoint_publication_pending()?
+        {
+            return Ok(false);
+        }
+        let completion = self
+            .journal_checkpoint
+            .lock()
+            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?
+            .as_ref()
+            .and_then(|checkpoint| checkpoint.completion.clone());
+        // A finished checkpoint awaiting installation has no completion left
+        // to wait for; the retried turn installs it.
+        if let Some(completion) = completion {
+            completion.wait_until(deadline);
+        }
+        Ok(true)
     }
 }

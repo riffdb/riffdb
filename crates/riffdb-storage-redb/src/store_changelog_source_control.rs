@@ -456,6 +456,11 @@ impl RedbOperationalPorts {
 }
 
 impl ReplicationSourceControl {
+    /// The store this control serves, for a wait taken with no lock held.
+    pub(crate) fn shared_store(&self) -> Arc<SharedRedb> {
+        Arc::clone(&self.shared)
+    }
+
     pub(crate) fn source_pacing_excluded_wait_us(&self) -> u64 {
         self.source_pacing_excluded_wait_us
     }

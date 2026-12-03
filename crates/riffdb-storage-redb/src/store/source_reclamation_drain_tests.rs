@@ -955,21 +955,21 @@ fn oversized_acknowledged_source_suffix_progresses_through_an_ordinary_checkpoin
             ports.shared.prepare_online_source_root().unwrap(),
             Readiness::PendingJournal
         ));
+        // The refused turn starts the ordinary checkpoint and returns without
+        // waiting for it or installing it (ADR-0417 decision 9).
         assert_eq!(
             ports.shared.capture_checkpoint_root().unwrap().identity(),
             publication_before
         );
-        assert_eq!(ports.shared.journal_suffix_activity().unwrap().1, 257);
-        assert!(!ports.shared.async_checkpoint_in_flight().unwrap());
+        assert!(
+            ports.shared.async_checkpoint_in_flight().unwrap(),
+            "a known source backlog must not wait for the much larger capacity trigger"
+        );
         drop(lease);
     }
-    // An ordinary subsequent writer performs existing checkpoint preparation;
-    // the refused source turn neither drains nor waits under its lease.
+    // An ordinary writer neither starts a second checkpoint nor waits.
     let ordinary = ports.begin_deferred_service_audit_write().unwrap();
-    assert!(
-        ports.shared.async_checkpoint_in_flight().unwrap(),
-        "a known source backlog must not wait for the much larger capacity trigger"
-    );
+    assert!(ports.shared.async_checkpoint_in_flight().unwrap());
     ordinary.abort().unwrap();
     {
         let writer = ports.shared.mutation_gate.acquire().unwrap();
@@ -1078,13 +1078,15 @@ fn source_drain_observations_distinguish_unpublished_unknown_and_oversized_work(
         );
         assert_eq!(observed[5], u64::from(reason == 0));
         assert_eq!(observed[6], u64::from(reason == 0));
-        assert_eq!(
-            ports
+        // Only a published oversized suffix requests and starts the
+        // checkpoint, which consumes the checkpoint request; the publication
+        // request stays for the next ordinary writer (ADR-0417 decision 9).
+        assert!(
+            !ports
                 .shared
                 .mutation_gate
                 .source_checkpoint_requested()
-                .unwrap(),
-            reason == 2
+                .unwrap()
         );
         assert_eq!(
             ports
@@ -1092,6 +1094,10 @@ fn source_drain_observations_distinguish_unpublished_unknown_and_oversized_work(
                 .mutation_gate
                 .source_publication_requested()
                 .unwrap(),
+            reason == 2
+        );
+        assert_eq!(
+            ports.shared.async_checkpoint_in_flight().unwrap(),
             reason == 2
         );
         assert_eq!(ports.shared.durable_commit_epoch(), epoch);

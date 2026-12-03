@@ -228,6 +228,7 @@ impl ReplicationSourceControl {
         let Some(publication) = barrier.acknowledge_follower(hold, &before)? else {
             return Ok(false);
         };
+        crate::source_turn_evidence::hold_advance(&hold.id(), "registration");
         let result = self
             .online_validation
             .as_mut()

@@ -413,6 +413,16 @@ impl BootstrapSourceJobs {
             if complete {
                 return Ok(());
             }
+            // A source turn that yielded for a checkpoint started it, or
+            // installed a finished one; wait for it off the lease, bounded by
+            // this request's deadline, before retrying (ADR-0417 decision 9).
+            // Any other yield retries at once, as before.
+            let std_deadline = deadline.into_std();
+            owner = run_step(owner, deadline, move |preparation| {
+                preparation.wait_for_source_checkpoint(std_deadline)?;
+                Ok(preparation)
+            })
+            .await?;
             tokio::task::yield_now().await;
         }
     }

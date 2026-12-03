@@ -23,6 +23,24 @@ impl CheckpointCompletion {
         result.clone()
     }
 
+    /// Waits until the checkpoint finishes or `deadline` passes, whichever is
+    /// first, and reports whether it finished. Holds no storage lock or gate.
+    pub(super) fn wait_until(&self, deadline: std::time::Instant) -> bool {
+        let Ok(mut result) = self.result.lock() else {
+            return true;
+        };
+        while result.is_none() {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            result = match self.changed.wait_timeout(result, remaining) {
+                Ok((result, _)) => result,
+                Err(_) => return true,
+            };
+        }
+        true
+    }
+
     fn publish(&self, outcome: Result<(), StorageError>) {
         let mut result = match self.result.lock() {
             Ok(result) => result,
@@ -77,6 +95,22 @@ mod tests {
         for reader in readers {
             reader.join().unwrap();
         }
+        assert!(completion.poll(false).unwrap().is_ok());
+    }
+
+    /// A source turn's wait off the lease ends at its deadline when the
+    /// checkpoint is unfinished, and at once when it has finished, without
+    /// consuming the result the installing poll reads.
+    // req: REC-001, END-008
+    #[test]
+    fn a_bounded_wait_ends_at_its_deadline_or_at_completion() {
+        let completion = Arc::new(CheckpointCompletion::default());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(20);
+        assert!(!completion.wait_until(deadline));
+        assert!(std::time::Instant::now() >= deadline);
+        assert!(completion.poll(false).is_none());
+        CheckpointPublisher(Arc::clone(&completion)).publish(Ok(()));
+        assert!(completion.wait_until(std::time::Instant::now()));
         assert!(completion.poll(false).unwrap().is_ok());
     }
 

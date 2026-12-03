@@ -3981,6 +3981,7 @@ pub(crate) fn record_rotation(trigger: RotationTrigger) {
 /// Counts one started in-place checkpoint, by trigger.
 pub(crate) fn record_in_place_checkpoint(trigger: InPlaceTrigger) {
     IN_PLACE_CHECKPOINTS_BY_TRIGGER[trigger.slot()].fetch_add(1, Ordering::Relaxed);
+    crate::source_turn_evidence::in_place(matches!(trigger, InPlaceTrigger::OnDemand));
 }
 
 /// Counts one rotation that found no published spare and completed one on

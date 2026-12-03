@@ -153,6 +153,7 @@ impl ExclusiveGate {
             state.source.checkpoint_requested = true;
             state.source.publication_requested = true;
         }
+        crate::source_turn_evidence::source_request();
         Ok(())
     }
 

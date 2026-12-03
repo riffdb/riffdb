@@ -115,6 +115,20 @@ impl RedbFollowerAcknowledgementPreparation {
         }
     }
 
+    /// After a submitted acknowledgement's source turn yielded, waits with no
+    /// lease or lock held until the checkpoint it yielded for finishes or
+    /// `deadline` passes (ADR-0417 decision 9). Returns at once when the turn
+    /// did not yield for a checkpoint, so other yields retry as before.
+    pub fn wait_for_source_checkpoint(&self, deadline: std::time::Instant) -> Result<(), Refusal> {
+        let shared = self
+            .control
+            .lock()
+            .map_err(|_| unavailable())?
+            .shared_store();
+        shared.wait_for_source_checkpoint(deadline)?;
+        Ok(())
+    }
+
     #[must_use]
     pub const fn request(&self) -> riffdb_storage_api::ReplicationFollowerAcknowledgementV3 {
         self.request

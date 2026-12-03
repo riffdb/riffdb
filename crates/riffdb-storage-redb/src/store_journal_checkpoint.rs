@@ -358,7 +358,9 @@ impl SharedRedb {
             crate::journal::transition_kill::TransitionKillStep::AfterCheckpointCommit,
             batch.frames.iter().map(|frame| frame.frame_hash),
         );
-        carried.committed_now(&self.hold_advance_offers);
+        for outcome in carried.committed_now(&self.hold_advance_offers) {
+            crate::source_turn_evidence::hold_advance(&outcome.hold, "checkpoint");
+        }
         #[cfg(test)]
         crate::changelog_v3_journal::recovery_crash_edge("checkpoint-committed");
         Ok(())

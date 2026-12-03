@@ -447,8 +447,11 @@ impl SharedRedb {
             .map(drop)
     }
 
-    /// The checkpoint a bounded source drain asks for: in place, unless the
-    /// extent is full or must reanchor (ADR-0417 decision 2).
+    /// A checkpoint started now whatever the schedule: in place, unless the
+    /// extent is full or must reanchor (ADR-0417 decision 2). Only tests and
+    /// fixtures start one directly; production starts through the schedule
+    /// or a source request.
+    #[cfg(any(test, feature = "test-fixtures"))]
     pub(super) fn start_async_checkpoint_for_direct_write(
         self: &Arc<Self>,
     ) -> Result<CheckpointStart, StorageError> {

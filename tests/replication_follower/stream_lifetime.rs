@@ -1184,3 +1184,220 @@ async fn a_saga_workload_keeps_a_completed_acknowledgement_validation() {
     stop(&mut follower);
     stop(&mut primary);
 }
+
+/// Past the promoted primary's 256-transition source suffix bound, so the
+/// re-attaching follower's acknowledgement yields for a checkpoint.
+const OVERSIZED_SUFFIX_AUDITS: u32 = 400;
+/// A delta-switchover attach's source checkpoint requests: one turn starts
+/// the checkpoint and later turns wait for it off the lease, so a handful
+/// suffice; a spinning retry makes thousands.
+const SOURCE_REQUESTS_PER_ATTACH: usize = 16;
+/// An idle promoted primary installs the attach's checkpoint itself.
+const IDLE_ATTACH_WITHIN: Duration = Duration::from_secs(10);
+/// A loaded attach's bound, which load only shortens: writers' begins also
+/// start and install checkpoints.
+const LOADED_ATTACH_WITHIN: Duration = Duration::from_secs(30);
+const REATTACH_HOLD: u8 = 0x5e;
+
+/// One administration write refused for authority; it still journals an
+/// audit. `n` keys its request id, unique across the test.
+async fn numbered_denied_audit(fixture: &Fixture, node: &str, replicator: &CallMetadata, n: u32) {
+    let mut random = [0x77_u8; 10];
+    random[..4].copy_from_slice(&n.to_be_bytes());
+    let request_id = riffdb_types::RequestId::from_unix_milliseconds_and_random(2000, random)
+        .unwrap()
+        .as_bytes()
+        .to_vec();
+    let denied = fixture
+        .client(node)
+        .await
+        .revoke_capability(
+            v1::RevokeCapabilityRequest {
+                request_id,
+                capability_id: capability_id(1).as_bytes().to_vec(),
+                reason: v1::RevocationReason::Requested as i32,
+            },
+            replicator,
+        )
+        .await;
+    assert!(denied.is_err(), "the replication principal may not revoke");
+}
+
+/// What the promoted primary's source turns recorded for the attach, up to
+/// the re-attaching hold's first advance.
+struct AttachEvidence {
+    /// Time from the attach to the hold's first advance, if within the bound.
+    advanced_after: Option<Duration>,
+    /// Source checkpoint requests before that advance.
+    requests: usize,
+    /// On-demand in-place checkpoints before that advance.
+    on_demand: usize,
+    /// The transaction kind of the hold's first advance.
+    first_advance: Option<String>,
+}
+
+fn attach_evidence(log: &std::path::Path, hold: &str) -> (usize, usize, Option<String>) {
+    let text = std::fs::read_to_string(log).unwrap_or_default();
+    let (mut requests, mut on_demand) = (0, 0);
+    for line in text.lines() {
+        match line.split(' ').collect::<Vec<_>>().as_slice() {
+            ["source_request"] => requests += 1,
+            ["in_place", "on_demand"] => on_demand += 1,
+            ["hold_advance", by, id] if *id == hold => {
+                return (requests, on_demand, Some((*by).to_owned()));
+            }
+            _ => {}
+        }
+    }
+    (requests, on_demand, None)
+}
+
+/// A switchover's phases on a promoted primary whose published suffix is
+/// past the source bound, then the demoted primary's delta-switchover
+/// attach, with ordinary administration writes beside it when `load`.
+async fn delta_switchover_attach(load: bool) -> AttachEvidence {
+    use super::switchover_lineage::{
+        FOLLOWER, PRIMARY, Pair, attach, attachment, pair, prepare, promotion, register, target,
+    };
+    let fixture = Fixture::with_peers(&[]);
+    let log = fixture.root().join("source-turns.log");
+    let log_env = log.to_str().unwrap().to_owned();
+    let Pair {
+        mut a,
+        mut b,
+        lineage,
+        admin,
+        fence,
+        replication,
+        generation,
+    } = pair(
+        &fixture,
+        &[],
+        &[("RIFFDB_TEST_SOURCE_TURNS", log_env.as_str())],
+    )
+    .await;
+    let current = target(lineage, lineage.leadership_epoch().get(), 1);
+    let prepared = prepare(&fixture, PRIMARY, &fence, current.clone(), generation, 0x40).await;
+    let mut promoted = fixture.client(FOLLOWER).await;
+    let receipt = promoted
+        .promote_follower(promotion(current.clone(), generation, 0x40), &admin)
+        .await
+        .unwrap()
+        .receipt
+        .unwrap();
+    register(
+        &mut promoted,
+        &admin,
+        v1::ReplicationFollowerTarget {
+            leadership_epoch: receipt.leadership_epoch,
+            hold_id: vec![REATTACH_HOLD; 16],
+            ..current
+        },
+        0x44,
+    )
+    .await;
+    drop(promoted);
+    let replicator = CallMetadata::authenticated(BearerCredential::new(&replication).unwrap());
+    for n in 0..OVERSIZED_SUFFIX_AUDITS {
+        numbered_denied_audit(&fixture, FOLLOWER, &replicator, n).await;
+    }
+    // Only the attach's source turns count from here.
+    std::fs::write(&log, "").unwrap();
+    let hold = format!("{REATTACH_HOLD:02x}").repeat(16);
+    let bound = if load {
+        LOADED_ATTACH_WITHIN
+    } else {
+        IDLE_ATTACH_WITHIN
+    };
+    let started = Instant::now();
+    attach(
+        &fixture,
+        PRIMARY,
+        &fence,
+        attachment(&fixture, FOLLOWER, prepared, &receipt, REATTACH_HOLD, 0x40),
+    )
+    .await;
+    let mut n = OVERSIZED_SUFFIX_AUDITS;
+    let evidence = loop {
+        let (requests, on_demand, first_advance) = attach_evidence(&log, &hold);
+        if first_advance.is_some() || started.elapsed() >= bound {
+            break AttachEvidence {
+                advanced_after: first_advance.is_some().then(|| started.elapsed()),
+                requests,
+                on_demand,
+                first_advance,
+            };
+        }
+        if load {
+            numbered_denied_audit(&fixture, FOLLOWER, &replicator, n).await;
+            n += 1;
+        } else {
+            // Polls the evidence file; it synchronizes nothing.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    eprintln!(
+        "delta-switchover attach (load {load}): hold advanced after {:?} by {:?}, {} source \
+         requests, {} on-demand checkpoints, {} writes beside it",
+        evidence.advanced_after,
+        evidence.first_advance,
+        evidence.requests,
+        evidence.on_demand,
+        n - OVERSIZED_SUFFIX_AUDITS
+    );
+    stop(&mut a);
+    stop(&mut b);
+    evidence
+}
+
+/// A follower's delta-switchover attach to a primary promoted under load:
+/// its acknowledgement's source turn starts the ordinary checkpoint and the
+/// request waits for it off the lease, so the attach makes a bounded number
+/// of source requests (ADR-0417 decision 9). The attaching hold advances
+/// through its own registration write, never through the checkpoint.
+// req: REP-006
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delta_switchover_attach_under_load_waits_for_its_checkpoint_off_the_lease() {
+    let evidence = delta_switchover_attach(true).await;
+    assert!(
+        evidence.advanced_after.is_some(),
+        "the attach completed within {LOADED_ATTACH_WITHIN:?}"
+    );
+    assert_eq!(
+        evidence.first_advance.as_deref(),
+        Some("registration"),
+        "the attaching hold advances through its registration write"
+    );
+    assert!(
+        evidence.requests <= SOURCE_REQUESTS_PER_ATTACH,
+        "{} source requests for one attach",
+        evidence.requests
+    );
+}
+
+/// With no writer at all, the promoted primary still serves the attach:
+/// the source turn starts the on-demand checkpoint and a later turn installs
+/// it, so the attach never waits for a writer (ADR-0417 decision 9).
+// req: REP-006
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_idle_promoted_primary_serves_a_delta_switchover_attach() {
+    let evidence = delta_switchover_attach(false).await;
+    assert!(
+        evidence
+            .advanced_after
+            .is_some_and(|after| after <= IDLE_ATTACH_WITHIN),
+        "the attach completed within {IDLE_ATTACH_WITHIN:?}: {:?}",
+        evidence.advanced_after
+    );
+    assert!(evidence.on_demand >= 1, "an on-demand checkpoint started");
+    assert_eq!(
+        evidence.first_advance.as_deref(),
+        Some("registration"),
+        "the attaching hold advances through its registration write"
+    );
+    assert!(
+        evidence.requests <= SOURCE_REQUESTS_PER_ATTACH,
+        "{} source requests for one attach",
+        evidence.requests
+    );
+}
