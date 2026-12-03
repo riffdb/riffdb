@@ -369,6 +369,12 @@ fn delivered_exactly_once(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sustained_delivery_beside_ordered_writes_never_drains() -> TestResult<()> {
     let mut database = Database::with_outbox("journaled-transitions", Profile::Standard)?;
+    // ADR-0418's Checks bound the lag "with the sink not slow". The durable
+    // local sink commits each event with its own Immediate commit, so on the
+    // database's device its capacity follows that device's flush latency and
+    // falls below the paced rate whenever other I/O shares the device; the
+    // spool goes to memory, and the database and its journal stay on disk.
+    database.spool_outbox_in_memory("journaled-transitions-spool")?;
     let daemon = database.spawn(None)?;
     let address = daemon.address()?;
     database

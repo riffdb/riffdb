@@ -101,6 +101,10 @@ pub(crate) struct Database {
     /// durable local outbox delivers, and any further sections.
     pub(crate) profile: Profile,
     pub(crate) outbox: bool,
+    /// A memory-backed directory the durable local outbox spools to instead
+    /// of `<database>.riffoutbox`, so the sink is not slow (see
+    /// [`Self::spool_outbox_in_memory`]); the database stays where it is.
+    pub(crate) outbox_spool: Option<riffdb_testkit::scratch::ScratchDir>,
     pub(crate) extra: String,
     /// A direct-TLS application listener on a reserved port, for a node of
     /// a replicated pair (replication runs only over verified TLS).
@@ -159,6 +163,7 @@ impl Database {
             active_contract: None,
             profile,
             outbox,
+            outbox_spool: None,
             extra: extra.to_owned(),
             tls: None,
             source: None,
@@ -177,6 +182,12 @@ impl Database {
         }
         if self.outbox && self.source.is_none() {
             configuration.push_str(OUTBOX_CONFIGURATION);
+            if let Some(spool) = &self.outbox_spool {
+                configuration.push_str(&format!(
+                    "directory = \"{}\"\n",
+                    spool.path().join("riffoutbox").display()
+                ));
+            }
         }
         configuration.push_str(&self.extra);
         if let Some(tls) = &self.tls {
@@ -203,6 +214,31 @@ impl Database {
             write_protected_file(&path, configuration.as_bytes())?;
         }
         Ok(())
+    }
+
+    /// Spools the durable local outbox to a directory on `/dev/shm`, where
+    /// the archive's per-event Immediate commit costs no device flush, so the
+    /// sink's capacity does not follow other I/O on the database's device.
+    /// The database, its journal and their syncs stay on that device. Where
+    /// `/dev/shm` is absent the spool stays beside the database.
+    pub(crate) fn spool_outbox_in_memory(&mut self, label: &str) -> TestResult<()> {
+        let memory = Path::new("/dev/shm");
+        if memory.is_dir() {
+            self.outbox_spool = Some(riffdb_testkit::scratch::ScratchDir::new_in(
+                memory.join("riffdb-test-spools"),
+                label,
+            )?);
+            self.write_configuration()?;
+        }
+        Ok(())
+    }
+
+    /// The durable local outbox archive directory.
+    pub(crate) fn outbox_directory(&self) -> PathBuf {
+        self.outbox_spool.as_ref().map_or_else(
+            || self.sibling(".riffoutbox"),
+            |spool| spool.path().join("riffoutbox"),
+        )
     }
 
     pub(crate) fn spawn(&self, failpoint: Option<&str>) -> TestResult<Daemon> {
@@ -351,6 +387,7 @@ impl Database {
             active_contract: self.active_contract.clone(),
             profile: self.profile,
             outbox: self.outbox,
+            outbox_spool: None,
             extra: self.extra.clone(),
             tls: None,
             source: None,
@@ -794,10 +831,8 @@ impl Database {
             return Err(failure("the database has no identity"));
         };
         drop(store);
-        let mut archive = riffdb_outbox::DurableLocalArchive::open_existing(
-            &self.sibling(".riffoutbox"),
-            binding,
-        )?;
+        let mut archive =
+            riffdb_outbox::DurableLocalArchive::open_existing(&self.outbox_directory(), binding)?;
         while !archive.validate_next_page()? {}
         Ok((archive, binding))
     }
