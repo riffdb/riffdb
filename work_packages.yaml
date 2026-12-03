@@ -44860,6 +44860,9 @@ work_packages:
   - clients/**
   - tests/**
   - docs/**
+  # plan scope edit approved by the coordinator under delegated authority
+  - templates/generators/typescript/client.ts.j2
+  - examples/**
   deliverables:
   - "Decision 8: StorageCapacityExhausted / RDB-CAPACITY-0102 in the public error registry, proto, generated bindings and every SDK, with its remedy."
   - "Decision 8: RDB-LOG-0311 with closed reasons overlay_ceiling and storage_exhausted, rate-limited, redacted."
