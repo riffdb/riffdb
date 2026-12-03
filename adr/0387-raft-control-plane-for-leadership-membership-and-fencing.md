@@ -21,6 +21,12 @@ packages: [WP-980, WP-981, WP-982, WP-983, WP-984, WP-985, WP-987]
 # a_primary_losing_admission_with_audits_in_flight_keeps_serving and the
 # riffdb-service test that a closed writer refuses exactly the audited
 # operations.
+# Amendment 2's proofs, listed in its item 10 and tagged CPC-013 and REP-011,
+# become obligations once they exist:
+# a_switchover_hands_over_without_loss_and_the_former_primary_attaches,
+# a_switchover_to_a_lagging_target_is_refused_and_the_primary_keeps_serving,
+# a_primary_killed_at_each_switchover_step_never_writes_at_its_epoch_again and
+# cluster_switchover_is_refused_for_application_roles_and_served_only_by_the_leader.
 obligations: []
 review_triggers:
   - An OpenRaft type, error or feature flag is named outside the private modules of riffdb-replication, or the pin, feature set or leader-id mode changes beyond a 0.10.x patch.
@@ -33,6 +39,7 @@ review_triggers:
   - Leadership transfer or a campaign is sent before write and read admission is closed.
   - A linearizable read or local-acknowledgement release is answered on the lease alone, without a quorum heartbeat round broadcast after its snapshot or durability.
   - A deployment without a control plane gains a control store, a Raft task or an admission check.
+  - Under Amendment 2, a non-latest designee takes `Continue` without a `handed_off` report of the latest designee in its term, or a primary writes or releases at its epoch after its `ControlHandoffV1`.
   - Under Amendment 1, a node whose admission is closed starts an audited operation or its audit, or a refusal for closed admission, before or at the append, counts toward or resets the consecutive audit-failure count.
 ---
 # ADR-0387: Raft Control Plane For Leadership Membership And Fencing
@@ -293,6 +300,151 @@ leader" before doing any work; this does the same.
      `AuditUnavailable`.
    - A riffdb-service test that a closed writer refuses exactly the operations
      of item 1, and none other, before any audit append.
+
+### Amendment 2: a switchover target continues only on the primary's durable hand-off (proposed)
+
+WP-984 found on 2026-12-03 that decision 12's `switchover --target` cannot
+be built on the accepted text. Decision 4 lets a designee that is not the
+latest one take `Continue` only as "a switchover target at `S_handoff` after
+the primary closed admission". The target X becomes leader by a transfer and
+ranks frontier reports (decision 6c). On a tie with the latest designee P it
+picks P and transfers back (`driver.rs`, `ranking.designee`, `continues`). No
+report or entry tells X that P closed admission. A tie is not evidence: P can
+make a write durable after its vote moved. That write is unreleased, but it
+is in P's store, so a `Continue` on a bare tie could leave two histories in
+one incarnation. OpenRaft's `TransferLeader` carries no payload, and decision
+3's entry set has no switchover entry. This is what etcd's `MoveLeader` and a
+Raft leadership transfer do: the old leader stops accepting proposals, waits
+until the target's log matches, and only then sends `TimeoutNow`.
+
+1. **The hand-off record.** After the drain, P durably writes
+   `DemotedStandby(S_handoff)` as a source-only replication control row in
+   its store, `ControlHandoffV1` (its designation epoch and the
+   `ChangelogHistoryPointV3` at `S_handoff`, versioned with a compatibility
+   fixture). It writes it in one transaction under the report lock (annex
+   4.1) only while its vote maps to its epoch. It is not a role-state file:
+   under a control plane roles come from applied control state (`REP-011`).
+   While the row exists at P's epoch, P's coordinator admits no write and
+   releases no result at that epoch (decision 5), so P never writes again at
+   it. P commits no `PrimaryFence`: under a control plane a committed
+   designation replaces fence evidence (`REP-005`). The row is removed only
+   in the transaction that applies a later designation of P (its `Continue`
+   step or its `Fork` promotion), or with the store when P attaches as a
+   follower.
+2. **The report.** `ControlFrontierReportV1` gains `bool handed_off = 7`. A
+   member sets it, under the report lock, exactly when its store holds
+   `ControlHandoffV1` at its own epoch whose point equals the reported head.
+   `ControlReportDigestInputV1`, and so every designation's reports digest,
+   includes it. A designation records it like every other report field.
+3. **The ranking rule.** This is decision 6(c), changed in one case only. A
+   leader may tie at (epoch, sequence) and hash with the latest designee P,
+   where P's report in this term has `handed_off`. If it does, the leader
+   chooses itself and designates itself `Continue` at that head, whichever
+   voter it is. It then promotes by ADR-0353's switchover promotion at the
+   designated epoch, with a continuous handoff anchor at `S_handoff`
+   (`REP-011`). Every other tie, and every case where one report is ahead,
+   is unchanged. Without P's report in the term, nothing changes: a leader
+   that cannot see the hand-off ranks as today, and under quorum with
+   `auto_failover` it may `Fork`, which is lossless here.
+4. **The command.** `ChangeClusterRequest` gains `uint64 switchover_to = 8`
+   (a node id), served by the leader (the designated primary) under the
+   operator authority of the other arms, with `request_id` idempotency.
+   `riffdb cluster switchover --target <node>` sends it. P then:
+   1. refuses `NOT_VOTER` unless the target is a voter other than itself,
+      and `IN_PROGRESS` during a membership change;
+   2. closes write and read admission and drains in-flight commits behind
+      `CutoverHoldGate` to `S_handoff`;
+   3. waits, at most L, until the target has acknowledged `S_handoff` on its
+      member stream under P's epoch;
+   4. writes `ControlHandoffV1` (item 1);
+   5. transfers leadership to the target (annex 4.7: admission is already
+      closed);
+   6. answers the status once the target's designation is applied, or after
+      L with the status as it stands.
+   If step 3 times out, P releases the hold, reopens admission at its own
+   epoch, writes nothing, and answers the new
+   `CLUSTER_REFUSAL_TARGET_BEHIND = 17`.
+5. **No revocation after the record.** Before step 4, admission was closed
+   only in memory, as the existing `PrepareHandoff` holds the gate before its
+   fence and releases it on any refusal (`HoldReleaseGuard`,
+   `daemon_demotion.rs`). So releasing it there reopens nothing durable.
+   After step 4 there is no path back at P's epoch. Accepted text has no
+   rule for a demoted primary reopening at its own epoch. `REP-011` requires
+   "transition the former primary cleanly to `DemotedStandby(S_handoff)`
+   without irreversible `PrimaryFenced` bricking", and ADR-0353 decision 3
+   has no abort step after the fence. Reopening at its own epoch after the
+   record would let P write past a point the target may already continue
+   from. So, narrowly: P stays demoted. It reopens only by a later
+   designation of itself, which a later leader makes under rule 3 or
+   decision 6(c), or by the operator retrying `switchover`. A retry from the
+   record skips steps 2 and 4.
+6. **The former primary.** Once P applies a designation of another node
+   that continues its lineage, P is a member like any other. Its store's
+   tail is `S_handoff`, so under ADR-0410 decision 2 it crosses the target's
+   switchover anchor in place and attaches at `S_handoff + 1` with its
+   membership hold. It converts its store in place as ADR-0353's
+   `CompleteAttachment` does, with no wipe or re-bootstrap. The target
+   registers every member's hold at its anchor in its first round, as a
+   `Fork` designee does (ADR-0410 decision 4), so P's hold is attached at
+   `S_handoff`.
+7. **Crashes.**
+   - Killed before the record: nothing durable changed. P restarts as the
+     latest designee, and decision 6 designates it again.
+   - Killed after the record and before the transfer: P reports
+     `handed_off`. A leader that ties with it continues under rule 3. A
+     leader behind it transfers to it, and P is designated again (item 5).
+   - Killed after the transfer: X ranks without P's report. Under quorum
+     with `auto_failover` it forks losslessly. Otherwise it waits for P or
+     the operator. Either way P, restarted, holds `S_handoff` and crosses
+     the new anchor, or is designated again if it returns first.
+8. **Text.** The acceptance commit appends to SPEC `CPC-013`: "Under a
+   control plane the former primary MUST durably record its hand-off at
+   `S_handoff` before it transfers leadership, MUST admit no write and
+   release no result at its epoch afterwards, and MUST return to admission
+   only by a later designation; a leader MUST designate itself `Continue` at
+   a head that ties the latest designee's only when that designee's report
+   in its term states that hand-off, and the switchover MUST be refused as
+   `TARGET_BEHIND`, with nothing written, when the target has not
+   acknowledged `S_handoff` within the lease duration." Decision 4's
+   "`Continue` ... a switchover target at `S_handoff` after the primary
+   closed admission" is read with "durably, by item 1 of Amendment 2".
+9. **Design tests.** Interface safety: the arm names only a voter. It names
+   no epoch, term, vote or designation, and forces nothing. It cannot lose a
+   write: the target must hold `S_handoff` before anything durable is
+   written, and only a tie with the recorded hand-off permits `Continue`. It
+   needs no application, MCP or SDK change. The proto field, the refusal and
+   the CLI command are operator surfaces only. Scale: one row per store, one
+   boolean per report, and one bounded wait.
+10. **Package and checks.** WP-984 implements this amendment. A fixtures
+    commit regenerates, for human review, the control and administration
+    descriptors, schema hashes, inventory, public validation, the
+    `ControlHandoffV1` compatibility vector, client vectors and the CLI
+    adapter freeze. The proofs are real-daemon tests in
+    `tests/replication_control_plane/`, each RED first and tagged
+    `CPC-013` and `REP-011`:
+    - `a_switchover_hands_over_without_loss_and_the_former_primary_attaches`.
+      Three voters run under quorum. Writes are in flight, and `switchover
+      --target` names a follower. No write is released between the hold and
+      the target's designation. The target is designated `Continue` with the
+      incarnation kept. Every write released before is readable on it. The
+      former primary attaches at `S_handoff + 1` with no bootstrap, and the
+      command's provenance and audit are recorded. A repeated `request_id`
+      changes nothing. RED: the arm does not exist.
+    - `a_switchover_to_a_lagging_target_is_refused_and_the_primary_keeps_serving`.
+      The target is held behind. The answer is `TARGET_BEHIND`, no
+      `ControlHandoffV1` is written, and the primary releases a write
+      afterwards. RED: the arm does not exist.
+    - `a_primary_killed_at_each_switchover_step_never_writes_at_its_epoch_again`.
+      P is killed before the record, after the record, and after the
+      transfer. Each time exactly one primary admits writes, no released
+      write is lost, and P either is designated again or attaches. RED: the
+      arm does not exist.
+    - `cluster_switchover_is_refused_for_application_roles_and_served_only_by_the_leader`.
+      An application principal is refused with nothing written, and a
+      follower refuses `NOT_LEADER`. RED: the arm does not exist.
+    - A riffdb-replication ranking test: a tie with a `handed_off` latest
+      designee chooses the leader `Continue`; a tie without it chooses the
+      designee; one report ahead is unchanged.
 
 ## Options considered
 
