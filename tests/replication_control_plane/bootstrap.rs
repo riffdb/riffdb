@@ -512,7 +512,7 @@ fn logical_content(
 
 /// The members' bootstrap holds in node `id`'s closed store, opened once
 /// through storage first so a store closed mid-group-commit is recovered.
-fn bootstrap_holds(voters: &Voters, id: u64) -> usize {
+pub(super) fn bootstrap_holds(voters: &Voters, id: u64) -> usize {
     use redb::ReadableDatabase as _;
     drop(open_primary(&voters.fixture.database(name(id))));
     let database = redb::ReadOnlyDatabase::open(voters.fixture.database(name(id))).unwrap();

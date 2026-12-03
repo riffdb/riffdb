@@ -24,6 +24,8 @@ mod acknowledgement;
 mod bootstrap;
 #[path = "replication_control_plane/cluster_cli.rs"]
 mod cluster_cli;
+#[path = "replication_control_plane/deposed.rs"]
+mod deposed;
 #[path = "replication_control_plane/designee_hint.rs"]
 mod designee_hint;
 #[path = "replication_control_plane/designee_view.rs"]

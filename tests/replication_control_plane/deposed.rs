@@ -1,0 +1,1141 @@
+//! ADR-0410 Amendment 9 over real daemons: a primary deposed by a `Fork`
+//! of another node probes its designee with a follower open of its own
+//! lineage and tail under its membership hold, then re-attaches as any
+//! member: at the anchor's predecessor tail by converting its store in place,
+//! below it by a rebuild. Until the designee answers it writes nothing.
+// req: CPC-011
+
+use super::failover::{Voters, await_designee, name, released_on};
+use super::*;
+
+/// The deposed primary's store instance identity, read while it is stopped.
+fn instance(voters: &Voters, id: u64) -> Option<riffdb_types::StoreInstanceId> {
+    riffdb_storage_redb::probe_store_identity(voters.fixture.database(name(id)))
+        .unwrap()
+        .unwrap()
+        .store_instance
+}
+
+/// Waits until nodes 2 and 3 both applied commit `written`, so the one not
+/// designated is exactly at the designee's predecessor tail.
+async fn applied_by_both(voters: &Voters, written: u64, deadline: Instant) {
+    for id in [2, 3] {
+        while super::fences::applied_on(voters, id)
+            .await
+            .is_none_or(|applied| applied < written)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "node {id} never applied the write"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+/// Node `id`'s closed store is an attached follower in `designee`'s
+/// incarnation holding commit `sequence`.
+fn attached_in_incarnation_of(voters: &Voters, id: u64, designee: u64, sequence: u64) {
+    let lineage = super::failover::primary_lineage(voters, designee);
+    let history = super::oracle::follower(&voters.fixture.database(name(id)))
+        .durable_history()
+        .unwrap();
+    assert_eq!(
+        history.lineage().history_incarnation(),
+        lineage.history_incarnation(),
+        "node {id} is in the designee's incarnation"
+    );
+    assert!(
+        history
+            .tail()
+            .frontier()
+            .application()
+            .is_some_and(|head| head.get() >= sequence),
+        "node {id} holds every released commit"
+    );
+}
+
+/// Kills node 1 with both followers holding its last write, waits for
+/// one follower to be designated by `Fork` and the other to cross, and
+/// returns the designee, the other follower, node 1's instance and its
+/// tail as killed.
+async fn killed_at_the_fork_point(
+    voters: &mut Voters,
+    deadline: Instant,
+) -> (u64, u64, Option<riffdb_types::StoreInstanceId>, riffdb_storage_api::ChangelogHistoryPointV3) {
+    voters.form(&[], deadline).await;
+    let acknowledged = released_on(voters, 1, 0x72, deadline).await;
+    let written = acknowledged.commit_sequence.unwrap();
+    applied_by_both(voters, written, deadline).await;
+    voters.kill(1);
+    let before = instance(voters, 1);
+    let stopped = primary_history(voters, 1).tail();
+    let (designee, _) = await_designee(voters, None, deadline);
+    let other = 5 - designee;
+    expect_line(
+        voters.node(other),
+        &format!("{OBSERVED}\tfork-crossed"),
+        deadline,
+    );
+    (designee, other, before, stopped)
+}
+
+/// With the other voter stopped, only node 1 can acknowledge a release:
+/// a fresh write's release proves it follows. Then both stop, node 1 kept
+/// its store instance, the designee holds no bootstrap hold, and node 1 is
+/// attached in the designee's incarnation.
+async fn assert_converted(voters: &mut Voters, designee: u64, other: u64, before: &Option<riffdb_types::StoreInstanceId>, deadline: Instant) {
+    voters.stop(other);
+    let fresh = released_on(voters, designee, 0x73, deadline).await;
+    assert!(
+        !fresh.replayed,
+        "the converted node acknowledges new writes"
+    );
+    voters.stop(1);
+    voters.stop(designee);
+    assert_eq!(instance(voters, 1), *before, "the store keeps its identity");
+    assert_eq!(
+        super::bootstrap::bootstrap_holds(voters, designee),
+        0,
+        "no bootstrap hold"
+    );
+    attached_in_incarnation_of(voters, 1, designee, fresh.commit_sequence.unwrap());
+}
+
+/// Amendment 9 decisions 1 to 3 and item 9: the first primary dies at the
+/// fork point, both followers holding its last write. Restarted once under
+/// `RIFFDB_TEST_HOLD_PRIMARY_OPEN_UNTIL_DEPOSED`, it applies the `Fork` of
+/// its follower before any primary open and exits with its tail where it
+/// was killed. Restarted, it is deposed at start: it keeps its primary
+/// store and probes the designee at T, which sends its `Fork` anchor alone
+/// with no receipt; it converts its store in one transaction into a
+/// follower attached at the anchor, with no bootstrap hold and no rebuild,
+/// under the same store instance. With the other voter stopped, its
+/// acknowledgement alone releases a write. RED before Amendment 9: it never
+/// follows.
+// req: CPC-011
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deposed_primary_at_the_fork_point_crosses_in_place_without_a_bootstrap() {
+    let deadline = Instant::now() + 8 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare(0x7a).await;
+    let (designee, other, before, stopped) = killed_at_the_fork_point(&mut voters, deadline).await;
+
+    voters.start(1, &[("RIFFDB_TEST_HOLD_PRIMARY_OPEN_UNTIL_DEPOSED", "1")]);
+    let held = until_exited(&voters, "held", &["deposed-", "follower-", "suffix-"], deadline);
+    assert!(
+        held.contains(&format!("{OBSERVED}\tprimary-open-held\tdeposed")),
+        "node 1 applied its deposing designation before a primary open: {held:?}"
+    );
+    voters.kill(1);
+    assert_eq!(
+        primary_history(&voters, 1).tail(),
+        stopped,
+        "the held start wrote no frame"
+    );
+
+    voters.start(1, &[]);
+    let seen = observe_until(
+        &voters,
+        "deposed-crossed",
+        &[
+            "rebuilt",
+            "deposed-at-runtime",
+            "deposed-answer\tbehind",
+            "deposed-answer\ttruncate",
+            "deposed-answer\tdiverged",
+            "deposed-crossing-refused",
+            "suffix-intent",
+        ],
+        deadline,
+    );
+    assert!(
+        seen.contains(&format!("{OBSERVED}\tdeposed-answer\tanchor")),
+        "the designee sent its anchor alone: {seen:?}"
+    );
+    assert_eq!(
+        probed_tail(&seen, stopped),
+        point_of(stopped),
+        "every probe names the tail at T"
+    );
+    assert_converted(&mut voters, designee, other, &before, deadline).await;
+    assert!(
+        suffix_receipts(&voters, designee).is_empty(),
+        "an open at T commits no receipt"
+    );
+}
+
+/// Amendment 9 decision 1 at runtime with Amendment 10: the first primary
+/// dies at the fork point and restarts before it applies the `Fork` that
+/// deposes it, so it runs its primary open, which writes a source-only
+/// frame past T. Once it applies the designation it closes its primary
+/// graph and probes at that tail; the designee commits one receipt and
+/// answers `TRUNCATE_SUFFIX`, and the node converts in place under its
+/// intent, with no bootstrap hold and the same instance, and its
+/// acknowledgement alone releases a write.
+// req: CPC-011, CPC-019
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_primary_deposed_at_runtime_past_the_fork_point_converts_after_its_receipt() {
+    let deadline = Instant::now() + 8 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare(0x83).await;
+    let (designee, other, before, stopped) = killed_at_the_fork_point(&mut voters, deadline).await;
+
+    voters.start(1, &[]);
+    let seen = observe_until(
+        &voters,
+        "deposed-crossed",
+        &[
+            "rebuilt",
+            "deposed-answer\tbehind",
+            "deposed-answer\tdiverged",
+            "deposed-crossing-refused",
+            "suffix-intent\tSibling",
+        ],
+        deadline,
+    );
+    for wanted in [
+        "deposed-at-runtime",
+        "deposed-answer\ttruncate",
+        "suffix-intent\tInPlace",
+        "suffix-anchor",
+    ] {
+        assert!(
+            seen.contains(&format!("{OBSERVED}\t{wanted}")),
+            "node 1 never observed {wanted}: {seen:?}"
+        );
+    }
+    let tail = probed_tail(&seen, stopped);
+    assert!(tail.0 > stopped.sequence().get(), "the primary open wrote past T");
+    assert_converted(&mut voters, designee, other, &before, deadline).await;
+    assert!(no_suffix_intent(&voters, 1), "the intent is removed");
+    assert_one_receipt(&voters, designee, &tail);
+}
+
+/// Amendment 9 decision 2: a probe the designee answers `UNAVAILABLE` is
+/// retried with bounded backoff, never under the follower start's readiness
+/// timeout. The first primary dies at the fork point and is deposed at
+/// runtime; its designee's first twelve answers are `UNAVAILABLE`, longer in
+/// all than that 30 s timeout. Each undecided restart is retried, the
+/// generation is never failed, and the node then converts in place and
+/// acknowledges a write. RED before the fix: the probe ran inside the
+/// timeout, the restart failed `maintenance_driver` and the generation stayed
+/// quarantined.
+// req: CPC-011
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deposed_primary_retries_an_unavailable_designee_without_failing_its_generation() {
+    let deadline = Instant::now() + 8 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare(0x84).await;
+    voters.form(&[], deadline).await;
+    let acknowledged = released_on(&voters, 1, 0x72, deadline).await;
+    applied_by_both(&voters, acknowledged.commit_sequence.unwrap(), deadline).await;
+    voters.kill(1);
+    let (designee, _) = await_designee(&voters, None, deadline);
+    let other = 5 - designee;
+    expect_line(
+        voters.node(other),
+        &format!("{OBSERVED}\tfork-crossed"),
+        deadline,
+    );
+
+    voters.start(1, &[("RIFFDB_DEPOSED_PROBE_UNAVAILABLE", "12")]);
+    let seen = observe_until(
+        &voters,
+        "follower-restarted\tOk(())",
+        &[
+            "follower-restarted\tErr(\"maintenance_driver\")",
+            "deposed-crossing-refused",
+        ],
+        deadline,
+    );
+    let refused = |line: &str| seen.iter().filter(|seen| seen.ends_with(line)).count();
+    assert_eq!(
+        refused("deposed-answer\tunavailable"),
+        12,
+        "every refused probe was retried: {seen:?}"
+    );
+    assert!(
+        refused("follower-restarted\tErr(\"replication_unavailable\")") >= 12,
+        "each undecided restart is retried, not failed: {seen:?}"
+    );
+    assert!(
+        seen.iter().any(|line| line.ends_with("deposed-crossed")),
+        "the node converts once answered: {seen:?}"
+    );
+    voters.stop(other);
+    let fresh = released_on(&voters, designee, 0x73, deadline).await;
+    assert!(!fresh.replayed, "the converted node acknowledges new writes");
+}
+
+/// Node `id`'s closed attached-follower store's history, read without the
+/// follower open: right after a conversion's commit the primary's retired
+/// sidecars are still beside it until the next start finalizes them, and a
+/// follower open refuses such a store.
+fn attached_history(voters: &Voters, id: u64) -> riffdb_storage_api::ChangelogHistoryStateV3 {
+    riffdb_storage_redb::RedbMaintenanceStorage::acquire_for_startup_recovery(
+        voters.fixture.database(name(id)),
+        voters.fixture.root().join(format!("{}-backups", name(id))),
+    )
+    .unwrap()
+    .read_attached_follower_history_state()
+    .unwrap()
+    .expect("an attached follower")
+}
+
+/// Node `id`'s closed primary store's history, read after recovery of its
+/// committed transactions only.
+fn primary_history(voters: &Voters, id: u64) -> riffdb_storage_api::ChangelogHistoryStateV3 {
+    riffdb_storage_redb::RedbMaintenanceStorage::acquire_for_startup_recovery(
+        voters.fixture.database(name(id)),
+        voters.fixture.root().join(format!("{}-backups", name(id))),
+    )
+    .unwrap()
+    .recover_primary_history_state()
+    .unwrap()
+    .expect("a primary store")
+}
+
+/// The suffix receipts in node `id`'s closed store's audit, in audit order
+/// (ADR-0410 Amendment 8 decision 3).
+fn suffix_receipts(
+    voters: &Voters,
+    id: u64,
+) -> Vec<riffdb_storage_api::StoredReplicationAdministrationV1> {
+    use riffdb_storage_api::{
+        AdministrationAuditReader as _, AdministrationAuditScan, AdministrationAuditScanRequest,
+        ReplicationAdministrationActionV1, StorageScanLimit, StoredAdministrationAuditRecordV1,
+    };
+    let ports = open_primary(&voters.fixture.database(name(id)));
+    let started = Instant::now();
+    let scan = loop {
+        match ports.scan_administration_audit(AdministrationAuditScanRequest::new(
+            None,
+            StorageScanLimit::new(500).unwrap(),
+        )) {
+            Err(error)
+                if error.kind() == riffdb_storage_api::StorageErrorKind::Unavailable
+                    && started.elapsed() < GROUP_TIMEOUT =>
+            {
+                std::thread::yield_now();
+            }
+            scan => break scan.unwrap(),
+        }
+    };
+    let AdministrationAuditScan::ExactEnd { records } = scan else {
+        panic!("bounded administration evidence must end");
+    };
+    records
+        .into_iter()
+        .filter_map(|record| match record.into_parts().0 {
+            StoredAdministrationAuditRecordV1::Replication(value)
+                if value.action() == ReplicationAdministrationActionV1::DiscardSuffix =>
+            {
+                Some(*value)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// A history point as node 1's `deposed-probe` line names it: its sequence
+/// and its hash in hex.
+type Probed = (u64, String);
+
+fn point_of(point: riffdb_storage_api::ChangelogHistoryPointV3) -> Probed {
+    (
+        point.sequence().get(),
+        point
+            .history_hash()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+    )
+}
+
+/// Records the tail node 1's probes in `seen` named. Every probe of the
+/// deposed store names one tail (Amendment 10 decision 1), and that tail is
+/// `stopped` or past it: a node restarted before it applies the designation
+/// that deposes it runs its primary open first (Amendment 9 decision 1
+/// applies once it applies that designation), and that open may write
+/// frames past `stopped`. [`assert_source_only_past`] checks those frames.
+fn note_probes(seen: &[String], probed: &mut Option<Probed>, stopped: &Probed) {
+    for line in seen {
+        let Some(rest) = line.strip_prefix(&format!("{OBSERVED}\tdeposed-probe\t")) else {
+            continue;
+        };
+        let (sequence, hash) = rest.split_once('\t').expect("a probe names a point");
+        let named = (sequence.parse::<u64>().unwrap(), hash.to_owned());
+        assert!(
+            named.0 > stopped.0 || named == *stopped,
+            "the probed tail {named:?} is the stopped tail {stopped:?} or past it"
+        );
+        match probed {
+            Some(earlier) => assert_eq!(*earlier, named, "every probe names the same tail"),
+            None => *probed = Some(named),
+        }
+    }
+}
+
+/// The tail node 1's probes in `seen` named (see [`note_probes`]).
+fn probed_tail(seen: &[String], stopped: riffdb_storage_api::ChangelogHistoryPointV3) -> Probed {
+    let mut probed = None;
+    note_probes(seen, &mut probed, &point_of(stopped));
+    probed.expect("node 1 probed its designee")
+}
+
+/// Asserts node 1's closed primary store extends `stopped` exactly (it
+/// retains that point, hash included) to the probed tail, and that every
+/// frame past `stopped` is source-only, which is what keeps the range
+/// convertible in place (Amendment 10 decisions 1 and 3).
+fn assert_source_only_past(
+    voters: &Voters,
+    stopped: riffdb_storage_api::ChangelogHistoryPointV3,
+    probed: &Probed,
+) {
+    let suffix = riffdb_storage_redb::RedbMaintenanceStorage::acquire_for_startup_recovery(
+        voters.fixture.database(name(1)),
+        voters.fixture.root().join(format!("{}-backups", name(1))),
+    )
+    .unwrap()
+    .read_primary_suffix(stopped.sequence())
+    .unwrap()
+    .expect("node 1 is still a primary store");
+    assert_eq!(suffix.fork_point, Some(stopped), "the store extends the stopped tail");
+    assert_eq!(point_of(suffix.tail), *probed, "its tail is the probed tail");
+    assert!(
+        suffix.source_only,
+        "every frame past the stopped tail is source-only"
+    );
+}
+
+/// Asserts the designee's store holds exactly one suffix receipt, for node
+/// 1's range past `fork_point` through `tail`, the tail every probe named:
+/// T's hash first, the probed tail's last, not an accepted loss, under the control-plane principal
+/// with its provenance at the designee's epoch, targeting node 1's
+/// registration with its hold unchanged (ADR-0410 Amendment 8 decision 3).
+fn assert_one_receipt(
+    voters: &Voters,
+    designee: u64,
+    tail: &Probed,
+) {
+    let receipts = suffix_receipts(voters, designee);
+    assert_eq!(receipts.len(), 1, "exactly one suffix receipt");
+    let receipt = &receipts[0];
+    let discard = receipt.suffix_discard().expect("a discard");
+    assert_eq!(discard.node_id().get(), 1, "the receipt names node 1");
+    assert_eq!(
+        discard.predecessor_incarnation().get(),
+        voters.lineage.history_incarnation()
+    );
+    assert!(discard.fork_point().sequence().get() < tail.0);
+    assert_eq!(
+        point_of(discard.range_end()),
+        *tail,
+        "the range ends at the probed tail, whose digest is its last"
+    );
+    assert!(!discard.accepted_loss());
+    assert_eq!(receipt.target().hold_id().as_bytes(), &super::failover::hold(1));
+    assert_eq!(
+        receipt.before(),
+        Some(riffdb_storage_api::ReplicationSourceHoldStateV1::Registered(
+            receipt.after()
+        )),
+        "the hold is unchanged"
+    );
+    let riffdb_storage_api::ReplicationAdministrationOriginV1::ControlPlane {
+        principal,
+        designation_epoch,
+    } = receipt.origin()
+    else {
+        panic!("a control-plane origin");
+    };
+    assert_eq!(principal.principal_id().as_str(), "riffdb-control-plane");
+    assert_eq!(*designation_epoch, receipt.target().leadership_epoch());
+}
+
+/// No suffix intent remains beside node `id`'s store.
+fn no_suffix_intent(voters: &Voters, id: u64) -> bool {
+    store_files(voters, id).iter().all(|path| {
+        !path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with("replication-suffix-intent-v1.json"))
+    })
+}
+
+/// Reads node 1's observations until `done`, failing on any in `forbidden`.
+fn observe_until(voters: &Voters, done: &str, forbidden: &[&str], deadline: Instant) -> Vec<String> {
+    let mut seen = Vec::new();
+    loop {
+        let line = expect_line(voters.node(1), OBSERVED, deadline);
+        for refused in forbidden {
+            assert!(
+                !line.starts_with(&format!("{OBSERVED}\t{refused}")),
+                "node 1 observed {line}"
+            );
+        }
+        let finished = line == format!("{OBSERVED}\t{done}");
+        seen.push(line);
+        if finished {
+            return seen;
+        }
+    }
+}
+
+/// Every file of node `id`'s store but its control store, by name.
+fn store_files(voters: &Voters, id: u64) -> Vec<std::path::PathBuf> {
+    let database = voters.fixture.database(name(id));
+    let control = riffdb_storage_redb::control_store_path(&database);
+    std::fs::read_dir(database.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| *path != control && path.is_file())
+        .collect()
+}
+
+/// Amendment 9 decision 4 and item 9: the first primary's store is put back
+/// to an earlier state of its own, behind the fork point its successor's
+/// designation names. Restarted, it is answered `BEHIND_FORK_ANCHOR` and is
+/// rebuilt from the designee as any member is: its primary store is kept
+/// until the sibling validates, then replaced, and it holds every released
+/// commit in the designee's incarnation. RED before Amendment 9: it never
+/// follows.
+// req: CPC-011, CPC-029
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deposed_primary_behind_the_fork_point_is_rebuilt() {
+    let deadline = Instant::now() + 10 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare(0x7b).await;
+    let elections = voters.fixture.root().join("elections.hold");
+    let elections_path = elections.to_str().unwrap().to_owned();
+    let environment = [("RIFFDB_TEST_ELECTION_HOLD", elections_path.as_str())];
+    voters.form_with(&[], &environment, deadline).await;
+    released_on(&voters, 1, 0x72, deadline).await;
+
+    // An earlier state of the primary's own store, copied while it is
+    // stopped and no survivor may start a term.
+    std::fs::write(&elections, b"").unwrap();
+    voters.stop(1);
+    let earlier = voters.fixture.root().join("earlier");
+    std::fs::create_dir_all(&earlier).unwrap();
+    for path in store_files(&voters, 1) {
+        std::fs::copy(&path, earlier.join(path.file_name().unwrap())).unwrap();
+    }
+    voters.start(1, &[]);
+    expect_line(voters.node(1), "riffdbd-ready-v1\t", deadline);
+    let later = released_on(&voters, 1, 0x73, deadline).await;
+    applied_by_both(&voters, later.commit_sequence.unwrap(), deadline).await;
+
+    // The primary dies; a survivor forks past the earlier state.
+    std::fs::remove_file(&elections).unwrap();
+    voters.kill(1);
+    let (designee, _) = await_designee(&voters, None, deadline);
+    for path in store_files(&voters, 1) {
+        std::fs::remove_file(path).unwrap();
+    }
+    let database = voters.fixture.database(name(1));
+    for entry in std::fs::read_dir(&earlier).unwrap() {
+        let path = entry.unwrap().path();
+        std::fs::copy(
+            &path,
+            database.parent().unwrap().join(path.file_name().unwrap()),
+        )
+        .unwrap();
+    }
+
+    voters.start(1, &[]);
+    loop {
+        let line = expect_line(voters.node(1), OBSERVED, deadline);
+        assert!(
+            !line.starts_with(&format!("{OBSERVED}\tdeposed-answer\tanchor")),
+            "a deposed primary behind the fork point never crosses: {line}"
+        );
+        assert!(
+            !line.starts_with(&format!("{OBSERVED}\trebuild-incomplete"))
+                || line.contains("Unavailable"),
+            "the rebuild failed: {line}"
+        );
+        assert_ne!(line, format!("{OBSERVED}\trebuild-refused"));
+        if line == format!("{OBSERVED}\trebuilt") {
+            break;
+        }
+    }
+    let retried = released_on(&voters, designee, 0x73, deadline).await;
+    assert!(retried.replayed, "the released write survived");
+    let fresh = released_on(&voters, designee, 0x74, deadline).await;
+    assert!(!fresh.replayed);
+    let other = 5 - designee;
+    voters.stop(1);
+    voters.stop(other);
+    voters.stop(designee);
+    attached_in_incarnation_of(&voters, 1, designee, fresh.commit_sequence.unwrap());
+    assert_eq!(
+        journal_sidecars(&voters, 1),
+        Vec::<String>::new(),
+        "the replaced primary's journal and sealed extents are retired"
+    );
+}
+
+/// The journal sidecars and sealed extents beside node `id`'s store.
+fn journal_sidecars(voters: &Voters, id: u64) -> Vec<String> {
+    store_files(voters, id)
+        .into_iter()
+        .filter_map(|path| path.file_name()?.to_str().map(str::to_owned))
+        .filter(|name| name.contains(".riffjournal"))
+        .collect()
+}
+
+/// Amendment 9 decision 3 and item 9: the conversion is killed after its
+/// journal replay, before its commit, after its commit, and after the
+/// primary's sidecars and receipts are retired, which a restart over the
+/// committed conversion finishes. Each kill leaves one store under the same
+/// instance: before the commit the untouched primary store, which probes
+/// again; after it the attached follower in the designee's incarnation.
+/// Restarted once more, it follows without a bootstrap hold and its
+/// acknowledgement alone releases a write. RED before Amendment 9: it never
+/// follows.
+// req: CPC-011
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deposed_primary_conversion_killed_at_each_step_lands_on_one_store() {
+    let deadline = Instant::now() + 12 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare(0x7c).await;
+    let (designee, _, before, stopped) = killed_at_the_fork_point(&mut voters, deadline).await;
+    // Node 1 applies the designation before any primary open, so every
+    // restart below is deposed at start and probes at T.
+    voters.start(1, &[("RIFFDB_TEST_HOLD_PRIMARY_OPEN_UNTIL_DEPOSED", "1")]);
+    let held = until_exited(&voters, "held", &["deposed-", "follower-"], deadline);
+    assert!(held.contains(&format!("{OBSERVED}\tprimary-open-held\tdeposed")));
+    voters.kill(1);
+    let original = voters.lineage.history_incarnation();
+    for (edge, committed) in [
+        ("replayed", false),
+        ("before-commit", false),
+        ("committed", true),
+        ("retired", true),
+    ] {
+        voters.start(1, &[("RIFFDB_DEMOTION_CUTOVER_CRASH_EDGE", edge)]);
+        let seen = until_exited(
+            &voters,
+            edge,
+            &[
+                "member-applied",
+                "deposed-crossed",
+                "deposed-at-runtime",
+                "deposed-answer\ttruncate",
+                "suffix-intent",
+            ],
+            deadline,
+        );
+        voters.kill(1);
+        if !committed {
+            assert!(
+                seen.contains(&format!("{OBSERVED}\tdeposed-answer\tanchor")),
+                "edge {edge}: the designee sent its anchor alone: {seen:?}"
+            );
+            assert_eq!(probed_tail(&seen, stopped), point_of(stopped));
+            assert_eq!(
+                primary_history(&voters, 1).tail(),
+                stopped,
+                "edge {edge}: the untouched primary store at T"
+            );
+        }
+        assert_eq!(instance(&voters, 1), before, "edge {edge}: one store");
+        if committed {
+            let history = attached_history(&voters, 1);
+            assert_ne!(
+                history.lineage().history_incarnation(),
+                original,
+                "edge {edge}: the attached follower"
+            );
+        }
+    }
+    assert_eq!(
+        journal_sidecars(&voters, 1),
+        Vec::<String>::new(),
+        "the primary's journal and sealed extents are retired"
+    );
+    voters.start(1, &[]);
+    let other = 5 - designee;
+    voters.stop(other);
+    let fresh = released_on(&voters, designee, 0x73, deadline).await;
+    assert!(
+        !fresh.replayed,
+        "the converted node acknowledges new writes"
+    );
+    voters.stop(1);
+    voters.stop(designee);
+    assert_eq!(instance(&voters, 1), before);
+    assert_eq!(
+        super::bootstrap::bootstrap_holds(&voters, designee),
+        0,
+        "no bootstrap hold"
+    );
+    attached_in_incarnation_of(&voters, 1, designee, fresh.commit_sequence.unwrap());
+}
+
+/// Node 1's closed primary store's application commit head.
+fn primary_head(voters: &Voters) -> Option<u64> {
+    primary_history(voters, 1)
+        .tail()
+        .frontier()
+        .application()
+        .map(|head| head.get())
+}
+
+/// Amendment 10 decisions 1 to 3 and decision 8: the primary stops cleanly
+/// after both followers apply its last write, so its clean-close receipt is
+/// past T. Restarted, it is answered `TRUNCATE_SUFFIX` after the designee
+/// commits one receipt for its range; every frame in the range is
+/// source-only, so it writes an in-place intent, opens at T for the anchor
+/// and converts its store in one transaction under the same instance, with
+/// no bootstrap hold, no rebuild and no intent left. Its acknowledgement
+/// alone releases a write. RED: `FOREIGN_LINEAGE`.
+// req: CPC-011, CPC-019
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deposed_primary_past_the_fork_point_by_source_only_frames_converts_in_place() {
+    let deadline = Instant::now() + 8 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare(0x7d).await;
+    voters.form(&[], deadline).await;
+    let acknowledged = released_on(&voters, 1, 0x72, deadline).await;
+    let written = acknowledged.commit_sequence.unwrap();
+    applied_by_both(&voters, written, deadline).await;
+    voters.stop(1);
+    let before = instance(&voters, 1);
+    let stopped = primary_history(&voters, 1).tail();
+    assert_eq!(primary_head(&voters), Some(written), "no data frame past T");
+    let (designee, _) = await_designee(&voters, None, deadline);
+    let other = 5 - designee;
+    expect_line(
+        voters.node(other),
+        &format!("{OBSERVED}\tfork-crossed"),
+        deadline,
+    );
+
+    voters.start(1, &[]);
+    let seen = observe_until(
+        &voters,
+        "deposed-crossed",
+        &[
+            "rebuilt",
+            "deposed-answer\tbehind",
+            "deposed-answer\tdiverged",
+            "deposed-crossing-refused",
+            "suffix-intent\tSibling",
+        ],
+        deadline,
+    );
+    for wanted in [
+        "deposed-answer\ttruncate",
+        "suffix-intent\tInPlace",
+        "suffix-anchor",
+    ] {
+        assert!(
+            seen.contains(&format!("{OBSERVED}\t{wanted}")),
+            "node 1 never observed {wanted}: {seen:?}"
+        );
+    }
+    let tail = probed_tail(&seen, stopped);
+    voters.stop(other);
+    let fresh = released_on(&voters, designee, 0x73, deadline).await;
+    assert!(
+        !fresh.replayed,
+        "the converted node acknowledges new writes"
+    );
+    voters.stop(1);
+    voters.stop(designee);
+    assert_eq!(instance(&voters, 1), before, "the store keeps its identity");
+    assert_eq!(
+        super::bootstrap::bootstrap_holds(&voters, designee),
+        0,
+        "no bootstrap hold"
+    );
+    assert!(no_suffix_intent(&voters, 1), "the intent is removed");
+    attached_in_incarnation_of(&voters, 1, designee, fresh.commit_sequence.unwrap());
+    assert_one_receipt(&voters, designee, &tail);
+}
+
+/// Waits until node 1 exits at the kill its environment names, failing on
+/// a line that shows it went past it.
+fn until_exited(voters: &Voters, edge: &str, past: &[&str], deadline: Instant) -> Vec<String> {
+    let mut seen = Vec::new();
+    loop {
+        match super::failover::seen(voters.node(1), Duration::from_millis(200)) {
+            super::failover::Seen::Exited => return seen,
+            super::failover::Seen::Line(line) => {
+                for refused in past {
+                    assert!(
+                        !line.starts_with(&format!("{OBSERVED}\t{refused}")),
+                        "edge {edge}: it went on past the kill: {line}"
+                    );
+                }
+                seen.push(line);
+            }
+            super::failover::Seen::Quiet => {
+                assert!(Instant::now() < deadline, "edge {edge} never reached");
+            }
+        }
+    }
+}
+
+/// Amendment 10 decision 8: the source-only conversion is killed after the
+/// receipt, after the intent, after the anchor, before and after the
+/// conversion's commit, and after the intent's removal. Each restart
+/// resumes inside the one receipt: the designee holds exactly one, and node
+/// 1 is one store under the same instance, the untouched primary store
+/// before the commit and the attached follower after it. Restarted once
+/// more, it follows without a bootstrap hold and its acknowledgement alone
+/// releases a write, with no intent left.
+// req: CPC-011, CPC-019
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_source_only_suffix_conversion_killed_at_each_step_lands_on_one_store() {
+    let deadline = Instant::now() + 14 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare(0x7e).await;
+    voters.form(&[], deadline).await;
+    let acknowledged = released_on(&voters, 1, 0x72, deadline).await;
+    applied_by_both(&voters, acknowledged.commit_sequence.unwrap(), deadline).await;
+    voters.stop(1);
+    let before = instance(&voters, 1);
+    let stopped = primary_history(&voters, 1).tail();
+    let (designee, _) = await_designee(&voters, None, deadline);
+    let original = voters.lineage.history_incarnation();
+    let mut probed = None;
+    for (variable, edge, committed) in [
+        ("RIFFDB_SUFFIX_DISCARD_CRASH_EDGE", "receipt", false),
+        ("RIFFDB_SUFFIX_DISCARD_CRASH_EDGE", "intent", false),
+        ("RIFFDB_SUFFIX_DISCARD_CRASH_EDGE", "anchor", false),
+        ("RIFFDB_DEMOTION_CUTOVER_CRASH_EDGE", "before-commit", false),
+        ("RIFFDB_DEMOTION_CUTOVER_CRASH_EDGE", "committed", true),
+        ("RIFFDB_SUFFIX_DISCARD_CRASH_EDGE", "intent-removed", true),
+    ] {
+        voters.start(1, &[(variable, edge)]);
+        let seen = until_exited(
+            &voters,
+            edge,
+            &["member-applied", "rebuil", "deposed-crossing-refused"],
+            deadline,
+        );
+        voters.kill(1);
+        note_probes(&seen, &mut probed, &point_of(stopped));
+        assert_eq!(instance(&voters, 1), before, "edge {edge}: one store");
+        // The running designee's store is read after its last stop: its
+        // administration audit only appends, so exactly one receipt then is
+        // at most one after every edge.
+        if committed {
+            let history = attached_history(&voters, 1);
+            assert_ne!(
+                history.lineage().history_incarnation(),
+                original,
+                "edge {edge}: the attached follower"
+            );
+        } else {
+            assert_source_only_past(
+                &voters,
+                stopped,
+                probed.as_ref().expect("node 1 probed its designee"),
+            );
+        }
+    }
+    voters.start(1, &[]);
+    let other = 5 - designee;
+    voters.stop(other);
+    let fresh = released_on(&voters, designee, 0x73, deadline).await;
+    assert!(!fresh.replayed);
+    voters.stop(1);
+    voters.stop(designee);
+    assert_eq!(instance(&voters, 1), before);
+    assert_eq!(
+        super::bootstrap::bootstrap_holds(&voters, designee),
+        0,
+        "no bootstrap hold"
+    );
+    assert!(no_suffix_intent(&voters, 1), "the intent is removed");
+    attached_in_incarnation_of(&voters, 1, designee, fresh.commit_sequence.unwrap());
+    assert_one_receipt(&voters, designee, &probed.expect("node 1 probed its designee"));
+}
+
+/// Prepares a primary holding an unreleased write past T: both followers
+/// hold the frame it streams them before their durable append
+/// (`RIFFDB_TEST_STREAM_HOLD`), so the quorum of one never releases it, and
+/// all three are killed with it durable only on node 1. The followers
+/// restart without the hold and designate one of themselves by `Fork`; the
+/// other crosses. Returns the designee, the released write's sequence and
+/// node 1's tail.
+async fn primary_with_unreleased_suffix(
+    voters: &mut Voters,
+    deadline: Instant,
+) -> (u64, u64, riffdb_storage_api::ChangelogHistoryPointV3) {
+    let stream = voters.fixture.root().join("stream.hold");
+    let stream_path = stream.to_str().unwrap().to_owned();
+    let held = [("RIFFDB_TEST_STREAM_HOLD", stream_path.as_str())];
+    voters.form_each(&[], [&held, &held], deadline).await;
+    let acknowledged = released_on(voters, 1, 0x72, deadline).await;
+    let written = acknowledged.commit_sequence.unwrap();
+    applied_by_both(voters, written, deadline).await;
+    std::fs::write(&stream, b"").unwrap();
+    super::failover::unreleased_on(voters, 1, 0x73, deadline).await;
+    for id in [2, 3] {
+        expect_line(
+            voters.node(id),
+            &format!("{OBSERVED}\tstream-held\t"),
+            deadline,
+        );
+    }
+    voters.kill(1);
+    voters.kill(2);
+    voters.kill(3);
+    std::fs::remove_file(&stream).unwrap();
+    let tail = primary_history(voters, 1).tail();
+    assert!(
+        primary_head(voters).is_some_and(|head| head > written),
+        "node 1 holds the unreleased write past T"
+    );
+    voters.start(2, &[]);
+    voters.start(3, &[]);
+    let (designee, _) = await_designee(voters, None, deadline);
+    expect_line(
+        voters.node(5 - designee),
+        &format!("{OBSERVED}\tfork-crossed"),
+        deadline,
+    );
+    (designee, written, tail)
+}
+
+/// Amendment 8 decisions 1 to 5 and 9: a primary holds an unacknowledged
+/// suffix and is deposed. Restarted, it is answered `TRUNCATE_SUFFIX` after
+/// the designee commits exactly one receipt naming the node, T and the
+/// range, T's hash first and the old tail's last; a data frame is in the
+/// range, so it writes a sibling intent and is rebuilt under the receipt.
+/// It re-attaches holding none of the suffix's writes (the unreleased
+/// write's retry is a new commit) and every quorum-acknowledged commit;
+/// restarted again, its open commits no second receipt. RED: the open is
+/// answered `FOREIGN_LINEAGE` and no receipt exists.
+// req: CPC-011, CPC-019
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deposed_primary_truncates_its_quorum_suffix_after_a_durable_receipt() {
+    let deadline = Instant::now() + 10 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare(0x7f).await;
+    let (designee, written, tail) = primary_with_unreleased_suffix(&mut voters, deadline).await;
+    voters.start(1, &[]);
+    let seen = observe_until(
+        &voters,
+        "rebuilt",
+        &[
+            "deposed-answer\tanchor",
+            "deposed-answer\tbehind",
+            "deposed-answer\tdiverged",
+            "rebuild-refused",
+            "suffix-intent\tInPlace",
+        ],
+        deadline,
+    );
+    for wanted in ["deposed-answer\ttruncate", "suffix-intent\tSibling"] {
+        assert!(
+            seen.contains(&format!("{OBSERVED}\t{wanted}")),
+            "node 1 never observed {wanted}: {seen:?}"
+        );
+    }
+    let tail = probed_tail(&seen, tail);
+    // Every quorum-acknowledged commit survives; the suffix's write does not.
+    let kept = released_on(&voters, designee, 0x72, deadline).await;
+    assert!(kept.replayed, "the acknowledged write survives");
+    assert_eq!(kept.commit_sequence, Some(written));
+    let discarded = released_on(&voters, designee, 0x73, deadline).await;
+    assert!(
+        !discarded.replayed,
+        "the unreleased write past T is not in the designee's history"
+    );
+    // A second open commits no second receipt.
+    voters.stop(1);
+    voters.start(1, &[]);
+    let other = 5 - designee;
+    voters.stop(other);
+    let fresh = released_on(&voters, designee, 0x74, deadline).await;
+    assert!(!fresh.replayed);
+    voters.stop(1);
+    voters.stop(designee);
+    assert!(no_suffix_intent(&voters, 1), "the intent is removed");
+    attached_in_incarnation_of(&voters, 1, designee, fresh.commit_sequence.unwrap());
+    assert_one_receipt(&voters, designee, &tail);
+}
+
+/// Amendment 9 decision 9's past-T proof: with an unreleased write past T,
+/// the deposed primary is rebuilt under one receipt, no suffix write
+/// survives, and the replaced primary's journal is retired.
+// req: CPC-011, CPC-019
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deposed_primary_past_the_fork_point_truncates_under_its_receipt() {
+    let deadline = Instant::now() + 10 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare(0x80).await;
+    let (designee, _, stopped) = primary_with_unreleased_suffix(&mut voters, deadline).await;
+    voters.start(1, &[]);
+    let seen = observe_until(
+        &voters,
+        "rebuilt",
+        &[
+            "deposed-answer\tanchor",
+            "rebuild-refused",
+            "suffix-intent\tInPlace",
+        ],
+        deadline,
+    );
+    let tail = probed_tail(&seen, stopped);
+    let discarded = released_on(&voters, designee, 0x73, deadline).await;
+    assert!(!discarded.replayed, "no suffix write survives");
+    let other = 5 - designee;
+    voters.stop(other);
+    let fresh = released_on(&voters, designee, 0x74, deadline).await;
+    voters.stop(1);
+    voters.stop(designee);
+    attached_in_incarnation_of(&voters, 1, designee, fresh.commit_sequence.unwrap());
+    assert_one_receipt(&voters, designee, &tail);
+    assert_eq!(
+        journal_sidecars(&voters, 1),
+        Vec::<String>::new(),
+        "the replaced primary's journal and sealed extents are retired"
+    );
+}
+
+/// Amendment 8 decision 9: the truncation is killed after the receipt,
+/// after the intent, during the transfer, and after the rebuilt store
+/// attaches with the intent still present. Each restart resumes inside the
+/// one receipt: the designee holds exactly one, node 1 applies nothing
+/// before re-attachment, and its primary store stays intact until the swap.
+/// It then re-attaches without the suffix's writes and with no intent
+/// left. RED: no intent is written.
+// req: CPC-011, CPC-019
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_truncation_killed_at_each_step_resumes_inside_its_receipt() {
+    let deadline = Instant::now() + 16 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare(0x81).await;
+    let (designee, _, stopped) = primary_with_unreleased_suffix(&mut voters, deadline).await;
+    let mut probed = None;
+    let step = voters.fixture.root().join("bootstrap.hold");
+    let step_path = step.to_str().unwrap().to_owned();
+    for (variable, edge) in [
+        ("RIFFDB_SUFFIX_DISCARD_CRASH_EDGE", "receipt"),
+        ("RIFFDB_SUFFIX_DISCARD_CRASH_EDGE", "intent"),
+        ("RIFFDB_TEST_BOOTSTRAP_HOLD", "transfer"),
+        ("RIFFDB_SUFFIX_DISCARD_CRASH_EDGE", "intent-removed"),
+    ] {
+        if variable == "RIFFDB_TEST_BOOTSTRAP_HOLD" {
+            std::fs::write(&step, edge).unwrap();
+            voters.start(1, &[(variable, step_path.as_str())]);
+            let seen = observe_until(
+                &voters,
+                "bootstrap-held\ttransfer",
+                &["member-applied", "rebuilt"],
+                deadline,
+            );
+            note_probes(&seen, &mut probed, &point_of(stopped));
+            voters.kill(1);
+            std::fs::remove_file(&step).unwrap();
+        } else {
+            voters.start(1, &[(variable, edge)]);
+            let seen = until_exited(&voters, edge, &["member-applied"], deadline);
+            note_probes(&seen, &mut probed, &point_of(stopped));
+            voters.kill(1);
+        }
+        // The running designee's store is read after its last stop: its
+        // administration audit only appends, so exactly one receipt then is
+        // at most one after every edge. Until the swap the primary store is
+        // intact: its stopped tail, then only source-only frames to the
+        // probed tail.
+        if edge != "intent-removed" {
+            assert_source_only_past(
+                &voters,
+                stopped,
+                probed.as_ref().expect("node 1 probed its designee"),
+            );
+        }
+    }
+    voters.start(1, &[]);
+    let discarded = released_on(&voters, designee, 0x73, deadline).await;
+    assert!(!discarded.replayed, "no suffix write survives");
+    let other = 5 - designee;
+    voters.stop(other);
+    let fresh = released_on(&voters, designee, 0x74, deadline).await;
+    voters.stop(1);
+    voters.stop(designee);
+    assert!(no_suffix_intent(&voters, 1), "the intent is removed");
+    attached_in_incarnation_of(&voters, 1, designee, fresh.commit_sequence.unwrap());
+    assert_one_receipt(&voters, designee, &probed.expect("node 1 probed its designee"));
+}
+
+/// Amendment 8 decisions 4, 5 and 9: the deposed primary's epoch was
+/// designated under local acknowledgement, and its clean-close receipt is
+/// past T. The open is answered `HISTORY_DIVERGED`: no receipt is written,
+/// the store's bytes and tail are unchanged, and the node keeps reopening.
+/// RED: the answer is `FOREIGN_LINEAGE`.
+// req: CPC-011, CPC-019
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_local_acknowledgement_suffix_is_refused_as_history_diverged() {
+    let deadline = Instant::now() + 8 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare_with(0x82, false).await;
+    voters.form(&[], deadline).await;
+    let acknowledged = released_on(&voters, 1, 0x72, deadline).await;
+    applied_by_both(&voters, acknowledged.commit_sequence.unwrap(), deadline).await;
+    // Automatic failover from here on; node 1's designation keeps its local
+    // acknowledgement.
+    super::membership::change(
+        &voters,
+        1,
+        Some(v1::change_cluster_request::Change::SetPolicy(
+            v1::ClusterPolicy {
+                mode: v1::ClusterAcknowledgementMode::Quorum as i32,
+                acknowledgement_count: 1,
+                auto_failover: true,
+            },
+        )),
+    )
+    .await
+    .expect("the policy changes");
+    voters.stop(1);
+    let tail = primary_history(&voters, 1).tail();
+    let bytes = store_files(&voters, 1)
+        .into_iter()
+        .map(|path| {
+            let content = std::fs::read(&path).unwrap();
+            (path, content)
+        })
+        .collect::<Vec<_>>();
+    let (designee, _) = await_designee(&voters, None, deadline);
+    // Node 1 applies the designation before any primary open, so its store
+    // is deposed at start and its primary open writes no frame.
+    voters.start(1, &[("RIFFDB_TEST_HOLD_PRIMARY_OPEN_UNTIL_DEPOSED", "1")]);
+    let held = until_exited(&voters, "held", &["deposed-", "follower-"], deadline);
+    assert!(held.contains(&format!("{OBSERVED}\tprimary-open-held\tdeposed")));
+    voters.kill(1);
+
+    voters.start(1, &[]);
+    for _ in 0..2 {
+        observe_until(
+            &voters,
+            "deposed-answer\tdiverged",
+            &[
+                "deposed-answer\ttruncate",
+                "deposed-answer\tanchor",
+                "deposed-answer\tbehind",
+                "suffix-intent",
+                "rebuil",
+                "deposed-crossed",
+            ],
+            deadline,
+        );
+    }
+    voters.kill(1);
+    let other = 5 - designee;
+    voters.stop(other);
+    voters.stop(designee);
+    for (path, content) in bytes {
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            content,
+            "{} is unchanged",
+            path.display()
+        );
+    }
+    assert!(no_suffix_intent(&voters, 1));
+    assert!(suffix_receipts(&voters, designee).is_empty(), "no receipt");
+    assert_eq!(
+        primary_history(&voters, 1).tail(),
+        tail,
+        "the tail is unchanged"
+    );
+}
