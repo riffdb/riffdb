@@ -6,7 +6,9 @@ use std::path::PathBuf;
 
 use riffdb_perf_surface::daemon::riffdbd_binary;
 use riffdb_perf_surface::measure::{VariantMeasurement, measure_variant_with};
-use riffdb_perf_surface::{ORDERED_VARIANT, OUTBOX_VARIANT, contract_source, variants};
+use riffdb_perf_surface::{
+    EMITTING_VARIANT, ORDERED_VARIANT, OUTBOX_VARIANT, contract_source, variants,
+};
 
 fn main() -> std::process::ExitCode {
     let documents: u64 = std::env::var("PERF_SURFACE_DOCUMENTS")
@@ -68,7 +70,8 @@ fn main() -> std::process::ExitCode {
             &source,
             documents,
             concurrency,
-            name == OUTBOX_VARIANT || name == ORDERED_VARIANT,
+            name == OUTBOX_VARIANT || name == ORDERED_VARIANT || name == EMITTING_VARIANT,
+            name == OUTBOX_VARIANT || name == EMITTING_VARIANT,
             name == OUTBOX_VARIANT,
         )) {
             Ok(measurement) => {
@@ -102,6 +105,7 @@ fn report_row(measurement: &VariantMeasurement) {
          first_deploy_ms={deploy:.0} lifecycle_ms={lifecycle:.0} \
          in_place_on_demand={in_place} \
          outbox_drains={drains} \
+         emitted={emitted} \
          write_p50_ms={p50:.2} write_p99_ms={p99:.2} write_max_ms={max:.1} \
          commit_us_per_doc={commit:.1} \
          final_apply_us_per_doc={apply:.1}{outbox}",
@@ -124,6 +128,9 @@ fn report_row(measurement: &VariantMeasurement) {
         checkpoint_waits = measurement
             .checkpoint_rotation_waits
             .map_or_else(|| "none".to_owned(), |waits| waits.to_string()),
+        emitted = measurement
+            .emitted
+            .map_or_else(|| "none".to_owned(), |emitted| emitted.to_string()),
         drains = measurement
             .outbox_drains
             .map_or_else(|| "none".to_owned(), |drains| drains.to_string()),

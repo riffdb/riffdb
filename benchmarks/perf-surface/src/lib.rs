@@ -49,9 +49,13 @@ impl Mechanism {
 /// The variant measured with outbox delivery beside ordered writes.
 pub const OUTBOX_VARIANT: &str = "outbox";
 
-/// The outbox variant's ordered writes with no outbox and no emitter: the
-/// same build's no-outbox comparison (ADR-0418's perf gate).
+/// The outbox variant's ordered writes alone, with no outbox and no emitter.
 pub const ORDERED_VARIANT: &str = "ordered";
+
+/// The outbox variant's ordered writes, emitter and sampler with no outbox:
+/// the same build's no-outbox comparison (ADR-0418's perf gate), which
+/// differs from the outbox variant only in delivery.
+pub const EMITTING_VARIANT: &str = "emitting";
 
 /// The variants a run measures: a baseline carrying none of the mechanisms,
 /// then the baseline plus exactly one of them, all of them together, and
@@ -67,6 +71,7 @@ pub fn variants() -> Vec<(String, Vec<Mechanism>)> {
     // (ADR-0417's perf gate); the harness keys the delivery off this name.
     all.push((OUTBOX_VARIANT.to_owned(), Vec::new()));
     all.push((ORDERED_VARIANT.to_owned(), Vec::new()));
+    all.push((EMITTING_VARIANT.to_owned(), Vec::new()));
     all
 }
 

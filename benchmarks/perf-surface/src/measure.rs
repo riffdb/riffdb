@@ -108,6 +108,9 @@ pub struct VariantMeasurement {
     /// commit_finish counts of the last outbox native stage census), which
     /// ADR-0418 requires to be zero. `None` when no census was emitted.
     pub outbox_drains: Option<u64>,
+    /// Event-emitting commands the paced emitter committed in the window, for
+    /// the outbox and emitting variants; `None` without an emitter.
+    pub emitted: Option<u64>,
     /// Median and 99th percentile latency of the timed writes.
     pub write_p50: Duration,
     /// See [`Self::write_p50`].
@@ -259,15 +262,19 @@ pub async fn measure_variant_delivering(
         concurrency,
         outbox,
         outbox,
+        outbox,
     )
     .await
 }
 
-/// As [`measure_variant_delivering`], choosing the timed writers' workload
-/// apart from delivery: with `ordered` they create workspaces, which emit
-/// nothing. The ordered variant runs that workload with no outbox and no
-/// emitter, the same build's no-outbox comparison for the outbox variant
-/// (ADR-0418's perf gate).
+/// As [`measure_variant_delivering`], choosing each part of the outbox
+/// variant's workload apart: with `ordered` the timed writers create
+/// workspaces, which emit nothing; with `emit` one paced emitter publishes
+/// documents and a sampler reads the pending delivery count; with `outbox`
+/// the daemon delivers their events to its durable local spool. The emitting
+/// variant (ordered and emit, no outbox) is the same build's no-outbox
+/// comparison for the outbox variant (ADR-0418's perf gate); the ordered
+/// variant runs the ordered writes alone.
 #[allow(
     clippy::too_many_arguments,
     reason = "the measurement's inputs are independent and explicit"
@@ -280,6 +287,7 @@ pub async fn measure_variant_with(
     documents: u64,
     concurrency: usize,
     ordered: bool,
+    emit: bool,
     outbox: bool,
 ) -> Result<VariantMeasurement, SessionError> {
     let concurrency = concurrency.max(1);
@@ -354,7 +362,7 @@ pub async fn measure_variant_with(
     // outbox delivers, and a sampler reads the pending delivery count.
     let window_closed = Arc::new(AtomicBool::new(false));
     let emitted = Arc::new(AtomicU64::new(0));
-    let outbox_tasks = if outbox {
+    let outbox_tasks = if emit {
         let statistics = bearer(&issue_statistics_capability(&endpoint, &bootstrap_token).await?)?;
         let mut sampler_client = admin_client(&endpoint).await?;
         let mut emitter = application_client(&endpoint).await?;
@@ -496,37 +504,45 @@ pub async fn measure_variant_with(
         latencies[rank - 1]
     };
     let (write_p50, write_p99, write_max) = (percentile(0.50), percentile(0.99), percentile(1.0));
+    let mut emitted_events = None;
     let outbox = match outbox_tasks {
         Some((emitter, sampler)) => {
             let committed = emitter
                 .await
                 .map_err(|error| SessionError::Rpc(format!("emitter panicked: {error}")))??;
+            emitted_events = Some(committed.len() as u64);
             let (samples, mut client, statistics) = sampler
                 .await
                 .map_err(|error| SessionError::Rpc(format!("sampler panicked: {error}")))??;
-            let window_end = started + elapsed;
-            let idle_started = Instant::now();
-            let idle_deadline = idle_started + Duration::from_secs(120);
-            let mut tail = Vec::new();
-            loop {
-                let pending = pending_outbox_deliveries(&mut client, &statistics).await?;
-                let now = Instant::now();
-                tail.push((now, (committed.len() as u64).saturating_sub(pending)));
-                if pending == 0 {
-                    break;
+            if !outbox {
+                // The emitting variant: the same emitter and sampler, nothing
+                // delivered, so there is no backlog to wait out.
+                None
+            } else {
+                let window_end = started + elapsed;
+                let idle_started = Instant::now();
+                let idle_deadline = idle_started + Duration::from_secs(120);
+                let mut tail = Vec::new();
+                loop {
+                    let pending = pending_outbox_deliveries(&mut client, &statistics).await?;
+                    let now = Instant::now();
+                    tail.push((now, (committed.len() as u64).saturating_sub(pending)));
+                    if pending == 0 {
+                        break;
+                    }
+                    if now > idle_deadline {
+                        return Err(SessionError::Rpc(format!(
+                            "the outbox kept {pending} deliveries pending"
+                        )));
+                    }
+                    tokio::time::sleep(OUTBOX_SAMPLE).await;
                 }
-                if now > idle_deadline {
-                    return Err(SessionError::Rpc(format!(
-                        "the outbox kept {pending} deliveries pending"
-                    )));
-                }
-                tokio::time::sleep(OUTBOX_SAMPLE).await;
+                let idle_after = idle_started.elapsed();
+                let samples = samples.into_iter().chain(tail).collect::<Vec<_>>();
+                Some(outbox_delivery(
+                    &committed, &samples, window_end, idle_after,
+                ))
             }
-            let idle_after = idle_started.elapsed();
-            let samples = samples.into_iter().chain(tail).collect::<Vec<_>>();
-            Some(outbox_delivery(
-                &committed, &samples, window_end, idle_after,
-            ))
         }
         None => None,
     };
@@ -600,6 +616,7 @@ pub async fn measure_variant_with(
         in_place_on_demand,
         checkpoint_rotation_waits,
         outbox_drains,
+        emitted: emitted_events,
         write_p50,
         write_p99,
         write_max,
