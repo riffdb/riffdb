@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-12-02
 accepted: 2026-12-02
-acceptance: 'maintainer, in session, 2026-12-02: exact text accepted as it stands at 89ae39464; Amendment 1 accepted in session, 2026-12-03, exact text as it stands at 702028a35; Amendment 2 accepted in session, 2026-12-03, exact text as it stands at baaa7ef55'
+acceptance: 'maintainer, in session, 2026-12-02: exact text accepted as it stands at 89ae39464; Amendment 1 accepted in session, 2026-12-03, exact text as it stands at 702028a35; Amendment 2 accepted in session, 2026-12-03, exact text as it stands at baaa7ef55; Amendment 3 accepted in session, 2026-12-03, exact text as it stands at aaa0c1e27'
 requires: [ADR-0263, ADR-0271, ADR-0284, ADR-0354, ADR-0399, ADR-0416, ADR-0417]
 amends:
   - ADR-0263 Amendment 1, which lists consumer and outbox transitions among the direct lanes; under Standard they become journaled history (decision 1).
@@ -208,7 +208,7 @@ second against 4,589 committed. The maintainer chose larger pages and one sync p
    after the combined frame's group sync. Storage tests prove both shapes, the refusals above,
    and a refused claim group carrying the success group alone.
 
-### Amendment 3: the epoch clause's proof and the sustained Check's sink (proposed)
+### Amendment 3: the epoch clause's proof and the sustained Check's sink (accepted 2026-12-03)
 
 1. **The epoch clause.** The ADR-0416 qualification epoch is read only when a prepared
    follower acknowledgement is submitted at a writer turn. Under Standard a follower's
@@ -272,7 +272,7 @@ WP-1012 writes each public-boundary test first, runs it RED on its base, and tag
   (`tests/outbox/journaled_transitions.rs`): a real daemon under production durability runs
   ordered writes at the C3D 32-client rate that WP-1010's closure records (or this host's
   maximum, reported, if lower) for at least 60 s, each command emitting one outbox event to
-  the local archive sink, beside a durable event consumer pulling and acknowledging. Every
+  the local archive sink (Amendment 3: an in-memory keep-alive webhook test sink), beside a durable event consumer pulling and acknowledging. Every
   event is delivered with no duplicate absent a crash, the consumer checkpoint reaches the
   head, and with the sink not slow, each event's lag from its command's commit to the sink's
   acknowledgement is at most 1 s at p99 and 2 s at most during the load. The backlog empties
@@ -288,7 +288,7 @@ WP-1012 writes each public-boundary test first, runs it RED on its base, and tag
 - `follower_applies_journaled_transitions_as_ordinary_history`
   (`tests/replication_follower/journaled_outbox_parity.rs`): after catch-up a follower's three
   tables and receipt chain equal the primary's, the ADR-0416 test-only counter records no
-  epoch move from these frames, and after promotion the remaining events are delivered.
+  epoch move from these frames (struck by Amendment 3; see OBL-0418-4), and after promotion the remaining events are delivered.
 - Storage tests: Standard and Hardened runs of the same transitions produce identical
   receipts; closed-shape encode and decode refusals with frozen vectors; the maximal consumer
   frame fixture; `an_independent_write_keeps_the_qualification_epoch` for both kinds; and the
