@@ -355,10 +355,13 @@ fn expect_line(process: &ChildProcessController, wanted: &str, deadline: Instant
         match process.wait_for_readiness("riffdb", remaining) {
             Ok(line) if line.starts_with(wanted) => return line,
             Ok(line) => {
+                // A refused test transfer is final for its file: fail now,
+                // naming the refusal, instead of at the deadline.
                 assert!(
                     !line.starts_with("riffdbd-test-failure-v1")
                         && !line.ends_with("\tfailed")
-                        && !line.ends_with("\tform-failed"),
+                        && !line.ends_with("\tform-failed")
+                        && !line.contains("\ttransfer-failed"),
                     "waiting for `{wanted}`: {line}"
                 );
                 if skipped.len() == 16 {

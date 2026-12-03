@@ -3593,8 +3593,17 @@ pub(crate) mod fixture {
     /// `RIFFDB_TEST_TRANSFER` holds a node id, this node, while it leads,
     /// transfers leadership to that voter through the plane's own transfer
     /// path (which closes admission first) and reports `transferred` with
-    /// the id, or `transfer-failed`. It acts once per file; the test removes
-    /// the file.
+    /// the id, or `transfer-failed` with the refusal. It acts once per file;
+    /// the test removes the file.
+    ///
+    /// A leader transfers only to a voter that answered a frontier report in
+    /// its term (ADR-0393 Amendment 1 decision 6(b)), and the plane's own
+    /// transfer collects one round bounded by L. A test arms the transfer
+    /// once the primary released a write, which under local acknowledgement
+    /// says nothing of the target's serving generation: the plane then
+    /// refuses with `InvalidMembership` until the target reports. That
+    /// refusal is the precondition not yet holding, so the watcher asks
+    /// again, bounded, as an operator would; any other refusal is final.
     async fn watch_transfer(plane: Arc<ControlPlane>, observe: fn(&str)) {
         let Some(path) = std::env::var_os("RIFFDB_TEST_TRANSFER").map(PathBuf::from) else {
             return;
@@ -3619,9 +3628,19 @@ pub(crate) mod fixture {
                 continue;
             };
             done = true;
-            match plane.transfer_leadership(to).await {
+            // Bounded: each refused attempt collected one report round of at
+            // most L itself; only the missing-report refusal is retried.
+            let mut result = plane.transfer_leadership(to).await;
+            for _ in 0..100 {
+                if !matches!(result, Err(ControlPlaneError::InvalidMembership)) {
+                    break;
+                }
+                tick.tick().await;
+                result = plane.transfer_leadership(to).await;
+            }
+            match result {
                 Ok(()) => observe(&format!("{PREFIX}\ttransferred\t{}", to.get())),
-                Err(_) => observe(&format!("{PREFIX}\ttransfer-failed")),
+                Err(error) => observe(&format!("{PREFIX}\ttransfer-failed\t{error:?}")),
             }
         }
     }

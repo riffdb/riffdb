@@ -810,10 +810,9 @@ async fn a_designee_whose_second_check_fails_stays_an_attached_follower() {
         deadline,
         "the held designee's vote never moved",
         |id, line| {
-            assert_ne!(
-                line,
-                format!("{OBSERVED}\ttransfer-failed"),
-                "node {id} could not transfer"
+            assert!(
+                !line.starts_with(&format!("{OBSERVED}\ttransfer-failed")),
+                "node {id} could not transfer: {line}"
             );
         },
         |id, line| {
