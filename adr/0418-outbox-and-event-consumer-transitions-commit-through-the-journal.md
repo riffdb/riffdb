@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-12-02
 accepted: 2026-12-02
-acceptance: 'maintainer, in session, 2026-12-02: exact text accepted as it stands at 89ae39464'
+acceptance: 'maintainer, in session, 2026-12-02: exact text accepted as it stands at 89ae39464; Amendment 1 accepted in session, 2026-12-03, exact text as it stands at 702028a35'
 requires: [ADR-0263, ADR-0271, ADR-0284, ADR-0354, ADR-0399, ADR-0416, ADR-0417]
 amends:
   - ADR-0263 Amendment 1, which lists consumer and outbox transitions among the direct lanes; under Standard they become journaled history (decision 1).
@@ -154,7 +154,7 @@ change the same way: it is a WAL record like any other row update.
     needed. Frozen vectors cover both kinds; the refusal fixture is the previous identity's
     marker bytes. The release note states the break.
 
-### Amendment 1: the journal ceiling backpressure is not a checkpoint wait (proposed)
+### Amendment 1: the journal ceiling backpressure is not a checkpoint wait (accepted 2026-12-03)
 
 At the journal suffix, overlay and checkpoint ceilings an outbox or event-consumer transition
 takes the same bounded backpressure as every journaled write (`ensure_journal_frame_headroom`,
