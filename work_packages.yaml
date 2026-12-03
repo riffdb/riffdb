@@ -44848,7 +44848,7 @@ work_packages:
     for an overlay-pressure deadline and the new public StorageCapacityExhausted RDB-CAPACITY-0102
     for exhausted storage, each with one rate-limited redacted RDB-LOG-0311 reason, across the error
     registry, generated bindings, SDKs and handbook.
-  requirements: [TXN-042, STO-031, STO-032, REC-001, REC-005]
+  requirements: [TXN-042, REC-001]
   required_adrs: [ADR-0420, ADR-0327, ADR-0399]
   allowed_paths:
   - SPEC.md
