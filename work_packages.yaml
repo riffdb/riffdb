@@ -44453,3 +44453,85 @@ work_packages:
     interface_safety: No application, CLI, MCP, SDK or configuration surface changes; no caller can choose an engine, a lock mode or a downgrade, and an older binary refuses a newer store through ADR-0399's identity.
     scale: One extra range lock per held file; the fixture is bounded at two stores in 1.8 MB; nothing grows with data.
   human_review_triggers: *id001
+
+- id: WP-1015
+  name: Command locators live in a redb table written with their command
+  tier: guarantee
+  depends_on: [WP-1012]
+  objective: After exact acceptance of ADR-0420, replace the in-memory NativeLocatorPool and its
+    generations with the COMMAND_LOCATORS table (decisions 1 to 7, 9 to 11), written in the
+    transaction that writes each COMMITS row or stub, overlaid for the unmaterialized suffix,
+    read through each reader's composite view, pruned by retention, with a bounded positive cache,
+    no startup construction and a format break; pass the C3D gate and the 2M-command flat-RSS run.
+  requirements: [TXN-042, STO-031, STO-032, REC-001, REC-005]
+  required_adrs: [ADR-0420, ADR-0327, ADR-0244, ADR-0263, ADR-0335, ADR-0417, ADR-0418, ADR-0399, ADR-0182, ADR-0104, ADR-0165]
+  allowed_paths:
+  - SPEC.md
+  - work_packages.yaml
+  - adr/0420-command-locators-live-in-redb.md
+  - crates/riffdb-storage-api/**
+  - crates/riffdb-storage-redb/**
+  - crates/riffdb-server/**
+  - crates/riffdb-testkit-server/**
+  - crates/riffdb-sim/**
+  - benchmarks/perf-surface/**
+  - tests/storage_recovery/**
+  - fixtures/storage/**
+  - release/version-topology-v1.json
+  - docs/operations/**
+  - docs/configuration.md
+  deliverables:
+  - "Decisions 1 and 2: COMMAND_LOCATORS with the 15-byte versioned value, written in every transaction that writes a COMMITS row or stub (Standard checkpoint, Hardened and direct-lane commit, follower materialization, restore)."
+  - "Decision 3: overlay locator puts from the staged manifest under the existing overlay ceilings; frames carry no locator put."
+  - "Decision 4: every locator read through the reader's composite view, absence authoritative, every reciprocal check kept."
+  - "Decision 5: NativeLocatorPool, generations, prepare_delta, pending capability, retirement queue, construction decoder, background rebuild and locator.riffsnapshot removed."
+  - "Decision 6: the 16 MiB positive-only cache."
+  - "Decision 7: journaled prune deletes every locator row of a pruned command with before-images."
+  - "Decisions 9 to 11: no startup construction; scrub and complete validation verify rows; the format identity advance with frozen vectors."
+  - "Proofs OBL-0420-1 to 5, 7 and 8, each RED on main first."
+  - "The ADR-0420 performance gate on C3D and the 2,000,000-command sustained run, recorded."
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1015
+  - ./scripts/ci-all
+  exit_gate: A real daemon writes past the former locator ceiling with every outcome and provenance
+    resolving and locator memory flat; a reopen reaches readiness with no locator construction;
+    ci-all passes; and the C3D gate and the 2M-command run with RSS within 10% hold.
+  standing_design_tests:
+    interface_safety: No application, CLI, MCP, SDK or configuration surface gains an option; no caller can choose where a locator lives, defer its rows, read another view's rows or make the cache answer absence.
+    scale: Locator memory is the 16 MiB cache plus overlay entries under the existing ceiling; a prune step deletes at most 1,536 rows; startup does no history-proportional locator work.
+  human_review_triggers: *id001
+
+- id: WP-1016
+  name: Storage capacity refusals are typed, logged and never StorageUnavailable
+  tier: guarantee
+  depends_on: []
+  objective: After exact acceptance of ADR-0420, implement decision 8 - Overloaded RDB-CAPACITY-0101
+    for an overlay-pressure deadline and the new public StorageCapacityExhausted RDB-CAPACITY-0102
+    for exhausted storage, each with one rate-limited redacted RDB-LOG-0311 reason, across the error
+    registry, generated bindings, SDKs and handbook.
+  requirements: [TXN-042, STO-031, STO-032, REC-001, REC-005]
+  required_adrs: [ADR-0420, ADR-0327, ADR-0399]
+  allowed_paths:
+  - SPEC.md
+  - work_packages.yaml
+  - adr/0420-command-locators-live-in-redb.md
+  - proto/**
+  - fixtures/**
+  - crates/**
+  - clients/**
+  - tests/**
+  - docs/**
+  deliverables:
+  - "Decision 8: StorageCapacityExhausted / RDB-CAPACITY-0102 in the public error registry, proto, generated bindings and every SDK, with its remedy."
+  - "Decision 8: RDB-LOG-0311 with closed reasons overlay_ceiling and storage_exhausted, rate-limited, redacted."
+  - "Proof OBL-0420-6 through a real daemon with a test-fixtures overlay bound and injected storage exhaustion."
+  - "Handbook pages for the new code and log event, reachable from docs/SUMMARY.md."
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1016
+  - ./scripts/ci-all
+  exit_gate: Overlay pressure and exhausted storage each reach an SDK as their typed code with one log
+    line, never StorageUnavailable, and ci-all passes.
+  standing_design_tests:
+    interface_safety: The only public addition is a typed refusal with a remedy that replaces an untyped one; no caller can suppress it or opt out of capacity refusal.
+    scale: Log reasons are closed and rate-limited per reason and database.
+  human_review_triggers: *id001
