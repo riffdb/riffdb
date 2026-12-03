@@ -14,14 +14,17 @@ amends:
 supersedes: []
 requirements: [TXN-042, STO-031, STO-032, REC-001, REC-005]
 packages: [WP-1015, WP-1016]
-obligations: []
+obligations:
+  - id: OBL-0420-6
+    package: WP-1016
+    proof: storage_capacity_refusals_are_typed_and_logged
+    says: Overlay pressure refuses RDB-CAPACITY-0101 and exhausted storage RDB-CAPACITY-0102, each with one RDB-LOG-0311 line, never StorageUnavailable.
 # Each obligation below is declared by its owning package when its proof lands, as ADR-0419 does; the accepted text is unchanged.
 # OBL-0420-1 (owner WP-1015, proof writes_past_the_former_locator_ceiling_keep_memory_flat): A real daemon writes past the former ceiling (lowered by a test-fixtures hook for RED) and every outcome and provenance still resolves, with locator memory independent of history.
 # OBL-0420-2 (owner WP-1015, proof captured_read_keeps_outcome_and_provenance_after_online_retention): A read pinned before online retention prunes a command still returns its original outcome and provenance; a later read gets the retained views.
 # OBL-0420-3 (owner WP-1015, proof locator_rows_commit_with_their_command_at_every_crash_point): Kills around frame sync, checkpoint commit and header write leave exactly the rows of every acknowledged command, and none without one, on two reopens.
 # OBL-0420-4 (owner WP-1015, proof online_retention_removes_every_locator_row_of_a_pruned_command): After online pruning the table holds rows only for retained commands, and pruned commands answer from retained views.
 # OBL-0420-5 (owner WP-1015, proof reopen_reaches_readiness_without_locator_construction): A reopened store serves writes and locator reads at readiness with no locator construction, independent of retained history.
-# OBL-0420-6 (owner WP-1016, proof storage_capacity_refusals_are_typed_and_logged): Overlay pressure refuses RDB-CAPACITY-0101 and exhausted storage RDB-CAPACITY-0102, each with one RDB-LOG-0311 line, never StorageUnavailable.
 # OBL-0420-7 (owner WP-1015, proof cached_locator_never_answers_for_another_view): A cached row for a later, pruned or reused key never answers an older or newer view, and a cache miss never answers absence.
 # OBL-0420-8 (owner WP-1015, proof a_store_without_the_locator_table_is_refused_before_open): Format preflight refuses every earlier store, backup and archive before engine open.
 # OBL-0420-9 (owner WP-1015, proof a_reopen_after_delivering_a_backlog_enumerates_only_the_backlog): Amendment 1 item 6.
