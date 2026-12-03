@@ -446,6 +446,81 @@ until the target's log matches, and only then sends `TimeoutNow`.
       designee chooses the leader `Continue`; a tie without it chooses the
       designee; one report ahead is unchanged.
 
+### Amendment 3: `cluster promote --target` designates the frontier, and only it (proposed)
+
+WP-984 found on 2026-12-03 that decision 12's `promote --target
+[--accept-loss]` cannot be built on the accepted text as it stands. ADR-0405
+decision 9 refuses `PromoteFollower` under a control plane with the remedy
+`riffdb cluster promote --target`, but no arm carries it. ADR-0405 decision 3
+promotes only a designation "accepting no loss", so the one designation
+decision 12 exists for, an accepted-loss `Fork`, could never promote. ADR-0405
+decision 1 refuses evidence in which any report ranks above the anchor, so a
+target behind a live reporter cannot be promoted either. A designation is
+appended only by its designee as leader (decisions 4 and 5), and OpenRaft's
+`TransferLeader` carries no payload, so the leader cannot hand the operator's
+request on. etcd has no forced promotion; this keeps decision 12's narrower
+form and builds it from the parts decision 6 already has.
+
+1. **The command.** `ChangeClusterRequest` gains `ClusterPromotion promote =
+   10` (`uint64 target = 1`, `bool accept_loss = 2`), and `riffdb cluster
+   promote --target <node> [--accept-loss]` sends it. It is served by the
+   leader under the operator authority of the other arms, with `request_id`
+   idempotency. A node that does not lead refuses `NOT_LEADER`.
+2. **The checks**, in order, at the leader in its term, each refusal writing
+   nothing: the target is not a voter, `NOT_VOTER`; a membership change is in
+   flight, `IN_PROGRESS`; the term already holds an applied designation, the
+   new `CLUSTER_REFUSAL_DESIGNATED = 18` (a serving primary is moved by
+   `switchover`), unless it names the target, which is answered as done;
+   reports from a majority of every voter configuration were not collected
+   under decision 6(b), the new `CLUSTER_REFUSAL_NO_MAJORITY = 19` (decision
+   12's live majority); the target's report does not rank highest under
+   decision 6(c), the new `CLUSTER_REFUSAL_TARGET_NOT_FRONTIER = 20`.
+   Requiring the highest rank is decision 12's "decision 6 designee" in a
+   quorum epoch (reports that tie hold one history), and ADR-0405 decision 1's
+   rule in every epoch.
+3. **Loss.** The promotion can lose an acknowledged write exactly when some
+   epoch its `Fork` can discard was designated under local acknowledgement
+   (annex 4.8's walk, by mode alone) and the latest designee's report in this
+   term does not rank highest, that is, the previous primary did not report
+   the target's frontier. Then, without `accept_loss`, it is refused as the
+   new `CLUSTER_REFUSAL_LOSS_NOT_ACCEPTED = 21`, and with it the designation
+   records `accepted_loss = true`. Otherwise it records `false`, whatever the
+   flag: nothing can be lost.
+4. **Reaching the target.** When the target leads, it drains and designates
+   itself at its head in this term (`Continue` where decision 4 permits,
+   else `Fork`) with the reports it ranked, promotes under ADR-0405 decision
+   5, and answers once its designation is applied and its promotion or step
+   succeeded, otherwise `OutcomeUnknown`. When another node leads, the
+   target ranks highest, so the leader transfers leadership to it (decision
+   6(c)'s transfer, admission closed first under annex 4.7) and answers
+   `NOT_LEADER`; the operator repeats the command, which the target now
+   serves. The driver transfers to a strictly better reporter, as decision
+   6(c) says, before it leaves a designation to an operator, so the leader
+   normally ranks highest.
+5. **ADR-0405 decision 3** is read with "accepting no loss, unless item 3
+   of ADR-0387 Amendment 3 appended it with `accepted_loss`". The entry
+   records the flag beside every report's digest, the promotion receipt
+   records every report and the RPO to the most advanced reporter, zero as a
+   lower bound (ADR-0405 decision 2), and the service audit records the
+   operator's request. No durable format changes.
+6. **Crashes.** Before the append nothing is written. After it, ADR-0405
+   decision 6 applies; a retry under the same `request_id` replays its
+   outcome, and one under a new id finds the term's designation (item 2).
+7. **Design tests.** Interface safety: the arm names a voter and one flag,
+   never an epoch, term, vote or designation. It cannot discard a
+   quorum-acknowledged commit: the target ranks highest. Accepted loss exists
+   only when a local epoch can be discarded, and is named and recorded. No
+   application, MCP or SDK surface changes. Scale: one report round.
+8. **Proofs**, real-daemon tests in `tests/replication_control_plane/`, RED
+   first, tagged `CPC-013` and `REP-005`:
+   `cluster_promote_designates_the_frontier_and_records_accepted_loss` (each
+   refusal of item 2 and 3 writes nothing; with `--accept-loss` the target is
+   designated `Fork` recording it, admits a write, and its receipt records
+   every report), `cluster_promote_is_refused_for_application_roles_and_served_only_by_the_leader`,
+   and `a_local_acknowledgement_suffix_is_refused_as_history_diverged` (ADR-0410
+   Amendment 8), whose deposed primary is now forked away by this command
+   under local acknowledgement rather than by automatic failover.
+
 ## Options considered
 
 1. **Control-plane Raft through OpenRaft (chosen):** proven election, lease and
