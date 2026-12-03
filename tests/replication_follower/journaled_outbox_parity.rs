@@ -76,10 +76,11 @@ fn selection(module_hash: &[u8]) -> v1::EventConsumerSelection {
     }
 }
 
-/// Rows in the primary's direct V3 receipt table: journaled history is
-/// stored in the journal extents instead (ADR-0263 Amendment 1).
+/// Receipts a direct commit wrote into the primary's V3 receipt table:
+/// journaled history is stored in the journal extents instead (ADR-0263
+/// Amendment 1), behind a history stub.
 fn direct_receipts(database: &Path) -> u64 {
-    use redb::{ReadableDatabase as _, ReadableTableMetadata as _};
+    use redb::ReadableDatabase as _;
     let database = redb::ReadOnlyDatabase::open(database).unwrap();
     let read = database.begin_read().unwrap();
     let table = read
@@ -87,8 +88,33 @@ fn direct_receipts(database: &Path) -> u64 {
             riffdb_storage_api::AuthoritativeNamespaceV1::ChangelogHistory.table(),
         ))
         .unwrap();
-    table.len().unwrap()
+    // A checkpoint leaves a history stub (ADR-0263 Amendment 3) in this
+    // table for every receipt a journal frame made durable; only a direct
+    // commit writes the receipt itself. The daemon's own restarts commit
+    // their activation and clean-close receipts directly, so only the two
+    // transition attributions are counted.
+    use redb::ReadableTable as _;
+    use riffdb_storage_api::ChangelogAttributionV3 as A;
+    let mut direct = 0;
+    for row in table.iter().unwrap() {
+        let (_, value) = row.unwrap();
+        let value = value.value();
+        if value.starts_with(HISTORY_STUB_MAGIC) {
+            continue;
+        }
+        let receipt = riffdb_storage_api::AuthoritativeTransactionV3::decode(value).unwrap();
+        if matches!(
+            receipt.attribution(),
+            A::OutboxTransition | A::EventConsumerTransition
+        ) {
+            direct += 1;
+        }
+    }
+    direct
 }
+
+/// The leading bytes of a history stub row.
+const HISTORY_STUB_MAGIC: &[u8] = b"RDBHST01";
 
 async fn deploy(client: &mut RiffDbClient, admin: &CallMetadata) -> (Vec<u8>, CallMetadata) {
     let deployment = client
@@ -461,7 +487,10 @@ async fn follower_applies_journaled_transitions_as_ordinary_history() {
     wait_for_outbox_idle(&mut promoted, &admin).await;
     drop(promoted);
     stop(&mut promoted_node);
-    let archive = fixture.database("follower").with_extension("riffoutbox");
+    // A durable local outbox defaults its archive to `<database>.riffoutbox`.
+    let mut archive = fixture.database("follower").into_os_string();
+    archive.push(".riffoutbox");
+    let archive = std::path::PathBuf::from(archive);
     assert!(
         archive.exists(),
         "the promoted follower delivered nothing to its archive"
