@@ -1221,9 +1221,24 @@ pub enum ForkOpenAnswerV3 {
     /// names, below its tail: the member is a prefix of this history and
     /// rebuilds from it.
     BehindAnchor,
-    /// Any other open: another database or catalog, an incarnation that is
-    /// neither this one nor the named predecessor, or a point on the
-    /// predecessor at or past its tail other than the tail itself.
+    /// The open has the database, catalog and incarnation of the
+    /// predecessor lineage the minting fact names, at any epoch, at a point
+    /// whose sequence is above that fact's tail (ADR-0410 Amendment 8
+    /// decision 1): it is past the fork point, which is that tail. Only a
+    /// suffix receipt answers it `TRUNCATE_SUFFIX`; otherwise it is
+    /// `HISTORY_DIVERGED`.
+    PastForkPoint {
+        /// The minting fact's predecessor lineage.
+        predecessor: crate::ChangelogLineageV3,
+        /// The fork point: the minting fact's predecessor tail.
+        fork_point: crate::ChangelogHistoryPointV3,
+    },
+    /// The open continues into the predecessor at the fork point's sequence
+    /// with another history hash (ADR-0410 Amendment 8 decision 1):
+    /// `HISTORY_DIVERGED`.
+    Diverged,
+    /// Any other open: another database or catalog, or an incarnation that
+    /// is neither this one nor the named predecessor.
     Foreign,
     /// This snapshot cannot read its anchor or minting fact, so it cannot
     /// answer yet; the open is retried.

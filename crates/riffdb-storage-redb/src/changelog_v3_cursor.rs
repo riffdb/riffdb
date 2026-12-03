@@ -1196,20 +1196,38 @@ pub(crate) fn fork_answer(
     let Some(predecessor) = predecessor else {
         return Ok((history.lineage(), Answer::Foreign));
     };
-    if !lineage.continues_into(predecessor.lineage()) {
+    let p = predecessor.lineage();
+    if lineage.database_id() != p.database_id()
+        || lineage.history_incarnation() != p.history_incarnation()
+        || lineage.catalog_digest() != p.catalog_digest()
+    {
         return Ok((history.lineage(), Answer::Foreign));
     }
-    let answer = if after == predecessor.tail() {
+    let tail = predecessor.tail();
+    // Past the fork point, at any epoch of P: two stores of one incarnation
+    // differ only in length, so the open's tail is chained to T (Amendment 8
+    // decision 1).
+    if after.sequence() > tail.sequence() {
+        return Ok((
+            history.lineage(),
+            Answer::PastForkPoint {
+                predecessor: p,
+                fork_point: tail,
+            },
+        ));
+    }
+    if !lineage.continues_into(p) {
+        return Ok((history.lineage(), Answer::Foreign));
+    }
+    let answer = if after == tail {
         match fork_anchor(access, lineage, after) {
             Ok(Some((_, anchor))) => Answer::Anchor(anchor),
             Ok(None) | Err(_) => Answer::Unreadable,
         }
-    } else if after.sequence().get() < predecessor.tail().sequence().get() {
+    } else if after.sequence() < tail.sequence() {
         Answer::BehindAnchor
     } else {
-        // Past the fork point: only suffix truncation may answer it
-        // (Amendment 5 decision 2, decision 10).
-        Answer::Foreign
+        Answer::Diverged
     };
     Ok((history.lineage(), answer))
 }

@@ -950,6 +950,8 @@ impl ReplicationSourcePort for PublishedReplicationSource {
                         match &answer {
                             Answer::Anchor(_) => "anchor",
                             Answer::BehindAnchor => "behind",
+                            Answer::PastForkPoint { .. } => "past",
+                            Answer::Diverged => "diverged",
                             Answer::Foreign => "foreign",
                             Answer::Unreadable => "unreadable",
                         }
@@ -969,6 +971,18 @@ impl ReplicationSourcePort for PublishedReplicationSource {
                             fork_anchor_items((published, anchor), publications, expires, permit)
                         }
                         Answer::BehindAnchor => Err(ReplicationFailure::BehindForkAnchor),
+                        // ADR-0410 Amendment 8 decisions 2 to 4: after the
+                        // member binding and the quorum check, the receipt is
+                        // committed and only then is the open answered
+                        // `TRUNCATE_SUFFIX`; anything else past the fork point
+                        // is `HISTORY_DIVERGED`.
+                        Answer::PastForkPoint {
+                            predecessor,
+                            fork_point,
+                        } => Err(self
+                            .past_fork_point(&request.phase, lineage, after, predecessor, fork_point)
+                            .await),
+                        Answer::Diverged => Err(ReplicationFailure::HistoryDiverged),
                         Answer::Foreign => Err(ReplicationFailure::Source(
                             riffdb_errors::ReplicationStreamErrorV3::ForeignLineage,
                         )),
@@ -1063,6 +1077,94 @@ impl ReplicationSourcePort for PublishedReplicationSource {
                 permit,
             }) as Box<dyn ReplicationItemSource>)
         })
+    }
+}
+
+impl PublishedReplicationSource {
+    /// A ready `Fork` designee's answer to an open of its predecessor
+    /// lineage past the fork point (ADR-0410 Amendment 8 decisions 2 to 4).
+    /// Only a follower open naming a member's registration hold, which the
+    /// transport bound to that member, whose epochs from T's through its own
+    /// were all designated under quorum, is answered `TRUNCATE_SUFFIX`, and
+    /// only after the coordinator committed the receipt, or found it already
+    /// committed: its range is T + 1 through the open's own point, with T's
+    /// hash first and the open's last. Every other is `HISTORY_DIVERGED`. A
+    /// receipt whose commit fails or is unknown answers `UNAVAILABLE`, and
+    /// the next open finds it.
+    async fn past_fork_point(
+        &self,
+        phase: &riffdb_service::ReplicationPhase,
+        lineage: ChangelogLineageV3,
+        after: ChangelogHistoryPointV3,
+        predecessor: ChangelogLineageV3,
+        fork_point: ChangelogHistoryPointV3,
+    ) -> ReplicationFailure {
+        let diverged = ReplicationFailure::HistoryDiverged;
+        let riffdb_service::ReplicationPhase::Follower { hold_id } = phase else {
+            return diverged;
+        };
+        let Some(hold) = riffdb_storage_api::ReplicationSourceHoldIdV1::new(*hold_id) else {
+            return diverged;
+        };
+        let Some(node) = crate::control_plane_host::suffix_member(
+            hold,
+            predecessor.leadership_epoch(),
+            lineage.leadership_epoch(),
+        ) else {
+            return diverged;
+        };
+        let (Some(node), Some(incarnation)) = (
+            std::num::NonZeroU64::new(node.get()),
+            std::num::NonZeroU64::new(predecessor.history_incarnation()),
+        ) else {
+            return diverged;
+        };
+        let Ok(discard) = riffdb_storage_api::StoredSuffixDiscardV1::new(
+            node,
+            incarnation,
+            lineage.leadership_epoch(),
+            fork_point,
+            after,
+            false,
+        ) else {
+            return diverged;
+        };
+        let Some(coordinator) = self.bootstrap.coordinator().cloned() else {
+            return ReplicationFailure::Unavailable;
+        };
+        let committed = async {
+            coordinator
+                .reserve_capacity()
+                .await
+                .ok()?
+                .submit_suffix_discard(riffdb_commit::ControlSuffixDiscardIntent::new(
+                    hold, discard,
+                ))
+                .ok()?
+                .completion()
+                .await
+                .ok()
+        }
+        .await;
+        #[cfg(feature = "test-fixtures")]
+        crate::control_plane_host::fixture::observe(&format!(
+            "suffix-receipt\t{}",
+            match &committed {
+                Some(riffdb_storage_api::SuffixDiscardOutcomeV1::Committed(_)) => "committed",
+                Some(riffdb_storage_api::SuffixDiscardOutcomeV1::Found(_)) => "found",
+                Some(riffdb_storage_api::SuffixDiscardOutcomeV1::Refused(_)) => "refused",
+                None => "unavailable",
+            }
+        ));
+        match committed {
+            Some(
+                riffdb_storage_api::SuffixDiscardOutcomeV1::Committed(_)
+                | riffdb_storage_api::SuffixDiscardOutcomeV1::Found(_),
+            ) => ReplicationFailure::TruncateSuffix,
+            Some(riffdb_storage_api::SuffixDiscardOutcomeV1::Refused(_)) | None => {
+                ReplicationFailure::Unavailable
+            }
+        }
     }
 }
 

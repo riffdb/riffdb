@@ -95,11 +95,20 @@ pub trait SourceMaintenanceAccessV1:
         encoded_anchor_receipt: &[u8],
     ) -> Result<riffdb_storage_api::ChangelogLineageV3, StorageError>;
     /// Converts a deposed primary's closed store across a `Fork` anchor at
-    /// its predecessor tail in place (ADR-0410 Amendment 9 decision 3).
+    /// its predecessor tail in place (ADR-0410 Amendment 9 decision 3), or,
+    /// under a suffix receipt whose range ends at `range_end`, above a
+    /// source-only suffix (Amendment 10 decision 2).
     fn demote_primary_across_fork_anchor(
         &mut self,
         encoded_anchor_receipt: &[u8],
+        range_end: Option<riffdb_storage_api::ChangelogHistoryPointV3>,
     ) -> Result<riffdb_storage_api::ChangelogLineageV3, StorageError>;
+    /// A closed primary store's frames past `fork_sequence`, if it is one
+    /// past it (ADR-0410 Amendment 10 decision 3).
+    fn read_primary_suffix(
+        &self,
+        fork_sequence: riffdb_storage_api::ChangelogTransactionSequence,
+    ) -> Result<Option<crate::PrimarySuffixV1>, StorageError>;
     /// The durable history of a closed primary store after its journal
     /// suffix is replayed, if it is one (ADR-0410 Amendment 9 decision 4).
     fn recover_primary_history_state(
@@ -290,8 +299,19 @@ impl SourceMaintenanceAccessV1 for RedbMaintenanceStorage {
     fn demote_primary_across_fork_anchor(
         &mut self,
         encoded_anchor_receipt: &[u8],
+        range_end: Option<riffdb_storage_api::ChangelogHistoryPointV3>,
     ) -> Result<riffdb_storage_api::ChangelogLineageV3, StorageError> {
-        RedbMaintenanceStorage::demote_primary_across_fork_anchor(self, encoded_anchor_receipt)
+        RedbMaintenanceStorage::demote_primary_across_fork_anchor(
+            self,
+            encoded_anchor_receipt,
+            range_end,
+        )
+    }
+    fn read_primary_suffix(
+        &self,
+        fork_sequence: riffdb_storage_api::ChangelogTransactionSequence,
+    ) -> Result<Option<crate::PrimarySuffixV1>, StorageError> {
+        RedbMaintenanceStorage::read_primary_suffix(self, fork_sequence)
     }
     fn recover_primary_history_state(
         &self,
@@ -479,9 +499,16 @@ impl SourceMaintenanceAccessV1 for SourceOrdinaryMaintenanceV1<'_> {
     fn demote_primary_across_fork_anchor(
         &mut self,
         encoded_anchor_receipt: &[u8],
+        range_end: Option<riffdb_storage_api::ChangelogHistoryPointV3>,
     ) -> Result<riffdb_storage_api::ChangelogLineageV3, StorageError> {
         self.owner
-            .demote_primary_across_fork_anchor(encoded_anchor_receipt)
+            .demote_primary_across_fork_anchor(encoded_anchor_receipt, range_end)
+    }
+    fn read_primary_suffix(
+        &self,
+        fork_sequence: riffdb_storage_api::ChangelogTransactionSequence,
+    ) -> Result<Option<crate::PrimarySuffixV1>, StorageError> {
+        self.owner.read_primary_suffix(fork_sequence)
     }
     fn recover_primary_history_state(
         &self,

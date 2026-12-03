@@ -170,9 +170,19 @@ impl RedbMaintenanceStorage {
     /// sidecars, sealed extents and promotion receipts, idempotently, as
     /// [`Self::finalize_demoted_follower_post_commit_cleanup`] does at the
     /// next open. Returns the new lineage.
+    ///
+    /// With `range_end`, the store is a deposed primary past the fork point
+    /// by source-only frames, under its designee's suffix receipt (ADR-0410
+    /// Amendment 10 decision 3): its tail must be exactly `range_end`, its
+    /// frame at T must be the fact's T, and every frame from T + 1 through
+    /// the tail must carry no mutation and advance no frontier. The range is
+    /// dropped with the source-only population, the state at T is kept, and
+    /// the store lands at the anchor as above. Any other store is refused
+    /// unchanged.
     pub fn demote_primary_across_fork_anchor(
         &mut self,
         encoded_anchor_receipt: &[u8],
+        range_end: Option<ChangelogHistoryPointV3>,
     ) -> Result<ChangelogLineageV3, StorageError> {
         self.verify_path_custody()?;
         let receipt =
@@ -187,8 +197,12 @@ impl RedbMaintenanceStorage {
             let read = inspection.begin_read()?;
             let resolver =
                 crate::history_stub::HistoryResolver::register_beside(&self.database_file, &read);
-            (plan_fork_demotion(&read, &anchor, &receipt)?, resolver)
+            (
+                plan_fork_demotion(&read, &anchor, &receipt, range_end)?,
+                resolver,
+            )
         };
+        edge("anchor-checked");
 
         let database = inspection.into_writable(&file)?;
         let mut transaction = database.begin_write().map_err(transaction_error)?;
@@ -424,6 +438,35 @@ impl RedbMaintenanceStorage {
             return Ok(None);
         }
         crate::changelog_v3_roots::read_checkpoint_roots(&read)
+    }
+
+    /// A closed primary store's own frames past `fork_sequence`, read under
+    /// pinned custody after its uncheckpointed journal suffix, if any, is
+    /// replayed (ADR-0410 Amendment 10 decision 3): its point at the fork
+    /// point's sequence and whether every later frame is source-only,
+    /// stopping at the first that is not. `Ok(None)` for an attached
+    /// follower or a store whose tail is not past `fork_sequence`. It writes
+    /// no byte of a cleanly closed store.
+    pub fn read_primary_suffix(
+        &self,
+        fork_sequence: riffdb_storage_api::ChangelogTransactionSequence,
+    ) -> Result<Option<PrimarySuffixV1>, StorageError> {
+        self.verify_path_custody()?;
+        let (file, _marker) = self.pin_admissible_store()?;
+        let inspection = self.inspect_pinned_store(&file)?;
+        let inspection = self.replay_unfolded_journal(&file, inspection)?;
+        let read = inspection.begin_read()?;
+        if crate::follower_lifecycle::is_attached(&read)? {
+            return Ok(None);
+        }
+        let Some(history) = crate::changelog_v3_roots::read_checkpoint_roots(&read)? else {
+            return Ok(None);
+        };
+        if history.tail().sequence() <= fork_sequence {
+            return Ok(None);
+        }
+        let _resolver = crate::history_stub::HistoryResolver::register_beside(&self.database_file, &read);
+        scan_primary_suffix(&read, fork_sequence, history.tail().sequence()).map(Some)
     }
 
     /// Advances an existing attached-follower database from a predecessor
@@ -1119,6 +1162,7 @@ fn plan_fork_demotion(
     read: &ReadTransaction,
     anchor: &crate::promotion_cutover::ForkAnchor,
     receipt: &AuthoritativeTransactionV3,
+    range_end: Option<ChangelogHistoryPointV3>,
 ) -> Result<Plan, StorageError> {
     if crate::follower_lifecycle::is_attached(read)? {
         return Err(corrupt());
@@ -1127,12 +1171,24 @@ fn plan_fork_demotion(
         crate::changelog_v3_roots::validate_retained_history_for_registry_completion(read)?
             .ok_or_else(corrupt)?;
     let predecessor = anchor.predecessor.lineage();
+    let fork_point = anchor.predecessor.tail();
     if before.lineage().database_id() != predecessor.database_id()
         || before.lineage().history_incarnation() != predecessor.history_incarnation()
         || before.lineage().catalog_digest() != anchor.successor.catalog_digest()
-        || before.tail() != anchor.predecessor.tail()
     {
         return Err(corrupt());
+    }
+    match range_end {
+        None if before.tail() == fork_point => {}
+        // Amendment 10 decision 3: the tail is the receipt's range end, the
+        // frame at T is the fact's, and the range is source-only.
+        Some(end) if before.tail() == end && end.sequence() > fork_point.sequence() => {
+            let suffix = scan_primary_suffix(read, fork_point.sequence(), end.sequence())?;
+            if suffix.fork_point != Some(fork_point) || !suffix.source_only {
+                return Err(corrupt());
+            }
+        }
+        _ => return Err(corrupt()),
     }
     let tables = table_inventory(read)?;
     let rewind = Rewind::default();
@@ -1146,6 +1202,74 @@ fn plan_fork_demotion(
         before,
         rewind,
         hydrated: hydrated_commits(read, &tables)?,
+    })
+}
+
+/// A primary store's own frames past a fork point (ADR-0410 Amendment 10
+/// decision 3).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PrimarySuffixV1 {
+    /// The store's point at the fork point's sequence, if it retains it.
+    pub fork_point: Option<ChangelogHistoryPointV3>,
+    /// The store's tail.
+    pub tail: ChangelogHistoryPointV3,
+    /// Whether every frame from the fork point's sequence + 1 through the
+    /// tail carries no mutation and advances no frontier.
+    pub source_only: bool,
+}
+
+/// Whether `receipt` is a source-only frame: one that carries no mutation
+/// and advances no frontier (`AuthoritativeTransactionV3` validation admits
+/// these attributions only so).
+fn source_only_frame(receipt: &AuthoritativeTransactionV3) -> bool {
+    matches!(
+        receipt.attribution(),
+        ChangelogAttributionV3::CleanClose
+            | ChangelogAttributionV3::DirtyActivation
+            | ChangelogAttributionV3::V3Rotation
+            | ChangelogAttributionV3::HistoryReclamation
+            | ChangelogAttributionV3::ReplicationSourceHold
+    ) && receipt.mutations().is_empty()
+}
+
+/// Reads the retained frame at `fork_sequence` and scans the frames after
+/// it through `tail_sequence`, stopping at the first that is not
+/// source-only. One bounded walk of the range.
+fn scan_primary_suffix(
+    read: &ReadTransaction,
+    fork_sequence: riffdb_storage_api::ChangelogTransactionSequence,
+    tail_sequence: riffdb_storage_api::ChangelogTransactionSequence,
+) -> Result<PrimarySuffixV1, StorageError> {
+    let rows = read.open_table(HISTORY).map_err(table_error)?;
+    let frame = |sequence: u64| -> Result<Option<AuthoritativeTransactionV3>, StorageError> {
+        let Some(row) = rows
+            .get(sequence.to_be_bytes().as_slice())
+            .map_err(precommit_storage_error)?
+        else {
+            return Ok(None);
+        };
+        let bytes = crate::history_stub::resolve_history_value(row.value())?;
+        AuthoritativeTransactionV3::decode(&bytes)
+            .map(Some)
+            .map_err(|_| corrupt())
+    };
+    let fork_point = frame(fork_sequence.get())?
+        .map(|receipt| ChangelogHistoryPointV3::from_receipt(&receipt).map_err(|_| corrupt()))
+        .transpose()?;
+    let mut tail = fork_point.ok_or_else(corrupt)?;
+    let mut source_only = true;
+    for sequence in fork_sequence.get().saturating_add(1)..=tail_sequence.get() {
+        let receipt = frame(sequence)?.ok_or_else(corrupt)?;
+        tail = ChangelogHistoryPointV3::from_receipt(&receipt).map_err(|_| corrupt())?;
+        if !source_only_frame(&receipt) {
+            source_only = false;
+            break;
+        }
+    }
+    Ok(PrimarySuffixV1 {
+        fork_point,
+        tail,
+        source_only,
     })
 }
 

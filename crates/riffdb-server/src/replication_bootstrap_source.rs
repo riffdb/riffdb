@@ -203,6 +203,11 @@ impl BootstrapSourceJobs {
         self
     }
 
+    /// The coordinator's control-plane executor, when the source has one.
+    pub(crate) fn coordinator(&self) -> Option<&riffdb_commit::ControlPlaneExecutor> {
+        self.coordinator.as_ref()
+    }
+
     /// Opens an ID in the configured private area; no peer path is accepted.
     pub async fn begin_managed(&self, id: HoldId) -> Result<BootstrapSourceJob, Refusal> {
         self.open(None, id, false).await

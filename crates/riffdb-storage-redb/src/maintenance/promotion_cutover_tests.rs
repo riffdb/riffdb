@@ -961,3 +961,156 @@ fn discovery_requires_the_promotion_anchor_to_be_the_store_anchor() {
         "a promotion whose anchor is not the store's is not current"
     );
 }
+
+/// A store's role, lineage relative to `base`, history points and source
+/// population, as the deposed-primary golden records it.
+fn fork_demotion_summary(path: &std::path::Path, base: ChangelogHistoryStateV3) -> String {
+    use redb::{ReadableTable as _, ReadableTableMetadata as _};
+    let database = redb::Database::open(path).unwrap();
+    let read = database.begin_read().unwrap();
+    let history = crate::changelog_v3_roots::read_checkpoint_roots(&read)
+        .unwrap()
+        .unwrap();
+    let mut lines = vec![
+        format!(
+            "role: {}",
+            if crate::follower_lifecycle::is_attached(&read).unwrap() {
+                "attached follower"
+            } else {
+                "primary"
+            }
+        ),
+        format!(
+            "incarnation: base+{}",
+            history.lineage().history_incarnation() - base.lineage().history_incarnation()
+        ),
+        format!(
+            "epoch: base+{}",
+            history.lineage().leadership_epoch().get() - base.lineage().leadership_epoch().get()
+        ),
+        format!("anchor: {}", history.anchor().sequence().get()),
+        format!(
+            "minimum_resume: {}",
+            history.minimum_resume().sequence().get()
+        ),
+        format!("tail: {}", history.tail().sequence().get()),
+        format!("tail_is_base_tail: {}", history.tail() == base.tail()),
+    ];
+    for (name, table) in [
+        ("history", crate::changelog_v3_activation::HISTORY),
+        ("source_holds", crate::changelog_v3_activation::SOURCE_HOLDS),
+        ("audit", crate::layout::AUDIT),
+        ("commits", crate::layout::COMMITS),
+    ] {
+        let rows = read
+            .open_table(table)
+            .map_or(0, |table| table.len().unwrap());
+        lines.push(format!("rows {name}: {rows}"));
+    }
+    let meta = read.open_table(crate::layout::META).unwrap();
+    for entry in meta.iter().unwrap() {
+        lines.push(format!("meta: {}", entry.unwrap().0.value()));
+    }
+    lines.join("\n") + "\n"
+}
+
+/// ADR-0410 Amendment 10 decisions 2, 3 and 8 (and Amendment 9 decision 3):
+/// the golden of a deposed primary's store before and after its conversion
+/// across a `Fork` anchor whose predecessor point T it holds, with a
+/// source-only suffix above T (a hold record) under a suffix receipt whose
+/// range ends at its tail. Before: a primary store past T with its history
+/// rows. After: an attached follower in the successor incarnation at the
+/// designated epoch, anchored, resumable and tailed at the anchor, with no
+/// history row and no source hold, and its instance identity kept. A
+/// damaged anchor, no range (a tail other than T), a range end other than
+/// the tail, and a range end not past T are each refused with the store
+/// unchanged, and a converted store is no longer a primary a second
+/// conversion admits.
+// req: CPC-011, CPC-019
+#[test]
+fn a_deposed_primary_store_converts_over_a_source_only_suffix() {
+    use redb::ReadableTableMetadata as _;
+    let scope = crate::test_path::ScopedDirectory::new("deposed-primary-fork-demotion");
+    let (database_path, mut owner, record, history) = fixture_with(
+        &scope,
+        pending_designated,
+        ServiceIngressKindV1::ControlPlane,
+    );
+    owner.apply_promotion_cutover(&record).unwrap();
+    drop(owner);
+    let anchor = {
+        let database = redb::Database::open(&database_path).unwrap();
+        let read = database.begin_read().unwrap();
+        let rows = read
+            .open_table(crate::changelog_v3_activation::HISTORY)
+            .unwrap();
+        assert_eq!(rows.len().unwrap(), 1);
+        let row = rows.get(1u64.to_be_bytes().as_slice()).unwrap().unwrap();
+        crate::history_stub::resolve_history_value(row.value())
+            .unwrap()
+            .into_owned()
+    };
+    let source = scope.join("source.redb");
+    let identity = || {
+        crate::probe_store_identity(&source)
+            .unwrap()
+            .unwrap()
+            .store_instance
+    };
+    let instance = identity();
+    let before = fork_demotion_summary(&source, history);
+    let mut demoter =
+        RedbMaintenanceStorage::acquire_for_startup_recovery(&source, scope.join("source-backups"))
+            .unwrap();
+    // The source-only suffix past T, read as the member reads it.
+    let suffix = demoter
+        .read_primary_suffix(history.tail().sequence())
+        .unwrap()
+        .expect("a primary store past T");
+    assert_eq!(suffix.fork_point, Some(history.tail()), "T is retained");
+    assert!(suffix.tail.sequence() > history.tail().sequence());
+    assert!(suffix.source_only, "a hold record is source-only");
+    let range_end = suffix.tail;
+    let mut damaged = anchor.clone();
+    let last = damaged.len() - 1;
+    damaged[last] ^= 1;
+    for (refused, end) in [
+        (&damaged, Some(range_end)),
+        (&anchor, None),
+        (&anchor, Some(history.tail())),
+    ] {
+        assert!(
+            demoter
+                .demote_primary_across_fork_anchor(refused, end)
+                .is_err()
+        );
+        assert_eq!(fork_demotion_summary(&source, history), before);
+    }
+    let lineage = demoter
+        .demote_primary_across_fork_anchor(&anchor, Some(range_end))
+        .unwrap();
+    assert!(
+        demoter
+            .demote_primary_across_fork_anchor(&anchor, Some(range_end))
+            .is_err()
+    );
+    drop(demoter);
+    assert_eq!(
+        lineage.history_incarnation(),
+        history.lineage().history_incarnation() + 1
+    );
+    let after = fork_demotion_summary(&source, history);
+    assert_eq!(
+        identity(),
+        instance,
+        "the store keeps its instance identity"
+    );
+    let golden = format!("# before\n{before}# after\n{after}");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures/deposed-primary-fork-demotion-v1.txt");
+    if std::env::var_os("RIFFDB_UPDATE_FORK_DEMOTION_FIXTURE").is_some() {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &golden).unwrap();
+    }
+    assert_eq!(golden, std::fs::read_to_string(&path).unwrap());
+}

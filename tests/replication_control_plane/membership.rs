@@ -10,7 +10,7 @@ use super::*;
 /// One cluster answer of node `id`: the status, or the refusal. A request
 /// refused as unavailable before it started changed nothing and is retried
 /// under a fresh request id; any other error fails the test.
-async fn change(
+pub(super) async fn change(
     voters: &Voters,
     id: u64,
     change: Option<v1::change_cluster_request::Change>,

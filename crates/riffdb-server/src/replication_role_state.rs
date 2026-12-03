@@ -231,6 +231,172 @@ pub(crate) fn remove_attachment_intent(
     Ok(())
 }
 
+const SUFFIX_INTENT_SCHEMA_V1: &str = "riffdb.replication.suffix-intent/v1";
+const SUFFIX_INTENT_FILE_NAME: &str = "replication-suffix-intent-v1.json";
+const MAX_SUFFIX_INTENT_BYTES: u64 = 4_096;
+
+/// How a member discards the range its designee's suffix receipt names
+/// (ADR-0410 Amendment 8 decision 5, Amendment 10 decisions 3 and 4).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SuffixDiscardPathV1 {
+    /// Every frame in the range is source-only: the primary store converts
+    /// at the anchor in place, keeping the state at the fork point.
+    InPlace,
+    /// A frame in the range carries a mutation: a sibling store is rebuilt
+    /// from the designee under the receipt and swapped in.
+    Sibling,
+}
+
+/// The durable CRC32C-verified intent a member writes before it discards the
+/// range of its designee's suffix receipt, naming the receipt's key and the
+/// path (ADR-0410 Amendment 8 decision 5, Amendment 10 decision 3). A crash
+/// resumes from it; it is removed once the member re-attaches.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PersistedSuffixIntentV1 {
+    pub(crate) path: SuffixDiscardPathV1,
+    pub(crate) node_id: u64,
+    pub(crate) predecessor_incarnation: u64,
+    pub(crate) fork_point_sequence: u64,
+    pub(crate) fork_point_history_hash: String,
+    pub(crate) range_end_sequence: u64,
+    pub(crate) range_end_history_hash: String,
+}
+
+#[derive(Serialize)]
+struct CanonicalSuffixIntentRef<'a> {
+    schema: &'static str,
+    database_alias: &'a str,
+    intent: &'a PersistedSuffixIntentV1,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SuffixIntentEnvelopeV1 {
+    schema: String,
+    database_alias: String,
+    intent: PersistedSuffixIntentV1,
+    crc32c_hex: String,
+}
+
+/// `<data_dir>/replication-suffix-intent-v1.json`, or its alias-prefixed
+/// name for a named database.
+pub(crate) fn suffix_intent_path(database_path: &Path, alias: &DatabaseAlias) -> PathBuf {
+    let dir = data_directory_of(database_path);
+    if alias.as_str() == "default" {
+        dir.join(SUFFIX_INTENT_FILE_NAME)
+    } else {
+        dir.join(format!("{}-{SUFFIX_INTENT_FILE_NAME}", alias.as_str()))
+    }
+}
+
+fn suffix_intent_crc_hex(
+    alias: &str,
+    intent: &PersistedSuffixIntentV1,
+) -> Result<String, std::io::Error> {
+    let payload = serde_json::to_vec(&CanonicalSuffixIntentRef {
+        schema: SUFFIX_INTENT_SCHEMA_V1,
+        database_alias: alias,
+        intent,
+    })
+    .map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "serialize suffix intent")
+    })?;
+    Ok(format!("{:08x}", crc32c(&payload)))
+}
+
+/// Atomically writes and fsyncs the suffix intent with mode `0600`.
+pub(crate) fn persist_suffix_intent(
+    database_path: &Path,
+    alias: &DatabaseAlias,
+    intent: &PersistedSuffixIntentV1,
+) -> Result<(), std::io::Error> {
+    let path = suffix_intent_path(database_path, alias);
+    let parent = data_directory_of(database_path);
+    let envelope = SuffixIntentEnvelopeV1 {
+        schema: SUFFIX_INTENT_SCHEMA_V1.to_owned(),
+        database_alias: alias.as_str().to_owned(),
+        intent: intent.clone(),
+        crc32c_hex: suffix_intent_crc_hex(alias.as_str(), intent)?,
+    };
+    let mut encoded = serde_json::to_vec_pretty(&envelope).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "serialize suffix intent")
+    })?;
+    encoded.push(b'\n');
+    if encoded.len() as u64 > MAX_SUFFIX_INTENT_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "suffix intent exceeds maximum size",
+        ));
+    }
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp_path = PathBuf::from(tmp_os);
+    {
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp_path)?;
+        file.write_all(&encoded)?;
+        file.sync_all()?;
+    }
+    fs::rename(&tmp_path, &path)?;
+    OpenOptions::new().read(true).open(parent)?.sync_all()
+}
+
+/// Loads and CRC32C-verifies the suffix intent if present; a damaged one is
+/// refused, never ignored.
+pub(crate) fn load_verified_suffix_intent(
+    database_path: &Path,
+    alias: &DatabaseAlias,
+) -> Result<Option<PersistedSuffixIntentV1>, std::io::Error> {
+    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidData, "suffix intent");
+    let path = suffix_intent_path(database_path, alias);
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_SUFFIX_INTENT_BYTES {
+        return Err(invalid());
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(&path)?
+        .take(MAX_SUFFIX_INTENT_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    let envelope: SuffixIntentEnvelopeV1 =
+        serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    if envelope.schema != SUFFIX_INTENT_SCHEMA_V1
+        || envelope.database_alias != alias.as_str()
+        || envelope.crc32c_hex != suffix_intent_crc_hex(alias.as_str(), &envelope.intent)?
+    {
+        return Err(invalid());
+    }
+    Ok(Some(envelope.intent))
+}
+
+/// Removes the suffix intent if present and fsyncs its directory.
+pub(crate) fn remove_suffix_intent(
+    database_path: &Path,
+    alias: &DatabaseAlias,
+) -> Result<(), std::io::Error> {
+    let path = suffix_intent_path(database_path, alias);
+    match fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    }
+    OpenOptions::new()
+        .read(true)
+        .open(data_directory_of(database_path))?
+        .sync_all()
+}
+
 pub(crate) fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
     if !hex.len().is_multiple_of(2) {
         return None;

@@ -53,6 +53,7 @@ mod inspection_engine;
 use inspection_engine::InspectionEngine;
 #[path = "demotion_cutover_store.rs"]
 mod demotion_cutover;
+pub use demotion_cutover::PrimarySuffixV1;
 #[path = "promotion_cutover_store.rs"]
 mod promotion_cutover;
 #[path = "promotion_reconciliation.rs"]

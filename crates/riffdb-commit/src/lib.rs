@@ -56,6 +56,7 @@ pub use audit_executor::{
     CommandExecutionAdmissionError, CommandExecutionCapacityPermit, CommandExecutionReceipt,
     CommandExecutor, CommandIdempotencyInspector, ControlPlaneExecutionAdmissionError,
     ControlPlaneExecutionCapacityPermit, ControlPlaneExecutor, ControlRegistrationReceipt,
+    ControlSuffixDiscardReceipt,
     CoordinatorCutoverSealHandle, CoordinatorFenceHandle, CoordinatorLifecycleState,
     CoordinatorShutdownError, CoordinatorStartError, CoordinatorWorkloadCapacity, EpochStepReceipt,
     FollowerAcknowledgementReceipt, PrimaryFenceReceipt, QueryModuleDeploymentReceipt,
@@ -101,6 +102,7 @@ pub use control_plane::{
 };
 pub use control_registration::{
     CONTROL_PLANE_PRINCIPAL, ControlRegistrationAuthority, ControlRegistrationIntent,
+    ControlSuffixDiscardIntent,
 };
 pub use control_release_gate::{
     ControlConfirmationRound, ControlReleaseGate, ControlReleaseRefusal,

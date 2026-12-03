@@ -695,3 +695,102 @@ fn accepted_maximum_identifiers_and_counters_fit_the_payload_bound() {
     assert!(envelope.payload().len() <= 2048);
     assert_eq!(decode(bytes.as_bytes()).unwrap().value(), &value);
 }
+
+/// ADR-0410 Amendment 8 decision 3 (CPC-019): a suffix receipt names the
+/// member's registration at the designee's own incarnation, unchanged, under
+/// the control-plane service principal at the target's epoch, a predecessor
+/// incarnation below it and a non-empty range; it round-trips exactly, and
+/// the decoder refuses action 4 without its range, a range on any other
+/// action, and one under an operator's origin.
+// req: CPC-019
+#[test]
+fn a_suffix_receipt_is_a_control_plane_record_of_an_unchanged_registration() {
+    use riffdb_storage_api::StoredSuffixDiscardV1 as Discard;
+    let observed = point(8, 3, 2);
+    let lineage = Lineage::new_frozen_catalog_v1(
+        DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [1; 10]).unwrap(),
+        2,
+        LeadershipEpochV1::new(3).unwrap(),
+    )
+    .unwrap();
+    let held = Hold::new(
+        ReplicationSourceHoldIdV1::new([1; 16]).unwrap(),
+        Kind::FollowerAcknowledgement,
+        lineage,
+        point(6, 2, 1),
+    );
+    let registration = |phase| {
+        Policy::new(
+            held,
+            observed,
+            FollowerHoldBudget::new(2).unwrap(),
+            None,
+            phase,
+            None,
+        )
+        .unwrap()
+    };
+    let epoch = lineage.leadership_epoch();
+    let principal = |kind| match control(kind, epoch.get()) {
+        Origin::ControlPlane { principal, .. } => principal,
+        _ => unreachable!(),
+    };
+    let discard = |incarnation: u64| {
+        Discard::new(
+            NonZeroU64::new(1).unwrap(),
+            NonZeroU64::new(incarnation).unwrap(),
+            LeadershipEpochV1::new(2).unwrap(),
+            point(4, 2, 1),
+            point(5, 2, 1),
+            false,
+        )
+        .unwrap()
+    };
+    let build = |phase, kind, designation: u64, incarnation| {
+        Record::new_suffix_discard(
+            AdministrationSequence::new(3).unwrap(),
+            Timestamp::new(1_700_000_000, 0).unwrap(),
+            target(held),
+            registration(phase),
+            observed,
+            principal(kind),
+            LeadershipEpochV1::new(designation).unwrap(),
+            discard(incarnation),
+        )
+    };
+    let value = build(Phase::Attached, ActorKind::Service, epoch.get(), 1).unwrap();
+    assert_eq!(value.action(), Action::DiscardSuffix);
+    assert_eq!(value.before(), Some(State::Registered(value.after())));
+    assert_eq!(value.suffix_discard().unwrap().range_end(), point(5, 2, 1));
+    // A range is never empty.
+    assert!(
+        Discard::new(
+            NonZeroU64::new(1).unwrap(),
+            NonZeroU64::new(1).unwrap(),
+            LeadershipEpochV1::new(2).unwrap(),
+            point(5, 2, 1),
+            point(5, 2, 1),
+            false,
+        )
+        .is_err()
+    );
+    // Not a service, not the target's epoch, a retired registration, or a
+    // predecessor not below the designee's incarnation.
+    assert!(build(Phase::Attached, ActorKind::Human, epoch.get(), 1).is_err());
+    assert!(build(Phase::Attached, ActorKind::Service, epoch.get() + 1, 1).is_err());
+    assert!(build(Phase::Retired, ActorKind::Service, epoch.get(), 1).is_err());
+    assert!(build(Phase::Attached, ActorKind::Service, epoch.get(), 2).is_err());
+
+    let bytes = encode(&value).unwrap();
+    assert_eq!(decode(bytes.as_bytes()).unwrap().value(), &value);
+    let reencoded = |wire: wire::StoredReplicationAdministrationV1| raw(wire.encode_to_vec());
+    let mut missing = wire_record(&value);
+    missing.suffix_discard = None;
+    assert!(decode(&reencoded(missing)).is_err(), "action 4 without its range");
+    let mut other = wire_record(&cases()[2]);
+    other.suffix_discard = wire_record(&value).suffix_discard;
+    assert!(decode(&reencoded(other)).is_err(), "a range on a retirement");
+    let mut operator = wire_record(&value);
+    operator.origin = wire_record(&cases()[0]).origin;
+    assert!(decode(&reencoded(operator)).is_err(), "an operator's discard");
+}

@@ -83,7 +83,7 @@ pub use store::{
     DEFAULT_ONLINE_STAGE_COPY_CHUNK_BYTES, MaintenanceMigrationReadV1,
     MaintenanceMigrationReceiptV1, MaintenanceReceiptReader, OfflineMaintenanceReceiptReadV1,
     RedbMaintenanceOperationEvidence, RedbMaintenanceReconciliation, RedbMaintenanceStorage,
-    RedbMigrationDiskReservation,
+    PrimarySuffixV1, RedbMigrationDiskReservation,
 };
 pub use store::{
     PromotionDiscoveryV1, PromotionReceiptFindingV1, PromotionReceiptLossAcknowledgementFailureV1,

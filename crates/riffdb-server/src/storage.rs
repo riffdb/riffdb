@@ -2063,6 +2063,20 @@ impl riffdb_storage_api::ControlRegistrationPort for SharedRedbOperationalPorts 
             authorize,
         )
     }
+
+    fn discard_member_suffix(
+        &self,
+        request: riffdb_storage_api::SuffixDiscardRequestV1,
+        timestamp: riffdb_types::Timestamp,
+        authorize: &mut dyn FnMut(riffdb_types::LeadershipEpochV1) -> bool,
+    ) -> Result<riffdb_storage_api::SuffixDiscardOutcomeV1, StorageError> {
+        riffdb_storage_api::ControlRegistrationPort::discard_member_suffix(
+            &self.shared,
+            request,
+            timestamp,
+            authorize,
+        )
+    }
 }
 
 impl riffdb_storage_api::EpochStepPort for SharedRedbOperationalPorts {

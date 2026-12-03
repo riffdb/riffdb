@@ -236,6 +236,7 @@ impl BootstrapReceiverTransferJob {
             requested: self.requested,
             stated: self.stated,
             rebuilding: None,
+            suffix_receipt: None,
             rebuilding_primary: false,
         })
     }
@@ -271,6 +272,7 @@ impl BootstrapReceiverTransferJob {
             requested: self.requested,
             stated: self.stated,
             rebuilding: None,
+            suffix_receipt: None,
             rebuilding_primary: false,
         })
     }
@@ -298,6 +300,38 @@ pub struct BootstrapReceiverBuildJob {
     /// Amendment 9 decision 4), which publication replaces with its
     /// sidecars.
     rebuilding_primary: bool,
+    /// The fork point and range end of the designee's suffix receipt the
+    /// rebuild runs under (ADR-0410 Amendment 8 decision 5), if any.
+    suffix_receipt: Option<(
+        riffdb_storage_api::ChangelogHistoryPointV3,
+        riffdb_storage_api::ChangelogHistoryPointV3,
+    )>,
+}
+
+/// Whether a store whose history is `old`, past the fork point of `new`'s
+/// minting fact `predecessor`, ends exactly at the range end of a suffix
+/// receipt for that fork point (ADR-0410 Amendment 8 decision 5): the range
+/// the receipt names is the only history the swap discards.
+fn within_suffix_receipt(
+    old: riffdb_storage_api::ChangelogHistoryStateV3,
+    new: riffdb_storage_api::ChangelogHistoryStateV3,
+    predecessor: Option<riffdb_storage_api::ChangelogHistoryStateV3>,
+    (fork_point, range_end): (
+        riffdb_storage_api::ChangelogHistoryPointV3,
+        riffdb_storage_api::ChangelogHistoryPointV3,
+    ),
+) -> bool {
+    let Some(predecessor) = predecessor else {
+        return false;
+    };
+    let (before, named) = (old.lineage(), predecessor.lineage());
+    before.database_id() == new.lineage().database_id()
+        && before.catalog_digest() == new.lineage().catalog_digest()
+        && named.database_id() == before.database_id()
+        && named.history_incarnation() == before.history_incarnation()
+        && predecessor.tail() == fork_point
+        && old.tail() == range_end
+        && range_end.sequence() > fork_point.sequence()
 }
 
 /// Whether a store whose history is `old` is a prefix of `new`, a candidate
@@ -353,6 +387,20 @@ impl BootstrapReceiverBuildJob {
         self
     }
 
+    /// Runs this rebuild under the designee's suffix receipt for the range
+    /// past `fork_point` through `range_end` (ADR-0410 Amendment 8 decision
+    /// 5): publication then also admits a store that ends exactly at the
+    /// range end of that fork point, and no other.
+    #[must_use]
+    pub fn under_suffix_receipt(
+        mut self,
+        fork_point: riffdb_storage_api::ChangelogHistoryPointV3,
+        range_end: riffdb_storage_api::ChangelogHistoryPointV3,
+    ) -> Self {
+        self.suffix_receipt = Some((fork_point, range_end));
+        self
+    }
+
     /// Whether the fully rebuilt candidate may replace the store it
     /// rebuilds: true when it rebuilds none, or that store is a prefix of the
     /// candidate's history. A store holding a frame past its fork point is
@@ -362,15 +410,17 @@ impl BootstrapReceiverBuildJob {
             return Ok(true);
         };
         let owner = self.owner.take().ok_or_else(unavailable)?;
+        let receipt = self.suffix_receipt;
         let returned = run_step(owner, move |state, _| {
             let Build::Ready(candidate) = &state else {
                 return Err(StorageError::new(StorageErrorKind::CorruptData, None));
             };
-            let prefix = rebuilds_a_prefix(
-                old,
-                candidate.manifest().fence().history(),
-                candidate.minting_predecessor_history()?,
-            );
+            let new = candidate.manifest().fence().history();
+            let predecessor = candidate.minting_predecessor_history()?;
+            let prefix = rebuilds_a_prefix(old, new, predecessor)
+                || receipt.is_some_and(|receipt| {
+                    within_suffix_receipt(old, new, predecessor, receipt)
+                });
             Ok((state, prefix))
         })
         .await?;

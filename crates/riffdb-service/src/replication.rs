@@ -203,6 +203,17 @@ pub enum ReplicationFailure {
     /// is a prefix of the designee's history; it does not retry the open,
     /// and rebuilds from the designee.
     BehindForkAnchor,
+    /// A ready `Fork` designee's answer, given only after its suffix receipt
+    /// is durable, to a member's follower open of that predecessor lineage
+    /// past the fork point (ADR-0410 Amendment 8 decisions 2 to 4): the
+    /// member discards exactly the receipt's range, the fork point through
+    /// its own tail, and re-attaches. It names no node, hold or position.
+    TruncateSuffix,
+    /// A ready `Fork` designee's answer to any other open past the fork
+    /// point, or at the fork point's sequence with another hash (ADR-0410
+    /// Amendment 8 decisions 1 and 2): the member keeps its data, neither
+    /// crosses nor rebuilds, and reopens with bounded backoff.
+    HistoryDiverged,
     /// Exact source negotiation or history refusal.
     Source(ReplicationStreamErrorV3),
 }

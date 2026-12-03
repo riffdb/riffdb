@@ -113,4 +113,78 @@ pub trait ControlRegistrationPort {
         timestamp: Timestamp,
         authorize: &mut dyn FnMut(LeadershipEpochV1) -> bool,
     ) -> Result<ControlRegistrationOutcomeV1, StorageError>;
+
+    /// ADR-0410 Amendment 8 decision 3: in one write transaction under the
+    /// barrier, reads the store's lineage, asks `authorize` at the store's
+    /// epoch, and only then finds a suffix receipt of the same key (node,
+    /// predecessor incarnation and range end) or writes one targeting the
+    /// member's live registration of `request`'s hold, with its hold
+    /// unchanged. A backend without the receipt refuses as unavailable.
+    fn discard_member_suffix(
+        &self,
+        request: SuffixDiscardRequestV1,
+        timestamp: Timestamp,
+        authorize: &mut dyn FnMut(LeadershipEpochV1) -> bool,
+    ) -> Result<SuffixDiscardOutcomeV1, StorageError> {
+        let _ = (request, timestamp, authorize);
+        Err(StorageError::new(crate::StorageErrorKind::Unavailable, None))
+    }
+}
+
+/// One suffix receipt to write; construction grants no authority.
+#[derive(Clone, Eq, PartialEq)]
+pub struct SuffixDiscardRequestV1 {
+    hold: ReplicationSourceHoldIdV1,
+    discard: crate::StoredSuffixDiscardV1,
+    principal: AuditPrincipalV1,
+}
+
+impl SuffixDiscardRequestV1 {
+    /// Records `discard` against the member's registration of `hold` under
+    /// `principal`.
+    #[must_use]
+    pub const fn new(
+        hold: ReplicationSourceHoldIdV1,
+        discard: crate::StoredSuffixDiscardV1,
+        principal: AuditPrincipalV1,
+    ) -> Self {
+        Self {
+            hold,
+            discard,
+            principal,
+        }
+    }
+    /// The member's registration hold, the receipt's target.
+    #[must_use]
+    pub const fn hold(&self) -> ReplicationSourceHoldIdV1 {
+        self.hold
+    }
+    /// The suffix it discards.
+    #[must_use]
+    pub const fn discard(&self) -> &crate::StoredSuffixDiscardV1 {
+        &self.discard
+    }
+    /// The fixed service principal the audit record names.
+    #[must_use]
+    pub const fn principal(&self) -> &AuditPrincipalV1 {
+        &self.principal
+    }
+}
+
+impl std::fmt::Debug for SuffixDiscardRequestV1 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SuffixDiscardRequestV1([REDACTED])")
+    }
+}
+
+/// The outcome of one suffix receipt.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SuffixDiscardOutcomeV1 {
+    /// The receipt and its history frame were written atomically.
+    Committed(Box<StoredReplicationAdministrationV1>),
+    /// A receipt of the same key already exists: nothing was written.
+    Found(Box<StoredReplicationAdministrationV1>),
+    /// Nothing was written: not authorized at the store's epoch
+    /// (`NotAuthorized`), or the hold is no live registration (`Conflict`).
+    Refused(ControlRegistrationRefusalV1),
 }

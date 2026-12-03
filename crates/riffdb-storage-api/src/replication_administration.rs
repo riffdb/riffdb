@@ -40,6 +40,92 @@ pub enum ReplicationAdministrationActionV1 {
     RetireFollower,
     /// Continue a previously authorized configured expiry after degradation.
     ExpireFollower,
+    /// A `Fork` designee's receipt for the suffix a member past its fork point
+    /// discards (ADR-0410 Amendment 8 decision 3). The member's registration
+    /// is its target and its hold is unchanged.
+    DiscardSuffix,
+}
+
+/// The suffix one member past its fork point discards (ADR-0410 Amendment 8
+/// decision 3): its node, the predecessor incarnation P its designee's
+/// minting fact names and its open's lineage epoch, the fork point T, and the
+/// range T + 1 through the range end. The range's first digest is T's history
+/// hash and its last and chained digest the range end's, which V3 history
+/// hashes chain to T. Construction grants no authority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StoredSuffixDiscardV1 {
+    node_id: std::num::NonZeroU64,
+    predecessor_incarnation: std::num::NonZeroU64,
+    lineage_epoch: riffdb_types::LeadershipEpochV1,
+    fork_point: Point,
+    range_end: Point,
+    accepted_loss: bool,
+}
+
+impl StoredSuffixDiscardV1 {
+    /// Checks that the range is not empty: the range end lies past the fork
+    /// point.
+    pub fn new(
+        node_id: std::num::NonZeroU64,
+        predecessor_incarnation: std::num::NonZeroU64,
+        lineage_epoch: riffdb_types::LeadershipEpochV1,
+        fork_point: Point,
+        range_end: Point,
+        accepted_loss: bool,
+    ) -> Result<Self, Error> {
+        if range_end.sequence() <= fork_point.sequence() {
+            return Err(Error::InvalidShape);
+        }
+        Ok(Self {
+            node_id,
+            predecessor_incarnation,
+            lineage_epoch,
+            fork_point,
+            range_end,
+            accepted_loss,
+        })
+    }
+    /// The member's control-plane node id.
+    #[must_use]
+    pub const fn node_id(&self) -> std::num::NonZeroU64 {
+        self.node_id
+    }
+    /// The predecessor incarnation P its designee's minting fact names.
+    #[must_use]
+    pub const fn predecessor_incarnation(&self) -> std::num::NonZeroU64 {
+        self.predecessor_incarnation
+    }
+    /// The open's lineage epoch.
+    #[must_use]
+    pub const fn lineage_epoch(&self) -> riffdb_types::LeadershipEpochV1 {
+        self.lineage_epoch
+    }
+    /// The fork point T, from the minting fact: the range's first digest.
+    #[must_use]
+    pub const fn fork_point(&self) -> Point {
+        self.fork_point
+    }
+    /// The open's own point: the range's last and chained digest.
+    #[must_use]
+    pub const fn range_end(&self) -> Point {
+        self.range_end
+    }
+    /// Whether the discard is an accepted loss (`riffdb follower
+    /// rebootstrap`, Amendment 8 decision 10); false under quorum.
+    #[must_use]
+    pub const fn accepted_loss(&self) -> bool {
+        self.accepted_loss
+    }
+    /// Whether `other` discards the same range: the same node, predecessor
+    /// incarnation and range end, sequence and hash (decision 3's
+    /// idempotency key).
+    #[must_use]
+    pub fn same_receipt_key(&self, other: &Self) -> bool {
+        self.node_id == other.node_id
+            && self.predecessor_incarnation == other.predecessor_incarnation
+            && self.range_end.sequence() == other.range_end.sequence()
+            && self.range_end.history_hash() == other.range_end.history_hash()
+    }
 }
 
 /// Explicit invocation or the original registration's expiry provenance.
@@ -90,8 +176,68 @@ pub struct StoredReplicationAdministrationV1 {
     after: Policy,
     observed: Point,
     origin: ReplicationAdministrationOriginV1,
+    suffix_discard: Option<StoredSuffixDiscardV1>,
 }
 impl StoredReplicationAdministrationV1 {
+    /// Checks a `Fork` designee's suffix receipt (ADR-0410 Amendment 8
+    /// decision 3) without granting permission to write it: the target is the
+    /// member's live registration at the store's lineage, before and after
+    /// are its hold, unchanged, the origin is the control plane at the
+    /// target's epoch, and the administration sequence immediately follows
+    /// the drained source predecessor.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_suffix_discard(
+        administration_sequence: AdministrationSequence,
+        timestamp: Timestamp,
+        target: ReplicationFollowerAuditTargetV1,
+        registration: Policy,
+        observed: Point,
+        principal: AuditPrincipalV1,
+        designation_epoch: riffdb_types::LeadershipEpochV1,
+        discard: StoredSuffixDiscardV1,
+    ) -> Result<Self, Error> {
+        let hold = registration.hold();
+        let lineage = hold.lineage();
+        if target.database_id() != lineage.database_id()
+            || target.history_incarnation() != lineage.history_incarnation()
+            || target.leadership_epoch() < lineage.leadership_epoch()
+            || target.hold_id() != hold.id()
+            || next_administration(observed)? != administration_sequence
+            || observed.sequence().checked_next().is_none()
+            || !hold.fence().precedes_or_equals(observed)
+            || !registration.registered_at().precedes_or_equals(observed)
+        {
+            return Err(Error::IdentityMismatch);
+        }
+        if principal.actor_kind() != riffdb_types::ActorKind::Service
+            || designation_epoch != target.leadership_epoch()
+            || registration.phase() == Phase::Retired
+            || discard.predecessor_incarnation().get() >= target.history_incarnation()
+        {
+            return Err(Error::InvalidShape);
+        }
+        Ok(Self {
+            administration_sequence,
+            timestamp,
+            action: ReplicationAdministrationActionV1::DiscardSuffix,
+            target,
+            before: Some(ReplicationSourceHoldStateV1::Registered(registration)),
+            after: registration,
+            observed,
+            origin: ReplicationAdministrationOriginV1::ControlPlane {
+                principal,
+                designation_epoch,
+            },
+            suffix_discard: Some(discard),
+        })
+    }
+
+    /// The discarded suffix, exactly for [`ReplicationAdministrationActionV1::DiscardSuffix`].
+    #[must_use]
+    pub const fn suffix_discard(&self) -> Option<&StoredSuffixDiscardV1> {
+        self.suffix_discard.as_ref()
+    }
+
     /// Checks an exact service-success link without granting mutation authority.
     /// Replays may have a new request identity, but never another target or action.
     #[must_use]
@@ -243,6 +389,7 @@ impl StoredReplicationAdministrationV1 {
             after,
             observed,
             origin,
+            suffix_discard: None,
         })
     }
     /// Coordinator-assigned administration sequence, not a caller-selected result.

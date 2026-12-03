@@ -1069,6 +1069,87 @@ pub(crate) enum MemberSourceError {
     Store(riffdb_storage_api::StorageError),
 }
 
+/// The member source of a primary store that the applied latest designation,
+/// a `Fork` of another node, deposed (ADR-0410 Amendment 9 decisions 1 and
+/// 6): its lineage from the store's history roots after recovery of
+/// committed transactions only, under the maintenance owner and with no
+/// primary open (Amendment 10 decision 1); its hold from the control store's
+/// record of this member. The store is fenced at the designation's epoch.
+/// `None` for an attached follower, a missing store or any other designation.
+fn deposed_at_start(
+    settings: &ControlPlaneSettings,
+    database: &crate::config::DatabaseConfig,
+) -> Result<Option<crate::config::FollowerSourceConfig>, MemberSourceError> {
+    let store_path = database.database_path();
+    match std::fs::symlink_metadata(store_path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => {
+            return Err(MemberSourceError::Store(riffdb_storage_api::StorageError::new(
+                riffdb_storage_api::StorageErrorKind::Unavailable,
+                None,
+            )));
+        }
+    }
+    let owner = riffdb_storage_redb::RedbMaintenanceStorage::acquire_for_startup_recovery(
+        store_path,
+        database.backup_root(),
+    )
+    .map_err(MemberSourceError::Store)?;
+    let store = match owner.open_control_store() {
+        Ok(store) => store,
+        // No control store yet: nothing has deposed it.
+        Err(error) if error.kind() == riffdb_storage_api::StorageErrorKind::InvariantViolation => {
+            return Ok(None);
+        }
+        Err(error) => return Err(MemberSourceError::Store(error)),
+    };
+    let me = store.identity().node_id;
+    let state = store
+        .read_state_machine()
+        .map_err(MemberSourceError::Store)?;
+    let Some(designation) = deposing_designation(state.designation, me) else {
+        return Ok(None);
+    };
+    let initial = store
+        .read_initial_membership()
+        .map_err(MemberSourceError::Store)?;
+    let hold = state
+        .membership
+        .members()
+        .get(&me)
+        .or_else(|| initial.as_ref()?.membership.members().get(&me))
+        .and_then(|record| record.registration_hold)
+        .or(settings.own.registration_hold)
+        .and_then(riffdb_storage_api::ReplicationSourceHoldIdV1::new);
+    drop(store);
+    // An attached follower is not a primary store.
+    let Some(history) = owner
+        .recover_primary_history_state()
+        .map_err(MemberSourceError::Store)?
+    else {
+        return Ok(None);
+    };
+    let invalid = || {
+        MemberSourceError::Config(crate::config::ServerConfigError::InvalidFollowerConfiguration)
+    };
+    let hold = hold.ok_or_else(invalid)?;
+    depose(designation.epoch);
+    #[cfg(feature = "test-fixtures")]
+    fixture::observe(&format!(
+        "deposed-at-start\t{}",
+        history.tail().sequence().get()
+    ));
+    Ok(Some(crate::config::FollowerSourceConfig {
+        tls: None,
+        credential: riffdb_config::ProtectedFilePath::new(settings.credential_file.clone())
+            .map_err(|_| invalid())?,
+        database: database.alias().clone(),
+        lineage: history.lineage(),
+        hold,
+    }))
+}
+
 /// Binds the follower source of a node whose control plane the public
 /// configuration names, before any role starts (ADR-0414 decision 4(f) and
 /// Amendments 1 and 2). Such a node configures no source: it streams under
@@ -1101,6 +1182,14 @@ pub(crate) fn bind_member_source(
         .follower()
         .map(|source| (source.lineage, source.hold));
     if bound.is_none() && !follower_mode {
+        // A primary store a `Fork` of another node deposed starts no
+        // primary: its follower start probes that designee over the closed
+        // store (ADR-0410 Amendment 9 decision 1, Amendment 10 decision 1).
+        let Some(source) = deposed_at_start(settings, database)? else {
+            return Ok(());
+        };
+        database.set_follower_override(Some(source));
+        config.set_mode_override(ServerMode::Follower);
         return Ok(());
     }
     // A join file that could not be read for this node is the reason no
@@ -1377,55 +1466,92 @@ pub(crate) fn rebuild_done(rebuilt: Option<bool>) {
     };
 }
 
-/// A deposed primary's decisive designee answer (ADR-0410 Amendment 9
-/// decision 2), set when its primary graph is closed for the follower start
-/// that acts on it, and taken by that start.
-static DEPOSED: Mutex<Option<DeposedAnswer>> = Mutex::new(None);
+/// Whether a deposed primary's graph closed so that its follower start probes
+/// the designee over the closed store (ADR-0410 Amendment 9 decision 6,
+/// Amendment 10 decision 1); set by the close, taken by that start.
+static DEPOSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// What a deposed primary's follower start does with its store.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum DeposedAnswer {
-    /// The designee sent its `Fork` anchor alone, encoded: the store is
-    /// converted across it in place (decision 3).
-    Cross(Vec<u8>),
-    /// `BEHIND_FORK_ANCHOR`: the store is rebuilt (decision 4).
-    Rebuild,
+/// The epoch of the latest applied `Fork` of another node this process found
+/// while it held a primary store: from it on, the store writes no history
+/// frame of its own, lifecycle, hold, reclamation and checkpoint records
+/// included (ADR-0410 Amendment 10 decision 1). Zero when none.
+static DEPOSED_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Fences this process's primary store at `epoch`, the designation of
+/// another node that deposed it: the store's receipt owner then refuses
+/// every receipt of its own below that epoch, as a vote that maps there does
+/// (ADR-0408 decision 7, ADR-0410 Amendment 10 decision 1).
+pub(crate) fn depose(epoch: riffdb_types::LeadershipEpochV1) {
+    DEPOSED_EPOCH.fetch_max(epoch.get(), std::sync::atomic::Ordering::SeqCst);
 }
 
-/// Records a deposed primary's answer for the follower start that replaces
-/// its primary graph; a rebuild is requested as any member's is.
-pub(crate) fn deposed_answered(answer: DeposedAnswer) {
-    if answer == DeposedAnswer::Rebuild {
-        request_rebuild();
-    }
-    *DEPOSED.lock().unwrap_or_else(PoisonError::into_inner) = Some(answer);
+/// The fence epoch [`depose`] set, if any.
+fn deposed_epoch() -> Option<riffdb_types::LeadershipEpochV1> {
+    riffdb_types::LeadershipEpochV1::new(DEPOSED_EPOCH.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+/// Records that a deposed primary's graph is closing for its follower start.
+pub(crate) fn deposed_closed() {
+    DEPOSED.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Whether a deposed primary's graph closed to start its follower runtime.
 pub(crate) fn deposed_restart_pending() -> bool {
-    DEPOSED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .is_some()
+    DEPOSED.load(std::sync::atomic::Ordering::SeqCst)
 }
 
-/// Takes the deposed primary's answer for the follower start acting on it.
-pub(crate) fn take_deposed_answer() -> Option<DeposedAnswer> {
-    DEPOSED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .take()
+/// Takes the deposed primary's pending follower start.
+pub(crate) fn take_deposed_restart() -> bool {
+    DEPOSED.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// The applied latest designation when it is a `Fork` of a node other than
+/// this one, which deposes a primary store this node holds (ADR-0410
+/// Amendment 9 decision 1); `None` otherwise.
+fn deposing_designation(
+    designation: Option<riffdb_storage_api::control_store::ControlDesignatePrimaryV1>,
+    me: ControlNodeIdV1,
+) -> Option<riffdb_storage_api::control_store::ControlDesignatePrimaryV1> {
+    designation.filter(|designation| {
+        designation.node_id != me
+            && designation.kind == riffdb_storage_api::control_store::ControlDesignationKindV1::Fork
+    })
+}
+
+/// The receipt key's inputs this node computes from its own state on
+/// `TRUNCATE_SUFFIX` (ADR-0410 Amendment 8 decision 5): its node id, and the
+/// fork point T, sequence and history hash, from its applied `Fork`
+/// designation's anchor. `None` until the plane runs with such a
+/// designation.
+pub(crate) fn deposed_fork_point() -> Option<(
+    std::num::NonZeroU64,
+    riffdb_storage_api::ChangelogTransactionSequence,
+    [u8; 32],
+)> {
+    let plane = running()?;
+    let me = plane.node_id();
+    let designation = deposing_designation(plane.applied().designation, me)?;
+    Some((
+        std::num::NonZeroU64::new(me.get())?,
+        riffdb_storage_api::ChangelogTransactionSequence::new(
+            designation.anchor.transaction_sequence,
+        )?,
+        designation.anchor.history_hash,
+    ))
 }
 
 /// When this node serves a primary graph and its applied latest designation
-/// is a `Fork` of another node, the member source it probes that designee
-/// with and the primary's durable history (ADR-0410 Amendment 9 decisions 1
-/// and 6): the lineage and tail come from the store's history roots, the
-/// hold from the control store's record of this member, never from
-/// configuration. `None` otherwise; a designation of this node ends it.
-pub(crate) fn deposed_probe(
+/// is a `Fork` of another node, the member source its follower start probes
+/// that designee with (ADR-0410 Amendment 9 decisions 1 and 6): the hold
+/// comes from the control store's record of this member, never from
+/// configuration; the lineage, which the start reads again from the closed
+/// store's history roots, from the graph's. It fences the store at the
+/// designation's epoch first, so the graph writes no history frame from here
+/// to its close, which records no clean close (Amendment 10 decision 1).
+/// `None` otherwise; a designation of this node ends it.
+pub(crate) fn deposed_source(
     alias: &riffdb_types::DatabaseAlias,
-) -> Option<(crate::config::FollowerSourceConfig, ChangelogHistoryStateV3)> {
+) -> Option<crate::config::FollowerSourceConfig> {
     let settings = SETTINGS.get()?;
     if settings.database != alias.as_str() || deposed_restart_pending() {
         return None;
@@ -1433,14 +1559,10 @@ pub(crate) fn deposed_probe(
     let plane = running()?;
     let applied = plane.applied();
     let me = plane.node_id();
-    let designation = applied.designation?;
-    if designation.node_id == me
-        || designation.kind != riffdb_storage_api::control_store::ControlDesignationKindV1::Fork
-    {
-        return None;
-    }
+    let designation = deposing_designation(applied.designation, me)?;
     // Only a primary graph steps; a follower's has no stepper.
     GRAPH.stepper()?;
+    depose(designation.epoch);
     let history = GRAPH.history()?;
     let hold = applied
         .membership
@@ -1449,14 +1571,13 @@ pub(crate) fn deposed_probe(
         .and_then(|record| record.registration_hold)
         .or(settings.own.registration_hold)
         .and_then(riffdb_storage_api::ReplicationSourceHoldIdV1::new)?;
-    let source = crate::config::FollowerSourceConfig {
+    Some(crate::config::FollowerSourceConfig {
         tls: None,
         credential: riffdb_config::ProtectedFilePath::new(settings.credential_file.clone()).ok()?,
         database: alias.clone(),
         lineage: history.lineage(),
         hold,
-    };
-    Some((source, history))
+    })
 }
 
 /// Whether this node starts from its join file into an empty directory:
@@ -1560,6 +1681,41 @@ pub(crate) fn fork_designee_readiness() -> Result<Option<riffdb_types::Leadershi
     } else {
         Err(())
     }
+}
+
+/// The member whose registration hold a follower open past the fork point
+/// names, when its suffix may be truncated automatically (ADR-0410 Amendment
+/// 8 decision 2): the applied membership records `hold` for a member other
+/// than this node, so the transport bound the stream to that member on the
+/// cluster listener (ADR-0393 decision 8), and every designation governing an
+/// epoch from `fork_epoch` through `open_epoch` is retained in the applied
+/// chain (`MAX_DESIGNATION_CHAIN_V1`) and carries quorum mode (annex 4.8).
+/// `None` answers `HISTORY_DIVERGED`. One bounded walk of the chain.
+pub(crate) fn suffix_member(
+    hold: riffdb_storage_api::ReplicationSourceHoldIdV1,
+    fork_epoch: riffdb_types::LeadershipEpochV1,
+    open_epoch: riffdb_types::LeadershipEpochV1,
+) -> Option<ControlNodeIdV1> {
+    use riffdb_storage_api::control_store::ControlAcknowledgementModeV1 as Mode;
+    let plane = running()?;
+    let applied = plane.applied();
+    let me = plane.node_id();
+    let (node, _) = applied.membership.members().iter().find(|(id, record)| {
+        **id != me && record.registration_hold == Some(*hold.as_bytes())
+    })?;
+    let chain = &applied.designation_chain;
+    let last = open_epoch.max(fork_epoch);
+    // The designation governing T's epoch must be retained: the latest link
+    // at or below it.
+    let governing = chain.iter().rev().find(|link| link.epoch <= fork_epoch)?;
+    let quorum = std::iter::once(governing)
+        .chain(
+            chain
+                .iter()
+                .filter(|link| link.epoch > fork_epoch && link.epoch <= last),
+        )
+        .all(|link| link.policy.mode == Mode::Quorum);
+    quorum.then_some(*node)
 }
 
 /// The cluster listener endpoint of the member this node streams from: the
@@ -1778,8 +1934,12 @@ pub(crate) fn open_store(
     // From here the store writes no receipt of its own below the vote's
     // epoch, whatever its kind, so a restart after the vote moved writes
     // nothing at the old epoch before its step (ADR-0408 decision 7).
+    // A primary store a `Fork` of another node deposed is fenced the same
+    // way at that designation's epoch (ADR-0410 Amendment 10 decision 1).
     let fence_vote = Arc::clone(&vote);
-    riffdb_storage_redb::install_vote_epoch_source(Arc::new(move || fence_vote.epoch()));
+    riffdb_storage_redb::install_vote_epoch_source(Arc::new(move || {
+        fence_vote.epoch().max(deposed_epoch())
+    }));
     // The join step: checked against this node's configuration, replacing
     // any stored one, and a no-op once a membership recording the node is
     // applied.

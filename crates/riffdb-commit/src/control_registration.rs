@@ -85,6 +85,87 @@ impl ControlRegistrationIntent {
     }
 }
 
+/// One `Fork` designee's suffix receipt for the coordinator to commit
+/// (ADR-0410 Amendment 8 decision 3), the sibling of a registration: it
+/// carries no principal or authority of its caller's, and the coordinator
+/// asks its bound control plane, under the report lock and inside the
+/// receipt's write transaction, whether the latest applied designation names
+/// this node at the store's epoch, the vote maps to it and the member's hold
+/// is one the applied membership records.
+#[derive(Debug)]
+pub struct ControlSuffixDiscardIntent {
+    hold: ReplicationSourceHoldIdV1,
+    discard: riffdb_storage_api::StoredSuffixDiscardV1,
+}
+
+impl ControlSuffixDiscardIntent {
+    /// Records `discard` against the member's registration of `hold`.
+    #[must_use]
+    pub const fn new(
+        hold: ReplicationSourceHoldIdV1,
+        discard: riffdb_storage_api::StoredSuffixDiscardV1,
+    ) -> Self {
+        Self { hold, discard }
+    }
+
+    /// The storage request under the fixed service principal.
+    fn request(&self, capability: CapabilityId) -> Option<riffdb_storage_api::SuffixDiscardRequestV1> {
+        let principal = AuditPrincipalV1::new(
+            ActorId::new(CONTROL_PLANE_PRINCIPAL).ok()?,
+            ActorKind::Service,
+            capability,
+            std::num::NonZeroU64::MIN,
+        );
+        Some(riffdb_storage_api::SuffixDiscardRequestV1::new(
+            self.hold,
+            self.discard,
+            principal,
+        ))
+    }
+}
+
+/// A control-plane intent the coordinator commits under its bound authority.
+#[derive(Debug)]
+pub(crate) enum ControlPlaneIntent {
+    /// A member's registration (ADR-0410 decision 4).
+    Registration(ControlRegistrationIntent),
+    /// A member's suffix receipt (Amendment 8 decision 3).
+    SuffixDiscard(ControlSuffixDiscardIntent),
+}
+
+/// The outcome of a [`ControlPlaneIntent`].
+#[derive(Debug)]
+pub(crate) enum ControlPlaneOutcome {
+    Registration(ControlRegistrationOutcomeV1),
+    SuffixDiscard(riffdb_storage_api::SuffixDiscardOutcomeV1),
+}
+
+/// Commits `intent` through `repository` under the authority bound to the
+/// coordinator's admission; without one, refuses with nothing written.
+pub(crate) fn drive_suffix_discard<R: riffdb_storage_api::ControlRegistrationPort + ?Sized>(
+    repository: &R,
+    authority: Option<Arc<dyn ControlRegistrationAuthority>>,
+    capability: Option<CapabilityId>,
+    timestamp: riffdb_types::Timestamp,
+    intent: &ControlSuffixDiscardIntent,
+) -> Result<riffdb_storage_api::SuffixDiscardOutcomeV1, riffdb_storage_api::StorageError> {
+    let Some(authority) = authority else {
+        return Ok(riffdb_storage_api::SuffixDiscardOutcomeV1::Refused(
+            ControlRegistrationRefusalV1::NotAuthorized,
+        ));
+    };
+    let Some(request) = capability.and_then(|capability| intent.request(capability)) else {
+        return Err(riffdb_storage_api::StorageError::new(
+            riffdb_storage_api::StorageErrorKind::Unavailable,
+            None,
+        ));
+    };
+    let hold = intent.hold;
+    repository.discard_member_suffix(request, timestamp, &mut |epoch| {
+        authority.authorizes(epoch, hold)
+    })
+}
+
 /// Commits `intent` through `repository` under the authority bound to the
 /// coordinator's admission; without one, refuses with nothing written.
 pub(crate) fn drive_control_registration<

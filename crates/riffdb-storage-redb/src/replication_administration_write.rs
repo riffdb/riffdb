@@ -80,6 +80,118 @@ impl riffdb_storage_api::ControlRegistrationPort for RedbOperationalPorts {
         let write = Barrier::acquire(Arc::clone(&self.shared))?.begin()?;
         register_control_member(write, request, timestamp, authorize)
     }
+
+    fn discard_member_suffix(
+        &self,
+        request: riffdb_storage_api::SuffixDiscardRequestV1,
+        timestamp: riffdb_types::Timestamp,
+        authorize: &mut dyn FnMut(riffdb_types::LeadershipEpochV1) -> bool,
+    ) -> Result<riffdb_storage_api::SuffixDiscardOutcomeV1, StorageError> {
+        if self.shared.is_follower_mode() {
+            return Err(storage_error(StorageErrorKind::Unavailable));
+        }
+        let write = Barrier::acquire(Arc::clone(&self.shared))?.begin()?;
+        discard_member_suffix(write, &request, timestamp, authorize)
+    }
+}
+
+/// ADR-0410 Amendment 8 decision 3: one suffix receipt in `write`, authorized
+/// by `authorize` at the store's epoch before anything is read for the write,
+/// and idempotent by node, predecessor incarnation and range end. Its target
+/// is the member's live registration of the request's hold, unchanged.
+fn discard_member_suffix(
+    write: ControlWrite,
+    request: &riffdb_storage_api::SuffixDiscardRequestV1,
+    timestamp: riffdb_types::Timestamp,
+    authorize: &mut dyn FnMut(riffdb_types::LeadershipEpochV1) -> bool,
+) -> Result<riffdb_storage_api::SuffixDiscardOutcomeV1, StorageError> {
+    use riffdb_storage_api::{
+        ControlRegistrationRefusalV1 as Refusal, SuffixDiscardOutcomeV1 as Outcome,
+    };
+    let lineage = write.history().lineage();
+    if !authorize(lineage.leadership_epoch()) {
+        return Ok(Outcome::Refused(Refusal::NotAuthorized));
+    }
+    if let Some(found) = find_suffix_discard(&write, request.discard())? {
+        return Ok(Outcome::Found(Box::new(found)));
+    }
+    let key = Hold::storage_key_for(request.hold(), Kind::FollowerAcknowledgement);
+    let before = write
+        .transaction()?
+        .open_table(SOURCE_HOLDS)
+        .map_err(table_error)?
+        .get(key.as_slice())
+        .map_err(precommit_storage_error)?
+        .map(|row| {
+            decode_replication_source_hold(row.value())
+                .map(|v| *v.value())
+                .map_err(crate::error::codec_error)
+        })
+        .transpose()?;
+    let registration = match before {
+        Some(State::Registered(policy))
+            if policy.phase() != Phase::Retired
+                && policy.hold().lineage().continues_into(lineage) =>
+        {
+            policy
+        }
+        _ => return Ok(Outcome::Refused(Refusal::Conflict)),
+    };
+    let target = riffdb_types::ReplicationFollowerAuditTargetV1::new(
+        lineage.database_id(),
+        lineage.history_incarnation(),
+        lineage.leadership_epoch(),
+        request.hold(),
+    )
+    .ok_or_else(invariant)?;
+    let principal = request.principal().clone();
+    let discard = *request.discard();
+    commit_record(write, |sequence, observed| {
+        Record::new_suffix_discard(
+            sequence,
+            timestamp,
+            target,
+            registration,
+            observed,
+            principal,
+            lineage.leadership_epoch(),
+            discard,
+        )
+    })
+    .map(Outcome::Committed)
+}
+
+/// The suffix receipt of `discard`'s key among the administration records,
+/// newest first, as a replay locates its receipt.
+fn find_suffix_discard(
+    write: &ControlWrite,
+    discard: &riffdb_storage_api::StoredSuffixDiscardV1,
+) -> Result<Option<Record>, StorageError> {
+    let audit = write
+        .transaction()?
+        .open_table(AUDIT)
+        .map_err(table_error)?;
+    for row in audit.iter().map_err(precommit_storage_error)?.rev() {
+        let (_, bytes) = row.map_err(precommit_storage_error)?;
+        let decoded = match decode_replication_administration_v1(bytes.value()) {
+            Ok(decoded) => decoded,
+            Err(error)
+                if error.kind()
+                    == riffdb_storage_api::DurableCodecErrorKind::UnexpectedRecordType =>
+            {
+                continue;
+            }
+            Err(error) => return Err(crate::error::codec_error(error)),
+        };
+        if decoded
+            .value()
+            .suffix_discard()
+            .is_some_and(|found| found.same_receipt_key(discard))
+        {
+            return Ok(Some(decoded.value().clone()));
+        }
+    }
+    Ok(None)
 }
 
 /// ADR-0410 decision 4 and Amendment 1: one control-plane registration in
@@ -318,9 +430,25 @@ pub(super) fn commit_transition(
     after: Policy,
     origin: Origin,
 ) -> Result<Box<Record>, StorageError> {
+    commit_record(write, |sequence, observed| {
+        Record::new(
+            sequence, timestamp, action, target, before, after, observed, origin,
+        )
+    })
+}
+
+/// Commits the administration record `build` makes from the allocated
+/// sequence and the drained source predecessor, with its audit row, its
+/// hold row (`after`) and its `RetentionHold` history frame, atomically.
+fn commit_record(
+    write: ControlWrite,
+    build: impl FnOnce(
+        riffdb_types::AdministrationSequence,
+        riffdb_storage_api::ChangelogHistoryPointV3,
+    ) -> Result<Record, riffdb_storage_api::StorageValueError>,
+) -> Result<Box<Record>, StorageError> {
     let history = write.history();
     let lineage = history.lineage();
-    let key = after.hold().storage_key();
     let transaction = write.transaction()?;
     let allocator_bytes = transaction
         .open_table(META)
@@ -337,17 +465,10 @@ pub(super) fn commit_transition(
         .allocate_consecutive(1)
         .map_err(|_| storage_error(StorageErrorKind::LimitExceeded))?;
     let sequence = allocation.assigned()[0];
-    let record = Record::new(
-        sequence,
-        timestamp,
-        action,
-        target,
-        before,
-        after,
-        history.tail(),
-        origin,
-    )
-    .map_err(|_| invariant())?;
+    let record = build(sequence, history.tail()).map_err(|_| invariant())?;
+    let after = record.after();
+    let target = record.target();
+    let key = after.hold().storage_key();
     let audit = encode_replication_administration_v1(&record).map_err(crate::error::codec_error)?;
     let allocator = encode_administration_sequence_allocator_v1(allocation.next())
         .map_err(crate::error::codec_error)?;

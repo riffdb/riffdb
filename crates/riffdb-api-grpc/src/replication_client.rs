@@ -371,10 +371,10 @@ fn refusal(code: i32) -> Failure {
         Ok(R::NotDesignee) => return Failure::NotDesignee(std::num::NonZeroU64::MIN),
         Ok(R::BootstrapNotPermitted) => return Failure::BootstrapNotPermitted,
         Ok(R::BehindForkAnchor) => return Failure::BehindForkAnchor,
-        // ADR-0410 Amendment 8 decision 4; typed by the service once it
-        // carries the refusals. Until then each fails closed as a lineage the
-        // member neither crosses nor rebuilds from, keeping its data.
-        Ok(R::ForeignLineage | R::TruncateSuffix | R::HistoryDiverged) => E::ForeignLineage,
+        // ADR-0410 Amendment 8 decision 4: each its own failure.
+        Ok(R::TruncateSuffix) => return Failure::TruncateSuffix,
+        Ok(R::HistoryDiverged) => return Failure::HistoryDiverged,
+        Ok(R::ForeignLineage) => E::ForeignLineage,
         Ok(R::StaleEpoch) => E::StaleEpoch,
         Ok(R::HistoryPruned) => E::HistoryPruned,
         Ok(R::UnsupportedFormat) => E::UnsupportedFormat,

@@ -227,6 +227,13 @@ impl RegistrationLinksValidation {
                 }
                 entry.released = true;
             }
+            // A suffix receipt leaves its registration unchanged (ADR-0410
+            // Amendment 8 decision 3): it names a live registered hold.
+            Action::DiscardSuffix => {
+                if !entry.registered || entry.released {
+                    return Err(corrupt());
+                }
+            }
         }
         Ok(())
     }

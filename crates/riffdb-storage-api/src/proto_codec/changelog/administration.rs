@@ -54,6 +54,7 @@ pub fn encode_replication_administration_v1(
                 Action::RegisterFollower => 1,
                 Action::RetireFollower => 2,
                 Action::ExpireFollower => 3,
+                Action::DiscardSuffix => 4,
             },
             target: Some(wire::ReplicationFollowerAuditTargetV3 {
                 database_id: target.database_id().as_bytes().to_vec(),
@@ -66,7 +67,16 @@ pub fn encode_replication_administration_v1(
             before: Some(before),
             after: Some(source_hold_v2::to_wire(value.after())),
             origin: Some(origin),
-            suffix_discard: None,
+            suffix_discard: value
+                .suffix_discard()
+                .map(|discard| fields::SuffixDiscard {
+                    node_id: discard.node_id().get(),
+                    predecessor_incarnation: discard.predecessor_incarnation().get(),
+                    lineage_epoch: discard.lineage_epoch().get(),
+                    fork_point: Some(encode_position(discard.fork_point())),
+                    range_end: Some(encode_position(discard.range_end())),
+                    accepted_loss: discard.accepted_loss(),
+                }),
             accepted_loss_permission: None,
         },
     )
@@ -120,12 +130,52 @@ pub fn decode_replication_administration_v1(
             },
         };
         let after = source_hold_v2::from_wire(require(v.after)?)?;
-        if after.generation().get() != v.registration_generation {
+        if after.generation().get() != v.registration_generation
+            || v.accepted_loss_permission.is_some()
+        {
+            return Err(DurableCodecError::corrupt());
+        }
+        let administration_sequence =
+            AdministrationSequence::new(v.administration_sequence).ok_or_else(DurableCodecError::corrupt)?;
+        // ADR-0410 Amendment 8 decision 3: a suffix receipt carries its
+        // discard, and only it does.
+        if v.action == 4 {
+            let discard = require(v.suffix_discard)?;
+            let nonzero = |value| std::num::NonZeroU64::new(value).ok_or_else(DurableCodecError::corrupt);
+            let discard = crate::StoredSuffixDiscardV1::new(
+                nonzero(discard.node_id)?,
+                nonzero(discard.predecessor_incarnation)?,
+                LeadershipEpochV1::new(discard.lineage_epoch).ok_or_else(DurableCodecError::corrupt)?,
+                decode_position(require(discard.fork_point)?)?,
+                decode_position(require(discard.range_end)?)?,
+                discard.accepted_loss,
+            )
+            .map_err(|_| DurableCodecError::corrupt())?;
+            let (Some(State::Registered(registration)), Origin::ControlPlane { principal, designation_epoch }) =
+                (before, origin)
+            else {
+                return Err(DurableCodecError::corrupt());
+            };
+            if registration != after {
+                return Err(DurableCodecError::corrupt());
+            }
+            return Record::new_suffix_discard(
+                administration_sequence,
+                timestamp_from_proto(require(v.timestamp)?)?,
+                target,
+                registration,
+                decode_position(require(v.observed)?)?,
+                principal,
+                designation_epoch,
+                discard,
+            )
+            .map_err(|_| DurableCodecError::corrupt());
+        }
+        if v.suffix_discard.is_some() {
             return Err(DurableCodecError::corrupt());
         }
         Record::new(
-            AdministrationSequence::new(v.administration_sequence)
-                .ok_or_else(DurableCodecError::corrupt)?,
+            administration_sequence,
             timestamp_from_proto(require(v.timestamp)?)?,
             match v.action {
                 1 => Action::RegisterFollower,

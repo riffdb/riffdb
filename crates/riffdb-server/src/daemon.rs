@@ -8012,6 +8012,12 @@ impl DaemonError {
             Self::Replication(riffdb_service::ReplicationFailure::BehindForkAnchor) => {
                 "replication_behind_fork_anchor"
             }
+            Self::Replication(riffdb_service::ReplicationFailure::TruncateSuffix) => {
+                "replication_truncate_suffix"
+            }
+            Self::Replication(riffdb_service::ReplicationFailure::HistoryDiverged) => {
+                "replication_history_diverged"
+            }
             Self::Config(_) => "config",
             Self::Runtime(_) => "runtime",
             Self::ProcessClock(_) => "process_clock",

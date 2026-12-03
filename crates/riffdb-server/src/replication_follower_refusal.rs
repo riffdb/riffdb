@@ -60,10 +60,18 @@ pub(crate) enum SourceRefusalReason {
     /// Amendment 5 decision 3); not retried: the member rebuilds from the
     /// designee.
     BehindForkAnchor,
+    /// A control-plane member past a `Fork` designee's fork point, whose
+    /// suffix receipt the designee committed (ADR-0410 Amendment 8 decision
+    /// 5); not retried: the member discards the receipt's range.
+    TruncateSuffix,
+    /// A control-plane member past a `Fork` designee's fork point that no
+    /// receipt covers (ADR-0410 Amendment 8 decision 5): it keeps its data
+    /// and reopens with bounded backoff.
+    HistoryDiverged,
 }
 
 /// Distinct reasons, the size of the per-reason repeat table.
-const REASONS: usize = 15;
+const REASONS: usize = 17;
 
 impl SourceRefusalReason {
     /// The reason of `failure`. Exhaustive over both closed enums, so a new
@@ -76,6 +84,8 @@ impl SourceRefusalReason {
             ReplicationFailure::NotDesignee(_) => Self::NotDesignee,
             ReplicationFailure::BootstrapNotPermitted => Self::BootstrapNotPermitted,
             ReplicationFailure::BehindForkAnchor => Self::BehindForkAnchor,
+            ReplicationFailure::TruncateSuffix => Self::TruncateSuffix,
+            ReplicationFailure::HistoryDiverged => Self::HistoryDiverged,
             ReplicationFailure::Source(source) => match source {
                 ReplicationStreamErrorV3::ForeignLineage => Self::ForeignLineage,
                 ReplicationStreamErrorV3::StaleEpoch => Self::StaleEpoch,
@@ -108,6 +118,8 @@ impl SourceRefusalReason {
             Self::NotDesignee => "not_designee",
             Self::BootstrapNotPermitted => "bootstrap_not_permitted",
             Self::BehindForkAnchor => "behind_fork_anchor",
+            Self::TruncateSuffix => "truncate_suffix",
+            Self::HistoryDiverged => "history_diverged",
         }
     }
 
@@ -138,7 +150,12 @@ impl SourceRefusalReason {
             Self::BootstrapNotPermitted => {
                 "remove_this_member_and_add_it_again_its_store_was_lost_or_replaced"
             }
-            Self::BehindForkAnchor => "check_cluster_status_for_the_rebuild_from_the_designee",
+            Self::BehindForkAnchor | Self::TruncateSuffix => {
+                "check_cluster_status_for_the_rebuild_from_the_designee"
+            }
+            Self::HistoryDiverged => {
+                "check_cluster_status_this_member_holds_writes_the_designee_does_not"
+            }
         }
     }
 
@@ -159,6 +176,8 @@ impl SourceRefusalReason {
             Self::NotDesignee => 12,
             Self::BootstrapNotPermitted => 13,
             Self::BehindForkAnchor => 14,
+            Self::TruncateSuffix => 15,
+            Self::HistoryDiverged => 16,
         }
     }
 }

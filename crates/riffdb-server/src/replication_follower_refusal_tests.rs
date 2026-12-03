@@ -170,6 +170,8 @@ fn every_refusal_has_its_own_reason() {
         ReplicationFailure::NotDesignee(std::num::NonZeroU64::MIN),
         ReplicationFailure::BootstrapNotPermitted,
         ReplicationFailure::BehindForkAnchor,
+        ReplicationFailure::TruncateSuffix,
+        ReplicationFailure::HistoryDiverged,
     ];
     assert_eq!(failures.len(), REASONS);
     let mut names = std::collections::BTreeSet::new();

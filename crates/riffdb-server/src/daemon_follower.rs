@@ -590,27 +590,51 @@ pub(super) async fn open_managed_with_maintenance(
     // primary's (Amendment 9 decision 4).
     let mut rebuilding = None;
     let mut rebuilding_primary = false;
-    if exists
+    let mut suffix_receipt = None;
+    let deposed = if exists
         && crate::control_plane_host::hosted()
         && let Some(maint) = maintenance_storage
     {
-        // A deposed primary whose designee sent its `Fork` anchor alone
-        // converts its store into a follower attached at the anchor, in one
-        // durable transaction, before it reopens as one (ADR-0410 Amendment
-        // 9 decision 3). A refused conversion leaves the primary store, which
-        // no reopen admits, so this start fails and the store is kept.
-        if let Some(crate::control_plane_host::DeposedAnswer::Cross(anchor)) =
-            crate::control_plane_host::take_deposed_answer()
-        {
-            let converted = convert_deposed_primary(maint, anchor).await;
-            #[cfg(feature = "test-fixtures")]
-            crate::control_plane_host::fixture::observe(if converted {
-                "deposed-crossed"
-            } else {
-                "deposed-crossing-refused"
-            });
-            let _ = converted;
+        let _ = crate::control_plane_host::take_deposed_restart();
+        // A primary store, closed: a deposed primary's, which this start
+        // decides by its designee's answer before anything is written
+        // (ADR-0410 Amendment 9 decisions 2 to 4, Amendment 10).
+        if local_follower_history(maint).await?.is_none() {
+            local_primary_history(maint).await?
+        } else {
+            None
         }
+    } else {
+        None
+    };
+    if let (Some(primary), Some(maint)) = (deposed, maintenance_storage) {
+        match deposed_primary_start(maint, &path, source, primary).await? {
+            DeposedStart::Converted(converted) => lineage = converted,
+            DeposedStart::Rebuild(receipt) => {
+                lineage = primary.lineage();
+                rebuilding = Some(primary);
+                rebuilding_primary = true;
+                suffix_receipt = receipt;
+            }
+        }
+    } else if exists
+        && crate::control_plane_host::hosted()
+        && maintenance_storage.is_some()
+        && crate::replication_role_state::suffix_intent_path(&path, &source.database).exists()
+    {
+        // A suffix discard killed after its store re-attached, in place or
+        // by its swap: the intent is removed and the follower reopens
+        // (ADR-0410 Amendment 10 decision 5).
+        remove_suffix_intent(&path, &source.database).await?;
+        if let Some(maint) = maintenance_storage
+            && let Some(local) = local_follower_history(maint).await?
+        {
+            lineage = local.lineage();
+        }
+    } else if exists
+        && crate::control_plane_host::hosted()
+        && let Some(maint) = maintenance_storage
+    {
         // A receiver sent a designee's `Fork` anchor alone asked for this
         // start to cross it in place (ADR-0410 decision 2) before the store
         // reopens. The designee's answer decides: crossed, behind its anchor
@@ -641,28 +665,25 @@ pub(super) async fn open_managed_with_maintenance(
             if crate::control_plane_host::rebuild_pending() {
                 rebuilding = Some(local);
             }
-        } else if crate::control_plane_host::rebuild_pending()
-            && let Some(primary) = local_primary_history(maint).await?
-        {
-            // A deposed primary behind the designee's anchor is rebuilt as
-            // any member is; its primary store is kept, serving no read,
-            // until the sibling validates (Amendment 9 decision 4).
-            lineage = primary.lineage();
-            rebuilding = Some(primary);
-            rebuilding_primary = true;
         }
     }
     if let Some(local) = rebuilding {
+        let intent_path = path.clone();
         let rebuilt = rebuild_from_designee(
             jobs,
             peer,
             path,
             inputs,
             source,
-            (local, rebuilding_primary),
+            (local, rebuilding_primary, suffix_receipt),
             store_instance,
         )
         .await;
+        // A rebuild under a suffix receipt removes its intent once swapped
+        // in (ADR-0410 Amendment 8 decision 5).
+        if rebuilt.is_ok() && suffix_receipt.is_some() {
+            remove_suffix_intent(&intent_path, &source.database).await?;
+        }
         #[cfg(feature = "test-fixtures")]
         crate::control_plane_host::fixture::observe(&match &rebuilt {
             Ok(_) => "rebuilt".to_owned(),
@@ -788,7 +809,14 @@ async fn rebuild_from_designee(
     path: PathBuf,
     inputs: StartupValidationInputs,
     source: &FollowerSourceConfig,
-    (local, primary): (riffdb_storage_api::ChangelogHistoryStateV3, bool),
+    (local, primary, receipt): (
+        riffdb_storage_api::ChangelogHistoryStateV3,
+        bool,
+        Option<(
+            riffdb_storage_api::ChangelogHistoryPointV3,
+            riffdb_storage_api::ChangelogHistoryPointV3,
+        )>,
+    ),
     store_instance: riffdb_types::StoreInstanceId,
 ) -> Result<FollowerReceiver, RebuildFailure> {
     let lineage = local.lineage();
@@ -820,10 +848,14 @@ async fn rebuild_from_designee(
         .materialize_managed(inputs, store_instance)
         .await
         .map_err(|error| failed(storage(error)))?;
-    let mut build = if primary {
+    let build = if primary {
         build.rebuilding_over_primary(local)
     } else {
         build.rebuilding_over(local)
+    };
+    let mut build = match receipt {
+        Some((fork_point, range_end)) => build.under_suffix_receipt(fork_point, range_end),
+        None => build,
     };
     while !build
         .advance()
@@ -868,13 +900,23 @@ async fn local_primary_history(
     maintenance_storage: &crate::maintenance_adapter::SharedMaintenanceStorage,
 ) -> Result<Option<riffdb_storage_api::ChangelogHistoryStateV3>, ReplicationFailure> {
     let maint_read = maintenance_storage.clone();
-    tokio::task::spawn_blocking(move || {
-        let slot = maint_read.read().ok()?;
-        let owner = slot.ordinary_ref().ok()?;
-        owner.recover_primary_history_state().ok().flatten()
+    let read = tokio::task::spawn_blocking(move || {
+        let slot = maint_read.read().map_err(|_| "slot".to_owned())?;
+        let owner = slot
+            .ordinary_ref()
+            .map_err(|error| format!("ordinary:{:?}", error.kind()))?;
+        owner
+            .recover_primary_history_state()
+            .map_err(|error| format!("recover:{:?}", error.kind()))
     })
     .await
-    .map_err(|_| ReplicationFailure::Unavailable)
+    .map_err(|_| ReplicationFailure::Unavailable)?;
+    #[cfg(feature = "test-fixtures")]
+    if let Err(error) = &read {
+        crate::control_plane_host::fixture::observe(&format!("primary-history-unread\t{error}"));
+    }
+    // An unreadable store is retried, never taken for a follower's.
+    read.map_err(|_| ReplicationFailure::Unavailable)
 }
 
 /// Converts a deposed primary's closed store across the designee's `Fork`
@@ -883,17 +925,313 @@ async fn local_primary_history(
 async fn convert_deposed_primary(
     maintenance_storage: &crate::maintenance_adapter::SharedMaintenanceStorage,
     anchor: Vec<u8>,
-) -> bool {
+    range_end: Option<riffdb_storage_api::ChangelogHistoryPointV3>,
+) -> Option<riffdb_storage_api::ChangelogLineageV3> {
     let maint_write = maintenance_storage.clone();
     tokio::task::spawn_blocking(move || {
         let mut slot = maint_write.write().ok()?;
         let mut owner = slot.ordinary_mut().ok()?;
-        owner.demote_primary_across_fork_anchor(&anchor).ok()
+        owner
+            .demote_primary_across_fork_anchor(&anchor, range_end)
+            .ok()
     })
     .await
     .ok()
     .flatten()
-    .is_some()
+}
+
+/// What a deposed primary's follower start does with its store once its
+/// designee decided.
+enum DeposedStart {
+    /// Converted in place into a follower attached at the anchor, under
+    /// this lineage (ADR-0410 Amendment 9 decision 3, Amendment 10 decision
+    /// 3).
+    Converted(riffdb_storage_api::ChangelogLineageV3),
+    /// Rebuilt from the designee over the primary store (Amendment 9
+    /// decision 4), under the suffix receipt's fork point and range end
+    /// when it names one (Amendment 8 decision 5).
+    Rebuild(
+        Option<(
+            riffdb_storage_api::ChangelogHistoryPointV3,
+            riffdb_storage_api::ChangelogHistoryPointV3,
+        )>,
+    ),
+}
+
+/// Exits the process at a named step of a suffix discard when a test asks
+/// for it (`RIFFDB_SUFFIX_DISCARD_CRASH_EDGE`); never outside test fixtures.
+fn suffix_edge(_name: &str) {
+    #[cfg(feature = "test-fixtures")]
+    if std::env::var("RIFFDB_SUFFIX_DISCARD_CRASH_EDGE").ok().as_deref() == Some(_name) {
+        std::process::exit(91);
+    }
+}
+
+/// Probes the designee with a follower open of the closed primary store's
+/// own lineage and tail under its membership hold, retrying at a bounded
+/// backoff until an answer decides (ADR-0410 Amendment 9 decisions 2 to 5).
+/// The store is not written before the answer, and every probe names the
+/// same tail (Amendment 10 decision 1). The anchor alone converts it in one
+/// durable transaction; `BEHIND_FORK_ANCHOR` rebuilds it; `TRUNCATE_SUFFIX`
+/// discards the receipt's range under a durable intent, in place when every
+/// frame in it is source-only and by a rebuild otherwise (Amendment 8
+/// decision 5, Amendment 10 decisions 3 and 4); `HISTORY_DIVERGED` keeps the
+/// store and reopens with backoff; `FOREIGN_LINEAGE` is terminal with the
+/// store kept. A start that finds an intent resumes it (Amendment 10
+/// decision 5).
+async fn deposed_primary_start(
+    maintenance_storage: &crate::maintenance_adapter::SharedMaintenanceStorage,
+    path: &std::path::Path,
+    source: &FollowerSourceConfig,
+    primary: riffdb_storage_api::ChangelogHistoryStateV3,
+) -> Result<DeposedStart, ReplicationFailure> {
+    use crate::replication_role_state::SuffixDiscardPathV1 as Path;
+    let alias = &source.database;
+    let intent = crate::replication_role_state::load_verified_suffix_intent(path, alias)
+        .map_err(|_| ReplicationFailure::Unavailable)?;
+    if let Some(intent) = intent {
+        #[cfg(feature = "test-fixtures")]
+        crate::control_plane_host::fixture::observe(&format!("suffix-resume\t{:?}", intent.path));
+        let (fork_point, range_end) = intent_points(maintenance_storage, &intent, primary).await?;
+        return match intent.path {
+            Path::InPlace => {
+                discard_in_place(maintenance_storage, path, source, primary, fork_point).await
+            }
+            Path::Sibling => Ok(DeposedStart::Rebuild(Some((fork_point, range_end)))),
+        };
+    }
+    let mut retry = DEPOSED_PROBE_INITIAL;
+    loop {
+        #[cfg(feature = "test-fixtures")]
+        crate::control_plane_host::fixture::observe(&format!(
+            "deposed-probe\t{}",
+            primary.tail().sequence().get()
+        ));
+        match probe_designee(source, (primary.lineage(), primary.tail())).await {
+            DeposedProbe::Cross(anchor) => {
+                #[cfg(feature = "test-fixtures")]
+                crate::control_plane_host::fixture::observe("deposed-answer\tanchor");
+                return convert(maintenance_storage, anchor, None).await;
+            }
+            DeposedProbe::Behind => {
+                #[cfg(feature = "test-fixtures")]
+                crate::control_plane_host::fixture::observe("deposed-answer\tbehind");
+                return Ok(DeposedStart::Rebuild(None));
+            }
+            DeposedProbe::Truncate => {
+                #[cfg(feature = "test-fixtures")]
+                crate::control_plane_host::fixture::observe("deposed-answer\ttruncate");
+                suffix_edge("receipt");
+                if let Some(decided) =
+                    truncate(maintenance_storage, path, source, primary).await?
+                {
+                    return Ok(decided);
+                }
+            }
+            DeposedProbe::Diverged => {
+                #[cfg(feature = "test-fixtures")]
+                crate::control_plane_host::fixture::observe("deposed-answer\tdiverged");
+            }
+            DeposedProbe::Foreign => {
+                return Err(ReplicationFailure::Source(
+                    riffdb_service::ReplicationStreamErrorV3::ForeignLineage,
+                ));
+            }
+            DeposedProbe::Retry => {}
+        }
+        tokio::time::sleep(retry).await;
+        retry = retry.saturating_mul(2).min(DEPOSED_PROBE_MAXIMUM);
+    }
+}
+
+/// On `TRUNCATE_SUFFIX`: computes the receipt's key from this node's own
+/// state (its node id, its incarnation and tail, and T from its applied
+/// `Fork` designation's anchor), reads its own frames from T + 1 to its
+/// tail, writes the intent naming the key and the path, and discards the
+/// range by it (ADR-0410 Amendment 8 decision 5, Amendment 10 decisions 3
+/// and 4). `None` when the key cannot be computed yet, so the probe retries.
+async fn truncate(
+    maintenance_storage: &crate::maintenance_adapter::SharedMaintenanceStorage,
+    path: &std::path::Path,
+    source: &FollowerSourceConfig,
+    primary: riffdb_storage_api::ChangelogHistoryStateV3,
+) -> Result<Option<DeposedStart>, ReplicationFailure> {
+    use crate::replication_role_state::SuffixDiscardPathV1 as Path;
+    let Some((node, fork_sequence, fork_hash)) = crate::control_plane_host::deposed_fork_point()
+    else {
+        return Ok(None);
+    };
+    // A store past T chains its tail to T (Amendment 8 decision 1): one that
+    // is not past T, or holds another frame at T's sequence, contradicts the
+    // receipt, and nothing is written.
+    let corrupt =
+        || ReplicationFailure::Source(riffdb_service::ReplicationStreamErrorV3::CorruptHistory);
+    let suffix = read_primary_suffix(maintenance_storage, fork_sequence)
+        .await?
+        .ok_or_else(corrupt)?;
+    let fork_point = suffix
+        .fork_point
+        .filter(|point| point.history_hash() == fork_hash)
+        .ok_or_else(corrupt)?;
+    if suffix.source_only && suffix.tail != primary.tail() {
+        return Err(corrupt());
+    }
+    let discard = if suffix.source_only {
+        Path::InPlace
+    } else {
+        Path::Sibling
+    };
+    let intent = crate::replication_role_state::PersistedSuffixIntentV1 {
+        path: discard,
+        node_id: node.get(),
+        predecessor_incarnation: primary.lineage().history_incarnation(),
+        fork_point_sequence: fork_point.sequence().get(),
+        fork_point_history_hash: crate::replication_role_state::format_hex(&fork_point.history_hash()),
+        range_end_sequence: primary.tail().sequence().get(),
+        range_end_history_hash: crate::replication_role_state::format_hex(&primary.tail().history_hash()),
+    };
+    let (store, alias) = (path.to_path_buf(), source.database.clone());
+    tokio::task::spawn_blocking(move || {
+        crate::replication_role_state::persist_suffix_intent(&store, &alias, &intent)
+    })
+    .await
+    .map_err(|_| ReplicationFailure::Unavailable)?
+    .map_err(|_| ReplicationFailure::Unavailable)?;
+    #[cfg(feature = "test-fixtures")]
+    crate::control_plane_host::fixture::observe(&format!("suffix-intent\t{discard:?}"));
+    suffix_edge("intent");
+    Ok(Some(match discard {
+        Path::InPlace => {
+            discard_in_place(maintenance_storage, path, source, primary, fork_point).await?
+        }
+        Path::Sibling => DeposedStart::Rebuild(Some((fork_point, primary.tail()))),
+    }))
+}
+
+/// The fork point and range end an intent names, checked against the store:
+/// a primary store must still end exactly at the range end.
+async fn intent_points(
+    maintenance_storage: &crate::maintenance_adapter::SharedMaintenanceStorage,
+    intent: &crate::replication_role_state::PersistedSuffixIntentV1,
+    primary: riffdb_storage_api::ChangelogHistoryStateV3,
+) -> Result<
+    (
+        riffdb_storage_api::ChangelogHistoryPointV3,
+        riffdb_storage_api::ChangelogHistoryPointV3,
+    ),
+    ReplicationFailure,
+> {
+    let corrupt =
+        || ReplicationFailure::Source(riffdb_service::ReplicationStreamErrorV3::CorruptHistory);
+    let range_end = primary.tail();
+    if range_end.sequence().get() != intent.range_end_sequence
+        || crate::replication_role_state::format_hex(&range_end.history_hash()) != intent.range_end_history_hash
+    {
+        return Err(corrupt());
+    }
+    let fork_sequence =
+        riffdb_storage_api::ChangelogTransactionSequence::new(intent.fork_point_sequence)
+            .ok_or_else(corrupt)?;
+    let fork_point = read_primary_suffix(maintenance_storage, fork_sequence)
+        .await?
+        .and_then(|suffix| suffix.fork_point)
+        .filter(|point| crate::replication_role_state::format_hex(&point.history_hash()) == intent.fork_point_history_hash)
+        .ok_or_else(corrupt)?;
+    Ok((fork_point, range_end))
+}
+
+/// The in-place path (ADR-0410 Amendment 10 decision 3): opens at T, a point
+/// of this store's own history, and is sent the anchor alone; the store's
+/// transaction checks the frame at T against the anchor's fact, the tail
+/// against the range end and that every frame in the range is source-only,
+/// drops the range with the source-only population and lands attached at
+/// the anchor under the same instance. The intent is then removed.
+async fn discard_in_place(
+    maintenance_storage: &crate::maintenance_adapter::SharedMaintenanceStorage,
+    path: &std::path::Path,
+    source: &FollowerSourceConfig,
+    primary: riffdb_storage_api::ChangelogHistoryStateV3,
+    fork_point: riffdb_storage_api::ChangelogHistoryPointV3,
+) -> Result<DeposedStart, ReplicationFailure> {
+    let mut retry = DEPOSED_PROBE_INITIAL;
+    let anchor = loop {
+        match probe_designee(source, (primary.lineage(), fork_point)).await {
+            DeposedProbe::Cross(anchor) => break anchor,
+            DeposedProbe::Foreign => {
+                return Err(ReplicationFailure::Source(
+                    riffdb_service::ReplicationStreamErrorV3::ForeignLineage,
+                ));
+            }
+            _ => {
+                tokio::time::sleep(retry).await;
+                retry = retry.saturating_mul(2).min(DEPOSED_PROBE_MAXIMUM);
+            }
+        }
+    };
+    #[cfg(feature = "test-fixtures")]
+    crate::control_plane_host::fixture::observe("suffix-anchor");
+    suffix_edge("anchor");
+    let converted = convert(maintenance_storage, anchor, Some(primary.tail())).await?;
+    remove_suffix_intent(path, &source.database).await?;
+    Ok(converted)
+}
+
+/// Removes the suffix intent once the store re-attaches.
+pub(super) async fn remove_suffix_intent(
+    path: &std::path::Path,
+    alias: &DatabaseAlias,
+) -> Result<(), ReplicationFailure> {
+    let (store, alias) = (path.to_path_buf(), alias.clone());
+    tokio::task::spawn_blocking(move || {
+        crate::replication_role_state::remove_suffix_intent(&store, &alias)
+    })
+    .await
+    .map_err(|_| ReplicationFailure::Unavailable)?
+    .map_err(|_| ReplicationFailure::Unavailable)?;
+    #[cfg(feature = "test-fixtures")]
+    crate::control_plane_host::fixture::observe("suffix-intent-removed");
+    suffix_edge("intent-removed");
+    Ok(())
+}
+
+/// Converts the closed primary store across the anchor (ADR-0410 Amendment 9
+/// decision 3), over the source-only range ending at `range_end` when one is
+/// named (Amendment 10 decision 3). A refused conversion leaves the primary
+/// store unchanged.
+async fn convert(
+    maintenance_storage: &crate::maintenance_adapter::SharedMaintenanceStorage,
+    anchor: Vec<u8>,
+    range_end: Option<riffdb_storage_api::ChangelogHistoryPointV3>,
+) -> Result<DeposedStart, ReplicationFailure> {
+    let converted = convert_deposed_primary(maintenance_storage, anchor, range_end).await;
+    #[cfg(feature = "test-fixtures")]
+    crate::control_plane_host::fixture::observe(if converted.is_some() {
+        "deposed-crossed"
+    } else {
+        "deposed-crossing-refused"
+    });
+    converted
+        .map(DeposedStart::Converted)
+        .ok_or(ReplicationFailure::Unavailable)
+}
+
+/// The closed primary store's own frames past `fork_sequence`.
+async fn read_primary_suffix(
+    maintenance_storage: &crate::maintenance_adapter::SharedMaintenanceStorage,
+    fork_sequence: riffdb_storage_api::ChangelogTransactionSequence,
+) -> Result<Option<riffdb_storage_redb::PrimarySuffixV1>, ReplicationFailure> {
+    let maint_read = maintenance_storage.clone();
+    tokio::task::spawn_blocking(move || {
+        let slot = maint_read.read().map_err(|_| ReplicationFailure::Unavailable)?;
+        let owner = slot
+            .ordinary_ref()
+            .map_err(|_| ReplicationFailure::Unavailable)?;
+        owner
+            .read_primary_suffix(fork_sequence)
+            .map_err(|_| ReplicationFailure::Unavailable)
+    })
+    .await
+    .map_err(|_| ReplicationFailure::Unavailable)?
 }
 
 /// A deposed primary's designee answer to a follower open of its own
@@ -904,6 +1242,13 @@ pub(super) enum DeposedProbe {
     Cross(Vec<u8>),
     /// `BEHIND_FORK_ANCHOR`: the store is rebuilt.
     Behind,
+    /// `TRUNCATE_SUFFIX`: the designee committed the receipt for the range
+    /// past its fork point through this store's tail (ADR-0410 Amendment 8
+    /// decision 5, Amendment 10 decision 3).
+    Truncate,
+    /// `HISTORY_DIVERGED`: the store is kept and the probe reopens with
+    /// bounded backoff (Amendment 8 decision 5).
+    Diverged,
     /// `FOREIGN_LINEAGE`, or an anchor this store cannot cross: terminal.
     Foreign,
     /// `UNAVAILABLE`, any other refusal or the transport's: nothing is
@@ -918,10 +1263,15 @@ pub(super) enum DeposedProbe {
 /// its first item.
 pub(super) async fn probe_designee(
     source: &FollowerSourceConfig,
-    history: riffdb_storage_api::ChangelogHistoryStateV3,
+    (lineage, point): (
+        riffdb_storage_api::ChangelogLineageV3,
+        riffdb_storage_api::ChangelogHistoryPointV3,
+    ),
 ) -> DeposedProbe {
     let answered = |failure: ReplicationFailure| match failure {
         ReplicationFailure::BehindForkAnchor => DeposedProbe::Behind,
+        ReplicationFailure::TruncateSuffix => DeposedProbe::Truncate,
+        ReplicationFailure::HistoryDiverged => DeposedProbe::Diverged,
         ReplicationFailure::Source(riffdb_service::ReplicationStreamErrorV3::ForeignLineage) => {
             DeposedProbe::Foreign
         }
@@ -931,7 +1281,7 @@ pub(super) async fn probe_designee(
         source: source.clone(),
         endpoint: None,
     };
-    let lineage = history.lineage();
+
     let request = ReplicationRequest {
         cutover_reports: Default::default(),
         replication_protocol: riffdb_service::REPLICATION_PROTOCOL_REVISION,
@@ -941,9 +1291,9 @@ pub(super) async fn probe_designee(
         phase: ReplicationPhase::Follower {
             hold_id: *source.hold.as_bytes(),
         },
-        after_sequence: history.tail().sequence().get(),
-        after_hash: history.tail().history_hash(),
-        after_frontier: history.tail().frontier(),
+        after_sequence: point.sequence().get(),
+        after_hash: point.history_hash(),
+        after_frontier: point.frontier(),
         readable_format: ChangelogFrameV3::IDENTITY.to_owned(),
         catalog_digest: lineage.catalog_digest(),
         maximum_frame_bytes: MAX_CHANGELOG_FRAME_BYTES as u64,
@@ -1154,15 +1504,14 @@ const DEPOSED_PROBE_INITIAL: Duration = Duration::from_millis(250);
 const DEPOSED_PROBE_MAXIMUM: Duration = Duration::from_secs(5);
 
 /// Watches the control-plane database for a primary deposed by a `Fork` of
-/// another node, at start or once it applies that designation, and probes
-/// that designee with a follower open of its own lineage and tail under its
-/// membership hold (ADR-0410 Amendment 9 decisions 1 and 2). Until an
-/// answer decides, the primary graph keeps its store, admits no write,
-/// releases nothing and reports its frontier as before. `UNAVAILABLE` and
-/// any undecided answer are retried at a bounded backoff; `FOREIGN_LINEAGE`
-/// is terminal (decision 5). An anchor sent alone or `BEHIND_FORK_ANCHOR`
-/// is handed to the server loop, which closes the primary graph and starts
-/// the follower runtime that converts or rebuilds the store.
+/// another node once it applies that designation (ADR-0410 Amendment 9
+/// decision 1). It fences the store at that designation's epoch, so the graph
+/// writes no history frame of any kind from then on, and hands the member
+/// source to the server loop, which closes the primary graph with no
+/// clean-close record and starts the follower runtime; that start probes the
+/// designee over the closed store, so every probe names the same tail
+/// (Amendment 10 decision 1). Until the graph closes it admits no write,
+/// releases nothing and reports its frontier as before.
 pub(super) fn spawn_deposed_probe(
     database_index: usize,
     alias: &DatabaseAlias,
@@ -1173,59 +1522,27 @@ pub(super) fn spawn_deposed_probe(
     }
     let (alias, events) = (alias.clone(), events.clone());
     Some(tokio::spawn(async move {
-        let mut retry = DEPOSED_PROBE_INITIAL;
         loop {
-            tokio::time::sleep(retry).await;
-            let Some((source, history)) = crate::control_plane_host::deposed_probe(&alias) else {
-                retry = DEPOSED_PROBE_INITIAL;
+            tokio::time::sleep(DEPOSED_PROBE_INITIAL).await;
+            let Some(source) = crate::control_plane_host::deposed_source(&alias) else {
                 continue;
             };
             #[cfg(feature = "test-fixtures")]
-            crate::control_plane_host::fixture::observe(&format!(
-                "deposed-probe\t{}",
-                history.tail().sequence().get()
-            ));
-            let answer = match probe_designee(&source, history).await {
-                DeposedProbe::Cross(anchor) => {
-                    crate::control_plane_host::DeposedAnswer::Cross(anchor)
-                }
-                DeposedProbe::Behind => crate::control_plane_host::DeposedAnswer::Rebuild,
-                DeposedProbe::Foreign => {
-                    #[cfg(feature = "test-fixtures")]
-                    crate::control_plane_host::fixture::observe(
-                        "follower-ended\tSource(ForeignLineage)",
-                    );
-                    return;
-                }
-                DeposedProbe::Retry => {
-                    retry = retry.saturating_mul(2).min(DEPOSED_PROBE_MAXIMUM);
-                    continue;
-                }
-            };
-            #[cfg(feature = "test-fixtures")]
-            crate::control_plane_host::fixture::observe(match &answer {
-                crate::control_plane_host::DeposedAnswer::Cross(_) => "deposed-answer\tanchor",
-                crate::control_plane_host::DeposedAnswer::Rebuild => "deposed-answer\tbehind",
-            });
-            if events
+            crate::control_plane_host::fixture::observe("deposed-at-runtime");
+            let _ = events
                 .send(MultiDatabaseEvent::Deposed(
                     database_index,
-                    Box::new(DeposedRestart { answer, source }),
+                    Box::new(DeposedRestart { source }),
                 ))
-                .await
-                .is_err()
-            {
-                return;
-            }
-            retry = DEPOSED_PROBE_MAXIMUM;
+                .await;
+            return;
         }
     }))
 }
 
-/// A deposed primary's decisive designee answer and the member source its
-/// follower runtime starts over (ADR-0410 Amendment 9 decisions 2 and 6).
+/// The member source a deposed primary's follower runtime starts over
+/// (ADR-0410 Amendment 9 decision 6).
 pub(crate) struct DeposedRestart {
-    answer: crate::control_plane_host::DeposedAnswer,
     source: FollowerSourceConfig,
 }
 
@@ -1255,15 +1572,17 @@ fn generation_restart_requested() -> bool {
 }
 
 /// Closes a deposed primary's serving graph for the follower runtime that
-/// acts on its designee's answer (ADR-0410 Amendment 9 decision 6): its
-/// database names , whose lineage comes from the store's history
-/// roots and hold from the control store, never from configuration; the
-/// graph's runtime monitor then restarts it as a follower over the store.
-/// Anything but a serving primary graph is left as it is.
+/// probes its designee (ADR-0410 Amendment 9 decision 6): its database names
+/// the member source, whose hold comes from the control store, never from
+/// configuration, and whose lineage the start reads again from the closed
+/// store's history roots; the graph's runtime monitor then restarts it as a
+/// follower over the store. The store was fenced before, so the close writes
+/// no clean-close record (Amendment 10 decision 1). Anything but a serving
+/// primary graph is left as it is.
 pub(super) fn close_deposed_primary(
     config: &mut ServerConfig,
     graph: Option<&MultiDatabaseGraph>,
-    DeposedRestart { answer, source }: DeposedRestart,
+    DeposedRestart { source }: DeposedRestart,
 ) {
     let Some(graph) = graph else {
         return;
@@ -1282,7 +1601,7 @@ pub(super) fn close_deposed_primary(
         return;
     };
     database.set_follower_override(Some(source));
-    crate::control_plane_host::deposed_answered(answer);
+    crate::control_plane_host::deposed_closed();
     riffdb_service::ServiceHealthHooks::fail_authoritative_readiness(
         &graph.routing,
         riffdb_service::AuthoritativeReadinessFailure::CoordinatorFenced,

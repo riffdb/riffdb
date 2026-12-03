@@ -669,6 +669,8 @@ fn refusal(error: ReplicationFailure) -> v1::StreamChangelogResponse {
         ReplicationFailure::NotDesignee(_) => R::NotDesignee,
         ReplicationFailure::BootstrapNotPermitted => R::BootstrapNotPermitted,
         ReplicationFailure::BehindForkAnchor => R::BehindForkAnchor,
+        ReplicationFailure::TruncateSuffix => R::TruncateSuffix,
+        ReplicationFailure::HistoryDiverged => R::HistoryDiverged,
         ReplicationFailure::Source(source) => match source {
             S::ForeignLineage => R::ForeignLineage,
             S::StaleEpoch => R::StaleEpoch,

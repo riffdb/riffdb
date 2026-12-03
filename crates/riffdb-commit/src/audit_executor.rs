@@ -1109,11 +1109,35 @@ impl ControlPlaneExecutionCapacityPermit {
         let (permit, submission) = self.into_submission()?;
         let (completion, receiver) = oneshot::channel();
         let _sender = permit.send(CoordinatorMessage::ControlRegistration {
-            intent: Box::new(intent),
+            intent: Box::new(crate::control_registration::ControlPlaneIntent::Registration(
+                intent,
+            )),
             completion,
         });
         drop(submission);
         Ok(ControlRegistrationReceipt { receiver })
+    }
+
+    /// Submits one `Fork` designee's suffix receipt (ADR-0410 Amendment 8
+    /// decision 3), the sibling of a registration: the writer commits it only
+    /// as the authority bound to its control admission authorizes it, under
+    /// that authority's report lock, inside the receipt's write transaction;
+    /// without one it refuses with nothing written.
+    #[doc(hidden)]
+    pub fn submit_suffix_discard(
+        self,
+        intent: crate::ControlSuffixDiscardIntent,
+    ) -> Result<ControlSuffixDiscardReceipt, ControlPlaneExecutionAdmissionError> {
+        let (permit, submission) = self.into_submission()?;
+        let (completion, receiver) = oneshot::channel();
+        let _sender = permit.send(CoordinatorMessage::ControlRegistration {
+            intent: Box::new(crate::control_registration::ControlPlaneIntent::SuffixDiscard(
+                intent,
+            )),
+            completion,
+        });
+        drop(submission);
+        Ok(ControlSuffixDiscardReceipt { receiver })
     }
 
     /// Submits one bounded continuation of persisted registration policy.
@@ -1315,22 +1339,61 @@ impl EpochStepReceipt {
 /// since the registration is idempotent by hold id.
 #[doc(hidden)]
 pub struct ControlRegistrationReceipt {
-    receiver: oneshot::Receiver<
-        Result<riffdb_storage_api::ControlRegistrationOutcomeV1, riffdb_storage_api::StorageError>,
-    >,
+    receiver: ControlPlaneIntentReceiver,
 }
 impl ControlRegistrationReceipt {
     pub async fn completion(
         self,
     ) -> Result<riffdb_storage_api::ControlRegistrationOutcomeV1, riffdb_storage_api::StorageError>
     {
-        self.receiver.await.unwrap_or_else(|_| {
-            Err(riffdb_storage_api::StorageError::new(
-                riffdb_storage_api::StorageErrorKind::CommitStatusUnknown,
-                None,
-            ))
-        })
+        match control_plane_intent_completion(self.receiver).await? {
+            crate::control_registration::ControlPlaneOutcome::Registration(outcome) => Ok(outcome),
+            crate::control_registration::ControlPlaneOutcome::SuffixDiscard(_) => {
+                Err(riffdb_storage_api::StorageError::new(
+                    riffdb_storage_api::StorageErrorKind::InvariantViolation,
+                    None,
+                ))
+            }
+        }
     }
+}
+
+/// The receipt of one suffix receipt's commit. Dropping it does not cancel
+/// it; a lost reply is an unknown outcome the next open finds, since the
+/// receipt is idempotent by node, predecessor incarnation and range end.
+#[doc(hidden)]
+pub struct ControlSuffixDiscardReceipt {
+    receiver: ControlPlaneIntentReceiver,
+}
+impl ControlSuffixDiscardReceipt {
+    pub async fn completion(
+        self,
+    ) -> Result<riffdb_storage_api::SuffixDiscardOutcomeV1, riffdb_storage_api::StorageError> {
+        match control_plane_intent_completion(self.receiver).await? {
+            crate::control_registration::ControlPlaneOutcome::SuffixDiscard(outcome) => Ok(outcome),
+            crate::control_registration::ControlPlaneOutcome::Registration(_) => {
+                Err(riffdb_storage_api::StorageError::new(
+                    riffdb_storage_api::StorageErrorKind::InvariantViolation,
+                    None,
+                ))
+            }
+        }
+    }
+}
+
+type ControlPlaneIntentReceiver = oneshot::Receiver<
+    Result<crate::control_registration::ControlPlaneOutcome, riffdb_storage_api::StorageError>,
+>;
+
+async fn control_plane_intent_completion(
+    receiver: ControlPlaneIntentReceiver,
+) -> Result<crate::control_registration::ControlPlaneOutcome, riffdb_storage_api::StorageError> {
+    receiver.await.unwrap_or_else(|_| {
+        Err(riffdb_storage_api::StorageError::new(
+            riffdb_storage_api::StorageErrorKind::CommitStatusUnknown,
+            None,
+        ))
+    })
 }
 
 control_plane_receipt!(PrimaryFenceReceipt, PrimaryFenceExecutionResult);
@@ -2914,10 +2977,10 @@ enum CoordinatorMessage {
         >,
     },
     ControlRegistration {
-        intent: Box<crate::ControlRegistrationIntent>,
+        intent: Box<crate::control_registration::ControlPlaneIntent>,
         completion: oneshot::Sender<
             Result<
-                riffdb_storage_api::ControlRegistrationOutcomeV1,
+                crate::control_registration::ControlPlaneOutcome,
                 riffdb_storage_api::StorageError,
             >,
         >,
@@ -3012,6 +3075,17 @@ trait CoordinatorActorOperations: Send {
         _authority: Option<Arc<dyn crate::ControlRegistrationAuthority>>,
     ) -> Result<riffdb_storage_api::ControlRegistrationOutcomeV1, riffdb_storage_api::StorageError>
     {
+        Err(riffdb_storage_api::StorageError::new(
+            riffdb_storage_api::StorageErrorKind::Unavailable,
+            None,
+        ))
+    }
+
+    fn discard_member_suffix(
+        &mut self,
+        _intent: &crate::ControlSuffixDiscardIntent,
+        _authority: Option<Arc<dyn crate::ControlRegistrationAuthority>>,
+    ) -> Result<riffdb_storage_api::SuffixDiscardOutcomeV1, riffdb_storage_api::StorageError> {
         Err(riffdb_storage_api::StorageError::new(
             riffdb_storage_api::StorageErrorKind::Unavailable,
             None,
@@ -3210,6 +3284,32 @@ where
             )
         })?;
         crate::control_registration::drive_control_registration(
+            &self.repository,
+            authority,
+            capability,
+            timestamp,
+            intent,
+        )
+    }
+
+    fn discard_member_suffix(
+        &mut self,
+        intent: &crate::ControlSuffixDiscardIntent,
+        authority: Option<Arc<dyn crate::ControlRegistrationAuthority>>,
+    ) -> Result<riffdb_storage_api::SuffixDiscardOutcomeV1, riffdb_storage_api::StorageError> {
+        // A capability id minted for this receipt, as for a registration.
+        let capability = self
+            .service_uuids
+            .next_uuid_v7()
+            .ok()
+            .and_then(|bytes| riffdb_types::CapabilityId::from_bytes(bytes).ok());
+        let timestamp = self.administration_clock.now().map_err(|_| {
+            riffdb_storage_api::StorageError::new(
+                riffdb_storage_api::StorageErrorKind::Unavailable,
+                None,
+            )
+        })?;
+        crate::control_registration::drive_suffix_discard(
             &self.repository,
             authority,
             capability,
@@ -4768,7 +4868,17 @@ impl CommandWriter {
                     .control
                     .get()
                     .and_then(|control| control.registration_authority());
-                let result = self.operations.register_control_member(&intent, authority);
+                use crate::control_registration::{ControlPlaneIntent, ControlPlaneOutcome};
+                let result = match *intent {
+                    ControlPlaneIntent::Registration(intent) => self
+                        .operations
+                        .register_control_member(&intent, authority)
+                        .map(ControlPlaneOutcome::Registration),
+                    ControlPlaneIntent::SuffixDiscard(intent) => self
+                        .operations
+                        .discard_member_suffix(&intent, authority)
+                        .map(ControlPlaneOutcome::SuffixDiscard),
+                };
                 let _receiver_may_be_dropped = completion.send(result);
             }
             CoordinatorMessage::FollowerAcknowledgement {
