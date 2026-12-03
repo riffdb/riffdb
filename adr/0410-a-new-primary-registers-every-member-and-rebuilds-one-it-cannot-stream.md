@@ -17,6 +17,7 @@ amends:
   - ADR-0414 Amendment 3 decision 1, decision 6 and Amendment 4 decisions 4 and 10 here, SPEC CPC-030, and the replication stream response by `designee_node_id` (field 11) within protocol revision 3 (Amendment 7 decisions 1 to 6, proposed).
   - SPEC CPC-019 and CPC-029, ADR-0387 annex 4.6 step (2), Amendment 5 decision 2 for an open past the predecessor tail, the replication refusal enum by `REPLICATION_REFUSAL_TRUNCATE_SUFFIX` and `REPLICATION_REFUSAL_HISTORY_DIVERGED`, the replication administration record by `ACTION_DISCARD_SUFFIX` and `ACTION_PERMIT_ACCEPTED_LOSS`, SPEC CPC-011, and `ChangeClusterRequest` by `rebootstrap_member` (Amendment 8 decisions 1 to 10, proposed).
   - SPEC CPC-011, ADR-0353 decision 3 by a demotion conversion across a `Fork` anchor, and decision 3 and Amendment 8 decision 5 here by admitting a primary store as the store a rebuild replaces (Amendment 9 decisions 1 to 7, proposed).
+  - SPEC CPC-011 and CPC-019, annex 4.6 step (4), Amendment 9 decisions 2 and 3, and Amendment 8 decision 5 by a conversion in place over a suffix of source-only frames after its receipt (Amendment 10 decisions 1 to 6, proposed).
 supersedes: []
 requirements: [CPC-011, CPC-012, CPC-018, CPC-029]
 packages: [WP-984]
@@ -47,11 +48,15 @@ packages: [WP-984]
 # a_deposed_primary_past_the_fork_point_truncates_under_its_receipt,
 # a_deposed_primary_conversion_killed_at_each_step_lands_on_one_store and
 # a_replaced_dead_voter_lets_the_cluster_survive_a_second_primary_loss.
+# Amendment 10's proofs, listed in its decision 8, become obligations once they
+# exist: a_deposed_primary_past_the_fork_point_by_source_only_frames_converts_in_place,
+# a_source_only_suffix_conversion_killed_at_each_step_lands_on_one_store and
+# a_deposed_primary_store_converts_over_a_source_only_suffix.
 obligations: []
 review_triggers:
   - A member's store is replaced, wiped or rewound while it holds a frame past its fork point, other than by decision 10's truncation after its receipt.
   - A rebuild swaps in a sibling store that has not validated, or while the node's vote maps above the source's epoch, or a node serves a read or sends an acknowledgement while its rebuild intent exists.
-  - A node crosses a `Fork` anchor in place from any point other than exactly the predecessor tail its inheritance fact names.
+  - A node crosses a `Fork` anchor in place from any point other than exactly the predecessor tail its inheritance fact names, or, under Amendment 10, a deposed primary's receipt range of source-only frames above it.
   - A new primary admits an application write before registering every member and learner, or registers one other than through the audited registration operation with its hold at the anchor.
   - Position on the designee's lineage is decided other than from points and retained inheritance facts, or a second writer can write within one history incarnation.
   - A rebuild bypasses the bootstrap transfer limits, or a node runs two at once.
@@ -60,7 +65,8 @@ review_triggers:
   - Under Amendment 5, a designee answers `BEHIND_FORK_ANCHOR` or `FOREIGN_LINEAGE` before it is ready, a member rebuilds on any other answer or swaps in a store its own tail is not a prefix of, or `FOREIGN_LINEAGE` starts a crossing or a rebuild.
   - Under Amendment 6, a receiver judges a bootstrap artifact by its own epoch instead of the stated sender lineage, accepts a sender its vote does not admit or an artifact that does not continue into the stated lineage, persists a statement, or discards a sibling on any answer but the one decision 6 names.
   - Under Amendment 7, a member names a designee without passing the known-leader rule or on a stream not bound to a member, the hint is taken from a request, persisted or carries an endpoint, or a joiner refuses start on a round whose hints name a member its file records or disagree.
-  - Under Amendment 9, a deposed primary writes to its store before the designee answers, admits a write or releases a result, converts in place from any point other than exactly the predecessor tail, or discards its primary store before a sibling validates.
+  - Under Amendment 9, a deposed primary writes to its store before the designee answers, admits a write or releases a result, converts in place from any point other than exactly the predecessor tail or Amendment 10's receipt range, or discards its primary store before a sibling validates.
+  - Under Amendment 10, a deposed primary writes a history frame before it re-attaches, converts in place over a range holding a frame that carries a mutation, or converts without its receipt and an intent naming it.
 ---
 # ADR-0410: A New Primary Registers Every Member And Rebuilds One It Cannot Stream
 
@@ -1246,6 +1252,81 @@ then convert. As in Raft, a deposed leader lets the new leader's answer decide.
      after replay, before and after the commit, and after retirement.
    - `a_replaced_dead_voter_lets_the_cluster_survive_a_second_primary_loss`.
 10. **Package.** WP-984 implements this amendment within its allowed paths.
+
+### Amendment 10: a deposed primary past its fork point by source-only frames converts after its receipt (proposed)
+
+WP-984 found at 349acaf0b that a deposed primary is usually above T: frames
+that carry no mutation and advance neither frontier, such as hold, clean-close
+and dirty-activation receipts, still take history sequences and hashes, and
+decision 3 of Amendment 9 refuses any of them past T. The maintainer ruled on
+2026-12-03: receipt, then convert. A frame past T that carries a mutation of
+any kind, application or administration, is data; any other frame past T is
+source-only.
+
+1. **Stable tail.** Amendment 9 decision 2's "writes nothing" covers every
+   history frame, the store's own lifecycle, hold, reclamation and checkpoint
+   records included. At start the node recovers only committed transactions
+   under the maintenance owner, as decision 3 does, and runs no primary open.
+   At runtime it closes its primary graph without a clean-close record. Every
+   probe therefore names the same tail.
+2. **Receipt and answer unchanged.** The designee cannot read the node's
+   frames. It classifies the open by Amendment 8 decisions 1 and 2, commits
+   decision 3's receipt with `accepted_loss` false, and answers
+   `TRUNCATE_SUFFIX`. Its quorum check is unchanged. No proto, record or
+   field is added.
+3. **The node decides.** On `TRUNCATE_SUFFIX` the node computes the receipt's
+   key (Amendment 8 decision 5) and reads its own frames from T+1 to its tail.
+   If every one is source-only, it writes the CRC intent naming the key and
+   the in-place path. It then opens at T, a point of its own history, and is
+   sent the anchor alone (Amendment 5 decision 2). Amendment 9 decision 3's
+   transaction then runs and checks the frame at T against the anchor's fact,
+   the tail against the range end, and that each frame in the range is
+   source-only. It drops the range with the source-only population, keeps the
+   state at T, and lands attached at the anchor with the same instance id. The
+   node then removes the intent. The range carries no mutation to invert, so
+   annex 4.6's U9 choice does not arise.
+4. **Data past T.** If any frame in the range carries a mutation, the intent
+   names the sibling path, and Amendment 8 decision 5's rebuild runs under the
+   receipt, unchanged.
+5. **Crashes.** Before the intent, the untouched primary store probes again at
+   the same tail and finds the receipt idempotently, with no second receipt.
+   With the intent, the node resumes: a primary store at the range end
+   converts, and an attached follower at the anchor removes the intent and
+   re-attaches. Nothing outside the range is removed, and until re-attachment
+   the node serves no read and sends no acknowledgement.
+6. **Text.** The acceptance commit appends to SPEC `CPC-011`: "From that
+   designation until it re-attaches, such a primary MUST write no history
+   frame of any kind." It appends to `CPC-019`: "A deposed primary answered
+   `TRUNCATE_SUFFIX` MUST read the receipt's range from its own store. When no
+   frame in it carries a mutation or advances a frontier, it MUST discard the
+   range by `CPC-011`'s conversion at the anchor, in one durable transaction
+   under an intent naming the receipt, keeping the state at the fork point and
+   its instance identity. Otherwise it MUST rebuild under the receipt." In
+   annex 4.6, step (4) gains "A deposed primary's range of source-only frames
+   is discarded by that conversion instead (ADR-0410 Amendment 10)."
+   `CPC-018` is unchanged: this is a suffix truncation after its receipt,
+   which it already admits, and no state is restored, wiped or rewound.
+7. **Design tests.** Interface safety: no application, CLI, MCP, SDK,
+   configuration or proto change; no caller chooses conversion or rebuild, the
+   node's own frames decide under the designee's receipt and the transaction
+   checks them again. Scale: one scan of the range, stopping at the first data
+   frame, then one open and one transaction instead of a full bootstrap.
+8. **Proofs**, in `tests/replication_control_plane/`, RED first, tagged
+   `CPC-011` and `CPC-019`:
+   - `a_deposed_primary_past_the_fork_point_by_source_only_frames_converts_in_place`:
+     the primary stops cleanly after both followers apply its last write, so
+     its clean-close receipt is past T. One receipt, no bootstrap hold or
+     rebuild intent, the same instance id, and its acknowledgement releases a
+     write. RED: `FOREIGN_LINEAGE`.
+   - Amendment 9's `a_deposed_primary_past_the_fork_point_truncates_under_its_receipt`,
+     with an unreleased write past T, also asserts a rebuild under one receipt.
+   - `a_source_only_suffix_conversion_killed_at_each_step_lands_on_one_store`:
+     kills after the receipt, the intent, the anchor, before and after the
+     commit, and after the intent's removal leave one receipt and one store.
+   - Storage golden `a_deposed_primary_store_converts_over_a_source_only_suffix`,
+     with a hold receipt past T; a data frame in the range, or a tail other
+     than the range end, is refused with the store unchanged.
+9. **Package.** WP-984 implements this amendment within its allowed paths.
 
 ## Options considered
 
