@@ -43,10 +43,19 @@ fn retried_round(voters: &Voters, deadline: Instant) -> (u64, u64) {
 /// joiner's file names the designee A (node 1). A is killed while the
 /// survivors' elections are held, and within the lease the empty joiner's
 /// first round opens: each survivor answers `NOT_DESIGNEE` naming A, which
-/// the file records, so the joiner retries rather than refusing start. A
-/// restarts, elections are released, and the joiner bootstraps from the
-/// member then designated and attaches. RED: the answers carried no
-/// designee node id.
+/// the file records, so the joiner retries rather than refusing start. The
+/// survivors' elections are released, A restarts, and the joiner bootstraps
+/// from the member then designated and attaches. RED: the answers carried
+/// no designee node id.
+///
+/// The proof text restarts A before it releases the elections; this test
+/// releases them first, a test-ordering detail the maintainer approved on
+/// 2026-12-03. Released after A returns, A could win the election and be
+/// designated `Continue`, and its registration of the joiner has
+/// acknowledged past its anchor, so it could never bootstrap the empty
+/// joiner (ADR-0410 Amendment 3 decision 6) and the test would hang on a
+/// cluster that can never admit it. Released first, a survivor is
+/// designated by `Fork` and registers every member at its anchor.
 // req: CPC-030
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_empty_joiner_whose_named_designee_is_restarting_joins_after_it_returns() {
@@ -99,10 +108,11 @@ async fn an_empty_joiner_whose_named_designee_is_restarting_joins_after_it_retur
         "the joiner never refuses start while its named designee restarts"
     );
 
-    // The survivors' elections are released and A returns. A survivor is
-    // designated, registers every member at its anchor and admits the
-    // joiner; A, whose registration of the joiner acknowledged past its
-    // anchor, could not (ADR-0410 Amendment 3 decision 6).
+    // The survivors' elections are released before A returns (the approved
+    // ordering above). A survivor is designated, registers every member at
+    // its anchor and admits the joiner; A, whose registration of the joiner
+    // acknowledged past its anchor, could not (ADR-0410 Amendment 3
+    // decision 6).
     std::fs::remove_file(&election).unwrap();
     let (designee, _) = await_designee(&voters, None, deadline);
     voters.start(1, &[]);

@@ -985,3 +985,104 @@ pub(super) fn hold_row_bytes(
             .map(|row| row.value().to_vec())
     })
 }
+
+/// ADR-0410 Amendment 4 decisions 1, 5 and 6: after a `Fork`, an empty
+/// learner whose join file names the designee but a lineage the designee
+/// does not continue is refused before any hold is written. The file names
+/// an incarnation that is neither the designee's own nor the one
+/// predecessor its inheritance fact names (one above its own, as a sibling
+/// `Fork` would mint): the designee answers `FOREIGN_LINEAGE` and the
+/// joiner refuses start as `JoinFileStale`. The file names another
+/// database: Amendment 4's proof text says `FOREIGN_LINEAGE`, but ADR-0410
+/// Amendment 5 item 9, the clarification accepted 2026-12-02, settles it:
+/// "An open for another database is refused `AUTHORIZATION_DENIED` by its
+/// database-scoped credential, and one for an unsupported catalog
+/// `UNSUPPORTED_CATALOG`, before any lineage is read, so no lineage is
+/// disclosed to a caller those checks refuse. Every one of these refusals
+/// writes nothing and leaves the member's store as it was." and proof 3's
+/// source-side streams for another database are "answered by their
+/// earlier refusals". So that case asserts the authorization refusal. Each
+/// time the designee writes no bootstrap hold for the learner, its
+/// registration bytes are unchanged, and the joiner publishes no store.
+// req: CPC-029
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bootstrap_naming_a_lineage_the_source_does_not_continue_is_refused() {
+    use super::failover::{LEARNER, LEARNER_HOLD};
+    let deadline = Instant::now() + 8 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare_with_learner(67).await;
+    voters.form(&[], deadline).await;
+    released_on(&voters, 1, 0x72, deadline).await;
+    // The learner's directory is lost before the `Fork`, its control store
+    // with it, so its registration at the designee's anchor has acknowledged
+    // nothing past it, and it starts again from its join file: its initial
+    // membership's only voter is the dead primary, so it applies nothing and
+    // its first bootstrap names the file's lineage.
+    voters.stop(LEARNER);
+    let learner = voters.fixture.database(name(LEARNER));
+    super::designee_view::lose_node(&voters, LEARNER);
+    voters.kill(1);
+    let (designee, _) = await_designee(&voters, None, deadline);
+    // Released: the designee registered every member at its anchor.
+    let fresh = released_on(&voters, designee, 0x73, deadline).await;
+    assert!(!fresh.replayed);
+    voters.stop(designee);
+    let before = hold_row_bytes(&voters, designee, LEARNER_HOLD);
+    assert!(before[0].is_some(), "the designee registered the learner");
+    assert!(
+        before[1].is_none(),
+        "no bootstrap hold before the joiner opens"
+    );
+    let current = {
+        use riffdb_storage_api::ReplicationPrimaryAdmissionReadPort as _;
+        open_primary(&voters.fixture.database(name(designee)))
+            .read_replication_primary_admission()
+            .unwrap()
+            .lineage()
+    };
+    // Another database: a well-formed UUIDv7 id the cluster never minted.
+    let foreign_database = format!(
+        "{designee}:{}:{}",
+        hex(&[
+            0x01, 0x93, 0x6f, 0x2a, 0x5b, 0x00, 0x7c, 0x00, 0x8a, 0x00, 0, 0, 0, 0, 0, 0x5a
+        ]),
+        current.history_incarnation()
+    );
+    let sibling = format!(
+        "{designee}:{}:{}",
+        hex(current.database_id().as_bytes()),
+        current.history_incarnation() + 1
+    );
+    for (case, first, failure) in [
+        (
+            "another database",
+            foreign_database,
+            "riffdbd-test-failure-v1\tkind=replication_authorization",
+        ),
+        (
+            "a sibling incarnation",
+            sibling,
+            "riffdbd-test-failure-v1\tkind=config reason=control_plane_join_file_stale",
+        ),
+    ] {
+        voters.start(designee, &[]);
+        expect_line(voters.node(designee), "riffdbd-ready-v1\t", deadline);
+        voters.start_logged(
+            LEARNER,
+            &[("RIFFDB_TEST_CONTROL_FIRST_BOOTSTRAP", first.as_str())],
+        );
+        let refused = expect_line(voters.node(LEARNER), "riffdbd-test-failure-v1\t", deadline);
+        assert_eq!(refused, failure, "{case}");
+        voters.stop(designee);
+        assert_eq!(
+            hold_row_bytes(&voters, designee, LEARNER_HOLD),
+            before,
+            "{case}: no bootstrap hold, and the registration unchanged"
+        );
+        assert!(
+            !std::fs::exists(&learner).unwrap(),
+            "{case}: the joiner published no store"
+        );
+    }
+    voters.stop(5 - designee);
+}
+
