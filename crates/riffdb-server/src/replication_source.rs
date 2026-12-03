@@ -900,12 +900,15 @@ impl ReplicationSourcePort for PublishedReplicationSource {
             );
             // A tail or follower open of another incarnation is answered
             // from the designee's own retained state (ADR-0410 Amendment 5
-            // decision 2).
-            let answerable = matches!(
-                request.phase,
-                riffdb_service::ReplicationPhase::Tail
-                    | riffdb_service::ReplicationPhase::Follower { .. }
-            );
+            // decision 2). Only a control plane designates a `Fork`
+            // designee: a primary promoted without one answers every other
+            // incarnation `FOREIGN_LINEAGE` (CPC-029, ADR-0410 decision 13).
+            let answerable = crate::control_plane_host::hosted()
+                && matches!(
+                    request.phase,
+                    riffdb_service::ReplicationPhase::Tail
+                        | riffdb_service::ReplicationPhase::Follower { .. }
+                );
             let anchor_pin = answerable.then(|| pin.clone());
             let opened = bounded_read(Arc::clone(&permit), move || {
                 let cursor = ChangelogFrameCursorV3::open(pin.as_ref(), handshake)?;
