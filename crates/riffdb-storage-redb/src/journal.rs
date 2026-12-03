@@ -888,6 +888,10 @@ pub(crate) struct JournalMutationBuffer {
     retention_prune_shape: retention_frame::RetentionPruneShape,
     selected_command_segment_bytes: usize,
     raw_command_segment_bytes: usize,
+    /// Encodes a transition frame outside its closed shape, so frozen
+    /// refusal vectors prove the decoder refuses it (unit tests only).
+    #[cfg(test)]
+    unchecked_transition_shape: bool,
 }
 
 impl Default for JournalMutationBuffer {
@@ -906,11 +910,31 @@ impl Default for JournalMutationBuffer {
             retention_prune_shape: retention_frame::RetentionPruneShape::default(),
             selected_command_segment_bytes: 0,
             raw_command_segment_bytes: 0,
+            #[cfg(test)]
+            unchecked_transition_shape: false,
         }
     }
 }
 
 impl JournalMutationBuffer {
+    /// Skips the transition frame shape check when encoding (unit tests
+    /// only): the decoder's own check is what a refusal vector proves.
+    #[cfg(test)]
+    pub(crate) fn skip_transition_shape_check(&mut self) {
+        self.unchecked_transition_shape = true;
+    }
+
+    #[cfg(test)]
+    const fn transition_shape_unchecked(&self) -> bool {
+        self.unchecked_transition_shape
+    }
+
+    #[cfg(not(test))]
+    #[allow(clippy::unused_self)]
+    const fn transition_shape_unchecked(&self) -> bool {
+        false
+    }
+
     pub(crate) const fn mutation_count(&self) -> u32 {
         self.mutation_count
     }
@@ -1153,9 +1177,10 @@ impl JournalMutationBuffer {
                     changelog.is_none()
                         || command_count != 0
                         || audit_count != 0
-                        || !self
-                            .transition_shape
-                            .valid(kind, database_id, transition_count)
+                        || (!self.transition_shape_unchecked()
+                            && !self
+                                .transition_shape
+                                .valid(kind, database_id, transition_count))
                 }
                 JournalFrameKind::ServiceAudit => {
                     transition_count != audit_count

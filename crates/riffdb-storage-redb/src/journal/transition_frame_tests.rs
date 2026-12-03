@@ -211,7 +211,20 @@ fn encode(
     transitions: u16,
     mutations: Vec<JournalMutation>,
 ) -> Result<Vec<u8>, JournalCodecError> {
+    encode_with(kind, transitions, mutations, false)
+}
+
+/// Encodes a transition frame, with `unchecked` outside its closed shape.
+fn encode_with(
+    kind: JournalFrameKind,
+    transitions: u16,
+    mutations: Vec<JournalMutation>,
+    unchecked: bool,
+) -> Result<Vec<u8>, JournalCodecError> {
     let mut buffer = JournalMutationBuffer::default();
+    if unchecked {
+        buffer.skip_transition_shape_check();
+    }
     buffer.extend(mutations)?;
     JournalFrame::encode_buffered_transition(
         kind,
@@ -256,6 +269,18 @@ fn frozen(name: &str, actual: &[u8], golden: &str) {
         return;
     }
     assert_eq!(hex(actual), golden.trim(), "{name} changed");
+}
+
+/// Like [`frozen`], for a fixture of `case hex` lines.
+fn frozen_lines(name: &str, actual: &str, golden: &str) {
+    if std::env::var_os(REGENERATE).is_some() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/compatibility")
+            .join(name);
+        std::fs::write(path, actual).unwrap();
+        return;
+    }
+    assert!(actual == golden, "{name} changed");
 }
 
 fn reseal(mut bytes: Vec<u8>, offset: usize, replacement: u8) -> Vec<u8> {
@@ -594,16 +619,44 @@ fn outbox_frames_take_exactly_the_two_amended_shapes() {
         ("count below the puts", 127, combined_mutations(64, 64)),
         ("count above the puts", 129, combined_mutations(64, 64)),
     ];
+
+    // The decoder refuses what the encoder would: each refused shape,
+    // encoded past the encoder's check, is frozen and refused on decode.
+    let mut vectors = String::new();
     for (case, transitions, mutations) in refused {
         assert_eq!(
-            encode(Outbox, transitions, mutations).unwrap_err(),
+            encode(Outbox, transitions, mutations.clone()).unwrap_err(),
             JournalCodecError::InvalidValue,
             "{case} was encoded"
         );
+        let bytes = encode_with(Outbox, transitions, mutations, true).unwrap();
+        vectors.push_str(&format!("{} {}\n", case.replace(' ', "-"), hex(&bytes)));
+    }
+    frozen_lines(
+        "journal-frame-v7-outbox-refusals.hex",
+        &vectors,
+        include_str!("../../../../fixtures/compatibility/journal-frame-v7-outbox-refusals.hex"),
+    );
+    let golden =
+        include_str!("../../../../fixtures/compatibility/journal-frame-v7-outbox-refusals.hex");
+    assert_eq!(golden.lines().count(), 11);
+    for line in golden.lines() {
+        let (case, hex_bytes) = line.split_once(' ').unwrap();
+        let bytes = (0..hex_bytes.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&hex_bytes[at..at + 2], 16).unwrap())
+            .collect::<Vec<_>>();
+        assert!(
+            matches!(
+                JournalFrame::decode(&bytes),
+                Err(JournalCodecError::InvalidValue)
+            ),
+            "the frozen {case} vector was not refused as invalid"
+        );
     }
 
-    // The decoder refuses what the encoder would: a frozen combined frame
-    // whose header count is altered no longer decodes.
+    // A frozen combined frame whose header count is altered no longer
+    // decodes.
     let bytes = encode(Outbox, 128, combined_mutations(64, 64)).unwrap();
     // The header's transition count is the big-endian u16 at bytes 60..62.
     assert_eq!(&bytes[60..62], &128_u16.to_be_bytes());
