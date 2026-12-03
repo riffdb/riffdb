@@ -533,6 +533,56 @@ form and builds it from the parts decision 6 already has.
    Amendment 8), whose deposed primary is now forked away by this command
    under local acknowledgement rather than by automatic failover.
 
+### Amendment 4: the hand-off and the accepted-loss permissions are states of the primary admission row (proposed)
+
+WP-984 found on 2026-12-03 that two accepted records need a row the store
+cannot yet hold. Amendment 2 item 1 writes `ControlHandoffV1` as "a source-only
+replication control row in its store". ADR-0410 Amendment 8 decision 10 writes
+"a source-only permission row keyed by node id". The authoritative-state
+catalog V3 classifies every row a transaction may write, by table and exact
+`meta` key. A new namespace changes the catalog V3 digest that every lineage
+names (ADR-0399), so every store, fixture and vector would change. The catalog
+already holds one source-only replication-control row: the primary admission
+row (tag 208, `meta` key `replication_primary_admission/v1`,
+`ReplicationPrimaryAdmissionV2`). It records whether the primary admits at
+its epoch: `Active`, or `Fenced` with its record. Both new facts are about
+that admission at that epoch, so they become states of that row.
+
+1. **The hand-off.** `ReplicationPrimaryAdmissionV2`'s `oneof state` gains
+   `ControlHandoffV1 handed_off = 3`: the database id, history incarnation
+   and catalog digest of `Active`, the designation epoch, and the
+   `ChangelogHistoryPointV3` at `S_handoff`. Amendment 2 item 1's write is
+   the transaction that replaces `Active` at P's epoch with `handed_off`,
+   under the report lock while P's vote maps to its epoch. While the row is
+   `handed_off` at P's epoch, P's coordinator admits no write and releases no
+   result, as for `Fenced`. The transaction that applies a later designation
+   of P writes `Active` at its epoch, and a promotion or attachment replaces
+   the row as it does today. Item 2's `handed_off` report field reads it.
+2. **The permissions.** `Active` gains `repeated AcceptedLossPermission
+   accepted_loss_permissions = 5`, the `StoredReplicationAdministrationV1`
+   message of ADR-0410 Amendment 8 decision 10: node id, predecessor
+   incarnation and primary epoch. Entries are unique by node id, in node-id
+   order, at most `MAX_CLUSTER_MEMBERS`, and each names the row's own epoch.
+   These entries are decision 10's "rows keyed by node id". The permission
+   transaction rewrites `Active` with the entry added, and the receipt
+   transaction rewrites it without, each beside its record. A later
+   designation writes a new `Active` at its own epoch with no entries, so
+   decision 10.2's epoch lapse needs no sweep. A node that left the
+   membership is not covered at its open; the next registration round
+   rewrites `Active` without its entry.
+3. **Encoding.** An absent field and an empty repeated field encode no bytes,
+   so every existing V2 row and vector stays byte-identical, and decoding
+   refuses an entry out of order, a duplicate, an entry at another epoch, or
+   more than the bound. New vectors for `handed_off` and for `Active` with one
+   permission are added with compatibility fixtures. No catalog, namespace,
+   table or key changes, and no other record changes.
+4. **Design tests.** Interface safety: no application, MCP, SDK or CLI
+   surface changes; no caller names a row, and only the arms of Amendment 2
+   and ADR-0410 Amendment 8 decision 10 write these states. Scale: one row
+   per store, one point, and at most `MAX_CLUSTER_MEMBERS` entries.
+5. **Package.** WP-984 implements this amendment with Amendment 2 and ADR-0410
+   Amendment 8 decision 10, whose proofs cover it.
+
 ## Options considered
 
 1. **Control-plane Raft through OpenRaft (chosen):** proven election, lease and
