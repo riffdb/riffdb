@@ -124,7 +124,9 @@ change the same way: it is a WAL record like any other row update.
    qualification epoch. A promoted follower resumes delivery from the replicated rows.
 8. **What remains direct.** Hardened-profile transitions, offline maintenance, and the
    remaining source drains: retention source reclamation and follower checkpoint requests,
-   under ADR-0271 decision 5 and ADR-0417. Under Standard there is no direct fallback: while
+   under ADR-0271 decision 5 and ADR-0417. *(Corrected by ADR-0417 Amendment 2: under
+   Standard, retention journals its step and drains nothing; the one remaining source drain
+   is a follower's attach acknowledgement.)* Under Standard there is no direct fallback: while
    the journal is not open (before readiness, or fenced) a transition is refused `Unavailable`
    and the worker retries after readiness.
 9. **Drain removal.** `begin_attributed_write` refuses the `OutboxTransition` and
@@ -132,7 +134,10 @@ change the same way: it is a WAL record like any other row update.
    bounded-background branch, its oversized-suffix yield and the outbox stage census's drain
    stages are deleted. ADR-0417 is amended: decision 2 loses the outbox and consumer
    on-demand trigger, so its remaining on-demand triggers are retention source reclamation
-   and follower checkpoint requests; decision 9's liveness bound no longer applies to these
+   and follower checkpoint requests *(corrected by ADR-0417 Amendment 2: under Standard,
+   checkpoints are scheduled, at fullness, or on demand when a follower's attach
+   acknowledgement finds the published suffix over its bound, 256 transitions or 1 MiB;
+   outbox, consumer and retention request none)*; decision 9's liveness bound no longer applies to these
    transitions; `sustained_outbox_delivery_never_rotates_the_journal` and its consumer
    variant, whose drains no longer exist, are deleted, with
    `journal_rotates_only_when_the_extent_is_full` still covering in-place follower and

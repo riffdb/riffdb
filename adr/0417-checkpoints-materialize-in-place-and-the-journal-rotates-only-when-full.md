@@ -17,11 +17,11 @@ packages: [WP-1010]
 obligations:
   - id: OBL-0417-2
     package: WP-1010
-    summary: A kill before the redb commit, between it and the header sync, during the header write, on a torn header and after it, for a scheduled and an on-demand in-place checkpoint, recovers every acknowledged command on each of two reopens with unchanged receipts, creates no commit, event or outcome, delivers pending outbox events, and does not rotate
+    summary: A kill before the redb commit, between it and the header sync, during the header write, on a torn header and after it, for a scheduled in-place checkpoint and an on-demand one started by a follower attaching while the published suffix exceeds its bound (Amendment 2), recovers every acknowledged command on each of two reopens with unchanged receipts, creates no commit, event or outcome, delivers pending outbox events, and does not rotate
     proof: in_place_checkpoint_crash_recovers_every_acknowledged_command
   - id: OBL-0417-3
     package: WP-1010
-    summary: With writes past the scheduled transition trigger (lowered by a test-fixtures hook so it falls inside a compact extent; the 128 MiB byte and overlay triggers cannot, and start the same in-place cut) every checkpoint start is a scheduled or on-demand in-place cut or a fullness rotation, and the extent rotates only at the threshold; a frame that would cross capacity lands whole in the new extent; follower and retention checkpoint requests are served in place
+    summary: With writes past the scheduled transition trigger (lowered by a test-fixtures hook so it falls inside a compact extent; the 128 MiB byte and overlay triggers cannot, and start the same in-place cut) and a follower attaching while the published suffix exceeds its bound (Amendment 2), every checkpoint start is a scheduled or on-demand in-place cut or a fullness rotation, at least one on demand, and the extent rotates only at the threshold; a frame that would cross capacity lands whole in the new extent; the attach's checkpoint request is served in place
     proof: journal_rotates_only_when_the_extent_is_full
   - id: OBL-0417-4
     package: WP-1010
@@ -94,9 +94,11 @@ complementary record drafted separately.
    and the on-demand ones (an outbox or consumer admission that finds an
    oversized suffix; a source checkpoint request from retention source
    reclamation or a follower) only start an in-place checkpoint. *(Amended by
-   ADR-0418, effective with WP-1012: outbox and consumer transitions are
-   journaled and no longer drain, so the on-demand triggers are retention
-   source reclamation and follower checkpoint requests only.)* The 65,536
+   ADR-0418, effective with WP-1012, as corrected by Amendment 2: under
+   Standard, checkpoints are scheduled, at fullness, or on demand when a
+   follower's attach acknowledgement finds the published suffix over its
+   bound (256 transitions or 1 MiB). Outbox, consumer and retention request
+   none.)* The 65,536
    transition and 256 MiB suffix admission ceilings are unchanged.
 3. **Fullness.** The rotation threshold is the data capacity less one maximum
    padded frame: about 304 MiB Standard, and about 4 MiB for Compact's 8 MiB
@@ -160,9 +162,9 @@ complementary record drafted separately.
    most 256 transitions during one checkpoint `C`: about 4,500 to 8,000 per
    second at the prototype's 30 to 55 ms. The complementary journaling
    record removes this bound for outbox and consumer transitions. *(Amended
-   by ADR-0418, effective with WP-1012: this bound no longer applies to outbox
-   and consumer transitions; it remains for retention source reclamation and
-   follower checkpoint requests.)*
+   by ADR-0418, effective with WP-1012, as corrected by Amendment 2: this
+   bound no longer applies to outbox and consumer transitions; under Standard
+   it remains only for a follower's attach acknowledgement.)*
 10. **Retention, backup and followers.** Logical pruning already works inside
     an extent (ADR-0263 Amendment 4) and its step boundaries still recover
     (STO-032). Physical reclamation retires whole sealed extents, so a sealed
@@ -254,36 +256,70 @@ asserts the typed refusal, the unrenamed sealing name and unchanged bytes.
 through a real daemon with many small commands and then a large one, rotates
 it, and reads, backs up, restores and retires the sealed extent.
 
-### Amendment 2: OBL-0417-1 is withdrawn with the drain it proved (proposed)
+### Amendment 2: OBL-0417-1 is withdrawn, and a follower attach is the one on-demand trigger (proposed)
 
 ADR-0418 decision 9 (accepted 2026-12-02) deletes
 `sustained_outbox_delivery_never_rotates_the_journal` and its storage-level
-consumer variant `sustained_consumer_delivery_never_rotates_the_journal`,
-because WP-1012 journals outbox and event-consumer transitions under Standard
-and removes the drain and the on-demand trigger they exercised. ADR-0418's
-acceptance marked decision 2, decision 9 and the Checks of this record, but
-its front matter still owed OBL-0417-1 with that proof, so
-`./scripts/check-adr-obligations` fails once WP-1012 deletes the test.
+consumer variant, whose drains WP-1012 removes, but this record's front
+matter still owed OBL-0417-1 with that proof. ADR-0418's acceptance also
+marked decision 2 and decision 9 as leaving retention source reclamation and
+follower checkpoint requests as on-demand triggers. Under Standard that is
+false for retention, and true for a follower only at attach.
+
+Evidence, at WP-1012's head:
+
+- Retention never requests. `reclaim_history_online_step`
+  (`store_changelog_source_control.rs`) returns
+  `reclaim_history_journaled_online_step` under Standard, which takes the
+  source lease and journals its step; it never calls
+  `prepare_online_source_root`, the only caller of
+  `note_source_publication_request`, which sets the flag
+  `store_journal_runtime.rs` reads to choose `InPlaceTrigger::OnDemand`. Its
+  two drained-root admissions follow that return and run only under
+  Hardened, which has no journal.
+- A streaming follower never requests. On-stream acknowledgements are
+  hold-advance offers (`replication_source.rs`, `request_hold_advance`) that
+  ride on materializing transactions. A real-daemon probe, a Compact primary
+  with one follower attached at start, then eight rounds of 320 ordered
+  writes, 2,560 commands, ended with `in_place_on_demand=0`,
+  `in_place_scheduled=0`, `rotations_fullness=1`, and every
+  retention-source admission and turn counter 0.
+- An attach can request. A registration the stream attaches goes through
+  `acknowledge_or_validate`, the coordinator's `acknowledge_follower`,
+  `advance_prepared_follower_acknowledgement`
+  (`changelog_follower_acknowledgement.rs`) and
+  `Barrier::try_from_continuation_observed`, which calls
+  `prepare_online_source_root`. A published suffix over 256 transitions or
+  1 MiB yields and requests the checkpoint that this record makes in place.
 
 1. **Withdrawn.** OBL-0417-1 is withdrawn and its identifier is never
    reused. Its subject, an outbox or consumer admission that finds an
-   oversized suffix and checkpoints it in place on demand, no longer exists:
-   under Standard those transitions are journal frames and drain nothing
-   (ADR-0418 decisions 1 and 9), and under Hardened there is no journal.
-2. **The remaining on-demand triggers keep their proofs.** Retention source
-   reclamation and follower checkpoint requests, the only on-demand triggers
-   left (decision 2 as amended), are covered by OBL-0417-3
-   (`journal_rotates_only_when_the_extent_is_full`), whose on-demand cuts now
-   come from the retention lane it already runs, and by OBL-0417-2
-   (`in_place_checkpoint_crash_recovers_every_acknowledged_command`), whose
-   on-demand case is now started by the retention lane instead of an outbox
-   admission. Their summaries and proofs are unchanged.
-3. **What replaces it.** ADR-0418's
+   oversized suffix, no longer exists: under Standard those transitions are
+   journal frames (ADR-0418 decisions 1 and 9), and under Hardened there is
+   no journal.
+2. **Triggers.** Under Standard, checkpoints are scheduled, at fullness, or
+   on demand when a follower's attach acknowledgement finds the published
+   suffix over its bound (256 transitions or 1 MiB). Outbox, consumer and
+   retention request none. Decisions 2 and 9's marked notes, this record's
+   Checks, and ADR-0418 decisions 8 and 9 are corrected in place and marked.
+   The on-demand machinery stays: only the outbox and consumer request
+   paths go, as ADR-0418 decision 9 already says.
+3. **OBL-0417-2.** Its on-demand case is the first on-demand in-place
+   checkpoint started by a follower attaching while the published suffix
+   exceeds its bound, killed at each point. The proof is unchanged.
+4. **OBL-0417-3.** Its on-demand cuts come from a follower attaching under
+   load; at least one is required, and every checkpoint start is still a
+   scheduled or on-demand in-place cut or a fullness rotation. The proof is
+   unchanged.
+5. **OBL-0417-4.** Narrowed in its test, not its summary: the test runs no
+   follower, so its check that an on-demand cut happened, which only an
+   outbox admission drove, is removed. Its rotation checks stand.
+6. **What replaces OBL-0417-1.** ADR-0418's
    `sustained_delivery_beside_ordered_writes_never_drains` proves outbox
    delivery and consumer acknowledgement beside ordered writes with no drain,
    checkpoint wait, direct commit, on-demand checkpoint or rotation before
    fullness. It is declared as ADR-0418's obligation at WP-1012 closure.
-4. **Nothing else changes.** Every other decision, obligation, review trigger
+7. **Nothing else changes.** Every other decision, obligation, review trigger
    and amendment of this record stands as written.
 
 ## Options considered
@@ -339,7 +375,7 @@ WP-1010 writes each test first, runs it RED on its paused head (a668647b5), and 
   rotates, is prepared or is sealed before fullness; a consumer variant too.
   *(Amended by ADR-0418: deleted with WP-1012, whose drains no longer exist;
   `journal_rotates_only_when_the_extent_is_full` still covers in-place
-  follower and retention requests.)*
+  follower attach requests, as corrected by Amendment 2.)*
 - `in_place_checkpoint_crash_recovers_every_acknowledged_command`
   (`tests/storage_recovery/in_place_checkpoint_crash.rs`): kills before the
   redb commit, between it and the header sync, during the header write and
