@@ -1549,9 +1549,11 @@ fn captured_immediate_owner_keeps_one_transaction_and_no_raw_mutation_escape() {
     // drain is gone. A direct write drains the whole published suffix with
     // the located scan, and Standard refuses a transition attribution before
     // it can take the writer gate.
-    assert!(direct.replace(",)", ")").contains(
-        "apply_published_journal_suffix_with_limits(&transaction,runtime,false)"
-    ));
+    assert!(
+        direct
+            .replace(",)", ")")
+            .contains("apply_published_journal_suffix_with_limits(&transaction,runtime,false)")
+    );
     assert!(!direct.contains("bounded_background"));
     let refusal = direct
         .find(

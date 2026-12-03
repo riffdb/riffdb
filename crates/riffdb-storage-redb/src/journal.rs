@@ -3684,6 +3684,9 @@ fn journal_worker(
     let file_bytes = extent_file_bytes(state.header.data_bytes);
     let mut next_position = state.next_position;
     let mut deferred = None;
+    // The last group, when it carried only transition frames: when its
+    // encoding started and its sync ended, for the outbox frame census.
+    let mut transition_only_sync: Option<(Instant, Instant)> = None;
     loop {
         let first = match deferred.take() {
             Some(value) => value,
@@ -3775,6 +3778,28 @@ fn journal_worker(
         let sync_elapsed = sync_started.elapsed();
         if write.is_ok() {
             durable_flushes.fetch_add(1, Ordering::Relaxed);
+            let synced = Instant::now();
+            let commands = batch
+                .iter()
+                .map(|submission| usize::from(submission.frame.command_count()))
+                .sum::<usize>();
+            let transition_only = batch
+                .iter()
+                .all(|submission| submission.frame.kind().is_transition());
+            let census = &crate::outbox_frame_census::FRAMES;
+            census.lane_sync(commands > 0, transition_only, commands);
+            if let Some((started, ended)) = transition_only_sync {
+                for submission in batch
+                    .iter()
+                    .filter(|submission| submission.frame.command_count() > 0)
+                    .filter(|submission| submission.submitted_at < ended)
+                {
+                    census.behind_transition_sync(
+                        ended.saturating_duration_since(submission.submitted_at.max(started)),
+                    );
+                }
+            }
+            transition_only_sync = transition_only.then_some((encode_started, synced));
             record_command_flush_census(
                 &batch,
                 encode_started,

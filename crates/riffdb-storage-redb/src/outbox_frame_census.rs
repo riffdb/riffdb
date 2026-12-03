@@ -6,7 +6,7 @@ use std::time::Instant;
 
 /// The number of outbox transition frame census fields.
 #[doc(hidden)]
-pub const OUTBOX_FRAME_CENSUS_FIELDS_V1: usize = 12;
+pub const OUTBOX_FRAME_CENSUS_FIELDS_V1: usize = 18;
 
 /// Closed field labels, in snapshot order: claim frames and the transitions
 /// they carry, success frames and theirs, every other outbox frame (renew,
@@ -16,7 +16,12 @@ pub const OUTBOX_FRAME_CENSUS_FIELDS_V1: usize = 12;
 /// registration that end the lease, and the off-lease wait for durability
 /// and publication, and of the staging time, the part spent observing each
 /// event, intent and status through the sequenced view, and the full command
-/// segment decodes those observations made under the lease.
+/// segment decodes those observations made under the lease. Then the
+/// journal lane's group syncs: all of them, those whose group carried a
+/// command, those whose group carried only transition frames, the commands
+/// those syncs carried, and the commands that arrived while a
+/// transition-only sync was in flight with the microseconds they waited for
+/// it to finish.
 #[doc(hidden)]
 pub const OUTBOX_FRAME_CENSUS_LABELS_V1: [&str; OUTBOX_FRAME_CENSUS_FIELDS_V1] = [
     "claim_frames",
@@ -31,6 +36,12 @@ pub const OUTBOX_FRAME_CENSUS_LABELS_V1: [&str; OUTBOX_FRAME_CENSUS_FIELDS_V1] =
     "wait_us",
     "observe_us",
     "observe_decodes",
+    "lane_syncs",
+    "command_syncs",
+    "transition_only_syncs",
+    "synced_commands",
+    "commands_behind_transition_sync",
+    "behind_transition_sync_us",
 ];
 
 pub(crate) static FRAMES: Census = Census::new();
@@ -86,6 +97,26 @@ impl Census {
         self.add(11, u64::try_from(decodes).unwrap_or(u64::MAX));
     }
 
+    /// Counts one journal lane group sync: whether its group carried a
+    /// command frame or only transition frames, and its commands.
+    pub(crate) fn lane_sync(&self, command_bearing: bool, transition_only: bool, commands: usize) {
+        self.add(12, 1);
+        if command_bearing {
+            self.add(13, 1);
+        }
+        if transition_only {
+            self.add(14, 1);
+        }
+        self.add(15, u64::try_from(commands).unwrap_or(u64::MAX));
+    }
+
+    /// Counts one command that arrived while a transition-only sync was in
+    /// flight and waited `waited` for it to finish.
+    pub(crate) fn behind_transition_sync(&self, waited: std::time::Duration) {
+        self.add(16, 1);
+        self.add(17, u64::try_from(waited.as_micros()).unwrap_or(u64::MAX));
+    }
+
     /// Adds the time from `from` to `to` to `phase`.
     pub(crate) fn span(&self, phase: Phase, from: Instant, to: Instant) {
         self.add(
@@ -110,7 +141,11 @@ mod tests {
         census.span(Phase::Stage, now, now);
         let values = census.snapshot();
         assert_eq!(&values[..6], &[1, 3, 1, 16, 1, 1]);
-        assert_eq!(&values[7..], &[0, 0, 0, 0, 0]);
+        assert_eq!(&values[7..12], &[0, 0, 0, 0, 0]);
+        census.lane_sync(true, false, 2);
+        census.lane_sync(false, true, 0);
+        census.behind_transition_sync(std::time::Duration::from_micros(7));
+        assert_eq!(&census.snapshot()[12..], &[2, 1, 1, 2, 1, 7]);
         assert_eq!(
             OUTBOX_FRAME_CENSUS_LABELS_V1.len(),
             OUTBOX_FRAME_CENSUS_FIELDS_V1
