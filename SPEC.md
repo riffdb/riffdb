@@ -1677,7 +1677,14 @@ amend Stage B so the asynchronous tier precedes and does not require consensus.
   at the next designation, or when the node leaves the membership; the node's
   next follower open past its fork point MUST consume it by `CPC-019`'s receipt
   marked accepted loss, in one transaction, before the node rebuilds whole from
-  the designee.
+  the designee. A primary whose applied latest designation names another node
+  MUST admit no write and release no result, MUST write nothing to its store
+  until the designee answers a follower open of its own lineage and tail under
+  its membership hold, and MUST then re-attach as any member: at a `Fork`
+  anchor's predecessor tail by converting its store in one durable transaction
+  into a follower attached at the anchor with its instance identity kept, and
+  otherwise by a rebuild under `CPC-029` or a truncation under `CPC-019`,
+  replacing its primary store only after the sibling validates.
 - `CPC-012`: A new primary MUST register every member and learner at its own
   lineage, with the hold at its anchor, through the audited registration
   operation before admitting writes, and the registration of a current member
