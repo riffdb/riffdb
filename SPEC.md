@@ -1332,7 +1332,9 @@ assign no application commit sequence or mutate application entity state.
 
 `CON-005` Pull and wait operations MUST enforce the ADR-0080 item, byte, wait,
 lease, in-flight, retry, and delay ceilings. No API or worker may retain an
-unbounded delivery queue or unbounded sparse acknowledgement set.
+unbounded delivery queue or unbounded sparse acknowledgement set. An
+acknowledgement MUST carry 1 to 64 leases of one consumer and answer each
+(ADR-0421).
 
 `CON-006` Startup and restore MUST validate checkpoint/lease/dead-letter
 reciprocity, release expired leases, and apply history-incarnation fences.
@@ -6396,6 +6398,9 @@ or `ControlPlane { administration_sequence }`. Commit/provenance IDs may also be
 independent read targets; the linked result is not a target oneof. The record contains no
 credential, digest, idempotency key, business key, cursor, source text, input,
 output, free-form reason/error, network address, or transport object.
+
+An event-stream acknowledgement's `Started` and terminal rows commit in its
+consumer transition's journal frame under terminal admission (ADR-0421).
 
 `SEC-005` Every ordinary authenticated request entering the live-source shared
 service composition that owns command, control-plane and audit writers MUST

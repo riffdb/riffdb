@@ -1,11 +1,11 @@
 ---
 adr: "0421"
 title: Event Consumers Acknowledge A Batch In One Frame
-status: proposed
+status: accepted
 tier: guarantee
 date: 2026-12-03
-accepted: null
-acceptance: null
+accepted: "2026-12-03"
+acceptance: 'maintainer, in session, 2026-12-03: exact text accepted as it stands at 9a189fb3a'
 requires: [ADR-0080, ADR-0418, ADR-0061, ADR-0058, ADR-0007, ADR-0416]
 amends:
   - ADR-0080, whose AcknowledgeEventStream names one event and lease; it now carries 1 to 64 leases of one consumer and answers each (decisions 1 to 4).
@@ -14,43 +14,17 @@ amends:
 supersedes: []
 requirements: [CON-002, CON-003, CON-004, CON-005, CON-007, CON-008]
 packages: [WP-1017, WP-1018]
-obligations:
-  - id: OBL-0421-1
-    package: WP-1017
-    proof: a_pulled_batch_is_acknowledged_in_one_request_with_one_answer_per_lease
-    says: A real daemon acknowledges a 64-event pull in one request; answers come back one per lease in request order, the checkpoint advances through the batch, and an out-of-order batch leaves exactly the expected sparse resolutions.
-  - id: OBL-0421-2
-    package: WP-1017
-    proof: every_batched_acknowledgement_answer_is_decided_per_lease
-    says: A batch mixing forged, unleased, expired, already-resolved and live leases answers each as decision 3 says and applies only the live ones; an entry past the window, naming no stream event, or a denied principal refuses the whole request with nothing written.
-  - id: OBL-0421-3
-    package: WP-1017
-    proof: a_batch_retried_after_an_unknown_outcome_resolves_each_lease_once
-    says: Resubmitting an applied batch under a fresh request id answers AlreadyResolved for every entry it applied and changes nothing; a reused request id is refused.
-  - id: OBL-0421-4
-    package: WP-1017
-    proof: acknowledgement_batch_bounds_are_refused_on_grpc_mcp_and_cli
-    says: An empty batch, 65 entries, a duplicate and a descending pair are refused as validation over gRPC, the MCP tool (its generated schema carries minItems 1 and maxItems 64) and the CLI, with nothing written.
-  - id: OBL-0421-5
-    package: WP-1017
-    proof: client_acknowledges_a_pulled_batch_in_one_call
-    says: The Rust SDK acknowledges a whole pull in one call and returns the typed per-lease answers; the single-delivery helper sends a batch of one.
-  - id: OBL-0421-6
-    package: WP-1018
-    proof: a_batch_acknowledgement_commits_its_audit_pair_in_its_transition_frame
-    says: Under production durability an acknowledgement writes one journal frame holding Started, the consumer transition and Succeeded, and no separate audit frame; a request that changes nothing writes one fused audit pair; the census counts one group sync per acknowledgement.
-  - id: OBL-0421-7
-    package: WP-1018
-    proof: batched_acknowledgement_crash_at_each_step_is_whole_or_absent
-    says: Kills before and after the frame's group sync, during and after its checkpoint leave, on each of two reopens, either the audit pair and the transition together or none of them, with one receipt and no commit, event or outcome.
-  - id: OBL-0421-8
-    package: WP-1018
-    proof: follower_applies_fused_acknowledgement_frames_as_ordinary_history
-    says: After catch-up a follower's consumer, delivery and audit rows and receipt chain equal the primary's, and the ADR-0416 counter records no epoch move from fused frames.
-  - id: OBL-0421-9
-    package: WP-1018
-    proof: a_consumer_acknowledging_each_pull_keeps_up_with_a_partition_under_32_writers
-    says: In release and debug, a serial consumer pulling up to 64 and acknowledging each pull in one request sustains at least twice its partition's event rate under 32 unpaced writers for 60 s, and its checkpoint reaches the head within 5 s of the load stopping.
+obligations: []
+# Each obligation below is declared by its owning package when its proof lands, as ADR-0419 does; the accepted text is unchanged.
+# OBL-0421-1 (owner WP-1017, proof a_pulled_batch_is_acknowledged_in_one_request_with_one_answer_per_lease): A real daemon acknowledges a 64-event pull in one request; answers come back one per lease in request order, the checkpoint advances through the batch, and an out-of-order batch leaves exactly the expected sparse resolutions.
+# OBL-0421-2 (owner WP-1017, proof every_batched_acknowledgement_answer_is_decided_per_lease): A batch mixing forged, unleased, expired, already-resolved and live leases answers each as decision 3 says and applies only the live ones; an entry past the window, naming no stream event, or a denied principal refuses the whole request with nothing written.
+# OBL-0421-3 (owner WP-1017, proof a_batch_retried_after_an_unknown_outcome_resolves_each_lease_once): Resubmitting an applied batch under a fresh request id answers AlreadyResolved for every entry it applied and changes nothing; a reused request id is refused.
+# OBL-0421-4 (owner WP-1017, proof acknowledgement_batch_bounds_are_refused_on_grpc_mcp_and_cli): An empty batch, 65 entries, a duplicate and a descending pair are refused as validation over gRPC, the MCP tool (its generated schema carries minItems 1 and maxItems 64) and the CLI, with nothing written.
+# OBL-0421-5 (owner WP-1017, proof client_acknowledges_a_pulled_batch_in_one_call): The Rust SDK acknowledges a whole pull in one call and returns the typed per-lease answers; the single-delivery helper sends a batch of one.
+# OBL-0421-6 (owner WP-1018, proof a_batch_acknowledgement_commits_its_audit_pair_in_its_transition_frame): Under production durability an acknowledgement writes one journal frame holding Started, the consumer transition and Succeeded, and no separate audit frame; a request that changes nothing writes one fused audit pair; the census counts one group sync per acknowledgement.
+# OBL-0421-7 (owner WP-1018, proof batched_acknowledgement_crash_at_each_step_is_whole_or_absent): Kills before and after the frame's group sync, during and after its checkpoint leave, on each of two reopens, either the audit pair and the transition together or none of them, with one receipt and no commit, event or outcome.
+# OBL-0421-8 (owner WP-1018, proof follower_applies_fused_acknowledgement_frames_as_ordinary_history): After catch-up a follower's consumer, delivery and audit rows and receipt chain equal the primary's, and the ADR-0416 counter records no epoch move from fused frames.
+# OBL-0421-9 (owner WP-1018, proof a_consumer_acknowledging_each_pull_keeps_up_with_a_partition_under_32_writers): In release and debug, a serial consumer pulling up to 64 and acknowledging each pull in one request sustains at least twice its partition's event rate under 32 unpaced writers for 60 s, and its checkpoint reaches the head within 5 s of the load stopping.
 review_triggers:
   - An acknowledgement request accepts more than 64 entries, entries of more than one consumer, or an entry without its own lease token, or any cumulative form that resolves an event whose lease the request does not carry.
   - One acknowledgement request produces more than one consumer transition frame, or its audit rows and transition commit in separate frames under the Standard profile.

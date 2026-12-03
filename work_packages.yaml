@@ -44535,3 +44535,77 @@ work_packages:
     interface_safety: The only public addition is a typed refusal with a remedy that replaces an untyped one; no caller can suppress it or opt out of capacity refusal.
     scale: Log reasons are closed and rate-limited per reason and database.
   human_review_triggers: *id001
+
+- id: WP-1017
+  name: Event consumers acknowledge a batch of leases in one request on every surface
+  tier: guarantee
+  depends_on: [WP-1012]
+  objective: After exact acceptance of ADR-0421, replace single-lease AcknowledgeEventStream with
+    1 to 64 strictly ascending leases of one consumer answered per entry (decisions 1 to 5 and
+    8), one prefix read and one net consumer transition per request, across gRPC, MCP, CLI and
+    every SDK, with the handbook updated.
+  requirements: [CON-002, CON-003, CON-004, CON-005, CON-007, CON-008]
+  required_adrs: [ADR-0421, ADR-0080, ADR-0418, ADR-0061, ADR-0058, ADR-0007, ADR-0416]
+  allowed_paths:
+  - SPEC.md
+  - work_packages.yaml
+  - adr/0421-event-consumers-acknowledge-a-batch-in-one-frame.md
+  - proto/**
+  - fixtures/**
+  - templates/**
+  - examples/**
+  - crates/**
+  - clients/**
+  - tests/**
+  - docs/**
+  deliverables:
+  - "Decisions 1 and 2: the repeated EventLeaseEvidence request (fields 3 and 4 reserved), 1 to 64 ascending leases of one consumer; single acknowledgement is a batch of one."
+  - "Decisions 3 and 4: one prefix read and one net consumer transition; per-entry answers in request order, AlreadyResolved = 7."
+  - "Decision 5: idempotent resubmission after OutcomeUnknown."
+  - "Decision 8: gRPC, MCP riffdb_event_ack, CLI riffdb event ack --lease, and every SDK; handbook pages."
+  - "Proofs OBL-0421-1 to 5, each RED on main first."
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1017
+  - ./scripts/ci-all
+  exit_gate: A pulled batch is acknowledged in one request with one answer per lease on every
+    surface, retries resolve each lease once, and ci-all passes.
+  standing_design_tests:
+    interface_safety: No surface acknowledges another client's lease, more than 64 leases, or leases of two consumers; nothing acknowledges cumulatively.
+    scale: One request carries at most 64 leases, one prefix read and one transition.
+  human_review_triggers: *id001
+
+- id: WP-1018
+  name: An acknowledgement commits its audit pair in its consumer transition frame and keeps up
+  tier: guarantee
+  depends_on: [WP-1017, WP-1012]
+  objective: After exact acceptance of ADR-0421, commit an acknowledgement's Started and Succeeded
+    audit rows in its consumer transition's journal frame under terminal admission (decisions 6
+    and 7), with crash and follower proofs, and pass the keep-up gate (OBL-0421-9) in release
+    and debug.
+  requirements: [CON-002, CON-003, CON-004, CON-005, CON-007, CON-008]
+  required_adrs: [ADR-0421, ADR-0080, ADR-0418, ADR-0061, ADR-0058, ADR-0007, ADR-0416]
+  allowed_paths:
+  - SPEC.md
+  - work_packages.yaml
+  - adr/0421-event-consumers-acknowledge-a-batch-in-one-frame.md
+  - crates/**
+  - fixtures/**
+  - release/durable-format-manifest-v1.json
+  - release/distribution/manifest-v1.json
+  - release/version-topology-v1.json
+  - tests/**
+  - docs/**
+  deliverables:
+  - "Decision 6: the fused frame shape and validator, the audit pair assigned two administration sequences, no application sequence."
+  - "Decision 7: one receipt, the qualification epoch kept, the format identity per decision 7."
+  - "Proofs OBL-0421-6 to 9, each RED on main first."
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1018
+  - ./scripts/ci-all
+  exit_gate: An acknowledgement is one durable frame with its audit pair, a crash leaves it
+    whole or absent, a follower applies it, and a serial consumer acknowledging each pull keeps
+    up at twice its partition's rate under 32 unpaced writers in release and debug.
+  standing_design_tests:
+    interface_safety: No caller can split an acknowledgement from its audit or skip the audit.
+    scale: One frame and one group sync per acknowledgement request.
+  human_review_triggers: *id001

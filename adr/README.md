@@ -453,7 +453,7 @@ record with no front matter.
 | [0418](0418-outbox-and-event-consumer-transitions-commit-through-the-journal.md) | Outbox And Event Consumer Transitions Commit Through The Journal | Accepted | guarantee |
 | [0419](0419-storage-engine-moves-to-redb-5-0.md) | Storage Engine Moves To redb 5.0 | Accepted | guarantee |
 | [0420](0420-command-locators-live-in-redb.md) | Command Locators Live In redb | Accepted | guarantee |
-| [0421](0421-event-consumers-acknowledge-a-batch-in-one-frame.md) | Event Consumers Acknowledge A Batch In One Frame | Proposed | guarantee |
+| [0421](0421-event-consumers-acknowledge-a-batch-in-one-frame.md) | Event Consumers Acknowledge A Batch In One Frame | Accepted | guarantee |
 <!-- adr-index:end -->
 
 The human architecture review on 2026-07-12 approved the direction represented
