@@ -58,7 +58,7 @@ impl RedbOfflineCompaction {
         database_path: impl AsRef<Path>,
         database_id: DatabaseId,
     ) -> Result<(), StorageError> {
-        let mut store = RedbStore::open(database_path.as_ref())?;
+        let mut store = RedbStore::open_offline_in_recorded_profile(database_path.as_ref())?;
         let _ = store.initialize_database(database_id)?;
         Ok(())
     }
@@ -101,7 +101,7 @@ impl RedbOfflineCompaction {
     }
 
     fn verify_authoritative_state(&self) -> Result<(DatabaseId, u64, u64), StorageError> {
-        let store = RedbStore::open(&self.database_path)?;
+        let store = RedbStore::open_offline_in_recorded_profile(&self.database_path)?;
         let preparation = store.prepare_offline_retention()?;
         let transaction = preparation
             .database()

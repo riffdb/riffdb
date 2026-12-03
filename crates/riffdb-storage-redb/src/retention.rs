@@ -122,21 +122,20 @@ impl RedbOfflineRetention {
         }
     }
 
-    /// Reads retention status without changing logical state.
+    /// Reads retention status and writes nothing: no engine, sidecar,
+    /// journal, marker or sibling byte changes.
     ///
-    /// Status reads the same authority a prune does: opening the ordinary
-    /// store recovers the checkpoint-plus-suffix journal into the engine
-    /// before any fencing input is read. Outbox and event-consumer
-    /// transitions are journal frames (`ADR-0418` decision 1), so the engine
-    /// alone can omit a delivered status or an acknowledged consumer
-    /// checkpoint that the journal already holds durably.
+    /// Status reads the same authority a prune does, the redb checkpoint plus
+    /// its journal suffix: outbox and event-consumer transitions are journal
+    /// frames (`ADR-0418` decision 1), so the engine alone can omit a
+    /// delivered status or an acknowledged consumer checkpoint that the
+    /// journal already holds durably. The engine and the derived sidecar open
+    /// over copy-on-write views of their files, and the checkpointing and
+    /// active extents replay into the engine's view without materializing,
+    /// sealing, renaming or normalizing anything on disk.
     pub fn status(&self) -> Result<RetentionStatusV1, StorageError> {
-        let store = RedbStore::open(&self.database_path)?;
-        let preparation = store.prepare_offline_retention()?;
-        let transaction = preparation
-            .database()
-            .begin_read()
-            .map_err(transaction_error)?;
+        let (engine, _history) = self.recovered_view()?;
+        let transaction = engine.begin_read().map_err(transaction_error)?;
         let _history = crate::history_stub::HistoryResolver::register_beside(
             &self.database_path,
             &transaction,
@@ -144,7 +143,7 @@ impl RedbOfflineRetention {
         let watermark = load_watermark(&transaction)?;
         let holds = load_holds(&transaction)?;
         let incarnation = load_history_incarnation(&transaction)?;
-        let derived = open_derived_sidecar(&self.database_path)?;
+        let derived = view_derived_sidecar(&self.database_path)?;
         let derived_read = derived
             .as_ref()
             .map(|database| database.begin_read().map_err(transaction_error))
@@ -171,6 +170,66 @@ impl RedbOfflineRetention {
         })
     }
 
+    /// The store's recovered checkpoint-plus-suffix state in an engine opened
+    /// over a copy-on-write view of its file, which nothing writes. It
+    /// refuses another release's store before reading it, and holds a shared
+    /// read-only open of a cleanly closed engine while it reads, so a running
+    /// daemon's exclusive open refuses it.
+    fn recovered_view(
+        &self,
+    ) -> Result<(Database, std::sync::Arc<crate::history_stub::HistoryResolver>), StorageError> {
+        let media = crate::media::RealJournalMedia;
+        match crate::format_preflight::preflight_durable_format_path_with_media(
+            &media,
+            &self.database_path,
+        )
+        .map_err(crate::store::format_preflight_storage_error)?
+        {
+            crate::format_preflight::RedbDurableFormatPreflight::OpenCurrent => {}
+            _ => return Err(storage_error(StorageErrorKind::Unavailable)),
+        }
+        let _offline = match redb::ReadOnlyDatabase::open(&self.database_path) {
+            Ok(database) => Some(database),
+            // An engine that was not closed cleanly has no live writer; its
+            // view repairs it in memory.
+            Err(redb::DatabaseError::RepairAborted) => None,
+            Err(error) => return Err(database_error(error)),
+        };
+        let engine = crate::store_identity_probe::open_engine_view(
+            &self.database_path,
+            STATUS_VIEW_CACHE_BYTES,
+            STATUS_VIEW_LIMIT_BYTES,
+        )?;
+        let database_id = {
+            let read = engine.begin_read().map_err(transaction_error)?;
+            crate::store::read_identity_from_read_transaction(&read)?
+        };
+        // Replay writes command segments as history stubs over the extents
+        // beside the store, as the store's own recovery does.
+        let history = crate::history_stub::HistoryResolver::register(
+            database_id,
+            &self.database_path,
+            std::sync::Arc::new(crate::media::RealJournalMedia),
+        );
+        for extent in [
+            crate::journal::checkpoint_journal_path(&self.database_path),
+            crate::journal::journal_path(&self.database_path),
+        ] {
+            let present = crate::media::JournalMedia::try_exists(&media, &extent)
+                .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+            if present {
+                crate::journal::view_journal_path_with_media(
+                    &media,
+                    &engine,
+                    &extent,
+                    database_id,
+                )
+                .map_err(crate::store::recovery_journal_error)?;
+            }
+        }
+        Ok((engine, history))
+    }
+
     /// Adds or replaces one operator hold (canonical order preserved).
     ///
     /// Refuses to replace a projection-detach hold row: those carry a
@@ -183,7 +242,7 @@ impl RedbOfflineRetention {
     ) -> Result<(), StorageError> {
         let hold = RetentionHoldV1::new(hold_id, sequence, reason)
             .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
-        let store = RedbStore::open(&self.database_path)?;
+        let store = RedbStore::open_offline_in_recorded_profile(&self.database_path)?;
         let preparation = store.prepare_offline_retention()?;
         let write = crate::store::OperationalWriteTransaction::from_drained(
             begin_durable_write(preparation.database())?,
@@ -216,7 +275,7 @@ impl RedbOfflineRetention {
     /// Removes one OPERATOR hold by id. Missing is a no-op success; a
     /// projection-detach row with this id refuses (audited reattach only).
     pub fn remove_hold(&self, hold_id: &str) -> Result<(), StorageError> {
-        let store = RedbStore::open(&self.database_path)?;
+        let store = RedbStore::open_offline_in_recorded_profile(&self.database_path)?;
         let preparation = store.prepare_offline_retention()?;
         let write = crate::store::OperationalWriteTransaction::from_drained(
             begin_durable_write(preparation.database())?,
@@ -294,7 +353,7 @@ impl RedbOfflineRetention {
         timestamp: Timestamp,
         action: RetentionAdministrationAction,
     ) -> Result<(), StorageError> {
-        let store = RedbStore::open(&self.database_path)?;
+        let store = RedbStore::open_offline_in_recorded_profile(&self.database_path)?;
         let preparation = store.prepare_offline_retention()?;
         let write = crate::store::OperationalWriteTransaction::from_drained(
             begin_durable_write(preparation.database())?,
@@ -389,7 +448,7 @@ impl RedbOfflineRetention {
         // rebases the active extent, and removes only proven scratch state.
         // The preparation value borrows that same exclusive redb handle, so no
         // prune write can exist before the storage-internal witness.
-        let store = RedbStore::open(&self.database_path)?;
+        let store = RedbStore::open_offline_in_recorded_profile(&self.database_path)?;
         let preparation = store.prepare_offline_retention()?;
         let database = preparation.database();
         // Document projection frontiers live in the ADR-0240 sidecar.
@@ -890,6 +949,33 @@ struct RangeCounts {
 
 /// Opens the stopped database's ADR-0240 derived-state sidecar when one
 /// exists. It is never created here: an absent sidecar holds no projection.
+/// Page cache and in-memory overlay bound of status's engine view. The
+/// overlay holds the pages that replaying the journal suffix writes, which
+/// the suffix ceiling (`MAX_JOURNAL_SUFFIX_BYTES`, 256 MiB of frames) bounds;
+/// a view that would exceed it refuses rather than grow.
+const STATUS_VIEW_CACHE_BYTES: usize = 64 << 20;
+const STATUS_VIEW_LIMIT_BYTES: u64 = 1 << 30;
+/// The derived sidecar's view writes only what redb's open writes.
+const SIDECAR_VIEW_LIMIT_BYTES: u64 = 64 << 20;
+
+/// The derived sidecar over a copy-on-write view of its file, if it exists.
+fn view_derived_sidecar(database_path: &Path) -> Result<Option<Database>, StorageError> {
+    let sidecar = crate::store::derived_store_path(database_path);
+    match std::fs::symlink_metadata(&sidecar) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(storage_error(StorageErrorKind::Unavailable)),
+        Ok(metadata) if !metadata.file_type().is_file() => {
+            Err(storage_error(StorageErrorKind::CorruptData))
+        }
+        Ok(_) => crate::store_identity_probe::open_engine_view(
+            &sidecar,
+            STATUS_VIEW_CACHE_BYTES,
+            SIDECAR_VIEW_LIMIT_BYTES,
+        )
+        .map(Some),
+    }
+}
+
 fn open_derived_sidecar(database_path: &Path) -> Result<Option<Database>, StorageError> {
     let sidecar = crate::store::derived_store_path(database_path);
     match std::fs::symlink_metadata(&sidecar) {

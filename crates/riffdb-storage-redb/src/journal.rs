@@ -6627,7 +6627,45 @@ pub(crate) fn recover_journal_path_with_media(
     path: &Path,
     database_id: DatabaseId,
 ) -> Result<(), JournalIoError> {
-    offline_integrity::inspect_journal_with_media(media, database, path, database_id, true)
+    offline_integrity::inspect_journal_with_media(
+        media,
+        database,
+        path,
+        database_id,
+        JournalInspection::Recover,
+    )
+}
+
+/// What an inspection of one journal extent against the engine does.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum JournalInspection {
+    /// Verify the plan; replay nothing and change no file.
+    Verify,
+    /// Replay the suffix into the engine and advance the extent's anchor.
+    Recover,
+    /// Replay the suffix into an engine opened over a copy-on-write view
+    /// (`store_identity_probe::open_engine_view`), and change no journal
+    /// file: no anchor advance, seal, rename or capacity normalization. An
+    /// incomplete tail is ignored, as recovery would discard it.
+    View,
+}
+
+/// Replays the journal extent at `path` into `database`, which the caller
+/// opened over a copy-on-write view, without writing any journal file, so a
+/// read-only offline reader sees the recovered checkpoint-plus-suffix state.
+pub(crate) fn view_journal_path_with_media(
+    media: &dyn JournalMedia,
+    database: &Database,
+    path: &Path,
+    database_id: DatabaseId,
+) -> Result<(), JournalIoError> {
+    offline_integrity::inspect_journal_with_media(
+        media,
+        database,
+        path,
+        database_id,
+        JournalInspection::View,
+    )
 }
 
 /// The same complete recovery plan, without replay or journal mutation.
@@ -6714,7 +6752,13 @@ pub(crate) fn verify_materialized_journal_with_media(
     path: &Path,
     database_id: DatabaseId,
 ) -> Result<(), JournalIoError> {
-    offline_integrity::inspect_journal_with_media(media, database, path, database_id, false)
+    offline_integrity::inspect_journal_with_media(
+        media,
+        database,
+        path,
+        database_id,
+        JournalInspection::Verify,
+    )
 }
 
 fn read_redb_frontier(
@@ -7887,6 +7931,33 @@ pub(crate) fn renew_hydrated_restore_extent_with_media(
 /// Eligibility only: private deferred-history preparation must not require a
 /// capacity rotation that creates a new sealed source. Complete copying and
 /// hydration remain available for other supported capacities.
+/// The extent profile the store's active extent was stamped with, which is
+/// the profile its daemon last ran under: `None` when there is no active
+/// extent or its capacity is neither profile's (an extent stamped before
+/// ADR-0263 raised the ceilings, which recovery normalizes). An offline tool
+/// bound only to a path opens in it, so its open neither restamps nor
+/// replaces the extent in another profile.
+pub(crate) fn recorded_extent_profile_with_media(
+    media: &dyn JournalMedia,
+    database_path: &Path,
+) -> Result<Option<JournalExtentProfile>, JournalIoError> {
+    let mut file = match media.open_read(&journal_path(database_path)) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(JournalIoError::Io),
+    };
+    let mut magic = [0; 8];
+    file.read_exact_at(&mut magic, 0)
+        .map_err(|_| JournalIoError::Corrupt)?;
+    if magic != EXTENT_MAGIC {
+        return Ok(None);
+    }
+    let data_bytes = read_selected_extent_header(&mut file, false)?.data_bytes;
+    Ok([JournalExtentProfile::Standard, JournalExtentProfile::Compact]
+        .into_iter()
+        .find(|profile| profile.extent_data_bytes() == data_bytes))
+}
+
 pub(crate) fn extent_uses_configured_capacity_with_media(
     media: &dyn JournalMedia,
     path: &Path,

@@ -2489,13 +2489,14 @@ fn offline_retention_mutations_require_the_journal_rebase_witness() {
     let retention = without_whitespace(&production_source(crate_root().join("src/retention.rs")));
     assert_eq!(
         retention.matches("prepare_offline_retention()?").count(),
-        5,
+        4,
         "hold add/remove, projection administration, and prune each require the internal witness"
     );
-    // Reviewed for ADR-0418 decision 1: status reads the same recovered
-    // checkpoint-plus-suffix authority as prune, because outbox and
-    // event-consumer transitions are journal frames the engine alone can
-    // omit. It never reads the raw engine file.
+    // Reviewed for ADR-0418 decision 1: status reads the recovered
+    // checkpoint-plus-suffix authority, because outbox and event-consumer
+    // transitions are journal frames the engine alone can omit, and it
+    // writes nothing: the engine and sidecar open over copy-on-write views
+    // and the journal replays into the view without changing any file.
     let status = retention
         .split_once("pubfnstatus(")
         .expect("offline status")
@@ -2503,10 +2504,23 @@ fn offline_retention_mutations_require_the_journal_rebase_witness() {
         .split_once("pubfnadd_hold(")
         .expect("offline status end")
         .0;
-    assert!(status.contains("letstore=RedbStore::open(&self.database_path)?;"));
-    assert!(status.contains("letpreparation=store.prepare_offline_retention()?;"));
-    assert!(!status.contains("Database::open"));
-    assert!(!status.contains("begin_durable_write("));
+    assert!(status.contains("let(engine,_history)=self.recovered_view()?;"));
+    assert!(status.contains("store_identity_probe::open_engine_view("));
+    assert!(status.contains("journal::view_journal_path_with_media("));
+    assert!(status.contains("view_derived_sidecar(&self.database_path)?"));
+    for forbidden in [
+        "RedbStore::open",
+        "redb::Database::open",
+        "=Database::open(",
+        "prepare_offline_retention",
+        "begin_durable_write(",
+        "begin_write(",
+    ] {
+        assert!(
+            !status.contains(forbidden),
+            "offline status must write nothing: {forbidden}"
+        );
+    }
     let prune = retention
         .split_once("pubfnprune_to(")
         .expect("offline prune implementation")

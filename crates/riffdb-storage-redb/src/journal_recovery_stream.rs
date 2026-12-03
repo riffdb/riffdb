@@ -7,14 +7,14 @@ pub(super) fn inspect(
     database: &Database,
     path: &Path,
     database_id: DatabaseId,
-    recover: bool,
+    inspection: JournalInspection,
 ) -> Result<(), JournalIoError> {
     let frontier = read_redb_frontier(database)?;
     let snapshot = database.begin_read().map_err(|_| JournalIoError::Io)?;
     // Explicit offline verification retains its complete integrity walk.
     // Startup/replay validates only fixed roots and referenced original rows;
     // first-access validators and the complete scrub own other populations.
-    if !recover {
+    if inspection == JournalInspection::Verify {
         crate::changelog_v3_roots::validate_retained_history(&snapshot)
             .map_err(|_| JournalIoError::Corrupt)?;
         return inspect_materialized_snapshot(media, &snapshot, path, database_id);
@@ -56,7 +56,13 @@ pub(super) fn inspect(
             frames,
             &header,
             &tail,
+            inspection,
         )?;
+    }
+    if inspection == JournalInspection::View {
+        // The view changes no journal file; recovery would discard an
+        // incomplete tail, which the view does not replay.
+        return Ok(());
     }
     #[cfg(test)]
     crate::changelog_v3_journal::recovery_crash_edge("before-reclaim");
@@ -85,6 +91,7 @@ fn replay(
     frames: usize,
     header: &JournalFileHeader,
     tail: &JournalScanTail,
+    inspection: JournalInspection,
 ) -> Result<(), JournalIoError> {
     let mut tx = database.begin_write().map_err(|_| JournalIoError::Io)?;
     tx.set_two_phase_commit(true);
@@ -107,10 +114,24 @@ fn replay(
         return Err(JournalIoError::Corrupt);
     }
     chain.finish(&tx).map_err(recovery_error)?;
+    // A view reads the derived sidecar through its own copy-on-write view,
+    // so neither file is written.
+    let derived_db = match tail.last_sequence {
+        Some(_) => crate::derived::checkpoint::derived_path_for_journal_path(path)
+            .filter(|derived_path| derived_path.is_file())
+            .and_then(|derived_path| match inspection {
+                JournalInspection::View => crate::store_identity_probe::open_engine_view(
+                    &derived_path,
+                    DERIVED_VIEW_CACHE_BYTES,
+                    DERIVED_VIEW_LIMIT_BYTES,
+                )
+                .ok(),
+                _ => redb::Database::open(&derived_path).ok(),
+            }),
+        None => None,
+    };
     if let Some(max_seq) = tail.last_sequence
-        && let Some(derived_path) = crate::derived::checkpoint::derived_path_for_journal_path(path)
-        && derived_path.is_file()
-        && let Ok(derived_db) = redb::Database::open(&derived_path)
+        && let Some(derived_db) = derived_db.as_ref()
         && let Ok(derived_read) = derived_db.begin_read()
     {
         crate::derived::checkpoint::flush_optional_derived_for_recovery(
@@ -127,6 +148,11 @@ fn replay(
     crate::changelog_v3_journal::recovery_crash_edge("committed");
     Ok(())
 }
+
+/// Page cache and overlay bound for a view's read of the derived sidecar,
+/// which only its open writes.
+const DERIVED_VIEW_CACHE_BYTES: usize = 16 << 20;
+const DERIVED_VIEW_LIMIT_BYTES: u64 = 64 << 20;
 
 fn recovery_error(error: StorageError) -> JournalIoError {
     match error.kind() {

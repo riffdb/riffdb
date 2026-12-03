@@ -6,14 +6,14 @@ pub(super) fn inspect_journal_with_media(
     database: &Database,
     path: &Path,
     database_id: DatabaseId,
-    recover: bool,
+    inspection: JournalInspection,
 ) -> Result<(), JournalIoError> {
     let snapshot = database.begin_read().map_err(|_| JournalIoError::Io)?;
     if crate::changelog_v3_journal::has_recovery_roots(&snapshot)
         .map_err(|_| JournalIoError::Corrupt)?
     {
         drop(snapshot);
-        return super::recovery_stream::inspect(media, database, path, database_id, recover);
+        return super::recovery_stream::inspect(media, database, path, database_id, inspection);
     }
     drop(snapshot);
     let retained_limit = super::recovery_memory::legacy_retained_limit()?;
@@ -76,7 +76,7 @@ pub(super) fn inspect_journal_with_media(
         && checkpoint_frontier.1 <= redb_frontier.1
         && checkpoint_frontier != redb_frontier
     {
-        if !recover {
+        if inspection != JournalInspection::Recover {
             return Ok(());
         }
         return advance_journal_anchor_with_media(
@@ -92,22 +92,27 @@ pub(super) fn inspect_journal_with_media(
     }
     if redb_frontier == checkpoint_frontier {
         if !frames.is_empty() {
-            if !recover {
+            if inspection == JournalInspection::Verify {
                 return Err(JournalIoError::Io);
             }
-            replay_frames_for_path(database, path, tail.last_sequence, &frames, &locators)?;
+            // A view leaves the derived sidecar unopened: its fold into the
+            // engine needs a read-write open, and a reader of the view reads
+            // the sidecar itself.
+            let derived_through = match inspection {
+                JournalInspection::View => None,
+                _ => tail.last_sequence,
+            };
+            replay_frames_for_path(database, path, derived_through, &frames, &locators)?;
         }
     } else if redb_frontier == tail_frontier && !frames.is_empty() {
         super::recovery_memory::verify_legacy_tail(database, frames)?;
     } else {
         return Err(JournalIoError::Corrupt);
     }
-    if !recover {
-        return if tail.incomplete_tail {
-            Err(JournalIoError::Io)
-        } else {
-            Ok(())
-        };
+    match inspection {
+        JournalInspection::Verify if tail.incomplete_tail => return Err(JournalIoError::Io),
+        JournalInspection::Verify | JournalInspection::View => return Ok(()),
+        JournalInspection::Recover => {}
     }
     advance_journal_anchor_with_media(
         media,

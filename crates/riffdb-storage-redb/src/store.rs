@@ -2698,6 +2698,19 @@ impl RedbStore {
         )
     }
 
+    /// Opens a closed database for offline maintenance bound only to its path
+    /// (retention, compaction) in the extent profile its active extent
+    /// records, the profile its daemon last ran under, or Standard when it
+    /// records none. Opening in another profile would restamp the active
+    /// extent's capacity.
+    pub(crate) fn open_offline_in_recorded_profile(path: &Path) -> Result<Self, StorageError> {
+        let profile =
+            crate::journal::recorded_extent_profile_with_media(&crate::media::RealJournalMedia, path)
+                .map_err(recovery_journal_error)?
+                .unwrap_or_default();
+        Self::open_with_commit_and_extent_profile(path, RedbCommitProfile::Standard, profile)
+    }
+
     /// Returns the configured journal extent profile for this handle.
     #[must_use]
     pub fn extent_profile(&self) -> crate::journal::JournalExtentProfile {
@@ -6955,7 +6968,7 @@ pub(crate) fn journal_io_error(error: crate::journal::JournalIoError) -> Storage
     }
 }
 
-fn recovery_journal_error(error: crate::journal::JournalIoError) -> StorageError {
+pub(crate) fn recovery_journal_error(error: crate::journal::JournalIoError) -> StorageError {
     match error {
         crate::journal::JournalIoError::Corrupt => storage_error(StorageErrorKind::CorruptData),
         crate::journal::JournalIoError::LegacyFormat => legacy_journal_error(),

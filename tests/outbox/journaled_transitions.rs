@@ -918,3 +918,106 @@ async fn an_ordered_writer_seldom_waits_behind_a_transition_only_sync() -> TestR
     }
     Ok(())
 }
+
+/// Every file under `root`, by relative path, with its bytes.
+fn file_snapshot(root: &std::path::Path) -> TestResult<std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>> {
+    let mut files = std::collections::BTreeMap::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(&directory)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                let bytes = std::fs::read(&path)?;
+                files.insert(path.strip_prefix(root)?.to_path_buf(), bytes);
+            }
+        }
+    }
+    Ok(files)
+}
+
+/// Allocations a stopped store holds in its journal suffix for the status
+/// test: each emits an event the outbox delivers, so the suffix carries
+/// command frames and outbox transition frames.
+const STATUS_ALLOCATIONS: u64 = 64;
+
+/// `riffdb retention status` on a stopped Compact store reads its recovered
+/// checkpoint-plus-suffix state and writes nothing: every file stays
+/// byte-identical, no file appears or goes (no extent is sealed, renamed,
+/// created or restamped in the Standard profile), and the durable head it
+/// fences at is the last acknowledged command, which only the suffix holds.
+/// Repeating it changes nothing either (`REC-001`).
+// req: REC-001
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn offline_retention_status_on_a_stopped_compact_store_writes_nothing() -> TestResult<()> {
+    let mut database = Database::with_outbox("status-read-only", Profile::Compact)?;
+    let daemon = database.spawn(None)?;
+    let address = daemon.address()?;
+    database
+        .bootstrap_and_deploy_source(address, STREAMABLE_BUDGET_CONTRACT)
+        .await?;
+    let metadata = database.authenticated()?;
+    let mut client = connect(address).await?;
+    let response = execute_raw(&mut client, &budget_for(0), &metadata).await?;
+    if response.status != v1::execute_command_response::CompletionStatus::Committed as i32 {
+        return Err(failure("the budget was not created"));
+    }
+    let mut head = 0;
+    for ordinal in 0..STATUS_ALLOCATIONS {
+        let response = execute_raw(&mut client, &allocation_for(0, ordinal), &metadata).await?;
+        if response.status != v1::execute_command_response::CompletionStatus::Committed as i32 {
+            return Err(failure(format!("allocation {ordinal} was not committed")));
+        }
+        head = response.commit_sequence;
+    }
+    database.wait_for_outbox_idle(address).await?;
+    daemon.shutdown()?;
+
+    let before = file_snapshot(&database.root)?;
+    if !before
+        .keys()
+        .any(|path| path.to_string_lossy().ends_with(".riffjournal"))
+    {
+        return Err(failure(format!(
+            "the stopped store has no journal extent: {:?}",
+            before.keys().collect::<Vec<_>>()
+        )));
+    }
+    for round in 0..2 {
+        let status = riffdb_storage_redb::RedbOfflineRetention::bind(&database.database)
+            .status()
+            .map_err(|error| failure(format!("offline retention status: {error:?}")))?;
+        let after = file_snapshot(&database.root)?;
+        let mut defects = Vec::new();
+        let (before_paths, after_paths) = (
+            before.keys().collect::<Vec<_>>(),
+            after.keys().collect::<Vec<_>>(),
+        );
+        if before_paths != after_paths {
+            defects.push(format!(
+                "status changed the files from {before_paths:?} to {after_paths:?}"
+            ));
+        }
+        for (path, bytes) in &before {
+            if after.get(path).is_some_and(|after| after != bytes) {
+                defects.push(format!(
+                    "status changed {} ({} bytes before, {:?} after)",
+                    path.display(),
+                    bytes.len(),
+                    after.get(path).map(Vec::len)
+                ));
+            }
+        }
+        if status.max_permissible_watermark != Some(head) {
+            defects.push(format!(
+                "status fenced at {:?}, not the durable head {head}",
+                status.max_permissible_watermark
+            ));
+        }
+        if !defects.is_empty() {
+            return Err(failure(format!("round {round}: {}", defects.join("; "))));
+        }
+    }
+    Ok(())
+}

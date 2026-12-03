@@ -126,12 +126,29 @@ fn with_engine<T>(
             let file = File::open(database_path).map_err(|_| unavailable())?;
             let database = redb::Builder::new()
                 .set_cache_size(PROBE_CACHE_BYTES)
-                .create_with_backend(ReadOnlyOverlay::new(file)?)
+                .create_with_backend(ReadOnlyOverlay::new(file, OVERLAY_LIMIT_BYTES)?)
                 .map_err(crate::error::database_error)?;
             read_in(&database, read)
         }
         Err(error) => Err(crate::error::database_error(error)),
     }
+}
+
+/// Opens the engine at `path` over a copy-on-write view of the file, opened
+/// read-only: redb's open, any repair, and every write transaction committed
+/// through the returned handle land in an in-memory overlay of at most
+/// `limit_bytes` and are discarded with it. A write past the limit fails the
+/// transaction. The file on disk is never written.
+pub(crate) fn open_engine_view(
+    path: &Path,
+    cache_bytes: usize,
+    limit_bytes: u64,
+) -> Result<redb::Database, StorageError> {
+    let file = File::open(path).map_err(|_| unavailable())?;
+    redb::Builder::new()
+        .set_cache_size(cache_bytes)
+        .create_with_backend(ReadOnlyOverlay::new(file, limit_bytes)?)
+        .map_err(crate::error::database_error)
 }
 
 fn read_in<T>(
@@ -153,6 +170,8 @@ fn unavailable() -> StorageError {
 #[derive(Debug)]
 struct ReadOnlyOverlay {
     file: File,
+    /// Upper bound on the overlay's written bytes.
+    limit_bytes: u64,
     state: Mutex<OverlayState>,
 }
 
@@ -168,10 +187,11 @@ struct OverlayState {
 }
 
 impl ReadOnlyOverlay {
-    fn new(file: File) -> Result<Self, StorageError> {
+    fn new(file: File, limit_bytes: u64) -> Result<Self, StorageError> {
         let len = file.metadata().map_err(|_| unavailable())?.len();
         Ok(Self {
             file,
+            limit_bytes,
             state: Mutex::new(OverlayState {
                 len,
                 file_visible: len,
@@ -281,7 +301,7 @@ impl redb::StorageBackend for ReadOnlyOverlay {
         let mut consumed = 0;
         for (index, start, length) in block_spans(offset, data.len()) {
             if !state.blocks.contains_key(&index) {
-                if (state.blocks.len() as u64 + 1) * OVERLAY_BLOCK_BYTES > OVERLAY_LIMIT_BYTES {
+                if (state.blocks.len() as u64 + 1) * OVERLAY_BLOCK_BYTES > self.limit_bytes {
                     return Err(io::Error::from(io::ErrorKind::OutOfMemory));
                 }
                 let block_len = usize::try_from(OVERLAY_BLOCK_BYTES).map_err(io::Error::other)?;
@@ -394,7 +414,7 @@ mod tests {
         let path = scratch.join("file");
         let original: Vec<u8> = (0..10_000_u32).map(|value| value as u8).collect();
         std::fs::write(&path, &original).unwrap();
-        let overlay = ReadOnlyOverlay::new(File::open(&path).unwrap()).unwrap();
+        let overlay = ReadOnlyOverlay::new(File::open(&path).unwrap(), OVERLAY_LIMIT_BYTES).unwrap();
         let backend: &dyn redb::StorageBackend = &overlay;
 
         backend.write(4090, &[0xAA; 12]).unwrap();
