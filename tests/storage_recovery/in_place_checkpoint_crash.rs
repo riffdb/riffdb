@@ -599,10 +599,11 @@ async fn a_full_extent_retires_and_a_mid_extent_backup_restores() -> TestResult<
     }
     let (_, stderr) = daemon.shutdown()?;
     let census = SpareCensus::parse(&stderr)?;
+    // Its rotation checks stand; it runs no follower, so no on-demand cut is
+    // required (ADR-0417 Amendment 2 item 5).
     if census.get("rotations_fullness")? == 0
         || census.get("rotations_reanchor")? != 0
         || census.get("rotation_waits")? != 0
-        || census.get("in_place_on_demand")? == 0
     {
         return Err(failure(format!(
             "the journal rotated other than at fullness: {census:?}"
