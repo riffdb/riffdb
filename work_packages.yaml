@@ -44106,12 +44106,17 @@ work_packages:
   - tests/outbox/**
   - tests/storage_recovery/journaled_outbox_crash.rs
   - tests/storage_recovery/in_place_checkpoint_crash.rs
+  - tests/storage_recovery/journal_daemon_support.rs
   - tests/replication_follower.rs
   - tests/replication_follower/journaled_outbox_parity.rs
   - benchmarks/perf-surface/**
   - docs/backup-restore.md
   - docs/compatibility.md
   - docs/upgrade-removal.md
+  - docs/configuration.md
+  - fixtures/compatibility/release-format-markers-v1.hex
+  - fixtures/compatibility/earlier-formats-v1.hex
+  - .config/nextest.toml
   - release/RELEASE_NOTES.md
   - release/durable-format-manifest-v1.json
   - release/distribution/manifest-v1.json
