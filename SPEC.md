@@ -1684,7 +1684,9 @@ amend Stage B so the asynchronous tier precedes and does not require consensus.
   anchor's predecessor tail by converting its store in one durable transaction
   into a follower attached at the anchor with its instance identity kept, and
   otherwise by a rebuild under `CPC-029` or a truncation under `CPC-019`,
-  replacing its primary store only after the sibling validates.
+  replacing its primary store only after the sibling validates. From that
+  designation until it re-attaches, such a primary MUST write no history frame
+  of any kind.
 - `CPC-012`: A new primary MUST register every member and learner at its own
   lineage, with the hold at its anchor, through the audited registration
   operation before admitting writes, and the registration of a current member
@@ -1742,7 +1744,13 @@ amend Stage B so the asynchronous tier precedes and does not require consensus.
   lineage epoch was designated under quorum or an accepted-loss permission under
   `CPC-011` covers the node; it MUST answer every other open above that tail
   `HISTORY_DIVERGED`. The receipt's first digest MUST be the history hash at the
-  fork point, and its last and chained digest the node's tail history hash.
+  fork point, and its last and chained digest the node's tail history hash. A
+  deposed primary answered `TRUNCATE_SUFFIX` MUST read the receipt's range from
+  its own store. When no frame in it carries a mutation or advances a frontier,
+  it MUST discard the range by `CPC-011`'s conversion at the anchor, in one
+  durable transaction under an intent naming the receipt, keeping the state at
+  the fork point and its instance identity. Otherwise it MUST rebuild under the
+  receipt.
 - `CPC-020`: A linearizable read MUST be answered, and a local-acknowledgement
   write released, only after a heartbeat round broadcast after the read's
   snapshot or the write's durability is acknowledged by a majority of every

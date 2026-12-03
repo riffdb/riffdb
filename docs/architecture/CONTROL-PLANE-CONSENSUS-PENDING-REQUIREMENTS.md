@@ -521,7 +521,8 @@ WP-984's U9 probe proves that V3 receipts carry enough to invert, by rewinding
 in place, applying the inverse of each suffix receipt from the head down
 under the intent; otherwise by bootstrapping a sibling store from the primary
 and swapping it in by rename and directory fsync, keeping the old store until
-the new one validates. The selection is made once, by WP-984 from the probe,
+the new one validates. A deposed primary's range of source-only frames
+is discarded by that conversion instead (ADR-0410 Amendment 10). The selection is made once, by WP-984 from the probe,
 not per run; an in-place rewind that meets a receipt it cannot invert stops,
 and the node continues by the sibling path from the same intent. Each inverse
 step is one durable transaction that also lowers the head; on resume the node
