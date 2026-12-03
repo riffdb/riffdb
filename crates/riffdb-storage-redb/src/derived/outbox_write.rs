@@ -12,6 +12,9 @@ pub(super) struct OutboxWrite<'a> {
     /// The composite view a journaled write sequences against; `None` for
     /// the Hardened direct transaction.
     sequenced: Option<RedbReadAccess>,
+    /// The last command segment this write decoded: a claim or success group
+    /// observes up to sixteen events, usually of one segment.
+    segments: SegmentMemo,
     staged: usize,
 }
 
@@ -35,6 +38,7 @@ impl<'a> OutboxWrite<'a> {
             ports,
             access,
             sequenced,
+            segments: SegmentMemo::default(),
             staged: 0,
         })
     }
@@ -46,7 +50,7 @@ impl<'a> OutboxWrite<'a> {
         event_id: EventId,
     ) -> Result<Option<ReciprocalOutboxItem>, StorageError> {
         if let Some(view) = &self.sequenced {
-            return reciprocal_outbox_item_access(view, event_id);
+            return reciprocal_outbox_item_access(view, event_id, &self.segments);
         }
         let transaction = self.access.transaction()?;
         let events = transaction.open_table(EVENTS).map_err(table_error)?;

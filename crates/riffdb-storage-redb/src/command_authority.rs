@@ -645,6 +645,25 @@ pub(crate) fn command_member_at_access(
     access: &RedbReadAccess,
     sequence: CommitSequence,
 ) -> Result<Option<CommandAuthorityMember>, StorageError> {
+    command_member_at_access_inner(access, sequence, None)
+}
+
+/// [`command_member_at_access`], reusing a segment `segments` already decoded
+/// from the same row bytes. The result, including every refusal, is
+/// identical.
+pub(crate) fn command_member_at_access_remembering(
+    access: &RedbReadAccess,
+    sequence: CommitSequence,
+    segments: &SegmentMemo,
+) -> Result<Option<CommandAuthorityMember>, StorageError> {
+    command_member_at_access_inner(access, sequence, Some(segments))
+}
+
+fn command_member_at_access_inner(
+    access: &RedbReadAccess,
+    sequence: CommitSequence,
+    segments: Option<&SegmentMemo>,
+) -> Result<Option<CommandAuthorityMember>, StorageError> {
     let start = encode_application_sequence_key(CommitSequence::first());
     let mut end = encode_application_sequence_key(sequence).to_vec();
     end.push(0);
@@ -657,8 +676,10 @@ pub(crate) fn command_member_at_access(
     };
     let physical_sequence =
         decode_application_sequence_key(&physical_key).map_err(|_| corrupt())?;
-    match crate::history_stub::decode_segment_value(&encoded) {
-        Ok(segment) => segment_member(&segment.into_parts().0, physical_sequence, sequence),
+    match with_segment(&encoded, segments, |segment| {
+        segment_member(segment, physical_sequence, sequence)
+    }) {
+        Ok(member) => member,
         Err(error)
             if error.kind() == riffdb_storage_api::DurableCodecErrorKind::UnexpectedRecordType =>
         {

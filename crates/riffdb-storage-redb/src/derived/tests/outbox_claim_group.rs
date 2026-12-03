@@ -84,7 +84,8 @@ fn outbox_claim_group_preserves_exact_status_cas_and_atomic_receipt() {
             )
         })
         .collect::<Vec<_>>();
-    let commits_before = ports.shared.outbox_stage_census.snapshot()[crate::outbox_stage_census::Stage::CommitFinish as usize][0];
+    let commits_before = ports.shared.outbox_stage_census.snapshot()
+        [crate::outbox_stage_census::Stage::CommitFinish as usize][0];
     let prior_history = history(&ports);
     let OutboxClaimGroupResultV1::Complete(completion) = claim_group(&mut ports, claims.clone())
     else {
@@ -113,7 +114,9 @@ fn outbox_claim_group_preserves_exact_status_cas_and_atomic_receipt() {
     }
     // One transaction, one receipt, one primary commit for fifteen claims.
     assert_eq!(
-        ports.shared.outbox_stage_census.snapshot()[crate::outbox_stage_census::Stage::CommitFinish as usize][0] - commits_before,
+        ports.shared.outbox_stage_census.snapshot()
+            [crate::outbox_stage_census::Stage::CommitFinish as usize][0]
+            - commits_before,
         0,
         "a journaled transition makes no direct commit (ADR-0418 decision 1)"
     );
@@ -178,6 +181,77 @@ fn outbox_claim_group_preserves_exact_status_cas_and_atomic_receipt() {
     assert_eq!(history(&ports), next_history);
 }
 
+/// Sixteen single-event commands in one command segment, the shape the
+/// commit coordinator writes, each event pending delivery.
+fn seed_segment(ports: &RedbOperationalPorts, count: u64) -> Vec<EventId> {
+    use super::follower_indexes::{capsule, segment};
+    let commands = (1..=count)
+        .map(|sequence| capsule(CommitSequence::new(sequence).unwrap()))
+        .collect::<Vec<_>>();
+    let ids = commands
+        .iter()
+        .flat_map(|command| command.base().commit().outbox_event_ids().to_vec())
+        .collect::<Vec<_>>();
+    let (_, encoded) = segment(commands, None);
+    let access = ports.begin_write().unwrap();
+    let transaction = access.transaction().unwrap();
+    {
+        let mut commits = transaction.open_table(COMMITS).unwrap();
+        commits
+            .insert(
+                encode_application_sequence_key(CommitSequence::first()).as_slice(),
+                encoded.as_bytes(),
+            )
+            .unwrap();
+        let next = CommitSequence::new(count + 1).unwrap();
+        let allocator = encode_application_sequence_allocator_v1(
+            riffdb_storage_api::ApplicationSequenceAllocator::Next(next),
+        )
+        .unwrap();
+        let mut meta = transaction.open_table(META).unwrap();
+        meta.insert(META_APPLICATION_SEQUENCE, allocator.as_bytes())
+            .unwrap();
+    }
+    access
+        .commit_for_with_delta(
+            RedbTestOperation::CommandBatch,
+            Some(TransientIndexDelta::PendingOutboxInserted(ids.clone())),
+        )
+        .unwrap();
+    ids
+}
+
+/// A pending page of sixteen events from one command segment decodes that
+/// segment once, not once per event. Claim and success groups resolve their
+/// events through the same reciprocal read with one memo per write. The
+/// delivery worker's drain was bounded by these decodes; `ADR-0418`
+/// decision 3's reciprocal check is unchanged, only a repeated decode of
+/// identical row bytes is saved.
+// req: EFF-002, REC-001
+#[test]
+fn a_pending_page_decodes_its_command_segment_once() {
+    let (_path, ports) = operational("outbox-segment-once");
+    let ids = seed_segment(&ports, 16);
+    let decodes = || crate::history_stub::SEGMENT_DECODES.with(std::cell::Cell::get);
+    let before = decodes();
+    let page = ports
+        .scan_pending_outbox(
+            None,
+            OutboxPageLimit::new(std::num::NonZeroU16::new(16).unwrap()).unwrap(),
+        )
+        .unwrap();
+    let scanned = decodes() - before;
+    let (PendingOutboxScanV1::Page { items, .. } | PendingOutboxScanV1::ExactEnd { items }) = page;
+    assert_eq!(
+        items
+            .iter()
+            .map(|item| item.value().event().event_id())
+            .collect::<Vec<_>>(),
+        ids
+    );
+    assert_eq!(scanned, 1, "segment decodes for a page of sixteen events");
+}
+
 #[test]
 fn claim_group_missing_authority_aborts_every_match() {
     let (_path, mut ports) = operational("outbox-claim-group-refusal");
@@ -218,7 +292,8 @@ fn owned_outbox_port_preserves_atomic_claim_group_receipt() {
         })
         .collect::<Vec<_>>();
     let before = history(&ports);
-    let commits_before = ports.shared.outbox_stage_census.snapshot()[crate::outbox_stage_census::Stage::CommitFinish as usize][0];
+    let commits_before = ports.shared.outbox_stage_census.snapshot()
+        [crate::outbox_stage_census::Stage::CommitFinish as usize][0];
     let mut dispatcher = ports.outbox_ports();
     assert!(dispatcher.supports_outbox_claim_groups());
     let OutboxClaimGroupResultV1::Complete(completion) = dispatcher
@@ -240,7 +315,9 @@ fn owned_outbox_port_preserves_atomic_claim_group_receipt() {
         );
     }
     assert_eq!(
-        ports.shared.outbox_stage_census.snapshot()[crate::outbox_stage_census::Stage::CommitFinish as usize][0] - commits_before,
+        ports.shared.outbox_stage_census.snapshot()
+            [crate::outbox_stage_census::Stage::CommitFinish as usize][0]
+            - commits_before,
         0,
         "a journaled transition makes no direct commit (ADR-0418 decision 1)"
     );

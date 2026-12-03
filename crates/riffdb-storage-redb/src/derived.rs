@@ -43,7 +43,8 @@ use crate::codec::{
     encode_projection_apply_v1, encode_projection_control_v1, encode_projection_state_v1,
 };
 use crate::command_authority::{
-    command_member_at, command_member_at_access, commit_at, commit_at_access,
+    SegmentMemo, command_member_at, command_member_at_access_remembering, commit_at,
+    commit_at_access,
 };
 use crate::error::{precommit_storage_error, storage_error, table_error, transaction_error};
 use crate::hooks::RedbTestOperation;
@@ -98,7 +99,8 @@ impl OutboxRepository for RedbOperationalPorts {
     ) -> Result<OutboxStatusReadResultV1, StorageError> {
         let transaction = self.begin_composite_read()?;
         Ok(
-            reciprocal_outbox_item_access(&transaction, event_id)?.map_or(
+            reciprocal_outbox_item_access(&transaction, event_id, &SegmentMemo::default())?
+                .map_or(
                 OutboxStatusReadResultV1::AuthoritativeIntentMissing,
                 |item| OutboxStatusReadResultV1::Status(item.status),
             ),
@@ -117,10 +119,12 @@ impl OutboxRepository for RedbOperationalPorts {
         let transaction = self.begin_composite_read()?;
         let mut items = Vec::with_capacity(wanted);
         let mut encoded_bytes = 0usize;
+        // A page's events come from few command segments; decode each once.
+        let segments = SegmentMemo::default();
 
         for event_id in event_ids {
-            let item =
-                reciprocal_outbox_item_access(&transaction, event_id)?.ok_or_else(corrupt)?;
+            let item = reciprocal_outbox_item_access(&transaction, event_id, &segments)?
+                .ok_or_else(corrupt)?;
             if !item.status.is_pending() {
                 return Err(corrupt());
             }
@@ -179,13 +183,14 @@ impl OutboxRepository for RedbOperationalPorts {
         let mut items = Vec::with_capacity(wanted);
         let mut encoded_bytes = 0usize;
         let mut has_more = indexed_has_more;
+        let segments = SegmentMemo::default();
 
         for event_id in source {
             if event_id > inclusive_upper {
                 break;
             }
-            let item =
-                reciprocal_outbox_item_access(&transaction, event_id)?.ok_or_else(corrupt)?;
+            let item = reciprocal_outbox_item_access(&transaction, event_id, &segments)?
+                .ok_or_else(corrupt)?;
             if !status_is_undelivered(&item.status) {
                 continue;
             }
@@ -340,9 +345,14 @@ struct ReciprocalOutboxItem {
 /// The reciprocal outbox item for `event_id`, read wholly from `access`: the
 /// published composite view for readers, the sequenced view for a journaled
 /// transition (`ADR-0418` decisions 3 and 4).
+/// `segments` remembers the last command segment decoded, so a page or group
+/// of events from one segment decodes it once (`ADR-0418` decision 3 keeps
+/// the same reciprocal check; only repeated decodes of identical row bytes
+/// are saved).
 fn reciprocal_outbox_item_access(
     access: &RedbReadAccess,
     event_id: EventId,
+    segments: &SegmentMemo,
 ) -> Result<Option<ReciprocalOutboxItem>, StorageError> {
     let key = encode_event_key(event_id);
     let read_status = || {
@@ -351,7 +361,9 @@ fn reciprocal_outbox_item_access(
             .map(|encoded| decode_outbox_status_v1(&encoded))
             .transpose()
     };
-    if let Some(command) = command_member_at_access(access, event_id.commit_sequence())? {
+    if let Some(command) =
+        command_member_at_access_remembering(access, event_id.commit_sequence(), segments)?
+    {
         let command = command.base();
         let commit = command.commit();
         let ordinal = usize::try_from(event_id.event_ordinal()).map_err(|_| corrupt())?;
