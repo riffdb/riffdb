@@ -644,3 +644,133 @@ impl SamplerDatabase {
         Ok(samples)
     }
 }
+
+/// The serial emitter's load: ordered writers beside it for this long.
+const SERIAL_LOAD: Duration = Duration::from_secs(10);
+/// The serial emitter's client; the ordered writers are clients after it.
+const SERIAL_EMITTER: u64 = 0;
+
+/// An ordered write that emits nothing: a new budget for `client`, one per
+/// `ordinal`, in a fiscal year no allocation uses.
+fn silent_budget_for(
+    client: u64,
+    ordinal: u64,
+) -> riffdb_client_rust::generated::legal_spend::CreateBudget {
+    let mut budget = budget_for(client);
+    budget.idempotency_key = format!("serial-budget-{client}-{ordinal}");
+    budget.fiscal_year = 3_000 + i64::try_from(ordinal).unwrap_or(i64::MAX - 3_000);
+    budget
+}
+
+/// One emitter commits event-emitting allocations one at a time, with no
+/// pause, beside `CLIENTS` ordered writers that emit nothing, as
+/// perf-surface's outbox variant does at a 0 ms pause. Each event then sits
+/// in its own command segment, and a dispatch page claims and succeeds it in
+/// two writes, each re-reading the segment's row under its own writer lease.
+/// Decoding is pure in those bytes, so the page decodes the segment at most
+/// once between them: the census counts at most one full segment decode
+/// under the writer lease per delivered event (`ADR-0418` decision 3 and its
+/// scale test, writer-lease residence limited to in-memory staging).
+// req: EFF-002, CON-002, CON-004
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_serial_emitter_decodes_each_segment_at_most_once_per_delivered_event() -> TestResult<()>
+{
+    let mut database = Database::with_outbox("serial-emitter", Profile::Standard)?;
+    let daemon = database.spawn(None)?;
+    let address = daemon.address()?;
+    database
+        .bootstrap_and_deploy_source(address, STREAMABLE_BUDGET_CONTRACT)
+        .await?;
+    let metadata = database.authenticated()?;
+    let mut client = connect(address).await?;
+    let response = execute_raw(&mut client, &budget_for(SERIAL_EMITTER), &metadata).await?;
+    if response.status != v1::execute_command_response::CompletionStatus::Committed as i32 {
+        return Err(failure("the emitter's budget was not created"));
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut writers = Vec::new();
+    for writer in 1..=CLIENTS {
+        let stop = Arc::clone(&stop);
+        let metadata = metadata.clone();
+        let mut client = connect(address).await?;
+        writers.push(tokio::spawn(async move {
+            let mut ordinal = 0_u64;
+            while !stop.load(Ordering::Acquire) {
+                let response =
+                    execute_raw(&mut client, &silent_budget_for(writer, ordinal), &metadata)
+                        .await?;
+                if response.status
+                    != v1::execute_command_response::CompletionStatus::Committed as i32
+                {
+                    return Err(failure(format!(
+                        "ordered write {writer}/{ordinal} completed as {}",
+                        response.status
+                    )));
+                }
+                ordinal += 1;
+            }
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(ordinal)
+        }));
+    }
+    let emitter = {
+        let stop = Arc::clone(&stop);
+        let metadata = metadata.clone();
+        let mut client = connect(address).await?;
+        tokio::spawn(async move {
+            let mut emitted = 0_u64;
+            while !stop.load(Ordering::Acquire) {
+                let response = execute_raw(
+                    &mut client,
+                    &allocation_for(SERIAL_EMITTER, emitted),
+                    &metadata,
+                )
+                .await?;
+                if response.status
+                    != v1::execute_command_response::CompletionStatus::Committed as i32
+                {
+                    return Err(failure(format!(
+                        "emission {emitted} completed as {}",
+                        response.status
+                    )));
+                }
+                emitted += 1;
+            }
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(emitted)
+        })
+    };
+    tokio::time::sleep(SERIAL_LOAD).await;
+    stop.store(true, Ordering::Release);
+    let emitted = emitter.await??;
+    let mut ordered = 0;
+    for writer in writers {
+        ordered += writer.await??;
+    }
+    database.wait_for_outbox_idle(address).await?;
+
+    let (stdout, stderr) = daemon.shutdown()?;
+    let all = stdout
+        .iter()
+        .chain(stderr.iter())
+        .cloned()
+        .collect::<Vec<_>>();
+    let frames = frame_census(&all)?;
+    eprintln!(
+        "journaled-transitions: serial emitter, {emitted} events beside {ordered} ordered \
+         writes: {frames:?}"
+    );
+    let delivered = frames.get("success_transitions").copied().unwrap_or(0);
+    let decodes = frames.get("observe_decodes").copied().unwrap_or(u64::MAX);
+    if emitted == 0 || delivered < emitted {
+        return Err(failure(format!(
+            "{delivered} events delivered of {emitted} emitted"
+        )));
+    }
+    if decodes > delivered {
+        return Err(failure(format!(
+            "{decodes} full segment decodes under the writer lease for {delivered} delivered \
+             events; at most one per event"
+        )));
+    }
+    Ok(())
+}
