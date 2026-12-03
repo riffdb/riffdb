@@ -1328,6 +1328,16 @@ source-only.
      than the range end, is refused with the store unchanged.
 9. **Package.** WP-984 implements this amendment within its allowed paths.
 
+### Amendment 11: the `Fork` conversion keeps replicated authoritative state (proposed)
+
+The `Fork` conversion of Amendment 9 decision 3 and Amendment 10 decision 3
+keeps every `ReplicatedAuthoritative` row, the `VALIDATED_PREFIX_ENTITY_HEADS`
+table and the validated-prefix checkpoint meta row among them, since the
+designee holds identical rows at T, and drops only source-only state:
+`HISTORY`, `SOURCE_HOLDS`, `SourceOnly` meta, primary admission and the
+clean-close lifecycle row. The ADR-0353 switchover demotion is unchanged, and
+no SPEC text names the validated-prefix rows, so SPEC is unchanged.
+
 ## Options considered
 
 1. **Rebuild every member, even one at the predecessor tail:** simpler, but a
