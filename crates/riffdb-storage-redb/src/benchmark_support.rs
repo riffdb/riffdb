@@ -3430,10 +3430,22 @@ mod tests {
         assert!(sample.encoded_journal_bytes() > 0);
         assert_eq!(sample.mutation_census().len(), JournalTable::ALL.len());
         assert_eq!(sample.mutation_census()[0].table(), "meta");
-        // The closed census lists all journal tables in tag order.
+        // The closed census lists all journal tables in tag order, ending
+        // with the event-consumer slots ADR-0418 appended.
+        assert_eq!(
+            sample
+                .mutation_census()
+                .iter()
+                .map(JournalMutationCensusV1::table)
+                .collect::<Vec<_>>(),
+            JournalTable::ALL
+                .iter()
+                .map(|table| table.label())
+                .collect::<Vec<_>>()
+        );
         assert_eq!(
             sample.mutation_census().last().map(|entry| entry.table()),
-            Some("application_installation_campaigns")
+            Some("event_consumer_deliveries")
         );
         let observed_mutations = sample
             .mutation_census()

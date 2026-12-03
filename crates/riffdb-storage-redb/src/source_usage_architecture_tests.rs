@@ -858,9 +858,12 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // Renewed for ADR-0418 decision 9: Standard refuses a direct outbox
         // or event-consumer transition, the admission drain and its census
         // stages are deleted, and follower mode refuses both transitions;
-        // no table recipe changed.
+        // no table recipe changed. Renewed for WP-1012: offline archive
+        // restore and contract migration open through
+        // `open_with_commit_and_extent_profile`, a wrapper over the existing
+        // extent-profile open; no table recipe changed.
         "store.rs",
-        "abcfc030b04c36264b3b0b0ef430d3ef3c10ea367d805b1ad6fa2010313ecf20",
+        "6995c30ecb252c82cb55f00c64b658c3ee16bc28ca5206352e55e5bbbca7affa",
     ),
     (
         // Renewed for WP-978 (ADR-0399): `SourceCreation::LegacyFixture`,

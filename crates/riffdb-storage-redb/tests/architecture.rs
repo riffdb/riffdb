@@ -1544,12 +1544,21 @@ fn captured_immediate_owner_keeps_one_transaction_and_no_raw_mutation_escape() {
                 .find("OperationalWriteTransaction::from_checked_drain(")
                 .unwrap()
     );
+    // Reviewed for ADR-0418 decisions 1 and 9: no outbox or event-consumer
+    // transition commits directly under Standard, so the bounded background
+    // drain is gone. A direct write drains the whole published suffix with
+    // the located scan, and Standard refuses a transition attribution before
+    // it can take the writer gate.
     assert!(direct.replace(",)", ")").contains(
-        "apply_published_journal_suffix_with_limits(&transaction,runtime,bounded_background)"
+        "apply_published_journal_suffix_with_limits(&transaction,runtime,false)"
     ));
-    assert!(direct.contains(
-        "letbounded_background=matches!(source,riffdb_storage_api::ChangelogAttributionV3::OutboxTransition|riffdb_storage_api::ChangelogAttributionV3::EventConsumerTransition);"
-    ));
+    assert!(!direct.contains("bounded_background"));
+    let refusal = direct
+        .find(
+            "ifself.shared.application_commit_profile==RedbCommitProfile::Standard&&matches!(source,riffdb_storage_api::ChangelogAttributionV3::OutboxTransition|riffdb_storage_api::ChangelogAttributionV3::EventConsumerTransition){returnErr(storage_error(StorageErrorKind::InvariantViolation));}",
+        )
+        .expect("Standard refuses a direct outbox or event-consumer transition");
+    assert!(refusal < direct.find("self.shared.mutation_gate.acquire()?").unwrap());
     let commit = store
         .split_once("fncommit_with_observations(")
         .unwrap()
@@ -1584,10 +1593,13 @@ fn captured_immediate_owner_keeps_one_transaction_and_no_raw_mutation_escape() {
 
 #[test]
 fn operational_transaction_helpers_use_the_store_owned_transaction_type() {
+    // Reviewed for ADR-0418: consumer.rs reads only the published composite
+    // view, and its one write path, the Hardened direct transaction, moved to
+    // consumer_view.rs beside the Standard journal frame.
     for module in [
         "application.rs",
         "administration.rs",
-        "consumer.rs",
+        "consumer_view.rs",
         "columnar_projection_control.rs",
         "migration_stage.rs",
     ] {
@@ -1609,8 +1621,11 @@ fn direct_operation_owners_name_closed_changelog_attributions_before_admission()
     for (module, expected) in [
         ("application.rs", "DirectApplicationOrServiceAuditGroup"),
         ("administration.rs", "CapabilityAdministration"),
-        ("consumer.rs", "EventConsumerTransition"),
-        ("derived.rs", "OutboxTransition"),
+        // Reviewed for ADR-0418: each transition's Hardened direct write
+        // moved out of its repository module into its write module, which
+        // also stages the Standard journal frame.
+        ("consumer_view.rs", "EventConsumerTransition"),
+        ("derived/outbox_write.rs", "OutboxTransition"),
         (
             "columnar_projection_control.rs",
             "ColumnarProjectionControl",
