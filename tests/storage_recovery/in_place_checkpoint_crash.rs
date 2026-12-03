@@ -585,8 +585,8 @@ fn sealed_extents_whole(database: &Database) -> TestResult<()> {
 /// head: more than one round, so every command of the last round stays
 /// resolvable, and far fewer than a compact extent holds.
 const RETAINED_SEQUENCES: u64 = 512;
-/// Commands written between retirement polls, to keep checkpoints waking
-/// the retention lane without outrunning it.
+/// Commands written between the polls of the small-then-large test, to keep
+/// checkpoints waking the retention lane without outrunning it.
 const IDLE_ROUND: u64 = 8;
 /// Bound on the wait for retention to retire the first sealed extent.
 const RETIREMENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
@@ -619,9 +619,14 @@ async fn a_full_extent_retires_and_a_mid_extent_backup_restores() -> TestResult<
     }
     // Then let retention catch up: under saturating writes the lane keeps
     // up with only a fraction of the write rate (WP-761), so its watermark
-    // would never pass the first extent. A small round every few seconds
-    // keeps checkpoints waking the lane. Physical reclamation retires whole
-    // sealed extents only (ADR-0417 decision 10).
+    // would never pass the first extent; each poll leaves it two seconds
+    // unloaded. Physical reclamation retires whole sealed extents only
+    // (ADR-0417 decision 10), and the source history below an extent is
+    // reclaimed only under a license from two successive installed
+    // checkpoints. With outbox transitions journaled (ADR-0418) and no
+    // follower, this Compact node installs its checkpoints at fullness
+    // rotations only (no scheduled or on-demand cut ran here), so each poll
+    // writes an ordinary round to keep extents filling.
     let seen = database.sealed_extent_names()?;
     let deadline = std::time::Instant::now() + RETIREMENT_TIMEOUT;
     let retired = loop {
@@ -643,7 +648,7 @@ async fn a_full_extent_retires_and_a_mid_extent_backup_restores() -> TestResult<
             )));
         }
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        database.write(address, IDLE_ROUND, false).await?;
+        database.write(address, ORDERED_PER_ROUND, false).await?;
     };
     // One more round lands in the active extent, which stays part full: no
     // extent seals while it is written, so the round is checkpointed in
