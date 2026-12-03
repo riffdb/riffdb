@@ -84,7 +84,7 @@ fn outbox_claim_group_preserves_exact_status_cas_and_atomic_receipt() {
             )
         })
         .collect::<Vec<_>>();
-    let commits_before = ports.shared.outbox_stage_census.snapshot()[7][0];
+    let commits_before = ports.shared.outbox_stage_census.snapshot()[crate::outbox_stage_census::Stage::CommitFinish as usize][0];
     let prior_history = history(&ports);
     let OutboxClaimGroupResultV1::Complete(completion) = claim_group(&mut ports, claims.clone())
     else {
@@ -113,7 +113,7 @@ fn outbox_claim_group_preserves_exact_status_cas_and_atomic_receipt() {
     }
     // One transaction, one receipt, one primary commit for fifteen claims.
     assert_eq!(
-        ports.shared.outbox_stage_census.snapshot()[7][0] - commits_before,
+        ports.shared.outbox_stage_census.snapshot()[crate::outbox_stage_census::Stage::CommitFinish as usize][0] - commits_before,
         0,
         "a journaled transition makes no direct commit (ADR-0418 decision 1)"
     );
@@ -218,7 +218,7 @@ fn owned_outbox_port_preserves_atomic_claim_group_receipt() {
         })
         .collect::<Vec<_>>();
     let before = history(&ports);
-    let commits_before = ports.shared.outbox_stage_census.snapshot()[7][0];
+    let commits_before = ports.shared.outbox_stage_census.snapshot()[crate::outbox_stage_census::Stage::CommitFinish as usize][0];
     let mut dispatcher = ports.outbox_ports();
     assert!(dispatcher.supports_outbox_claim_groups());
     let OutboxClaimGroupResultV1::Complete(completion) = dispatcher
@@ -240,7 +240,7 @@ fn owned_outbox_port_preserves_atomic_claim_group_receipt() {
         );
     }
     assert_eq!(
-        ports.shared.outbox_stage_census.snapshot()[7][0] - commits_before,
+        ports.shared.outbox_stage_census.snapshot()[crate::outbox_stage_census::Stage::CommitFinish as usize][0] - commits_before,
         0,
         "a journaled transition makes no direct commit (ADR-0418 decision 1)"
     );

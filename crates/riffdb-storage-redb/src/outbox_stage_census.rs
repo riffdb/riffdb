@@ -2,33 +2,28 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-/// Closed private diagnostic stage labels, in snapshot order.
+/// The number of closed outbox native census stages.
 #[doc(hidden)]
-pub const OUTBOX_NATIVE_STAGE_LABELS_V1: [&str; 8] = [
-    "gate_wait",
-    "prefix_publish",
-    "checkpoint_wait",
-    "journal_take",
-    "engine_open",
-    "suffix_apply",
-    "begin_held",
-    "commit_finish",
-];
+pub const OUTBOX_NATIVE_STAGES_V1: usize = 4;
+
+/// Closed private diagnostic stage labels, in snapshot order. They time the
+/// Hardened profile's direct outbox commit; a Standard outbox transition is a
+/// journal frame and records none (`ADR-0418` decision 9 deleted the drain
+/// stages).
+#[doc(hidden)]
+pub const OUTBOX_NATIVE_STAGE_LABELS_V1: [&str; OUTBOX_NATIVE_STAGES_V1] =
+    ["gate_wait", "engine_open", "begin_held", "commit_finish"];
 
 #[derive(Clone, Copy)]
 pub(crate) enum Stage {
     GateWait,
-    PrefixPublish,
-    CheckpointWait,
-    JournalTake,
     EngineOpen,
-    SuffixApply,
     BeginHeld,
     CommitFinish,
 }
 
 pub(crate) struct Census {
-    values: [[AtomicU64; 3]; 8],
+    values: [[AtomicU64; 3]; OUTBOX_NATIVE_STAGES_V1],
 }
 impl Default for Census {
     fn default() -> Self {
@@ -38,7 +33,7 @@ impl Default for Census {
     }
 }
 impl Census {
-    pub(crate) fn snapshot(&self) -> [[u64; 3]; 8] {
+    pub(crate) fn snapshot(&self) -> [[u64; 3]; OUTBOX_NATIVE_STAGES_V1] {
         std::array::from_fn(|stage| {
             std::array::from_fn(|slot| self.values[stage][slot].load(Ordering::Relaxed))
         })
@@ -105,7 +100,7 @@ mod tests {
                 barrier.wait();
             }));
         }
-        assert_eq!(census.snapshot(), [[0; 3]; 8]);
+        assert_eq!(census.snapshot(), [[0; 3]; OUTBOX_NATIVE_STAGES_V1]);
         barrier.wait();
         barrier.wait();
         for worker in workers {
@@ -116,8 +111,8 @@ mod tests {
             values[Stage::CommitFinish as usize],
             [2, u64::MAX, u64::MAX - 1]
         );
-        assert_eq!(values[..7], [[0; 3]; 7]);
-        assert_eq!(Census::default().snapshot(), [[0; 3]; 8]);
+        assert_eq!(values[..3], [[0; 3]; 3]);
+        assert_eq!(Census::default().snapshot(), [[0; 3]; OUTBOX_NATIVE_STAGES_V1]);
     }
 
     // req: STO-030, STO-031, END-008
@@ -130,7 +125,7 @@ mod tests {
         ] {
             drop(census.measure(source, Stage::GateWait));
         }
-        assert_eq!(census.snapshot(), [[0; 3]; 8]);
+        assert_eq!(census.snapshot(), [[0; 3]; OUTBOX_NATIVE_STAGES_V1]);
         drop(census.measure(
             Some(riffdb_storage_api::ChangelogAttributionV3::OutboxTransition),
             Stage::GateWait,
@@ -138,6 +133,6 @@ mod tests {
         let values = census.snapshot();
         assert_eq!(values[0][0], 1);
         assert_eq!(values[0][1], values[0][2]);
-        assert_eq!(values[1..], [[0; 3]; 7]);
+        assert_eq!(values[1..], [[0; 3]; 3]);
     }
 }

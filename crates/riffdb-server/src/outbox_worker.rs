@@ -1196,7 +1196,7 @@ impl Drop for NativeStageDiagnostics {
         self.emit();
     }
 }
-pub(crate) fn emit_native_censuses(native: [[u64; 3]; 8], archive: Option<[[u64; 3]; 3]>) {
+pub(crate) fn emit_native_censuses(native: [[u64; 3]; riffdb_storage_redb::OUTBOX_NATIVE_STAGES_V1], archive: Option<[[u64; 3]; 3]>) {
     use crate::operational_logging::diagnostics::{Diagnostic, emit};
     emit(Diagnostic::OutboxNative(native));
     if let Some(archive) = archive {
@@ -1204,7 +1204,7 @@ pub(crate) fn emit_native_censuses(native: [[u64; 3]; 8], archive: Option<[[u64;
     }
 }
 
-pub(crate) fn format_native_stages(values: [[u64; 3]; 8]) -> String {
+pub(crate) fn format_native_stages(values: [[u64; 3]; riffdb_storage_redb::OUTBOX_NATIVE_STAGES_V1]) -> String {
     use std::fmt::Write as _;
     let mut line = String::from("riffdb-outbox-native-stages-v1");
     for (label, [count, sum, maximum]) in riffdb_storage_redb::OUTBOX_NATIVE_STAGE_LABELS_V1
@@ -1256,10 +1256,12 @@ mod native_stage_diagnostic_tests {
     // req: STO-030, STO-031, END-008
     #[test]
     fn outbox_native_stage_diagnostic_is_closed_bounded_and_numeric() {
-        let line = super::format_native_stages([[u64::MAX; 3]; 8]);
+        let line = super::format_native_stages(
+            [[u64::MAX; 3]; riffdb_storage_redb::OUTBOX_NATIVE_STAGES_V1],
+        );
         assert!(line.len() <= 1024);
         let fields: Vec<_> = line.split('\t').skip(1).collect();
-        assert_eq!(fields.len(), 8);
+        assert_eq!(fields.len(), riffdb_storage_redb::OUTBOX_NATIVE_STAGES_V1);
         for (field, expected) in fields
             .into_iter()
             .zip(riffdb_storage_redb::OUTBOX_NATIVE_STAGE_LABELS_V1)

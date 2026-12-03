@@ -15,7 +15,7 @@ pub(crate) enum Diagnostic<'a> {
     SourceTurn,
     SourceReclamation,
     DurableFlushGroups,
-    OutboxNative([[u64; 3]; 8]),
+    OutboxNative([[u64; 3]; riffdb_storage_redb::OUTBOX_NATIVE_STAGES_V1]),
     OutboxArchive([[u64; 3]; 3]),
     Startup,
     GraphStageLabels,

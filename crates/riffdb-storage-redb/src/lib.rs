@@ -74,7 +74,7 @@ mod outbox_stage_census;
 mod source_validation_pin;
 mod source_validation_read;
 #[doc(hidden)]
-pub use outbox_stage_census::OUTBOX_NATIVE_STAGE_LABELS_V1;
+pub use outbox_stage_census::{OUTBOX_NATIVE_STAGE_LABELS_V1, OUTBOX_NATIVE_STAGES_V1};
 mod checkpoint_rewrite;
 mod checkpoint_root;
 mod clean_close;

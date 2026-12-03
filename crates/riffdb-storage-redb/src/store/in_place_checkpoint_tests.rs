@@ -207,45 +207,6 @@ fn a_store_without_v3_recovery_roots_fences_an_in_place_checkpoint() {
     assert!(ports.shared.journal_checkpoint.lock().unwrap().is_none());
 }
 
-/// The consumer variant of the real-daemon
-/// `sustained_outbox_delivery_never_rotates_the_journal`, at the storage
-/// boundary: the consumer transition takes the same attributed-write
-/// admission and drain as the outbox one, so a daemon would add only a
-/// client-paced acknowledgement loop.
-// req: STO-032, REC-001, REC-002
-#[test]
-fn sustained_consumer_delivery_never_rotates_the_journal() {
-    // Each round grows the suffix past the 256-transition source bound with
-    // ordered (journaled) writes, then admits one event-consumer transition,
-    // which checkpoints the oversized suffix in place, waiting off the lease,
-    // and never rotates.
-    let (_scope, mut ports, _) = crate::changelog_v3_control_tests::fixture();
-    append_audits(&mut ports, 1, 1);
-    let generation = active_generation(&ports);
-    assert!(generation.is_some());
-    let mut next = 2;
-    for _ in 0..4 {
-        append_audits(&mut ports, next, 300);
-        next += 300;
-        let consumer = RedbOperationalPorts {
-            shared: Arc::clone(&ports.shared),
-        };
-        consumer
-            .begin_attributed_write(
-                riffdb_storage_api::ChangelogAttributionV3::EventConsumerTransition,
-            )
-            .unwrap()
-            .abort()
-            .unwrap();
-        assert_eq!(active_generation(&ports), generation);
-        assert!(!crate::journal::checkpoint_journal_path(&ports.shared.path).exists());
-        assert!(!crate::journal::spare_journal_path(&ports.shared.path).exists());
-    }
-    ports.shared.join_journal_sealer();
-    assert!(!crate::journal::sealed_journal_path(&ports.shared.path, generation.unwrap()).exists());
-    assert_eq!(redb_contents(&ports).2.len(), 1201 + 1);
-}
-
 fn extent_frames(ports: &RedbOperationalPorts) -> usize {
     ports
         .shared
@@ -285,15 +246,12 @@ fn an_in_lease_drain_keeps_the_extent_frame_count() {
         .unwrap()
         .suffix_physical_bytes;
     assert!(frames < crate::journal::extent_frames_upper_bound(used));
-    // An outbox transition drains the bounded suffix under the lease.
-    let outbox = RedbOperationalPorts {
+    // A direct administration write drains the bounded suffix under the
+    // lease.
+    let direct = RedbOperationalPorts {
         shared: Arc::clone(&ports.shared),
     };
-    outbox
-        .begin_attributed_write(riffdb_storage_api::ChangelogAttributionV3::OutboxTransition)
-        .unwrap()
-        .commit()
-        .unwrap();
+    direct.begin_write().unwrap().commit().unwrap();
     append_audits(&mut ports, next, 1);
     assert_eq!(extent_frames(&ports), frames + 1);
 }

@@ -2243,6 +2243,7 @@ mod tests {
     mod bootstrap_projection;
     pub(crate) mod follower_indexes;
     mod follower_projection;
+    mod journaled_transition_receipts;
     mod outbox_claim_group;
     mod outbox_completion;
     #[cfg(target_os = "linux")]

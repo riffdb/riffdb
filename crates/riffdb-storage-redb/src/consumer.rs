@@ -1517,11 +1517,14 @@ mod tests {
     // req: TXN-042, REC-001, STO-032
     #[test]
     fn pending_consumer_transition_refuses_incoherent_history_identity_before_durability() {
+        // The direct consumer commit exists only under Hardened (`ADR-0418`
+        // decision 8).
         let path = TestDatabasePath::new("pending-metadata-history-identity-refusal");
-        let mut store = RedbStore::open(&path.0).unwrap();
+        let hardened = crate::RedbCommitProfile::Hardened;
+        let mut store = RedbStore::open_with_commit_profile(&path.0, hardened).unwrap();
         store.initialize_database(test_database_id()).unwrap();
         drop(store);
-        let store = RedbStore::open(&path.0).unwrap();
+        let store = RedbStore::open_with_commit_profile(&path.0, hardened).unwrap();
         let ports = RedbOperationalPorts {
             shared: store.shared,
         };

@@ -150,11 +150,18 @@ slow-timeout = { period = "30s", terminate-after = 8, grace-period = "10s" }
 # ADR-0417's real-daemon cases. The crash test kills ten in-place
 # checkpoints (two triggers, five points), each followed by two reopens,
 # about 300 s in one process; the retirement case fills two compact extents
-# and then waits for online retention to retire one, about 130 s alone. The
-# sustained outbox case paces 71,680 ordered writes beside 224 deliveries,
-# about 190 to 230 s alone in a debug build. Keep every kill point, reopen,
-# turn and assertion.
-filter = 'binary_id(=riffdb-server::in_place_checkpoint_crash) | binary_id(=riffdb-server::sustained_delivery_in_place)'
+# and then waits for online retention to retire one, about 130 s alone. Keep
+# every kill point, reopen, turn and assertion.
+filter = 'binary_id(=riffdb-server::in_place_checkpoint_crash)'
+slow-timeout = { period = "30s", terminate-after = 20, grace-period = "10s" }
+
+[[profile.ci.overrides]]
+# ADR-0418's real-daemon cases. The sustained case loads 32 clients for 60 s
+# beside the outbox and a consumer, then drains and verifies the archive; the
+# crash case kills seven transition kinds at six steps each, every kill
+# followed by two reopens and a redelivery. Keep every load second, kill
+# point, reopen and assertion.
+filter = 'binary_id(=riffdb-server::journaled_transitions) | binary_id(=riffdb-server::journaled_outbox_crash)'
 slow-timeout = { period = "30s", terminate-after = 20, grace-period = "10s" }
 
 [[profile.ci.overrides]]

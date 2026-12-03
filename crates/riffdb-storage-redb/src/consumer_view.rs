@@ -233,6 +233,7 @@ pub(crate) struct ConsumerWrite {
 
 impl ConsumerWrite {
     pub(crate) fn begin(ports: &RedbOperationalPorts) -> Result<Self, StorageError> {
+        ports.refuse_transition_on_follower()?;
         if ports.standard_writer_journal_enabled() {
             // Under Standard there is no direct fallback: a fenced or not yet
             // open journal refuses the transition `Unavailable`.

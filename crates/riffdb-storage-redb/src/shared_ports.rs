@@ -99,7 +99,7 @@ impl RedbSharedPorts {
     /// outbox writer stage. Concurrent samples are diagnostic, not atomic
     /// completion receipts. Begin-held includes the other begin stages.
     #[doc(hidden)]
-    pub fn outbox_stage_census_v1(&self) -> [[u64; 3]; 8] {
+    pub fn outbox_stage_census_v1(&self) -> [[u64; 3]; crate::OUTBOX_NATIVE_STAGES_V1] {
         self.0.outbox_stage_census.snapshot()
     }
 

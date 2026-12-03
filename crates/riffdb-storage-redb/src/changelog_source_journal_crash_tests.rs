@@ -33,7 +33,7 @@ fn journaled_source_crash_child() {
         .load(std::sync::atomic::Ordering::Acquire);
     let write = ports
         .begin_attributed_write_unless_checkpointing(
-            ChangelogAttributionV3::OutboxTransition,
+            ChangelogAttributionV3::CatalogAdministration,
             true,
             &mut crate::store::WriteBeginTiming::default(),
         )

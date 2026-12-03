@@ -94,7 +94,7 @@ fn native_dispatch_claims_and_completes_sixteen_events_with_two_primary_commits(
         .repository()
         .shared
         .outbox_stage_census
-        .snapshot()[7][0];
+        .snapshot()[crate::outbox_stage_census::Stage::CommitFinish as usize][0];
     let history_before = journaled_history_sequence(dispatcher.repository());
     let report = dispatcher.dispatch_once().unwrap();
     assert_eq!(report.claims(), 16);
@@ -105,7 +105,7 @@ fn native_dispatch_claims_and_completes_sixteen_events_with_two_primary_commits(
             .repository()
             .shared
             .outbox_stage_census
-            .snapshot()[7][0]
+            .snapshot()[crate::outbox_stage_census::Stage::CommitFinish as usize][0]
             - before,
         0,
         "journaled transitions make no direct commit (ADR-0418 decision 1)"

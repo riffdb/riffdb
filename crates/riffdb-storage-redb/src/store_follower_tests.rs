@@ -8,6 +8,8 @@ mod command_prefix;
 mod epoch_step;
 #[path = "store_follower_tests/indexes.rs"]
 mod indexes;
+#[path = "store_follower_tests/journaled_transitions.rs"]
+mod journaled_transitions;
 #[path = "store_follower_tests/migration_cutover.rs"]
 mod migration_cutover;
 use super::*;

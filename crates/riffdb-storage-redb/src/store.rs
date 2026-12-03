@@ -3496,6 +3496,16 @@ impl RedbOperationalPorts {
         self.shared.bounded_startup.load(Ordering::Acquire)
     }
 
+    /// Follower mode refuses every outbox and event-consumer transition
+    /// `Unavailable`: a follower applies them only as replicated history
+    /// through its one applier (`ADR-0418` decision 7, REP-002).
+    pub(crate) fn refuse_transition_on_follower(&self) -> Result<(), StorageError> {
+        if self.shared.is_follower_mode() {
+            return Err(storage_error(StorageErrorKind::Unavailable));
+        }
+        Ok(())
+    }
+
     pub(crate) fn standard_writer_journal_enabled(&self) -> bool {
         self.shared.application_commit_profile == RedbCommitProfile::Standard
     }
@@ -3814,6 +3824,18 @@ impl RedbOperationalPorts {
         admits_proposed: bool,
     ) -> Result<Option<RedbWriteAccess>, StorageError> {
         crate::changelog_v3_write::require_direct_attribution(source)?;
+        // Under Standard every outbox and event-consumer transition is a
+        // journal frame (`ADR-0418` decisions 1 and 9): none commits directly
+        // or drains the journal suffix.
+        if self.shared.application_commit_profile == RedbCommitProfile::Standard
+            && matches!(
+                source,
+                riffdb_storage_api::ChangelogAttributionV3::OutboxTransition
+                    | riffdb_storage_api::ChangelogAttributionV3::EventConsumerTransition
+            )
+        {
+            return Err(storage_error(StorageErrorKind::InvariantViolation));
+        }
         use crate::outbox_stage_census::Stage;
         let stage = |stage| self.shared.outbox_stage_census.measure(Some(source), stage);
         let wait_span = stage(Stage::GateWait);
@@ -3833,9 +3855,7 @@ impl RedbOperationalPorts {
         if self.shared.write_fenced.load(Ordering::Acquire) || sealed {
             return Err(storage_error(StorageErrorKind::Unavailable));
         }
-        let publish_span = stage(Stage::PrefixPublish);
         self.shared.publish_pending_journal_prefix()?;
-        drop(publish_span);
         if let Some(pending) = pending_retention {
             if source != riffdb_storage_api::ChangelogAttributionV3::RetentionPrune {
                 return Err(storage_error(StorageErrorKind::InvariantViolation));
@@ -3846,56 +3866,6 @@ impl RedbOperationalPorts {
                     timing.drain_us = elapsed_us(gate_acquired, Instant::now());
                 }
                 return Ok(None);
-            }
-        }
-        #[cfg(feature = "test-fixtures")]
-        if source == riffdb_storage_api::ChangelogAttributionV3::EventConsumerTransition
-            && let Some(controller) = &self.shared.test_controller
-        {
-            controller.checkpoint_test_pause(
-                crate::hooks::RedbCheckpointTestPoint::BeforeConsumerCheckpointPreparation,
-            );
-        }
-        let bounded_background = matches!(
-            source,
-            riffdb_storage_api::ChangelogAttributionV3::OutboxTransition
-                | riffdb_storage_api::ChangelogAttributionV3::EventConsumerTransition
-        );
-        if bounded_background {
-            self.shared.poll_async_checkpoint_locked(false)?;
-            let oversized = self
-                .shared
-                .journal_runtime
-                .lock()
-                .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?
-                .as_ref()
-                .is_some_and(|runtime| {
-                    runtime.suffix_transitions > crate::journal::SOURCE_SUFFIX_TRANSITIONS
-                        || runtime.suffix_bytes > crate::journal::SOURCE_SUFFIX_BYTES
-                });
-            if oversized {
-                #[cfg(feature = "test-fixtures")]
-                if let Some(controller) = &self.shared.test_controller {
-                    controller.checkpoint_test_pause(
-                        crate::hooks::RedbCheckpointTestPoint::BeforeOutboxCheckpointPreparation,
-                    );
-                }
-                // An oversized suffix yields: this admission starts an
-                // in-place checkpoint if none is in flight, releases the
-                // lease, waits for it off the lease, and retries (ADR-0417
-                // decision 9). It rotates only when the extent is full.
-                self.shared.start_async_checkpoint_for_direct_write()?;
-            }
-            if self.shared.async_checkpoint_in_flight()? {
-                drop(lease);
-                return Ok(None);
-            }
-            if oversized {
-                // Failure to checkpoint a fully published suffix is an
-                // invariant failure, never permission to drain it under the
-                // writer gate.
-                self.shared.fence_writes();
-                return Err(storage_error(StorageErrorKind::InvariantViolation));
             }
         }
         if yield_to_checkpoint {
@@ -3918,17 +3888,13 @@ impl RedbOperationalPorts {
             self.shared
                 .checkpoint_published_journal_suffix_for_barrier()?;
         }
-        let checkpoint_span = stage(Stage::CheckpointWait);
         self.shared.poll_async_checkpoint_locked(true)?;
-        drop(checkpoint_span);
         // Publication and checkpoint installation are complete under this
         // mutation lease. Pin that exact logical predecessor before taking
         // its runtime suffix and materializing it in the private transaction.
         // A later physical-root capture would omit commands in that drain.
         let direct_predecessor = self.shared.begin_composite_operational_read()?;
-        let take_span = stage(Stage::JournalTake);
         let journal_checkpoint = self.shared.take_published_journal_suffix_locked(true)?;
-        drop(take_span);
         let engine_span = stage(Stage::EngineOpen);
         let mut transaction = match self.shared.database.begin_write() {
             Ok(transaction) => transaction,
@@ -3944,12 +3910,11 @@ impl RedbOperationalPorts {
         transaction
             .set_durability(Durability::Immediate)
             .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
-        let apply_span = stage(Stage::SuffixApply);
         let footprint = if let Some(runtime) = journal_checkpoint.as_ref() {
             match self.shared.apply_published_journal_suffix_with_limits(
                 &transaction,
                 runtime,
-                bounded_background,
+                false,
             ) {
                 Ok(footprint) => footprint,
                 Err(error) => {
@@ -3983,7 +3948,6 @@ impl RedbOperationalPorts {
         };
         let mut footprint = footprint;
         footprint.combine(self.shared.carried_hold_footprint(&carried_holds));
-        drop(apply_span);
         if let Some(timing) = timing {
             timing.drain_us = elapsed_us(gate_acquired, std::time::Instant::now());
         }

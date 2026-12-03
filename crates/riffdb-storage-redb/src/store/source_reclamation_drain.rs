@@ -298,4 +298,23 @@ impl SharedRedb {
         self.poll_async_checkpoint_locked(true)?;
         self.materialize_published_suffix_for_barrier(true)
     }
+
+    /// Runs one ordinary asynchronous in-place checkpoint of the published
+    /// suffix: started under the writer lease, materialized off it, and
+    /// installed under it. Returns the installation's outcome.
+    pub(crate) fn checkpoint_in_place_for_test(self: &Arc<Self>) -> Result<(), StorageError> {
+        let lease = self.mutation_gate.acquire()?;
+        self.start_async_checkpoint_for_direct_write()?;
+        let completion = self
+            .journal_checkpoint
+            .lock()
+            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?
+            .as_ref()
+            .and_then(|checkpoint| checkpoint.completion.clone())
+            .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
+        drop(lease);
+        let _ = completion.poll(true);
+        let _lease = self.mutation_gate.acquire()?;
+        self.poll_async_checkpoint_locked(false)
+    }
 }

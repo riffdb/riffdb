@@ -17,6 +17,7 @@ pub(super) struct OutboxWrite<'a> {
 
 impl<'a> OutboxWrite<'a> {
     pub(super) fn begin(ports: &'a RedbOperationalPorts) -> Result<Self, StorageError> {
+        ports.refuse_transition_on_follower()?;
         let (access, sequenced) = if ports.standard_writer_journal_enabled() {
             // Under Standard there is no direct fallback: a fenced or not yet
             // open journal refuses the transition `Unavailable`.

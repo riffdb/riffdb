@@ -230,6 +230,9 @@ struct Case {
     consumer: CallMetadata,
     /// Every allocation's commit sequence, in order.
     allocated: Vec<u64>,
+    /// The allocations committed by a dying daemon and adopted after it,
+    /// whose ordinal the next step retries.
+    adopted: Vec<u64>,
     next_ordinal: u64,
 }
 
@@ -264,6 +267,7 @@ impl Case {
             module_hash,
             consumer,
             allocated: Vec::new(),
+            adopted: Vec::new(),
             next_ordinal: 0,
         })
     }
@@ -278,6 +282,19 @@ impl Case {
         )
         .await?;
         self.next_ordinal += 1;
+        // A retried ordinal whose first attempt committed under the dying
+        // daemon replays its idempotent outcome: the commit
+        // `adopt_unacknowledged` already recorded, never a second event.
+        if self.adopted.contains(&response.commit_sequence) {
+            return Ok(response.commit_sequence);
+        }
+        if self.allocated.contains(&response.commit_sequence) {
+            return Err(failure(format!(
+                "allocation {} returned the recorded commit {}",
+                self.next_ordinal - 1,
+                response.commit_sequence
+            )));
+        }
         self.allocated.push(response.commit_sequence);
         Ok(response.commit_sequence)
     }
@@ -310,6 +327,7 @@ impl Case {
             match ports.read_outbox_status(event_id)? {
                 OutboxStatusReadResultV1::Status(_) => {
                     self.allocated.push(next);
+                    self.adopted.push(next);
                     next += 1;
                 }
                 OutboxStatusReadResultV1::AuthoritativeIntentMissing => return Ok(()),

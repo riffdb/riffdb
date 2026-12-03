@@ -26,8 +26,6 @@ pub enum RedbCheckpointTestPoint {
     BeforeCommandApply,
     BeforeSealPublication,
     BeforeSparePreparation,
-    BeforeOutboxCheckpointPreparation,
-    BeforeConsumerCheckpointPreparation,
     BeforeLocatorJobSourceRelease,
     BeforeFinalCleanCommit,
     LocatorCloseDrainWaiting,

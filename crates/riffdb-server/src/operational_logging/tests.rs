@@ -60,7 +60,9 @@ fn outbox_native_censuses_use_the_checked_json_sink_and_shared_drain() {
         bridge: None,
     };
     tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
-        crate::outbox_worker::emit_native_censuses([[u64::MAX; 3]; 8], Some([[u64::MAX; 3]; 3]));
+        crate::outbox_worker::emit_native_censuses(
+            [[u64::MAX; 3]; riffdb_storage_redb::OUTBOX_NATIVE_STAGES_V1],
+            Some([[u64::MAX; 3]; 3]));
     });
     drop(guard);
     let raw = output.0.lock().unwrap().clone();

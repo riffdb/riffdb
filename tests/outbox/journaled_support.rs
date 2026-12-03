@@ -23,15 +23,10 @@ pub(crate) const CONSUMER_NAME: &str = "journaled-transition-consumer";
 
 /// Budget organizations of this test, distinct from the shared harness's.
 pub(crate) const ORGANIZATION_PREFIX: u8 = 0x6d;
-/// Every census stage that belongs to a direct commit or a suffix drain:
-/// none may run for an outbox or event-consumer transition.
-pub(crate) const DRAIN_STAGES: [&str; 5] = [
-    "checkpoint_wait",
-    "journal_take",
-    "engine_open",
-    "suffix_apply",
-    "commit_finish",
-];
+/// Every outbox native census stage. They time only a direct commit (the
+/// drain stages were deleted with the drain, `ADR-0418` decision 9), so none
+/// may run for a Standard outbox transition.
+pub(crate) const DRAIN_STAGES: [&str; 4] = ["gate_wait", "engine_open", "begin_held", "commit_finish"];
 
 pub(crate) fn organization(client: u64) -> [u8; 16] {
     let mut organization_id = [ORGANIZATION_PREFIX; 16];

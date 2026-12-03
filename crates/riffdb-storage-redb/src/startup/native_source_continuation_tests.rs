@@ -84,7 +84,7 @@ fn native_prune_then_outbox_drain_preserves_source_validation_qualification() {
     let stages = ports.shared_ports().outbox_stage_census_v1();
     assert_eq!(
         stages.map(|stage| stage[0]),
-        [0; 8],
+        [0; crate::OUTBOX_NATIVE_STAGES_V1],
         "journaled claim and completion make no direct commit and no drain (ADR-0418)"
     );
     let epoch = ports
