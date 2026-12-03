@@ -22,7 +22,7 @@ riffdb-columnar = { version = "0.2.5", path = "../riffdb-columnar", default-feat
 riffdb-proto = { version = "0.2.5", path = "../riffdb-proto" }
 riffdb-storage-api = { version = "0.2.5", path = "../riffdb-storage-api" }
 riffdb-types = { version = "0.2.5", path = "../riffdb-types" }
-sha2 = { version = "=0.11.1", default-features = false }
+sha2 = { version = "=0.11.3", default-features = false }
 tempfile = { workspace = true, optional = true }
 
 [dev-dependencies]
