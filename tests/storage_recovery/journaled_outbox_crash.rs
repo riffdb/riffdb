@@ -641,13 +641,17 @@ impl Case {
         };
         let (delivered, delivering) = (count("Delivered"), count("Delivering"));
         let absent = count("AbsentInitialPending");
-        let first_page = if durable { delivered } else { delivering };
+        // The backlog fills two pages before the worker dispatches, so its
+        // first page is full: a durable combined frame delivered all of it
+        // and claimed the next full page; one lost at the kill leaves the
+        // first page claimed alone.
         let expected = if durable {
-            (1..=PAGE).contains(&delivered) && delivering == PAGE
+            delivered == PAGE && delivering == PAGE
         } else {
-            delivered == 0 && (1..=PAGE).contains(&delivering)
+            delivered == 0 && delivering == PAGE
         };
-        if !expected || absent != batch.len() - first_page - if durable { PAGE } else { 0 } {
+        let claimed = if durable { 2 * PAGE } else { PAGE };
+        if !expected || absent != batch.len() - claimed {
             return Err(failure(format!(
                 "{point}: {delivered} Delivered, {delivering} Delivering, {absent} absent of {}",
                 batch.len()
