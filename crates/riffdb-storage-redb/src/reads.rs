@@ -308,6 +308,53 @@ impl AuthoritativePointReader for RedbOperationalPorts {
         &self,
         sequence: CommitSequence,
     ) -> Result<Option<StoredCommitRecordV1>, StorageError> {
+        self.read_commit_with(sequence, None)
+    }
+
+    fn read_provenance(
+        &self,
+        provenance_id: ProvenanceId,
+    ) -> Result<Option<StoredProvenanceRecordV1>, StorageError> {
+        self.read_provenance_inner(provenance_id)
+    }
+
+    fn read_durable_event(
+        &self,
+        event_id: EventId,
+    ) -> Result<Option<StoredDurableEventV1>, StorageError> {
+        self.read_durable_event_with(event_id, None)
+    }
+}
+
+impl RedbOperationalPorts {
+    /// [`AuthoritativePointReader::read_commit`] through `segments`, which a
+    /// caller reading many commits of the same command segments holds for one
+    /// bounded request. Every result and refusal is the one without it.
+    #[doc(hidden)]
+    pub fn read_commit_remembering(
+        &self,
+        sequence: CommitSequence,
+        segments: &crate::RedbSegmentMemo,
+    ) -> Result<Option<StoredCommitRecordV1>, StorageError> {
+        self.read_commit_with(sequence, Some(&segments.0))
+    }
+
+    /// [`AuthoritativePointReader::read_durable_event`] through `segments`,
+    /// as [`Self::read_commit_remembering`].
+    #[doc(hidden)]
+    pub fn read_durable_event_remembering(
+        &self,
+        event_id: EventId,
+        segments: &crate::RedbSegmentMemo,
+    ) -> Result<Option<StoredDurableEventV1>, StorageError> {
+        self.read_durable_event_with(event_id, Some(&segments.0))
+    }
+
+    fn read_commit_with(
+        &self,
+        sequence: CommitSequence,
+        segments: Option<&crate::command_authority::SegmentMemo>,
+    ) -> Result<Option<StoredCommitRecordV1>, StorageError> {
         let transaction = self.begin_composite_read()?;
         // A sequence directly addresses one bounded authority row. It does not
         // depend on a complete population locator proof: damaged unrelated
@@ -316,7 +363,15 @@ impl AuthoritativePointReader for RedbOperationalPorts {
         // its deletion becomes visible, so loading it after capturing the
         // snapshot classifies an absent pruned row as HistoryPruned.
         let watermark = self.shared.retention_watermark();
-        let Some(record) = commit_at_access(&transaction, sequence)? else {
+        let record = match segments {
+            Some(segments) => crate::command_authority::commit_at_access_remembering(
+                &transaction,
+                sequence,
+                segments,
+            )?,
+            None => commit_at_access(&transaction, sequence)?,
+        };
+        let Some(record) = record else {
             if crate::retention::sequence_covered_by_watermark(sequence.get(), watermark) {
                 return Err(storage_error(StorageErrorKind::HistoryPruned));
             }
@@ -325,7 +380,7 @@ impl AuthoritativePointReader for RedbOperationalPorts {
         Ok(Some(record))
     }
 
-    fn read_provenance(
+    fn read_provenance_inner(
         &self,
         provenance_id: ProvenanceId,
     ) -> Result<Option<StoredProvenanceRecordV1>, StorageError> {
@@ -372,18 +427,25 @@ impl AuthoritativePointReader for RedbOperationalPorts {
         Ok(Some(record))
     }
 
-    fn read_durable_event(
+    fn read_durable_event_with(
         &self,
         event_id: EventId,
+        segments: Option<&crate::command_authority::SegmentMemo>,
     ) -> Result<Option<StoredDurableEventV1>, StorageError> {
         let transaction = self.begin_composite_read()?;
         // Verified at open and raised by online retention (see read_commit).
         let watermark = self.shared.retention_watermark();
         // Event ids carry their owning sequence. Resolve its one captured
         // authority row directly, independently of unrelated locator failures.
-        if let Some(crate::command_authority::CommandAuthorityMember::CapsuleV2(capsule)) =
-            command_member_at_access(&transaction, event_id.commit_sequence())?
-        {
+        let member = match segments {
+            Some(segments) => crate::command_authority::command_member_at_access_remembering(
+                &transaction,
+                event_id.commit_sequence(),
+                segments,
+            )?,
+            None => command_member_at_access(&transaction, event_id.commit_sequence())?,
+        };
+        if let Some(crate::command_authority::CommandAuthorityMember::CapsuleV2(capsule)) = member {
             if capsule.base().commit_sequence() != event_id.commit_sequence() {
                 return Err(corrupt());
             }

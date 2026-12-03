@@ -2618,6 +2618,28 @@ impl AuthoritativePointReader for SharedRedbOperationalPorts {
     }
 }
 
+impl SharedRedbOperationalPorts {
+    /// One commit read through `segments`, held for one bounded request.
+    pub(crate) fn read_commit_remembering(
+        &self,
+        sequence: CommitSequence,
+        segments: &riffdb_storage_redb::RedbSegmentMemo,
+    ) -> Result<Option<StoredCommitRecordV1>, StorageError> {
+        self.shared.read_commit_remembering(sequence, segments)
+    }
+
+    /// One durable event read through `segments`, held for one bounded
+    /// request.
+    pub(crate) fn read_durable_event_remembering(
+        &self,
+        event_id: EventId,
+        segments: &riffdb_storage_redb::RedbSegmentMemo,
+    ) -> Result<Option<StoredDurableEventV1>, StorageError> {
+        self.shared
+            .read_durable_event_remembering(event_id, segments)
+    }
+}
+
 impl PartitionEventRouteReader for SharedRedbOperationalPorts {
     fn scan_partition_event_routes(
         &self,

@@ -81,6 +81,14 @@ mod clean_close;
 mod codec;
 mod columnar_projection_control;
 mod command_authority;
+
+/// The last command segment one bounded request decoded, reused only for
+/// identical row bytes (`ADR-0286`), so a request reading many events or
+/// commits of one segment decodes it once. Every result and refusal is the
+/// one a read without it yields. Hold one per request, never across them.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct RedbSegmentMemo(pub(crate) command_authority::SegmentMemo);
 mod command_prefix;
 mod command_segment_preparation;
 mod compaction;

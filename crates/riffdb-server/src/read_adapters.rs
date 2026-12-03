@@ -1683,10 +1683,74 @@ impl AuthoritativeReadPort for ServerAuthoritativeReadPort {
     }
 }
 
+/// The reader one reactive event window replays through: every event and
+/// commit read of the window shares one segment memo, so a window of events
+/// from few command segments decodes each segment once instead of twice per
+/// event. Reads are otherwise the storage's own, result for result.
+struct WindowReader<'a> {
+    storage: &'a SharedRedbOperationalPorts,
+    segments: riffdb_storage_redb::RedbSegmentMemo,
+}
+
+impl riffdb_storage_api::AuthoritativePointReader for WindowReader<'_> {
+    fn read_entity(
+        &self,
+        target: &riffdb_storage_api::EntityTarget,
+    ) -> Result<Option<riffdb_storage_api::StoredEntityRecordV1>, StorageError> {
+        riffdb_storage_api::AuthoritativePointReader::read_entity(self.storage, target)
+    }
+
+    fn read_stored_outcome(
+        &self,
+        identity: &riffdb_storage_api::IdempotencyIdentity,
+    ) -> Result<Option<riffdb_storage_api::StoredOutcomeV1>, StorageError> {
+        riffdb_storage_api::AuthoritativePointReader::read_stored_outcome(self.storage, identity)
+    }
+
+    fn read_commit(
+        &self,
+        sequence: riffdb_types::CommitSequence,
+    ) -> Result<Option<riffdb_storage_api::StoredCommitRecordV1>, StorageError> {
+        self.storage
+            .read_commit_remembering(sequence, &self.segments)
+    }
+
+    fn read_provenance(
+        &self,
+        provenance_id: riffdb_types::ProvenanceId,
+    ) -> Result<Option<riffdb_storage_api::StoredProvenanceRecordV1>, StorageError> {
+        riffdb_storage_api::AuthoritativePointReader::read_provenance(self.storage, provenance_id)
+    }
+
+    fn read_durable_event(
+        &self,
+        event_id: riffdb_types::EventId,
+    ) -> Result<Option<riffdb_storage_api::StoredDurableEventV1>, StorageError> {
+        self.storage
+            .read_durable_event_remembering(event_id, &self.segments)
+    }
+}
+
+impl riffdb_storage_api::PartitionEventRouteReader for WindowReader<'_> {
+    fn scan_partition_event_routes(
+        &self,
+        request: riffdb_storage_api::EventRouteScanRequestV1,
+    ) -> Result<riffdb_storage_api::EventRouteScanV1, StorageError> {
+        riffdb_storage_api::PartitionEventRouteReader::scan_partition_event_routes(
+            self.storage,
+            request,
+        )
+    }
+}
+
 fn read_reactive_event_window(
     storage: &SharedRedbOperationalPorts,
     request: AuthoritativeReactiveEventWindowRequest,
 ) -> Result<AuthoritativeReactiveEventWindow, AuthoritativeReadError> {
+    let reader = WindowReader {
+        storage,
+        segments: riffdb_storage_redb::RedbSegmentMemo::default(),
+    };
     let (stream, after, limit, history_incarnation) = request.into_parts();
     let route_limit = EventRoutePageLimit::new(
         std::num::NonZeroU16::new(limit).ok_or(AuthoritativeReadError::Integrity)?,
@@ -1697,7 +1761,7 @@ fn read_reactive_event_window(
     let mut last_scanned_upper = None;
 
     for _ in 0..MAX_REACTIVE_EVENT_WINDOW_ROUTE_PAGES {
-        let page = match stream.replay_page(storage, position, route_limit, history_incarnation) {
+        let page = match stream.replay_page(&reader, position, route_limit, history_incarnation) {
             Ok(page) => page,
             Err(error)
                 if after.is_none()

@@ -781,7 +781,25 @@ pub(crate) fn commit_at_access(
     access: &RedbReadAccess,
     sequence: CommitSequence,
 ) -> Result<Option<StoredCommitRecordV1>, StorageError> {
-    if let Some(member) = command_member_at_access(access, sequence)? {
+    commit_at_access_inner(access, sequence, None)
+}
+
+/// [`commit_at_access`], reusing a segment `segments` already decoded from
+/// the same row bytes. The result, including every refusal, is identical.
+pub(crate) fn commit_at_access_remembering(
+    access: &RedbReadAccess,
+    sequence: CommitSequence,
+    segments: &SegmentMemo,
+) -> Result<Option<StoredCommitRecordV1>, StorageError> {
+    commit_at_access_inner(access, sequence, Some(segments))
+}
+
+fn commit_at_access_inner(
+    access: &RedbReadAccess,
+    sequence: CommitSequence,
+    segments: Option<&SegmentMemo>,
+) -> Result<Option<StoredCommitRecordV1>, StorageError> {
+    if let Some(member) = command_member_at_access_inner(access, sequence, segments)? {
         return Ok(Some(member.base().commit().clone()));
     }
     let key = encode_application_sequence_key(sequence);

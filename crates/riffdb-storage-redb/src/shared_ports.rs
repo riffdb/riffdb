@@ -295,6 +295,28 @@ impl RedbSharedPorts {
         Self(shared)
     }
 
+    /// [`RedbOperationalPorts::read_commit_remembering`].
+    #[doc(hidden)]
+    pub fn read_commit_remembering(
+        &self,
+        sequence: CommitSequence,
+        segments: &crate::RedbSegmentMemo,
+    ) -> Result<Option<StoredCommitRecordV1>, StorageError> {
+        self.operational()
+            .read_commit_remembering(sequence, segments)
+    }
+
+    /// [`RedbOperationalPorts::read_durable_event_remembering`].
+    #[doc(hidden)]
+    pub fn read_durable_event_remembering(
+        &self,
+        event_id: EventId,
+        segments: &crate::RedbSegmentMemo,
+    ) -> Result<Option<StoredDurableEventV1>, StorageError> {
+        self.operational()
+            .read_durable_event_remembering(event_id, segments)
+    }
+
     /// Temporary operational view for trait delegation inside this crate only.
     ///
     /// Not public: callers outside this crate must use the `&self` port traits

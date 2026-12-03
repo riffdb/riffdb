@@ -252,6 +252,48 @@ fn a_pending_page_decodes_its_command_segment_once() {
     assert_eq!(scanned, 1, "segment decodes for a page of sixteen events");
 }
 
+/// A reactive event window reads each event and then its commit. Through one
+/// `RedbSegmentMemo` the event and commit reads of sixteen commands in one
+/// segment decode it once and return exactly what the unremembered reads
+/// return; without it each read decodes the segment again.
+// req: REC-007
+#[test]
+fn a_window_of_event_and_commit_reads_decodes_its_segment_once() {
+    use riffdb_storage_api::AuthoritativePointReader;
+    let (_path, ports) = operational("segment-memo-window");
+    let ids = seed_segment(&ports, 16);
+    let decodes = || crate::history_stub::SEGMENT_DECODES.with(std::cell::Cell::get);
+    let memo = crate::RedbSegmentMemo::default();
+    let before = decodes();
+    let remembered = ids
+        .iter()
+        .map(|&event_id| {
+            (
+                ports
+                    .read_durable_event_remembering(event_id, &memo)
+                    .unwrap()
+                    .expect("segment-owned event"),
+                ports
+                    .read_commit_remembering(event_id.commit_sequence(), &memo)
+                    .unwrap()
+                    .expect("segment-owned commit"),
+            )
+        })
+        .collect::<Vec<_>>();
+    let window = decodes() - before;
+    for (&event_id, (event, commit)) in ids.iter().zip(remembered) {
+        assert_eq!(Some(event), ports.read_durable_event(event_id).unwrap());
+        assert_eq!(
+            Some(commit),
+            ports.read_commit(event_id.commit_sequence()).unwrap()
+        );
+    }
+    assert_eq!(
+        window, 1,
+        "segment decodes for a window of sixteen commands"
+    );
+}
+
 #[test]
 fn claim_group_missing_authority_aborts_every_match() {
     let (_path, mut ports) = operational("outbox-claim-group-refusal");
