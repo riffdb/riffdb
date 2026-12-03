@@ -1886,7 +1886,15 @@ amend Stage B so the asynchronous tier precedes and does not require consensus.
   from that leader's contact within the lease duration since its last restart
   and vote change, and its applied latest designation was made in that term;
   otherwise it MUST answer `UNAVAILABLE`. A joiner MUST NOT treat a round with
-  any `UNAVAILABLE` answer as showing its join file stale.
+  any `UNAVAILABLE` answer as showing its join file stale. A member that answers
+  `NOT_DESIGNEE` MUST name in that answer the node id of the designee its
+  applied latest designation names, from the view the known-leader rule
+  admitted, and MUST give it only on a stream bound to a member on its cluster
+  listener. A joiner MUST treat a round as showing its join file stale only when
+  every other member the file records answers `NOT_DESIGNEE` naming the same
+  node and the file records no member with that node id, or when the designee
+  answers `FOREIGN_LINEAGE`; a round whose answers name a member the file
+  records, or name different nodes, MUST be retried.
 - `CPC-031`: A control-plane member MUST serve control RPCs from an endpoint its
   process holds, authorised only by `CPC-021`'s member binding under `CPC-022`'s
   checks, whether its data generation is serving, quarantined, restarting,

@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-11-29
 accepted: 2026-11-30
-acceptance: 'maintainer, in session, 2026-11-30: exact text, with its annex text, accepted as it stands at 0281d6d80; Amendment 1 accepted in session, 2026-11-30, exact text as it stands at f5dd582c8; Amendment 2 accepted in session, 2026-11-30, exact text as it stands at c4c8ed9af; Amendment 3 accepted in session, 2026-12-02, exact text as it stands at 8e67050c6; Amendment 4 accepted in session, 2026-12-02, exact text as it stands at 8c420c50a; Amendment 5 accepted in session, 2026-12-02, exact text as it stands at b7a328a95; Amendment 5 item 9 accepted in session, 2026-12-02, exact text as it stands at 9bd0e0067; Amendment 6 accepted in session, 2026-12-02, exact text as it stands at ed060ec15'
+acceptance: 'maintainer, in session, 2026-11-30: exact text, with its annex text, accepted as it stands at 0281d6d80; Amendment 1 accepted in session, 2026-11-30, exact text as it stands at f5dd582c8; Amendment 2 accepted in session, 2026-11-30, exact text as it stands at c4c8ed9af; Amendment 3 accepted in session, 2026-12-02, exact text as it stands at 8e67050c6; Amendment 4 accepted in session, 2026-12-02, exact text as it stands at 8c420c50a; Amendment 5 accepted in session, 2026-12-02, exact text as it stands at b7a328a95; Amendment 5 item 9 accepted in session, 2026-12-02, exact text as it stands at 9bd0e0067; Amendment 6 accepted in session, 2026-12-02, exact text as it stands at ed060ec15; Amendment 7 accepted in session, 2026-12-03, exact text as it stands at 5026fa0f5'
 requires: [ADR-0387, ADR-0326, ADR-0403, ADR-0405, ADR-0408]
 amends:
   - ADR-0387 decision 8, by meeting its registration rule with fresh audited registrations at the new primary's lineage; decision 10, by replacing premise U6 with decisions 1 to 3 here; decision 11 and annex 4.5, by admitting decision 3's rebuild beside truncation; and annex 4.6 and section 6, by the annex text decision 5 names.
@@ -801,7 +801,7 @@ sender by that term, not by the snapshot's age.
       bootstrap completes. RED: the unpatched receiver ignores the field and
       completes.
 
-### Amendment 7: a member that is not the designee names it (proposed)
+### Amendment 7: a member that is not the designee names it (accepted 2026-12-03)
 
 WP-984 found on 2026-12-03 that Amendment 4 decision 10's dead-designee test
 contradicts decision 6. The test refuses start as `JoinFileStale` when every
