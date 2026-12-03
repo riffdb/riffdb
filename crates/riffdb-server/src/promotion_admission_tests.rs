@@ -485,6 +485,7 @@ async fn a_designation_shares_the_bounded_handoff_and_never_joins_a_pending_atte
             accepted_loss: false,
         },
         reports: std::collections::BTreeMap::new(),
+        initiator: riffdb_replication::ControlPromotionInitiator::ControlPlane,
     };
     let (controller, mut receiver) = PromotionController::channel();
     let first = controller.submit_designation(designated()).unwrap();

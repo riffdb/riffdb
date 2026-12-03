@@ -254,12 +254,15 @@ pub trait AdministrationApplication: Send + Sync {
 
     /// Applies one explicit control-plane membership or policy change on the
     /// leader (`ADR-0387` decisions 8 and 12). Administration gRPC and CLI
-    /// only.
+    /// only. The completion borrows nothing: a caller drops its route and
+    /// service references before awaiting it, since `cluster promote` on a
+    /// follower leader replaces that follower's graph (ADR-0387 Amendment 3
+    /// items 4 and 6).
     fn change_cluster(
         &self,
         _context: RequestContext,
         _request: crate::ChangeClusterRequest,
-    ) -> ServiceFuture<'_, crate::ClusterResult> {
+    ) -> ServiceFuture<'static, crate::ClusterResult> {
         Box::pin(async { Err(riffdb_errors::PublicError::storage_unavailable().into()) })
     }
 

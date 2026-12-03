@@ -84,6 +84,8 @@ pub(crate) struct DesignatedPromotion {
         riffdb_storage_api::control_store::ControlNodeIdV1,
         riffdb_storage_api::control_store::ControlReportDigestInputV1,
     >,
+    /// Whom the attempt receipt names (ADR-0387 Amendment 3 item 6).
+    pub(crate) initiator: riffdb_replication::ControlPromotionInitiator,
 }
 
 pub(crate) enum PromotionTrigger {

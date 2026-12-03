@@ -415,6 +415,15 @@ impl RunningFollowerService {
         .with_contextual_causation(
             riffdb_service::ContextualCausationTokenCodec::from_provider(capability_keys),
         );
+        // ADR-0387 Amendment 3 item 6: the control-plane leader serving
+        // `cluster promote` may host only a follower graph.
+        let providers = if crate::control_plane_host::hosted() {
+            providers.with_cluster_administration(Arc::new(
+                crate::cluster_administration::FollowerClusterAdministration,
+            ))
+        } else {
+            providers
+        };
         let identity = ServiceIdentity::new(
             database_id,
             environment,

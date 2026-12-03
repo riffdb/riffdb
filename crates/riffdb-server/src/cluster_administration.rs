@@ -23,12 +23,12 @@ use std::time::Duration;
 use crate::storage::SharedRedbOperationalPorts;
 use riffdb_replication::{
     ControlMembershipBarrier, ControlMembershipChange, ControlMembershipRefusal,
-    ControlPolicyRefusal, ControlPromotionRefusal,
+    ControlPolicyRefusal, ControlPromotionInitiator, ControlPromotionRefusal,
 };
 use riffdb_service::{
     ClusterAcknowledgementMode, ClusterAdministrationPort, ClusterAdministrationPortError,
-    ClusterChange, ClusterMember, ClusterPolicy, ClusterRefusal, ClusterResult, ClusterStatus,
-    PortFuture,
+    ClusterChange, ClusterMember, ClusterOperator, ClusterPolicy, ClusterRefusal, ClusterResult,
+    ClusterStatus, PortFuture,
 };
 use riffdb_storage_api::control_store::{
     ControlAcknowledgementModeV1, ControlMemberV1, ControlNodeIdV1, ControlReplicationPolicyV1,
@@ -472,11 +472,47 @@ const fn promotion_refusal(refusal: ControlPromotionRefusal) -> Option<ClusterRe
     })
 }
 
+/// The operator a `cluster promote` designation's promotion receipt names
+/// (ADR-0387 Amendment 3 item 6).
+fn initiator(operator: ClusterOperator) -> ControlPromotionInitiator {
+    ControlPromotionInitiator::Operator {
+        principal: riffdb_storage_api::AuditPrincipalV1::new(
+            operator.principal_id,
+            operator.actor_kind,
+            operator.capability_id,
+            operator.capability_revision,
+        ),
+        ingress: operator.ingress,
+    }
+}
+
+/// `cluster promote --target` on `plane` (ADR-0387 Amendment 3).
+async fn promote(
+    plane: Arc<riffdb_replication::ControlPlane>,
+    target: NonZeroU64,
+    accept_loss: bool,
+    operator: ClusterOperator,
+) -> Result<ClusterResult, ClusterAdministrationPortError> {
+    let target = node(target).ok_or(ClusterAdministrationPortError::Unavailable)?;
+    match plane
+        .promote(target, accept_loss, initiator(operator))
+        .await
+    {
+        Ok(()) => status_of(&plane)
+            .map(ClusterResult::Status)
+            .ok_or(ClusterAdministrationPortError::OutcomeUnknown),
+        Err(refusal) => promotion_refusal(refusal)
+            .map(ClusterResult::Refused)
+            .ok_or(ClusterAdministrationPortError::OutcomeUnknown),
+    }
+}
+
 /// Runs one change on `plane` to completion.
 async fn change(
     plane: Arc<riffdb_replication::ControlPlane>,
     barrier: Arc<ReleaseBarrier>,
     change: ClusterChange,
+    operator: ClusterOperator,
 ) -> Result<ClusterResult, ClusterAdministrationPortError> {
     let unknown =
         |node: Option<ControlNodeIdV1>| node.ok_or(ClusterAdministrationPortError::Unavailable);
@@ -500,17 +536,7 @@ async fn change(
         ClusterChange::Promote {
             target,
             accept_loss,
-        } => {
-            let target = unknown(node(target))?;
-            return match plane.promote(target, accept_loss).await {
-                Ok(()) => status_of(&plane)
-                    .map(ClusterResult::Status)
-                    .ok_or(ClusterAdministrationPortError::OutcomeUnknown),
-                Err(refusal) => promotion_refusal(refusal)
-                    .map(ClusterResult::Refused)
-                    .ok_or(ClusterAdministrationPortError::OutcomeUnknown),
-            };
-        }
+        } => return promote(plane, target, accept_loss, operator).await,
         ClusterChange::AddLearner {
             endpoint,
             tls_identity,
@@ -589,6 +615,7 @@ impl ClusterAdministrationPort for ClusterAdministration {
     fn change(
         &self,
         request: ClusterChange,
+        operator: ClusterOperator,
     ) -> PortFuture<'_, ClusterResult, ClusterAdministrationPortError> {
         // `cluster init` acts on a node that awaits it, which runs no plane;
         // on a node running one it is refused as already initialised.
@@ -609,7 +636,43 @@ impl ClusterAdministrationPort for ClusterAdministration {
         };
         // The change runs to completion on its own task: dropping the
         // caller's wait never leaves a barrier open or a phase half-walked.
-        let task = tokio::spawn(change(plane, Arc::clone(&self.barrier), request));
+        let task = tokio::spawn(change(plane, Arc::clone(&self.barrier), request, operator));
+        Box::pin(async move {
+            task.await
+                .map_err(|_| ClusterAdministrationPortError::OutcomeUnknown)?
+        })
+    }
+}
+
+/// The cluster port of a follower graph on a node that hosts a control
+/// plane. The service admits only `cluster promote` on a follower (ADR-0387
+/// Amendment 3 item 6): the leader that serves it hosts no primary store.
+/// Every other arm, and status, never reaches it and is refused here as not
+/// configured, should it.
+pub(crate) struct FollowerClusterAdministration;
+
+impl ClusterAdministrationPort for FollowerClusterAdministration {
+    fn status(&self) -> PortFuture<'_, ClusterResult, ClusterAdministrationPortError> {
+        Box::pin(async { Ok(ClusterResult::Refused(ClusterRefusal::NotConfigured)) })
+    }
+
+    fn change(
+        &self,
+        request: ClusterChange,
+        operator: ClusterOperator,
+    ) -> PortFuture<'_, ClusterResult, ClusterAdministrationPortError> {
+        let ClusterChange::Promote {
+            target,
+            accept_loss,
+        } = request
+        else {
+            return Box::pin(async { Ok(ClusterResult::Refused(ClusterRefusal::NotConfigured)) });
+        };
+        let Some(plane) = control_plane_host::running() else {
+            return Box::pin(async { Ok(ClusterResult::Refused(ClusterRefusal::NotConfigured)) });
+        };
+        // Run to completion on its own task, as on a primary.
+        let task = tokio::spawn(promote(plane, target, accept_loss, operator));
         Box::pin(async move {
             task.await
                 .map_err(|_| ClusterAdministrationPortError::OutcomeUnknown)?

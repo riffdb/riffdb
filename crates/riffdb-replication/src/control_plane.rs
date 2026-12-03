@@ -248,8 +248,9 @@ pub trait ControlDesignee: Send + Sync + 'static {
 
     /// Promotes this node on `designation`, its own applied latest `Fork`
     /// in cluster `cluster_id`, with `reports`, every frontier report the
-    /// designation's ranking used (ADR-0405 decision 5), and returns whether
-    /// the promotion committed. False gives the term up.
+    /// designation's ranking used (ADR-0405 decision 5), for `initiator`,
+    /// whom its attempt receipt names, and returns whether the promotion
+    /// committed. False gives the term up.
     fn promote(
         &self,
         cluster_id: riffdb_storage_api::control_store::ControlClusterIdV1,
@@ -258,7 +259,27 @@ pub trait ControlDesignee: Send + Sync + 'static {
             riffdb_storage_api::control_store::ControlNodeIdV1,
             riffdb_storage_api::control_store::ControlReportDigestInputV1,
         >,
+        initiator: ControlPromotionInitiator,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + '_>>;
+}
+
+/// Whom a designation promotion's attempt receipt names (ADR-0405 decision 5,
+/// ADR-0387 Amendment 3 item 6). It travels with the one promotion call that
+/// designated it, never through shared state, so a driver promotion and an
+/// operator's cannot take each other's principal.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ControlPromotionInitiator {
+    /// The driver's own designation: the fixed `riffdb-control-plane`
+    /// service principal and the `ControlPlane` ingress.
+    ControlPlane,
+    /// `cluster promote --target`: the operator's authenticated principal
+    /// and the ingress its request arrived by.
+    Operator {
+        /// The operator's principal.
+        principal: riffdb_storage_api::AuditPrincipalV1,
+        /// The request's own ingress.
+        ingress: riffdb_types::ServiceIngressKindV1,
+    },
 }
 
 /// A running control plane of one database on this node.

@@ -31,7 +31,7 @@ pub(super) async fn change(
                         error.public_error().map(|public| public.kind()),
                         Some(riffdb_errors::PublicErrorKind::StorageUnavailable)
                     ) => {}
-            Err(error) => panic!("a cluster answer: {error:?}"),
+            Err(error) => panic!("node {id}'s cluster answer to {change:?}: {error:?}"),
         }
     }
 }

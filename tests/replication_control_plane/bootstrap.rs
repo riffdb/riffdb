@@ -471,7 +471,7 @@ fn never_printed(process: &ChildProcessController, unwanted: &str, window: Durat
 /// Every row of every byte-keyed table, and the `meta` table, of a cleanly
 /// closed store: its bytes as the store reads them, independent of the
 /// engine's page layout and commit counter.
-fn logical_content(
+pub(super) fn logical_content(
     path: &std::path::Path,
 ) -> std::collections::BTreeMap<String, std::collections::BTreeMap<Vec<u8>, Vec<u8>>> {
     use redb::{ReadableDatabase as _, ReadableTable as _, TableDefinition, TableHandle as _};

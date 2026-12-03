@@ -379,12 +379,14 @@ fn restart_completes_a_designation_at_cutover_pending_exactly_once() {
     }
 }
 
-/// ADR-0405 decision 2: a restart treats an attempt as the control plane's
-/// only when the designation convention, the `riffdb-control-plane` service
-/// principal and the `ControlPlane` ingress (a designated selection) all
-/// hold. A partial match is refused as corrupt: it is never routed to the
-/// operator retry path, and the ledger is left unchanged.
-// req: CPC-028
+/// ADR-0405 decision 2 and ADR-0387 Amendment 3 item 6: a restart treats a
+/// designation attempt as the control plane's under the `riffdb-control-plane`
+/// service principal, and as an operator's `cluster promote` under any other
+/// principal; the reserved actor id under another kind is refused as corrupt,
+/// never routed to the operator retry path, with the ledger unchanged. An
+/// attempt that never selected is closed as failed either way; one recording
+/// a selection before `CutoverPending` is refused.
+// req: CPC-028, CPC-013
 #[test]
 fn restart_refuses_a_partial_designation_attempt() {
     use riffdb_storage_api::ReplicationPromotionPhaseV1 as Phase;
@@ -407,25 +409,62 @@ fn restart_refuses_a_partial_designation_attempt() {
             let source = source(lineage);
             let path = scope.path().join("candidate/follower.redb");
             let backups = scope.path().join("backups");
-            assert!(
-                matches!(
-                    prepare_role(
-                        &path,
-                        &DatabaseAlias::default_alias(),
-                        &backups,
-                        Some(&source),
-                        inputs(),
-                        RedbCommitProfile::Standard,
-                        riffdb_storage_redb::JournalExtentProfile::Standard,
-                    ),
-                    Err(DaemonError::MaintenanceDriver)
-                ),
-                "{actor} {kind:?} select={select} must be refused, not retried"
+            let impostor = actor == "riffdb-control-plane";
+            let prepared = prepare_role(
+                &path,
+                &DatabaseAlias::default_alias(),
+                &backups,
+                Some(&source),
+                inputs(),
+                RedbCommitProfile::Standard,
+                riffdb_storage_redb::JournalExtentProfile::Standard,
             );
-            let owner =
-                RedbMaintenanceStorage::open_for_promotion_recovery(&path, &backups).unwrap();
-            assert_eq!(owner.promotion_receipts().unwrap(), before);
-            assert!(owner.discover_committed_promotion().unwrap().is_none());
+            let owner_after =
+                || RedbMaintenanceStorage::open_for_promotion_recovery(&path, &backups).unwrap();
+            if impostor {
+                assert!(
+                    matches!(prepared, Err(DaemonError::MaintenanceDriver)),
+                    "{actor} {kind:?} select={select} must be refused, not retried"
+                );
+                drop(prepared);
+                let owner = owner_after();
+                assert_eq!(owner.promotion_receipts().unwrap(), before);
+                assert!(owner.discover_committed_promotion().unwrap().is_none());
+            } else {
+                // An operator's designation attempt is recovered as the
+                // control plane's is: one that never selected is closed as
+                // failed, and one at `CutoverPending` completes with the
+                // gRPC ingress its principal implies.
+                assert!(
+                    prepared.is_ok(),
+                    "{actor} {kind:?} select={select}: an operator designation attempt is recovered"
+                );
+                drop(prepared);
+                let owner = owner_after();
+                if select {
+                    let record = match owner.discover_promotion().unwrap() {
+                        riffdb_storage_redb::PromotionDiscoveryV1::Unretired(record) => *record,
+                        riffdb_storage_redb::PromotionDiscoveryV1::Retired(retired) => {
+                            retired.control().clone()
+                        }
+                        riffdb_storage_redb::PromotionDiscoveryV1::None => {
+                            panic!("the operator's promotion completes")
+                        }
+                    };
+                    assert_eq!(record.ingress(), riffdb_types::ServiceIngressKindV1::Grpc);
+                    assert_eq!(record.attempt().principal().principal_id().as_str(), actor);
+                } else {
+                    assert!(owner.discover_committed_promotion().unwrap().is_none());
+                    assert!(
+                        owner
+                            .promotion_receipts()
+                            .unwrap()
+                            .receipts()
+                            .iter()
+                            .all(|receipt| receipt.is_terminal())
+                    );
+                }
+            }
         }
     }
 }

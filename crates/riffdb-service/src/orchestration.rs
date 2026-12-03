@@ -83,7 +83,31 @@ pub(crate) struct BegunInvocation {
     /// policy port publishes no generation, which permanently disables the
     /// revision-checked path for this invocation.
     policy_generation_at_begin: Option<u64>,
+    /// A follower serves this operation without a service audit (follower
+    /// statistics, ADR-0178; `cluster promote` on the leader, ADR-0387
+    /// Amendment 3 item 6), so a reauthorization keeps its audit class.
+    follower_unaudited: bool,
     lifecycle: Arc<OperationAuditLifecycle>,
+}
+
+/// How `RiffDbServiceInner::begin_invocation_with_start` starts an
+/// invocation.
+#[derive(Clone, Copy)]
+struct InvocationStart {
+    /// The command's `Started` row is appended with its effect.
+    defer_command_start: bool,
+    /// What a durable `Started` row for the request means.
+    conflict: StartConflict,
+    /// The follower-served `cluster promote` (ADR-0387 Amendment 3 item 6).
+    follower_unaudited: bool,
+}
+
+impl InvocationStart {
+    const STANDARD: Self = Self {
+        defer_command_start: false,
+        conflict: StartConflict::Refuse,
+        follower_unaudited: false,
+    };
 }
 
 /// What a begin does when the request's `Started` row is already durable.
@@ -949,7 +973,7 @@ impl BegunInvocation {
             Ok(Decision::Allow(authorization)) => {
                 let obligations = authorization.obligations();
                 if service.executors.is_follower()
-                    && self.operation != ServiceOperationV1::GetStatistics
+                    && !self.follower_unaudited
                     && obligations.audit_class().is_some()
                 {
                     // A new audit obligation at a read safe point cannot be
@@ -1694,8 +1718,31 @@ impl RiffDbServiceInner {
             request,
             targets,
             scope,
-            false,
-            StartConflict::Refuse,
+            InvocationStart::STANDARD,
+        )
+        .await
+    }
+
+    /// Like [`Self::begin_invocation`] for the one operation a follower
+    /// serves authenticated and authorized but without a service audit:
+    /// `cluster promote` on the control-plane leader, whose service is a
+    /// follower (ADR-0387 Amendment 3 item 6). On a primary it is exactly
+    /// [`Self::begin_invocation`].
+    pub(crate) async fn begin_follower_unaudited_invocation(
+        &self,
+        context: &RequestContext,
+        request: OperationRequest,
+        targets: ServiceAuditTargetsV1,
+    ) -> ServiceResult<BegunInvocation> {
+        self.begin_invocation_with_start(
+            context,
+            request,
+            targets,
+            AuditScope::Intrinsic,
+            InvocationStart {
+                follower_unaudited: true,
+                ..InvocationStart::STANDARD
+            },
         )
         .await
     }
@@ -1717,8 +1764,10 @@ impl RiffDbServiceInner {
             request,
             targets,
             AuditScope::Intrinsic,
-            false,
-            StartConflict::Replay,
+            InvocationStart {
+                conflict: StartConflict::Replay,
+                ..InvocationStart::STANDARD
+            },
         )
         .await
     }
@@ -1737,8 +1786,10 @@ impl RiffDbServiceInner {
             request,
             targets,
             AuditScope::Intrinsic,
-            true,
-            StartConflict::Refuse,
+            InvocationStart {
+                defer_command_start: true,
+                ..InvocationStart::STANDARD
+            },
         )
         .await
     }
@@ -1749,16 +1800,23 @@ impl RiffDbServiceInner {
         request: OperationRequest,
         targets: ServiceAuditTargetsV1,
         scope: AuditScope,
-        defer_command_start: bool,
-        start_conflict: StartConflict,
+        start: InvocationStart,
     ) -> ServiceResult<BegunInvocation> {
+        let InvocationStart {
+            defer_command_start,
+            conflict: start_conflict,
+            follower_unaudited,
+        } = start;
         let operation = request.operation();
         // ADR-0178 / SPEC 13.5 explicitly permit follower operational telemetry.
         // Keep the original policy proof (including its administrative audit
         // class) for exact reauthorization and result shaping. No local audit
-        // lifecycle is created for this intrinsic diagnostic exception.
-        let follower_statistics =
-            self.executors.is_follower() && operation == ServiceOperationV1::GetStatistics;
+        // lifecycle is created for this intrinsic diagnostic exception, nor
+        // for `cluster promote` on a follower leader (ADR-0387 Amendment 3
+        // item 6), which appends no service audit.
+        let follower_statistics = self.executors.is_follower()
+            && (operation == ServiceOperationV1::GetStatistics
+                || (follower_unaudited && operation == ServiceOperationV1::ChangeCluster));
         let scope = if follower_statistics {
             AuditScope::StandardRead
         } else {
@@ -1943,6 +2001,7 @@ impl RiffDbServiceInner {
             deferred_start: AtomicBool::new(defer_command_start && started),
             initial_authorization: authorization,
             policy_generation_at_begin,
+            follower_unaudited: follower_statistics,
             lifecycle,
         })
     }

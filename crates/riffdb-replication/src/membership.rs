@@ -398,11 +398,14 @@ impl ControlPlane {
     /// when the `Fork` can discard an epoch designated under local
     /// acknowledgement that the previous primary's report does not cover.
     /// A leader other than the target transfers leadership to it and
-    /// answers [`ControlPromotionRefusal::NotLeader`].
+    /// answers [`ControlPromotionRefusal::NotLeader`]. A `Fork` this node
+    /// promotes on names `operator` in its attempt receipt (Amendment 3
+    /// item 6).
     pub async fn promote(
         &self,
         target: ControlNodeIdV1,
         accept_loss: bool,
+        operator: crate::ControlPromotionInitiator,
     ) -> Result<(), ControlPromotionRefusal> {
         let _change = self
             .changes
@@ -427,7 +430,7 @@ impl ControlPlane {
             .designee()
             .ok_or(ControlPromotionRefusal::Unavailable)?;
         self.binding
-            .promote_operator(designee.as_ref(), target, accept_loss)
+            .promote_operator(designee.as_ref(), target, accept_loss, operator)
             .await
     }
 

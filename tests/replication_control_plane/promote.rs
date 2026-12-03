@@ -98,10 +98,9 @@ async fn cluster_promote_designates_the_frontier_and_records_accepted_loss() {
         Err(v1::ClusterRefusal::LossNotAccepted),
         "a local epoch can be discarded and its primary reported nothing"
     );
-    let status = super::membership::change(&voters, leader, None)
-        .await
-        .expect("status");
-    assert_eq!(status.designated_node_id, 1, "nothing was designated");
+    // Nothing was designated: the next request passes the term's
+    // `DESIGNATED` check. The leader's service is a follower, which answers
+    // only the `promote` arm (Amendment 3 item 6).
 
     // The other survivor ties the leader's frontier: leadership moves to it.
     assert_eq!(
@@ -138,8 +137,64 @@ async fn cluster_promote_designates_the_frontier_and_records_accepted_loss() {
     );
     let surviving = released_on(&voters, target, 0x91, deadline).await;
     assert!(surviving.replayed, "the write released before is kept");
+    // The promoted store restarts as the primary: its start classifies the
+    // record that names the operator and the gRPC ingress as a designation's.
+    voters.stop(target);
+    voters.start(target, &[]);
+    expect_line(voters.node(target), "riffdbd-ready-v1\t", deadline);
+    let restarted = released_on(&voters, target, 0x92, deadline).await;
+    assert!(
+        restarted.replayed,
+        "the promoted primary serves after a restart"
+    );
     voters.stop(leader);
     voters.stop(target);
+    assert_promoted_by_operator(&voters, target, &[leader, target]);
+}
+
+/// Amendment 3 items 5 and 6: the target's store holds one promotion, whose
+/// attempt receipt names the operator's principal (the seeded administrator,
+/// its kind and capability) in place of `riffdb-control-plane`, whose record
+/// carries the request's own `Grpc` ingress, and whose designation evidence
+/// holds every report the ranking used.
+fn assert_promoted_by_operator(voters: &Voters, target: u64, reporters: &[u64]) {
+    use riffdb_storage_api::ReplicationPromotionEvidenceV1;
+    let fixture = &voters.fixture;
+    let owner = riffdb_storage_redb::RedbMaintenanceStorage::open_for_promotion_recovery(
+        fixture.database(name(target)),
+        fixture.root().join(format!("{}-backups", name(target))),
+    )
+    .unwrap();
+    let record = super::support::current_promotion(&owner).expect("the promotion record");
+    let principal = record.attempt().principal();
+    assert_eq!(principal.principal_id().as_str(), "replication-test-admin");
+    assert_eq!(principal.actor_kind(), riffdb_types::ActorKind::Human);
+    assert_eq!(principal.capability_id(), capability_id(1));
+    assert_eq!(record.ingress(), riffdb_types::ServiceIngressKindV1::Grpc);
+    let selection = record.attempt().selection().expect("a selection");
+    let ReplicationPromotionEvidenceV1::Designation(evidence) = selection.evidence() else {
+        panic!("a designation promotion")
+    };
+    let mut expected = reporters.to_vec();
+    expected.sort_unstable();
+    assert_eq!(
+        evidence
+            .reports()
+            .keys()
+            .map(|id| id.get())
+            .collect::<Vec<_>>(),
+        expected,
+        "every report the ranking used"
+    );
+    assert!(
+        owner
+            .promotion_receipts()
+            .unwrap()
+            .receipts()
+            .iter()
+            .all(|receipt| receipt.principal() == principal),
+        "no receipt names the control plane"
+    );
 }
 
 /// An application principal is refused `cluster promote` with nothing
@@ -174,6 +229,44 @@ async fn cluster_promote_is_refused_for_application_roles_and_served_only_by_the
         promote(&voters, 2, 2, true).await,
         Err(v1::ClusterRefusal::NotLeader)
     );
+    // A follower authorizes the arm exactly as a primary does (Amendment 3
+    // item 6), and answers every other arm, and status, `FollowerMode`.
+    let mut follower = voters.fixture.client(name(2)).await;
+    let refused = follower
+        .change_cluster(
+            v1::ChangeClusterRequest {
+                request_id: fresh_request_id(),
+                change: Some(v1::change_cluster_request::Change::Promote(
+                    v1::ClusterPromotion {
+                        target: 2,
+                        accept_loss: true,
+                    },
+                )),
+            },
+            &voters.application,
+        )
+        .await
+        .expect_err("an application principal is refused on a follower");
+    assert_eq!(
+        refused.public_error().map(|error| error.kind()),
+        Some(riffdb_errors::PublicErrorKind::AuthorizationDenied),
+        "{refused:?}"
+    );
+    let refused = follower
+        .change_cluster(
+            v1::ChangeClusterRequest {
+                request_id: fresh_request_id(),
+                change: Some(v1::change_cluster_request::Change::RemoveMember(3)),
+            },
+            &voters.admin,
+        )
+        .await
+        .expect_err("another arm is refused on a follower");
+    assert_eq!(
+        refused.public_error().map(|error| error.kind()),
+        Some(riffdb_errors::PublicErrorKind::FollowerMode),
+        "{refused:?}"
+    );
     let status = super::membership::change(&voters, 1, None)
         .await
         .expect("status");
@@ -181,4 +274,44 @@ async fn cluster_promote_is_refused_for_application_roles_and_served_only_by_the
     voters.stop(2);
     voters.stop(3);
     voters.stop(1);
+}
+
+/// Amendment 3 item 3 over real daemons: node 3 is stopped while the primary
+/// releases a write node 2 applies, so once the primary is lost node 3's
+/// frontier ranks below node 2's. The leader refuses to designate node 3
+/// `TARGET_NOT_FRONTIER`, even with `--accept-loss`, and designates
+/// nothing: the frontier is then designated and serves the write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cluster_promote_refuses_a_target_behind_the_frontier() {
+    let deadline = Instant::now() + 6 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare_with(0x94, false).await;
+    voters.form(&[], deadline).await;
+    voters.stop(3);
+    let written = released_on(&voters, 1, 0x94, deadline)
+        .await
+        .commit_sequence
+        .unwrap();
+    while super::fences::applied_on(&voters, 2)
+        .await
+        .is_none_or(|applied| applied < written)
+    {
+        assert!(Instant::now() < deadline, "node 2 never applied the write");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    voters.stop(1);
+    voters.start(3, &[]);
+    let leader = await_operator(&voters, deadline);
+    assert_eq!(leader, 2, "the frontier leads");
+    assert_eq!(
+        promote(&voters, leader, 3, true).await,
+        Err(v1::ClusterRefusal::TargetNotFrontier)
+    );
+    let designated = promote(&voters, leader, leader, true)
+        .await
+        .expect("nothing was designated, so the frontier is");
+    assert_eq!(designated.designated_node_id, leader);
+    let kept = released_on(&voters, leader, 0x94, deadline).await;
+    assert!(kept.replayed, "the frontier holds the released write");
+    voters.stop(3);
+    voters.stop(2);
 }

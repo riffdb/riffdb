@@ -5357,16 +5357,22 @@ impl AdminService for GrpcApplication {
         request: Request<v1::ChangeClusterRequest>,
     ) -> Result<Response<v1::ChangeClusterResponse>, Status> {
         let (metadata, _peer, message) = split_request(request);
-        let lifecycle = self.select_lifecycle(&metadata)?;
-        let (service, principal, deadline) = self.normal_batch_invocation_with(
-            lifecycle.as_ref(),
-            ServiceOperationV1::ChangeCluster,
-            &metadata,
-        )?;
-        let (request_id, request) = crate::change_cluster_request_from_proto(message)?;
-        let (context, _cancellation) =
-            Self::finish_normal_invocation(request_id, principal, deadline);
-        let result = map_service(service.change_cluster(context, request).await)?;
+        // Scope these references before awaiting: `cluster promote` on a
+        // follower leader replaces this graph, whose store the promotion
+        // reopens, while the caller waits (ADR-0387 Amendment 3 item 6).
+        let (completion, _cancellation) = {
+            let lifecycle = self.select_lifecycle(&metadata)?;
+            let (service, principal, deadline) = self.normal_batch_invocation_with(
+                lifecycle.as_ref(),
+                ServiceOperationV1::ChangeCluster,
+                &metadata,
+            )?;
+            let (request_id, request) = crate::change_cluster_request_from_proto(message)?;
+            let (context, cancellation) =
+                Self::finish_normal_invocation(request_id, principal, deadline);
+            (service.change_cluster(context, request), cancellation)
+        };
+        let result = map_service(completion.await)?;
         Ok(Response::new(crate::change_cluster_result_to_proto(result)))
     }
 

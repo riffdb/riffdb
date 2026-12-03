@@ -70,7 +70,7 @@ impl AdministrationApplication for RiffDbService {
         &self,
         context: RequestContext,
         request: crate::ChangeClusterRequest,
-    ) -> ServiceFuture<'_, crate::ClusterResult> {
+    ) -> ServiceFuture<'static, crate::ClusterResult> {
         self.change_cluster_operation(context, request)
     }
 

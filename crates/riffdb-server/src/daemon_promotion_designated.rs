@@ -3,9 +3,12 @@
 //! The committed `Fork` designation of this node is the fence: no record is
 //! read from the old primary and no operator capability is reauthorized. The
 //! attempt is audited under the fixed service principal
-//! `riffdb-control-plane` with the `ControlPlane` ingress, checked against
-//! the applied control state before drain and again, under the report lock,
-//! before `Selected`, and then runs the operator path's cutover.
+//! `riffdb-control-plane` with the `ControlPlane` ingress, or, for a
+//! designation `cluster promote` appended, under the operator's principal
+//! with the request's `Grpc` ingress (ADR-0387 Amendment 3 item 6). It is
+//! checked against the applied control state before drain and again, under
+//! the report lock, before `Selected`, and then runs the operator path's
+//! cutover.
 use super::*;
 use crate::promotion_admission::{DesignatedPromotion, PromotionController};
 use riffdb_storage_api::{
@@ -13,8 +16,34 @@ use riffdb_storage_api::{
 };
 use riffdb_types::{ActorId, ActorKind, CapabilityId, ReplicationPromotionOperationId};
 
-/// The fixed service principal of every designation promotion.
+/// The fixed service principal of every designation promotion the control
+/// plane's driver initiates.
 pub(crate) const CONTROL_PLANE_PRINCIPAL: &str = "riffdb-control-plane";
+
+/// Whether `principal` is the control plane's own service principal.
+pub(crate) fn is_control_plane_principal(principal: &AuditPrincipalV1) -> bool {
+    principal.actor_kind() == ActorKind::Service && names_control_plane(principal)
+}
+
+/// Whether `principal` names the reserved control-plane actor id, of any
+/// kind. An operator's receipt never does, so a receipt that names it with
+/// another kind is neither the control plane's nor an operator's.
+pub(crate) fn names_control_plane(principal: &AuditPrincipalV1) -> bool {
+    principal.principal_id().as_str() == CONTROL_PLANE_PRINCIPAL
+}
+
+/// The ingress a designation promotion's record carries, derived from its
+/// attempt receipt's principal alone, so a restart that completes it derives
+/// the same record: the control plane's own principal arrives by the
+/// `ControlPlane` ingress, and an operator's `cluster promote` by `Grpc`, the
+/// only transport `ChangeCluster` has (ADR-0387 Amendment 3 item 6).
+pub(crate) fn designation_ingress(principal: &AuditPrincipalV1) -> ServiceIngressKindV1 {
+    if is_control_plane_principal(principal) {
+        ServiceIngressKindV1::ControlPlane
+    } else {
+        ServiceIngressKindV1::Grpc
+    }
+}
 
 /// Runs one designation promotion and completes `completion` with whether
 /// the cutover committed and the primary graph was installed. True means a
@@ -225,7 +254,16 @@ fn admit(
         cluster_id,
         designation,
         reports,
+        initiator,
     } = designated;
+    // An operator's request arrives only by gRPC; any other ingress could
+    // not be derived again from the receipt at restart, so none starts.
+    if let riffdb_replication::ControlPromotionInitiator::Operator { principal, ingress } =
+        &initiator
+        && (*ingress != ServiceIngressKindV1::Grpc || names_control_plane(principal))
+    {
+        return Ok(None);
+    }
     let Ok(evidence) = DesignationFenceEvidenceV1::new(
         cluster_id,
         designation.node_id,
@@ -255,12 +293,15 @@ fn admit(
     let Ok(now) = prepared.clocks.authorization().now() else {
         return Ok(None);
     };
-    let principal = AuditPrincipalV1::new(
-        ActorId::new(CONTROL_PLANE_PRINCIPAL).map_err(|_| DaemonError::MaintenanceDriver)?,
-        ActorKind::Service,
-        capability,
-        std::num::NonZeroU64::MIN,
-    );
+    let principal = match initiator {
+        riffdb_replication::ControlPromotionInitiator::ControlPlane => AuditPrincipalV1::new(
+            ActorId::new(CONTROL_PLANE_PRINCIPAL).map_err(|_| DaemonError::MaintenanceDriver)?,
+            ActorKind::Service,
+            capability,
+            std::num::NonZeroU64::MIN,
+        ),
+        riffdb_replication::ControlPromotionInitiator::Operator { principal, .. } => principal,
+    };
     let mut attempt = Receipt::attempted(request, request_id, principal, None, now);
     let storage = generation
         .maintenance
@@ -350,6 +391,7 @@ async fn execute(
         crate::control_plane_host::freeze_for_designation(&evidence, database_id)
             .map_err(|_| Failure::FenceInvalid)?,
     );
+    let ingress = designation_ingress(attempt.principal());
     let selection = Selection::new_designated(attempt.request(), state, evidence)
         .map_err(|_| Failure::FenceInvalid)?;
     let timestamp = prepared
@@ -368,7 +410,7 @@ async fn execute(
         attempt,
         selection,
         timestamp,
-        ServiceIngressKindV1::ControlPlane,
+        ingress,
         recovery,
         prepared,
         maintenance,

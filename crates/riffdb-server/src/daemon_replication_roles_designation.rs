@@ -8,31 +8,49 @@ use riffdb_storage_api::{
     ReplicationPromotionFailureV1 as Failure, ReplicationPromotionPhaseV1 as Phase,
     ReplicationPromotionReceiptV1 as Receipt, ReplicationPromotionStepV1 as Step,
 };
-use riffdb_types::{ActorKind, ServiceIngressKindV1};
+use riffdb_types::ServiceIngressKindV1;
 
-/// Whether one attempt's own facts say "control plane": the designation
-/// convention (ADR-0405 decision 2), the fixed `riffdb-control-plane`
-/// service principal, and the `ControlPlane` ingress, which a selection
-/// states by being a designation (a record binds the two) and a committed
-/// record states directly. All three or none; anything partial is refused.
+/// Whether one attempt's own facts say "designation": the designation
+/// convention (ADR-0405 decision 2) and a selection, which states it by being
+/// a designation. Its principal and a committed record's ingress must then
+/// agree with each other: the fixed `riffdb-control-plane` service principal
+/// with the `ControlPlane` ingress, or an operator's `cluster promote` with
+/// `Grpc` (ADR-0387 Amendment 3 item 6); an operator attempt that is not a
+/// designation names neither the control-plane principal nor its ingress,
+/// and no attempt names the reserved actor id under another kind.
+/// Anything partial is refused.
 pub(super) fn classify(
     receipt: &Receipt,
     ingress: Option<ServiceIngressKindV1>,
 ) -> Result<bool, DaemonError> {
+    use super::super::promotion::designated::{is_control_plane_principal, names_control_plane};
     let convention = receipt.request().is_designation();
-    let principal = receipt.principal().actor_kind() == ActorKind::Service
-        && receipt.principal().principal_id().as_str()
-            == super::super::promotion::designated::CONTROL_PLANE_PRINCIPAL;
-    let selected = receipt.selection().map(|s| s.is_designated());
-    let recorded = ingress.map(|ingress| ingress == ServiceIngressKindV1::ControlPlane);
-    let facts = [Some(convention), Some(principal), selected, recorded];
-    if facts.iter().flatten().all(|fact| *fact) {
-        Ok(true)
-    } else if facts.iter().flatten().all(|fact| !*fact) {
-        Ok(false)
-    } else {
-        Err(DaemonError::MaintenanceDriver)
+    let control_plane = is_control_plane_principal(receipt.principal());
+    // The reserved actor id under another kind is neither the control
+    // plane's principal nor an operator's.
+    if names_control_plane(receipt.principal()) && !control_plane {
+        return Err(DaemonError::MaintenanceDriver);
     }
+    let selected = receipt.selection().map(|s| s.is_designated());
+    if selected.is_some_and(|selected| selected != convention) {
+        return Err(DaemonError::MaintenanceDriver);
+    }
+    let expected = if convention {
+        super::super::promotion::designated::designation_ingress(receipt.principal())
+    } else if control_plane {
+        return Err(DaemonError::MaintenanceDriver);
+    } else {
+        // An operator attempt is recorded under its own transport, never the
+        // control plane's.
+        if ingress == Some(ServiceIngressKindV1::ControlPlane) {
+            return Err(DaemonError::MaintenanceDriver);
+        }
+        return Ok(false);
+    };
+    if ingress.is_some_and(|ingress| ingress != expected) {
+        return Err(DaemonError::MaintenanceDriver);
+    }
+    Ok(true)
 }
 
 /// Whether a promotion's source lineage and hold belong to this node's
@@ -154,8 +172,9 @@ fn complete(
         DaemonError::maintenance_startup(source, MaintenanceStartupOrigin::ReceiptReconciliation)
     };
     let timestamp = attempt.timestamp();
+    let ingress = super::super::promotion::designated::designation_ingress(attempt.principal());
     let record = owner
-        .promotion_record(attempt, timestamp, ServiceIngressKindV1::ControlPlane)
+        .promotion_record(attempt, timestamp, ingress)
         .map_err(failed)?;
     owner.apply_promotion_cutover(&record).map_err(failed)?;
     let store_instance = super::read_store_instance(owner)?;

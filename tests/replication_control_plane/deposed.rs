@@ -1113,9 +1113,9 @@ async fn a_truncation_killed_at_each_step_resumes_inside_its_receipt() {
 /// past T. Under local acknowledgement no designation is automatic: the
 /// operator forks it away with `cluster promote --target --accept-loss`
 /// (ADR-0387 decision 12 and Amendment 3). The open is answered
-/// `HISTORY_DIVERGED`: no receipt is written, the store's bytes and tail are
-/// unchanged, and the node keeps reopening. RED: the answer is
-/// `FOREIGN_LINEAGE`.
+/// `HISTORY_DIVERGED`: no receipt is written, the store's rows, the bytes of
+/// every other store file and its tail are unchanged, and the node keeps
+/// reopening. RED: the answer is `FOREIGN_LINEAGE`.
 // req: CPC-011, CPC-019
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_local_acknowledgement_suffix_is_refused_as_history_diverged() {
@@ -1126,8 +1126,14 @@ async fn a_local_acknowledgement_suffix_is_refused_as_history_diverged() {
     applied_by_both(&voters, acknowledged.commit_sequence.unwrap(), deadline).await;
     voters.stop(1);
     let tail = primary_history(&voters, 1).tail();
+    let store = voters.fixture.database(name(1));
+    let rows = super::bootstrap::logical_content(&store);
+    // Every store file but the engine's own is compared byte for byte; the
+    // engine file by its rows, since the engine's recovery after a kill
+    // rewrites its header and allocator pages without a transaction.
     let bytes = store_files(&voters, 1)
         .into_iter()
+        .filter(|path| *path != store)
         .map(|path| {
             let content = std::fs::read(&path).unwrap();
             (path, content)
@@ -1175,6 +1181,16 @@ async fn a_local_acknowledgement_suffix_is_refused_as_history_diverged() {
             path.display()
         );
     }
+    // The engine recovers a copy of the killed store's file, at its own
+    // level only, before its rows are read.
+    let copy = tempfile::tempdir().unwrap();
+    let recovered = copy.path().join("store.redb");
+    std::fs::copy(&store, &recovered).unwrap();
+    drop(redb::Database::open(&recovered).unwrap());
+    assert!(
+        super::bootstrap::logical_content(&recovered) == rows,
+        "the store's rows are unchanged"
+    );
     assert!(no_suffix_intent(&voters, 1));
     assert!(suffix_receipts(&voters, designee).is_empty(), "no receipt");
     assert_eq!(

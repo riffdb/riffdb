@@ -735,7 +735,23 @@ impl RiffDbService {
         T: ServiceResponseCharge + Send + 'static,
         F: Future<Output = ServiceResult<T>> + Send + 'static,
     {
-        self.spawn_operation_with_initial_dependency(Some(control), operation, ingress, future)
+        self.spawn_admitted_operation(Some(control), operation, ingress, false, future)
+    }
+
+    /// [`Self::spawn_operation`] for `ChangeCluster`'s `promote` arm, which a
+    /// follower admits without a service audit (ADR-0387 Amendment 3 item 6).
+    pub(crate) fn spawn_follower_unaudited_operation<T, F>(
+        &self,
+        control: crate::RequestControl,
+        operation: ServiceOperationV1,
+        ingress: riffdb_types::ServiceIngressKindV1,
+        future: F,
+    ) -> ServiceFuture<'static, T>
+    where
+        T: ServiceResponseCharge + Send + 'static,
+        F: Future<Output = ServiceResult<T>> + Send + 'static,
+    {
+        self.spawn_admitted_operation(Some(control), operation, ingress, true, future)
     }
 
     /// The principal-less bootstrap branch alone retains its original entry boundary.
@@ -750,7 +766,25 @@ impl RiffDbService {
         T: ServiceResponseCharge + Send + 'static,
         F: Future<Output = ServiceResult<T>> + Send + 'static,
     {
-        if let Err(failure) = self.inner.admit_operation(operation, ingress) {
+        self.spawn_admitted_operation(control, operation, ingress, false, future)
+    }
+
+    fn spawn_admitted_operation<T, F>(
+        &self,
+        control: Option<crate::RequestControl>,
+        operation: ServiceOperationV1,
+        ingress: riffdb_types::ServiceIngressKindV1,
+        follower_unaudited: bool,
+        future: F,
+    ) -> ServiceFuture<'static, T>
+    where
+        T: ServiceResponseCharge + Send + 'static,
+        F: Future<Output = ServiceResult<T>> + Send + 'static,
+    {
+        if let Err(failure) = self
+            .inner
+            .admit_operation_on(operation, ingress, follower_unaudited)
+        {
             return Box::pin(async move { Err(failure) });
         }
         let request_span = control

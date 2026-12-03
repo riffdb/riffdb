@@ -100,7 +100,14 @@ impl ControlDesignee for DataPlane {
         _: riffdb_storage_api::control_store::ControlClusterIdV1,
         designation: ControlDesignatePrimaryV1,
         reports: BTreeMap<ControlNodeIdV1, ControlReportDigestInputV1>,
+        initiator: riffdb_replication::ControlPromotionInitiator,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
+        // Only the driver promotes in these tests: no operator principal
+        // reaches its designations.
+        assert_eq!(
+            initiator,
+            riffdb_replication::ControlPromotionInitiator::ControlPlane
+        );
         self.promoted
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

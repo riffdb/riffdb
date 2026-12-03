@@ -2403,6 +2403,7 @@ impl riffdb_replication::ControlDesignee for StoreDesignee {
             riffdb_storage_api::control_store::ControlNodeIdV1,
             riffdb_storage_api::control_store::ControlReportDigestInputV1,
         >,
+        initiator: riffdb_replication::ControlPromotionInitiator,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
         Box::pin(async move {
             let Some(promoter) = self.graph.promoter() else {
@@ -2413,6 +2414,7 @@ impl riffdb_replication::ControlDesignee for StoreDesignee {
                     cluster_id,
                     designation,
                     reports,
+                    initiator,
                 })
             else {
                 return false;

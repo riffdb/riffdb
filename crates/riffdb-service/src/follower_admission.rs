@@ -10,6 +10,21 @@ impl ServiceExecutors {
         Ok(())
     }
 
+    /// Admission of the one request a follower serves without a service
+    /// audit: `ChangeCluster`'s `promote` arm, on the control-plane leader,
+    /// whose service is a follower (ADR-0387 Amendment 3 item 6). The caller
+    /// admits by this only for that arm; every other arm, and every other
+    /// operation, is admitted exactly as [`Self::admit_operation`].
+    pub(super) fn admit_follower_unaudited(
+        &self,
+        operation: ServiceOperationV1,
+    ) -> ServiceResult<()> {
+        if self.is_follower() && follower_serves_unaudited(operation) {
+            return Ok(());
+        }
+        self.admit_operation(operation)
+    }
+
     /// A node that cannot audit admits no audited operation (ADR-0387
     /// Amendment 1): while the writer's control admission is closed
     /// (decision 5), the writer refuses every audit, so an operation that
@@ -54,7 +69,22 @@ impl RiffDbServiceInner {
         operation: ServiceOperationV1,
         ingress: riffdb_types::ServiceIngressKindV1,
     ) -> ServiceResult<()> {
-        self.executors.admit_operation(operation)?;
+        self.admit_operation_on(operation, ingress, false)
+    }
+
+    /// [`Self::admit_operation`]; `follower_unaudited` admits `ChangeCluster`'s
+    /// `promote` arm on a follower (ADR-0387 Amendment 3 item 6).
+    pub(super) fn admit_operation_on(
+        &self,
+        operation: ServiceOperationV1,
+        ingress: riffdb_types::ServiceIngressKindV1,
+        follower_unaudited: bool,
+    ) -> ServiceResult<()> {
+        if follower_unaudited {
+            self.executors.admit_follower_unaudited(operation)?;
+        } else {
+            self.executors.admit_operation(operation)?;
+        }
         if let Err(failure) = self.executors.admit_audited(operation) {
             let result: ServiceResult<()> = Err(failure);
             self.providers
@@ -256,6 +286,83 @@ pub const fn operation_uses_write_rate_bucket(operation: ServiceOperationV1) -> 
     }
 }
 
+/// Whether a follower may serve one arm of `operation` authenticated and
+/// authorized but without a service audit (ADR-0387 Amendment 3 item 6). An
+/// exhaustive match, so a new operation needs a decision.
+fn follower_serves_unaudited(operation: ServiceOperationV1) -> bool {
+    use ServiceOperationV1::*;
+    match operation {
+        // `cluster promote` alone; the caller checks the arm.
+        ChangeCluster => true,
+        ValidateContract
+        | ExplainCommand
+        | GetActiveContract
+        | GetContractVersion
+        | GetEntity
+        | ScanIndex
+        | QueryProjection
+        | GetProjectionStatus
+        | GetHealth
+        | GetStatistics
+        | DiscoverCommandTools
+        | DiscoverResources
+        | DescribeContract
+        | CheckQuery
+        | ExplainQuery
+        | ExecuteQuery
+        | DescribeEvent
+        | ExecuteProjectedQuery
+        | WatchNamedQuery
+        | InspectVectorState
+        | DeployContract
+        | ExecuteCommand
+        | ResolveCommandOutcome
+        | RecoverCommandOutcome
+        | GetCommit
+        | ScanCommits
+        | SubscribeToCommits
+        | TraceProvenance
+        | CreateCapability
+        | RevokeCapability
+        | ListPendingOutboxDeliveries
+        | DeployQueryModule
+        | ApplyContractMigration
+        | ReplayEvents
+        | TailEvents
+        | DeployReactiveModule
+        | ConsumeEventStream
+        | AcknowledgeEventStream
+        | NegativeAcknowledgeEventStream
+        | SeekEventStreamConsumer
+        | RetireEventStreamConsumer
+        | GetEventStreamConsumerStatus
+        | ConsumeContextualSubscription
+        | AcknowledgeContextualSubscription
+        | NegativeAcknowledgeContextualSubscription
+        | GetContextualSubscriptionStatus
+        | ExecuteContextualReaction
+        | GetReactiveWakeup
+        | StartApplicationInstallation
+        | GetApplicationInstallation
+        | StartApplicationExport
+        | GetApplicationExportPage
+        | GetApplicationExport
+        | CancelApplicationExport
+        | StartApplicationReimport
+        | ApplyApplicationReimportPage
+        | GetApplicationReimport
+        | CancelApplicationReimport
+        | RegisterFollower
+        | RetireFollower
+        | AbandonSaga
+        | AcknowledgePromotionReceiptLoss
+        | GetClusterStatus
+        | FenceReplicationPrimary
+        | StreamChangelog
+        | PromoteFollower => false,
+    }
+}
+
 fn requires_primary(operation: ServiceOperationV1) -> bool {
     use ServiceOperationV1::*;
     match operation {
@@ -423,6 +530,29 @@ mod tests {
                 "{operation:?}"
             );
         }
+    }
+
+    /// ADR-0387 Amendment 3 item 6: a follower admits `ChangeCluster`
+    /// unaudited only when the caller names its `promote` arm, and no other
+    /// operation that way; a primary admits exactly as before.
+    // req: CPC-013, REP-005
+    #[test]
+    fn a_follower_admits_only_change_cluster_unaudited() {
+        let follower = ServiceExecutors::follower();
+        for operation in ServiceOperationV1::ALL {
+            let unaudited = follower.admit_follower_unaudited(operation).is_ok();
+            let admitted = follower.admit_operation(operation).is_ok();
+            assert_eq!(
+                unaudited,
+                admitted || operation == ServiceOperationV1::ChangeCluster,
+                "{operation:?}"
+            );
+        }
+        assert!(
+            follower
+                .admit_operation(ServiceOperationV1::ChangeCluster)
+                .is_err()
+        );
     }
 
     // req: NET-005, PERF-007

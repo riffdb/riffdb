@@ -60,6 +60,18 @@ pub struct StoredPromotionAdministrationV1 {
     next_administration: AdministrationSequenceAllocator,
 }
 
+/// Whether a promotion record may carry `ingress`: the `ControlPlane`
+/// ingress only on a designation (ADR-0405 decision 5), and a designation
+/// only by it or, when an operator's `cluster promote` appended it, by `Grpc`
+/// (ADR-0387 Amendment 3 item 6).
+const fn designation_ingress_admitted(designated: bool, ingress: ServiceIngressKindV1) -> bool {
+    match ingress {
+        ServiceIngressKindV1::ControlPlane => designated,
+        ServiceIngressKindV1::Grpc => true,
+        _ => !designated,
+    }
+}
+
 impl StoredPromotionAdministrationV1 {
     /// Derives the closed assignment from the checked selection catalog: only
     /// catalog V3 is written (ADR-0399); it reserves inheritance first for a
@@ -85,9 +97,9 @@ impl StoredPromotionAdministrationV1 {
             return Err(StorageValueError::InvalidShape);
         }
         let selection = attempt.selection().ok_or(StorageValueError::InvalidShape)?;
-        // ADR-0405 decision 5: the control-plane ingress carries exactly a
+        // ADR-0405 decision 5: the control-plane ingress carries only a
         // designation, which only catalog V3 admits.
-        if selection.is_designated() != (ingress == ServiceIngressKindV1::ControlPlane) {
+        if !designation_ingress_admitted(selection.is_designated(), ingress) {
             return Err(StorageValueError::InvalidShape);
         }
         let catalog = selection.published_lineage().catalog_digest();
@@ -174,9 +186,10 @@ impl StoredPromotionAdministrationV1 {
             return Err(StorageValueError::InvalidShape);
         }
         let selection = attempt.selection().ok_or(StorageValueError::InvalidShape)?;
-        // ADR-0405 decision 5: only the control plane's own trigger promotes
-        // on a designation, and it never arrives by an operator transport.
-        if selection.is_designated() != (ingress == ServiceIngressKindV1::ControlPlane) {
+        // ADR-0405 decision 5: the control-plane ingress carries only a
+        // designation, which arrives by it or, for an operator's `cluster
+        // promote`, by gRPC (ADR-0387 Amendment 3 item 6).
+        if !designation_ingress_admitted(selection.is_designated(), ingress) {
             return Err(StorageValueError::InvalidShape);
         }
         let catalog = crate::AuthoritativeStateCatalogV3.digest();

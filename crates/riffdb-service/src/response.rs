@@ -719,6 +719,15 @@ impl ServiceResponseCharge for crate::ClusterResult {
         fixed_charge(8 + 4 * members)
     }
 }
+impl sealed::Sealed for crate::cluster_operations::ClusterPromotionAdmission {}
+impl ServiceResponseCharge for crate::cluster_operations::ClusterPromotionAdmission {
+    fn service_response_charge_v1(
+        &self,
+    ) -> Result<ServiceResponseChargeV1, ServiceResponseChargeOverflow> {
+        // An internal admission; the promotion's answer is a status.
+        fixed_charge(2)
+    }
+}
 impl sealed::Sealed for crate::FenceReplicationPrimaryResult {}
 impl ServiceResponseCharge for crate::FenceReplicationPrimaryResult {
     fn service_response_charge_v1(

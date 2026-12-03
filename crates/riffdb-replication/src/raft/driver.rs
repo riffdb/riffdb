@@ -163,8 +163,16 @@ impl Binding {
         } else {
             ControlDesignationKindV1::Fork
         };
-        self.designate_ranked(designee, term, &ranking, head, kind, false)
-            .await
+        self.designate_ranked(
+            designee,
+            term,
+            &ranking,
+            head,
+            kind,
+            false,
+            crate::ControlPromotionInitiator::ControlPlane,
+        )
+        .await
     }
 
     /// Collects frontier reports in `term` and ranks them over every voter
@@ -194,7 +202,8 @@ impl Binding {
 
     /// Drains this node and appends its designation of `kind` at its head in
     /// `term`, which must equal `head`, the head its ranked report stated,
-    /// then promotes on a `Fork` or steps on a `Continue`.
+    /// then promotes on a `Fork`, for `initiator`, or steps on a `Continue`.
+    #[allow(clippy::too_many_arguments)]
     async fn designate_ranked(
         &self,
         designee: &dyn ControlDesignee,
@@ -203,6 +212,7 @@ impl Binding {
         head: ControlFrontierPosition,
         kind: ControlDesignationKindV1,
         accepted_loss: bool,
+        initiator: crate::ControlPromotionInitiator,
     ) -> Attempt {
         // The drain applies only frames this node already reported durable:
         // a head other than the reported one fails closed (decision 6a). The
@@ -244,7 +254,7 @@ impl Binding {
             }
             match self.designate_at(term, request).await {
                 Ok(_) if kind == ControlDesignationKindV1::Fork => {
-                    return self.promote_forked(designee, term, used).await;
+                    return self.promote_forked(designee, term, used, initiator).await;
                 }
                 Ok(_) => {
                     let Some(designation) = self.shared.state().designation else {
@@ -271,6 +281,7 @@ impl Binding {
         designee: &dyn ControlDesignee,
         target: ControlNodeIdV1,
         accept_loss: bool,
+        operator: crate::ControlPromotionInitiator,
     ) -> Result<(), ControlPromotionRefusal> {
         let metrics = self
             .leader_metrics()
@@ -331,7 +342,7 @@ impl Binding {
             ControlDesignationKindV1::Fork
         };
         let attempt = self
-            .designate_ranked(designee, term, &ranking, head, kind, !lossless)
+            .designate_ranked(designee, term, &ranking, head, kind, !lossless, operator)
             .await;
         self.attempts.send_replace(Some((term, attempt)));
         match attempt {
@@ -386,7 +397,8 @@ impl Binding {
     }
 
     /// Promotes this node on its own applied `Fork` of `term` with the
-    /// reports that term's ranking used (ADR-0405 decision 5). A promotion
+    /// reports that term's ranking used (ADR-0405 decision 5), for
+    /// `initiator`, whom its attempt receipt names. A promotion
     /// that fails before its cutover gives the term up, and a later term
     /// designates this node again by `Fork` (decision 7).
     async fn promote_forked(
@@ -394,6 +406,7 @@ impl Binding {
         designee: &dyn ControlDesignee,
         term: u64,
         reports: BTreeMap<ControlNodeIdV1, ControlReportDigestInputV1>,
+        initiator: crate::ControlPromotionInitiator,
     ) -> Attempt {
         let state = self.shared.state();
         let Some(designation) = state.designation.filter(|designation| {
@@ -404,7 +417,7 @@ impl Binding {
             return Attempt::Failed;
         };
         if designee
-            .promote(self.cluster_id, designation, reports)
+            .promote(self.cluster_id, designation, reports, initiator)
             .await
         {
             Attempt::Designated

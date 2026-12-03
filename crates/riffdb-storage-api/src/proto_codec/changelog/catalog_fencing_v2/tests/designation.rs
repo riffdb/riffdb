@@ -237,11 +237,18 @@ fn a_designation_record_refuses_both_neither_field_17_and_a_wrong_ingress() {
         fence.reports.reverse();
     }
     assert!(decode(&reordered).is_err(), "reports are in node id order");
+    // ADR-0387 Amendment 3 item 6: an operator's `cluster promote` records
+    // its designation's promotion with the request's own gRPC ingress.
     let mut ingress = value.clone();
     ingress.ingress = i32::from(ServiceIngressKindV1::Grpc.tag());
     assert!(
+        decode(&ingress).is_ok(),
+        "an operator's cluster promote arrives by gRPC"
+    );
+    ingress.ingress = i32::from(ServiceIngressKindV1::InProcessTestComparison.tag());
+    assert!(
         decode(&ingress).is_err(),
-        "only the control plane promotes on a designation"
+        "a designation arrives by the control plane or an operator's gRPC request"
     );
     let mut fence_ingress = wire_promotion();
     fence_ingress.ingress = i32::from(ServiceIngressKindV1::ControlPlane.tag());

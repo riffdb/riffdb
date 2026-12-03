@@ -587,11 +587,13 @@ impl AdministrationApplication for LifecycleApplicationService {
         &self,
         context: RequestContext,
         request: riffdb_service::ChangeClusterRequest,
-    ) -> ServiceFuture<'_, riffdb_service::ClusterResult> {
+    ) -> ServiceFuture<'static, riffdb_service::ClusterResult> {
         let Some(service) = self.admit(ServiceOperationV1::ChangeCluster) else {
             return unavailable();
         };
-        Box::pin(async move { service.change_cluster(context, request).await })
+        // The completion holds no graph service (ADR-0387 Amendment 3 item
+        // 6): a promotion replaces this graph while the caller waits.
+        service.change_cluster(context, request)
     }
 
     fn acknowledge_promotion_receipt_loss(
@@ -2357,7 +2359,7 @@ impl AdministrationApplication for ProductionApplicationService {
         &self,
         context: RequestContext,
         request: riffdb_service::ChangeClusterRequest,
-    ) -> ServiceFuture<'_, riffdb_service::ClusterResult> {
+    ) -> ServiceFuture<'static, riffdb_service::ClusterResult> {
         // A change is committed by the control plane's own log quorum before
         // it is answered (ADR-0387 decision 8); its audit rows change no
         // replicated data state, so, as for a fence, the answer is not held

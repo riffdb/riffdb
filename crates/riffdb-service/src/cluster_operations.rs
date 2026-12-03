@@ -4,7 +4,11 @@
 //!
 //! Both operations are authenticated, authorized as capability
 //! administration (promotion's authority) and audited before and after
-//! through the ordinary service-audit lifecycle, on the primary. No request
+//! through the ordinary service-audit lifecycle, on the primary. The
+//! control-plane leader serving `cluster promote` hosts no primary store, so
+//! on a follower `ChangeCluster` admits that arm alone, authenticated and
+//! authorized exactly as the others but with no service audit; its promotion
+//! receipt names the operator instead (ADR-0387 Amendment 3 item 6). No request
 //! names an epoch, term, vote or designation, forces membership or unfences:
 //! the server-private port walks the control plane's explicit phases and
 //! answers every refusal as a typed outcome that changed nothing. They are
@@ -18,8 +22,8 @@ use riffdb_policy::{
     AuditClass, AuthorizedOperation, OperationRequest, OutputClassification, PartitionConstraint,
 };
 use riffdb_types::{
-    PartitionScopeV1, ServiceAuditLinkV1, ServiceAuditPhaseV1, ServiceAuditTargetsV1,
-    ServiceOperationV1, TenantScope,
+    ActorId, ActorKind, CapabilityId, PartitionScopeV1, ServiceAuditLinkV1, ServiceAuditPhaseV1,
+    ServiceAuditTargetsV1, ServiceIngressKindV1, ServiceOperationV1, TenantScope,
 };
 
 use crate::orchestration::{AuditScope, BegunInvocation};
@@ -233,6 +237,37 @@ pub enum ClusterResult {
     Refused(ClusterRefusal),
 }
 
+/// The authenticated operator a change is made for, and the request's own
+/// ingress. A `cluster promote` designation's promotion receipt records it
+/// in place of the control plane's service principal (ADR-0387 Amendment 3
+/// item 6); every other arm is audited by the service and ignores it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClusterOperator {
+    /// The principal's actor id.
+    pub principal_id: ActorId,
+    /// The principal's actor kind.
+    pub actor_kind: ActorKind,
+    /// The capability it authenticated with.
+    pub capability_id: CapabilityId,
+    /// That capability's revision when it authenticated.
+    pub capability_revision: NonZeroU64,
+    /// The ingress the request arrived by.
+    pub ingress: ServiceIngressKindV1,
+}
+
+impl ClusterOperator {
+    fn of(context: &RequestContext) -> Self {
+        let principal = context.principal();
+        Self {
+            principal_id: principal.principal_id().clone(),
+            actor_kind: principal.actor_kind(),
+            capability_id: principal.capability_id(),
+            capability_revision: principal.capability_revision(),
+            ingress: context.ingress(),
+        }
+    }
+}
+
 /// Server-private failures of the cluster port.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ClusterAdministrationPortError {
@@ -247,10 +282,12 @@ pub trait ClusterAdministrationPort: Send + Sync {
     /// The applied membership and policy.
     fn status(&self) -> PortFuture<'_, ClusterResult, ClusterAdministrationPortError>;
 
-    /// Runs one change to completion, whether or not the caller waits.
+    /// Runs one change to completion, whether or not the caller waits, for
+    /// `operator`.
     fn change(
         &self,
         change: ClusterChange,
+        operator: ClusterOperator,
     ) -> PortFuture<'_, ClusterResult, ClusterAdministrationPortError>;
 }
 
@@ -274,9 +311,16 @@ impl RiffDbService {
         &self,
         context: RequestContext,
         request: ChangeClusterRequest,
-    ) -> ServiceFuture<'_, ClusterResult> {
+    ) -> ServiceFuture<'static, ClusterResult> {
         let service = Arc::clone(&self.inner);
         let ingress = context.ingress();
+        // ADR-0387 Amendment 3 item 6: a follower serves the `promote` arm
+        // alone, unaudited; every other arm answers `FollowerMode` there.
+        if matches!(request.change, ClusterChange::Promote { .. })
+            && service.executors.is_follower()
+        {
+            return self.follower_promotion(context, request.change);
+        }
         self.spawn_operation(
             context.control().fork(),
             ServiceOperationV1::ChangeCluster,
@@ -284,6 +328,103 @@ impl RiffDbService {
             async move { run(service, context, Some(request.change)).await },
         )
     }
+
+    /// `cluster promote` on a follower, the control-plane leader that hosts
+    /// no primary store (ADR-0387 Amendment 3 items 4 and 6). Authentication
+    /// and authorization run as an operation of this graph, with no service
+    /// audit; the promotion then runs, and is awaited, holding nothing of
+    /// this graph, since promoting this node takes it offline and reopens
+    /// its store.
+    fn follower_promotion(
+        &self,
+        context: RequestContext,
+        change: ClusterChange,
+    ) -> ServiceFuture<'static, ClusterResult> {
+        let service = Arc::clone(&self.inner);
+        let control = context.control().fork();
+        let ingress = context.ingress();
+        let operator = ClusterOperator::of(&context);
+        let scheduler = Arc::clone(&self.inner.providers.deadline_scheduler);
+        let admitted = self.spawn_follower_unaudited_operation(
+            context.control().fork(),
+            ServiceOperationV1::ChangeCluster,
+            ingress,
+            async move { authorize_follower_promotion(service, context).await },
+        );
+        Box::pin(async move {
+            let port = match admitted.await? {
+                ClusterPromotionAdmission::Admitted(port) => port.0,
+                ClusterPromotionAdmission::Refused(refusal) => {
+                    return Ok(ClusterResult::Refused(refusal));
+                }
+            };
+            match wait_with_control(&control, scheduler.as_ref(), port.change(change, operator))
+                .await
+            {
+                Ok(Ok(result)) => Ok(result),
+                Ok(Err(ClusterAdministrationPortError::Unavailable)) => {
+                    Err(PublicError::storage_unavailable().into())
+                }
+                // The port runs a promotion to completion on its own task:
+                // a caller that stopped waiting does not know its outcome.
+                Ok(Err(ClusterAdministrationPortError::OutcomeUnknown))
+                | Err(ControlledWaitError::Cancelled | ControlledWaitError::DeadlineExceeded) => {
+                    Err(PublicError::outcome_unknown().into())
+                }
+            }
+        })
+    }
+}
+
+/// The control plane's port, held past the graph that authorized its use.
+pub(crate) struct AdmittedClusterPort(Arc<dyn ClusterAdministrationPort>);
+
+/// What authorizing `cluster promote` on a follower found.
+pub(crate) enum ClusterPromotionAdmission {
+    /// Authorized; the promotion runs on this port.
+    Admitted(AdmittedClusterPort),
+    /// No control plane serves the port; nothing changed.
+    Refused(ClusterRefusal),
+}
+
+/// Authenticates and authorizes `cluster promote` exactly as the other
+/// arms, on a follower without a service audit, re-checking current
+/// authority immediately before the control plane is asked.
+async fn authorize_follower_promotion(
+    service: Arc<RiffDbServiceInner>,
+    context: RequestContext,
+) -> ServiceResult<ClusterPromotionAdmission> {
+    if context.control().is_cancelled() {
+        return Err(ServiceFailure::Cancelled);
+    }
+    if context.control().is_deadline_exceeded() {
+        return Err(ServiceFailure::DeadlineExceeded);
+    }
+    let policy = OperationRequest::change_cluster();
+    let class = AuditClass::ControlPlaneMutation;
+    let begun = service
+        .begin_follower_unaudited_invocation(
+            &context,
+            policy.clone(),
+            ServiceAuditTargetsV1::empty(),
+        )
+        .await?;
+    validate_authorization(&service, begun.initial_authorization(), &policy, class)?;
+    let Some(port) = service
+        .providers
+        .cluster_administration
+        .as_ref()
+        .map(Arc::clone)
+    else {
+        return Ok(ClusterPromotionAdmission::Refused(
+            ClusterRefusal::NotConfigured,
+        ));
+    };
+    let authorization = begun.reauthorize(&service, &context).await?;
+    validate_authorization(&service, &authorization, &policy, class)?;
+    Ok(ClusterPromotionAdmission::Admitted(AdmittedClusterPort(
+        port,
+    )))
 }
 
 async fn run(
@@ -378,7 +519,7 @@ async fn attempt(
     let mutation = change.is_some();
     let work = match change {
         None => port.status(),
-        Some(change) => port.change(change),
+        Some(change) => port.change(change, ClusterOperator::of(context)),
     };
     let result = match wait_with_control(
         context.control(),

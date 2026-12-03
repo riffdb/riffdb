@@ -68,6 +68,7 @@ impl ControlDesignee for Head {
             riffdb_storage_api::control_store::ControlNodeIdV1,
             riffdb_storage_api::control_store::ControlReportDigestInputV1,
         >,
+        _: riffdb_replication::ControlPromotionInitiator,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
         Box::pin(async { true })
     }
