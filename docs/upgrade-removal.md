@@ -15,7 +15,10 @@ Every release binds each database file to a SemVer-decoupled marker pair: the
 `.riffdb-format-v2` marker recording `(storage_epoch, physical_layout_version,
 min_reader_version, active_writer_version)`, and the `.riffdb-format-v1` fence
 marker written first beside it. 0.3.0 writes epoch 2, layout 1, minimum reader
-4, writer 4. A daemon opens a store only when both markers equal its own
+5, writer 5. Writer 5 (`ADR-0418`) journals outbox and event-consumer
+transitions in a new journal frame version, so a store written by a writer-4
+build, including a development build of this release line, is refused like
+any earlier store: create a new database. A daemon opens a store only when both markers equal its own
 exactly and the store's catalog is V3 with a `FreshV3` origin; no marker is
 advanced at open.
 

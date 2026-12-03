@@ -613,14 +613,16 @@ impl DurableFormatReleaseEdge {
     }
 }
 
-// ADR-0399 decision 5 (ADR-0384 decision 13): the 0.3.0 identity is the v2
-// marker at epoch 2, layout 1, writer 4, minimum reader 4, beside the
-// permanent v1 fence marker at epoch 2, writer 4 with zero digests. A release
-// opens only this exact pair (decision 2).
+// ADR-0399 decision 5 (ADR-0384 decision 13), as ADR-0418 decision 10
+// advances it: the identity is the v2 marker at epoch 2, layout 1, writer 5,
+// minimum reader 5, beside the permanent v1 fence marker at epoch 2, writer 5
+// with zero digests. Journal frame version 7 and its two transition kinds
+// changed the durable format, so every writer-4 store is refused. A release
+// opens only this exact pair (ADR-0399 decision 2).
 const CURRENT_EPOCH: AlphaFormatEpoch = AlphaFormatEpoch(NonZeroU32::MIN.saturating_add(1));
-const CURRENT_WRITER: DurableFormatWriter = DurableFormatWriter(4);
+const CURRENT_WRITER: DurableFormatWriter = DurableFormatWriter(5);
 const CURRENT_MIN_READER: DurableFormatReaderVersion =
-    DurableFormatReaderVersion(NonZeroU32::MIN.saturating_add(3));
+    DurableFormatReaderVersion(NonZeroU32::MIN.saturating_add(4));
 const CURRENT_BINARY_READER: DurableFormatReaderVersion = CURRENT_MIN_READER;
 // A store records its instance identity from creation (ADR-0398 decision 2),
 // so the current minimum reader already covers that floor.
@@ -1080,8 +1082,8 @@ mod format_v2_tests {
     fn marker_v2_is_semver_decoupled_and_opens_only_the_exact_release_pair() {
         let manifest = current_durable_format_manifest();
         assert_eq!(manifest.epoch(), StorageFormatEpoch::new(2).unwrap());
-        assert_eq!(manifest.writer(), FormatWriter::new(4));
-        assert_eq!(manifest.min_reader_version().get(), 4);
+        assert_eq!(manifest.writer(), FormatWriter::new(5));
+        assert_eq!(manifest.min_reader_version().get(), 5);
         assert!(manifest.release_edges().is_empty());
 
         // The frozen release pair (ADR-0399 decision 5, CVT-013).
@@ -1111,11 +1113,13 @@ mod format_v2_tests {
             (2, REDB_LAYOUT_VERSION, 1, 1),
             (2, REDB_LAYOUT_VERSION, 1, 2),
             (2, REDB_LAYOUT_VERSION, 2, 3),
-            (2, REDB_LAYOUT_VERSION, 3, 4),
-            (2, REDB_LAYOUT_VERSION, 5, 4),
+            // The previous identity (ADR-0418 decision 10).
+            (2, REDB_LAYOUT_VERSION, 4, 4),
             (2, REDB_LAYOUT_VERSION, 4, 5),
-            (2, REDB_LAYOUT_VERSION + 1, 4, 4),
-            (3, REDB_LAYOUT_VERSION, 4, 4),
+            (2, REDB_LAYOUT_VERSION, 6, 5),
+            (2, REDB_LAYOUT_VERSION, 5, 6),
+            (2, REDB_LAYOUT_VERSION + 1, 5, 5),
+            (3, REDB_LAYOUT_VERSION, 5, 5),
         ] {
             let other = DurableFormatMarker::new(
                 StorageFormatEpoch::new(epoch).unwrap(),
@@ -1131,8 +1135,8 @@ mod format_v2_tests {
                 let error = preflight_durable_format(other.identity()).unwrap_err();
                 let text = error.to_string();
                 assert!(text.contains("unsupported_format"), "{text}");
-                // ADR-0401: (2, 4, 5) and (3, 4, 4) are newer than the binary.
-                let newer = (epoch, writer) == (2, 5) || epoch == 3;
+                // ADR-0401: (2, 5, 6) and (3, 5, 5) are newer than the binary.
+                let newer = (epoch, writer) == (2, 6) || epoch == 3;
                 if newer {
                     assert_eq!(error.next_command(), SafeFormatCommand::UseNewerRelease);
                     assert_eq!(error.remedy(), FormatRemedy::UseNewerRelease);

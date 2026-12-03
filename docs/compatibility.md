@@ -88,8 +88,13 @@ table, fixture digest, export posture, downgrade posture, or known limitations
 are absent or stale.
 
 The current durable format identity is the v2 marker at epoch `2`, layout `1`,
-minimum reader `4`, writer `4`, beside the v1 fence marker at epoch `2`,
-writer `4`. Downgrade is unsupported. A format marker from another epoch or
+minimum reader `5`, writer `5`, beside the v1 fence marker at epoch `2`,
+writer `5`. Writer 5 (`ADR-0418`) adds journal frame version 7, whose closed
+kinds `OutboxTransition` and `EventConsumerTransition` carry outbox status and
+event-consumer transitions through the group-commit journal, and the journal
+table tags for event consumers and their deliveries; every writer-4 store,
+backup and archive, including those development builds wrote, is refused with
+`RDB-FORMAT-0101 unsupported_format` and the action `create_new_database`. Downgrade is unsupported. A format marker from another epoch or
 writer is not evidence that its bytes are readable merely because a decoder
 accepts some records.
 
@@ -541,7 +546,8 @@ variants. See [follower administration](operations/FOLLOWER-ADMINISTRATION.md)
 for the experimental path and remaining recovery limits.
 
 Writer 2 introduced logical journal frame version 4 for bounded retention
-pruning, and current writer 4 adds frame version 5 (`SourceReclamation`). Frozen version 2, 3, and 4 frames remain readable; the physical extent
+pruning, writer 4 added frame version 5 (`SourceReclamation`), and current
+writer 5 adds frame version 7 (`OutboxTransition`, `EventConsumerTransition`). Frozen version 2, 3, and 4 frames remain readable; the physical extent
 format and existing record encodings are unchanged. A binary for an earlier
 writer identity refuses a newer unit instead of attempting a downgrade.
 

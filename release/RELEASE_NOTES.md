@@ -164,6 +164,24 @@ maintenance, replicated availability, and crash recovery backed by the passing
 The changes in this section are in the source tree after the `v0.2.5` tag and
 are not part of the `v0.2.5` artifacts.
 
+- **Outbox and event-consumer transitions commit through the journal
+  (`ADR-0418`, `WP-1012`).** Under the `standard` profile every outbox claim,
+  renewal, success, retry and dead letter, and every event-consumer lease,
+  acknowledgement, seek and retirement, is now one frame in the ordered
+  writer's group-commit journal instead of a direct database commit. None
+  materializes the journal suffix first or waits for a checkpoint, so outbox
+  delivery and consumer acknowledgement keep up beside ordered writes. A
+  transition still returns, and an event is still delivered or a lease handed
+  out, only after its frame is durable; delivery stays at least once.
+  `hardened` keeps its direct commit, followers apply the transitions as
+  ordinary history and refuse them as `Unavailable`, and while the journal is
+  not yet open a transition is refused `Unavailable` and retried. The
+  `riffdb-outbox-native-stages-v1` diagnostic keeps only the direct-commit
+  stages (`gate_wait`, `engine_open`, `begin_held`, `commit_finish`), which
+  only `hardened` records. Breaking: journal frame version 7 advances the
+  durable format to writer 5, minimum reader 5, so a store written by a
+  writer-4 build is refused with `RDB-FORMAT-0101 unsupported_format`; create
+  a new database. No API, CLI, MCP, SDK or configuration surface changes.
 - **Checkpoints advance the journal in place, and it rotates only when full
   (`ADR-0417`, `ADR-0317` Amendments 1 and 2 as amended, `WP-1010`).** Every
   checkpoint used to move the journal to a fresh extent, and a `standard`
@@ -375,9 +393,12 @@ are not part of the `v0.2.5` artifacts.
   binary to read old data, and create a new database for 0.3.0. Until 1.0.0,
   any release that changes the durable format does the same. Every new store
   is catalog V3 and carries the marker pair (the `.riffdb-format-v1` fence at
-  epoch 2, writer 4, written first, and the `.riffdb-format-v2` marker at
-  epoch 2, layout 1, minimum reader 4, writer 4); no marker is advanced at
-  open. `StreamChangelog` no longer negotiates a catalog version: the
+  epoch 2, writer 5, written first, and the `.riffdb-format-v2` marker at
+  epoch 2, layout 1, minimum reader 5, writer 5); no marker is advanced at
+  open. Writer 5 (ADR-0418) journals outbox status and event-consumer
+  transitions in journal frame version 7, so a store written by a writer-4
+  development build of this line is refused the same way: create a new
+  database. `StreamChangelog` no longer negotiates a catalog version: the
   `max_catalog_version` (14) and `negotiated_catalog_version` (7) fields are
   reserved, and a peer offering any catalog other than V3 receives
   `UNSUPPORTED_CATALOG`. `riffdb storage upgrade` (with and without
