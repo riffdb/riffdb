@@ -1170,7 +1170,7 @@ fn holds_attached_follower(
             ));
         }
     }
-    let mut owner = riffdb_storage_redb::RedbMaintenanceStorage::acquire_for_startup_recovery(
+    let owner = riffdb_storage_redb::RedbMaintenanceStorage::acquire_for_startup_recovery(
         store_path,
         database.backup_root(),
     )
