@@ -44146,7 +44146,7 @@ work_packages:
     active outbox are within host spread of no outbox.
   standing_design_tests:
     interface_safety: No application, CLI, MCP, SDK or configuration surface changes; no caller can choose a direct or journaled commit, supply an expected hash, skip a precondition, or receive a claim, lease or acknowledgement before it is durable.
-    scale: At most 16 outbox rows or one consumer with at most 4,096 delivery rows per frame within the frame byte bound, writer-lease residence limited to in-memory staging and one lane append, one receipt per frame, and the existing suffix, overlay and checkpoint ceilings.
+    scale: At most 64 outbox rows (ADR-0418 Amendment 2; 128 in a combined success-and-claim frame) or one consumer with at most 4,096 delivery rows per frame within the frame byte bound, writer-lease residence limited to in-memory staging and one lane append, one receipt per frame, and the existing suffix, overlay and checkpoint ceilings.
   human_review_triggers: *id001
   closure:
     status: complete
@@ -44252,6 +44252,35 @@ work_packages:
       5,085 writes per second (lag p99 67.3 s, backlog 67.6 s; drains, ceiling waits, on-demand
       checkpoints and early rotations 0); the serial worker waits for two group syncs per
       16-event page (2,160 events per second), which ADR-0418 Amendment 2 (proposed) addresses.
+      ADR-0418 Amendment 2 (accepted 2026-12-03, built in c8) - outbox frames take exactly two
+      closed shapes, 1 to 64 puts of any states or 1 to 64 Delivered followed by 1 to 64
+      Delivering; outbox_frames_take_exactly_the_two_amended_shapes and the frozen-vector test
+      were RED on the 16-put validator (InvalidValue) and are GREEN, with new frozen vectors
+      journal-frame-v7-outbox-transition-64.hex and journal-frame-v7-outbox-success-and-claim.hex
+      and the existing vectors byte-identical. succeed_and_claim_outbox evaluates successes first
+      and claims against the view including them; storage tests prove one frame and one receipt for
+      64 successes and 64 claims with identical Standard and Hardened receipts and no direct
+      commit, a wholly changed or intent-missing claim group leaving a frame of the success group
+      alone, no frame when neither applies, and a claim on a just-delivered event StateChanged.
+      The worker pages 64 and commits a page's successes with the next page's leading claims;
+      a_page_success_group_and_the_next_page_claim_group_share_one_write was RED on the previous
+      worker and a_full_page_success_group_shares_the_next_page_claim_frame RED with the eager
+      full-group flush (claim groups [64, 64, 2]); both GREEN. The crash test adds
+      success_and_claim, killed after the lane append and after the group sync of a combined frame
+      over a 130-event backlog; RED (never reached, 0 combined frames) before the flush fix,
+      GREEN after, the sink never past the first page. B1 GREEN, bounds and load unchanged, on
+      this workstation - release 4,947 writes per second at 32 unpaced clients, lag p99 42 ms, max
+      118 ms, backlog empty 11 ms, 1,365 combined frames (an earlier release run 4,228 per second,
+      p99 84 ms, max 227 ms); debug 1,148 per second, lag p99 116 ms, max 567 ms, backlog empty
+      21 ms; every run 0 drains, ceiling waits, on-demand checkpoints and early rotations, 1 sink
+      connection, and the consumer acknowledged its whole partition (9,272, 7,938 and 2,153).
+      Consumer acknowledgement measured (temporary instrumentation, not committed) - mean per
+      acknowledgement in release, begin (ControlPlaneMutation audit Started row, a synced
+      journaled audit frame) 3.8 to 7.2 ms, prefix read 1.4 ms (constant, not O(window)), submit
+      (the consumer transition frame, group-sync wait 2.7 to 4.4 ms) 3.4 to 5.9 ms, finish (audit
+      Succeeded row, synced) 3.1 to 5.1 ms, prepare and inspect 0.2 ms; round trip p50 6.2 to 6.5
+      ms, p99 29 to 53 ms. In debug begin 10.6 to 18.8 ms, prefix 13.5 to 13.9 ms, submit 6.1 to 8.9
+      ms, finish 9.0 to 15.5 ms, round trip p50 26.6 ms.
     decisions_taken:
     - The segment memo reuses only identical row bytes, one memo per request or page; a
       cross-request cache was rejected because it changes refusal timing for reclaimed stubs.
@@ -44332,6 +44361,23 @@ work_packages:
       lacks, since no API or production caller supplies the id; (D), filling claim and success
       groups across pages, was dropped, since at the measured pauses every page holds one event
       and waiting to fill one is the lane hold in another place.
+    - Amendment 2 worker shape - the next page is scanned after the page delivered and its
+      leading claim run commits with the page's successes; the claimed members are delivered by
+      the next dispatch from those results, so every event a dispatch delivered is acknowledged
+      before it returns and a stop leaves only never-delivered claims for lease expiry. A page at
+      the exact end, a page whose first item cannot start a run, or a repository without the
+      combined write commits the successes alone. A full success group flushes only when another
+      success follows it.
+    - The combined write is OutboxRepository::succeed_and_claim_outbox with a
+      supports_outbox_succeed_and_claim declaration; the default refuses, like the group writes.
+      A combined frame carries the success_and_claim kill label, and the frame census counts
+      combined_frames and adds their successes and claims to the success and claim transitions.
+    - Plan scope edit approved by the coordinator under delegated authority -
+      release/distribution/manifest-v1.json and release/durable-format-manifest-v1.json are in
+      allowed_paths because the frozen transition vectors change the durable fixture inventory
+      and its digests; check-allowed-paths passes from b0d13332e (the last allowed-paths widening).
+    - Coordinator ruling, provisional - consumer acknowledgement throughput is out of WP-1012's
+      scope; batched acknowledgement is drafted separately as a proposed ADR.
     hazards: The barrier-drain error path returns CorruptData without fencing. copy_progress fails
       5 of 6 runs on main, and the native_source_row_commitment counter tests flake under
       parallelism. A checkpoint-publication yield while only the sealer's publication is pending
@@ -44343,9 +44389,15 @@ work_packages:
       follower, an idle Compact node checkpoints only at fullness rotations, so its source
       reclamation waits for the next extent to fill; the retirement test was reshaped to keep
       extents filling and covers this. Offline retention status refuses LimitExceeded if replaying
-      the suffix writes more than 1 GiB of engine pages into its in-memory view. OPEN - the sustained test stays RED until
-      ADR-0418 Amendment 2 is accepted and built; the event consumer acknowledges about 100
-      events per second serially (9,333 of 9,537 in a 60 s drain), a defect under investigation. read_outbox_status returns CorruptData,
+      the suffix writes more than 1 GiB of engine pages into its in-memory view. Follow-up -
+      consumer acknowledgement costs three serial durable group syncs (audit Started, the
+      transition frame, audit Succeeded), about 150 acknowledgements per second serially at p50
+      in release (round trip 6.2 to 6.5 ms) against about 132 to 155 events per second in the
+      sustained test's partition, so a serial consumer keeps up narrowly; the public API has no
+      batched or cumulative acknowledgement (coordinator follow-up, a proposed ADR). Under
+      Amendment 2 a delivered event waits one page scan longer for its success, so a crash in
+      that window re-delivers it under a higher attempt, deduplicated by event id.
+      read_outbox_status returns CorruptData,
       not AuthoritativeIntentMissing, for an event ordinal its command lacks. perf-surface's
       ordered variant fails StorageUnavailable near 900,000 writes on both this head and WP-1010's
       (separate investigation).
