@@ -588,6 +588,9 @@ const RETAINED_SEQUENCES: u64 = 512;
 /// Commands written between the polls of the small-then-large test, to keep
 /// checkpoints waking the retention lane without outrunning it.
 const IDLE_ROUND: u64 = 8;
+/// The idle interval the retirement test leaves the retention lane after
+/// each round: load shaping, not synchronization.
+const RETENTION_IDLE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 /// Bound on the wait for retention to retire the first sealed extent.
 const RETIREMENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
@@ -617,21 +620,27 @@ async fn a_full_extent_retires_and_a_mid_extent_backup_restores() -> TestResult<
         database.allocate(address, ALLOCATIONS_PER_ROUND).await?;
         rounds += 1;
     }
-    // Then let retention catch up: under saturating writes the lane keeps
-    // up with only a fraction of the write rate (WP-761), so its watermark
-    // would never pass the first extent; each poll leaves it two seconds
-    // unloaded. Physical reclamation retires whole sealed extents only
-    // (ADR-0417 decision 10), and the source history below an extent is
-    // reclaimed only under a license from two successive installed
+    // Then let retention catch up. Physical reclamation retires whole sealed
+    // extents only (ADR-0417 decision 10), and the source history below an
+    // extent is reclaimed only under a license from two successive installed
     // checkpoints. With outbox transitions journaled (ADR-0418) and no
     // follower, this Compact node installs its checkpoints at fullness
-    // rotations only (no scheduled or on-demand cut ran here), so each poll
-    // writes an ordinary round to keep extents filling.
+    // rotations only (no scheduled or on-demand cut runs here), so each step
+    // writes an ordinary round, filling the active extent toward the next
+    // rotation, and waits for its deliveries. Under unbroken writes the lane
+    // keeps up with only a fraction of the write rate (WP-761) and never
+    // passes the first extent (it retired nothing in 300 s with no idle
+    // interval), so each step also leaves the node idle for an interval. The
+    // interval shapes the load; the loop synchronizes on the sealed extent
+    // files, the retirement itself, under the unchanged deadline.
     let seen = database.sealed_extent_names()?;
     let deadline = std::time::Instant::now() + RETIREMENT_TIMEOUT;
     let retired = loop {
-        let now = database.sealed_extent_names()?;
-        if let Some(retired) = seen.difference(&now).next().cloned() {
+        if let Some(retired) = seen
+            .difference(&database.sealed_extent_names()?)
+            .next()
+            .cloned()
+        {
             break retired;
         }
         if std::time::Instant::now() > deadline {
@@ -647,12 +656,29 @@ async fn a_full_extent_retires_and_a_mid_extent_backup_restores() -> TestResult<
                 seen.len()
             )));
         }
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         database.write(address, ORDERED_PER_ROUND, false).await?;
+        database.wait_for_outbox_idle(address).await?;
+        tokio::time::sleep(RETENTION_IDLE_INTERVAL).await;
     };
     // One more round lands in the active extent, which stays part full: no
     // extent seals while it is written, so the round is checkpointed in
-    // place and the backup copies a live extent anchored mid-file.
+    // place and the backup copies a live extent anchored mid-file. The
+    // rounds above leave the active extent anywhere up to full, so first
+    // write until the next fullness rotation starts a fresh one.
+    let sealed = database.sealed_extent_names()?;
+    let mut rounds = 0;
+    while database
+        .sealed_extent_names()?
+        .difference(&sealed)
+        .next()
+        .is_none()
+    {
+        if rounds >= MAX_ROUNDS {
+            return Err(failure("no fullness rotation after the retirement"));
+        }
+        database.write(address, ORDERED_PER_ROUND, false).await?;
+        rounds += 1;
+    }
     database.wait_for_outbox_idle(address).await?;
     let sealed_before = database.sealed_extent_names()?;
     let mut tail = database.write(address, ORDERED_PER_ROUND, false).await?;
