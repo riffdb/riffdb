@@ -15,6 +15,7 @@ amends:
   - SPEC CPC-029, and the replication refusal enum by `REPLICATION_REFUSAL_BEHIND_FORK_ANCHOR` (Amendment 5 decisions 2 and 6, accepted 2026-12-02).
   - SPEC CPC-029, the replication stream response by `sender_lineage` (field 10) and the replication protocol revision to 3 (Amendment 6 decisions 1, 2 and 8, proposed).
   - ADR-0414 Amendment 3 decision 1, decision 6 and Amendment 4 decisions 4 and 10 here, SPEC CPC-030, and the replication stream response by `designee_node_id` (field 11) within protocol revision 3 (Amendment 7 decisions 1 to 6, proposed).
+  - SPEC CPC-019 and CPC-029, ADR-0387 annex 4.6 step (2), Amendment 5 decision 2 for an open past the predecessor tail, the replication refusal enum by `REPLICATION_REFUSAL_TRUNCATE_SUFFIX` and `REPLICATION_REFUSAL_HISTORY_DIVERGED`, and the replication administration record by `ACTION_DISCARD_SUFFIX` (Amendment 8 decisions 1 to 7, proposed).
 supersedes: []
 requirements: [CPC-011, CPC-012, CPC-018, CPC-029]
 packages: [WP-984]
@@ -32,6 +33,10 @@ packages: [WP-984]
 # exist: an_empty_joiner_whose_named_designee_is_restarting_joins_after_it_returns,
 # a_join_file_lacking_the_designee_is_refused_on_agreeing_hints and
 # an_empty_joiner_retries_a_round_whose_designee_hints_disagree.
+# Amendment 8's proofs, listed in its decision 9, become obligations once they
+# exist: a_deposed_primary_truncates_its_quorum_suffix_after_a_durable_receipt,
+# a_truncation_killed_at_each_step_resumes_inside_its_receipt and
+# a_local_acknowledgement_suffix_is_refused_as_history_diverged.
 obligations: []
 review_triggers:
   - A member's store is replaced, wiped or rewound while it holds a frame past its fork point, other than by decision 10's truncation after its receipt.
@@ -915,6 +920,155 @@ not-leader answer does. This applies that hint.
      without refusing start. After the hook is released, the hints agree and
      it refuses start as `JoinFileStale`. RED: the joiner refuses start in
      the first round.
+
+### Amendment 8: a member past its fork point is told to truncate after its receipt (proposed)
+
+On 2026-12-03 the maintainer ruled how ADR-0387 decision 10's automatic
+truncation runs. The primary decides at the member's stream open, where it
+already decides `FOREIGN_LINEAGE` today. It first commits, through the commit
+coordinator, an audited receipt. Then it tells the member to truncate. Every
+other member past the fork point is refused as `history_diverged`. No request
+path and no operator step is added. The member truncates by decision 3's
+sibling-store path, since U9 is false. Accepted `CPC-029`, however, answers
+every open of another incarnation that is not at or below the predecessor
+tail `FOREIGN_LINEAGE`, and forbids a member to rebuild on that answer.
+Amendment 5 decision 2 also answers `FOREIGN_LINEAGE` past the tail, and the
+code says so: "only suffix truncation may answer it"
+(`changelog_v3_cursor.rs`, `fork_answer`). This amendment carves that case
+out of `CPC-029`.
+
+WP-984 first proposed that the member state its fork-point hash and its first
+suffix receipt's hash in the open. A follower cannot do that. It keeps no
+history and retains no receipt (`store_follower.rs`, `apply_inner`: "without
+copying the source-only history population into a follower database"). Only
+its tail point is durable. Decision 1 already makes the statement
+unnecessary. Two stores of one incarnation differ only in length, so a store
+of the predecessor incarnation whose tail is above the predecessor tail holds
+that tail as its fork point. Raft's log matching works the same way: a
+follower whose log is longer at the leader's index is truncated without
+stating its suffix. V3 history hashes chain each receipt to the one before
+it, so the node's tail hash binds every receipt of the range to the fork
+point.
+
+1. **Past the fork point.** A ready `Fork` designee (Amendment 5 decision 1)
+   classifies a tail or follower open whose lineage has the database, catalog
+   and incarnation of the predecessor lineage P that its minting fact names
+   (any epoch), at a point whose sequence is above that fact's predecessor
+   tail T. The open is past the fork point, which is T. An open at T's
+   sequence with a different hash is diverged (decision 1). Every other
+   classification of Amendment 5 decision 2 is unchanged: exactly T crosses,
+   below T rebuilds, and any other incarnation is `FOREIGN_LINEAGE`.
+2. **Automatic only under quorum.** For a follower open past the fork point
+   that is bound to a member on the cluster listener (ADR-0393 decision 8) and
+   names that member's registration hold, the designee checks its applied
+   designation chain (`MAX_DESIGNATION_CHAIN_V1`). Every designation that
+   governs an epoch from T's epoch through the open's lineage epoch must be
+   retained and carry quorum mode (annex 4.8). It verifies nothing else: the
+   fork point is T by decision 1, and the range end is the open's own point.
+   If the check fails, or the open is a tail open, or the stream is not bound
+   to a member, the answer is `HISTORY_DIVERGED`. The member's statement is
+   its request lineage and its `after` point, which every open already
+   carries. `StreamChangelogRequest` gains no field.
+3. **The receipt.** When the check passes, the designee commits one record
+   through the commit coordinator before it answers. The record uses the
+   intent pattern of Amendment 1's registration (a `ControlRegistrationIntent`
+   sibling), under the `riffdb-control-plane` principal with the
+   `ControlPlane` origin and the designation epoch. The coordinator re-checks,
+   inside the write transaction and under the report lock, that the latest
+   applied designation names this node at the store's epoch and that the
+   vote maps to it. `StoredReplicationAdministrationV1` gains
+   `ACTION_DISCARD_SUFFIX = 4` and a `StoredSuffixDiscardV1 suffix_discard =
+   14`. Its fields are the member's node id; P's incarnation and the open's
+   lineage epoch; the fork point T (sequence and history hash, from the
+   fact); and the range (T's sequence + 1 through the open's sequence). The
+   range's first digest is T's history hash, and its last and chained digest
+   is the open's history hash, which chains the range to T. It also records
+   `accepted_loss`, which is false on this path. The target is the member's
+   registration, and before and after are its hold, unchanged. The receipt
+   is idempotent by node id, P's incarnation, and the range end's sequence
+   and hash. A repeated open finds the receipt, commits
+   nothing, and answers again. Like any history it is in the primary's backups
+   and archives (annex 4.6).
+4. **The answers.** `ReplicationRefusal` gains
+   `REPLICATION_REFUSAL_TRUNCATE_SUFFIX = 15`, given only after the receipt
+   is durable, and `REPLICATION_REFUSAL_HISTORY_DIVERGED = 16`. Like
+   `BEHIND_FORK_ANCHOR`, each names no node, hold or position. Both are in the
+   order of Amendment 5 decision 2, before any hold check, and
+   `TRUNCATE_SUFFIX` comes after the member binding. A receiver of revision 3
+   maps each to its own `ReplicationFailure` and `RDB-LOG-0309` reason,
+   `truncate_suffix` or `history_diverged`.
+5. **The member.** On `TRUNCATE_SUFFIX` the member computes the receipt's
+   key from its own state: its node id, its incarnation and its tail, and T
+   from its applied `Fork` designation's anchor. It writes the CRC rebuild
+   intent (decision 3), naming that key instead of an empty range. It then
+   bootstraps a sibling store under its registration, whose hold is at the
+   anchor (Amendment 3), validates it, swaps it in by rename and directory
+   fsync, keeps the old store until the sibling validates, removes the intent
+   and re-attaches. A crash resumes from the intent. The node never removes a
+   frame outside the receipt's range: the swap replaces a store whose tail is
+   the range end with the designee's history. From the intent to
+   re-attachment it serves no read, sends no acknowledgement and reports its
+   pre-truncation store (annex 4.6). On `HISTORY_DIVERGED` the member keeps
+   its data, neither crosses nor rebuilds, reports `history_diverged`, and
+   reopens with the existing bounded backoff, so that a later `riffdb follower
+   rebootstrap` receipt (ADR-0387 decision 12) reaches it at its next open.
+   Without a receipt, a member past its fork point is never rebuilt
+   (`CPC-029`).
+6. **Revision 3, no shim.** Both values join `REPLICATION_PROTOCOL_REVISION`
+   3 (Amendments 6 and 7). Revision 3 has not shipped: v0.2.5 and `main`
+   carry revision 2. So `REP-010` needs no further revision.
+7. **Text.** The acceptance commit changes SPEC. In `CPC-029`, "It MUST
+   answer any other tail or follower open of an incarnation other than its
+   own as `FOREIGN_LINEAGE`, writing nothing for any of these." becomes "It
+   MUST answer a tail or follower open of that predecessor incarnation above
+   that tail under `CPC-019`, and any other tail or follower open of an
+   incarnation other than its own as `FOREIGN_LINEAGE`, writing nothing for
+   any of these except `CPC-019`'s receipt." `CPC-019` gains: "A ready `Fork`
+   designee MUST commit that receipt, and only then answer `TRUNCATE_SUFFIX`,
+   for a follower open bound to a member that names the predecessor
+   incarnation its minting fact names above that fact's predecessor tail, when
+   every epoch from that tail's through the open's lineage epoch was
+   designated under quorum; it MUST answer every other open above that tail
+   `HISTORY_DIVERGED`. The receipt's first digest MUST be the history hash at
+   the fork point, and its last and chained digest the node's tail history
+   hash." Annex 4.6 step (2)'s "It asks the primary to record
+   `SuffixDiscarded`" becomes "Its follower open past the fork point asks the
+   primary to record the receipt (ADR-0410 Amendment 8)". Its step (2) hash
+   check is met by decision 1.
+8. **Design tests.** Interface safety: no application, CLI, MCP, SDK or
+   configuration surface changes. No caller requests, forces or skips a
+   truncation. The designee decides from its own retained fact and applied
+   control state. A suffix of an epoch designated under local
+   acknowledgement is never truncated automatically, and `riffdb follower
+   rebootstrap` stays the only path that records accepted loss. Scale: one
+   bounded chain walk per open past the fork point, one record per
+   truncation, and one rebuild per node at a time under the existing limits.
+9. **Package and checks.** WP-984 implements this amendment within its
+   allowed paths. The fixtures commit regenerates, for human fixture review,
+   the `riffdb.v1` and `riffdb.storage.v1` descriptor sets, schema hashes,
+   schema inventory, public validation fixtures, client vectors, the adapter
+   freeze and the generated `riffdb-proto` sources. The proofs are
+   real-daemon tests in `tests/replication_control_plane/`, each RED on the
+   unpatched build first and tagged `CPC-011` and `CPC-019`:
+   - `a_deposed_primary_truncates_its_quorum_suffix_after_a_durable_receipt`.
+     In a quorum cluster, a primary holds an unacknowledged suffix and is
+     deposed. The new primary's audit holds exactly one receipt naming the
+     node, T and the range, with T's hash as the first digest and the old
+     tail's hash as the last. The node re-attaches, holds no suffix
+     receipt's writes, and reads every quorum-acknowledged commit. A second
+     open commits no second receipt. RED: the open is answered
+     `FOREIGN_LINEAGE` and no receipt exists.
+   - `a_truncation_killed_at_each_step_resumes_inside_its_receipt`. A kill
+     after the receipt, after the intent, during the transfer, after
+     validation, after the rename, and after the old store's removal each
+     resumes. No read is served and no acknowledgement is sent before
+     re-attachment, and the old store stays intact until the swap. RED: no
+     intent is written.
+   - `a_local_acknowledgement_suffix_is_refused_as_history_diverged`. The
+     deposed primary's epoch was designated under local acknowledgement. The
+     open is answered `HISTORY_DIVERGED`, no receipt is written, the store's
+     bytes and tail are unchanged, and the node keeps reopening. RED: the
+     answer is `FOREIGN_LINEAGE`.
 
 ## Options considered
 
