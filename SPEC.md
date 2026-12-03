@@ -1683,13 +1683,20 @@ amend Stage B so the asynchronous tier precedes and does not require consensus.
   operation before admitting writes, and the registration of a current member
   MUST NOT be retired.
 - `CPC-013`: A switchover under a control plane MUST close writes and reads
-  before the transfer, be lossless, preserve the history incarnation and
-  re-attach the former primary at `S_handoff + 1`; an operator promotion MUST be
+  before the transfer, be lossless, preserve the history incarnation and re-
+  attach the former primary at `S_handoff + 1`; an operator promotion MUST be
   refused under quorum acknowledgement unless the target is the frontier
   designee, MUST require an explicit accepted-loss flag under local
   acknowledgement unless no acknowledged write can be lost, and MUST record
   every frontier report and the RPO; no operator surface MUST accept an epoch,
-  term, vote, designation, forced membership or unfence.
+  term, vote, designation, forced membership or unfence. Under a control plane
+  the former primary MUST durably record its hand-off at `S_handoff` before it
+  transfers leadership, MUST admit no write and release no result at its epoch
+  afterwards, and MUST return to admission only by a later designation; a leader
+  MUST designate itself `Continue` at a head that ties the latest designee's
+  only when that designee's report in its term states that hand-off, and the
+  switchover MUST be refused as `TARGET_BEHIND`, with nothing written, when the
+  target has not acknowledged `S_handoff` within the lease duration.
 - `CPC-014`: A deployment without a control plane MUST create no control store,
   run no Raft task and perform no lease check, and its interactive and
   write-only measurements MUST remain within the ADR-0171 stability rule of the

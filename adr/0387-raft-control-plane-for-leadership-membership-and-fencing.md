@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-11-21
 accepted: 2026-11-22
-acceptance: 'maintainer, in session, 2026-11-22: exact text accepted as it stands at fdc486840; the Consequences bullet on unaudited control RPCs accepted in session, 2026-12-02, exact text as it stands at 3be8176f8; Amendment 1 accepted in session, 2026-12-02, exact text as it stands at 5db490ea4'
+acceptance: 'maintainer, in session, 2026-11-22: exact text accepted as it stands at fdc486840; the Consequences bullet on unaudited control RPCs accepted in session, 2026-12-02, exact text as it stands at 3be8176f8; Amendment 1 accepted in session, 2026-12-02, exact text as it stands at 5db490ea4; Amendment 2 accepted in session, 2026-12-03, exact text as it stands at 1cdcbaadd on the WP-984 branch'
 requires: [ADR-0072, ADR-0093, ADR-0178, ADR-0337, ADR-0353, ADR-0358, ADR-0366, ADR-0374, ADR-0375, ADR-0376, ADR-0384]
 amends: [ADR-0093, ADR-0178, ADR-0337, ADR-0353, ADR-0374, ADR-0375, ADR-0376]
 supersedes: [ADR-0358, ADR-0366]
@@ -301,7 +301,7 @@ leader" before doing any work; this does the same.
    - A riffdb-service test that a closed writer refuses exactly the operations
      of item 1, and none other, before any audit append.
 
-### Amendment 2: a switchover target continues only on the primary's durable hand-off (proposed)
+### Amendment 2: a switchover target continues only on the primary's durable hand-off (accepted 2026-12-03)
 
 WP-984 found on 2026-12-03 that decision 12's `switchover --target` cannot
 be built on the accepted text. Decision 4 lets a designee that is not the
