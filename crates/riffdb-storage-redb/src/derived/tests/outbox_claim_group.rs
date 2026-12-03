@@ -434,3 +434,95 @@ fn a_dispatch_page_memo_decodes_each_segment_row_once() {
     page.decode(&rows[0]).unwrap();
     assert_eq!(page.decodes(), full + 2, "a full page drops before keeping");
 }
+
+/// Replaces, or with `None` removes, the `COMMITS` row of the segment
+/// [`seed_segment`] wrote.
+fn rewrite_segment_row(ports: &RedbOperationalPorts, row: Option<&[u8]>) {
+    let access = ports.begin_write().unwrap();
+    let transaction = access.transaction().unwrap();
+    {
+        let mut commits = transaction.open_table(COMMITS).unwrap();
+        let key = encode_application_sequence_key(CommitSequence::first());
+        match row {
+            Some(row) => {
+                commits.insert(key.as_slice(), row).unwrap();
+            }
+            None => {
+                commits.remove(key.as_slice()).unwrap();
+            }
+        }
+    }
+    access.commit_for(RedbTestOperation::CommandBatch).unwrap();
+}
+
+/// What one reciprocal observation of `event_id` yields, comparably.
+fn observed(
+    ports: &RedbOperationalPorts,
+    event_id: EventId,
+    segments: &SegmentMemo,
+) -> Result<Option<(StoredDurableEventV1, OutboxStatusObservationV1)>, StorageErrorKind> {
+    let view = ports.begin_composite_read().unwrap();
+    reciprocal_outbox_item_access(&view, event_id, segments)
+        .map(|item| item.map(|item| (item.event, item.status)))
+        .map_err(|error| error.kind())
+}
+
+/// A dispatch page's claim observes its event through the page memo; when
+/// the segment's row then changes (corrupted) or is reclaimed (removed)
+/// before the success re-reads it, the success's observation misses the
+/// memo, decodes or reads the new bytes afresh, and yields exactly the
+/// refusal an observation without any memo yields (`ADR-0418` decision 3:
+/// every observation validates the bytes it re-reads, never a remembered
+/// decode of other bytes).
+// req: EFF-002, REC-001
+#[test]
+fn a_changed_or_reclaimed_segment_misses_the_page_memo_and_is_refused_as_before() {
+    let (_path, ports) = operational("outbox-page-memo-changed");
+    let ids = seed_segment(&ports, 4);
+    let original = {
+        let view = ports.begin_composite_read().unwrap();
+        let start = encode_application_sequence_key(CommitSequence::first());
+        let mut end = start.to_vec();
+        end.push(0);
+        view.read_range_reverse(JournalTable::Commits, &start, &end, 1)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap()
+            .1
+    };
+    let decodes = || crate::history_stub::SEGMENT_DECODES.with(std::cell::Cell::get);
+
+    // Changed: the row's bytes differ after the claim.
+    let page = SegmentMemo::page();
+    let claimed = observed(&ports, ids[0], &page).unwrap().unwrap();
+    assert_eq!(claimed.1, OutboxStatusObservationV1::AbsentInitialPending);
+    let mut changed = original.clone();
+    let last = changed.len() - 1;
+    changed[last] ^= 0xff;
+    rewrite_segment_row(&ports, Some(&changed));
+    let before = decodes();
+    let success = observed(&ports, ids[1], &page);
+    assert_eq!(decodes() - before, 1, "the changed row misses the memo");
+    assert_eq!(success, observed(&ports, ids[1], &SegmentMemo::default()));
+    assert!(success.is_err(), "a corrupted row is refused: {success:?}");
+    // The refusal dropped the page memo: the original bytes decode afresh.
+    rewrite_segment_row(&ports, Some(&original));
+    let before = decodes();
+    assert_eq!(
+        observed(&ports, ids[0], &page).unwrap().unwrap().0,
+        claimed.0
+    );
+    assert_eq!(decodes() - before, 1);
+
+    // Reclaimed: the row is gone after the claim.
+    let page = SegmentMemo::page();
+    observed(&ports, ids[2], &page).unwrap().unwrap();
+    rewrite_segment_row(&ports, None);
+    let success = observed(&ports, ids[3], &page);
+    assert_eq!(success, observed(&ports, ids[3], &SegmentMemo::default()));
+    assert!(
+        !matches!(success, Ok(Some(_))),
+        "a reclaimed segment's event is never observed from the memo"
+    );
+}
