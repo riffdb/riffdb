@@ -600,6 +600,9 @@ pub use migration_stage::{
 pub use online_migration::read_online_migration_sync_event_fixture;
 pub use online_migration::{ActivatingCutoverResolution, RedbOnlineMigrationController};
 pub use outbox_ports::RedbOutboxPorts;
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+pub use retention::OfflineStatusViewHold;
 pub use retention::{
     ONLINE_RETENTION_STEP_SEQUENCES, OnlineRetentionHold, OnlineRetentionPhases,
     OnlineRetentionStep, RedbOfflineRetention, RedbOnlineRetentionLane, RetentionStatusV1,

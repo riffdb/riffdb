@@ -99,6 +99,18 @@ pub struct RetentionStatusV1 {
 pub struct RedbOfflineRetention {
     database_path: PathBuf,
     test_controller: Option<RedbTestController>,
+    /// Upper bound on what status's replay writes into the engine's view.
+    status_view_limit_bytes: u64,
+}
+
+/// A recovered status view kept open, with the store's shared lock held,
+/// until it drops (test fixtures only).
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+pub struct OfflineStatusViewHold {
+    _engine: Database,
+    _history: std::sync::Arc<crate::history_stub::HistoryResolver>,
+    _custody: StatusViewCustody,
 }
 
 impl RedbOfflineRetention {
@@ -107,7 +119,30 @@ impl RedbOfflineRetention {
         Self {
             database_path: database_path.as_ref().to_path_buf(),
             test_controller: None,
+            status_view_limit_bytes: STATUS_VIEW_LIMIT_BYTES,
         }
+    }
+
+    /// Lowers the bound on status's in-memory view (test fixtures only).
+    #[cfg(feature = "test-fixtures")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_status_view_limit_for_test(mut self, limit_bytes: u64) -> Self {
+        self.status_view_limit_bytes = limit_bytes;
+        self
+    }
+
+    /// Recovers the status view and keeps it, with the store's shared lock,
+    /// until the returned hold drops (test fixtures only).
+    #[cfg(feature = "test-fixtures")]
+    #[doc(hidden)]
+    pub fn hold_status_view_for_test(&self) -> Result<OfflineStatusViewHold, StorageError> {
+        let (engine, history, custody) = self.recovered_view()?;
+        Ok(OfflineStatusViewHold {
+            _engine: engine,
+            _history: history,
+            _custody: custody,
+        })
     }
 
     /// Binds with a process-test failpoint controller.
@@ -119,6 +154,7 @@ impl RedbOfflineRetention {
         Self {
             database_path: database_path.as_ref().to_path_buf(),
             test_controller: Some(controller),
+            status_view_limit_bytes: STATUS_VIEW_LIMIT_BYTES,
         }
     }
 
@@ -133,8 +169,14 @@ impl RedbOfflineRetention {
     /// over copy-on-write views of their files, and the checkpointing and
     /// active extents replay into the engine's view without materializing,
     /// sealing, renaming or normalizing anything on disk.
+    ///
+    /// The view is held in memory, at most 1 GiB. A store whose repair or
+    /// suffix replay would outgrow it is refused as `LimitExceeded`, not as
+    /// corrupt or unavailable: the store is intact. Remedy: start the daemon
+    /// once and stop it, so it recovers and checkpoints the suffix into the
+    /// engine, then run status again.
     pub fn status(&self) -> Result<RetentionStatusV1, StorageError> {
-        let (engine, _history) = self.recovered_view()?;
+        let (engine, _history, _custody) = self.recovered_view()?;
         let transaction = engine.begin_read().map_err(transaction_error)?;
         let _history = crate::history_stub::HistoryResolver::register_beside(
             &self.database_path,
@@ -172,15 +214,20 @@ impl RedbOfflineRetention {
 
     /// The store's recovered checkpoint-plus-suffix state in an engine opened
     /// over a copy-on-write view of its file, which nothing writes. It
-    /// refuses another release's store before reading it, and holds a shared
-    /// read-only open of a cleanly closed engine while it reads, so a running
-    /// daemon's exclusive open refuses it.
+    /// refuses another release's store before reading it, and returns the
+    /// store's shared lock, which the caller holds while it reads so a daemon's
+    /// exclusive open refuses it: a shared read-only open of a cleanly closed
+    /// engine, or a shared lock over the whole file of one a killed daemon
+    /// left to be repaired. A view that outgrows its bound in the open, the
+    /// repair or the replay is refused as `LimitExceeded`: the store is
+    /// intact, and starting the daemon once recovers and checkpoints it.
     fn recovered_view(
         &self,
     ) -> Result<
         (
             Database,
             std::sync::Arc<crate::history_stub::HistoryResolver>,
+            StatusViewCustody,
         ),
         StorageError,
     > {
@@ -194,17 +241,19 @@ impl RedbOfflineRetention {
             crate::format_preflight::RedbDurableFormatPreflight::OpenCurrent => {}
             _ => return Err(storage_error(StorageErrorKind::Unavailable)),
         }
-        let _offline = match redb::ReadOnlyDatabase::open(&self.database_path) {
-            Ok(database) => Some(database),
+        let custody = match redb::ReadOnlyDatabase::open(&self.database_path) {
+            Ok(database) => StatusViewCustody::Closed { _open: database },
             // An engine that was not closed cleanly has no live writer; its
-            // view repairs it in memory.
-            Err(redb::DatabaseError::RepairAborted) => None,
+            // view repairs it in memory, under the same shared lock.
+            Err(redb::DatabaseError::RepairAborted) => {
+                StatusViewCustody::lock_unrepaired(&self.database_path)?
+            }
             Err(error) => return Err(database_error(error)),
         };
-        let engine = crate::store_identity_probe::open_engine_view(
+        let (engine, bound) = crate::store_identity_probe::open_engine_view_bounded(
             &self.database_path,
             STATUS_VIEW_CACHE_BYTES,
-            STATUS_VIEW_LIMIT_BYTES,
+            self.status_view_limit_bytes,
         )?;
         let database_id = {
             let read = engine.begin_read().map_err(transaction_error)?;
@@ -225,10 +274,10 @@ impl RedbOfflineRetention {
                 .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
             if present {
                 crate::journal::view_journal_path_with_media(&media, &engine, &extent, database_id)
-                    .map_err(crate::store::recovery_journal_error)?;
+                    .map_err(|error| bound.classify(crate::store::recovery_journal_error(error)))?;
             }
         }
-        Ok((engine, history))
+        Ok((engine, history, custody))
     }
 
     /// Adds or replaces one operator hold (canonical order preserved).
@@ -956,6 +1005,34 @@ struct RangeCounts {
 /// a view that would exceed it refuses rather than grow.
 const STATUS_VIEW_CACHE_BYTES: usize = 64 << 20;
 const STATUS_VIEW_LIMIT_BYTES: u64 = 1 << 30;
+/// The store's shared lock while status reads it, which a daemon's exclusive
+/// open refuses.
+enum StatusViewCustody {
+    /// A shared read-only open of a cleanly closed engine.
+    Closed { _open: redb::ReadOnlyDatabase },
+    /// A shared lock over the whole file of an engine a killed daemon left to
+    /// be repaired, which a read-only open refuses to repair.
+    Unrepaired {
+        _locked: redb::backends::FileBackend,
+    },
+}
+
+impl StatusViewCustody {
+    fn lock_unrepaired(path: &Path) -> Result<Self, StorageError> {
+        let file =
+            std::fs::File::open(path).map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+        let backend = redb::backends::FileBackend::new(file).map_err(database_error)?;
+        match redb::StorageBackend::try_lock_shared_range(
+            &backend,
+            std::ops::Bound::Unbounded,
+            std::ops::Bound::Unbounded,
+        ) {
+            Ok(true) => Ok(Self::Unrepaired { _locked: backend }),
+            // A live writer holds it, or the platform cannot lock it.
+            Ok(false) | Err(_) => Err(storage_error(StorageErrorKind::Unavailable)),
+        }
+    }
+}
 /// The derived sidecar's view writes only what redb's open writes.
 const SIDECAR_VIEW_LIMIT_BYTES: u64 = 64 << 20;
 

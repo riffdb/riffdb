@@ -2504,8 +2504,8 @@ fn offline_retention_mutations_require_the_journal_rebase_witness() {
         .split_once("pubfnadd_hold(")
         .expect("offline status end")
         .0;
-    assert!(status.contains("let(engine,_history)=self.recovered_view()?;"));
-    assert!(status.contains("store_identity_probe::open_engine_view("));
+    assert!(status.contains("let(engine,_history,_custody)=self.recovered_view()?;"));
+    assert!(status.contains("store_identity_probe::open_engine_view_bounded("));
     assert!(status.contains("journal::view_journal_path_with_media("));
     assert!(status.contains("view_derived_sidecar(&self.database_path)?"));
     for forbidden in [

@@ -1251,3 +1251,130 @@ async fn offline_retention_status_on_a_stopped_compact_store_writes_nothing() ->
     }
     Ok(())
 }
+
+/// A stopped compact store whose outbox transitions sit in its journal
+/// suffix: a budget, `STATUS_ALLOCATIONS` allocations and their delivery.
+/// With `kill` the daemon is killed rather than shut down, leaving the
+/// engine not cleanly closed.
+async fn stopped_store_with_a_suffix(label: &str, kill: bool) -> TestResult<Database> {
+    let mut database = Database::with_outbox(label, Profile::Compact)?;
+    let daemon = database.spawn(None)?;
+    let address = daemon.address()?;
+    database
+        .bootstrap_and_deploy_source(address, STREAMABLE_BUDGET_CONTRACT)
+        .await?;
+    let metadata = database.authenticated()?;
+    let mut client = connect(address).await?;
+    let response = execute_raw(&mut client, &budget_for(0), &metadata).await?;
+    if response.status != v1::execute_command_response::CompletionStatus::Committed as i32 {
+        return Err(failure("the budget was not created"));
+    }
+    for ordinal in 0..STATUS_ALLOCATIONS {
+        let response = execute_raw(&mut client, &allocation_for(0, ordinal), &metadata).await?;
+        if response.status != v1::execute_command_response::CompletionStatus::Committed as i32 {
+            return Err(failure(format!("allocation {ordinal} was not committed")));
+        }
+    }
+    database.wait_for_outbox_idle(address).await?;
+    if kill {
+        // Dropping a running daemon kills it.
+        drop(daemon);
+    } else {
+        daemon.shutdown()?;
+    }
+    Ok(database)
+}
+
+/// Offline retention status replays the journal suffix into an in-memory
+/// view of bounded size, over an engine a killed daemon left to be
+/// repaired. A store whose repair or replay would grow the view past its
+/// bound is refused as a limit, never as corrupt data or an unavailable
+/// store: the store is intact, and starting the daemon once to recover and
+/// checkpoint it lets status run (`ADR-0418` decision 1). The bound is
+/// lowered through a test-fixtures hook, in 4 KiB steps from one block up
+/// to the first bound the view fits, so the refusal is seen wherever in the
+/// open, repair or replay the view first outgrows it. No refusal changes a
+/// file. Before the refusal was typed, every bound below the view's size
+/// refused as `Unavailable`.
+// req: REC-001
+#[cfg(feature = "test-fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn offline_retention_status_past_its_view_bound_refuses_as_a_limit() -> TestResult<()> {
+    let database = stopped_store_with_a_suffix("status-view-bound", true).await?;
+    let before = file_snapshot(&database.root)?;
+    let mut refused = 0;
+    let mut defects = Vec::new();
+    for step in 1..=STATUS_VIEW_TEST_STEPS {
+        let limit = step * 4096;
+        match riffdb_storage_redb::RedbOfflineRetention::bind(&database.database)
+            .with_status_view_limit_for_test(limit)
+            .status()
+        {
+            // Every larger bound fits the view too.
+            Ok(_) => break,
+            Err(error) if error.kind() == riffdb_storage_api::StorageErrorKind::LimitExceeded => {
+                refused += 1;
+            }
+            Err(error) => defects.push(format!("{limit} bytes: {:?}", error.kind())),
+        }
+    }
+    if !defects.is_empty() {
+        return Err(failure(format!(
+            "status past its view bound refused other than as a limit: {}",
+            defects.join(", ")
+        )));
+    }
+    if refused == 0 || refused == STATUS_VIEW_TEST_STEPS {
+        return Err(failure(format!(
+            "{refused} of {STATUS_VIEW_TEST_STEPS} bounds refused; the ladder must span the view"
+        )));
+    }
+    if file_snapshot(&database.root)? != before {
+        return Err(failure("a refused status changed the store's files"));
+    }
+    Ok(())
+}
+
+/// The lowered status view bounds tried, in 4 KiB steps: from one block,
+/// which the view's repair outgrows, to 512 KiB, which it fits.
+#[cfg(feature = "test-fixtures")]
+const STATUS_VIEW_TEST_STEPS: u64 = 128;
+
+/// While offline retention status reads a store, a daemon cannot open it,
+/// whether the engine was closed cleanly or the daemon was killed and left
+/// it to be repaired: status holds the store's shared lock either way, and
+/// the daemon refuses to start. Once status ends the daemon opens it.
+// req: REC-001
+#[cfg(feature = "test-fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn offline_retention_status_holds_a_stopped_or_killed_store_against_a_daemon()
+-> TestResult<()> {
+    for kill in [false, true] {
+        let label = if kill {
+            "status-lock-killed"
+        } else {
+            "status-lock-clean"
+        };
+        let database = stopped_store_with_a_suffix(label, kill).await?;
+        let hold = riffdb_storage_redb::RedbOfflineRetention::bind(&database.database)
+            .hold_status_view_for_test()
+            .map_err(|error| failure(format!("{label}: status view: {error:?}")))?;
+        let mut refused = database.spawn(None)?;
+        if refused.address().is_ok() {
+            return Err(failure(format!(
+                "{label}: a daemon opened the store while status read it"
+            )));
+        }
+        let status = refused.wait_for_exit(PROCESS_STOP_TIMEOUT)?;
+        if status.success() {
+            return Err(failure(format!(
+                "{label}: the refused daemon exited successfully"
+            )));
+        }
+        drop(hold);
+        let daemon = database.spawn(None)?;
+        daemon.address()?;
+        daemon.shutdown()?;
+    }
+    Ok(())
+}

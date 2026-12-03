@@ -138,17 +138,48 @@ fn with_engine<T>(
 /// read-only: redb's open, any repair, and every write transaction committed
 /// through the returned handle land in an in-memory overlay of at most
 /// `limit_bytes` and are discarded with it. A write past the limit fails the
-/// transaction. The file on disk is never written.
+/// transaction. The file on disk is never written. An open that outgrows the
+/// limit is refused as `LimitExceeded`.
 pub(crate) fn open_engine_view(
     path: &Path,
     cache_bytes: usize,
     limit_bytes: u64,
 ) -> Result<redb::Database, StorageError> {
+    open_engine_view_bounded(path, cache_bytes, limit_bytes).map(|(database, _)| database)
+}
+
+/// [`open_engine_view`], also returning the view's bound, which says whether
+/// a later write through the view outgrew it.
+pub(crate) fn open_engine_view_bounded(
+    path: &Path,
+    cache_bytes: usize,
+    limit_bytes: u64,
+) -> Result<(redb::Database, ViewBound), StorageError> {
     let file = File::open(path).map_err(|_| unavailable())?;
-    redb::Builder::new()
+    let overlay = ReadOnlyOverlay::new(file, limit_bytes)?;
+    let bound = ViewBound(std::sync::Arc::clone(&overlay.exceeded));
+    let database = redb::Builder::new()
         .set_cache_size(cache_bytes)
-        .create_with_backend(ReadOnlyOverlay::new(file, limit_bytes)?)
-        .map_err(crate::error::database_error)
+        .create_with_backend(overlay)
+        .map_err(|error| bound.classify(crate::error::database_error(error)))?;
+    Ok((database, bound))
+}
+
+/// Whether a copy-on-write view refused a write past its limit.
+#[derive(Clone, Debug)]
+pub(crate) struct ViewBound(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl ViewBound {
+    /// `error`, or `LimitExceeded` when the view refused a write past its
+    /// limit: the redb error that write surfaces as says only that I/O
+    /// failed.
+    pub(crate) fn classify(&self, error: StorageError) -> StorageError {
+        if self.0.load(std::sync::atomic::Ordering::Acquire) {
+            crate::error::storage_error(StorageErrorKind::LimitExceeded)
+        } else {
+            error
+        }
+    }
 }
 
 fn read_in<T>(
@@ -172,6 +203,8 @@ struct ReadOnlyOverlay {
     file: File,
     /// Upper bound on the overlay's written bytes.
     limit_bytes: u64,
+    /// Set once a write was refused for passing `limit_bytes`.
+    exceeded: std::sync::Arc<std::sync::atomic::AtomicBool>,
     state: Mutex<OverlayState>,
 }
 
@@ -192,6 +225,7 @@ impl ReadOnlyOverlay {
         Ok(Self {
             file,
             limit_bytes,
+            exceeded: std::sync::Arc::default(),
             state: Mutex::new(OverlayState {
                 len,
                 file_visible: len,
@@ -302,6 +336,8 @@ impl redb::StorageBackend for ReadOnlyOverlay {
         for (index, start, length) in block_spans(offset, data.len()) {
             if !state.blocks.contains_key(&index) {
                 if (state.blocks.len() as u64 + 1) * OVERLAY_BLOCK_BYTES > self.limit_bytes {
+                    self.exceeded
+                        .store(true, std::sync::atomic::Ordering::Release);
                     return Err(io::Error::from(io::ErrorKind::OutOfMemory));
                 }
                 let block_len = usize::try_from(OVERLAY_BLOCK_BYTES).map_err(io::Error::other)?;
