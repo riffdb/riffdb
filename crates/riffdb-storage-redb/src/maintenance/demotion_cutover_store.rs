@@ -295,6 +295,14 @@ impl RedbMaintenanceStorage {
         Ok(new_lineage)
     }
 
+    /// Whether an inspected store is an attached follower. A journal replay
+    /// never changes that: a conversion commits only after replaying the
+    /// primary's journal, so the journal beside an attached store holds
+    /// nothing it has not folded.
+    fn inspected_attached(inspection: &InspectionEngine) -> Result<bool, StorageError> {
+        crate::follower_lifecycle::is_attached(&inspection.begin_read()?)
+    }
+
     /// Replays a closed former primary's uncheckpointed journal suffix into
     /// its engine tables before inspection decides anything. A store on the
     /// Standard (Group) profile may hold one, which a Hardened open replays.
@@ -436,11 +444,13 @@ impl RedbMaintenanceStorage {
         self.verify_path_custody()?;
         let (file, _marker) = self.pin_admissible_store()?;
         let inspection = self.inspect_pinned_store(&file)?;
-        let inspection = self.replay_unfolded_journal(&file, inspection)?;
-        let read = inspection.begin_read()?;
-        if crate::follower_lifecycle::is_attached(&read)? {
+        // An attached follower is answered before any replay: a primary
+        // journal beside it is a converted store's, awaiting retirement.
+        if Self::inspected_attached(&inspection)? {
             return Ok(None);
         }
+        let inspection = self.replay_unfolded_journal(&file, inspection)?;
+        let read = inspection.begin_read()?;
         // A killed primary's tail can be a stub over its sealed extents.
         let _resolver =
             crate::history_stub::HistoryResolver::register_beside(&self.database_file, &read);
@@ -461,11 +471,11 @@ impl RedbMaintenanceStorage {
         self.verify_path_custody()?;
         let (file, _marker) = self.pin_admissible_store()?;
         let inspection = self.inspect_pinned_store(&file)?;
-        let inspection = self.replay_unfolded_journal(&file, inspection)?;
-        let read = inspection.begin_read()?;
-        if crate::follower_lifecycle::is_attached(&read)? {
+        if Self::inspected_attached(&inspection)? {
             return Ok(None);
         }
+        let inspection = self.replay_unfolded_journal(&file, inspection)?;
+        let read = inspection.begin_read()?;
         let Some(history) = crate::changelog_v3_roots::read_checkpoint_roots(&read)? else {
             return Ok(None);
         };
