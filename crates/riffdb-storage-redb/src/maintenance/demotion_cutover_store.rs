@@ -472,7 +472,8 @@ impl RedbMaintenanceStorage {
         if history.tail().sequence() <= fork_sequence {
             return Ok(None);
         }
-        let _resolver = crate::history_stub::HistoryResolver::register_beside(&self.database_file, &read);
+        let _resolver =
+            crate::history_stub::HistoryResolver::register_beside(&self.database_file, &read);
         scan_primary_suffix(&read, fork_sequence, history.tail().sequence()).map(Some)
     }
 

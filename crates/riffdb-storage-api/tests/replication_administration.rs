@@ -786,11 +786,20 @@ fn a_suffix_receipt_is_a_control_plane_record_of_an_unchanged_registration() {
     let reencoded = |wire: wire::StoredReplicationAdministrationV1| raw(wire.encode_to_vec());
     let mut missing = wire_record(&value);
     missing.suffix_discard = None;
-    assert!(decode(&reencoded(missing)).is_err(), "action 4 without its range");
+    assert!(
+        decode(&reencoded(missing)).is_err(),
+        "action 4 without its range"
+    );
     let mut other = wire_record(&cases()[2]);
     other.suffix_discard = wire_record(&value).suffix_discard;
-    assert!(decode(&reencoded(other)).is_err(), "a range on a retirement");
+    assert!(
+        decode(&reencoded(other)).is_err(),
+        "a range on a retirement"
+    );
     let mut operator = wire_record(&value);
     operator.origin = wire_record(&cases()[0]).origin;
-    assert!(decode(&reencoded(operator)).is_err(), "an operator's discard");
+    assert!(
+        decode(&reencoded(operator)).is_err(),
+        "an operator's discard"
+    );
 }

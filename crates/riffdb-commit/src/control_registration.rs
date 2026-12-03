@@ -109,7 +109,10 @@ impl ControlSuffixDiscardIntent {
     }
 
     /// The storage request under the fixed service principal.
-    fn request(&self, capability: CapabilityId) -> Option<riffdb_storage_api::SuffixDiscardRequestV1> {
+    fn request(
+        &self,
+        capability: CapabilityId,
+    ) -> Option<riffdb_storage_api::SuffixDiscardRequestV1> {
         let principal = AuditPrincipalV1::new(
             ActorId::new(CONTROL_PLANE_PRINCIPAL).ok()?,
             ActorKind::Service,

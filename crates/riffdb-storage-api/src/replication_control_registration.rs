@@ -127,7 +127,10 @@ pub trait ControlRegistrationPort {
         authorize: &mut dyn FnMut(LeadershipEpochV1) -> bool,
     ) -> Result<SuffixDiscardOutcomeV1, StorageError> {
         let _ = (request, timestamp, authorize);
-        Err(StorageError::new(crate::StorageErrorKind::Unavailable, None))
+        Err(StorageError::new(
+            crate::StorageErrorKind::Unavailable,
+            None,
+        ))
     }
 }
 

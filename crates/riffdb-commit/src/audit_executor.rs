@@ -1109,9 +1109,7 @@ impl ControlPlaneExecutionCapacityPermit {
         let (permit, submission) = self.into_submission()?;
         let (completion, receiver) = oneshot::channel();
         let _sender = permit.send(CoordinatorMessage::ControlRegistration {
-            intent: Box::new(crate::control_registration::ControlPlaneIntent::Registration(
-                intent,
-            )),
+            intent: Box::new(crate::control_registration::ControlPlaneIntent::Registration(intent)),
             completion,
         });
         drop(submission);
@@ -1131,9 +1129,9 @@ impl ControlPlaneExecutionCapacityPermit {
         let (permit, submission) = self.into_submission()?;
         let (completion, receiver) = oneshot::channel();
         let _sender = permit.send(CoordinatorMessage::ControlRegistration {
-            intent: Box::new(crate::control_registration::ControlPlaneIntent::SuffixDiscard(
-                intent,
-            )),
+            intent: Box::new(
+                crate::control_registration::ControlPlaneIntent::SuffixDiscard(intent),
+            ),
             completion,
         });
         drop(submission);

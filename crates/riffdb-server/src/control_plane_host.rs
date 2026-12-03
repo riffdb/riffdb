@@ -1085,10 +1085,12 @@ fn deposed_at_start(
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => {
-            return Err(MemberSourceError::Store(riffdb_storage_api::StorageError::new(
-                riffdb_storage_api::StorageErrorKind::Unavailable,
-                None,
-            )));
+            return Err(MemberSourceError::Store(
+                riffdb_storage_api::StorageError::new(
+                    riffdb_storage_api::StorageErrorKind::Unavailable,
+                    None,
+                ),
+            ));
         }
     }
     let owner = riffdb_storage_redb::RedbMaintenanceStorage::acquire_for_startup_recovery(
@@ -1729,9 +1731,10 @@ pub(crate) fn suffix_member(
     let plane = running()?;
     let applied = plane.applied();
     let me = plane.node_id();
-    let (node, _) = applied.membership.members().iter().find(|(id, record)| {
-        **id != me && record.registration_hold == Some(*hold.as_bytes())
-    })?;
+    let (node, _) =
+        applied.membership.members().iter().find(|(id, record)| {
+            **id != me && record.registration_hold == Some(*hold.as_bytes())
+        })?;
     let chain = &applied.designation_chain;
     let last = open_epoch.max(fork_epoch);
     // The designation governing T's epoch must be retained: the latest link

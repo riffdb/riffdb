@@ -455,7 +455,9 @@ impl Drop for CutoverQuorumPublication {
         let (Some(slot), Some(own)) = (self.slot.upgrade(), self.own.take()) else {
             return;
         };
-        let mut published = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut published = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if published
             .as_ref()
             .is_some_and(|current| std::ptr::eq(Arc::as_ptr(&current.quorum), own.as_ptr()))

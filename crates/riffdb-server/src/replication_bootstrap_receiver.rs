@@ -418,9 +418,8 @@ impl BootstrapReceiverBuildJob {
             let new = candidate.manifest().fence().history();
             let predecessor = candidate.minting_predecessor_history()?;
             let prefix = rebuilds_a_prefix(old, new, predecessor)
-                || receipt.is_some_and(|receipt| {
-                    within_suffix_receipt(old, new, predecessor, receipt)
-                });
+                || receipt
+                    .is_some_and(|receipt| within_suffix_receipt(old, new, predecessor, receipt));
             Ok((state, prefix))
         })
         .await?;

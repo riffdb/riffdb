@@ -1146,14 +1146,20 @@ fn a_deposed_primary_conversion_keeps_its_replicated_validated_prefix() {
             .into_owned()
     };
     let source = scope.join("source.redb");
-    let (checkpoint, head) = (b"replicated checkpoint".to_vec(), b"replicated head".to_vec());
+    let (checkpoint, head) = (
+        b"replicated checkpoint".to_vec(),
+        b"replicated head".to_vec(),
+    );
     {
         let database = redb::Database::open(&source).unwrap();
         let write = database.begin_write().unwrap();
         write
             .open_table(crate::layout::META)
             .unwrap()
-            .insert(crate::layout::META_VALIDATED_PREFIX_CHECKPOINT, checkpoint.as_slice())
+            .insert(
+                crate::layout::META_VALIDATED_PREFIX_CHECKPOINT,
+                checkpoint.as_slice(),
+            )
             .unwrap();
         write
             .open_table(crate::layout::VALIDATED_PREFIX_ENTITY_HEADS)

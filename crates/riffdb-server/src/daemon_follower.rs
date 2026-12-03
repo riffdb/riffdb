@@ -633,10 +633,7 @@ pub(super) async fn open_managed_with_maintenance(
     let settled = match settled {
         Some(settled) => Some(settled),
         None => match maintenance_storage {
-            Some(maint) if exists => {
-                settle_deposed_primary(maint, &path, source, rounds)
-                    .await?
-            }
+            Some(maint) if exists => settle_deposed_primary(maint, &path, source, rounds).await?,
             _ => None,
         },
     };
@@ -1028,7 +1025,11 @@ enum DeposedStart {
 /// for it (`RIFFDB_SUFFIX_DISCARD_CRASH_EDGE`); never outside test fixtures.
 fn suffix_edge(_name: &str) {
     #[cfg(feature = "test-fixtures")]
-    if std::env::var("RIFFDB_SUFFIX_DISCARD_CRASH_EDGE").ok().as_deref() == Some(_name) {
+    if std::env::var("RIFFDB_SUFFIX_DISCARD_CRASH_EDGE")
+        .ok()
+        .as_deref()
+        == Some(_name)
+    {
         std::process::exit(91);
     }
 }
@@ -1062,8 +1063,15 @@ async fn deposed_primary_start(
         let (fork_point, range_end) = intent_points(maintenance_storage, &intent, primary).await?;
         return match intent.path {
             Path::InPlace => {
-                discard_in_place(maintenance_storage, path, source, primary, fork_point, rounds)
-                    .await
+                discard_in_place(
+                    maintenance_storage,
+                    path,
+                    source,
+                    primary,
+                    fork_point,
+                    rounds,
+                )
+                .await
             }
             Path::Sibling => Ok(Some(DeposedStart::Rebuild(Some((fork_point, range_end))))),
         };
@@ -1176,9 +1184,13 @@ async fn truncate(
         node_id: node.get(),
         predecessor_incarnation: primary.lineage().history_incarnation(),
         fork_point_sequence: fork_point.sequence().get(),
-        fork_point_history_hash: crate::replication_role_state::format_hex(&fork_point.history_hash()),
+        fork_point_history_hash: crate::replication_role_state::format_hex(
+            &fork_point.history_hash(),
+        ),
         range_end_sequence: primary.tail().sequence().get(),
-        range_end_history_hash: crate::replication_role_state::format_hex(&primary.tail().history_hash()),
+        range_end_history_hash: crate::replication_role_state::format_hex(
+            &primary.tail().history_hash(),
+        ),
     };
     let (store, alias) = (path.to_path_buf(), source.database.clone());
     tokio::task::spawn_blocking(move || {
@@ -1192,9 +1204,20 @@ async fn truncate(
     suffix_edge("intent");
     match discard {
         Path::InPlace => {
-            discard_in_place(maintenance_storage, path, source, primary, fork_point, rounds).await
+            discard_in_place(
+                maintenance_storage,
+                path,
+                source,
+                primary,
+                fork_point,
+                rounds,
+            )
+            .await
         }
-        Path::Sibling => Ok(Some(DeposedStart::Rebuild(Some((fork_point, primary.tail()))))),
+        Path::Sibling => Ok(Some(DeposedStart::Rebuild(Some((
+            fork_point,
+            primary.tail(),
+        ))))),
     }
 }
 
@@ -1215,7 +1238,8 @@ async fn intent_points(
         || ReplicationFailure::Source(riffdb_service::ReplicationStreamErrorV3::CorruptHistory);
     let range_end = primary.tail();
     if range_end.sequence().get() != intent.range_end_sequence
-        || crate::replication_role_state::format_hex(&range_end.history_hash()) != intent.range_end_history_hash
+        || crate::replication_role_state::format_hex(&range_end.history_hash())
+            != intent.range_end_history_hash
     {
         return Err(corrupt());
     }
@@ -1225,7 +1249,10 @@ async fn intent_points(
     let fork_point = read_primary_suffix(maintenance_storage, fork_sequence)
         .await?
         .and_then(|suffix| suffix.fork_point)
-        .filter(|point| crate::replication_role_state::format_hex(&point.history_hash()) == intent.fork_point_history_hash)
+        .filter(|point| {
+            crate::replication_role_state::format_hex(&point.history_hash())
+                == intent.fork_point_history_hash
+        })
         .ok_or_else(corrupt)?;
     Ok((fork_point, range_end))
 }
@@ -1316,7 +1343,9 @@ async fn read_primary_suffix(
 ) -> Result<Option<riffdb_storage_redb::PrimarySuffixV1>, ReplicationFailure> {
     let maint_read = maintenance_storage.clone();
     tokio::task::spawn_blocking(move || {
-        let slot = maint_read.read().map_err(|_| ReplicationFailure::Unavailable)?;
+        let slot = maint_read
+            .read()
+            .map_err(|_| ReplicationFailure::Unavailable)?;
         let owner = slot
             .ordinary_ref()
             .map_err(|_| ReplicationFailure::Unavailable)?;

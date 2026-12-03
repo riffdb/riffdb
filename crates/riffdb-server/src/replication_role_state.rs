@@ -300,9 +300,7 @@ fn suffix_intent_crc_hex(
         database_alias: alias,
         intent,
     })
-    .map_err(|_| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, "serialize suffix intent")
-    })?;
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "serialize suffix intent"))?;
     Ok(format!("{:08x}", crc32c(&payload)))
 }
 
@@ -369,8 +367,7 @@ pub(crate) fn load_verified_suffix_intent(
     fs::File::open(&path)?
         .take(MAX_SUFFIX_INTENT_BYTES + 1)
         .read_to_end(&mut bytes)?;
-    let envelope: SuffixIntentEnvelopeV1 =
-        serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    let envelope: SuffixIntentEnvelopeV1 = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
     if envelope.schema != SUFFIX_INTENT_SCHEMA_V1
         || envelope.database_alias != alias.as_str()
         || envelope.crc32c_hex != suffix_intent_crc_hex(alias.as_str(), &envelope.intent)?

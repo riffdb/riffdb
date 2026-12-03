@@ -980,7 +980,13 @@ impl ReplicationSourcePort for PublishedReplicationSource {
                             predecessor,
                             fork_point,
                         } => Err(self
-                            .past_fork_point(&request.phase, lineage, after, predecessor, fork_point)
+                            .past_fork_point(
+                                &request.phase,
+                                lineage,
+                                after,
+                                predecessor,
+                                fork_point,
+                            )
                             .await),
                         Answer::Diverged => Err(ReplicationFailure::HistoryDiverged),
                         Answer::Foreign => Err(ReplicationFailure::Source(
