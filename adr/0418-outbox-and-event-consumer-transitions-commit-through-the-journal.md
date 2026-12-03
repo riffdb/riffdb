@@ -154,6 +154,17 @@ change the same way: it is a WAL record like any other row update.
     needed. Frozen vectors cover both kinds; the refusal fixture is the previous identity's
     marker bytes. The release note states the break.
 
+### Amendment 1: the journal ceiling backpressure is not a checkpoint wait (proposed)
+
+At the journal suffix, overlay and checkpoint ceilings an outbox or event-consumer transition
+takes the same bounded backpressure as every journaled write (`ensure_journal_frame_headroom`,
+reached from `store/maintenance_writer.rs` into `store.rs`, which publishes the pending prefix
+and finishes or starts the covered checkpoint before admitting the frame), so that wait is
+excepted from the first review trigger and from the Checks' "no checkpoint wait", the trigger
+still fires on any other checkpoint wait, and
+`sustained_delivery_beside_ordered_writes_never_drains` asserts through a census counter that
+steady-state delivery never reaches the ceilings.
+
 ## Options considered
 
 1. **Keep direct commits, with ADR-0417's in-place checkpoints:** the liveness limit moves to
