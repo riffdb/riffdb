@@ -6761,11 +6761,26 @@ pub struct ReplicationSourceHead {
     pub administration_frontier: ::core::option::Option<FrontierPosition>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ReplicationSenderLineage {
+    #[prost(bytes = "vec", tag = "1")]
+    pub database_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint64, tag = "2")]
+    pub history_incarnation: u64,
+    #[prost(uint64, tag = "3")]
+    pub leadership_epoch: u64,
+    #[prost(bytes = "vec", tag = "4")]
+    pub catalog_digest: ::prost::alloc::vec::Vec<u8>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct StreamChangelogResponse {
     #[prost(message, optional, tag = "5")]
     pub source_head: ::core::option::Option<ReplicationSourceHead>,
     #[prost(uint32, tag = "9")]
     pub replication_protocol: u32,
+    #[prost(message, optional, tag = "10")]
+    pub sender_lineage: ::core::option::Option<ReplicationSenderLineage>,
+    #[prost(uint64, tag = "11")]
+    pub designee_node_id: u64,
     #[prost(oneof = "stream_changelog_response::Item", tags = "1, 2, 3, 4, 6, 8")]
     pub item: ::core::option::Option<stream_changelog_response::Item>,
 }

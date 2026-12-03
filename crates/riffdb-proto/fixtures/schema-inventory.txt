@@ -3572,6 +3572,11 @@ messages
     2 history_hash optional bytes
     3 application_frontier optional .riffdb.v1.FrontierPosition
     4 administration_frontier optional .riffdb.v1.FrontierPosition
+  riffdb.v1.ReplicationSenderLineage fields=4
+    1 database_id optional bytes
+    2 history_incarnation optional uint64
+    3 leadership_epoch optional uint64
+    4 catalog_digest optional bytes
   riffdb.v1.ReplicationSourceHead fields=3
     1 transaction_sequence optional uint64
     2 application_frontier optional .riffdb.v1.FrontierPosition
@@ -3760,7 +3765,7 @@ messages
     16 prepared_cutover optional .riffdb.v1.CutoverAttempt
     17 replication_protocol optional uint32
     18 prepare_refused optional .riffdb.v1.CutoverPrepareRefusal
-  riffdb.v1.StreamChangelogResponse fields=8
+  riffdb.v1.StreamChangelogResponse fields=10
     1 frame optional bytes oneof=item
     2 refusal optional .riffdb.v1.ReplicationRefusal oneof=item
     3 bootstrap_manifest optional bytes oneof=item
@@ -3769,6 +3774,8 @@ messages
     8 cutover_held optional .riffdb.v1.CutoverAttempt oneof=item
     5 source_head optional .riffdb.v1.ReplicationSourceHead
     9 replication_protocol optional uint32
+    10 sender_lineage optional .riffdb.v1.ReplicationSenderLineage
+    11 designee_node_id optional uint64
   riffdb.v1.SubscribeCommitsRequest fields=4
     1 request_id optional bytes
     2 after_sequence optional uint64 proto3-optional oneof=_after_sequence

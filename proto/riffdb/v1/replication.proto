@@ -81,8 +81,8 @@ message StreamChangelogRequest {
   // predecessor and durably holds a prepared marker for this attempt. A
   // marker is not an acknowledgement.
   CutoverAttempt prepared_cutover = 16;
-  // ADR-0380 decision 18: the replication protocol revision; 2 in this
-  // release.
+  // ADR-0380 decision 18: the replication protocol revision; 3 in this
+  // release (ADR-0410 Amendment 6 decision 2).
   uint32 replication_protocol = 17;
   // ADR-0380 decision 8: the follower refused to prepare this attempt.
   CutoverPrepareRefusal prepare_refused = 18;
@@ -152,7 +152,8 @@ enum ReplicationRefusal {
   REPLICATION_REFUSAL_NOT_MEMBER = 11;
   // Under a control plane (ADR-0414 Amendment 3): the member answering a
   // bound stream on its cluster listener is not the designated primary its
-  // plane applied. It names no other node and no endpoint.
+  // plane applied. It names the designee's node id (ADR-0410 Amendment 7)
+  // and no endpoint.
   REPLICATION_REFUSAL_NOT_DESIGNEE = 12;
   // Under a control plane (ADR-0410 Amendment 3 decision 6): a bootstrap for
   // an attached registration that has acknowledged a point past the
@@ -178,6 +179,18 @@ message ReplicationSourceHead {
   FrontierPosition administration_frontier = 3;
 }
 
+// The sender's current lineage, stated with a bootstrap manifest (ADR-0410
+// Amendment 6 decision 1): the lineage of the published snapshot the source
+// read when it emitted the manifest. The fields have the encodings and bounds
+// of `StreamChangelogRequest` fields 2, 3, 4 and 6. It holds for one stream
+// and is never persisted.
+message ReplicationSenderLineage {
+  bytes database_id = 1;
+  uint64 history_incarnation = 2;
+  uint64 leadership_epoch = 3;
+  bytes catalog_digest = 4;
+}
+
 message StreamChangelogResponse {
   oneof item {
     // One complete, checksummed riffdb.changelog-frame/v3, at most 32 MiB.
@@ -200,9 +213,17 @@ message StreamChangelogResponse {
   // Retired catalog-version negotiation (ADR-0384 decision 4, ADR-0399).
   reserved 7;
   reserved "negotiated_catalog_version";
-  // ADR-0380 decision 18: the source's replication protocol revision, 2 in
-  // this release, on every response.
+  // ADR-0380 decision 18: the source's replication protocol revision, 3 in
+  // this release (ADR-0410 Amendment 6 decision 2), on every response.
   uint32 replication_protocol = 9;
+  // ADR-0410 Amendment 6 decision 1: present on a `bootstrap_manifest` item
+  // and on no other item.
+  ReplicationSenderLineage sender_lineage = 10;
+  // ADR-0410 Amendment 7 decision 1: set, nonzero, exactly on a
+  // `REPLICATION_REFUSAL_NOT_DESIGNEE` refusal: the node id of the designee
+  // the answering member's applied latest designation names. It names no
+  // endpoint, address or TLS identity, and is absent on every other response.
+  uint64 designee_node_id = 11;
 }
 
 // Exact operator-selected registration. No field is an authorization capability.

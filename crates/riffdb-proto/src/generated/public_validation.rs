@@ -10390,12 +10390,19 @@ fn preflight_replication_source_head(input: &[u8]) -> Result<(), PublicWireError
     ], &[])
 }
 
+// ADR-0410 Amendment 6 decision 1: four scalar fields, at most 72 bytes.
+fn preflight_replication_sender_lineage(input: &[u8]) -> Result<(), PublicWireError> {
+    preflight_root(input, 128, 4, &[], &[])
+}
+
 fn preflight_replication_response(input: &[u8]) -> Result<(), PublicWireError> {
-    preflight_root(input, MAX_REPLICATION_FRAME_WIRE_BYTES + 1024, 9, &[], &[&[1, 2, 3, 4, 6, 8]])?;
+    preflight_root(input, MAX_REPLICATION_FRAME_WIRE_BYTES + 1024, 11, &[], &[&[1, 2, 3, 4, 6, 8]])?;
     let mut cursor = Cursor::new(input);
     while let Some(field) = cursor.next().map_err(|_| PublicWireError::MalformedEncoding)? {
         if field.number == 5 {
             preflight_replication_source_head(wire_field_bytes(field)?)?;
+        } else if field.number == 10 {
+            preflight_replication_sender_lineage(wire_field_bytes(field)?)?;
         } else if field.number == 8 {
             preflight_cutover_attempt(wire_field_bytes(field)?)?;
         } else if field.number == 6 {
@@ -10509,6 +10516,30 @@ fn validate_stream_changelog_response(message: &v1::StreamChangelogResponse) -> 
         validate_frontier(head.application_frontier.as_ref())?;
         validate_frontier(head.administration_frontier.as_ref())?;
     }
+    // ADR-0410 Amendment 6 decisions 1 and 2: the sender's lineage rides
+    // only on a bootstrap manifest, with the request's identity bounds. Its
+    // absence there is a format question the receiver answers.
+    if let Some(sender) = &message.sender_lineage {
+        if !matches!(message.item, Some(v1::stream_changelog_response::Item::BootstrapManifest(_))) {
+            return Err(PublicWireError::InvalidIdentity);
+        }
+        if !valid_uuid(&sender.database_id, DatabaseId::from_bytes) {
+            return Err(PublicWireError::InvalidUuidV7);
+        }
+        if sender.history_incarnation == 0 || sender.leadership_epoch == 0
+            || sender.catalog_digest.len() != 32 {
+            return Err(PublicWireError::InvalidIdentity);
+        }
+    }
+    // ADR-0410 Amendment 7 decisions 1 and 2: the designee hint rides only
+    // on a NOT_DESIGNEE refusal. Its absence there is a format question the
+    // receiver answers.
+    if message.designee_node_id != 0
+        && message.item != Some(v1::stream_changelog_response::Item::Refusal(
+            v1::ReplicationRefusal::NotDesignee as i32,
+        )) {
+        return Err(PublicWireError::InvalidIdentity);
+    }
     match message.item.as_ref().ok_or(PublicWireError::MissingRequiredField)? {
         v1::stream_changelog_response::Item::Frame(bytes)
             if !bytes.is_empty() && bytes.len() <= MAX_REPLICATION_FRAME_WIRE_BYTES => Ok(()),
@@ -10568,7 +10599,7 @@ fn validate_replication_stream_request(message: &v1::ReplicationStreamRequest) -
     }
 }
 impl_public_message!(v1::ReplicationStreamRequest, 1024, 2, &[], &[&[1, 2]], preflight_replication_stream_request, validate_replication_stream_request);
-impl_public_message!(v1::StreamChangelogResponse, MAX_REPLICATION_FRAME_WIRE_BYTES + 1024, 9, &[], &[&[1, 2, 3, 4, 6, 8]], preflight_replication_response, validate_stream_changelog_response);
+impl_public_message!(v1::StreamChangelogResponse, MAX_REPLICATION_FRAME_WIRE_BYTES + 1024, 11, &[], &[&[1, 2, 3, 4, 6, 8]], preflight_replication_response, validate_stream_changelog_response);
 
 impl_public_message!(
     v1::ValidateContractRequest,
@@ -13097,7 +13128,7 @@ pub const GENERATED_PUBLIC_VALIDATION_MESSAGES: &[GeneratedPublicValidationMessa
     GeneratedPublicValidationMessage { tag: 58, operation: "RegisterFollower", request: "riffdb.v1.RegisterFollowerRequest", request_fields: 4, response: "riffdb.v1.RegisterFollowerResponse", response_fields: 2, request_bytes: 1048576, response_bytes: 4194304 },
     GeneratedPublicValidationMessage { tag: 59, operation: "RetireFollower", request: "riffdb.v1.RetireFollowerRequest", request_fields: 3, response: "riffdb.v1.RetireFollowerResponse", response_fields: 2, request_bytes: 1048576, response_bytes: 4194304 },
     GeneratedPublicValidationMessage { tag: 60, operation: "FenceReplicationPrimary", request: "riffdb.v1.FenceReplicationPrimaryRequest", request_fields: 4, response: "riffdb.v1.FenceReplicationPrimaryResponse", response_fields: 2, request_bytes: 1048576, response_bytes: 4194304 },
-    GeneratedPublicValidationMessage { tag: 61, operation: "StreamChangelog", request: "riffdb.v1.ReplicationStreamRequest", request_fields: 2, response: "riffdb.v1.StreamChangelogResponse", response_fields: 8, request_bytes: 1024, response_bytes: 33555456 },
+    GeneratedPublicValidationMessage { tag: 61, operation: "StreamChangelog", request: "riffdb.v1.ReplicationStreamRequest", request_fields: 2, response: "riffdb.v1.StreamChangelogResponse", response_fields: 10, request_bytes: 1024, response_bytes: 33555456 },
     GeneratedPublicValidationMessage { tag: 62, operation: "PromoteFollower", request: "riffdb.v1.PromoteFollowerRequest", request_fields: 6, response: "riffdb.v1.PromoteFollowerResponse", response_fields: 1, request_bytes: 1048576, response_bytes: 4194304 },
     GeneratedPublicValidationMessage { tag: 63, operation: "RecoverCommandOutcome", request: "riffdb.v1.ExecuteCommandRequest", request_fields: 4, response: "riffdb.v1.GetOutcomeResponse", response_fields: 2, request_bytes: 8388608, response_bytes: 4194304 },
     GeneratedPublicValidationMessage { tag: 64, operation: "AbandonSaga", request: "riffdb.v1.AbandonSagaRequest", request_fields: 3, response: "riffdb.v1.AbandonSagaResponse", response_fields: 2, request_bytes: 1048576, response_bytes: 4194304 },

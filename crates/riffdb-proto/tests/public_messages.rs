@@ -272,9 +272,10 @@ fn replication_wire_binds_the_complete_position_and_refuses_malformed_or_oversiz
     }
     for code in 1..=14 {
         let response = v1::StreamChangelogResponse {
-            replication_protocol: 2,
+            replication_protocol: 3,
             source_head: None,
             item: Some(v1::stream_changelog_response::Item::Refusal(code)),
+            ..Default::default()
         };
         assert_eq!(
             decode_public_message::<v1::StreamChangelogResponse>(&response.encode_to_vec())
@@ -285,15 +286,16 @@ fn replication_wire_binds_the_complete_position_and_refuses_malformed_or_oversiz
     for code in [0, 15, -1] {
         assert!(
             validate_public_message(&v1::StreamChangelogResponse {
-                replication_protocol: 2,
+                replication_protocol: 3,
                 source_head: None,
                 item: Some(v1::stream_changelog_response::Item::Refusal(code)),
+                ..Default::default()
             })
             .is_err()
         );
     }
     let oversized = v1::StreamChangelogResponse {
-        replication_protocol: 2,
+        replication_protocol: 3,
         source_head: None,
         item: Some(v1::stream_changelog_response::Item::Frame(vec![
             0;
@@ -301,8 +303,72 @@ fn replication_wire_binds_the_complete_position_and_refuses_malformed_or_oversiz
                 * 1024
                 + 1
         ])),
+        ..Default::default()
     };
     assert!(validate_public_message(&oversized).is_err());
+}
+
+/// ADR-0410 Amendments 6 and 7: the sender's stated lineage travels only on
+/// a bootstrap manifest and the designee hint only on a `NOT_DESIGNEE`
+/// refusal; each is well formed or the response is refused.
+#[test]
+// req: REP-010
+fn replication_sender_lineage_and_designee_hint_are_bound_to_their_items() {
+    let sender = v1::ReplicationSenderLineage {
+        database_id: vec![
+            0x01, 0x93, 0x6f, 0x2a, 0x5b, 0x00, 0x7c, 0x00, 0x8a, 0x00, 0, 0, 0, 0, 0, 1,
+        ],
+        history_incarnation: 2,
+        leadership_epoch: 3,
+        catalog_digest: vec![7; 32],
+    };
+    let manifest = v1::StreamChangelogResponse {
+        replication_protocol: 3,
+        item: Some(v1::stream_changelog_response::Item::BootstrapManifest(
+            vec![1, 2, 3],
+        )),
+        sender_lineage: Some(sender.clone()),
+        ..Default::default()
+    };
+    assert_eq!(
+        decode_public_message::<v1::StreamChangelogResponse>(&manifest.encode_to_vec()).unwrap(),
+        manifest
+    );
+    for fault in 0..5 {
+        let mut changed = manifest.clone();
+        let stated = changed.sender_lineage.as_mut().unwrap();
+        match fault {
+            0 => stated.database_id = vec![0; 16],
+            1 => stated.history_incarnation = 0,
+            2 => stated.leadership_epoch = 0,
+            3 => stated.catalog_digest.pop().map(|_| ()).unwrap(),
+            _ => changed.item = Some(v1::stream_changelog_response::Item::Frame(vec![1])),
+        }
+        assert!(
+            decode_public_message::<v1::StreamChangelogResponse>(&changed.encode_to_vec()).is_err(),
+            "fault {fault}"
+        );
+    }
+    let hinted = v1::StreamChangelogResponse {
+        replication_protocol: 3,
+        item: Some(v1::stream_changelog_response::Item::Refusal(
+            v1::ReplicationRefusal::NotDesignee as i32,
+        )),
+        designee_node_id: 4,
+        ..Default::default()
+    };
+    assert_eq!(
+        decode_public_message::<v1::StreamChangelogResponse>(&hinted.encode_to_vec()).unwrap(),
+        hinted
+    );
+    let mut other = hinted.clone();
+    other.item = Some(v1::stream_changelog_response::Item::Refusal(
+        v1::ReplicationRefusal::Unavailable as i32,
+    ));
+    assert!(validate_public_message(&other).is_err());
+    let mut on_manifest = manifest;
+    on_manifest.designee_node_id = 4;
+    assert!(validate_public_message(&on_manifest).is_err());
 }
 
 #[test]
@@ -319,9 +385,10 @@ fn replication_source_head_is_optional_bounded_and_only_valid_with_a_frame() {
         administration_frontier: position(2),
     };
     let original = v1::StreamChangelogResponse {
-        replication_protocol: 2,
+        replication_protocol: 3,
         item: Some(v1::stream_changelog_response::Item::Frame(vec![1, 2, 3])),
         source_head: Some(head),
+        ..Default::default()
     };
     assert_eq!(
         decode_public_message::<v1::StreamChangelogResponse>(&original.encode_to_vec()).unwrap(),
@@ -392,13 +459,14 @@ fn replication_source_head_is_optional_bounded_and_only_valid_with_a_frame() {
     assert!(decode_public_message::<v1::StreamChangelogResponse>(&encoded).is_err());
 
     let maximum_frame = v1::StreamChangelogResponse {
-        replication_protocol: 2,
+        replication_protocol: 3,
         item: Some(v1::stream_changelog_response::Item::Frame(vec![
             7;
             32 * 1024
                 * 1024
         ])),
         source_head: Some(head),
+        ..Default::default()
     };
     assert_eq!(
         decode_public_message::<v1::StreamChangelogResponse>(&maximum_frame.encode_to_vec())
@@ -2903,19 +2971,21 @@ fn bootstrap_replication_uses_the_same_rpc_with_bounded_manifest_page_and_attach
         }
     }
     let manifest = v1::StreamChangelogResponse {
-        replication_protocol: 2,
+        replication_protocol: 3,
         source_head: None,
         item: Some(v1::stream_changelog_response::Item::BootstrapManifest(
             vec![1; 512],
         )),
+        ..Default::default()
     };
     assert!(validate_public_message(&manifest).is_ok());
     let page = v1::StreamChangelogResponse {
-        replication_protocol: 2,
+        replication_protocol: 3,
         source_head: None,
         item: Some(v1::stream_changelog_response::Item::BootstrapPage(
             vec![1; 32 * 1024 * 1024 + 512],
         )),
+        ..Default::default()
     };
     assert!(validate_public_message(&page).is_ok());
     for item in [
@@ -2925,9 +2995,10 @@ fn bootstrap_replication_uses_the_same_rpc_with_bounded_manifest_page_and_attach
     ] {
         assert!(
             validate_public_message(&v1::StreamChangelogResponse {
-                replication_protocol: 2,
+                replication_protocol: 3,
                 source_head: None,
                 item: Some(item),
+                ..Default::default()
             })
             .is_err()
         );
@@ -3002,11 +3073,12 @@ fn fence_evidence_phase_checks_selection_and_complete_wire_bounds() {
         minimum_resume: Some(point),
     };
     let response = v1::StreamChangelogResponse {
-        replication_protocol: 2,
+        replication_protocol: 3,
         item: Some(v1::stream_changelog_response::Item::FenceEvidence(
             evidence.clone(),
         )),
         source_head: None,
+        ..Default::default()
     };
     assert_eq!(
         decode_public_message::<v1::StreamChangelogResponse>(&response.encode_to_vec()).unwrap(),
