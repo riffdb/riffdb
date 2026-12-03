@@ -208,6 +208,26 @@ second against 4,589 committed. The maintainer chose larger pages and one sync p
    after the combined frame's group sync. Storage tests prove both shapes, the refusals above,
    and a refused claim group carrying the success group alone.
 
+### Amendment 3: the epoch clause's proof and the sustained Check's sink (proposed)
+
+1. **The epoch clause.** The ADR-0416 qualification epoch is read only when a prepared
+   follower acknowledgement is submitted at a writer turn. Under Standard a follower's
+   acknowledgements advance its hold through hold-advance offers carried by materializing
+   commits and take no turn (ADR-0413 Amendment 2), and a bootstrap attach drains under the
+   barrier; under Hardened, which submits, no transition frame exists. No public path submits
+   an acknowledgement beside a transition frame, so the follower parity test cannot observe
+   the clause. The acceptance commit moves "no transition frame moves the qualification epoch"
+   from OBL-0418-3 into its own obligation, OBL-0418-4, proved by
+   `every_transition_frame_kind_keeps_the_qualification_epoch`: it journals a claim group, a
+   combined success-and-claim frame, a success group and a consumer transition, materializes
+   each in place, and reads the epoch and a bound validation directly. OBL-0418-4 carries a
+   `boundary_exempt_reason` stating the sentences above, and the follower Check drops "the
+   ADR-0416 test-only counter records no epoch move from these frames".
+2. **The sustained Check's sink.** The sustained-delivery Check delivers to an in-memory
+   keep-alive webhook test sink, per the maintainer's ruling of 2026-12-03, because the local
+   archive sink's per-event commit would measure the sink rather than the transition path.
+   The acceptance commit marks the Check's "to the local archive sink" as amended.
+
 ## Options considered
 
 1. **Keep direct commits, with ADR-0417's in-place checkpoints:** the liveness limit moves to
