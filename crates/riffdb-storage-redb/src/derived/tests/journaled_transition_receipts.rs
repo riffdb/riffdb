@@ -331,6 +331,102 @@ mod an_independent_write_keeps_the_qualification_epoch {
         });
     }
 
+    /// Every outbox and consumer frame shape keeps the epoch: a claim
+    /// group, a combined success-and-claim frame (`ADR-0418` Amendment 2), a
+    /// success group alone and a consumer transition, each journaled and then
+    /// materialized in place (`ADR-0418` Amendment 3, OBL-0418-4).
+    // req: REP-006, STO-030
+    #[test]
+    fn every_transition_frame_kind_keeps_the_qualification_epoch() {
+        use riffdb_storage_api::{
+            OutboxClaimGroupCompletionV1, OutboxClaimGroupResultV1, OutboxClaimGroupV1,
+            OutboxSucceedGroupResultV1, OutboxSucceedGroupV1,
+        };
+        let (_path, mut ports) = operational("independent-every-frame-kind");
+        let ids = |events: Vec<StoredDurableEventV1>| {
+            events
+                .iter()
+                .map(StoredDurableEventV1::event_id)
+                .collect::<Vec<_>>()
+        };
+        let first = ids(seed_command(&ports, CommitSequence::first(), 2));
+        let second = ids(seed_command(&ports, CommitSequence::new(2).unwrap(), 2));
+        ports.shared.checkpoint_offline_source_for_test().unwrap();
+        let walk = {
+            let _lease = ports.shared.mutation_gate.acquire().unwrap();
+            let mut walk =
+                RetainedHistoryValidation::new(ports.shared.capture_checkpoint_root().unwrap())
+                    .unwrap()
+                    .unwrap();
+            walk.bind_qualification(epoch(&ports));
+            walk
+        };
+        let observer = RedbOperationalPorts {
+            shared: std::sync::Arc::clone(&ports.shared),
+        };
+        let group = |ids: &[EventId]| {
+            OutboxClaimGroupV1::new(
+                ids.iter()
+                    .map(|event_id| {
+                        OutboxClaimV1::new(
+                            *event_id,
+                            OutboxStatusObservationV1::AbsentInitialPending,
+                            destination(),
+                            timestamp(10),
+                            timestamp(20),
+                        )
+                        .unwrap()
+                    })
+                    .collect(),
+            )
+            .unwrap()
+        };
+        let succeed = |completion: &OutboxClaimGroupCompletionV1| {
+            OutboxSucceedGroupV1::new(
+                completion
+                    .results()
+                    .iter()
+                    .map(|result| OutboxSucceedV1::new(applied(result.clone()), timestamp(15)))
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let mut claimed = None;
+        keeps_the_epoch(&observer, &walk, || {
+            let OutboxClaimGroupResultV1::Complete(completion) =
+                ports.claim_outbox_group(&group(&first)).unwrap()
+            else {
+                panic!("fixture authority must exist");
+            };
+            claimed = Some(completion);
+        });
+        let successes = succeed(claimed.as_ref().unwrap());
+        let mut next = None;
+        keeps_the_epoch(&observer, &walk, || {
+            let (succeeded, claimed) = ports
+                .succeed_and_claim_outbox(&successes, &group(&second))
+                .unwrap();
+            assert!(matches!(succeeded, OutboxSucceedGroupResultV1::Complete(_)));
+            let OutboxClaimGroupResultV1::Complete(completion) = claimed else {
+                panic!("fixture authority must exist");
+            };
+            next = Some(completion);
+        });
+        let last = succeed(next.as_ref().unwrap());
+        keeps_the_epoch(&observer, &walk, || {
+            assert!(matches!(
+                ports.succeed_outbox_group(&last).unwrap(),
+                OutboxSucceedGroupResultV1::Complete(_)
+            ));
+        });
+        keeps_the_epoch(&observer, &walk, || {
+            let write = ConsumerWrite::begin(&observer).unwrap();
+            write.replace(None, &consumer(9)).unwrap();
+            write.commit(TransitionLabel::Lease).unwrap();
+        });
+    }
+
     // req: REP-006, STO-030
     #[test]
     fn on_a_journaled_event_consumer_transition() {
