@@ -13,12 +13,8 @@ requirements: [STO-001, STO-020, STO-021, REC-001]
 packages: [WP-1014]
 # The format proof exists now. The lock and performance proofs are added at
 # WP-1014 closure, as ADR-0418 does: planned proofs are named under Checks.
-obligations:
-  - id: ADR-0419-O1
-    statement: A store the redb 4.4 fork engine wrote, clean and left dirty by a killed daemon, opens under redb 5.0 with every authoritative row equal, takes a write, and reopens, with no RiffDB format change.
-    proof: a_store_written_by_the_redb_4_engine_opens_and_round_trips_under_redb_5
-    owner: WP-1014
-    package: WP-1014
+obligations: []
+# ADR-0419-O1 (proof a_store_written_by_the_redb_4_engine_opens_and_round_trips_under_redb_5, owner WP-1014) is declared by WP-1014 when its proof lands.
 review_triggers:
   - The redb file format version, page layout, or region header changes, or any table key or value type gains a fixed-width or Option encoding redb 5 encodes differently from redb 4.4.
   - A RiffDB exclusion that must keep a redb engine off a file takes a whole-file flock without redb's full-range lock, or a redb engine opens a file that RiffDB custody holds.
