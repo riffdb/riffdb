@@ -72,9 +72,10 @@ fn outbox_native_censuses_use_the_checked_json_sink_and_shared_drain() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(records.len(), 2);
+    assert_eq!(records.len(), 3);
     for (record, prefix) in records.iter().zip([
         "riffdb-outbox-native-stages-v1",
+        "riffdb-outbox-transition-frames-v1",
         "riffdb-outbox-archive-stages-v1",
     ]) {
         assert_eq!(record["schema"], "riffdb.log/v1");

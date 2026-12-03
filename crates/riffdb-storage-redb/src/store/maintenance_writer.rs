@@ -103,8 +103,17 @@ impl RedbWriteAccess {
         transition: JournaledTransition,
     ) -> Result<(), StorageError> {
         let label = transition.label();
+        let outbox_frame = matches!(transition, JournaledTransition::Outbox { .. });
         let fence = self.submit_maintenance(Vec::new(), None, None, Some(transition))?;
+        let waiting = std::time::Instant::now();
         fence.wait_labelled(label)?;
+        if outbox_frame {
+            crate::outbox_frame_census::FRAMES.span(
+                crate::outbox_frame_census::Phase::Wait,
+                waiting,
+                std::time::Instant::now(),
+            );
+        }
         if let Some(label) = label {
             crate::journal::transition_kill::reach(label, TransitionKillStep::AfterReturn);
         }
@@ -133,6 +142,9 @@ impl RedbWriteAccess {
         source_cut: Option<crate::journal::SourceReclamationProof>,
         mut transition: Option<JournaledTransition>,
     ) -> Result<RedbSubmittedServiceAuditFence, StorageError> {
+        let began = std::time::Instant::now();
+        let sealed_at;
+        let outbox_frame = matches!(transition, Some(JournaledTransition::Outbox { .. }));
         let saga_count = match &transition {
             Some(JournaledTransition::Saga(count)) => Some(*count),
             Some(JournaledTransition::Outbox { .. } | JournaledTransition::EventConsumer(_))
@@ -556,6 +568,7 @@ impl RedbWriteAccess {
             if let Some(label) = kill_label {
                 crate::journal::transition_kill::reach(label, TransitionKillStep::AfterStaging);
             }
+            sealed_at = std::time::Instant::now();
             let receipt = runtime.lane.submit(frame).map_err(journal_io_error)?;
             if let Some(label) = kill_label {
                 crate::journal::transition_kill::note_appended(label, frame_hash);
@@ -674,6 +687,15 @@ impl RedbWriteAccess {
         };
         self.shared.finish_source_requested_publication()?;
         drop(ownership);
+        if outbox_frame {
+            let census = &crate::outbox_frame_census::FRAMES;
+            census.span(crate::outbox_frame_census::Phase::Seal, began, sealed_at);
+            census.span(
+                crate::outbox_frame_census::Phase::Submit,
+                sealed_at,
+                std::time::Instant::now(),
+            );
+        }
         Ok(fence)
     }
 }

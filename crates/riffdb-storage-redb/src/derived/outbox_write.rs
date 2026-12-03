@@ -16,6 +16,8 @@ pub(super) struct OutboxWrite<'a> {
     /// observes up to sixteen events, usually of one segment.
     segments: SegmentMemo,
     staged: usize,
+    /// When the writer lease was taken, for the outbox frame census.
+    held: std::time::Instant,
 }
 
 impl<'a> OutboxWrite<'a> {
@@ -40,6 +42,7 @@ impl<'a> OutboxWrite<'a> {
             sequenced,
             segments: SegmentMemo::default(),
             staged: 0,
+            held: std::time::Instant::now(),
         })
     }
 
@@ -50,7 +53,14 @@ impl<'a> OutboxWrite<'a> {
         event_id: EventId,
     ) -> Result<Option<ReciprocalOutboxItem>, StorageError> {
         if let Some(view) = &self.sequenced {
-            return reciprocal_outbox_item_access(view, event_id, &self.segments);
+            let began = std::time::Instant::now();
+            let observed = reciprocal_outbox_item_access(view, event_id, &self.segments);
+            crate::outbox_frame_census::FRAMES.span(
+                crate::outbox_frame_census::Phase::Observe,
+                began,
+                std::time::Instant::now(),
+            );
+            return observed;
         }
         let transaction = self.access.transaction()?;
         let events = transaction.open_table(EVENTS).map_err(table_error)?;
@@ -115,12 +125,21 @@ impl<'a> OutboxWrite<'a> {
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
         if self.sequenced.is_some() {
+            let census = &crate::outbox_frame_census::FRAMES;
+            census.span(
+                crate::outbox_frame_census::Phase::Stage,
+                self.held,
+                std::time::Instant::now(),
+            );
+            let staged = self.staged;
             self.access
                 .submit_journaled_transition(JournaledTransition::Outbox {
-                    count: self.staged,
+                    count: staged,
                     delta: Some(delta),
                     label,
-                })
+                })?;
+            census.frame(label, staged);
+            Ok(())
         } else {
             self.access
                 .commit_for_with_delta(RedbTestOperation::OutboxTransition, Some(delta))

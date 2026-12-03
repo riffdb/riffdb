@@ -1202,6 +1202,9 @@ pub(crate) fn emit_native_censuses(
 ) {
     use crate::operational_logging::diagnostics::{Diagnostic, emit};
     emit(Diagnostic::OutboxNative(native));
+    emit(Diagnostic::OutboxFrames(
+        riffdb_storage_redb::outbox_frame_census_v1(),
+    ));
     if let Some(archive) = archive {
         emit(Diagnostic::OutboxArchive(archive));
     }
@@ -1217,6 +1220,23 @@ pub(crate) fn format_native_stages(
         .zip(values)
     {
         let _ = write!(line, "\t{label}={count},{sum},{maximum}");
+    }
+    line
+}
+
+/// The journaled outbox transition frame census (`ADR-0418` decisions 2 and
+/// 3): frames by kind, their transitions, and their writer-lease and wait
+/// microseconds.
+pub(crate) fn format_outbox_frames(
+    values: [u64; riffdb_storage_redb::OUTBOX_FRAME_CENSUS_FIELDS_V1],
+) -> String {
+    use std::fmt::Write as _;
+    let mut line = String::from("riffdb-outbox-transition-frames-v1");
+    for (label, value) in riffdb_storage_redb::OUTBOX_FRAME_CENSUS_LABELS_V1
+        .into_iter()
+        .zip(values)
+    {
+        let _ = write!(line, "\t{label}={value}");
     }
     line
 }

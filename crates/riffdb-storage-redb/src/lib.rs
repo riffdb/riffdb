@@ -69,10 +69,12 @@ mod changelog_v3_retained_validation;
 mod changelog_v3_roots;
 mod changelog_v3_write;
 mod checkpoint_census;
+mod outbox_frame_census;
 mod outbox_ports;
 mod outbox_stage_census;
 mod source_validation_pin;
 mod source_validation_read;
+pub use outbox_frame_census::{OUTBOX_FRAME_CENSUS_FIELDS_V1, OUTBOX_FRAME_CENSUS_LABELS_V1};
 #[doc(hidden)]
 pub use outbox_stage_census::{OUTBOX_NATIVE_STAGE_LABELS_V1, OUTBOX_NATIVE_STAGES_V1};
 mod checkpoint_rewrite;
@@ -295,6 +297,15 @@ pub fn writer_publication_stage_census_v2() -> [u64; 11] {
 /// (transitions/bytes/physical/reanchor), materializations, installations and
 /// failures. Process generation totals; a shutdown snapshot can retain an
 /// unfinished checkpoint. These are counts, not inferred checkpoint rates.
+/// Journaled outbox transition frames by kind with the transitions they
+/// carry, and the writer-lease and wait microseconds they took, in
+/// [`OUTBOX_FRAME_CENSUS_LABELS_V1`] order. Process totals.
+#[doc(hidden)]
+#[must_use]
+pub fn outbox_frame_census_v1() -> [u64; OUTBOX_FRAME_CENSUS_FIELDS_V1] {
+    outbox_frame_census::FRAMES.snapshot()
+}
+
 #[doc(hidden)]
 #[must_use]
 pub fn writer_checkpoint_census_v1() -> [u64; 15] {
