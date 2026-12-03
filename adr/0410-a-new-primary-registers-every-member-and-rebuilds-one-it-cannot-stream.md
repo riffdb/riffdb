@@ -16,6 +16,7 @@ amends:
   - SPEC CPC-029, the replication stream response by `sender_lineage` (field 10) and the replication protocol revision to 3 (Amendment 6 decisions 1, 2 and 8, proposed).
   - ADR-0414 Amendment 3 decision 1, decision 6 and Amendment 4 decisions 4 and 10 here, SPEC CPC-030, and the replication stream response by `designee_node_id` (field 11) within protocol revision 3 (Amendment 7 decisions 1 to 6, proposed).
   - SPEC CPC-019 and CPC-029, ADR-0387 annex 4.6 step (2), Amendment 5 decision 2 for an open past the predecessor tail, the replication refusal enum by `REPLICATION_REFUSAL_TRUNCATE_SUFFIX` and `REPLICATION_REFUSAL_HISTORY_DIVERGED`, the replication administration record by `ACTION_DISCARD_SUFFIX` and `ACTION_PERMIT_ACCEPTED_LOSS`, SPEC CPC-011, and `ChangeClusterRequest` by `rebootstrap_member` (Amendment 8 decisions 1 to 10, proposed).
+  - SPEC CPC-011, ADR-0353 decision 3 by a demotion conversion across a `Fork` anchor, and decision 3 and Amendment 8 decision 5 here by admitting a primary store as the store a rebuild replaces (Amendment 9 decisions 1 to 7, proposed).
 supersedes: []
 requirements: [CPC-011, CPC-012, CPC-018, CPC-029]
 packages: [WP-984]
@@ -40,6 +41,12 @@ packages: [WP-984]
 # decision 10's a_diverged_member_rejoins_by_rebootstrap_with_an_accepted_loss_receipt,
 # a_rebootstrap_permission_survives_a_primary_kill_and_is_consumed_once and
 # follower_rebootstrap_is_refused_for_application_roles_and_served_only_by_the_leader.
+# Amendment 9's proofs, listed in its decision 9, become obligations once they
+# exist: a_deposed_primary_at_the_fork_point_crosses_in_place_without_a_bootstrap,
+# a_deposed_primary_behind_the_fork_point_is_rebuilt,
+# a_deposed_primary_past_the_fork_point_truncates_under_its_receipt,
+# a_deposed_primary_conversion_killed_at_each_step_lands_on_one_store and
+# a_replaced_dead_voter_lets_the_cluster_survive_a_second_primary_loss.
 obligations: []
 review_triggers:
   - A member's store is replaced, wiped or rewound while it holds a frame past its fork point, other than by decision 10's truncation after its receipt.
@@ -53,6 +60,7 @@ review_triggers:
   - Under Amendment 5, a designee answers `BEHIND_FORK_ANCHOR` or `FOREIGN_LINEAGE` before it is ready, a member rebuilds on any other answer or swaps in a store its own tail is not a prefix of, or `FOREIGN_LINEAGE` starts a crossing or a rebuild.
   - Under Amendment 6, a receiver judges a bootstrap artifact by its own epoch instead of the stated sender lineage, accepts a sender its vote does not admit or an artifact that does not continue into the stated lineage, persists a statement, or discards a sibling on any answer but the one decision 6 names.
   - Under Amendment 7, a member names a designee without passing the known-leader rule or on a stream not bound to a member, the hint is taken from a request, persisted or carries an endpoint, or a joiner refuses start on a round whose hints name a member its file records or disagree.
+  - Under Amendment 9, a deposed primary writes to its store before the designee answers, admits a write or releases a result, converts in place from any point other than exactly the predecessor tail, or discards its primary store before a sibling validates.
 ---
 # ADR-0410: A New Primary Registers Every Member And Rebuilds One It Cannot Stream
 
@@ -1157,6 +1165,87 @@ point.
          written. A non-leader member refuses `NOT_LEADER`. Only the
          operator authority of the other arms is admitted. RED: the arm does
          not exist.
+
+### Amendment 9: a deposed primary probes its designee, then converts (proposed)
+
+WP-984 found at 3908f3342 that a primary deposed by a `Fork` never becomes a
+follower. ADR-0353 decision 3's conversion admits only a same-incarnation
+switchover anchor at `S_handoff + 1` (`SwitchoverAnchor::decode`, `admits`);
+the `Fork` crossing only an attached follower at T, the minting fact's
+predecessor tail; the follower runtime streams only from an attached store; and
+`bind_member_source` starts a primary store holding a designation receipt as a
+primary. So it restarts admitting nothing and never rejoins, though `CPC-011`
+has a member at T cross in place. The maintainer ruled on 2026-12-03: probe,
+then convert. As in Raft, a deposed leader lets the new leader's answer decide.
+
+1. **Trigger.** A node whose store is a primary store and whose applied latest
+   designation names another node is a deposed primary. At start, and at
+   runtime once it applies that designation, it keeps its primary store, admits
+   no write, releases no result, reports its frontier as today, and binds a
+   member stream to the designee under its membership registration hold. A
+   primary store the latest designation names still starts as its primary
+   (ADR-0405 decision 6). A `Continue` of another node runs the same probe,
+   then ADR-0353's existing conversion (ADR-0387 Amendment 2 item 6).
+2. **Probe.** It reuses the existing follower open (`ReplicationPhase::Follower`
+   with its hold) and member binding (ADR-0393 decision 8), naming its store's
+   own lineage and tail; not `try_cross_fork_anchor`'s tail open, which cannot
+   be answered `TRUNCATE_SUFFIX`. The designee classifies it as any member's
+   (Amendment 5 decision 2, Amendment 8 decisions 1 and 2): at T, the anchor
+   alone; below T, `BEHIND_FORK_ANCHOR`; above T, `TRUNCATE_SUFFIX` after its
+   receipt, or `HISTORY_DIVERGED`; another incarnation, `FOREIGN_LINEAGE`; not
+   ready, `UNAVAILABLE`, retried with bounded backoff. The node writes nothing
+   to its store before the answer. A later designation of itself ends it.
+3. **Convert at T.** One new durable transaction, demote across a `Fork`
+   anchor, runs under the exclusive maintenance owner with the primary graph
+   closed. After journal replay (recovery of committed transactions only) and
+   inspection, one write transaction bound to the inspected roots checks that
+   the anchor is `fork_anchor`'s canonical one and the store's tail is exactly
+   T on its predecessor lineage, with no rewind (any record past T, even a
+   source-only one, is decision 4's case); inlines history stubs; checks and
+   applies the anchor's mutations; drops `HISTORY`, `SOURCE_HOLDS`, source-only
+   meta and validated-prefix rows; and lands attached at `anchor.point` under
+   the designee's lineage with its instance identity kept. After the commit it
+   retires sidecars, sealed extents and promotion receipts idempotently, as
+   `finalize_demoted_follower_post_commit_cleanup` does at next open. No record
+   type is added. A crash leaves the untouched primary store, which probes
+   again, or the attached follower. A golden fixture pins before and after.
+4. **Below or above T.** Decision 3's rebuild on `BEHIND_FORK_ANCHOR`, and
+   Amendment 8 decision 5's under its receipt on `TRUNCATE_SUFFIX`, now admit a
+   primary store as the store they replace, reading its tail from its history
+   roots. It is kept, serving no read, until the sibling validates.
+5. **`HISTORY_DIVERGED` and `FOREIGN_LINEAGE`.** The node keeps its primary
+   store and writes nothing. On `HISTORY_DIVERGED` it reopens with bounded
+   backoff (Amendment 8 decision 5). `FOREIGN_LINEAGE` stays terminal
+   (Amendment 5 decision 3): no later designee answers it otherwise.
+6. **Runtime.** The follower start takes the lineage from the store's history
+   roots and the hold from the control store, never from configuration. At
+   runtime the host closes the primary graph and starts the follower runtime.
+7. **Text.** The acceptance commit appends to SPEC `CPC-011`: "A primary whose
+   applied latest designation names another node MUST admit no write and
+   release no result, MUST write nothing to its store until the designee answers
+   a follower open of its own lineage and tail under its membership hold, and
+   MUST then re-attach as any member: at a `Fork` anchor's predecessor tail by
+   converting its store in one durable transaction into a follower attached at
+   the anchor with its instance identity kept, and otherwise by a rebuild under
+   `CPC-029` or a truncation under `CPC-019`, replacing its primary store only
+   after the sibling validates."
+8. **Design tests.** Interface safety: no application, CLI, MCP, SDK,
+   configuration or proto change. No caller or setting chooses to convert,
+   rebuild or keep a store; the designee's answer decides and the store checks
+   the anchor again. Scale: one open, then one transaction or bounded rebuild.
+9. **Proofs**, real-daemon tests in `tests/replication_control_plane/`, each
+   RED on the unpatched build first and tagged `CPC-011` (`CPC-019`, `CPC-029`
+   where noted):
+   - `a_deposed_primary_at_the_fork_point_crosses_in_place_without_a_bootstrap`:
+     no bootstrap hold or rebuild intent, the same instance id, and its
+     acknowledgement releases a write. RED: it never follows.
+   - `a_deposed_primary_behind_the_fork_point_is_rebuilt` (`CPC-029`), and
+     `a_deposed_primary_past_the_fork_point_truncates_under_its_receipt`
+     (`CPC-019`): one receipt, and no suffix write survives.
+   - `a_deposed_primary_conversion_killed_at_each_step_lands_on_one_store`:
+     after replay, before and after the commit, and after retirement.
+   - `a_replaced_dead_voter_lets_the_cluster_survive_a_second_primary_loss`.
+10. **Package.** WP-984 implements this amendment within its allowed paths.
 
 ## Options considered
 
