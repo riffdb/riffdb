@@ -2126,6 +2126,17 @@ struct ServiceAuditPublication {
     composite_successor: OwnedCapacitySharedV1<RedbCompositeReadView>,
 }
 
+/// The outcome of reserving journal capacity for one staged frame.
+#[derive(Clone, Copy)]
+struct FrameHeadroom {
+    /// A covered checkpoint installed, so the staged frame's composite
+    /// predecessor must be captured again.
+    rebased: bool,
+    /// The frame met a suffix, overlay or checkpoint ceiling and took the
+    /// bounded backpressure (ADR-0418 Amendment 1) before it was admitted.
+    backpressured: bool,
+}
+
 #[derive(Clone, Copy)]
 struct JournalCapacityCharge {
     checkpoint_transitions: usize,
@@ -5183,11 +5194,14 @@ impl RedbDurabilityEpoch {
         let prospective_physical_bytes =
             crate::journal::extent_frame_bytes(prospective_encoded_bytes)
                 .ok_or_else(|| storage_error(StorageErrorKind::LimitExceeded))?;
-        let checkpoint_rebased = self.shared.ensure_journal_frame_headroom(
-            self.command_count,
-            prospective_encoded_bytes,
-            prospective_physical_bytes,
-        )?;
+        let checkpoint_rebased = self
+            .shared
+            .ensure_journal_frame_headroom(
+                self.command_count,
+                prospective_encoded_bytes,
+                prospective_physical_bytes,
+            )?
+            .rebased;
         if checkpoint_rebased {
             self.composite_predecessor = self.shared.capture_or_initialize_composite_view()?;
         }
@@ -6157,7 +6171,7 @@ impl SharedRedb {
         transitions: usize,
         bytes: usize,
         physical_bytes: usize,
-    ) -> Result<bool, StorageError> {
+    ) -> Result<FrameHeadroom, StorageError> {
         if transitions == 0
             || transitions > crate::journal::MAX_JOURNAL_TRANSITIONS
             || bytes == 0
@@ -6170,7 +6184,7 @@ impl SharedRedb {
         let mut rebased = false;
         // At most: publish the pending prefix, finish the covered checkpoint,
         // start and finish a checkpoint of its newer suffix, admit the frame.
-        for _ in 0..5 {
+        for attempt in 0..5 {
             let (checkpoint_transitions, checkpoint_bytes) = self.async_checkpoint_charge()?;
             let charge = {
                 let runtime = self.journal_runtime()?;
@@ -6189,7 +6203,10 @@ impl SharedRedb {
                 }
             };
             if charge.admits_for_profile(self.extent_profile, transitions, bytes, physical_bytes) {
-                return Ok(rebased);
+                return Ok(FrameHeadroom {
+                    rebased,
+                    backpressured: attempt != 0,
+                });
             }
             if charge.unpublished_transitions != 0 || charge.unpublished_bytes != 0 {
                 // This caller holds the sole mutation lease. Publish only the

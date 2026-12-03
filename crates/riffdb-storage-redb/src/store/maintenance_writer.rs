@@ -247,11 +247,17 @@ impl RedbWriteAccess {
             }
             false
         } else {
-            self.shared.ensure_journal_frame_headroom(
+            let headroom = self.shared.ensure_journal_frame_headroom(
                 transition_count,
                 prospective_encoded_bytes,
                 prospective_physical_bytes,
-            )?
+            )?;
+            if headroom.backpressured && transition.is_some() {
+                // ADR-0418 Amendment 1: the ceiling backpressure every
+                // journaled write takes; steady-state delivery never meets it.
+                crate::outbox_frame_census::FRAMES.ceiling_wait();
+            }
+            headroom.rebased
         };
         if checkpoint_rebased {
             self.composite_predecessor = Some(self.shared.capture_or_initialize_composite_view()?);
