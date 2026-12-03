@@ -141,6 +141,12 @@ impl<'a> OutboxWrite<'a> {
                 std::time::Instant::now(),
             );
             let staged = self.staged;
+            let combined = match &delta {
+                TransientIndexDelta::OutboxSucceededAndClaimed { succeeded, claimed } => {
+                    Some((succeeded.len(), claimed.len()))
+                }
+                _ => None,
+            };
             census.observe_decodes(
                 self.segments
                     .memo()
@@ -153,7 +159,10 @@ impl<'a> OutboxWrite<'a> {
                     delta: Some(delta),
                     label,
                 })?;
-            census.frame(label, staged);
+            match combined {
+                Some((successes, claims)) => census.combined(successes, claims),
+                None => census.frame(label, staged),
+            }
             Ok(())
         } else {
             self.access

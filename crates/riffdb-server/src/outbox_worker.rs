@@ -1274,7 +1274,7 @@ fn delivery_policy() -> DeliveryPolicy {
         NonZeroU32::new(10).expect("static lease"),
         NonZeroU32::new(32).expect("static attempts"),
         vec![NonZeroU32::MIN; 31],
-        OutboxPageLimit::new(NonZeroU16::new(16).expect("static page bound"))
+        OutboxPageLimit::new(NonZeroU16::new(64).expect("static page bound"))
             .expect("bounded page"),
     )
     .expect("valid static delivery policy")
@@ -1301,7 +1301,7 @@ fn webhook_delivery_policy(config: &ConfiguredWebhookOutbox) -> DeliveryPolicy {
         lease_seconds,
         max_attempts,
         retry_delays,
-        OutboxPageLimit::new(NonZeroU16::new(16).expect("static page bound"))
+        OutboxPageLimit::new(NonZeroU16::new(64).expect("static page bound"))
             .expect("bounded page"),
     )
     .expect("valid webhook delivery policy")

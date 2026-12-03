@@ -40,6 +40,10 @@ struct FakeState {
     fail_next_group: Option<StorageErrorKind>,
     atomic_claim_groups: bool,
     claim_group_sizes: Vec<usize>,
+    /// One write for a success group and the next claim group
+    /// (`ADR-0418` Amendment 2), and the group sizes each such write took.
+    atomic_success_and_claim: bool,
+    success_and_claim_sizes: Vec<(usize, usize)>,
     individual_claims: usize,
     renewals: usize,
     renewal_state_change: bool,
@@ -235,6 +239,39 @@ impl OutboxRepository for FakeRepository {
         Ok(OutboxSucceedGroupResultV1::Complete(
             OutboxSucceedGroupCompletionV1::new(group, results).unwrap(),
         ))
+    }
+
+    fn supports_outbox_succeed_and_claim(&self) -> bool {
+        self.lock().unwrap().atomic_success_and_claim
+    }
+
+    fn succeed_and_claim_outbox(
+        &mut self,
+        successes: &riffdb_storage_api::OutboxSucceedGroupV1,
+        claims: &riffdb_storage_api::OutboxClaimGroupV1,
+    ) -> Result<
+        (
+            riffdb_storage_api::OutboxSucceedGroupResultV1,
+            riffdb_storage_api::OutboxClaimGroupResultV1,
+        ),
+        StorageError,
+    > {
+        // Both groups as one write: successes first, then claims against
+        // the state they leave, recorded once.
+        let sizes = (successes.transitions().len(), claims.claims().len());
+        {
+            let mut state = self.lock()?;
+            assert!(state.atomic_success_and_claim);
+            state.success_and_claim_sizes.push(sizes);
+            state.atomic_success_and_claim = false;
+        }
+        let succeeded = self.succeed_outbox_group(successes)?;
+        let claimed = self.claim_outbox_group(claims)?;
+        let mut state = self.lock()?;
+        state.atomic_success_and_claim = true;
+        state.success_group_sizes.pop();
+        state.claim_group_sizes.pop();
+        Ok((succeeded, claimed))
     }
 
     fn read_outbox_status(
@@ -435,13 +472,13 @@ impl OutboxRepository for FakeRepository {
 // req: EFF-002, EFF-003, REC-001, END-008
 #[test]
 fn outbox_completion_group_flushes_at_bounds_and_before_retry() {
-    let repository = FakeRepository::with_events(35);
+    let repository = FakeRepository::with_events(85);
     repository.lock().unwrap().atomic_success_groups = true;
-    let mut script = vec![ConnectorDisposition::Accepted; 19];
+    let mut script = vec![ConnectorDisposition::Accepted; 69];
     script.push(ConnectorDisposition::Retryable { safe_error: None });
     let connector = SharedConnector::new(script, ConnectorDisposition::Accepted);
     let clock = SharedClock::new(10);
-    let policy = policy(3);
+    let policy = policy_with_limit(3, 100);
     let mut dispatcher = OutboxDispatcher::new(
         recovered(repository.clone(), &policy, &clock),
         connector.clone(),
@@ -451,18 +488,108 @@ fn outbox_completion_group_flushes_at_bounds_and_before_retry() {
         policy,
     );
     let report = dispatcher.dispatch_once().unwrap();
-    assert_eq!(report.claims(), 35);
-    assert_eq!(report.delivered(), 34);
+    assert_eq!(report.claims(), 85);
+    assert_eq!(report.delivered(), 84);
     assert_eq!(report.retries_scheduled(), 1);
-    assert_eq!(repository.lock().unwrap().success_group_sizes, [16, 3, 15]);
+    assert_eq!(repository.lock().unwrap().success_group_sizes, [64, 5, 15]);
     assert_eq!(repository.lock().unwrap().groups_seen_by_retry, [2]);
-    assert_eq!(connector.observations().len(), 35);
-    for ordinal in 0..35 {
+    assert_eq!(connector.observations().len(), 85);
+    for ordinal in 0..85 {
         let status = repository.status(event_id(ordinal)).unwrap();
         assert_eq!(status.state().attempts(), 1);
         assert_eq!(
             matches!(status.state(), OutboxDeliveryStateV1::Delivered { .. }),
-            ordinal != 19
+            ordinal != 69
+        );
+    }
+}
+
+/// `ADR-0418` Amendment 2: after delivering a page the worker scans the
+/// next and commits the page's success group with the next page's claim
+/// group as one write; the next call delivers those claimed events. A page
+/// at the exact end commits its successes alone.
+// req: EFF-002, EFF-003, REC-001
+#[test]
+fn a_page_success_group_and_the_next_page_claim_group_share_one_write() {
+    let repository = FakeRepository::with_events(12);
+    repository.lock().unwrap().atomic_success_and_claim = true;
+    let connector = SharedConnector::new(vec![], ConnectorDisposition::Accepted);
+    let mut dispatcher = grouped_dispatcher(
+        &repository,
+        connector.clone(),
+        SharedClock::new(10),
+        policy_with_limit(3, 4),
+    );
+    let first = dispatcher.dispatch_once().unwrap();
+    assert_eq!(first.delivered(), 4);
+    {
+        let state = repository.lock().unwrap();
+        assert_eq!(state.claim_group_sizes, [4]);
+        assert_eq!(state.success_and_claim_sizes, [(4, 4)]);
+        assert!(state.success_group_sizes.is_empty());
+    }
+    // Page one is acknowledged; page two is claimed but not yet delivered.
+    assert_eq!(connector.observations().len(), 4);
+    assert_delivered_through(&repository, 0..4);
+    for ordinal in 4..8 {
+        assert!(matches!(
+            repository.status(event_id(ordinal)).unwrap().state(),
+            OutboxDeliveryStateV1::Delivering { .. }
+        ));
+    }
+    let second = dispatcher.dispatch_once().unwrap();
+    assert_eq!((second.claims(), second.delivered()), (4, 4));
+    let third = dispatcher.dispatch_once().unwrap();
+    assert_eq!((third.claims(), third.delivered()), (4, 4));
+    assert_eq!(third.next_after(), None);
+    let state = repository.lock().unwrap();
+    assert_eq!(state.claim_group_sizes, [4]);
+    assert_eq!(state.success_and_claim_sizes, [(4, 4), (4, 4)]);
+    assert_eq!(state.success_group_sizes, [4]);
+    assert_eq!(state.individual_claims, 0);
+    drop(state);
+    assert_delivered_through(&repository, 0..12);
+    let delivered = connector.observations();
+    assert_eq!(delivered.len(), 12, "no event is delivered twice");
+    assert!(
+        delivered
+            .windows(2)
+            .all(|pair| pair[0].event_id < pair[1].event_id)
+    );
+}
+
+/// A page as large as the success group bound still shares its last group
+/// with the next page's claims: a full group is not flushed alone.
+// req: EFF-002, EFF-003
+#[test]
+fn a_full_page_success_group_shares_the_next_page_claim_frame() {
+    let repository = FakeRepository::with_events(130);
+    repository.lock().unwrap().atomic_success_and_claim = true;
+    let connector = SharedConnector::new(vec![], ConnectorDisposition::Accepted);
+    let mut dispatcher = grouped_dispatcher(
+        &repository,
+        connector.clone(),
+        SharedClock::new(10),
+        policy_with_limit(3, 64),
+    );
+    while dispatcher.dispatch_once().unwrap().next_after().is_some() {}
+    let state = repository.lock().unwrap();
+    assert_eq!(state.claim_group_sizes, [64]);
+    assert_eq!(state.success_and_claim_sizes, [(64, 64), (64, 2)]);
+    assert_eq!(state.success_group_sizes, [2]);
+    drop(state);
+    assert_delivered_through(&repository, 0..130);
+    assert_eq!(connector.observations().len(), 130);
+}
+
+fn assert_delivered_through(repository: &FakeRepository, ordinals: std::ops::Range<u32>) {
+    for ordinal in ordinals {
+        assert!(
+            matches!(
+                repository.status(event_id(ordinal)).unwrap().state(),
+                OutboxDeliveryStateV1::Delivered { .. }
+            ),
+            "event {ordinal} is acknowledged"
         );
     }
 }

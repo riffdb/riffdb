@@ -6,7 +6,7 @@ use std::time::Instant;
 
 /// The number of outbox transition frame census fields.
 #[doc(hidden)]
-pub const OUTBOX_FRAME_CENSUS_FIELDS_V1: usize = 23;
+pub const OUTBOX_FRAME_CENSUS_FIELDS_V1: usize = 22;
 
 /// Closed field labels, in snapshot order: claim frames and the transitions
 /// they carry, success frames and theirs, every other outbox frame (renew,
@@ -26,8 +26,8 @@ pub const OUTBOX_FRAME_CENSUS_FIELDS_V1: usize = 23;
 /// Last, the outbox or event-consumer transition frames that met a journal
 /// suffix, overlay or checkpoint ceiling and took its bounded backpressure
 /// before admission (`ADR-0418` Amendment 1). Then the combined frames of a
-/// success group and the next page's claim group, and the transitions they
-/// carry (`ADR-0418` Amendment 2).
+/// success group and the next page's claim group (`ADR-0418` Amendment 2),
+/// whose successes and claims also count as success and claim transitions.
 #[doc(hidden)]
 pub const OUTBOX_FRAME_CENSUS_LABELS_V1: [&str; OUTBOX_FRAME_CENSUS_FIELDS_V1] = [
     "claim_frames",
@@ -52,7 +52,6 @@ pub const OUTBOX_FRAME_CENSUS_LABELS_V1: [&str; OUTBOX_FRAME_CENSUS_FIELDS_V1] =
     "transition_hold_us",
     "ceiling_waits",
     "combined_frames",
-    "combined_transitions",
 ];
 
 pub(crate) static FRAMES: Census = Census::new();
@@ -97,11 +96,19 @@ impl Census {
         let base = match label {
             TransitionLabel::Claim => 0,
             TransitionLabel::Success => 2,
-            TransitionLabel::SuccessAndClaim => 21,
             _ => 4,
         };
         self.add(base, 1);
         self.add(base + 1, u64::try_from(transitions).unwrap_or(u64::MAX));
+    }
+
+    /// Counts one combined frame of `successes` then `claims` (`ADR-0418`
+    /// Amendment 2): a combined frame, and its transitions as success and
+    /// claim transitions.
+    pub(crate) fn combined(&self, successes: usize, claims: usize) {
+        self.add(21, 1);
+        self.add(1, u64::try_from(claims).unwrap_or(u64::MAX));
+        self.add(3, u64::try_from(successes).unwrap_or(u64::MAX));
     }
 
     /// Counts `decodes` full command segment decodes made under the lease.
@@ -162,21 +169,18 @@ mod tests {
         census.frame(TransitionLabel::Claim, 3);
         census.frame(TransitionLabel::Success, 16);
         census.frame(TransitionLabel::Renew, 1);
-        census.frame(TransitionLabel::SuccessAndClaim, 128);
+        census.combined(64, 63);
         let now = Instant::now();
         census.span(Phase::Stage, now, now);
         let values = census.snapshot();
-        assert_eq!(&values[..6], &[1, 3, 1, 16, 1, 1]);
+        assert_eq!(&values[..6], &[1, 66, 1, 80, 1, 1]);
         assert_eq!(&values[7..12], &[0, 0, 0, 0, 0]);
         census.lane_sync(true, false, 2);
         census.lane_sync(false, true, 0);
         census.behind_transition_sync(std::time::Duration::from_micros(7));
         census.transition_hold(std::time::Duration::from_micros(900));
         census.ceiling_wait();
-        assert_eq!(
-            &census.snapshot()[12..],
-            &[2, 1, 1, 2, 1, 7, 1, 900, 1, 1, 128]
-        );
+        assert_eq!(&census.snapshot()[12..], &[2, 1, 1, 2, 1, 7, 1, 900, 1, 1]);
         assert_eq!(
             OUTBOX_FRAME_CENSUS_LABELS_V1.len(),
             OUTBOX_FRAME_CENSUS_FIELDS_V1

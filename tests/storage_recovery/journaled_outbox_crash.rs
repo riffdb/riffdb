@@ -8,7 +8,9 @@
 //! transition exactly once. Two recoveries agree with each other, create
 //! no commit, event or receipt, keep every transition whole, and the sink
 //! never receives an event whose claim was not durable; pending events are
-//! then delivered.
+//! then delivered. A combined frame of one page's successes and the next
+//! page's claims (ADR-0418 Amendment 2) is killed before and after its
+//! group sync: the next page is never delivered before that frame returns.
 // req: CON-004, CON-006, REC-001, REC-002, EFF-002
 #[allow(dead_code, reason = "each ADR-0418 daemon test uses part of it")]
 #[path = "../outbox/journaled_support.rs"]
@@ -48,6 +50,14 @@ const STEPS: [&str; 6] = [
     "during_checkpoint_commit",
     "after_checkpoint_commit",
 ];
+/// The steps around a combined frame's group sync (ADR-0418 Amendment 2
+/// decision 6): before it, and after it but before the frame returns.
+const COMBINED_STEPS: [&str; 2] = ["after_lane_append", "after_group_sync"];
+/// The outbox page and claim and success group bound (Amendment 2).
+const PAGE: usize = 64;
+/// A backlog of two full pages and a partial one, so the worker commits a
+/// combined frame after delivering the first page.
+const COMBINED_BACKLOG: usize = 2 * PAGE + 2;
 /// How long one armed process may run before its kill point counts as
 /// never reached.
 const KILL_DEADLINE: Duration = Duration::from_secs(90);
@@ -66,6 +76,7 @@ fn failing_webhook(max_attempts: u32) -> String {
 enum Transition {
     Claim,
     Success,
+    SuccessAndClaim,
     Retry,
     DeadLetter,
     Lease,
@@ -74,9 +85,10 @@ enum Transition {
 }
 
 impl Transition {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Claim,
         Self::Success,
+        Self::SuccessAndClaim,
         Self::Retry,
         Self::DeadLetter,
         Self::Lease,
@@ -88,6 +100,7 @@ impl Transition {
         match self {
             Self::Claim => "claim",
             Self::Success => "success",
+            Self::SuccessAndClaim => "success_and_claim",
             Self::Retry => "retry",
             Self::DeadLetter => "dead_letter",
             Self::Lease => "lease",
@@ -99,8 +112,16 @@ impl Transition {
     const fn is_outbox(self) -> bool {
         matches!(
             self,
-            Self::Claim | Self::Success | Self::Retry | Self::DeadLetter
+            Self::Claim | Self::Success | Self::SuccessAndClaim | Self::Retry | Self::DeadLetter
         )
+    }
+
+    /// The kill steps this case takes.
+    const fn steps(self) -> &'static [&'static str] {
+        match self {
+            Self::SuccessAndClaim => &COMBINED_STEPS,
+            _ => &STEPS,
+        }
     }
 
     /// Whether events reach the durable local archive under this case's
@@ -215,7 +236,7 @@ fn recovered(database: &Database, allocated: &[u64]) -> TestResult<Recovered> {
 fn outbox_state_written(transition: Transition, status: &str) -> bool {
     match transition {
         Transition::Claim => status.contains("Delivering"),
-        Transition::Success => status.contains("Delivered"),
+        Transition::Success | Transition::SuccessAndClaim => status.contains("Delivered"),
         Transition::Retry => status.contains("Pending") && status.contains("attempts: 1"),
         Transition::DeadLetter => status.contains("DeadLetter"),
         Transition::Lease | Transition::Acknowledge | Transition::Seek => false,
@@ -389,7 +410,28 @@ impl Case {
         Ok(())
     }
 
+    /// Allocates `count` events with no outbox configured, so the next
+    /// daemon's worker meets them as a backlog of full pages.
+    async fn fill_backlog(&mut self, count: usize) -> TestResult<Vec<u64>> {
+        self.database.outbox = false;
+        self.database.write_configuration()?;
+        let daemon = self.database.spawn(None)?;
+        let address = started(&daemon)?;
+        let mut batch = Vec::with_capacity(count);
+        for _ in 0..count {
+            batch.push(self.allocate(address).await?);
+        }
+        daemon.shutdown()?;
+        self.database.outbox = true;
+        self.database.write_configuration()?;
+        Ok(batch)
+    }
+
     async fn step(&mut self, address: SocketAddr) -> TestResult<()> {
+        if self.transition == Transition::SuccessAndClaim {
+            // The worker drains the backlog on its own.
+            return Ok(());
+        }
         if self.transition.is_outbox() {
             // Each allocation's event is claimed, then delivered (or
             // failed) and completed by the daemon's own worker.
@@ -441,6 +483,7 @@ impl Case {
             }
             Transition::Claim
             | Transition::Success
+            | Transition::SuccessAndClaim
             | Transition::Retry
             | Transition::DeadLetter => {}
         }
@@ -451,6 +494,11 @@ impl Case {
     /// and recovery created nothing; then delivers what is pending.
     async fn kill_and_recover(&mut self, step: &str) -> TestResult<()> {
         let point = format!("{}:{step}", self.transition.name());
+        let batch = if self.transition == Transition::SuccessAndClaim {
+            self.fill_backlog(COMBINED_BACKLOG).await?
+        } else {
+            Vec::new()
+        };
         let marker = self.database.kill_marker();
         let _ = std::fs::remove_file(&marker);
         // The archive is observed while no daemon holds it.
@@ -510,6 +558,9 @@ impl Case {
             )));
         }
         let durable = !matches!(step, "after_staging" | "after_lane_append");
+        if self.transition == Transition::SuccessAndClaim {
+            self.check_combined(&point, durable, &batch, &first, archived_before)?;
+        }
         if step == "after_staging" {
             // Nothing staged reaches the store.
             if self.transition.is_outbox()
@@ -567,6 +618,51 @@ impl Case {
         let _ = OutboxDeliveryStateV1::is_pending;
         Ok(())
     }
+
+    /// A combined frame killed before its group sync leaves the first page
+    /// delivered and Delivering, and the next page never claimed; after it,
+    /// the first page is Delivered and the next page Delivering. Either way
+    /// the sink holds no event of the next page, whose delivery waits for
+    /// the frame's return.
+    fn check_combined(
+        &self,
+        point: &str,
+        durable: bool,
+        batch: &[u64],
+        recovered: &Recovered,
+        archived_before: u64,
+    ) -> TestResult<()> {
+        let count = |state: &str| {
+            recovered
+                .statuses
+                .iter()
+                .filter(|(sequence, status)| batch.contains(sequence) && status.contains(state))
+                .count()
+        };
+        let (delivered, delivering) = (count("Delivered"), count("Delivering"));
+        let absent = count("AbsentInitialPending");
+        let first_page = if durable { delivered } else { delivering };
+        let expected = if durable {
+            (1..=PAGE).contains(&delivered) && delivering == PAGE
+        } else {
+            delivered == 0 && (1..=PAGE).contains(&delivering)
+        };
+        if !expected || absent != batch.len() - first_page - if durable { PAGE } else { 0 } {
+            return Err(failure(format!(
+                "{point}: {delivered} Delivered, {delivering} Delivering, {absent} absent of {}",
+                batch.len()
+            )));
+        }
+        let archived = self.database.archived_events()?;
+        if archived.saturating_sub(archived_before) > u64::try_from(PAGE)? {
+            return Err(failure(format!(
+                "{point}: the sink received {} events, past the first page, before the \
+                 combined frame returned",
+                archived - archived_before
+            )));
+        }
+        Ok(())
+    }
 }
 
 // req: CON-004, CON-006, REC-001, REC-002, EFF-002
@@ -576,7 +672,7 @@ async fn journaled_transition_crash_at_each_step_applies_exactly_once() -> TestR
         let mut case = Case::prepare(transition)
             .await
             .map_err(|error| failure(format!("{}: prepare: {error}", transition.name())))?;
-        for step in STEPS {
+        for step in transition.steps() {
             case.kill_and_recover(step)
                 .await
                 .map_err(|error| failure(format!("{}:{step}: {error}", transition.name())))?;

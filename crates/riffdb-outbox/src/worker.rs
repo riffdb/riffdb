@@ -100,6 +100,18 @@ pub struct OutboxDispatcher<R, C, K, F = NoOutboxFailpoints, T = NoOutboxTelemet
     telemetry: T,
     policy: DeliveryPolicy,
     scan_after: Option<EventId>,
+    /// The next page, scanned after this one delivered and, when its
+    /// leading run was claimable, claimed in one frame with this page's
+    /// successes (`ADR-0418` Amendment 2).
+    lookahead: Option<Lookahead>,
+}
+
+/// A scanned page whose leading run may already be claimed.
+struct Lookahead {
+    items: Vec<PendingOutboxItemV1>,
+    next_after: Option<EventId>,
+    /// The claimed leading run: its length and its bound results.
+    claimed: Option<(usize, Vec<OutboxTransitionResultV1>)>,
 }
 
 impl<R, C, K, F, T> OutboxDispatcher<R, C, K, F, T> {
@@ -121,6 +133,7 @@ impl<R, C, K, F, T> OutboxDispatcher<R, C, K, F, T> {
             telemetry,
             policy,
             scan_after: None,
+            lookahead: None,
         }
     }
 
@@ -166,6 +179,12 @@ where
     ///
     /// The page is one repository scope (`OutboxRepository::begin_outbox_page`)
     /// from its scan to its last success group, closed on every return.
+    ///
+    /// When the page delivered and more pages follow, its last success group
+    /// is not flushed alone: the next page is scanned and that success group
+    /// commits in one frame with the next page's leading claim group
+    /// (`ADR-0418` Amendment 2), whose members the next call delivers. Every
+    /// event this call delivered is acknowledged before it returns.
     pub fn dispatch_once(&mut self) -> Result<OutboxDispatchReport, OutboxWorkerError> {
         self.repository.begin_outbox_page();
         let dispatched = self.dispatch_page();
@@ -173,10 +192,10 @@ where
         dispatched
     }
 
-    fn dispatch_page(&mut self) -> Result<OutboxDispatchReport, OutboxWorkerError> {
+    fn scan(&mut self, after: Option<EventId>) -> Result<Lookahead, OutboxWorkerError> {
         let scan = self
             .repository
-            .scan_pending_outbox(self.scan_after, self.policy.scan_limit())
+            .scan_pending_outbox(after, self.policy.scan_limit())
             .map_err(|error| {
                 self.telemetry
                     .record(OutboxTelemetryEvent::StorageFailure { kind: error.kind() });
@@ -186,21 +205,51 @@ where
             PendingOutboxScanV1::Page { items, next_after } => (items, Some(next_after)),
             PendingOutboxScanV1::ExactEnd { items } => (items, None),
         };
+        Ok(Lookahead {
+            items: items
+                .into_iter()
+                .map(|encoded| encoded.into_parts().0)
+                .collect(),
+            next_after,
+            claimed: None,
+        })
+    }
+
+    fn dispatch_page(&mut self) -> Result<OutboxDispatchReport, OutboxWorkerError> {
+        let page = match self.lookahead.take() {
+            Some(page) => page,
+            None => self.scan(self.scan_after)?,
+        };
+        let Lookahead {
+            items,
+            next_after,
+            mut claimed,
+        } = page;
         let mut report = OutboxDispatchReport {
             next_after,
             ..OutboxDispatchReport::default()
         };
         let mut successes = Vec::with_capacity(MAX_OUTBOX_SUCCESS_GROUP_ENTRIES);
 
-        let items = items
-            .into_iter()
-            .map(|encoded| encoded.into_parts().0)
-            .collect::<Vec<_>>();
         let mut next = 0;
         while next < items.len() {
             // ADR-0284: claim the longest admissible run together; anything
             // else, including the item that ends a run, takes the individual
-            // path unchanged.
+            // path unchanged. A run the previous page claimed with its
+            // successes is delivered from those results.
+            if let Some((run, results)) = claimed.take() {
+                for _ in 0..run {
+                    OutboxDispatchReport::increment(&mut report.scanned)?;
+                }
+                let outcome =
+                    self.deliver_run(&items[..run], &results, &mut report, &mut successes);
+                if let Err(error) = outcome {
+                    return self.fail_page(error, &mut successes, &mut report);
+                }
+                next = run;
+                self.scan_after = Some(items[run - 1].event_id());
+                continue;
+            }
             let outcome = match self.claimable_run(&items[next..]) {
                 Ok(0) => {
                     OutboxDispatchReport::increment(&mut report.scanned)?;
@@ -222,24 +271,108 @@ where
                     // An interrupted item and the rest of its page remain reachable.
                     self.scan_after = Some(items[next - 1].event_id());
                 }
-                Err(error) => {
-                    // Storage uncertainty, missing authority and abrupt-loss
-                    // failpoints retain Delivering and its recovery/retention fence.
-                    if matches!(
-                        error,
-                        OutboxWorkerError::Clock(_)
-                            | OutboxWorkerError::InvalidWorkerValue(_)
-                            | OutboxWorkerError::StateChanged { .. }
-                    ) {
-                        self.flush_successes(&mut successes, &mut report)?;
-                    }
-                    return Err(error);
-                }
+                Err(error) => return self.fail_page(error, &mut successes, &mut report),
             }
         }
-        self.flush_successes(&mut successes, &mut report)?;
+        match next_after {
+            Some(after) if !successes.is_empty() && self.supports_success_and_claim() => {
+                self.claim_ahead_with_successes(after, &mut successes, &mut report)?;
+            }
+            Some(_) | None => self.flush_successes(&mut successes, &mut report)?,
+        }
         self.scan_after = next_after;
         Ok(report)
+    }
+
+    /// Ends a page on `error`. Storage uncertainty, missing authority and
+    /// abrupt-loss failpoints retain Delivering and its recovery/retention
+    /// fence; other failures first acknowledge what was delivered.
+    fn fail_page(
+        &mut self,
+        error: OutboxWorkerError,
+        successes: &mut Vec<OutboxSucceedV1>,
+        report: &mut OutboxDispatchReport,
+    ) -> Result<OutboxDispatchReport, OutboxWorkerError> {
+        if matches!(
+            error,
+            OutboxWorkerError::Clock(_)
+                | OutboxWorkerError::InvalidWorkerValue(_)
+                | OutboxWorkerError::StateChanged { .. }
+        ) {
+            self.flush_successes(successes, report)?;
+        }
+        Err(error)
+    }
+
+    fn supports_success_and_claim(&self) -> bool {
+        self.repository.supports_outbox_claim_groups()
+            && self.repository.supports_outbox_succeed_groups()
+            && self.repository.supports_outbox_succeed_and_claim()
+    }
+
+    /// Scans the page after `after` and commits `successes` with its
+    /// leading claimable run as one frame (`ADR-0418` Amendment 2 decision
+    /// 2), keeping the scanned page and the claim results for the next call.
+    /// Without a claimable run the successes commit alone. The claimed
+    /// members are delivered only by the next call, after this frame
+    /// returned (decision 3).
+    fn claim_ahead_with_successes(
+        &mut self,
+        after: EventId,
+        successes: &mut Vec<OutboxSucceedV1>,
+        report: &mut OutboxDispatchReport,
+    ) -> Result<(), OutboxWorkerError> {
+        let mut page = match self.scan(Some(after)) {
+            Ok(page) => page,
+            Err(error) => {
+                self.flush_successes(successes, report)?;
+                return Err(error);
+            }
+        };
+        let run = match self.claimable_run(&page.items) {
+            Ok(run) => run,
+            Err(error) => {
+                self.flush_successes(successes, report)?;
+                return Err(error);
+            }
+        };
+        if run == 0 {
+            self.flush_successes(successes, report)?;
+            self.lookahead = Some(page);
+            return Ok(());
+        }
+        let claims = match self.claim_group(&page.items[..run]) {
+            Ok(claims) => claims,
+            Err(error) => {
+                self.flush_successes(successes, report)?;
+                return Err(error);
+            }
+        };
+        let group = OutboxSucceedGroupV1::new(std::mem::take(successes))?;
+        let (succeeded, claimed) = match self.repository.succeed_and_claim_outbox(&group, &claims) {
+            Ok(results) => results,
+            Err(error) => return self.storage_failure(error),
+        };
+        let completion = match claimed {
+            OutboxClaimGroupResultV1::Complete(completion) => Some(completion),
+            OutboxClaimGroupResultV1::AuthoritativeIntentMissing => None,
+        };
+        // Bind the claim results to this request before keeping any.
+        if let Some(completion) = &completion
+            && OutboxClaimGroupCompletionV1::new(&claims, completion.results().to_vec()).is_err()
+        {
+            return self.storage_failure(riffdb_storage_api::StorageError::new(
+                riffdb_storage_api::StorageErrorKind::InvariantViolation,
+                None,
+            ));
+        }
+        self.record_successes(&group, succeeded, report)?;
+        let Some(completion) = completion else {
+            return Err(OutboxWorkerError::AuthoritativeIntentMissing);
+        };
+        page.claimed = Some((run, completion.results().to_vec()));
+        self.lookahead = Some(page);
+        Ok(())
     }
 
     fn dispatch_item(
@@ -289,7 +422,7 @@ where
         self.deliver_claimed(item, delivering, report, successes)
     }
 
-    /// The leading items of `items`, at most sixteen, that can be claimed
+    /// The leading items of `items`, at most sixty-four, that can be claimed
     /// together: each eligible and within its attempt limit, and the run
     /// admitted by the destination together (ADR-0284 decision 2). Zero when
     /// the repository has no atomic claim groups or the first item cannot
@@ -326,21 +459,7 @@ where
         report: &mut OutboxDispatchReport,
         successes: &mut Vec<OutboxSucceedV1>,
     ) -> Result<(), OutboxWorkerError> {
-        let started_at = self.clock.now()?;
-        let lease_deadline = self.policy.lease_deadline(started_at)?;
-        let claims = run
-            .iter()
-            .map(|item| {
-                OutboxClaimV1::new(
-                    item.event_id(),
-                    item.status().clone(),
-                    self.policy.destination_id().clone(),
-                    started_at,
-                    lease_deadline,
-                )
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let group = OutboxClaimGroupV1::new(claims)?;
+        let group = self.claim_group(run)?;
         let completion = match self.repository.claim_outbox_group(&group) {
             Ok(OutboxClaimGroupResultV1::Complete(completion)) => completion,
             Ok(OutboxClaimGroupResultV1::AuthoritativeIntentMissing) => {
@@ -355,7 +474,42 @@ where
                 None,
             ));
         }
-        for (item, result) in run.iter().zip(completion.results()) {
+        self.deliver_run(run, completion.results(), report, successes)
+    }
+
+    /// The claim group for `run`, started now.
+    fn claim_group(
+        &mut self,
+        run: &[PendingOutboxItemV1],
+    ) -> Result<OutboxClaimGroupV1, OutboxWorkerError> {
+        let started_at = self.clock.now()?;
+        let lease_deadline = self.policy.lease_deadline(started_at)?;
+        let claims = run
+            .iter()
+            .map(|item| {
+                OutboxClaimV1::new(
+                    item.event_id(),
+                    item.status().clone(),
+                    self.policy.destination_id().clone(),
+                    started_at,
+                    lease_deadline,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(OutboxClaimGroupV1::new(claims)?)
+    }
+
+    /// Delivers each applied member of a claimed `run` in event order. A
+    /// member whose state changed is skipped as an individual claim's would
+    /// be.
+    fn deliver_run(
+        &mut self,
+        run: &[PendingOutboxItemV1],
+        results: &[OutboxTransitionResultV1],
+        report: &mut OutboxDispatchReport,
+        successes: &mut Vec<OutboxSucceedV1>,
+    ) -> Result<(), OutboxWorkerError> {
+        for (item, result) in run.iter().zip(results) {
             match result {
                 OutboxTransitionResultV1::Applied(delivering) => {
                     self.deliver_claimed(item, delivering.clone(), report, successes)?;
@@ -481,10 +635,12 @@ where
         let event_id = delivering.event_id();
         let transition = OutboxSucceedV1::new(delivering, self.clock.now()?)?;
         if self.repository.supports_outbox_succeed_groups() {
-            successes.push(transition);
+            // A full group flushes only when another success follows it, so
+            // a page's last group can still share the next claim's frame.
             if successes.len() == MAX_OUTBOX_SUCCESS_GROUP_ENTRIES {
                 self.flush_successes(successes, report)?;
             }
+            successes.push(transition);
             return Ok(());
         }
         match self.repository.succeed_outbox(&transition) {
@@ -515,16 +671,30 @@ where
             return Ok(());
         }
         let group = OutboxSucceedGroupV1::new(std::mem::take(successes))?;
-        let completion = match self.repository.succeed_outbox_group(&group) {
-            Ok(OutboxSucceedGroupResultV1::Complete(completion)) => completion,
-            Ok(OutboxSucceedGroupResultV1::AuthoritativeIntentMissing) => {
+        let result = match self.repository.succeed_outbox_group(&group) {
+            Ok(result) => result,
+            Err(error) => return self.storage_failure(error),
+        };
+        self.record_successes(&group, result, report)
+    }
+
+    /// Records a success group's results, failing on a changed member after
+    /// recording every applied one.
+    fn record_successes(
+        &mut self,
+        group: &OutboxSucceedGroupV1,
+        result: OutboxSucceedGroupResultV1,
+        report: &mut OutboxDispatchReport,
+    ) -> Result<(), OutboxWorkerError> {
+        let completion = match result {
+            OutboxSucceedGroupResultV1::Complete(completion) => completion,
+            OutboxSucceedGroupResultV1::AuthoritativeIntentMissing => {
                 return Err(OutboxWorkerError::AuthoritativeIntentMissing);
             }
-            Err(error) => return self.storage_failure(error),
         };
         // The result is bounded by its semantic type; also bind it to this
         // request before publishing any report or Delivered telemetry.
-        if OutboxSucceedGroupCompletionV1::new(&group, completion.results().to_vec()).is_err() {
+        if OutboxSucceedGroupCompletionV1::new(group, completion.results().to_vec()).is_err() {
             return self.storage_failure(riffdb_storage_api::StorageError::new(
                 riffdb_storage_api::StorageErrorKind::InvariantViolation,
                 None,
