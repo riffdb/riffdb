@@ -1588,7 +1588,7 @@ async fn strand_a_bootstrap_step(
             resume_manifest: Vec::new(),
             after_page: 0,
         }),
-        replication_protocol: 2,
+        replication_protocol: 3,
         ..Default::default()
     });
     let mut credential: tonic::metadata::MetadataValue<_> =

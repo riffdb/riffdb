@@ -428,7 +428,7 @@ async fn stuck_follower(
         maximum_frame_bytes: riffdb_storage_api::MAX_CHANGELOG_FRAME_BYTES as u64,
         maximum_transitions: riffdb_storage_api::MAX_STAGED_COMMANDS as u64,
         follower_hold_id: VOTER.to_vec(),
-        replication_protocol: 2,
+        replication_protocol: 3,
         ..Default::default()
     });
     let mut credential: tonic::metadata::MetadataValue<_> =

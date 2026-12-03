@@ -70,6 +70,7 @@ fn open_request(
     use riffdb_proto::v1 as wire;
     let mut open = tonic::Request::new(wire::StreamChangelogRequest {
         request_id: request_id(seed),
+        replication_protocol: 3,
         database_id: lineage.database_id().as_bytes().to_vec(),
         history_incarnation: lineage.history_incarnation(),
         leadership_epoch: lineage.leadership_epoch().get(),

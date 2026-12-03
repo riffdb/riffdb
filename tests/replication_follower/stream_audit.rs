@@ -27,6 +27,7 @@ fn request(
     let after = history.tail();
     let mut request = tonic::Request::new(v1::StreamChangelogRequest {
         request_id: request_id(seed),
+        replication_protocol: 3,
         database_id: lineage.database_id().as_bytes().to_vec(),
         history_incarnation: lineage.history_incarnation(),
         leadership_epoch: lineage.leadership_epoch().get(),

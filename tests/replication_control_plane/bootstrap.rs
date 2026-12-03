@@ -158,7 +158,6 @@ fn hold_rows(voters: &Voters, id: u64, member: u64) -> (bool, bool) {
 /// at its latest epoch and every released commit.
 // req: CPC-029
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "pending the ADR-0410 amendment under which a bootstrap stream carries the sender's current epoch and lineage: until then the receiver refuses the source's resumed pre-step artifact as StaleEpoch after step 1"]
 async fn a_bootstrap_from_an_anchor_registration_completes_after_a_kill_at_each_step() {
     let deadline = Instant::now() + 16 * GROUP_TIMEOUT;
     let mut voters = Voters::prepare(63).await;
@@ -280,6 +279,7 @@ async fn a_bootstrap_from_an_anchor_registration_completes_after_a_kill_at_each_
     assert!(!custody(&voters), "attached: the bootstrap hold is removed");
     std::fs::remove_file(&step).unwrap();
     voters.start(designee, &environment);
+    expect_line(voters.node(designee), "riffdbd-ready-v1\t", deadline);
 
     // Attached and counted: the held write is released as the original
     // commit, and a new one is released.
@@ -316,6 +316,137 @@ async fn a_bootstrap_from_an_anchor_registration_completes_after_a_kill_at_each_
             .map(|head| head.get())
             >= fresh.commit_sequence,
         "the member holds every released commit"
+    );
+}
+
+/// ADR-0410 Amendment 6 decision 10, the crash-matrix step: the source is
+/// killed after the begin commits, restarts and is designated `Continue` at
+/// E+1, and the joiner's vote moves to E+1. The joiner resumes the artifact
+/// cut at E, the same manifest, under one bootstrap hold; the stream states
+/// E+1. The joiner completes, attaches at the fence or a later point, and
+/// reads every quorum-acknowledged commit. Before Amendment 6 the receiver
+/// refused the resumed artifact as terminal `STALE_EPOCH`.
+// req: CPC-029, CPC-011
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bootstrap_resumed_across_an_epoch_step_completes() {
+    let deadline = Instant::now() + 10 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare(71).await;
+    let crossing = voters.fixture.root().join("crossing.hold");
+    std::fs::write(&crossing, b"").unwrap();
+    let crossing_path = crossing.to_str().unwrap().to_owned();
+    let step = voters.fixture.root().join("bootstrap.hold");
+    let step_path = step.to_str().unwrap().to_owned();
+    let environment = [
+        ("RIFFDB_TEST_CROSSING_HOLD", crossing_path.as_str()),
+        ("RIFFDB_TEST_BOOTSTRAP_HOLD", step_path.as_str()),
+    ];
+    voters.form(&environment, deadline).await;
+    let acknowledged = released_on(&voters, 1, 0x75, deadline).await;
+    voters.kill(1);
+    let (designee, _) = await_designee(&voters, None, deadline);
+    let other = 5 - designee;
+    expect_line(
+        voters.node(other),
+        &format!("{OBSERVED}\tcrossing-held"),
+        deadline,
+    );
+    // The joiner's store is lost; its control store survives.
+    voters.kill(other);
+    let database = voters.fixture.database(name(other));
+    let control = riffdb_storage_redb::control_store_path(&database);
+    for entry in std::fs::read_dir(database.parent().unwrap()).unwrap() {
+        let path = entry.unwrap().path();
+        if path == control {
+            continue;
+        }
+        if path.is_dir() {
+            std::fs::remove_dir_all(&path).unwrap();
+        } else {
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+    std::fs::remove_file(&crossing).unwrap();
+    voters.start(1, &environment);
+    let first = format!(
+        "1:{}:{}",
+        hex(voters.lineage.database_id().as_bytes()),
+        voters.lineage.history_incarnation()
+    );
+    let member = [
+        ("RIFFDB_TEST_CONTROL_FIRST_BOOTSTRAP", first.as_str()),
+        ("RIFFDB_TEST_BOOTSTRAP_HOLD", step_path.as_str()),
+    ];
+    let epoch = |voters: &Voters| {
+        use riffdb_storage_api::ReplicationPrimaryAdmissionReadPort as _;
+        open_primary(&voters.fixture.database(name(designee)))
+            .read_replication_primary_admission()
+            .unwrap()
+            .lineage()
+            .leadership_epoch()
+            .get()
+    };
+
+    // The begin commits and the joiner holds a durable page of the artifact
+    // cut at E; then the source is killed, and the joiner with it, so the
+    // joiner's next open resumes that artifact.
+    std::fs::write(&step, "transfer").unwrap();
+    voters.start(other, &member);
+    expect_line(
+        voters.node(other),
+        &format!("{OBSERVED}\tbootstrap-held\ttransfer"),
+        deadline,
+    );
+    voters.kill(designee);
+    voters.kill(other);
+    let (registered, held) = hold_rows(&voters, designee, other);
+    assert!(
+        registered && held,
+        "one registration and the bootstrap hold"
+    );
+    let cut = epoch(&voters);
+    std::fs::remove_file(&step).unwrap();
+    voters.start(designee, &environment);
+    expect_line(voters.node(designee), "riffdbd-ready-v1\t", deadline);
+    voters.start(other, &member);
+
+    // The resumed stream states the stepped epoch; the artifact keeps E.
+    let stated = expect_line(
+        voters.node(other),
+        &format!("{OBSERVED}\tbootstrap-stated\t"),
+        deadline,
+    );
+    let fields: Vec<u64> = stated
+        .split('\t')
+        .skip(2)
+        .map(|field| field.parse().unwrap())
+        .collect();
+    assert!(fields[0] > cut, "the stream states E+1: {stated}");
+    assert_eq!(
+        fields[1], cut,
+        "the resumed artifact was cut at E: {stated}"
+    );
+    assert_eq!(fields[2], 1, "a resume of the recovered transfer: {stated}");
+    expect_line(voters.node(other), "riffdbd-ready-v1\t", deadline);
+    // With the deposed primary stopped, only the joiner can acknowledge.
+    voters.stop(1);
+    let fresh = released_on(&voters, designee, 0x76, deadline).await;
+    assert!(fresh.commit_sequence > acknowledged.commit_sequence);
+    voters.stop(other);
+    voters.stop(designee);
+    let (registered, held) = hold_rows(&voters, designee, other);
+    assert!(registered && !held, "attached: one registration, no hold");
+    let history = super::oracle::follower(&database)
+        .durable_history()
+        .unwrap();
+    assert!(history.lineage().leadership_epoch().get() > cut);
+    assert!(
+        history
+            .tail()
+            .frontier()
+            .application()
+            .map(|head| head.get())
+            >= fresh.commit_sequence,
+        "the joiner holds every quorum-acknowledged commit"
     );
 }
 
@@ -820,4 +951,37 @@ async fn a_member_answered_foreign_lineage_neither_crosses_nor_rebuilds() {
     );
     assert_eq!(before.1, after.1, "no rebuild intent was written");
     assert_eq!(bootstrap_holds(&voters, 2), 0, "no bootstrap hold");
+}
+
+/// The raw rows of a member's registration and bootstrap hold, by its hold
+/// id, in node `id`'s closed store.
+pub(super) fn hold_row_bytes(
+    voters: &Voters,
+    id: u64,
+    member_hold: [u8; 16],
+) -> [Option<Vec<u8>>; 2] {
+    use redb::ReadableDatabase as _;
+    use riffdb_storage_api::{
+        ReplicationSourceHoldIdV1, ReplicationSourceHoldKindV1, ReplicationSourceHoldV1,
+    };
+    drop(open_primary(&voters.fixture.database(name(id))));
+    let database = redb::ReadOnlyDatabase::open(voters.fixture.database(name(id))).unwrap();
+    let read = database.begin_read().unwrap();
+    let table = read
+        .open_table(redb::TableDefinition::<&[u8], &[u8]>::new(
+            riffdb_storage_api::AuthoritativeNamespaceV1::ReplicationSourceHolds.table(),
+        ))
+        .unwrap();
+    let hold = ReplicationSourceHoldIdV1::new(member_hold).unwrap();
+    [
+        ReplicationSourceHoldKindV1::FollowerAcknowledgement,
+        ReplicationSourceHoldKindV1::Bootstrap,
+    ]
+    .map(|kind| {
+        let key = ReplicationSourceHoldV1::storage_key_for(hold, kind);
+        table
+            .get(key.as_slice())
+            .unwrap()
+            .map(|row| row.value().to_vec())
+    })
 }

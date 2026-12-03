@@ -10,9 +10,29 @@ use super::member_streams::{Opened, bootstrap, open};
 use super::*;
 use riffdb_service::ReplicationFailure;
 
+/// Node `id`'s whole directory lost: its data directory and its backup root,
+/// which holds the join marker (ADR-0414 decision 4(d)). A node restored
+/// without its marker is an empty joiner, not a store lost under a marker.
+pub(super) fn lose_node(voters: &Voters, id: u64) {
+    let database = voters.fixture.database(name(id));
+    for directory in [
+        database.parent().unwrap().to_path_buf(),
+        voters.fixture.root().join(format!("{}-backups", name(id))),
+    ] {
+        for entry in std::fs::read_dir(&directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                std::fs::remove_dir_all(&path).unwrap();
+            } else {
+                std::fs::remove_file(&path).unwrap();
+            }
+        }
+    }
+}
+
 /// Node `id`'s data directory emptied, keeping its control store, which
 /// holds its applied designation.
-fn empty_store(voters: &Voters, id: u64) {
+pub(super) fn empty_store(voters: &Voters, id: u64) {
     let database = voters.fixture.database(name(id));
     let control = riffdb_storage_redb::control_store_path(&database);
     for entry in std::fs::read_dir(database.parent().unwrap()).unwrap() {
@@ -197,7 +217,7 @@ async fn a_restarted_member_answers_unavailable_until_a_leader_reaches_it() {
             "node 3 never answered NOT_DESIGNEE"
         );
         match ask().await {
-            Some(Opened::Refused(ReplicationFailure::NotDesignee)) => break,
+            Some(Opened::Refused(ReplicationFailure::NotDesignee(_))) => break,
             None
             | Some(Opened::Refused(
                 ReplicationFailure::Unavailable

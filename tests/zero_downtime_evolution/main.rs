@@ -976,6 +976,7 @@ async fn test_stream_changelog_refuses_a_non_v3_catalog() -> TestResult<()> {
             let hold_bytes = riffdb_types::parse_hex16(hold_hex).map_err(|_| "hold hex")?;
             let mut req = tonic::Request::new(v1::StreamChangelogRequest {
                 request_id: uuid_v7(req_byte),
+                replication_protocol: 3,
                 database_id: db_bytes.to_vec(),
                 history_incarnation: inc,
                 leadership_epoch: 1,

@@ -68,7 +68,7 @@ impl Voters {
         self.ports[usize::try_from(id - 1).unwrap()].port()
     }
 
-    fn record(&self, id: u64) -> String {
+    pub(super) fn record(&self, id: u64) -> String {
         format!(
             "{id}@https://127.0.0.1:{}#{}",
             self.cluster(id),
@@ -259,6 +259,10 @@ impl Voters {
             }
             seed
         } else {
+            // A test may hand a joiner a join file of its own.
+            let own = environment
+                .iter()
+                .any(|(key, _)| *key == "RIFFDB_TEST_CONTROL_INITIAL");
             spec(
                 &self.fixture,
                 &self.certificates,
@@ -268,7 +272,7 @@ impl Voters {
                 self.cluster(id),
                 Some("follower"),
                 None,
-                Some(&added),
+                (!own).then_some(added.as_str()),
             )
             .env("RIFFDB_TEST_CONTROL_HOLD", hex(&hold(id)))
             .unwrap()

@@ -38,6 +38,51 @@ struct Control {
     resume: Option<ResumeCheck>,
     attached_frame: Option<oneshot::Sender<()>>,
     relayed_receipts: Vec<usize>,
+    rewrite: Option<Rewrite>,
+}
+
+/// A test's rewrite of the real source's responses (ADR-0410 Amendment 6
+/// decisions 1 and 2, REP-010): the relay changes what the follower reads,
+/// never what the source wrote.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Rewrite {
+    /// The manifest's stated epoch, one below the manifest's own.
+    SenderEpochBelowManifest,
+    /// The manifest's stated incarnation, one above the source's.
+    SenderIncarnation,
+    /// No stated lineage on the manifest.
+    SenderAbsent,
+    /// Every response states this protocol revision.
+    Revision(u32),
+}
+
+impl Rewrite {
+    fn apply(self, item: &mut v1::StreamChangelogResponse) {
+        let manifest = match &item.item {
+            Some(v1::stream_changelog_response::Item::BootstrapManifest(bytes)) => {
+                Some(riffdb_storage_api::ReplicationBootstrapManifestV1::decode(bytes).unwrap())
+            }
+            _ => None,
+        };
+        match (self, manifest) {
+            (Self::Revision(revision), _) => item.replication_protocol = revision,
+            (Self::SenderAbsent, Some(_)) => item.sender_lineage = None,
+            (Self::SenderEpochBelowManifest, Some(manifest)) => {
+                let sender = item.sender_lineage.as_mut().unwrap();
+                sender.leadership_epoch = manifest
+                    .fence()
+                    .history()
+                    .lineage()
+                    .leadership_epoch()
+                    .get()
+                    - 1;
+            }
+            (Self::SenderIncarnation, Some(_)) => {
+                item.sender_lineage.as_mut().unwrap().history_incarnation += 1;
+            }
+            _ => {}
+        }
+    }
 }
 #[derive(Clone)]
 struct Relay {
@@ -165,6 +210,10 @@ impl ReplicationService for Relay {
                     && let Some(observed) = control.lock().unwrap().attached_frame.take()
                 {
                     let _ = observed.send(());
+                }
+                let mut item = item;
+                if let Some(rewrite) = control.lock().unwrap().rewrite {
+                    rewrite.apply(&mut item);
                 }
                 if let Some(v1::stream_changelog_response::Item::Frame(bytes)) = &item.item {
                     let receipts = ChangelogFrameV3::decode(bytes).unwrap().receipts().len();
@@ -296,6 +345,10 @@ impl Proxy {
     pub(super) fn endpoint(&self) -> &str {
         &self.endpoint
     }
+    /// Rewrites every later response the follower reads, or stops doing so.
+    pub(super) fn rewrite(&self, rewrite: Option<Rewrite>) {
+        self.control.lock().unwrap().rewrite = rewrite;
+    }
     pub(super) fn hold_after_commit(
         &self,
         after_commit: u64,
@@ -419,6 +472,7 @@ pub(super) async fn assert_foreign_tail_refused(
     }
     let mut request = Request::new(v1::StreamChangelogRequest {
         request_id: super::support::request_id(99),
+        replication_protocol: 3,
         database_id: lineage.database_id().as_bytes().to_vec(),
         history_incarnation: lineage.history_incarnation() + 1,
         leadership_epoch: lineage.leadership_epoch().get(),

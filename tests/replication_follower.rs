@@ -73,6 +73,8 @@ mod request_id_reuse;
 mod retire_gate;
 // Source refusal stall reporting, under the test-fixtures stall period.
 #[cfg(feature = "test-fixtures")]
+#[path = "replication_follower/sender_statement.rs"]
+mod sender_statement;
 #[path = "replication_follower/source_refusal_stall.rs"]
 mod source_refusal_stall;
 // Bootstrap custody evidence, spawned with the stall module's logged daemons.

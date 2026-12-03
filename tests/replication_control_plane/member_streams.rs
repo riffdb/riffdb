@@ -44,6 +44,7 @@ pub(super) fn bootstrap(
         maximum_frame_bytes: riffdb_storage_api::MAX_CHANGELOG_FRAME_BYTES as u64,
         maximum_transitions: riffdb_storage_api::MAX_STAGED_COMMANDS as u64,
         cutover_reports: Default::default(),
+        replication_protocol: riffdb_service::REPLICATION_PROTOCOL_REVISION,
     }
 }
 
@@ -79,7 +80,7 @@ pub(super) async fn open(
         Err(failure) => return Opened::Refused(failure),
     };
     match stream.next_item().await {
-        Ok(Some(ReplicationItem::BootstrapManifest(_))) => Opened::Manifest,
+        Ok(Some(ReplicationItem::BootstrapManifest { .. })) => Opened::Manifest,
         Ok(_) => Opened::Other,
         Err(failure) => Opened::Refused(failure),
     }

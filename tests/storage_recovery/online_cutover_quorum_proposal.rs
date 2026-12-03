@@ -151,7 +151,7 @@ impl ScriptedFollower {
                     maximum_frame_bytes: riffdb_storage_api::MAX_CHANGELOG_FRAME_BYTES as u64,
                     maximum_transitions: riffdb_storage_api::MAX_STAGED_COMMANDS as u64,
                     follower_hold_id: FOLLOWER.to_vec(),
-                    replication_protocol: 2,
+                    replication_protocol: 3,
                     ..Default::default()
                 };
                 message.stage_ready_operation_id = reports
@@ -196,7 +196,7 @@ impl ScriptedFollower {
                 {
                     let mut stream = response.into_inner();
                     while let Ok(Some(response)) = stream.message().await {
-                        assert_eq!(response.replication_protocol, 2, "protocol revision 2");
+                        assert_eq!(response.replication_protocol, 3, "protocol revision 3");
                         if let Some(v1::stream_changelog_response::Item::CutoverHeld(attempt)) =
                             &response.item
                         {
