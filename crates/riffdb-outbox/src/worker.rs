@@ -366,13 +366,23 @@ where
                 None,
             ));
         }
-        self.record_successes(&group, succeeded, report)?;
+        let recorded = self.record_successes(&group, succeeded, report);
         let Some(completion) = completion else {
+            recorded?;
             return Err(OutboxWorkerError::AuthoritativeIntentMissing);
         };
-        page.claimed = Some((run, completion.results().to_vec()));
-        self.lookahead = Some(page);
-        Ok(())
+        // A success that observed a changed state ends this call with
+        // `StateChanged`, but the claims committed in the same frame are
+        // kept, so the next call delivers them rather than leaving them
+        // Delivering until their leases expire.
+        if matches!(
+            recorded,
+            Ok(()) | Err(OutboxWorkerError::StateChanged { .. })
+        ) {
+            page.claimed = Some((run, completion.results().to_vec()));
+            self.lookahead = Some(page);
+        }
+        recorded
     }
 
     fn dispatch_item(

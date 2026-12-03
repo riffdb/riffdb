@@ -44,6 +44,8 @@ struct FakeState {
     /// (`ADR-0418` Amendment 2), and the group sizes each such write took.
     atomic_success_and_claim: bool,
     success_and_claim_sizes: Vec<(usize, usize)>,
+    /// A status another writer sets just before the next combined write.
+    change_before_next_success_and_claim: Option<StoredOutboxStatusV1>,
     individual_claims: usize,
     renewals: usize,
     renewal_state_change: bool,
@@ -264,6 +266,9 @@ impl OutboxRepository for FakeRepository {
             assert!(state.atomic_success_and_claim);
             state.success_and_claim_sizes.push(sizes);
             state.atomic_success_and_claim = false;
+            if let Some(status) = state.change_before_next_success_and_claim.take() {
+                state.statuses.insert(status.event_id(), status);
+            }
         }
         let succeeded = self.succeed_outbox_group(successes)?;
         let claimed = self.claim_outbox_group(claims)?;
@@ -580,6 +585,56 @@ fn a_full_page_success_group_shares_the_next_page_claim_frame() {
     drop(state);
     assert_delivered_through(&repository, 0..130);
     assert_eq!(connector.observations().len(), 130);
+}
+
+/// A success the combined write finds changed ends the dispatch with
+/// `StateChanged`, but the claims the same write applied are kept: the next
+/// dispatch delivers them, rather than leaving them Delivering until their
+/// leases expire.
+// req: EFF-002, CON-002
+#[test]
+fn claims_applied_beside_a_changed_success_are_delivered_by_the_next_dispatch() {
+    let repository = FakeRepository::with_events(8);
+    let destination =
+        riffdb_storage_api::OutboxDestinationIdV1::new("test/deterministic").expect("destination");
+    {
+        let mut state = repository.lock().unwrap();
+        state.atomic_success_and_claim = true;
+        // Another writer acknowledges event 1 while page one is in flight.
+        state.change_before_next_success_and_claim = Some(StoredOutboxStatusV1::delivered(
+            event_id(1),
+            NonZeroU32::new(7).expect("attempt"),
+            destination,
+            timestamp(9),
+        ));
+    }
+    let connector = SharedConnector::new(vec![], ConnectorDisposition::Accepted);
+    let mut dispatcher = grouped_dispatcher(
+        &repository,
+        connector.clone(),
+        SharedClock::new(10),
+        policy_with_limit(3, 4),
+    );
+    assert!(matches!(
+        dispatcher.dispatch_once(),
+        Err(OutboxWorkerError::StateChanged { .. })
+    ));
+    assert_eq!(repository.lock().unwrap().success_and_claim_sizes, [(4, 4)]);
+    for ordinal in 4..8 {
+        assert!(matches!(
+            repository.status(event_id(ordinal)).unwrap().state(),
+            OutboxDeliveryStateV1::Delivering { .. }
+        ));
+    }
+    let next = dispatcher.dispatch_once().unwrap();
+    assert_eq!(
+        next.delivered(),
+        4,
+        "the claimed page was stranded until lease expiry"
+    );
+    assert_delivered_through(&repository, 4..8);
+    let delivered = connector.observations();
+    assert_eq!(delivered.len(), 8, "no event is delivered twice");
 }
 
 fn assert_delivered_through(repository: &FakeRepository, ordinals: std::ops::Range<u32>) {
