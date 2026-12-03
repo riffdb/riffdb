@@ -503,15 +503,27 @@ form and builds it from the parts decision 6 already has.
    records every report and the RPO to the most advanced reporter, zero as a
    lower bound (ADR-0405 decision 2), and the service audit records the
    operator's request. No durable format changes.
-6. **Crashes.** Before the append nothing is written. After it, ADR-0405
+6. **The audit.** The leader serving a promotion hosts no primary store:
+   its service is a follower, which appends no service audit (ADR-0387
+   Amendment 1 item 1), as `PromoteFollower`'s follower side does not. So
+   on a follower `ChangeCluster` admits this arm alone. It is authenticated
+   and authorized exactly as the other arms (capability administration,
+   never an application role), with no service audit, and every other arm
+   still answers `FollowerMode`. The operator's principal (actor, kind and
+   capability id) is carried to the promotion, whose ADR-0405 decision 5
+   attempt receipt records it in place of `riffdb-control-plane`, with the
+   request's own ingress (`Grpc`). The promoted store keeps that receipt, so the
+   promotion is an audited administrative operation naming its operator
+   (`REP-005`). A refusal writes nothing and is answered to the caller only.
+7. **Crashes.** Before the append nothing is written. After it, ADR-0405
    decision 6 applies; a retry under the same `request_id` replays its
    outcome, and one under a new id finds the term's designation (item 2).
-7. **Design tests.** Interface safety: the arm names a voter and one flag,
+8. **Design tests.** Interface safety: the arm names a voter and one flag,
    never an epoch, term, vote or designation. It cannot discard a
    quorum-acknowledged commit: the target ranks highest. Accepted loss exists
    only when a local epoch can be discarded, and is named and recorded. No
    application, MCP or SDK surface changes. Scale: one report round.
-8. **Proofs**, real-daemon tests in `tests/replication_control_plane/`, RED
+9. **Proofs**, real-daemon tests in `tests/replication_control_plane/`, RED
    first, tagged `CPC-013` and `REP-005`:
    `cluster_promote_designates_the_frontier_and_records_accepted_loss` (each
    refusal of item 2 and 3 writes nothing; with `--accept-loss` the target is
