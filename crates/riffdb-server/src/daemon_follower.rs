@@ -997,6 +997,17 @@ async fn settle_deposed_primary(
     let Some(primary) = local_primary_history(maintenance_storage).await? else {
         return Ok(None);
     };
+    // A primary store has nothing of a conversion to retire: a marker left
+    // by one killed before its commit is stale, and is removed before this
+    // start decides anything, so no later start retires a follower's own
+    // journal under it (ADR-0410 Amendment 9 decision 3).
+    let marked = (path.to_path_buf(), source.database.clone());
+    tokio::task::spawn_blocking(move || {
+        crate::replication_role_state::remove_conversion_marker(&marked.0, &marked.1)
+    })
+    .await
+    .map_err(|_| ReplicationFailure::Unavailable)?
+    .map_err(|_| ReplicationFailure::Unavailable)?;
     match deposed_primary_start(maintenance_storage, path, source, primary, rounds).await? {
         Some(start) => Ok(Some(DeposedSettled { primary, start })),
         None => Err(ReplicationFailure::Unavailable),
@@ -1093,7 +1104,9 @@ async fn deposed_primary_start(
             DeposedProbe::Cross(anchor) => {
                 #[cfg(feature = "test-fixtures")]
                 crate::control_plane_host::fixture::observe("deposed-answer\tanchor");
-                return convert(maintenance_storage, anchor, None).await.map(Some);
+                return convert(maintenance_storage, path, &source.database, anchor, None)
+                    .await
+                    .map(Some);
             }
             DeposedProbe::Behind => {
                 #[cfg(feature = "test-fixtures")]
@@ -1292,7 +1305,14 @@ async fn discard_in_place(
     #[cfg(feature = "test-fixtures")]
     crate::control_plane_host::fixture::observe("suffix-anchor");
     suffix_edge("anchor");
-    let converted = convert(maintenance_storage, anchor, Some(primary.tail())).await?;
+    let converted = convert(
+        maintenance_storage,
+        path,
+        &source.database,
+        anchor,
+        Some(primary.tail()),
+    )
+    .await?;
     remove_suffix_intent(path, &source.database).await?;
     Ok(Some(converted))
 }
@@ -1321,10 +1341,31 @@ pub(super) async fn remove_suffix_intent(
 /// store unchanged.
 async fn convert(
     maintenance_storage: &crate::maintenance_adapter::SharedMaintenanceStorage,
+    path: &std::path::Path,
+    alias: &riffdb_types::DatabaseAlias,
     anchor: Vec<u8>,
     range_end: Option<riffdb_storage_api::ChangelogHistoryPointV3>,
 ) -> Result<DeposedStart, ReplicationFailure> {
+    // The marker outlives a kill between the conversion's commit and its
+    // retirement of the primary's sidecars, so the next start retires them
+    // before any follower open (ADR-0410 Amendment 9 decision 3).
+    let marked = (path.to_path_buf(), alias.clone());
+    tokio::task::spawn_blocking(move || {
+        crate::replication_role_state::persist_conversion_marker(&marked.0, &marked.1)
+    })
+    .await
+    .map_err(|_| ReplicationFailure::Unavailable)?
+    .map_err(|_| ReplicationFailure::Unavailable)?;
     let converted = convert_deposed_primary(maintenance_storage, anchor, range_end).await;
+    if converted.is_some() {
+        let marked = (path.to_path_buf(), alias.clone());
+        tokio::task::spawn_blocking(move || {
+            crate::replication_role_state::remove_conversion_marker(&marked.0, &marked.1)
+        })
+        .await
+        .map_err(|_| ReplicationFailure::Unavailable)?
+        .map_err(|_| ReplicationFailure::Unavailable)?;
+    }
     #[cfg(feature = "test-fixtures")]
     crate::control_plane_host::fixture::observe(if converted.is_some() {
         "deposed-crossed"

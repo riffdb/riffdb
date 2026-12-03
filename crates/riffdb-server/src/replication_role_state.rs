@@ -378,6 +378,62 @@ pub(crate) fn load_verified_suffix_intent(
 }
 
 /// Removes the suffix intent if present and fsyncs its directory.
+/// The file marking a deposed primary's store conversion whose post-commit
+/// retirement of the primary's journal sidecars, sealed extents and receipts
+/// may not have run (ADR-0410 Amendment 9 decision 3). Its presence is the
+/// evidence; it carries no content. Written and synced before the conversion
+/// commits, it is removed only after that retirement, so a start that finds
+/// it beside an attached follower retires them before any follower open.
+const CONVERSION_MARKER_FILE_NAME: &str = "replication-conversion-pending-v1";
+
+/// The conversion marker's path for `database_path` and `alias`.
+pub(crate) fn conversion_marker_path(database_path: &Path, alias: &DatabaseAlias) -> PathBuf {
+    let dir = data_directory_of(database_path);
+    if alias.as_str() == "default" {
+        dir.join(CONVERSION_MARKER_FILE_NAME)
+    } else {
+        dir.join(format!("{}-{CONVERSION_MARKER_FILE_NAME}", alias.as_str()))
+    }
+}
+
+/// Durably writes the conversion marker: the file and its directory synced.
+pub(crate) fn persist_conversion_marker(
+    database_path: &Path,
+    alias: &DatabaseAlias,
+) -> Result<(), std::io::Error> {
+    let path = conversion_marker_path(database_path, alias);
+    {
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(&path)?.sync_all()?;
+    }
+    OpenOptions::new()
+        .read(true)
+        .open(data_directory_of(database_path))?
+        .sync_all()
+}
+
+/// Durably removes the conversion marker, if present.
+pub(crate) fn remove_conversion_marker(
+    database_path: &Path,
+    alias: &DatabaseAlias,
+) -> Result<(), std::io::Error> {
+    match fs::remove_file(conversion_marker_path(database_path, alias)) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    }
+    OpenOptions::new()
+        .read(true)
+        .open(data_directory_of(database_path))?
+        .sync_all()
+}
+
 pub(crate) fn remove_suffix_intent(
     database_path: &Path,
     alias: &DatabaseAlias,

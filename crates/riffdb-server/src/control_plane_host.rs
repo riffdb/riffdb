@@ -1277,10 +1277,27 @@ pub(crate) fn bind_member_source(
                             )
                         })
                     });
-                    if converted {
+                    // A conversion killed before that retirement left its
+                    // marker (Amendment 9 decision 3), whatever receipts the
+                    // primary held.
+                    let marker = crate::replication_role_state::conversion_marker_path(
+                        &store_path,
+                        database.alias(),
+                    );
+                    if converted || marker.exists() {
                         owner
                             .finalize_demoted_follower_post_commit_cleanup()
                             .map_err(MemberSourceError::Store)?;
+                        crate::replication_role_state::remove_conversion_marker(
+                            &store_path,
+                            database.alias(),
+                        )
+                        .map_err(|_| {
+                            MemberSourceError::Store(riffdb_storage_api::StorageError::new(
+                                riffdb_storage_api::StorageErrorKind::Unavailable,
+                                None,
+                            ))
+                        })?;
                     }
                     local_lineage = Some(history.lineage());
                 }
