@@ -62,8 +62,11 @@ impl Barrier {
         let Some(_lease) = shared.mutation_gate.acquire_source()? else {
             return Ok(AdmissionAttempt::Yielded(AdmissionYield::BusyWriter));
         };
-        if shared.write_fenced.load(Ordering::Acquire) || shared.is_follower_mode() {
+        if shared.is_follower_mode() {
             return Err(storage_error(StorageErrorKind::Unavailable));
+        }
+        if shared.write_fenced.load(Ordering::Acquire) {
+            return Err(shared.fenced_write_refusal());
         }
         if shared.source_continuation_epoch.load(Ordering::Acquire) == u64::MAX {
             return Ok(AdmissionAttempt::Yielded(
@@ -105,8 +108,11 @@ impl Barrier {
         } else {
             shared.cutover_sealed()
         };
-        if shared.write_fenced.load(Ordering::Acquire) || sealed {
+        if sealed {
             return Err(storage_error(StorageErrorKind::Unavailable));
+        }
+        if shared.write_fenced.load(Ordering::Acquire) {
+            return Err(shared.fenced_write_refusal());
         }
         // No drain or write may follow final CLEAN, even through a retained handle.
         {
@@ -158,8 +164,11 @@ impl Barrier {
         let Some(lease) = shared.mutation_gate.try_acquire()? else {
             return Ok(None);
         };
-        if shared.write_fenced.load(Ordering::Acquire) || shared.is_follower_mode() {
+        if shared.is_follower_mode() {
             return Err(storage_error(StorageErrorKind::Unavailable));
+        }
+        if shared.write_fenced.load(Ordering::Acquire) {
+            return Err(shared.fenced_write_refusal());
         }
         if !drained_for_validation(&shared)? {
             return Ok(None);
@@ -178,8 +187,11 @@ impl Barrier {
         let Some(lease) = shared.mutation_gate.acquire_source()? else {
             return Ok(AdmissionAttempt::Yielded(AdmissionYield::BusyWriter));
         };
-        if shared.write_fenced.load(Ordering::Acquire) || shared.is_follower_mode() {
+        if shared.is_follower_mode() {
             return Err(storage_error(StorageErrorKind::Unavailable));
+        }
+        if shared.write_fenced.load(Ordering::Acquire) {
+            return Err(shared.fenced_write_refusal());
         }
         // `ADR-0380` decision 5: a continuation that meets the cutover store
         // flag yields like a busy writer, so neither a follower
@@ -317,8 +329,11 @@ impl Barrier {
         hold: Hold,
         expected_before: &[u8],
     ) -> Result<Option<AcknowledgementPublication>, Refusal> {
-        if self.shared.write_fenced.load(Ordering::Acquire) || self.shared.is_follower_mode() {
+        if self.shared.is_follower_mode() {
             return Err(storage_error(StorageErrorKind::Unavailable).into());
+        }
+        if self.shared.write_fenced.load(Ordering::Acquire) {
+            return Err(self.shared.fenced_write_refusal().into());
         }
         if self
             .shared
@@ -681,18 +696,18 @@ impl ControlWrite {
             crate::source_continuation::SourceContinuationFootprint::unknown(),
             capability,
         ) {
-            shared.fence_writes();
+            shared.fence_writes(error.capacity_refusal());
             return Err(error);
         }
         if let Some(operation) = operation
             && let Err(error) = shared.after_test_commit(operation)
         {
-            shared.fence_writes();
+            shared.fence_writes(error.capacity_refusal());
             return Err(error);
         }
         let published = finish_publication(shared, self.barrier.observation.history);
         if published.is_err() {
-            shared.fence_writes();
+            shared.fence_writes(None);
             return Err(storage_error(StorageErrorKind::CommitStatusUnknown));
         }
         // The original drained writer lease remains held while binding this
@@ -753,7 +768,7 @@ impl Drop for ControlWrite {
         if let Some(raw) = self.raw.take() {
             let shared = &self.barrier.shared;
             if raw.abort().is_err() {
-                shared.fence_writes();
+                shared.fence_writes(None);
             }
         }
     }

@@ -1071,6 +1071,7 @@ const fn command_execution_error_tag(kind: CommitExecutionFailureKind) -> u8 {
         CommitExecutionFailureKind::CoordinatorFenced => 8,
         CommitExecutionFailureKind::AuthorizationDenied => 9,
         CommitExecutionFailureKind::SagaStepSuperseded => 10,
+        CommitExecutionFailureKind::Overloaded => 11,
     }
 }
 

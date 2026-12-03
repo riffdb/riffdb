@@ -277,7 +277,11 @@ fn checked_group_result_without_lookup(
                 .collect()
         }
         CheckedCommandGroupCommitResult::StatusUnknown(uncertain) => {
-            lifecycle.fence();
+            lifecycle.fence(
+                uncertain
+                    .first()
+                    .and_then(|uncertain| uncertain.cause().capacity_refusal()),
+            );
             uncertain
                 .into_iter()
                 .map(|uncertain| {
@@ -1125,7 +1129,7 @@ impl Error for CommandExecutionError {}
 /// Process-local lifecycle publication used before uncertain-state resolution.
 pub(super) trait CommandExecutionLifecycle {
     /// Prevents every later authoritative submission while recovery remains uncertain.
-    fn fence(&self);
+    fn fence(&self, cause: Option<riffdb_storage_api::StorageCapacityRefusal>);
 
     /// Stops authoritative readiness after a proven internal integrity failure.
     fn stop(&self);
@@ -1196,7 +1200,7 @@ where
         }
         Err(CommandAdmissionError::AdmissionStatusUnknown(uncertain)) => {
             let write = uncertain.cause().clone();
-            lifecycle.fence();
+            lifecycle.fence(write.capacity_refusal());
             let resolution = resolve_uncertain_command_admission(port, *uncertain);
             telemetry.record(CommitTelemetryEvent::UncertaintyResolved {
                 stage: CommitUncertaintyStage::Admission,
@@ -1206,7 +1210,7 @@ where
                 UncertainCommandAdmissionResolution::ProvenPending(candidate) => {
                     drop(candidate);
                     Err(CommandExecutionError::with_storage(
-                        CommandExecutionErrorKind::StorageUnavailable,
+                        proven_not_written_kind(&write),
                         write,
                     ))
                 }
@@ -1594,7 +1598,7 @@ where
         }
         Err(CommandAdmissionError::AdmissionStatusUnknown(uncertain)) => {
             let write = uncertain.cause().clone();
-            lifecycle.fence();
+            lifecycle.fence(write.capacity_refusal());
             let resolution = resolve_uncertain_command_admission(port, *uncertain);
             telemetry.record(CommitTelemetryEvent::UncertaintyResolved {
                 stage: CommitUncertaintyStage::Admission,
@@ -1604,7 +1608,7 @@ where
                 UncertainCommandAdmissionResolution::ProvenPending(candidate) => {
                     drop(candidate);
                     Err(CommandExecutionError::with_storage(
-                        CommandExecutionErrorKind::StorageUnavailable,
+                        proven_not_written_kind(&write),
                         write,
                     ))
                 }
@@ -2886,7 +2890,14 @@ where
     let mut evaluation_elapsed = Duration::ZERO;
     let batch_begin_started = crate::writer_census::stage_start();
     let opened = if use_deferred_tail {
-        port.begin_deferred_command_epoch()
+        // The group waits no longer than its earliest member may.
+        let wait = first_slot
+            .iter()
+            .chain(acquired.iter())
+            .map(|(_, member)| member.write_admission_wait())
+            .reduce(riffdb_storage_api::WriteAdmissionWait::earliest)
+            .unwrap_or_else(riffdb_storage_api::WriteAdmissionWait::unrequested);
+        port.begin_deferred_command_epoch_within(&wait)
             .and_then(DeferredCommandEpoch::begin_empty_batch)
     } else {
         port.begin_empty_batch()
@@ -4530,7 +4541,11 @@ where
                 .collect()
         }
         CheckedCommandGroupCommitResult::StatusUnknown(uncertain) => {
-            lifecycle.fence();
+            lifecycle.fence(
+                uncertain
+                    .first()
+                    .and_then(|uncertain| uncertain.cause().capacity_refusal()),
+            );
             #[derive(Clone, Copy, Eq, PartialEq)]
             enum SerialResolutionClass {
                 Committed,
@@ -4567,7 +4582,7 @@ where
                             (
                                 SerialResolutionClass::ProvenAbsent,
                                 Err(CommandExecutionError::with_storage(
-                                    CommandExecutionErrorKind::StorageUnavailable,
+                                    proven_not_written_kind(&write),
                                     write,
                                 )),
                             )
@@ -4896,7 +4911,13 @@ where
     {
         let evaluation_elapsed = evaluation_started.elapsed();
         let opened = if use_deferred_tail {
-            port.begin_deferred_command_epoch()
+            // The group waits no longer than its earliest member may.
+            let wait = evaluated
+                .iter()
+                .map(|(_, member)| member.write_admission_wait())
+                .reduce(riffdb_storage_api::WriteAdmissionWait::earliest)
+                .unwrap_or_else(riffdb_storage_api::WriteAdmissionWait::unrequested);
+            port.begin_deferred_command_epoch_within(&wait)
                 .and_then(DeferredCommandEpoch::begin_empty_batch)
         } else {
             port.begin_empty_batch()
@@ -5754,7 +5775,7 @@ where
         CheckedCommandCommitResult::ProvenAbort(error) => proven_storage_failure(error, lifecycle),
         CheckedCommandCommitResult::StatusUnknown(uncertain) => {
             let write = uncertain.cause().clone();
-            lifecycle.fence();
+            lifecycle.fence(write.capacity_refusal());
             let resolution = resolve_uncertain_command_commit(port, uncertain);
             telemetry.record(CommitTelemetryEvent::UncertaintyResolved {
                 stage: CommitUncertaintyStage::CommandCommit,
@@ -5771,7 +5792,7 @@ where
                     let retry = proven.into_retry_state();
                     drop(retry);
                     CommandDriverContinuation::Failed(CommandExecutionError::with_storage(
-                        CommandExecutionErrorKind::StorageUnavailable,
+                        proven_not_written_kind(&write),
                         write,
                     ))
                 }
@@ -5848,7 +5869,7 @@ where
         );
     }
     let empty = match port
-        .begin_deferred_command_epoch()
+        .begin_deferred_command_epoch_within(&attempt.write_admission_wait())
         .and_then(DeferredCommandEpoch::begin_empty_batch)
     {
         Ok(empty) => empty,
@@ -6471,7 +6492,7 @@ where
         }
         ExecutionFailureTerminalizeResult::StatusUnknown(uncertain) => {
             let write = uncertain.cause().clone();
-            lifecycle.fence();
+            lifecycle.fence(write.capacity_refusal());
             let resolution = resolve_uncertain_execution_failure(port, uncertain);
             telemetry.record(CommitTelemetryEvent::UncertaintyResolved {
                 stage: CommitUncertaintyStage::ExecutionFailure,
@@ -6487,7 +6508,7 @@ where
                 UncertainExecutionFailureResolution::Retry(state) => {
                     drop(state);
                     CommandDriverContinuation::Failed(CommandExecutionError::with_storage(
-                        CommandExecutionErrorKind::StorageUnavailable,
+                        proven_not_written_kind(&write),
                         write,
                     ))
                 }
@@ -6610,6 +6631,17 @@ fn saga_step_superseded() -> CommandDriverContinuation {
     CommandDriverContinuation::Failed(CommandExecutionError::without_detail(
         CommandExecutionErrorKind::SagaStepSuperseded,
     ))
+}
+
+/// The kind of an uncertain write proven not to have been written: one that
+/// failed for storage capacity keeps that typed refusal (`ADR-0420`
+/// decision 8); any other stays retryable `StorageUnavailable`.
+fn proven_not_written_kind(write: &StorageError) -> CommandExecutionErrorKind {
+    write
+        .capacity_refusal()
+        .map_or(CommandExecutionErrorKind::StorageUnavailable, |reason| {
+            CommandExecutionErrorKind::StorageCapacity(reason)
+        })
 }
 
 fn capacity_unavailable() -> CommandDriverContinuation {
@@ -6736,7 +6768,7 @@ mod tests {
     }
 
     impl CommandExecutionLifecycle for RecordingLifecycle {
-        fn fence(&self) {
+        fn fence(&self, _cause: Option<riffdb_storage_api::StorageCapacityRefusal>) {
             self.fences.fetch_add(1, Ordering::Relaxed);
         }
 

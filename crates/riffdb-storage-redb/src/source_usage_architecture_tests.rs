@@ -449,10 +449,12 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         &["308d7d417f097f7d97ee501e3c700b2a578553d3059be5f1c102f0c832c7e8b9"],
     ),
     (
+        // Renewed for the WP-1016 review: a write fence names its cause
+        // (`fence_writes(None)`); its commit and Source absence are unchanged.
         "changelog_source_control_refusal_tests.rs",
         "retained_control_handles_refuse_after_clean_or_writer_fencing",
         1,
-        &["ee1493d1b9d3ba7bdabcd40eb206049649c6da8c66b8bc2b378277f585c929f0"],
+        &["5827e99ea0d7de20653fdc8a6f0d5256a94c1e4edede05cd9f07142338ea0f46"],
     ),
     (
         "changelog_source_control_refusal_tests.rs",
@@ -665,10 +667,12 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
     (
         // Renewed for WP-978 (ADR-0399): the legacy-fixture source creation
         // arm is deleted; Fresh V3 initialization is unchanged.
+        // Renewed for the WP-1016 review: a write fence names its cause
+        // (`fence_writes(None)`); its commit and Source absence are unchanged.
         "store/initialization.rs",
         "initialize_source",
         1,
-        &["15c89ef3d19be11ed8ae25cbdf2097ad40beca51dc0c8ac6affb32ff86325358"],
+        &["bb8edab6bc87f6bc1fce781f9829dc0a98e8027b7b8b583306e67e7d162a9574"],
     ),
     (
         "store/locator_publication_tests.rs",
@@ -867,16 +871,19 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // profile the store records; no table recipe changed. Renewed for
         // WP-1016 (ADR-0420 decision 8): a write fence records a storage
         // capacity cause and fenced writes refuse with it; no table recipe
-        // changed.
+        // changed. Renewed for the WP-1016 review: an overlay admission waits
+        // off the lease until its request deadline and every fence names its
+        // cause; no table recipe changed.
         "store.rs",
         "d2a84c774a3c3f8bbc6b25c8511a698be9453412709c017cef6962c70ff39f42",
     ),
     (
         // Renewed for WP-978 (ADR-0399): `SourceCreation::LegacyFixture`,
         // `initialize_legacy_fixture` and its metadata writer are deleted;
-        // the Fresh V3 recipe is unchanged.
+        // the Fresh V3 recipe is unchanged. Renewed for the WP-1016 review:
+        // its write fences name their cause; the recipe is unchanged.
         "store/initialization.rs",
-        "656a137083a7923b48aaa46fb9fecdffe3820be742c7c26119b2e685eab73370",
+        "ed3c78829fc1c460a193f729f2f9e22397a25d2b5736c8da91b9c2749bae1651",
     ),
     (
         // Renewed for WP-998 (ADR-0399): the open-time legacy table

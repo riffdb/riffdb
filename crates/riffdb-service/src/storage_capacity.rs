@@ -31,6 +31,31 @@ impl crate::service::RiffDbServiceInner {
         }
         storage_capacity_public_error(reason)
     }
+
+    /// The storage capacity cause of a fenced coordinator: an uncertain write
+    /// that failed for exhausted storage fenced it, so later work is refused
+    /// for capacity and readiness stays up (`ADR-0420` decision 8).
+    pub(crate) fn coordinator_capacity_fence(&self) -> Option<StorageCapacityRefusal> {
+        self.executors.writer().ok()?.audit.storage_capacity_fence()
+    }
+
+    /// The storage capacity refusal behind a control-plane failure: storage
+    /// refused it for capacity, or an uncertain write that failed for
+    /// exhausted storage fenced the coordinator. Such a failure keeps its
+    /// typed refusal and never fails readiness.
+    pub(crate) fn control_plane_capacity_refusal(
+        &self,
+        kind: riffdb_commit::ControlPlaneExecutionErrorKind,
+    ) -> Option<StorageCapacityRefusal> {
+        match kind {
+            riffdb_commit::ControlPlaneExecutionErrorKind::StorageCapacity(reason) => Some(reason),
+            riffdb_commit::ControlPlaneExecutionErrorKind::OutcomeUnknown
+            | riffdb_commit::ControlPlaneExecutionErrorKind::CoordinatorFenced => {
+                self.coordinator_capacity_fence()
+            }
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]

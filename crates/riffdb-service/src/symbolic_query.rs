@@ -2970,7 +2970,10 @@ async fn deploy_module(
     let result = match receipt.completion().await {
         Ok(result) => result,
         Err(error) => {
-            let phase = if error.kind() == ControlPlaneExecutionErrorKind::OutcomeUnknown {
+            let capacity = service.control_plane_capacity_refusal(error.kind());
+            let phase = if capacity.is_none()
+                && error.kind() == ControlPlaneExecutionErrorKind::OutcomeUnknown
+            {
                 ServiceAuditPhaseV1::OutcomeUncertain
             } else {
                 ServiceAuditPhaseV1::Failed
@@ -2979,6 +2982,7 @@ async fn deploy_module(
                 .finish(&service, &context, phase, ServiceAuditLinkV1::None)
                 .await;
             return Err(match error.kind() {
+                _ if let Some(reason) = capacity => service.storage_capacity_refusal(reason).into(),
                 ControlPlaneExecutionErrorKind::OutcomeUnknown => {
                     PublicError::outcome_unknown().into()
                 }
@@ -2992,6 +2996,7 @@ async fn deploy_module(
                     .into()
                 }
                 ControlPlaneExecutionErrorKind::StorageUnavailable
+                | ControlPlaneExecutionErrorKind::StorageCapacity(_)
                 | ControlPlaneExecutionErrorKind::CoordinatorStopped
                 | ControlPlaneExecutionErrorKind::CoordinatorFenced => {
                     PublicError::storage_unavailable().into()
@@ -3142,7 +3147,10 @@ async fn deploy_reactive_module(
     let result = match receipt.completion().await {
         Ok(result) => result,
         Err(error) => {
-            let phase = if error.kind() == ControlPlaneExecutionErrorKind::OutcomeUnknown {
+            let capacity = service.control_plane_capacity_refusal(error.kind());
+            let phase = if capacity.is_none()
+                && error.kind() == ControlPlaneExecutionErrorKind::OutcomeUnknown
+            {
                 ServiceAuditPhaseV1::OutcomeUncertain
             } else {
                 ServiceAuditPhaseV1::Failed
@@ -3151,6 +3159,7 @@ async fn deploy_reactive_module(
                 .finish(&service, &context, phase, ServiceAuditLinkV1::None)
                 .await;
             return Err(match error.kind() {
+                _ if let Some(reason) = capacity => service.storage_capacity_refusal(reason).into(),
                 ControlPlaneExecutionErrorKind::OutcomeUnknown => {
                     PublicError::outcome_unknown().into()
                 }
@@ -3164,6 +3173,7 @@ async fn deploy_reactive_module(
                     .into()
                 }
                 ControlPlaneExecutionErrorKind::StorageUnavailable
+                | ControlPlaneExecutionErrorKind::StorageCapacity(_)
                 | ControlPlaneExecutionErrorKind::CoordinatorStopped
                 | ControlPlaneExecutionErrorKind::CoordinatorFenced => {
                     PublicError::storage_unavailable().into()

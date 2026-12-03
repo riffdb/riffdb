@@ -96,8 +96,11 @@ impl RedbHoldAdvanceOffers {
         acknowledged: riffdb_storage_api::ChangelogHistoryPointV3,
         admit: impl FnOnce() -> Option<Option<Box<dyn Send + Sync>>>,
     ) -> Result<bool, StorageError> {
-        if self.0.write_fenced.load(Ordering::Acquire) || self.0.is_follower_mode() {
+        if self.0.is_follower_mode() {
             return Err(storage_error(StorageErrorKind::Unavailable));
+        }
+        if self.0.write_fenced.load(Ordering::Acquire) {
+            return Err(self.0.fenced_write_refusal());
         }
         let offers = &self.0.hold_advance_offers;
         let prior = if offers.knows_prior(id)? {
@@ -304,8 +307,11 @@ impl RedbOperationalPorts {
         lineage: riffdb_storage_api::ChangelogLineageV3,
         acknowledged: riffdb_storage_api::ChangelogHistoryPointV3,
     ) -> Result<bool, StorageError> {
-        if self.shared.write_fenced.load(Ordering::Acquire) || self.shared.is_follower_mode() {
+        if self.shared.is_follower_mode() {
             return Err(storage_error(StorageErrorKind::Unavailable));
+        }
+        if self.shared.write_fenced.load(Ordering::Acquire) {
+            return Err(self.shared.fenced_write_refusal());
         }
         let root = self.shared.capture_checkpoint_root()?;
         let table = root.open_table(SOURCE_HOLDS).map_err(table_error)?;
@@ -377,8 +383,11 @@ impl RedbOperationalPorts {
         id: riffdb_storage_api::ReplicationSourceHoldIdV1,
         include_pending_registration: bool,
     ) -> Result<bool, StorageError> {
-        if self.shared.write_fenced.load(Ordering::Acquire) || self.shared.is_follower_mode() {
+        if self.shared.is_follower_mode() {
             return Err(storage_error(StorageErrorKind::Unavailable));
+        }
+        if self.shared.write_fenced.load(Ordering::Acquire) {
+            return Err(self.shared.fenced_write_refusal());
         }
         let root = self.shared.capture_checkpoint_root()?;
         // Excluding a retired policy can permit artifact cleanup. Prove the

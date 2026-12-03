@@ -41,10 +41,6 @@ impl SharedRedb {
             );
         }
         self.register_history_resolver(batch.database_id);
-        #[cfg(feature = "test-fixtures")]
-        if let Some(error) = crate::capacity_fixture::exhausted_checkpoint_error() {
-            return Err(error);
-        }
         let mut transaction = self.database.begin_write().map_err(transaction_error)?;
         transaction.set_two_phase_commit(true);
         transaction.set_quick_repair(true);

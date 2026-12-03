@@ -440,7 +440,7 @@ fn command_msg_with_id(seed: u8) -> CoordinatorMessage {
 
 struct NoopLifecycle;
 impl CommandExecutionLifecycle for NoopLifecycle {
-    fn fence(&self) {}
+    fn fence(&self, _cause: Option<riffdb_storage_api::StorageCapacityRefusal>) {}
     fn stop(&self) {}
 }
 

@@ -3864,6 +3864,11 @@ fn wire_vectors() -> Result<String, Box<dyn Error>> {
         ("error.storage", PublicError::storage_unavailable()),
         ("error.outcome-unknown", PublicError::outcome_unknown()),
         ("error.primary-fenced", PublicError::primary_fenced()),
+        ("error.overloaded", PublicError::overloaded()),
+        (
+            "error.storage-capacity-exhausted",
+            PublicError::storage_capacity_exhausted(),
+        ),
         ("error.internal", PublicError::internal_defect(incident_id)),
     ];
     for (name, error) in errors {

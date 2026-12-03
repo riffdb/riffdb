@@ -174,7 +174,7 @@ impl RedbStore {
                 if let Some(fresh_source) = fresh_source
                     && let Err(error) = fresh_source.install_after_durable_commit()
                 {
-                    self.fence_writes();
+                    self.fence_writes(error.capacity_refusal());
                     return Err(error);
                 }
                 if creation.is_current() {
@@ -183,7 +183,7 @@ impl RedbStore {
                 if let Some(controller) = &self.shared.test_controller
                     && let Err(error) = controller.after_commit(RedbTestOperation::Initialization)
                 {
-                    self.fence_writes();
+                    self.fence_writes(error.capacity_refusal());
                     return Err(error);
                 }
                 Ok(DatabaseInitializationResult::Installed(candidate))

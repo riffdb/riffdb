@@ -372,8 +372,8 @@ every acknowledged write is kept.
 
 | `reason` | Application code | Meaning | Fix |
 | --- | --- | --- | --- |
-| `overlay_ceiling` | `RDB-CAPACITY-0101` | A write waited ten seconds for the in-flight checkpoint to drain the journal overlay, and the overlay stayed above its bound. The checkpoint is slower than the write rate, usually because the device is saturated. | Transient: writes are admitted again once the checkpoint completes. If it persists, reduce the write rate or move the database to faster storage. |
-| `storage_exhausted` | `RDB-CAPACITY-0102` | The device was full when a checkpoint or a new journal extent was written, or the command locator memory pool is exhausted. | Free space on the database's device, or retain less history, then restart `riffdbd`. A checkpoint that failed for space refuses every later write until the restart; recovery replays every acknowledged write. |
+| `overlay_ceiling` | `RDB-CAPACITY-0101` | A write waited, until just before its own request deadline (ten seconds for work with no request deadline), for the in-flight checkpoint to drain the journal overlay, and the overlay stayed above its bound. The checkpoint is slower than the write rate, usually because the device is saturated. | Transient: writes are admitted again once the checkpoint completes. If it persists, reduce the write rate or move the database to faster storage. |
+| `storage_exhausted` | `RDB-CAPACITY-0102` | The device was full when a checkpoint, a commit or a new journal extent was written, or the command locator memory pool is exhausted. | Free space on the database's device, or retain less history, then restart `riffdbd`. A write that failed for space refuses every later write, administration writes included, until the restart; the write that hit the full device itself may report `RDB-UNCERTAIN-0101`, and recovery replays every acknowledged write. |
 
 ## A promoted primary reports a missing promotion receipt
 

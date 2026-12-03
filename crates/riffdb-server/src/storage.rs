@@ -1236,8 +1236,11 @@ impl ApplicationCommandTransactionPort for SharedRedbOperationalPorts {
 impl DeferredCommandEpochPort for SharedRedbOperationalPorts {
     type Epoch = <RedbOperationalPorts as DeferredCommandEpochPort>::Epoch;
 
-    fn begin_deferred_command_epoch(&self) -> Result<Self::Epoch, StorageError> {
-        DeferredCommandEpochPort::begin_deferred_command_epoch(&self.shared)
+    fn begin_deferred_command_epoch_within(
+        &self,
+        wait: &riffdb_storage_api::WriteAdmissionWait,
+    ) -> Result<Self::Epoch, StorageError> {
+        DeferredCommandEpochPort::begin_deferred_command_epoch_within(&self.shared, wait)
     }
 }
 

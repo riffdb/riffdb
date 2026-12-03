@@ -163,6 +163,135 @@ impl StorageCapacityRefusal {
     }
 }
 
+/// How much earlier than a write's own deadline storage stops waiting for
+/// capacity, so its refusal reaches the caller before the transport's timer
+/// for the same deadline cancels the call.
+pub const WRITE_ADMISSION_REFUSAL_LEAD: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// How long a write that no request deadline bounds may wait for capacity.
+pub const UNREQUESTED_WRITE_ADMISSION_WAIT: std::time::Duration =
+    std::time::Duration::from_secs(10);
+
+/// Whether the request a write belongs to was cancelled; a cancelled
+/// request's wait for storage capacity ends at once.
+pub trait WriteAdmissionCancellation: Send + Sync {
+    /// Whether the request is cancelled now.
+    fn is_cancelled(&self) -> bool;
+}
+
+impl WriteAdmissionCancellation for std::sync::atomic::AtomicBool {
+    fn is_cancelled(&self) -> bool {
+        self.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+/// Either of two requests' cancellation ends a group's shared wait.
+struct EitherCancelled(
+    std::sync::Arc<dyn WriteAdmissionCancellation>,
+    std::sync::Arc<dyn WriteAdmissionCancellation>,
+);
+
+impl WriteAdmissionCancellation for EitherCancelled {
+    fn is_cancelled(&self) -> bool {
+        self.0.is_cancelled() || self.1.is_cancelled()
+    }
+}
+
+/// How long one write may wait, off the writer lease, for storage to admit it
+/// (`ADR-0420` decision 8): until its request's own deadline, less
+/// [`WRITE_ADMISSION_REFUSAL_LEAD`], or until its request is cancelled. A write
+/// still waiting then is refused before durability as
+/// [`StorageCapacityRefusal::OverlayCeiling`].
+#[derive(Clone)]
+pub struct WriteAdmissionWait {
+    until: std::time::Instant,
+    cancelled: Option<std::sync::Arc<dyn WriteAdmissionCancellation>>,
+}
+
+impl WriteAdmissionWait {
+    /// A wait bounded by the request deadline `deadline` and nothing else.
+    #[must_use]
+    pub fn until(deadline: std::time::Instant) -> Self {
+        Self {
+            until: deadline
+                .checked_sub(WRITE_ADMISSION_REFUSAL_LEAD)
+                .unwrap_or(deadline),
+            cancelled: None,
+        }
+    }
+
+    /// The wait of a write no request deadline bounds (maintenance, sagas,
+    /// background work): [`UNREQUESTED_WRITE_ADMISSION_WAIT`] from now.
+    #[must_use]
+    pub fn unrequested() -> Self {
+        let now = std::time::Instant::now();
+        Self {
+            until: now
+                .checked_add(UNREQUESTED_WRITE_ADMISSION_WAIT)
+                .unwrap_or(now),
+            cancelled: None,
+        }
+    }
+
+    /// The earlier-ending of two waits; the cancellation of either ends it.
+    #[must_use]
+    pub fn earliest(self, other: Self) -> Self {
+        let until = self.until.min(other.until);
+        let cancelled = match (self.cancelled, other.cancelled) {
+            (Some(first), Some(second)) => {
+                let both: std::sync::Arc<dyn WriteAdmissionCancellation> =
+                    std::sync::Arc::new(EitherCancelled(first, second));
+                Some(both)
+            }
+            (first, second) => first.or(second),
+        };
+        Self { until, cancelled }
+    }
+
+    /// Also ends the wait once `cancelled` reports the request cancelled.
+    #[must_use]
+    pub fn cancelled_by(
+        mut self,
+        cancelled: std::sync::Arc<dyn WriteAdmissionCancellation>,
+    ) -> Self {
+        self.cancelled = Some(cancelled);
+        self
+    }
+
+    /// The instant the wait ends at the latest.
+    #[must_use]
+    pub const fn ends_at(&self) -> std::time::Instant {
+        self.until
+    }
+
+    /// Whether the wait is over: its end has passed or its request was
+    /// cancelled.
+    #[must_use]
+    pub fn is_over(&self) -> bool {
+        std::time::Instant::now() >= self.until
+            || self
+                .cancelled
+                .as_ref()
+                .is_some_and(|cancelled| cancelled.is_cancelled())
+    }
+
+    /// Whether this wait can be ended early by cancellation.
+    #[must_use]
+    pub const fn is_cancellable(&self) -> bool {
+        self.cancelled.is_some()
+    }
+}
+
+impl fmt::Debug for WriteAdmissionWait {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("WriteAdmissionWait")
+            .field("until", &self.until)
+            .field("cancellable", &self.cancelled.is_some())
+            .finish()
+    }
+}
+
 /// A safe failure crossing the semantic storage boundary.
 #[derive(Clone, Eq, PartialEq)]
 pub struct StorageError {

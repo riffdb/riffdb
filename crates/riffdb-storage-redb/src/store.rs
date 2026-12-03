@@ -152,6 +152,7 @@ mod journal_checkpoint;
 
 #[path = "store_journal_runtime.rs"]
 mod journal_runtime;
+use journal_runtime::{OverlayAdmission, await_checkpoint_for_admission};
 
 #[path = "store_journal_source.rs"]
 mod journal_source;
@@ -899,25 +900,23 @@ impl SharedRedb {
         if let Some(controller) = &self.test_controller
             && let Err(error) = controller.after_commit(operation)
         {
-            self.fence_writes();
+            self.fence_writes(error.capacity_refusal());
             return Err(error);
         }
         Ok(())
     }
 
-    pub(crate) fn fence_writes(&self) {
-        self.write_fenced.store(true, Ordering::Release);
-    }
-
-    /// Fences writes after `error`; a failure for exhausted storage makes
-    /// every later write refuse with that capacity reason (`ADR-0420`
-    /// decision 8).
-    pub(crate) fn fence_writes_after(&self, error: &StorageError) {
-        if error.capacity_refusal() == Some(StorageCapacityRefusal::StorageExhausted) {
+    /// Fences every later write. The fence carries its cause: one set for
+    /// exhausted storage makes every later write refuse with that capacity
+    /// reason (`ADR-0420` decision 8). The first fence keeps its cause.
+    pub(crate) fn fence_writes(&self, cause: Option<StorageCapacityRefusal>) {
+        if cause == Some(StorageCapacityRefusal::StorageExhausted)
+            && !self.write_fenced.load(Ordering::Acquire)
+        {
             self.write_fenced_for_capacity
                 .store(true, Ordering::Release);
         }
-        self.fence_writes();
+        self.write_fenced.store(true, Ordering::Release);
     }
 
     /// The refusal of a write that finds the store fenced or sealed.
@@ -1542,7 +1541,7 @@ impl SharedRedb {
             let guard = match self.durable_root_publication_wait.lock() {
                 Ok(guard) => guard,
                 Err(_) => {
-                    self.fence_writes();
+                    self.fence_writes(None);
                     return Err(storage_error(StorageErrorKind::CommitStatusUnknown));
                 }
             };
@@ -1563,7 +1562,7 @@ impl SharedRedb {
             {
                 Ok(wait) => wait,
                 Err(_) => {
-                    self.fence_writes();
+                    self.fence_writes(None);
                     return Err(storage_error(StorageErrorKind::CommitStatusUnknown));
                 }
             };
@@ -3146,8 +3145,8 @@ impl RedbStore {
         Ok(())
     }
 
-    pub(crate) fn fence_writes(&self) {
-        self.shared.fence_writes();
+    pub(crate) fn fence_writes(&self, cause: Option<StorageCapacityRefusal>) {
+        self.shared.fence_writes(cause);
     }
 
     /// Compatibility checkpoint writer retained for existing callers.
@@ -3799,7 +3798,18 @@ impl RedbOperationalPorts {
         &self,
         source: riffdb_storage_api::ChangelogAttributionV3,
     ) -> Result<RedbWriteAccess, StorageError> {
-        self.begin_attributed_write_admitting(source, false)
+        self.begin_attributed_write_admitting(source, false, None)
+    }
+
+    /// A direct write whose waits for an in-flight checkpoint happen off the
+    /// writer lease and end with `wait`; one still waiting then is refused
+    /// before durability as overload (`ADR-0420` decision 8).
+    pub(crate) fn begin_attributed_write_within(
+        &self,
+        source: riffdb_storage_api::ChangelogAttributionV3,
+        wait: &riffdb_storage_api::WriteAdmissionWait,
+    ) -> Result<RedbWriteAccess, StorageError> {
+        self.begin_attributed_write_admitting(source, false, Some(wait))
     }
 
     /// The write of a `Proposed` cutover's withdrawal (`ADR-0380` decision
@@ -3810,6 +3820,7 @@ impl RedbOperationalPorts {
         self.begin_attributed_write_admitting(
             riffdb_storage_api::ChangelogAttributionV3::ContractMigrationBatch,
             true,
+            None,
         )
     }
 
@@ -3817,12 +3828,13 @@ impl RedbOperationalPorts {
         &self,
         source: riffdb_storage_api::ChangelogAttributionV3,
         admits_proposed: bool,
+        wait: Option<&riffdb_storage_api::WriteAdmissionWait>,
     ) -> Result<RedbWriteAccess, StorageError> {
         loop {
             if let Some(access) = self.begin_attributed_write_inner(
                 source,
                 false,
-                false,
+                wait.is_some(),
                 None,
                 None,
                 admits_proposed,
@@ -3836,7 +3848,7 @@ impl RedbOperationalPorts {
                 .journal_checkpoint
                 .lock()
                 .map_err(|_| {
-                    self.shared.fence_writes();
+                    self.shared.fence_writes(None);
                     storage_error(StorageErrorKind::CommitStatusUnknown)
                 })?
                 .as_ref()
@@ -3848,15 +3860,26 @@ impl RedbOperationalPorts {
                     .journal_sealer
                     .lock()
                     .map_err(|_| {
-                        self.shared.fence_writes();
+                        self.shared.fence_writes(None);
                         storage_error(StorageErrorKind::CommitStatusUnknown)
                     })?
                     .as_ref()
                     .filter(|sealer| !sealer.handle.is_finished())
                     .map(|sealer| Arc::clone(&sealer.finished)),
             };
-            if let Some(completion) = completion {
-                let _ = completion.poll(true);
+            match (completion, wait) {
+                (Some(completion), Some(wait)) => {
+                    await_checkpoint_for_admission(&completion, wait)?;
+                }
+                (Some(completion), None) => {
+                    let _ = completion.poll(true);
+                }
+                (None, Some(wait)) if wait.is_over() => {
+                    return Err(StorageError::capacity_refused(
+                        StorageCapacityRefusal::OverlayCeiling,
+                    ));
+                }
+                (None, _) => {}
             }
         }
     }
@@ -3989,7 +4012,7 @@ impl RedbOperationalPorts {
                     if let Some(runtime) = journal_checkpoint {
                         let _ = self.shared.restore_journal_runtime(runtime);
                     }
-                    self.shared.fence_writes();
+                    self.shared.fence_writes(error.capacity_refusal());
                     return Err(error);
                 }
             }
@@ -4033,7 +4056,7 @@ impl RedbOperationalPorts {
                 if let Some(runtime) = journal_checkpoint {
                     self.shared.restore_journal_runtime(runtime)?;
                 }
-                self.shared.fence_writes();
+                self.shared.fence_writes(error.capacity_refusal());
                 return Err(error);
             }
         };
@@ -4055,7 +4078,20 @@ impl RedbOperationalPorts {
         }))
     }
 
+    /// [`Self::begin_deferred_epoch_within`] for an epoch no request bounds.
+    #[cfg(test)]
     pub(crate) fn begin_deferred_epoch(&self) -> Result<RedbDurabilityEpoch, StorageError> {
+        self.begin_deferred_epoch_within(&riffdb_storage_api::WriteAdmissionWait::unrequested())
+    }
+
+    /// Opens one durability epoch. While the overlay is at its admission
+    /// bound the epoch waits off the writer lease for the in-flight
+    /// checkpoint until `wait` ends, and is then refused before durability
+    /// as overload (`ADR-0420` decision 8).
+    pub(crate) fn begin_deferred_epoch_within(
+        &self,
+        wait: &riffdb_storage_api::WriteAdmissionWait,
+    ) -> Result<RedbDurabilityEpoch, StorageError> {
         let mut checkpoint_waits = 0;
         let lease = loop {
             let lease = self.shared.mutation_gate.acquire()?;
@@ -4082,9 +4118,14 @@ impl RedbOperationalPorts {
                 continue;
             }
             self.shared.maybe_start_async_checkpoint()?;
-            break lease;
+            match self.shared.overlay_stage_admission()? {
+                OverlayAdmission::Admitted => break lease,
+                OverlayAdmission::AwaitCheckpoint(completion) => {
+                    drop(lease);
+                    await_checkpoint_for_admission(&completion, wait)?;
+                }
+            }
         };
-        self.shared.ensure_overlay_stage_headroom()?;
         let mut frontier = self
             .shared
             .durable_read_frontier
@@ -4128,7 +4169,24 @@ impl RedbOperationalPorts {
     pub(crate) fn begin_deferred_service_audit_write(
         &self,
     ) -> Result<RedbWriteAccess, StorageError> {
-        self.begin_deferred_maintenance_write(&mut WriteBeginTiming::default())
+        self.begin_deferred_service_audit_write_within(
+            &riffdb_storage_api::WriteAdmissionWait::unrequested(),
+        )
+    }
+
+    /// A deferred service-audit write whose wait for overlay capacity ends
+    /// with `wait` (`ADR-0420` decision 8).
+    pub(crate) fn begin_deferred_service_audit_write_within(
+        &self,
+        wait: &riffdb_storage_api::WriteAdmissionWait,
+    ) -> Result<RedbWriteAccess, StorageError> {
+        self.begin_deferred_maintenance_write_inner(
+            &mut WriteBeginTiming::default(),
+            false,
+            false,
+            wait,
+        )?
+        .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))
     }
 
     /// The deferred write of a primary fence's own service audits: admitted
@@ -4137,26 +4195,28 @@ impl RedbOperationalPorts {
     /// `Activating` or the store is fenced.
     pub(crate) fn begin_deferred_primary_fence_audit_write(
         &self,
+        wait: &riffdb_storage_api::WriteAdmissionWait,
     ) -> Result<RedbWriteAccess, StorageError> {
-        self.begin_deferred_maintenance_write_inner(&mut WriteBeginTiming::default(), false, true)?
-            .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))
+        self.begin_deferred_maintenance_write_inner(
+            &mut WriteBeginTiming::default(),
+            false,
+            true,
+            wait,
+        )?
+        .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))
     }
 
     /// The direct write of a primary fence's own service audits, admitted as
     /// [`Self::begin_deferred_primary_fence_audit_write`] is.
-    pub(crate) fn begin_primary_fence_audit_write(&self) -> Result<RedbWriteAccess, StorageError> {
+    pub(crate) fn begin_primary_fence_audit_write(
+        &self,
+        wait: &riffdb_storage_api::WriteAdmissionWait,
+    ) -> Result<RedbWriteAccess, StorageError> {
         self.begin_attributed_write_admitting(
             riffdb_storage_api::ChangelogAttributionV3::DirectApplicationOrServiceAuditGroup,
             true,
+            Some(wait),
         )
-    }
-
-    pub(crate) fn begin_deferred_maintenance_write(
-        &self,
-        timing: &mut WriteBeginTiming,
-    ) -> Result<RedbWriteAccess, StorageError> {
-        self.begin_deferred_maintenance_write_inner(timing, false, false)?
-            .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))
     }
 
     fn begin_deferred_maintenance_write_inner(
@@ -4164,6 +4224,7 @@ impl RedbOperationalPorts {
         timing: &mut WriteBeginTiming,
         yield_pending: bool,
         admits_proposed: bool,
+        wait: &riffdb_storage_api::WriteAdmissionWait,
     ) -> Result<Option<RedbWriteAccess>, StorageError> {
         let mut checkpoint_waits = 0;
         let (lease, acquired) = loop {
@@ -4194,20 +4255,26 @@ impl RedbOperationalPorts {
             // A full extent rotates only once the in-flight checkpoint
             // installs; the frame waits off the lease and retries, a bounded
             // number of times (ADR-0417 decision 3).
-            match self.shared.rotation_wait_for_checkpoint()? {
-                Some(completion) => {
-                    drop(lease);
-                    checkpoint_waits += 1;
-                    if checkpoint_waits > MAX_ROTATION_CHECKPOINT_WAITS {
-                        return Err(storage_error(StorageErrorKind::Unavailable));
-                    }
-                    let _ = completion.poll(true);
+            if let Some(completion) = self.shared.rotation_wait_for_checkpoint()? {
+                drop(lease);
+                checkpoint_waits += 1;
+                if checkpoint_waits > MAX_ROTATION_CHECKPOINT_WAITS {
+                    return Err(storage_error(StorageErrorKind::Unavailable));
                 }
-                None => break (lease, acquired),
+                let _ = completion.poll(true);
+                continue;
+            }
+            self.shared.maybe_start_async_checkpoint()?;
+            // ADR-0420 decision 8: above the overlay bound the write waits off
+            // the lease for the in-flight checkpoint, until `wait` ends.
+            match self.shared.overlay_stage_admission()? {
+                OverlayAdmission::Admitted => break (lease, acquired),
+                OverlayAdmission::AwaitCheckpoint(completion) => {
+                    drop(lease);
+                    await_checkpoint_for_admission(&completion, wait)?;
+                }
             }
         };
-        self.shared.maybe_start_async_checkpoint()?;
-        self.shared.ensure_overlay_stage_headroom()?;
         let mut frontier = self
             .shared
             .durable_read_frontier
@@ -4932,14 +4999,14 @@ impl RedbWriteAccess {
             carried.committed_now(&self.shared.hold_advance_offers);
         }
         if let Err(error) = self.shared.refresh_durable_read_frontier() {
-            self.shared.fence_writes();
+            self.shared.fence_writes(error.capacity_refusal());
             self.invalidate_transient_indexes();
             return Err(error);
         }
         if let Some(runtime) = self.journal_checkpoint.take()
             && let Err(error) = self.shared.finish_journal_checkpoint(runtime)
         {
-            self.shared.fence_writes();
+            self.shared.fence_writes(error.capacity_refusal());
             self.invalidate_transient_indexes();
             return Err(error);
         }
@@ -5027,13 +5094,13 @@ impl RedbWriteAccess {
             controller.before_commit(RedbTestOperation::DeferredCommandBatch)?;
         }
         if self.transaction.take().is_some() {
-            self.shared.fence_writes();
+            self.shared.fence_writes(None);
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
         if let Some(controller) = &self.shared.test_controller
             && let Err(error) = controller.after_commit(RedbTestOperation::DeferredCommandBatch)
         {
-            self.shared.fence_writes();
+            self.shared.fence_writes(error.capacity_refusal());
             return Err(error);
         }
         epoch.command_count = next_count;
@@ -5105,7 +5172,7 @@ impl Drop for RedbWriteAccess {
         if let Some(runtime) = self.journal_checkpoint.take()
             && self.shared.restore_journal_runtime(runtime).is_err()
         {
-            self.shared.fence_writes();
+            self.shared.fence_writes(None);
         }
     }
 }
@@ -5219,7 +5286,7 @@ impl RedbDurabilityEpoch {
         self.shared
             .before_test_commit(RedbTestOperation::CommandEpochTail)?;
         if !self.private_frontier_is_equivalent() {
-            self.shared.fence_writes();
+            self.shared.fence_writes(None);
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
         let changelog_predecessor = self.shared.stage_changelog_allocator(
@@ -5306,7 +5373,7 @@ impl RedbDurabilityEpoch {
             .map_err(journal_storage_error)?;
             let encoded_bytes = frame.as_bytes().len();
             if encoded_bytes != prospective_encoded_bytes {
-                self.shared.fence_writes();
+                self.shared.fence_writes(None);
                 return Err(storage_error(StorageErrorKind::InvariantViolation));
             }
             if checkpoint_rebased {
@@ -5430,7 +5497,7 @@ impl RedbDurabilityEpoch {
                         &checkpoint_mutations,
                     )? != changelog_successor
                 {
-                    self.shared.fence_writes();
+                    self.shared.fence_writes(None);
                     return Err(storage_error(StorageErrorKind::InvariantViolation));
                 }
                 composite_successor.append_changelog_source(
@@ -5510,7 +5577,7 @@ impl RedbDurabilityEpoch {
                 composite_successor,
             )
         {
-            self.shared.fence_writes();
+            self.shared.fence_writes(error.capacity_refusal());
             return Err(error);
         }
         let successor = self.composite_predecessor.checkpoint_root_shared();
@@ -5539,7 +5606,7 @@ impl RedbDurabilityEpoch {
                 match self.shared.register_publication(journal_receipt, payload) {
                     Ok(ticket) => ticket,
                     Err(error) => {
-                        self.shared.fence_writes();
+                        self.shared.fence_writes(error.capacity_refusal());
                         return Err(error);
                     }
                 },
@@ -5681,11 +5748,11 @@ impl SharedRedb {
             changelog_source_control::crash_edge("source-drain-committed");
         }
         if let Err(error) = self.refresh_durable_read_frontier() {
-            self.fence_writes();
+            self.fence_writes(error.capacity_refusal());
             return Err(error);
         }
         if let Err(error) = self.finish_journal_checkpoint(runtime) {
-            self.fence_writes();
+            self.fence_writes(error.capacity_refusal());
             return Err(error);
         }
         if online_source {
@@ -5757,7 +5824,7 @@ impl SharedRedb {
             .as_ref()
             .is_none_or(|current| !current.same_allocation(expected))
         {
-            self.fence_writes();
+            self.fence_writes(None);
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
         *private = Some(successor.clone());
@@ -5800,7 +5867,7 @@ impl SharedRedb {
             .lock()
             .map_err(|_| storage_error(StorageErrorKind::CommitStatusUnknown))?;
         if queue.pending.len() >= crate::journal::MAX_JOURNAL_TRANSITIONS {
-            self.fence_writes();
+            self.fence_writes(None);
             return Err(storage_error(StorageErrorKind::LimitExceeded));
         }
         queue.pending.push_back(PendingPublication {
@@ -5849,7 +5916,7 @@ impl SharedRedb {
         }
         loop {
             let Some(pending) = queue.pending.pop_front() else {
-                self.fence_writes();
+                self.fence_writes(None);
                 return Err(storage_error(StorageErrorKind::InvariantViolation));
             };
             let id = pending.ticket.id;
@@ -5893,7 +5960,7 @@ impl SharedRedb {
             }
             pending.ticket.complete(publication.clone());
             if let Err(error) = publication {
-                self.fence_writes();
+                self.fence_writes(error.capacity_refusal());
                 for unpublished in queue.pending.drain(..) {
                     unpublished.ticket.complete(Err(error.clone()));
                 }
@@ -5903,7 +5970,7 @@ impl SharedRedb {
                 return Ok(());
             }
             if id > target.id {
-                self.fence_writes();
+                self.fence_writes(None);
                 return Err(storage_error(StorageErrorKind::InvariantViolation));
             }
         }
@@ -5932,7 +5999,7 @@ impl SharedRedb {
         if fence.covered_sequence != Some(publication.last_sequence)
             || fence.covered_administration_sequence != publication.last_administration_sequence
         {
-            self.fence_writes();
+            self.fence_writes(None);
             return Err(storage_error(StorageErrorKind::CommitStatusUnknown));
         }
         #[cfg(feature = "test-fixtures")]
@@ -5960,7 +6027,7 @@ impl SharedRedb {
             publication.composite_successor,
         ) {
             *transient = TransientIndexState::Invalid;
-            self.fence_writes();
+            self.fence_writes(error.capacity_refusal());
             return Err(error);
         }
         let mut frontier = match self.durable_read_frontier.write() {
@@ -5968,13 +6035,13 @@ impl SharedRedb {
             Err(poisoned) => {
                 drop(poisoned.into_inner());
                 *transient = TransientIndexState::Invalid;
-                self.fence_writes();
+                self.fence_writes(None);
                 return Err(storage_error(StorageErrorKind::CommitStatusUnknown));
             }
         };
         if frontier.is_none() {
             *transient = TransientIndexState::Invalid;
-            self.fence_writes();
+            self.fence_writes(None);
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
         *frontier = Some((publication.successor).clone());
@@ -5995,7 +6062,7 @@ impl SharedRedb {
                 || runtime.unpublished_audits < publication.audit_count
                 || runtime.unpublished_bytes < publication.encoded_bytes
             {
-                self.fence_writes();
+                self.fence_writes(None);
                 return Err(storage_error(StorageErrorKind::InvariantViolation));
             }
             predecessor_application = runtime.published_sequence;
@@ -6013,7 +6080,7 @@ impl SharedRedb {
                         != runtime.last_administration_sequence
                     || runtime.published_hash != runtime.last_hash)
             {
-                self.fence_writes();
+                self.fence_writes(None);
                 return Err(storage_error(StorageErrorKind::InvariantViolation));
             }
         }
@@ -6042,7 +6109,7 @@ impl SharedRedb {
         if fence.covered_sequence != publication.covered_sequence
             || fence.covered_administration_sequence != publication.covered_administration_sequence
         {
-            self.fence_writes();
+            self.fence_writes(None);
             return Err(storage_error(StorageErrorKind::CommitStatusUnknown));
         }
         self.after_test_commit(publication.operation)?;
@@ -6075,19 +6142,19 @@ impl SharedRedb {
             &publication.composite_predecessor,
             publication.composite_successor,
         ) {
-            self.fence_writes();
+            self.fence_writes(error.capacity_refusal());
             return Err(error);
         }
         let mut frontier = match self.durable_read_frontier.write() {
             Ok(frontier) => frontier,
             Err(poisoned) => {
                 drop(poisoned.into_inner());
-                self.fence_writes();
+                self.fence_writes(None);
                 return Err(storage_error(StorageErrorKind::CommitStatusUnknown));
             }
         };
         if frontier.is_none() {
-            self.fence_writes();
+            self.fence_writes(None);
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
         *frontier = Some((publication.successor).clone());
@@ -6104,7 +6171,7 @@ impl SharedRedb {
                 || runtime.unpublished_audits < publication.audit_count
                 || runtime.unpublished_bytes < publication.encoded_bytes
             {
-                self.fence_writes();
+                self.fence_writes(None);
                 return Err(storage_error(StorageErrorKind::InvariantViolation));
             }
             runtime.published_sequence = publication.covered_sequence;
@@ -6120,7 +6187,7 @@ impl SharedRedb {
                         != runtime.last_administration_sequence
                     || runtime.published_hash != runtime.last_hash)
             {
-                self.fence_writes();
+                self.fence_writes(None);
                 return Err(storage_error(StorageErrorKind::InvariantViolation));
             }
         }
@@ -6149,7 +6216,7 @@ impl SharedRedb {
             .pending
             .is_empty()
         {
-            self.fence_writes();
+            self.fence_writes(None);
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
         *self
@@ -6268,7 +6335,7 @@ impl SharedRedb {
                 return Err(storage_error(StorageErrorKind::LimitExceeded));
             }
         }
-        self.fence_writes();
+        self.fence_writes(None);
         Err(storage_error(StorageErrorKind::InvariantViolation))
     }
 
@@ -6280,7 +6347,7 @@ impl SharedRedb {
         let (decoded, decoded_hash) = crate::journal::JournalFrame::decode(frame.as_bytes())
             .map_err(journal_storage_error)?;
         if decoded_hash != frame.frame_hash() {
-            self.fence_writes();
+            self.fence_writes(None);
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
         let class = if decoded.kind() == crate::journal::JournalFrameKind::Command {
@@ -6309,7 +6376,7 @@ impl SharedRedb {
                 Ok(checkpoint) => checkpoint,
                 Err(poisoned) => {
                     drop(poisoned.into_inner());
-                    self.fence_writes();
+                    self.fence_writes(None);
                     return Err(storage_error(StorageErrorKind::CommitStatusUnknown));
                 }
             };
@@ -6331,7 +6398,7 @@ impl SharedRedb {
                 // Quiescence is required to install a successful checkpoint,
                 // not to notice failure. Pending publication must not hide an
                 // observed I/O failure from the next authoritative apply.
-                self.fence_writes_after(error);
+                self.fence_writes(error.capacity_refusal());
                 if error.capacity_refusal().is_some() {
                     // The writer that observes it has staged nothing yet.
                     return Err(self.fenced_write_refusal());
@@ -6803,7 +6870,7 @@ impl SharedRedb {
             || checkpoint_sequence < runtime.last_sequence
             || checkpoint_administration_sequence < runtime.last_administration_sequence
         {
-            self.fence_writes();
+            self.fence_writes(None);
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
         if let Err(error) = crate::journal::advance_journal_anchor_with_media(
@@ -6816,19 +6883,19 @@ impl SharedRedb {
                 runtime.last_hash,
             ),
         ) {
-            self.fence_writes();
+            self.fence_writes(None);
             return Err(journal_io_error(error));
         }
         let mut frontier = match self.durable_read_frontier.write() {
             Ok(frontier) => frontier,
             Err(poisoned) => {
                 drop(poisoned.into_inner());
-                self.fence_writes();
+                self.fence_writes(None);
                 return Err(storage_error(StorageErrorKind::CommitStatusUnknown));
             }
         };
         if frontier.is_none() {
-            self.fence_writes();
+            self.fence_writes(None);
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
         *frontier = Some(checkpoint);
@@ -6883,7 +6950,7 @@ impl SharedRedb {
             .lock()
             .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
         if current.is_some() {
-            self.fence_writes();
+            self.fence_writes(None);
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
         *current = Some(runtime);
@@ -7089,7 +7156,7 @@ impl RedbSubmittedCommandFence {
                 || runtime.published_administration_sequence
                     != self.predecessor_administration_sequence
             {
-                self.shared.fence_writes();
+                self.shared.fence_writes(None);
                 return Err(storage_error(StorageErrorKind::InvariantViolation));
             }
             predecessor_application = runtime.published_sequence;
@@ -7125,7 +7192,7 @@ impl RedbSubmittedCommandFence {
         if fenced.covered_sequence != Some(self.last_sequence)
             || fenced.covered_administration_sequence != self.last_administration_sequence
         {
-            self.shared.fence_writes();
+            self.shared.fence_writes(None);
             return Err(storage_error(StorageErrorKind::CommitStatusUnknown));
         }
         let ticket = self
@@ -7158,7 +7225,7 @@ impl RedbSubmittedCommandFence {
             .write()
             .map_err(|_| storage_error(StorageErrorKind::CommitStatusUnknown))?;
         if frontier.is_none() {
-            self.shared.fence_writes();
+            self.shared.fence_writes(None);
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
         *frontier = Some((self.successor).clone());
@@ -7194,7 +7261,7 @@ impl RedbSubmittedCommandFence {
 impl Drop for RedbSubmittedCommandFence {
     fn drop(&mut self) {
         if !self.completed {
-            self.shared.fence_writes();
+            self.shared.fence_writes(None);
             if let Ok(mut state) = self.shared.transient_indexes.write() {
                 *state = TransientIndexState::Invalid;
             }
@@ -7268,7 +7335,7 @@ impl RedbSubmittedServiceAuditFence {
         if fenced.covered_sequence != self.covered_sequence
             || fenced.covered_administration_sequence != self.covered_administration_sequence
         {
-            self.shared.fence_writes();
+            self.shared.fence_writes(None);
             return Err(storage_error(StorageErrorKind::CommitStatusUnknown));
         }
         self.shared.publish_through(&self.publication_ticket)?;
@@ -7282,7 +7349,7 @@ impl RedbSubmittedServiceAuditFence {
 impl Drop for RedbSubmittedServiceAuditFence {
     fn drop(&mut self) {
         if !self.completed {
-            self.shared.fence_writes();
+            self.shared.fence_writes(None);
         }
     }
 }
@@ -7290,7 +7357,7 @@ impl Drop for RedbSubmittedServiceAuditFence {
 impl Drop for RedbDurabilityEpoch {
     fn drop(&mut self) {
         if !self.completed && self.has_unpublished_state() {
-            self.shared.fence_writes();
+            self.shared.fence_writes(None);
             if let Ok(mut state) = self.shared.transient_indexes.write() {
                 *state = TransientIndexState::Invalid;
             }

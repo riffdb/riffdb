@@ -281,7 +281,7 @@ struct Lifecycle {
     stops: AtomicUsize,
 }
 impl CommandExecutionLifecycle for Lifecycle {
-    fn fence(&self) {
+    fn fence(&self, _cause: Option<riffdb_storage_api::StorageCapacityRefusal>) {
         self.fences.fetch_add(1, Ordering::Relaxed);
     }
     fn stop(&self) {

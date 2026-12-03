@@ -166,6 +166,20 @@ pub(crate) fn append_administration_audit(
     append_prepared_administration_audit(repository, &intent)
 }
 
+/// The request deadline an administration audit's append may wait for
+/// storage capacity until (`ADR-0420` decision 8). A value the service copies
+/// from the invocation; the coordinator never reads a clock for it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AuditAdmissionDeadline(Instant);
+
+impl AuditAdmissionDeadline {
+    /// The deadline of the invocation being audited.
+    #[must_use]
+    pub const fn new(deadline: Instant) -> Self {
+        Self(deadline)
+    }
+}
+
 pub(crate) fn prepare_administration_audit(
     clock: &dyn AdministrationClock,
     input: &dyn AdministrationAuditInputView,
@@ -190,6 +204,10 @@ pub(crate) fn prepare_administration_audit(
         input.approval_id().cloned(),
         *input.link(),
     )
+    .map(|intent| match input.admission_deadline() {
+        Some(deadline) => intent.with_admission_deadline(deadline.0),
+        None => intent,
+    })
     .map_err(AdministrationAuditExecutionError::InvalidInput)
 }
 
@@ -516,6 +534,21 @@ const LIFECYCLE_ACCEPTING: u8 = 0;
 const LIFECYCLE_DRAINING: u8 = 1;
 const LIFECYCLE_FENCED: u8 = 2;
 const LIFECYCLE_STOPPED: u8 = 3;
+/// Fenced by an uncertain write that failed for exhausted storage (`ADR-0420`
+/// decision 8): later work is refused for storage capacity, not as unavailable.
+const LIFECYCLE_FENCED_STORAGE_EXHAUSTED: u8 = 4;
+
+const fn is_fenced(lifecycle: u8) -> bool {
+    lifecycle == LIFECYCLE_FENCED || lifecycle == LIFECYCLE_FENCED_STORAGE_EXHAUSTED
+}
+
+/// The storage capacity cause of a fenced coordinator lifecycle, if any.
+fn lifecycle_capacity_fence(
+    lifecycle: &AtomicU8,
+) -> Option<riffdb_storage_api::StorageCapacityRefusal> {
+    (lifecycle.load(Ordering::Acquire) == LIFECYCLE_FENCED_STORAGE_EXHAUSTED)
+        .then_some(riffdb_storage_api::StorageCapacityRefusal::StorageExhausted)
+}
 
 /// Test-only: non-null points at the lifecycle Arc of the coordinator whose
 /// intake actor should panic after the next dispatch (drop-order test).
@@ -732,6 +765,14 @@ impl AdministrationAuditExecutor {
         lifecycle_state(&self.lifecycle)
     }
 
+    /// The storage capacity refusal a fenced coordinator gives later work,
+    /// when an uncertain write that failed for exhausted storage fenced it
+    /// (`ADR-0420` decision 8).
+    #[must_use]
+    pub fn storage_capacity_fence(&self) -> Option<riffdb_storage_api::StorageCapacityRefusal> {
+        lifecycle_capacity_fence(&self.lifecycle)
+    }
+
     /// Number of accepted administration-audit submissions (Single or FusedPair).
     ///
     /// Each `submit` / `submit_fused_pair` success increments by one. Used by
@@ -918,6 +959,14 @@ impl ControlPlaneExecutor {
     #[must_use]
     pub fn lifecycle_state(&self) -> CoordinatorLifecycleState {
         lifecycle_state(&self.lifecycle)
+    }
+
+    /// The storage capacity refusal a fenced coordinator gives later work,
+    /// when an uncertain write that failed for exhausted storage fenced it
+    /// (`ADR-0420` decision 8).
+    #[must_use]
+    pub fn storage_capacity_fence(&self) -> Option<riffdb_storage_api::StorageCapacityRefusal> {
+        lifecycle_capacity_fence(&self.lifecycle)
     }
 }
 
@@ -1403,6 +1452,14 @@ impl CommandExecutor {
         lifecycle_state(&self.lifecycle)
     }
 
+    /// The storage capacity refusal a fenced coordinator gives later work,
+    /// when an uncertain write that failed for exhausted storage fenced it
+    /// (`ADR-0420` decision 8).
+    #[must_use]
+    pub fn storage_capacity_fence(&self) -> Option<riffdb_storage_api::StorageCapacityRefusal> {
+        lifecycle_capacity_fence(&self.lifecycle)
+    }
+
     /// Latest writer EWMA of queue delay (enqueue→start + service), in microseconds.
     ///
     /// Zero until the writer has completed at least one unit. Callers use this as a
@@ -1847,6 +1904,14 @@ impl CommandIdempotencyInspector {
     pub fn lifecycle_state(&self) -> CoordinatorLifecycleState {
         lifecycle_state(&self.lifecycle)
     }
+
+    /// The storage capacity refusal a fenced coordinator gives later work,
+    /// when an uncertain write that failed for exhausted storage fenced it
+    /// (`ADR-0420` decision 8).
+    #[must_use]
+    pub fn storage_capacity_fence(&self) -> Option<riffdb_storage_api::StorageCapacityRefusal> {
+        lifecycle_capacity_fence(&self.lifecycle)
+    }
 }
 
 impl fmt::Debug for CommandIdempotencyInspector {
@@ -1869,7 +1934,12 @@ pub struct CoordinatorFenceHandle {
 impl CoordinatorFenceHandle {
     /// Permanently fences the coordinator's authoritative write lanes.
     pub fn fence(&self) {
-        self.lifecycle.store(LIFECYCLE_FENCED, Ordering::Release);
+        // An earlier fence keeps its cause.
+        let _ = self
+            .lifecycle
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (!is_fenced(current)).then_some(LIFECYCLE_FENCED)
+            });
         self.submission_gate.close();
     }
 
@@ -1877,6 +1947,14 @@ impl CoordinatorFenceHandle {
     #[must_use]
     pub fn lifecycle_state(&self) -> CoordinatorLifecycleState {
         lifecycle_state(&self.lifecycle)
+    }
+
+    /// The storage capacity refusal a fenced coordinator gives later work,
+    /// when an uncertain write that failed for exhausted storage fenced it
+    /// (`ADR-0420` decision 8).
+    #[must_use]
+    pub fn storage_capacity_fence(&self) -> Option<riffdb_storage_api::StorageCapacityRefusal> {
+        lifecycle_capacity_fence(&self.lifecycle)
     }
 
     /// Constructs a detached accepting fence handle for cross-crate unit tests.
@@ -3334,14 +3412,25 @@ struct ActorLifecyclePublisher {
 }
 
 impl CommandExecutionLifecycle for ActorLifecyclePublisher {
-    fn fence(&self) {
-        self.lifecycle.store(LIFECYCLE_FENCED, Ordering::Release);
+    fn fence(&self, cause: Option<riffdb_storage_api::StorageCapacityRefusal>) {
+        // The first fence keeps its cause; a later one never erases it.
+        let fenced = if cause == Some(riffdb_storage_api::StorageCapacityRefusal::StorageExhausted)
+        {
+            LIFECYCLE_FENCED_STORAGE_EXHAUSTED
+        } else {
+            LIFECYCLE_FENCED
+        };
+        let _ = self
+            .lifecycle
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (!is_fenced(current)).then_some(fenced)
+            });
         self.submission_gate.close();
     }
 
     fn stop(&self) {
         let mut observed = self.lifecycle.load(Ordering::Acquire);
-        while observed != LIFECYCLE_FENCED && observed != LIFECYCLE_STOPPED {
+        while !is_fenced(observed) && observed != LIFECYCLE_STOPPED {
             match self.lifecycle.compare_exchange_weak(
                 observed,
                 LIFECYCLE_STOPPED,
@@ -4500,7 +4589,7 @@ impl CommandWriter {
             Err(AdministrationAuditExecutionError::Storage(error))
                 if error.kind() == riffdb_storage_api::StorageErrorKind::CommitStatusUnknown =>
             {
-                self.lifecycle.fence();
+                self.lifecycle.fence(error.capacity_refusal());
             }
             Err(_) => self.lifecycle.stop(),
         }
@@ -4544,7 +4633,7 @@ impl CommandWriter {
                     if error.kind()
                         == riffdb_storage_api::StorageErrorKind::CommitStatusUnknown =>
                 {
-                    self.lifecycle.fence();
+                    self.lifecycle.fence(error.capacity_refusal());
                 }
                 Err(_) => self.lifecycle.stop(),
             }
@@ -4623,7 +4712,7 @@ impl CommandWriter {
                     if error.kind()
                         == riffdb_storage_api::StorageErrorKind::CommitStatusUnknown =>
                 {
-                    lifecycle.fence();
+                    lifecycle.fence(error.capacity_refusal());
                 }
                 Err(_) => lifecycle.stop(),
             }
@@ -5767,7 +5856,7 @@ struct StoppedLifecycle {
 impl Drop for StoppedLifecycle {
     fn drop(&mut self) {
         let mut observed = self.lifecycle.load(Ordering::Acquire);
-        while observed != LIFECYCLE_FENCED && observed != LIFECYCLE_STOPPED {
+        while !is_fenced(observed) && observed != LIFECYCLE_STOPPED {
             match self.lifecycle.compare_exchange_weak(
                 observed,
                 LIFECYCLE_STOPPED,
@@ -5791,7 +5880,9 @@ fn ensure_accepting(lifecycle: &AtomicU8) -> Result<(), AdministrationAuditAdmis
     match lifecycle.load(Ordering::Acquire) {
         LIFECYCLE_ACCEPTING => Ok(()),
         LIFECYCLE_DRAINING => Err(AdministrationAuditAdmissionError::Draining),
-        LIFECYCLE_FENCED => Err(AdministrationAuditAdmissionError::Fenced),
+        LIFECYCLE_FENCED | LIFECYCLE_FENCED_STORAGE_EXHAUSTED => {
+            Err(AdministrationAuditAdmissionError::Fenced)
+        }
         _ => Err(AdministrationAuditAdmissionError::Stopped),
     }
 }
@@ -5799,7 +5890,9 @@ fn ensure_accepting(lifecycle: &AtomicU8) -> Result<(), AdministrationAuditAdmis
 fn lifecycle_error(lifecycle: &AtomicU8) -> AdministrationAuditAdmissionError {
     match lifecycle.load(Ordering::Acquire) {
         LIFECYCLE_DRAINING => AdministrationAuditAdmissionError::Draining,
-        LIFECYCLE_FENCED => AdministrationAuditAdmissionError::Fenced,
+        LIFECYCLE_FENCED | LIFECYCLE_FENCED_STORAGE_EXHAUSTED => {
+            AdministrationAuditAdmissionError::Fenced
+        }
         LIFECYCLE_ACCEPTING | LIFECYCLE_STOPPED => AdministrationAuditAdmissionError::Stopped,
         _ => AdministrationAuditAdmissionError::Stopped,
     }
@@ -5809,7 +5902,9 @@ fn ensure_command_accepting(lifecycle: &AtomicU8) -> Result<(), CommandExecution
     match lifecycle.load(Ordering::Acquire) {
         LIFECYCLE_ACCEPTING => Ok(()),
         LIFECYCLE_DRAINING => Err(CommandExecutionAdmissionError::Draining),
-        LIFECYCLE_FENCED => Err(CommandExecutionAdmissionError::Fenced),
+        LIFECYCLE_FENCED | LIFECYCLE_FENCED_STORAGE_EXHAUSTED => {
+            Err(CommandExecutionAdmissionError::Fenced)
+        }
         _ => Err(CommandExecutionAdmissionError::Stopped),
     }
 }
@@ -5817,7 +5912,9 @@ fn ensure_command_accepting(lifecycle: &AtomicU8) -> Result<(), CommandExecution
 fn command_lifecycle_error(lifecycle: &AtomicU8) -> CommandExecutionAdmissionError {
     match lifecycle.load(Ordering::Acquire) {
         LIFECYCLE_DRAINING => CommandExecutionAdmissionError::Draining,
-        LIFECYCLE_FENCED => CommandExecutionAdmissionError::Fenced,
+        LIFECYCLE_FENCED | LIFECYCLE_FENCED_STORAGE_EXHAUSTED => {
+            CommandExecutionAdmissionError::Fenced
+        }
         LIFECYCLE_ACCEPTING | LIFECYCLE_STOPPED => CommandExecutionAdmissionError::Stopped,
         _ => CommandExecutionAdmissionError::Stopped,
     }
@@ -5829,7 +5926,9 @@ fn ensure_control_plane_accepting(
     match lifecycle.load(Ordering::Acquire) {
         LIFECYCLE_ACCEPTING => Ok(()),
         LIFECYCLE_DRAINING => Err(ControlPlaneExecutionAdmissionError::Draining),
-        LIFECYCLE_FENCED => Err(ControlPlaneExecutionAdmissionError::Fenced),
+        LIFECYCLE_FENCED | LIFECYCLE_FENCED_STORAGE_EXHAUSTED => {
+            Err(ControlPlaneExecutionAdmissionError::Fenced)
+        }
         _ => Err(ControlPlaneExecutionAdmissionError::Stopped),
     }
 }
@@ -5837,7 +5936,9 @@ fn ensure_control_plane_accepting(
 fn control_plane_lifecycle_error(lifecycle: &AtomicU8) -> ControlPlaneExecutionAdmissionError {
     match lifecycle.load(Ordering::Acquire) {
         LIFECYCLE_DRAINING => ControlPlaneExecutionAdmissionError::Draining,
-        LIFECYCLE_FENCED => ControlPlaneExecutionAdmissionError::Fenced,
+        LIFECYCLE_FENCED | LIFECYCLE_FENCED_STORAGE_EXHAUSTED => {
+            ControlPlaneExecutionAdmissionError::Fenced
+        }
         LIFECYCLE_ACCEPTING | LIFECYCLE_STOPPED => ControlPlaneExecutionAdmissionError::Stopped,
         _ => ControlPlaneExecutionAdmissionError::Stopped,
     }
@@ -5848,7 +5949,9 @@ fn ensure_idempotency_inspection_accepting(
 ) -> Result<(), CommandIdempotencyInspectionError> {
     match lifecycle.load(Ordering::Acquire) {
         LIFECYCLE_ACCEPTING => Ok(()),
-        LIFECYCLE_FENCED => Err(CommandIdempotencyInspectionError::coordinator_fenced()),
+        LIFECYCLE_FENCED | LIFECYCLE_FENCED_STORAGE_EXHAUSTED => {
+            Err(CommandIdempotencyInspectionError::coordinator_fenced())
+        }
         LIFECYCLE_DRAINING | LIFECYCLE_STOPPED => {
             Err(CommandIdempotencyInspectionError::coordinator_stopped())
         }
@@ -5860,7 +5963,9 @@ fn idempotency_inspection_lifecycle_error(
     lifecycle: &AtomicU8,
 ) -> CommandIdempotencyInspectionError {
     match lifecycle.load(Ordering::Acquire) {
-        LIFECYCLE_FENCED => CommandIdempotencyInspectionError::coordinator_fenced(),
+        LIFECYCLE_FENCED | LIFECYCLE_FENCED_STORAGE_EXHAUSTED => {
+            CommandIdempotencyInspectionError::coordinator_fenced()
+        }
         LIFECYCLE_ACCEPTING | LIFECYCLE_DRAINING | LIFECYCLE_STOPPED => {
             CommandIdempotencyInspectionError::coordinator_stopped()
         }
@@ -5872,7 +5977,7 @@ fn lifecycle_state(lifecycle: &AtomicU8) -> CoordinatorLifecycleState {
     match lifecycle.load(Ordering::Acquire) {
         LIFECYCLE_ACCEPTING => CoordinatorLifecycleState::Accepting,
         LIFECYCLE_DRAINING => CoordinatorLifecycleState::Draining,
-        LIFECYCLE_FENCED => CoordinatorLifecycleState::Fenced,
+        LIFECYCLE_FENCED | LIFECYCLE_FENCED_STORAGE_EXHAUSTED => CoordinatorLifecycleState::Fenced,
         _ => CoordinatorLifecycleState::Stopped,
     }
 }

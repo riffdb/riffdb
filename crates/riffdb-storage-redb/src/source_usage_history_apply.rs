@@ -29,7 +29,7 @@ impl Drop for SourceHistoryPreinstall<'_, '_> {
         if let Some(raw) = self.raw.take()
             && raw.abort().is_err()
         {
-            self.controls.actual.shared.fence_writes();
+            self.controls.actual.shared.fence_writes(None);
         }
     }
 }
@@ -160,7 +160,7 @@ impl<'work> PreparedSourceHistoryControls<'work> {
         })();
         if let Err(error) = checked {
             if raw.abort().is_err() {
-                shared.fence_writes();
+                shared.fence_writes(None);
                 return Err(storage_error(StorageErrorKind::CommitStatusUnknown).into());
             }
             return Err(error.into());
@@ -318,7 +318,7 @@ impl<'turn, 'work: 'turn> SourceHistoryPreinstall<'turn, 'work> {
         if let Err(error) =
             shared.commit_with_prepared_source_usage_and_locator(raw, footprint, locator, physical)
         {
-            shared.fence_writes();
+            shared.fence_writes(error.capacity_refusal());
             return Err(SourceHistoryApplyFailure::Uncertain(error));
         }
         // Keep the actual mutation and Source lease live through BOTH physical
@@ -333,7 +333,7 @@ impl<'turn, 'work: 'turn> SourceHistoryPreinstall<'turn, 'work> {
                 mutation.verify_for_native_readback(self.controls.actual, self.lease)
             })();
         if finished.is_err() {
-            shared.fence_writes();
+            shared.fence_writes(None);
             return Err(SourceHistoryApplyFailure::Uncertain(storage_error(
                 StorageErrorKind::CommitStatusUnknown,
             )));
@@ -350,7 +350,7 @@ impl<'turn, 'work: 'turn> SourceHistoryPreinstall<'turn, 'work> {
             return SourceHistoryApplyFailure::Uncertain(error);
         };
         if raw.abort().is_err() {
-            self.controls.actual.shared.fence_writes();
+            self.controls.actual.shared.fence_writes(None);
             return SourceHistoryApplyFailure::Uncertain(storage_error(
                 StorageErrorKind::CommitStatusUnknown,
             ));

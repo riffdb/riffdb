@@ -1254,7 +1254,7 @@ fn every_live_database_engine_commit_routes_through_the_epoch_boundary() {
     );
     assert!(engine_commit.contains("publication.checked_add(2)"));
     assert!(engine_commit.contains("current.checked_add(1)"));
-    assert!(engine_commit.contains("self.fence_writes()"));
+    assert!(engine_commit.contains("self.fence_writes(None)"));
     // ADR-0399: the export ledger no longer installs a legacy table on open,
     // so it owns no write transaction at all.
     let export_ledger = without_whitespace(&production_source(
@@ -1412,7 +1412,7 @@ fn every_live_database_engine_commit_routes_through_the_epoch_boundary() {
     assert_eq!(control.matches(".commit()").count(), 0);
     assert!(control.contains("set_durability(Durability::Immediate)"));
     assert!(control.contains("shared.mutation_gate.acquire()?"));
-    assert!(control.contains("shared.fence_writes()"));
+    assert!(control.contains("shared.fence_writes(None)"));
     let deferred = store
         .split_once("fnapply_unpublished(")
         .expect("closed deferred commit path")
@@ -1689,7 +1689,7 @@ fn deferred_epoch_proves_one_private_frontier_before_durability() {
         .expect("epoch seal end")
         .0;
     assert!(seal.contains("if!self.private_frontier_is_equivalent(){"));
-    assert!(seal.contains("self.shared.fence_writes();"));
+    assert!(seal.contains("self.shared.fence_writes(None);"));
 }
 
 #[test]

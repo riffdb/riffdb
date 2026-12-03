@@ -153,6 +153,17 @@ impl Database {
         Self::in_scratch(scratch, profile, true, "")
     }
 
+    /// A database whose application commits use the `Hardened` redb commit
+    /// profile: each command commits synchronously, with no journal.
+    pub(crate) fn hardened(label: &str) -> TestResult<Self> {
+        Self::configured_with(
+            label,
+            Profile::Standard,
+            false,
+            "[server]\nredb_commit_profile = \"hardened\"\n",
+        )
+    }
+
     pub(crate) fn configured_with(
         label: &str,
         profile: Profile,

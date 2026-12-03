@@ -74,6 +74,26 @@ pub(crate) struct PendingCommandCore {
     last_rejection: Option<CandidateValidationRejection>,
 }
 
+impl PendingCommandCore {
+    /// How long storage may wait, off the writer lease, to admit this
+    /// command: until its request deadline, or its cancellation (`ADR-0420`
+    /// decision 8).
+    pub(crate) fn write_admission_wait(&self) -> riffdb_storage_api::WriteAdmissionWait {
+        riffdb_storage_api::WriteAdmissionWait::until(self.deadline).cancelled_by(
+            std::sync::Arc::new(RequestCancellation(self.cancellation.clone())),
+        )
+    }
+}
+
+/// A command request's cancellation, as storage observes it.
+struct RequestCancellation(CancellationToken);
+
+impl riffdb_storage_api::WriteAdmissionCancellation for RequestCancellation {
+    fn is_cancelled(&self) -> bool {
+        self.0.is_cancelled()
+    }
+}
+
 impl std::ops::Deref for PendingCommandAttempts {
     type Target = PendingCommandCore;
 
@@ -306,6 +326,13 @@ pub(crate) struct EvaluatedCommandAttempt {
     snapshot: MaterializedCommandSnapshot,
     evaluated: Arc<EvaluatedCommand>,
     prepared_body: Option<crate::command_index::PreparedCommandBody>,
+}
+
+impl EvaluatedCommandAttempt {
+    /// See [`PendingCommandCore::write_admission_wait`].
+    pub(crate) fn write_admission_wait(&self) -> riffdb_storage_api::WriteAdmissionWait {
+        self.state.write_admission_wait()
+    }
 }
 
 impl EvaluatedCommandAttempt {
@@ -1248,6 +1275,11 @@ pub(crate) struct TransactionLocalSerialGroupLease {
 }
 
 impl AcquiredCommandAttempt {
+    /// See [`PendingCommandCore::write_admission_wait`].
+    pub(crate) fn write_admission_wait(&self) -> riffdb_storage_api::WriteAdmissionWait {
+        self.state.write_admission_wait()
+    }
+
     pub(crate) const fn pending_state(&self) -> &PendingCommandAttempts {
         &self.state
     }
@@ -4807,7 +4839,7 @@ contract AttemptMaterialization version {version} {{
     fn commit_check_rejected_exhaustion_preserves_rejection_and_leaves_idempotency_key_reusable() {
         struct NoopLifecycle;
         impl crate::command_execution::CommandExecutionLifecycle for NoopLifecycle {
-            fn fence(&self) {
+            fn fence(&self, _cause: Option<riffdb_storage_api::StorageCapacityRefusal>) {
                 panic!("commit check rejection must not fence coordinator");
             }
             fn stop(&self) {

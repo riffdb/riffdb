@@ -13,16 +13,48 @@ fn overlay_stage_bound() -> usize {
     JOURNAL_STAGE_OVERLAY_MAX_PREDECESSOR_BYTES
 }
 
-/// How long a write above the overlay bound waits for the in-flight
-/// checkpoint before it is refused as overload (`ADR-0420` decision 8).
-const OVERLAY_ADMISSION_WAIT: Duration = Duration::from_secs(10);
+/// Progress steps one admission takes under the writer lease (publishing the
+/// pending prefix, installing a finished checkpoint, starting one) before it
+/// waits off the lease for the in-flight checkpoint.
+const OVERLAY_ADMISSION_PASSES: usize = 5;
 
-fn overlay_admission_wait() -> Duration {
-    #[cfg(feature = "test-fixtures")]
-    if crate::capacity_fixture::overlay_ceiling_armed() {
-        return crate::capacity_fixture::ARMED_OVERLAY_WAIT;
+/// How often a cancellable admission wait looks for its request's
+/// cancellation while it waits for the in-flight checkpoint.
+const ADMISSION_CANCELLATION_SLICE: Duration = Duration::from_millis(20);
+
+/// What a write above the overlay admission bound does next, decided under
+/// the writer lease (`ADR-0420` decision 8).
+pub(super) enum OverlayAdmission {
+    /// The overlay has headroom: stage under the held lease.
+    Admitted,
+    /// Release the lease and wait for this in-flight checkpoint, then retry.
+    AwaitCheckpoint(Arc<CheckpointCompletion>),
+}
+
+/// Waits, holding no storage lock, lease or gate, for `completion` until
+/// `wait` ends. A wait that ends first, or whose request is cancelled, is the
+/// write's refusal before durability as retryable overload (`ADR-0420`
+/// decision 8).
+pub(super) fn await_checkpoint_for_admission(
+    completion: &CheckpointCompletion,
+    wait: &riffdb_storage_api::WriteAdmissionWait,
+) -> Result<(), StorageError> {
+    loop {
+        if wait.is_over() {
+            return Err(StorageError::capacity_refused(
+                StorageCapacityRefusal::OverlayCeiling,
+            ));
+        }
+        let until = if wait.is_cancellable() {
+            wait.ends_at()
+                .min(Instant::now() + ADMISSION_CANCELLATION_SLICE)
+        } else {
+            wait.ends_at()
+        };
+        if completion.wait_until(until) {
+            return Ok(());
+        }
     }
-    OVERLAY_ADMISSION_WAIT
 }
 
 enum JournalRuntimePurpose {
@@ -92,7 +124,7 @@ struct JournalRotationFailureFence<'a>(Option<&'a SharedRedb>);
 impl Drop for JournalRotationFailureFence<'_> {
     fn drop(&mut self) {
         if let Some(shared) = self.0 {
-            shared.fence_writes();
+            shared.fence_writes(None);
         }
     }
 }
@@ -435,17 +467,20 @@ impl SharedRedb {
         Ok(())
     }
 
-    /// Admits a stage only below the overlay bound. Above it the write waits
-    /// for the in-flight checkpoint to drain the overlay; when that wait's
-    /// deadline expires first, or no checkpoint can drain it, the write is
-    /// refused before durability as retryable overload (`ADR-0420`
-    /// decision 8).
-    pub(super) fn ensure_overlay_stage_headroom(self: &Arc<Self>) -> Result<(), StorageError> {
+    /// Under the writer lease: admits a stage only below the overlay bound.
+    /// Above it this publishes the pending prefix, installs a finished
+    /// checkpoint or starts one, and otherwise names the in-flight checkpoint
+    /// the caller waits for off the lease (`ADR-0420` decision 8). When no
+    /// checkpoint can start to drain the stage the write is refused with the
+    /// prior non-retryable `LimitExceeded`, or for exhausted storage when
+    /// that is why it could not start.
+    pub(super) fn overlay_stage_admission(
+        self: &Arc<Self>,
+    ) -> Result<OverlayAdmission, StorageError> {
         let bound = overlay_stage_bound();
-        let deadline = Instant::now() + overlay_admission_wait();
-        for _ in 0..5 {
+        for _ in 0..OVERLAY_ADMISSION_PASSES {
             if self.private_overlay_charged_bytes()? <= bound {
-                return Ok(());
+                return Ok(OverlayAdmission::Admitted);
             }
             let has_unpublished = {
                 let runtime = self.journal_runtime()?;
@@ -458,31 +493,38 @@ impl SharedRedb {
                 continue;
             }
             if self.async_checkpoint_in_flight()? {
-                let completion = self
-                    .journal_checkpoint
-                    .lock()
-                    .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?
-                    .as_ref()
-                    .and_then(|state| state.completion.clone());
-                if let Some(completion) = completion
-                    && !completion.wait_until(deadline)
-                {
-                    return Err(StorageError::capacity_refused(
-                        StorageCapacityRefusal::OverlayCeiling,
-                    ));
-                }
+                // Installs a finished checkpoint; an observed failure fences
+                // writes with its cause and refuses this one.
                 self.poll_async_checkpoint_locked(false)?;
+                if let Some(completion) = self.in_flight_checkpoint_completion()? {
+                    return Ok(OverlayAdmission::AwaitCheckpoint(completion));
+                }
                 continue;
             }
+            // A start that fails for exhausted storage refuses as such.
             self.maybe_start_async_checkpoint()?;
             if !self.async_checkpoint_in_flight()? {
-                return Err(StorageError::capacity_refused(
-                    StorageCapacityRefusal::OverlayCeiling,
-                ));
+                return Err(storage_error(StorageErrorKind::LimitExceeded));
             }
         }
-        self.fence_writes();
-        Err(storage_error(StorageErrorKind::InvariantViolation))
+        match self.in_flight_checkpoint_completion()? {
+            Some(completion) => Ok(OverlayAdmission::AwaitCheckpoint(completion)),
+            None => Err(StorageError::capacity_refused(
+                StorageCapacityRefusal::OverlayCeiling,
+            )),
+        }
+    }
+
+    /// The completion of the checkpoint still materializing, if one is.
+    fn in_flight_checkpoint_completion(
+        &self,
+    ) -> Result<Option<Arc<CheckpointCompletion>>, StorageError> {
+        Ok(self
+            .journal_checkpoint
+            .lock()
+            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?
+            .as_ref()
+            .and_then(|state| state.completion.clone()))
     }
 
     pub(super) fn maybe_start_async_checkpoint(self: &Arc<Self>) -> Result<(), StorageError> {
@@ -714,7 +756,7 @@ impl SharedRedb {
                 != runtime.last_administration_sequence
             || covered_view.overlay().terminal_frame_hash() != runtime.last_hash
         {
-            self.fence_writes();
+            self.fence_writes(None);
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
         if covered_view.overlay().transition_count() != runtime.suffix_transitions
@@ -750,7 +792,7 @@ impl SharedRedb {
             // would be unrecoverable after a crash between its commit and its
             // header. Every store a release opens is Fresh V3 (ADR-0399).
             if runtime.changelog_history.is_none() {
-                self.fence_writes();
+                self.fence_writes(None);
                 return Err(storage_error(StorageErrorKind::InvariantViolation));
             }
             let in_place = if on_demand && !scheduled && !forced {
@@ -914,7 +956,7 @@ impl SharedRedb {
         if last_frame.extent_generation != runtime.lane.generation()
             || last_frame.frame_hash != runtime.last_hash
         {
-            self.fence_writes();
+            self.fence_writes(None);
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
         let cut = crate::journal::InPlaceCut {
@@ -999,7 +1041,7 @@ impl SharedRedb {
                     &worker_shared.path,
                 );
                 #[cfg(feature = "test-fixtures")]
-                crate::capacity_fixture::hold_checkpoint_while_overlay_armed();
+                crate::capacity_fixture::hold_checkpoint_while_requested();
                 if let Some(cut) = &cut {
                     crate::journal::reach_in_place_anchor_point(
                         crate::journal::InPlaceAnchorPoint::BeforeCommit,
@@ -1072,4 +1114,63 @@ struct PreparedCheckpoint {
     locator_descriptor: crate::locator_memory::LocatorCharge,
     overlay_charge: usize,
     checkpoint_triggers: [bool; 4],
+}
+
+#[cfg(test)]
+mod admission_wait_tests {
+    use super::*;
+
+    fn is_overlay_refusal(result: Result<(), StorageError>) -> bool {
+        result.is_err_and(|error| {
+            error.capacity_refusal() == Some(StorageCapacityRefusal::OverlayCeiling)
+        })
+    }
+
+    // req: TXN-042
+    #[test]
+    fn an_admission_wait_ends_at_its_deadline_as_an_overlay_refusal() {
+        let completion = CheckpointCompletion::default();
+        let started = Instant::now();
+        let wait = riffdb_storage_api::WriteAdmissionWait::until(
+            started + riffdb_storage_api::WRITE_ADMISSION_REFUSAL_LEAD + Duration::from_millis(30),
+        );
+        assert!(is_overlay_refusal(await_checkpoint_for_admission(
+            &completion,
+            &wait
+        )));
+        assert!(Instant::now() >= wait.ends_at());
+        // A deadline already passed refuses without waiting at all.
+        let passed = riffdb_storage_api::WriteAdmissionWait::until(started);
+        assert!(is_overlay_refusal(await_checkpoint_for_admission(
+            &completion,
+            &passed
+        )));
+    }
+
+    // req: TXN-042
+    #[test]
+    fn a_cancelled_admission_wait_ends_before_its_deadline() {
+        let completion = CheckpointCompletion::default();
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let far = Instant::now() + Duration::from_secs(3_600);
+        let wait = riffdb_storage_api::WriteAdmissionWait::until(far)
+            .cancelled_by(Arc::clone(&cancelled) as _);
+        cancelled.store(true, Ordering::Release);
+        assert!(is_overlay_refusal(await_checkpoint_for_admission(
+            &completion,
+            &wait
+        )));
+        assert!(Instant::now() < far);
+    }
+
+    // req: TXN-042
+    #[test]
+    fn a_finished_checkpoint_admits_the_waiting_write() {
+        let completion = Arc::new(CheckpointCompletion::default());
+        CheckpointPublisher(Arc::clone(&completion)).publish(Ok(()));
+        let wait = riffdb_storage_api::WriteAdmissionWait::until(
+            Instant::now() + Duration::from_secs(3_600),
+        );
+        assert!(await_checkpoint_for_admission(&completion, &wait).is_ok());
+    }
 }

@@ -3638,12 +3638,16 @@ impl RedbOperationalPorts {
         &self,
         intents: &[&ServiceAuditAppendIntentV1],
     ) -> Result<(RedbWriteAccess, bool), StorageError> {
+        // ADR-0420 decision 8: a wait for an in-flight checkpoint ends with
+        // the earliest request deadline of the group.
+        let wait = riffdb_storage_api::service_audit_admission_wait(intents.iter().copied());
         if only_primary_fence_audits(intents.iter().copied()) {
-            let access = self.begin_primary_fence_audit_write()?;
+            let access = self.begin_primary_fence_audit_write(&wait)?;
             Ok((access, self.proposal_sealed()))
         } else {
-            self.begin_attributed_write(
+            self.begin_attributed_write_within(
                 riffdb_storage_api::ChangelogAttributionV3::DirectApplicationOrServiceAuditGroup,
+                &wait,
             )
             .map(|access| (access, false))
         }
@@ -3906,11 +3910,15 @@ impl ServiceAuditAppendRepository for RedbOperationalPorts {
         {
             return Err(storage_error(StorageErrorKind::LimitExceeded));
         }
+        let wait = riffdb_storage_api::service_audit_admission_wait(intents);
         let (access, fence_only) = if only_primary_fence_audits(intents.iter()) {
-            let access = self.begin_deferred_primary_fence_audit_write()?;
+            let access = self.begin_deferred_primary_fence_audit_write(&wait)?;
             (access, self.proposal_sealed())
         } else {
-            (self.begin_deferred_service_audit_write()?, false)
+            (
+                self.begin_deferred_service_audit_write_within(&wait)?,
+                false,
+            )
         };
         validate_administration_tail(&access)?;
         let distinct_requests = intents

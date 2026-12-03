@@ -32,6 +32,9 @@ pub(crate) struct ServiceAuditInput {
     targets: ServiceAuditTargetsV1,
     approval_id: Option<ApprovalId>,
     link: ServiceAuditLinkV1,
+    /// The request deadline bounding storage's wait for capacity (`ADR-0420`
+    /// decision 8); none for a saga step, which no request deadline bounds.
+    admission_deadline: Option<riffdb_commit::AuditAdmissionDeadline>,
 }
 
 impl ServiceAuditInput {
@@ -60,6 +63,9 @@ impl ServiceAuditInput {
             targets,
             approval_id,
             link,
+            admission_deadline: Some(riffdb_commit::AuditAdmissionDeadline::new(
+                context.control().deadline(),
+            )),
         })
     }
 
@@ -91,6 +97,7 @@ impl ServiceAuditInput {
             targets,
             approval_id,
             link,
+            admission_deadline: None,
         })
     }
 }
@@ -182,6 +189,10 @@ impl AdministrationAuditInputView for ServiceAuditInput {
 
     fn link(&self) -> &ServiceAuditLinkV1 {
         &self.link
+    }
+
+    fn admission_deadline(&self) -> Option<&riffdb_commit::AuditAdmissionDeadline> {
+        self.admission_deadline.as_ref()
     }
 }
 

@@ -783,6 +783,9 @@ pub enum ControlPlaneExecutionErrorKind {
     CoordinatorStopped,
     /// An earlier uncertain authoritative write fenced this work.
     CoordinatorFenced,
+    /// Storage refused the transition before durability for capacity
+    /// (`ADR-0420` decision 8).
+    StorageCapacity(riffdb_storage_api::StorageCapacityRefusal),
 }
 
 impl ControlPlaneExecutionErrorKind {
@@ -795,6 +798,7 @@ impl ControlPlaneExecutionErrorKind {
             Self::InternalDefect => "control-plane execution encountered an internal defect",
             Self::CoordinatorStopped => "command coordinator stopped",
             Self::CoordinatorFenced => "command coordinator fenced authoritative writes",
+            Self::StorageCapacity(_) => "control-plane storage refused the write for capacity",
         }
     }
 }
@@ -1726,7 +1730,10 @@ fn classify_read_error(
 ) -> ControlPlaneExecutionError {
     if error.kind() == StorageErrorKind::Unavailable {
         ControlPlaneExecutionError {
-            kind: ControlPlaneExecutionErrorKind::StorageUnavailable,
+            kind: error.capacity_refusal().map_or(
+                ControlPlaneExecutionErrorKind::StorageUnavailable,
+                ControlPlaneExecutionErrorKind::StorageCapacity,
+            ),
             detail: ControlPlaneExecutionErrorDetail::Storage(error),
         }
     } else {
@@ -1744,7 +1751,10 @@ fn classify_write_error(
 ) -> ControlPlaneExecutionError {
     match error.kind() {
         StorageErrorKind::Unavailable => ControlPlaneExecutionError {
-            kind: ControlPlaneExecutionErrorKind::StorageUnavailable,
+            kind: error.capacity_refusal().map_or(
+                ControlPlaneExecutionErrorKind::StorageUnavailable,
+                ControlPlaneExecutionErrorKind::StorageCapacity,
+            ),
             detail: ControlPlaneExecutionErrorDetail::Storage(error),
         },
         StorageErrorKind::LimitExceeded => ControlPlaneExecutionError {
@@ -1752,7 +1762,7 @@ fn classify_write_error(
             detail: ControlPlaneExecutionErrorDetail::Storage(error),
         },
         StorageErrorKind::CommitStatusUnknown => {
-            lifecycle.fence();
+            lifecycle.fence(error.capacity_refusal());
             ControlPlaneExecutionError {
                 kind: ControlPlaneExecutionErrorKind::OutcomeUnknown,
                 detail: ControlPlaneExecutionErrorDetail::Storage(error),
@@ -1777,6 +1787,16 @@ fn classify_required_audit_write_error(
     error: StorageError,
     lifecycle: &dyn CommandExecutionLifecycle,
 ) -> ControlPlaneExecutionError {
+    // ADR-0420 decision 8: a capacity refusal wrote nothing and stops
+    // nothing; it reaches the caller typed.
+    if let Some(reason) = error.capacity_refusal()
+        && error.kind() == StorageErrorKind::Unavailable
+    {
+        return ControlPlaneExecutionError {
+            kind: ControlPlaneExecutionErrorKind::StorageCapacity(reason),
+            detail: ControlPlaneExecutionErrorDetail::Storage(error),
+        };
+    }
     if error.kind() == StorageErrorKind::Unavailable {
         lifecycle.stop();
         ControlPlaneExecutionError {

@@ -233,8 +233,21 @@ pub trait DeferredCommandEpochPort {
     /// Backend-owned epoch state. It owns the writer exclusion boundary.
     type Epoch: DeferredCommandEpoch;
 
-    /// Begins one standard-profile durability epoch at the current durable root.
-    fn begin_deferred_command_epoch(&self) -> Result<Self::Epoch, StorageError>;
+    /// Begins one standard-profile durability epoch at the current durable
+    /// root. While the overlay is at its admission bound the epoch waits, off
+    /// the writer lease, for the in-flight checkpoint until `wait` ends, and
+    /// is then refused before durability as overload (`ADR-0420` decision 8).
+    fn begin_deferred_command_epoch_within(
+        &self,
+        wait: &crate::WriteAdmissionWait,
+    ) -> Result<Self::Epoch, StorageError>;
+
+    /// [`Self::begin_deferred_command_epoch_within`] for an epoch no request
+    /// deadline bounds: it waits at most
+    /// [`crate::UNREQUESTED_WRITE_ADMISSION_WAIT`].
+    fn begin_deferred_command_epoch(&self) -> Result<Self::Epoch, StorageError> {
+        self.begin_deferred_command_epoch_within(&crate::WriteAdmissionWait::unrequested())
+    }
 }
 
 /// Consuming state for one bounded unpublished durability epoch.

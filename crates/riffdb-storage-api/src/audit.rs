@@ -78,7 +78,22 @@ pub struct ServiceAuditAppendIntentV1 {
     approval_id: Option<ApprovalId>,
     link: ServiceAuditLinkV1,
     semantic_bytes: usize,
+    admission_deadline: AdmissionDeadline,
 }
+
+/// A process-local request deadline carried beside an intent. It is not part
+/// of the intent's identity: two intents for the same record are equal
+/// whatever their deadlines.
+#[derive(Clone, Copy, Debug, Default)]
+struct AdmissionDeadline(Option<std::time::Instant>);
+
+impl PartialEq for AdmissionDeadline {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for AdmissionDeadline {}
 
 impl ServiceAuditAppendIntentV1 {
     /// Constructs a bounded record input with no caller-selected sequence.
@@ -119,6 +134,7 @@ impl ServiceAuditAppendIntentV1 {
             approval_id,
             link,
             semantic_bytes,
+            admission_deadline: AdmissionDeadline(None),
         })
     }
 
@@ -245,8 +261,41 @@ impl ServiceAuditAppendIntentV1 {
             approval_id: start.approval_id.clone(),
             link,
             semantic_bytes,
+            admission_deadline: AdmissionDeadline(None),
         })
     }
+
+    /// Bounds how long storage may wait for capacity before admitting this
+    /// append: its request's deadline (`ADR-0420` decision 8). Process-local;
+    /// never part of the record.
+    #[must_use]
+    pub const fn with_admission_deadline(mut self, deadline: std::time::Instant) -> Self {
+        self.admission_deadline = AdmissionDeadline(Some(deadline));
+        self
+    }
+
+    /// The request deadline bounding this append's wait for capacity, if any.
+    #[must_use]
+    pub const fn admission_deadline(&self) -> Option<std::time::Instant> {
+        self.admission_deadline.0
+    }
+}
+
+/// The wait for capacity of an append group: until its earliest request
+/// deadline, or [`crate::WriteAdmissionWait::unrequested`] when no intent
+/// carries one (`ADR-0420` decision 8).
+#[must_use]
+pub fn service_audit_admission_wait<'a>(
+    intents: impl IntoIterator<Item = &'a ServiceAuditAppendIntentV1>,
+) -> crate::WriteAdmissionWait {
+    intents
+        .into_iter()
+        .filter_map(ServiceAuditAppendIntentV1::admission_deadline)
+        .min()
+        .map_or_else(
+            crate::WriteAdmissionWait::unrequested,
+            crate::WriteAdmissionWait::until,
+        )
 }
 
 /// Principal-less start input accepted only by the compound bootstrap transition.

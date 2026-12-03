@@ -86,13 +86,14 @@ command does not reopen admission. See [follower administration](../operations/F
 Storage refuses a write for capacity before it is durable, with one of two
 typed codes, never `StorageUnavailable` (`ADR-0420` decision 8).
 `RDB-CAPACITY-0101` (`overloaded`, `RESOURCE_EXHAUSTED`, `retry` recovery,
-`retry_later` fix) means the write waited its bounded time for a checkpoint
-to drain the journal overlay and the overlay stayed above its bound; a later
+`retry_later` fix) means the write waited for a checkpoint to drain the
+journal overlay until just before its own request deadline, and the overlay
+stayed above its bound; the refusal arrives within that deadline and a later
 attempt can succeed. `RDB-CAPACITY-0102` (`storage_capacity_exhausted`,
 `RESOURCE_EXHAUSTED`, HTTP 507, `contact_operator` recovery,
 `free_storage_or_retain_less` fix, message "database storage capacity is
 exhausted") means storage has no room left: the device was full when a
-checkpoint or a journal extent was written, or the command locator memory
+checkpoint, a commit or a journal extent was written, or the command locator memory
 pool is exhausted. Retrying does not help until an operator frees storage or
 retains less history. Neither refusal fails readiness, and every write
 acknowledged before it is kept. Each also logs `RDB-LOG-0311`; see

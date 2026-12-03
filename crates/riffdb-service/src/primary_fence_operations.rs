@@ -80,7 +80,12 @@ pub(crate) async fn execute(
     let execution = match receipt.completion().await {
         Ok(execution) => execution,
         Err(error) => {
+            let capacity = service.control_plane_capacity_refusal(error.kind());
             let (phase, failure) = match error.kind() {
+                _ if let Some(reason) = capacity => (
+                    ServiceAuditPhaseV1::Failed,
+                    service.storage_capacity_refusal(reason),
+                ),
                 ControlPlaneExecutionErrorKind::AuthorizationDenied => (
                     ServiceAuditPhaseV1::Denied,
                     PublicError::authorization_denied(),
@@ -100,12 +105,14 @@ pub(crate) async fn execute(
                     PublicError::storage_unavailable(),
                 ),
             };
-            if matches!(
-                error.kind(),
-                ControlPlaneExecutionErrorKind::OutcomeUnknown
-                    | ControlPlaneExecutionErrorKind::CoordinatorFenced
-                    | ControlPlaneExecutionErrorKind::InternalDefect
-            ) {
+            if capacity.is_none()
+                && matches!(
+                    error.kind(),
+                    ControlPlaneExecutionErrorKind::OutcomeUnknown
+                        | ControlPlaneExecutionErrorKind::CoordinatorFenced
+                        | ControlPlaneExecutionErrorKind::InternalDefect
+                )
+            {
                 service
                     .providers
                     .health
@@ -157,7 +164,10 @@ async fn admission_failure(
         }
         return PublicError::primary_fenced().into();
     }
-    if error == ControlPlaneExecutionAdmissionError::Fenced {
+    let capacity = (error == ControlPlaneExecutionAdmissionError::Fenced)
+        .then(|| service.coordinator_capacity_fence())
+        .flatten();
+    if capacity.is_none() && error == ControlPlaneExecutionAdmissionError::Fenced {
         service
             .providers
             .health
@@ -168,7 +178,11 @@ async fn admission_failure(
         context,
         begun,
         ServiceAuditPhaseV1::Failed,
-        PublicError::storage_unavailable().into(),
+        capacity
+            .map_or_else(PublicError::storage_unavailable, |reason| {
+                service.storage_capacity_refusal(reason)
+            })
+            .into(),
     )
     .await
 }

@@ -14,7 +14,7 @@ impl RedbOperationalPorts {
     pub(crate) fn begin_stage_local_write(&self) -> Result<StageLocalWriteAccess, StorageError> {
         let lease = self.shared.mutation_gate.acquire()?;
         if self.shared.write_fenced.load(Ordering::Acquire) {
-            return Err(storage_error(StorageErrorKind::Unavailable));
+            return Err(self.shared.fenced_write_refusal());
         }
         if self.shared.open_mode.is_source() {
             self.shared.publish_pending_journal_prefix()?;
@@ -109,7 +109,7 @@ impl StageLocalWriteAccess {
             crate::source_continuation::SourceContinuationFootprint::unknown(),
             capability,
         ) {
-            self.shared.fence_writes();
+            self.shared.fence_writes(error.capacity_refusal());
             return Err(error);
         }
         self.shared.after_test_commit(operation)?;

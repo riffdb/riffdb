@@ -1477,6 +1477,11 @@ fn bootstrap_admission_failure(
     if error == ControlPlaneExecutionAdmissionError::PrimaryFenced {
         return PublicError::primary_fenced().into();
     }
+    if error == ControlPlaneExecutionAdmissionError::Fenced
+        && let Some(reason) = service.coordinator_capacity_fence()
+    {
+        return service.storage_capacity_refusal(reason).into();
+    }
     if error == ControlPlaneExecutionAdmissionError::Fenced {
         service
             .providers
@@ -1490,7 +1495,13 @@ fn bootstrap_execution_failure(
     service: &RiffDbServiceInner,
     error: ControlPlaneExecutionError,
 ) -> ServiceFailure {
+    if let Some(reason) = service.control_plane_capacity_refusal(error.kind()) {
+        return service.storage_capacity_refusal(reason).into();
+    }
     match error.kind() {
+        ControlPlaneExecutionErrorKind::StorageCapacity(reason) => {
+            service.storage_capacity_refusal(reason).into()
+        }
         ControlPlaneExecutionErrorKind::OutcomeUnknown => {
             service
                 .providers
@@ -1591,6 +1602,18 @@ async fn finish_control_plane_execution(
             )
             .into(),
         ),
+        ControlPlaneExecutionErrorKind::StorageCapacity(reason) => (
+            ServiceAuditPhaseV1::Failed,
+            service.storage_capacity_refusal(reason).into(),
+        ),
+        ControlPlaneExecutionErrorKind::CoordinatorFenced
+            if let Some(reason) = service.coordinator_capacity_fence() =>
+        {
+            (
+                ServiceAuditPhaseV1::Failed,
+                service.storage_capacity_refusal(reason).into(),
+            )
+        }
         ControlPlaneExecutionErrorKind::StorageUnavailable
         | ControlPlaneExecutionErrorKind::CoordinatorStopped
         | ControlPlaneExecutionErrorKind::CoordinatorFenced => (
@@ -1598,11 +1621,14 @@ async fn finish_control_plane_execution(
             PublicError::storage_unavailable().into(),
         ),
     };
-    if matches!(
-        error.kind(),
-        ControlPlaneExecutionErrorKind::OutcomeUnknown
-            | ControlPlaneExecutionErrorKind::CoordinatorFenced
-    ) {
+    let capacity = service.control_plane_capacity_refusal(error.kind());
+    if capacity.is_none()
+        && matches!(
+            error.kind(),
+            ControlPlaneExecutionErrorKind::OutcomeUnknown
+                | ControlPlaneExecutionErrorKind::CoordinatorFenced
+        )
+    {
         service
             .providers
             .health
@@ -1616,7 +1642,13 @@ async fn finish_control_plane_execution(
         return match error.kind() {
             ControlPlaneExecutionErrorKind::AuthorizationDenied => failure,
             ControlPlaneExecutionErrorKind::OutcomeUnknown => PublicError::outcome_unknown().into(),
-            _ => PublicError::storage_unavailable().into(),
+            _ if capacity.is_some() => failure,
+            _ => match audit_failure.cause() {
+                crate::orchestration::AuditFailureCause::StorageCapacity(reason) => {
+                    service.storage_capacity_refusal(reason).into()
+                }
+                _ => PublicError::storage_unavailable().into(),
+            },
         };
     }
     failure
@@ -1635,6 +1667,18 @@ async fn finish_control_plane_admission(
             begun,
             ServiceAuditPhaseV1::Denied,
             PublicError::primary_fenced().into(),
+        )
+        .await;
+    }
+    if error == ControlPlaneExecutionAdmissionError::Fenced
+        && let Some(reason) = service.coordinator_capacity_fence()
+    {
+        return finish_mutation_failure(
+            service,
+            context,
+            begun,
+            ServiceAuditPhaseV1::Failed,
+            service.storage_capacity_refusal(reason).into(),
         )
         .await;
     }

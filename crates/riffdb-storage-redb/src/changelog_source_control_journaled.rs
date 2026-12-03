@@ -506,8 +506,11 @@ impl ReplicationSourceControl {
 }
 
 fn capture(shared: &Arc<SharedRedb>) -> Result<AdmissionAttempt<ValidationSource>, StorageError> {
-    if shared.write_fenced.load(Ordering::Acquire) || shared.is_follower_mode() {
+    if shared.is_follower_mode() {
         return Err(storage_error(StorageErrorKind::Unavailable));
+    }
+    if shared.write_fenced.load(Ordering::Acquire) {
+        return Err(shared.fenced_write_refusal());
     }
     if shared.journal_seal_publication_pending()? {
         return Ok(AdmissionAttempt::Yielded(

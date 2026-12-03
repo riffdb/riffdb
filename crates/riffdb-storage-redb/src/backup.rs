@@ -3631,8 +3631,9 @@ pub(crate) fn backup_journal_error(error: crate::journal::JournalIoError) -> Sto
         crate::journal::JournalIoError::Corrupt => corrupt(),
         crate::journal::JournalIoError::LegacyFormat => crate::store::legacy_journal_error(),
         crate::journal::JournalIoError::Capacity => limit_exceeded(),
-        crate::journal::JournalIoError::StorageExhausted => limit_exceeded()
-            .with_capacity_refusal(riffdb_storage_api::StorageCapacityRefusal::StorageExhausted),
+        crate::journal::JournalIoError::StorageExhausted => StorageError::capacity_refused(
+            riffdb_storage_api::StorageCapacityRefusal::StorageExhausted,
+        ),
         crate::journal::JournalIoError::Io | crate::journal::JournalIoError::Stopped => {
             storage_error(StorageErrorKind::Unavailable)
         }

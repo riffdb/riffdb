@@ -220,6 +220,17 @@ fn is_capacity_overload(failure: &ServiceFailure) -> bool {
     )
 }
 
+/// The capacity refusal a failure reports, by its public kind.
+fn storage_capacity_reason(failure: &ServiceFailure) -> Option<crate::StorageCapacityRefusal> {
+    match failure.public_error()?.kind() {
+        PublicErrorKind::Overloaded => Some(crate::StorageCapacityRefusal::OverlayCeiling),
+        PublicErrorKind::StorageCapacityExhausted => {
+            Some(crate::StorageCapacityRefusal::StorageExhausted)
+        }
+        _ => None,
+    }
+}
+
 impl CommandApplication for RiffDbService {
     fn execute_command(
         &self,
@@ -3126,7 +3137,7 @@ async fn terminate_mutation(
     if let Some(begun) = begun {
         return finish_failure(service, context, begun, failure, terminal).await;
     }
-    if service
+    if let Err(error) = service
         .append_prestart_terminal_if_intrinsic(
             context,
             ServiceOperationV1::ExecuteCommand,
@@ -3135,9 +3146,14 @@ async fn terminate_mutation(
             terminal.phase(&failure),
         )
         .await
-        .is_err()
     {
-        return PublicError::storage_unavailable().into();
+        // A capacity refusal of the audit keeps the command's own capacity
+        // refusal, or reports its own (`ADR-0420` decision 8).
+        return match (is_capacity_overload(&failure), is_capacity_overload(&error)) {
+            (true, true) => failure,
+            (_, true) => error,
+            _ => PublicError::storage_unavailable().into(),
+        };
     }
     failure
 }
@@ -3206,7 +3222,16 @@ async fn finish_failure_with_link(
     {
         // ADR-0205 Decision 7: preserve the terminal-audit append's exact cause
         // instead of replacing it with an unconditional subsystem cause.
-        service.note_audit_failure_with_cause(begun.operation(), audit_failure.cause());
+        // ADR-0420 decision 8: the request-scoped terminal audit of a write
+        // storage refused for capacity met that same pressure; it is noted as
+        // the capacity refusal and never counts toward the readiness stop.
+        let noted = match (audit_failure.cause(), storage_capacity_reason(&failure)) {
+            (AuditFailureCause::RequestScoped, Some(reason)) => {
+                AuditFailureCause::StorageCapacity(reason)
+            }
+            (cause, _) => cause,
+        };
+        service.note_audit_failure_with_cause(begun.operation(), noted);
         // F-108: an already-durable or outcome-uncertain command MUST report
         // `outcome_unknown` if its terminal audit fails; otherwise preserve
         // typed capacity overload and non-retryable internal defects so a
@@ -3621,6 +3646,14 @@ fn map_command_admission(
         CommandExecutionAdmissionError::Draining | CommandExecutionAdmissionError::Stopped => {
             PublicError::storage_unavailable().into()
         }
+        // ADR-0420 decision 8: a coordinator fenced by a write that failed
+        // for exhausted storage refuses later work for capacity, and
+        // readiness stays up.
+        CommandExecutionAdmissionError::Fenced
+            if let Some(reason) = service.coordinator_capacity_fence() =>
+        {
+            service.storage_capacity_refusal(reason).into()
+        }
         CommandExecutionAdmissionError::Fenced => {
             service.providers.health.fail_authoritative_readiness(
                 crate::AuthoritativeReadinessFailure::CoordinatorFenced,
@@ -3638,6 +3671,11 @@ fn map_idempotency_inspection(
         CommandIdempotencyInspectionErrorKind::StorageUnavailable
         | CommandIdempotencyInspectionErrorKind::CoordinatorStopped => {
             PublicError::storage_unavailable().into()
+        }
+        CommandIdempotencyInspectionErrorKind::CoordinatorFenced
+            if let Some(reason) = service.coordinator_capacity_fence() =>
+        {
+            service.storage_capacity_refusal(reason).into()
         }
         CommandIdempotencyInspectionErrorKind::CoordinatorFenced => {
             service.providers.health.fail_authoritative_readiness(
@@ -3726,6 +3764,14 @@ fn map_command_execution(
             ),
             TerminalKind::Ordinary,
         ),
+        CommandExecutionErrorKind::CoordinatorFenced
+            if let Some(reason) = service.coordinator_capacity_fence() =>
+        {
+            (
+                service.storage_capacity_refusal(reason).into(),
+                TerminalKind::Ordinary,
+            )
+        }
         CommandExecutionErrorKind::CoordinatorFenced => {
             service.providers.health.fail_authoritative_readiness(
                 crate::AuthoritativeReadinessFailure::CoordinatorFenced,

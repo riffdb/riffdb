@@ -9,7 +9,7 @@ impl SharedRedb {
             Ok(checkpoint) => checkpoint,
             Err(poisoned) => {
                 drop(poisoned.into_inner());
-                self.fence_writes();
+                self.fence_writes(None);
                 return Err(storage_error(StorageErrorKind::CommitStatusUnknown));
             }
         };
@@ -20,7 +20,7 @@ impl SharedRedb {
             Ok(runtime) => runtime,
             Err(poisoned) => {
                 drop(poisoned.into_inner());
-                self.fence_writes();
+                self.fence_writes(None);
                 return Err(storage_error(StorageErrorKind::CommitStatusUnknown));
             }
         };
@@ -34,7 +34,7 @@ impl SharedRedb {
             return Ok(());
         };
         if let Err(error) = result {
-            self.fence_writes();
+            self.fence_writes(error.capacity_refusal());
             return Err(error.clone());
         }
         let batch = state.batch.clone();
@@ -53,7 +53,7 @@ impl SharedRedb {
             if read_commit_tail(&root)? != batch.last_sequence
                 || read_administration_tail(&root)? != batch.last_administration_sequence
             {
-                self.fence_writes();
+                self.fence_writes(None);
                 return Err(storage_error(StorageErrorKind::InvariantViolation));
             }
             if covered_view.overlay().published_application() != batch.last_sequence
@@ -61,7 +61,7 @@ impl SharedRedb {
                     != batch.last_administration_sequence
                 || covered_view.overlay().terminal_frame_hash() != batch.last_hash
             {
-                self.fence_writes();
+                self.fence_writes(None);
                 return Err(storage_error(StorageErrorKind::InvariantViolation));
             }
             // Capacity refusal while preparing the exact rebase leaves the
@@ -75,7 +75,7 @@ impl SharedRedb {
                 .as_ref()
                 .is_none_or(|private| !private.same_allocation(&current))
             {
-                self.fence_writes();
+                self.fence_writes(None);
                 return Err(storage_error(StorageErrorKind::InvariantViolation));
             }
             let successor = {
@@ -153,7 +153,7 @@ impl SharedRedb {
                         StorageErrorKind::Unavailable | StorageErrorKind::LimitExceeded
                     )
                 {
-                    self.fence_writes();
+                    self.fence_writes(None);
                 }
                 Err(error)
             }

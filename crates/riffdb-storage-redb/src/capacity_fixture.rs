@@ -2,65 +2,62 @@
 //! `ADR-0420` decision 8 through a real daemon. No other build reads them.
 //!
 //! - `RIFFDB_TEST_OVERLAY_CEILING_ARM=<path>`: while `<path>` exists the
-//!   overlay admission bound is zero, a checkpoint started meanwhile waits
-//!   a second before materializing, and a write's wait for that checkpoint
-//!   is [`ARMED_OVERLAY_WAIT`].
-//! - `RIFFDB_TEST_STORAGE_EXHAUSTED_ARM=<path>`: while `<path>` exists a
-//!   checkpoint's redb transaction fails as the file system reports a full
-//!   device, before it writes anything.
+//!   overlay admission bound is zero.
+//! - `RIFFDB_TEST_CHECKPOINT_HOLD=<fifo>`: while the named pipe `<fifo>`
+//!   exists, a checkpoint that starts blocks before it materializes until the
+//!   test opens the pipe for writing and closes it. The test, not a timer,
+//!   decides how long the checkpoint is held.
+//! - `RIFFDB_TEST_STORAGE_EXHAUSTED_ARM=<path>`: while `<path>` exists every
+//!   redb commit fails as the file system reports a full device, writing
+//!   nothing.
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::time::Duration;
 
 const OVERLAY_CEILING_ARM: &str = "RIFFDB_TEST_OVERLAY_CEILING_ARM";
+const CHECKPOINT_HOLD: &str = "RIFFDB_TEST_CHECKPOINT_HOLD";
 const STORAGE_EXHAUSTED_ARM: &str = "RIFFDB_TEST_STORAGE_EXHAUSTED_ARM";
 
-/// A write's bounded wait for the in-flight checkpoint while the overlay
-/// ceiling fixture is armed.
-pub(crate) const ARMED_OVERLAY_WAIT: Duration = Duration::from_millis(250);
-
-/// How long one checkpoint is held while the overlay ceiling fixture is
-/// armed, in 20 ms polls (one second).
-const ARMED_CHECKPOINT_HOLD_POLLS: u32 = 50;
-
-fn armed(variable: &'static str, slot: &'static OnceLock<Option<PathBuf>>) -> bool {
+fn armed_path(
+    variable: &'static str,
+    slot: &'static OnceLock<Option<PathBuf>>,
+) -> Option<&'static std::path::Path> {
     slot.get_or_init(|| std::env::var_os(variable).map(PathBuf::from))
         .as_deref()
-        .is_some_and(std::path::Path::exists)
+        .filter(|path| path.exists())
 }
 
 /// Whether the overlay ceiling fixture is armed now.
 pub(crate) fn overlay_ceiling_armed() -> bool {
     static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
-    armed(OVERLAY_CEILING_ARM, &PATH)
+    armed_path(OVERLAY_CEILING_ARM, &PATH).is_some()
 }
 
 /// Whether the storage exhaustion fixture is armed now.
 pub(crate) fn storage_exhaustion_armed() -> bool {
     static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
-    armed(STORAGE_EXHAUSTED_ARM, &PATH)
+    armed_path(STORAGE_EXHAUSTED_ARM, &PATH).is_some()
 }
 
-/// Holds a checkpoint before it materializes while the overlay ceiling
-/// fixture is armed, for at most one second: longer than a
-/// write's armed admission wait, so the wait expires, yet short, since the
-/// refused write's terminal audit is a direct write that waits for it.
-pub(crate) fn hold_checkpoint_while_overlay_armed() {
-    for _ in 0..ARMED_CHECKPOINT_HOLD_POLLS {
-        if !overlay_ceiling_armed() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(20));
+/// Holds a checkpoint before it materializes while the hold pipe exists:
+/// opening its read end blocks until the test opens the write end, and
+/// reading blocks until the test closes it.
+pub(crate) fn hold_checkpoint_while_requested() {
+    static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let Some(path) = armed_path(CHECKPOINT_HOLD, &PATH) else {
+        return;
+    };
+    if let Ok(mut pipe) = std::fs::File::open(path) {
+        let mut released = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut pipe, &mut released);
     }
 }
 
-/// The failure a checkpoint's redb transaction reports while the storage
-/// exhaustion fixture is armed: the file system's full-device error,
-/// classified by the production redb error boundary.
-pub(crate) fn exhausted_checkpoint_error() -> Option<riffdb_storage_api::StorageError> {
+/// The failure a redb commit reports while the storage exhaustion fixture is
+/// armed: the file system's full-device error, as redb returns it.
+pub(crate) fn exhausted_commit_error() -> Option<redb::CommitError> {
     storage_exhaustion_armed().then(|| {
-        crate::error::precommit_storage_error(redb::StorageError::Io(std::io::Error::from(
+        redb::CommitError::Storage(redb::StorageError::Io(std::io::Error::from(
             std::io::ErrorKind::StorageFull,
         )))
     })

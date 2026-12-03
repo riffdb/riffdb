@@ -104,8 +104,11 @@ impl RunningRegistrationMaintenance {
                             match receipt.completion().await {
                                 Ok(_) => Ok(Step::Complete),
                                 Err(error)
-                                    if error.kind()
-                                        == ControlPlaneExecutionErrorKind::StorageUnavailable =>
+                                    if matches!(
+                                        error.kind(),
+                                        ControlPlaneExecutionErrorKind::StorageUnavailable
+                                            | ControlPlaneExecutionErrorKind::StorageCapacity(_)
+                                    ) =>
                                 {
                                     Ok(Step::RetryLater)
                                 }

@@ -1409,7 +1409,7 @@ fn command_driver_fences_uncertain_admission_before_one_nonexecuting_recovery_re
         .map(|(body, _)| body)
         .expect("uncertain admission branch");
     let fence = uncertain
-        .find("lifecycle.fence()")
+        .find("lifecycle.fence(")
         .expect("uncertain admission fence publication");
     let resolution = uncertain
         .find("resolve_uncertain_command_admission(port, *uncertain)")
@@ -1445,7 +1445,21 @@ fn command_driver_fences_uncertain_admission_before_one_nonexecuting_recovery_re
         .map(|(body, _)| body)
         .expect("proven pending resolution");
     assert!(proven_pending.contains("drop(candidate)"));
-    assert!(proven_pending.contains("CommandExecutionErrorKind::StorageUnavailable"));
+    // Proven not written: retryable StorageUnavailable, or the typed capacity
+    // refusal the storage error carries (`ADR-0420` decision 8).
+    assert!(proven_pending.contains("proven_not_written_kind(&"));
+    let not_written = production
+        .split_once(
+            "fn proven_not_written_kind(write: &StorageError) -> CommandExecutionErrorKind {",
+        )
+        .and_then(|(_, remainder)| remainder.split_once("\n}"))
+        .map(|(body, _)| body)
+        .expect("proven-not-written classification");
+    assert!(not_written.contains(".capacity_refusal()"));
+    assert!(
+        not_written.contains(".map_or(CommandExecutionErrorKind::StorageUnavailable, |reason| {")
+    );
+    assert!(not_written.contains("CommandExecutionErrorKind::StorageCapacity(reason)"));
     for forbidden in [
         "evaluate_next_command_attempt",
         "PendingCommandAttempts::from_admission",
@@ -1511,7 +1525,7 @@ fn command_driver_fences_every_late_unknown_and_owns_one_bounded_retry_loop() {
     assert!(capacity_helper.contains("CommandExecutionErrorKind::StorageUnavailable"));
     for forbidden in [
         "lifecycle.stop()",
-        "lifecycle.fence()",
+        "lifecycle.fence(",
         "internal_defect",
         "StorageError",
     ] {
@@ -1535,7 +1549,7 @@ fn command_driver_fences_every_late_unknown_and_owns_one_bounded_retry_loop() {
     );
     assert!(
         uncertain_commit
-            .find("lifecycle.fence()")
+            .find("lifecycle.fence(")
             .expect("successful-command fence publication")
             < uncertain_commit
                 .find("resolve_uncertain_command_commit(port, uncertain)")
@@ -1562,7 +1576,7 @@ fn command_driver_fences_every_late_unknown_and_owns_one_bounded_retry_loop() {
     );
     assert!(
         uncertain_failure
-            .find("lifecycle.fence()")
+            .find("lifecycle.fence(")
             .expect("execution-failure fence publication")
             < uncertain_failure
                 .find("resolve_uncertain_execution_failure(port, uncertain)")
@@ -1752,7 +1766,7 @@ fn audit_view_is_borrowed_and_has_no_durable_or_policy_authority() {
         .expect("audit view trait body");
     assert_eq!(
         trait_body.matches("    fn ").count(),
-        11,
+        12,
         "audit view must expose exactly the approved borrowed fields"
     );
     assert_eq!(
@@ -1774,6 +1788,9 @@ fn audit_view_is_borrowed_and_has_no_durable_or_policy_authority() {
         "fn targets(&self) -> &ServiceAuditTargetsV1",
         "fn approval_id(&self) -> Option<&ApprovalId>",
         "fn link(&self) -> &ServiceAuditLinkV1",
+        // ADR-0420 decision 8: the invocation's deadline, a copied value
+        // that bounds the append's wait for storage capacity.
+        "fn admission_deadline(&self) -> Option<&crate::AuditAdmissionDeadline>",
     ] {
         assert!(
             production_source.contains(signature),
@@ -1820,7 +1837,7 @@ fn coordinator_actor_uses_only_the_reviewed_current_thread_channel_surface() {
         "permit.send(CoordinatorMessage::AdministrationAudit",
         "permit.send(CoordinatorMessage::Shutdown)",
         "self.receiver.close()",
-        ".store(LIFECYCLE_FENCED, Ordering::Release)",
+        "(!is_fenced(current)).then_some(fenced)",
         "thread::Builder::new()",
         "use std::time::Instant;",
         "Instant::now()",
@@ -1889,7 +1906,7 @@ fn coordinator_actor_uses_only_the_reviewed_current_thread_channel_surface() {
         .0;
     assert!(
         audit_execution.contains("StorageErrorKind::CommitStatusUnknown")
-            && audit_execution.contains("self.lifecycle.fence();")
+            && audit_execution.contains("self.lifecycle.fence(error.capacity_refusal());")
             && audit_execution.contains("Err(_) => self.lifecycle.stop()"),
         "audit execution must fence only unknown commit status and stop every proven failure"
     );
@@ -1902,7 +1919,7 @@ fn coordinator_actor_uses_only_the_reviewed_current_thread_channel_surface() {
         .0;
     assert!(
         lifecycle_publication
-            .find(".store(LIFECYCLE_FENCED, Ordering::Release)")
+            .find("(!is_fenced(current)).then_some(fenced)")
             .expect("fenced-state publication")
             < lifecycle_publication
                 .find("submission_gate.close()")

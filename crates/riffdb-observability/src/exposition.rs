@@ -1329,6 +1329,7 @@ const fn command_terminal_label(terminal: CommitCommandTerminal) -> &'static str
             crate::CommitExecutionFailureKind::CoordinatorStopped => "coordinator_stopped",
             crate::CommitExecutionFailureKind::CoordinatorFenced => "coordinator_fenced",
             crate::CommitExecutionFailureKind::SagaStepSuperseded => "saga_step_superseded",
+            crate::CommitExecutionFailureKind::Overloaded => "overloaded",
         },
     }
 }

@@ -19,7 +19,7 @@ impl SharedRedb {
         self: &Arc<Self>,
     ) -> Result<bool, StorageError> {
         if self.write_fenced.load(Ordering::Acquire) {
-            return Err(storage_error(StorageErrorKind::Unavailable));
+            return Err(self.fenced_write_refusal());
         }
         let access = self.begin_composite_operational_read()?;
         let capability = access.locator_capability();
@@ -60,6 +60,11 @@ impl RedbOperationalPorts {
         &self,
         timing: &mut WriteBeginTiming,
     ) -> Result<Option<RedbWriteAccess>, StorageError> {
-        self.begin_deferred_maintenance_write_inner(timing, true, false)
+        self.begin_deferred_maintenance_write_inner(
+            timing,
+            true,
+            false,
+            &riffdb_storage_api::WriteAdmissionWait::unrequested(),
+        )
     }
 }

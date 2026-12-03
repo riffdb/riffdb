@@ -634,8 +634,11 @@ impl VectorEvidenceIndexRepository for RedbOperationalPorts {
 impl DeferredCommandEpochPort for RedbOperationalPorts {
     type Epoch = RedbDurabilityEpoch;
 
-    fn begin_deferred_command_epoch(&self) -> Result<Self::Epoch, StorageError> {
-        self.begin_deferred_epoch()
+    fn begin_deferred_command_epoch_within(
+        &self,
+        wait: &riffdb_storage_api::WriteAdmissionWait,
+    ) -> Result<Self::Epoch, StorageError> {
+        self.begin_deferred_epoch_within(wait)
     }
 }
 

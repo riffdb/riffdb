@@ -850,7 +850,7 @@ fn retention_admission_rejects_invalid_source_changed_after_pending_precheck() {
 fn retention_pending_hold_does_not_hide_write_fencing() {
     let (_scope, ports, _contract) = successor_fixture();
     let (_captured, pending) = pending_retention_fixture_source(&ports);
-    ports.shared.fence_writes();
+    ports.shared.fence_writes(None);
     assert_eq!(
         ports
             .online_retention_lane()

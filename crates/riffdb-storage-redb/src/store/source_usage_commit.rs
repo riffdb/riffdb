@@ -161,12 +161,12 @@ impl SharedRedb {
             self.invalidate_source_continuation();
         }
         if self.durable_commit_epoch.load(Ordering::Acquire) == u64::MAX {
-            self.fence_writes();
+            self.fence_writes(None);
             return Err(storage_error(StorageErrorKind::SequenceExhausted));
         }
         let publication = self.durable_root_publication.load(Ordering::Acquire);
         if !publication.is_multiple_of(2) {
-            self.fence_writes();
+            self.fence_writes(None);
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
         let base_publication = {
@@ -180,7 +180,7 @@ impl SharedRedb {
             }
         };
         let Some(stable_successor) = base_publication.checked_add(2) else {
-            self.fence_writes();
+            self.fence_writes(None);
             return Err(storage_error(StorageErrorKind::SequenceExhausted));
         };
         let in_progress = stable_successor - 1;
@@ -194,10 +194,22 @@ impl SharedRedb {
             )
             .is_err()
         {
-            self.fence_writes();
+            self.fence_writes(None);
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
-        let committed = transaction.commit();
+        // A `test-fixtures` build may fail this commit as a full device
+        // reports it (`ADR-0420` decision 8); no other build can.
+        #[cfg(feature = "test-fixtures")]
+        let injected = crate::capacity_fixture::exhausted_commit_error();
+        #[cfg(not(feature = "test-fixtures"))]
+        let injected: Option<redb::CommitError> = None;
+        let committed = match injected {
+            Some(full) => {
+                drop(transaction.abort());
+                Err(full)
+            }
+            None => transaction.commit(),
+        };
         #[cfg(test)]
         if committed.is_ok()
             && let Some(controller) = &self.test_controller
@@ -214,7 +226,7 @@ impl SharedRedb {
             }
             Err(poisoned) => {
                 *poisoned.into_inner() = None;
-                self.fence_writes();
+                self.fence_writes(None);
                 true
             }
         };
@@ -231,14 +243,15 @@ impl SharedRedb {
             }
             Err(poisoned) => {
                 drop(poisoned.into_inner());
-                self.fence_writes();
+                self.fence_writes(None);
                 true
             }
         };
         if let Err(error) = committed {
             self.invalidate_source_continuation();
-            self.fence_writes();
-            return Err(commit_error(error));
+            let error = commit_error(error);
+            self.fence_writes(error.capacity_refusal());
+            return Err(error);
         }
         if publication_wait_poisoned || locator_poisoned {
             return Err(storage_error(StorageErrorKind::CommitStatusUnknown));
@@ -250,7 +263,7 @@ impl SharedRedb {
             })
             .is_err()
         {
-            self.fence_writes();
+            self.fence_writes(None);
             return Err(storage_error(StorageErrorKind::SequenceExhausted));
         }
         Ok(())

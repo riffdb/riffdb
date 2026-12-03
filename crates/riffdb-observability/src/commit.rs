@@ -27,6 +27,9 @@ pub enum CommitExecutionFailureKind {
     CoordinatorFenced,
     /// A saga step was refused because its saga had moved on (`ADR-0378`).
     SagaStepSuperseded,
+    /// Storage refused the write before durability for capacity (`ADR-0420`
+    /// decision 8); the same `overloaded` class the service terminal uses.
+    Overloaded,
 }
 
 /// Durable or process-local phase whose uncertain write required same-key recovery.

@@ -602,7 +602,7 @@ mod tests {
     }
 
     impl CommandExecutionLifecycle for Lifecycle {
-        fn fence(&self) {
+        fn fence(&self, _cause: Option<riffdb_storage_api::StorageCapacityRefusal>) {
             panic!("a read-only observation cannot require an uncertainty fence")
         }
 

@@ -334,7 +334,7 @@ fn retained_control_handles_refuse_after_clean_or_writer_fencing() {
                 .unwrap();
             ports.shared.commit_durable(transaction).unwrap();
         } else {
-            ports.shared.fence_writes();
+            ports.shared.fence_writes(None);
         }
         let epoch = ports.shared.durable_commit_epoch();
         let expected = history(&ports);

@@ -650,7 +650,7 @@ impl RedbOperationalPorts {
             shared: Arc::clone(&self.shared),
             last_journal_sequence: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
             source_control: self.shared_source_control().unwrap_or_else(|_| {
-                self.shared.fence_writes();
+                self.shared.fence_writes(None);
                 Arc::new(std::sync::Mutex::new(self.replication_source_control()))
             }),
             physical_bytes: Arc::new(std::sync::Mutex::new(

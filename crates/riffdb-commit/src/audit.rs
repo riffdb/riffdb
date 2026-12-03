@@ -57,6 +57,13 @@ pub trait AdministrationAuditInputView: Send + Sync {
     /// result being audited. It does not select or expose the sequence that the
     /// storage transition will assign to this new audit record.
     fn link(&self) -> &ServiceAuditLinkV1;
+
+    /// The invocation's request deadline, which bounds how long storage may
+    /// wait for capacity before admitting this append (`ADR-0420`
+    /// decision 8). `None` takes storage's bound for unrequested writes.
+    fn admission_deadline(&self) -> Option<&crate::AuditAdmissionDeadline> {
+        None
+    }
 }
 
 /// Move-only evidence reserved for the principal-less bootstrap transition.

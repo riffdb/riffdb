@@ -298,7 +298,7 @@ impl RedbWriteAccess {
             controller.before_commit(operation)?;
         }
         if self.transaction.take().is_some() {
-            self.shared.fence_writes();
+            self.shared.fence_writes(None);
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
         let covered_sequence = composite_predecessor.overlay().published_application();
@@ -331,7 +331,7 @@ impl RedbWriteAccess {
                 .as_mut()
                 .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
             if covered_sequence != runtime.last_sequence {
-                self.shared.fence_writes();
+                self.shared.fence_writes(None);
                 return Err(storage_error(StorageErrorKind::InvariantViolation));
             }
             let audit_count = u16::try_from(audit_count)
@@ -423,7 +423,7 @@ impl RedbWriteAccess {
             };
             let encoded_bytes = frame.as_bytes().len();
             if encoded_bytes != prospective_encoded_bytes {
-                self.shared.fence_writes();
+                self.shared.fence_writes(None);
                 return Err(storage_error(StorageErrorKind::InvariantViolation));
             }
             if checkpoint_rebased {
@@ -642,7 +642,7 @@ impl RedbWriteAccess {
             .shared
             .install_private_composite_successor(&composite_predecessor, &composite_successor)
         {
-            self.shared.fence_writes();
+            self.shared.fence_writes(error.capacity_refusal());
             return Err(error);
         }
         let successor = composite_predecessor.checkpoint_root_shared();
@@ -677,7 +677,7 @@ impl RedbWriteAccess {
         {
             Ok(ticket) => ticket,
             Err(error) => {
-                self.shared.fence_writes();
+                self.shared.fence_writes(error.capacity_refusal());
                 return Err(error);
             }
         };

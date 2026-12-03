@@ -103,7 +103,10 @@ impl ApplicationCommandTransactionPort for RefusingPort {
 impl DeferredCommandEpochPort for RefusingPort {
     type Epoch = RefusingEpoch<'static>;
 
-    fn begin_deferred_command_epoch(&self) -> Result<Self::Epoch, StorageError> {
+    fn begin_deferred_command_epoch_within(
+        &self,
+        _wait: &riffdb_storage_api::WriteAdmissionWait,
+    ) -> Result<Self::Epoch, StorageError> {
         assert!(self.deferred, "an immediate group opens no epoch");
         // The epoch owns the outcome of the open it was started for.
         Ok(RefusingEpoch {
@@ -401,7 +404,7 @@ struct CountingLifecycle {
 }
 
 impl CommandExecutionLifecycle for CountingLifecycle {
-    fn fence(&self) {
+    fn fence(&self, _cause: Option<riffdb_storage_api::StorageCapacityRefusal>) {
         self.fences.set(self.fences.get() + 1);
     }
 

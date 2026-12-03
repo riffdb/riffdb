@@ -66,7 +66,7 @@ impl CommandWriter {
             {
                 // A durable fence may already exist. Neither cancellation nor
                 // the eventual error response may restore local admission.
-                self.lifecycle.fence();
+                self.lifecycle.fence(None);
                 pause.finish_fenced();
             }
             _ => drop(pause),

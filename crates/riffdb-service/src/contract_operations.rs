@@ -1679,7 +1679,12 @@ async fn finish_control_plane_execution_failure(
     begun: &BegunInvocation,
     error: ControlPlaneExecutionError,
 ) -> ServiceFailure {
+    let capacity = service.control_plane_capacity_refusal(error.kind());
     let (phase, failure) = match error.kind() {
+        _ if let Some(reason) = capacity => (
+            ServiceAuditPhaseV1::Failed,
+            service.storage_capacity_refusal(reason).into(),
+        ),
         ControlPlaneExecutionErrorKind::AuthorizationDenied => (
             ServiceAuditPhaseV1::Denied,
             PublicError::authorization_denied().into(),
@@ -1703,17 +1708,20 @@ async fn finish_control_plane_execution_failure(
             .into(),
         ),
         ControlPlaneExecutionErrorKind::StorageUnavailable
+        | ControlPlaneExecutionErrorKind::StorageCapacity(_)
         | ControlPlaneExecutionErrorKind::CoordinatorStopped
         | ControlPlaneExecutionErrorKind::CoordinatorFenced => (
             ServiceAuditPhaseV1::Failed,
             PublicError::storage_unavailable().into(),
         ),
     };
-    if matches!(
-        error.kind(),
-        ControlPlaneExecutionErrorKind::OutcomeUnknown
-            | ControlPlaneExecutionErrorKind::CoordinatorFenced
-    ) {
+    if capacity.is_none()
+        && matches!(
+            error.kind(),
+            ControlPlaneExecutionErrorKind::OutcomeUnknown
+                | ControlPlaneExecutionErrorKind::CoordinatorFenced
+        )
+    {
         service
             .providers
             .health
@@ -1736,6 +1744,7 @@ async fn finish_control_plane_execution_failure(
     .is_err()
     {
         return match error.kind() {
+            _ if capacity.is_some() => failure,
             ControlPlaneExecutionErrorKind::AuthorizationDenied => failure,
             ControlPlaneExecutionErrorKind::OutcomeUnknown => PublicError::outcome_unknown().into(),
             _ => PublicError::storage_unavailable().into(),
