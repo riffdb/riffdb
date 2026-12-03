@@ -168,6 +168,9 @@ message ControlFrontierReportV1 {
   uint64 history_incarnation = 4;
   bytes history_hash = 5;
   ControlPreparedCutoverRankV1 prepared_cutover = 6;
+  // ADR-0387 Amendment 2 item 2: the reporter's store holds its durable
+  // hand-off record at its own epoch, at exactly the reported head.
+  bool handed_off = 7;
 }
 
 message ControlFrontierReportResponseV1 {

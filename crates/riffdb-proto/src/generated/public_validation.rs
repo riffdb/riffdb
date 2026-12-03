@@ -12672,7 +12672,9 @@ fn validate_change_cluster(message: &v1::ChangeClusterRequest) -> Result<(), Pub
             cluster_text(&learner.tls_identity)
         }
         v1::change_cluster_request::Change::PromoteLearner(node)
-        | v1::change_cluster_request::Change::RemoveMember(node) => cluster_node(*node),
+        | v1::change_cluster_request::Change::RemoveMember(node)
+        | v1::change_cluster_request::Change::RebootstrapMember(node)
+        | v1::change_cluster_request::Change::SwitchoverTo(node) => cluster_node(*node),
         v1::change_cluster_request::Change::ReplaceVoter(replacement) => {
             cluster_node(replacement.voter_node_id)?;
             cluster_node(replacement.learner_node_id)
@@ -13134,7 +13136,7 @@ pub const GENERATED_PUBLIC_VALIDATION_MESSAGES: &[GeneratedPublicValidationMessa
     GeneratedPublicValidationMessage { tag: 64, operation: "AbandonSaga", request: "riffdb.v1.AbandonSagaRequest", request_fields: 3, response: "riffdb.v1.AbandonSagaResponse", response_fields: 2, request_bytes: 1048576, response_bytes: 4194304 },
     GeneratedPublicValidationMessage { tag: 65, operation: "AcknowledgePromotionReceiptLoss", request: "riffdb.v1.AcknowledgePromotionReceiptLossRequest", request_fields: 1, response: "riffdb.v1.AcknowledgePromotionReceiptLossResponse", response_fields: 1, request_bytes: 1048576, response_bytes: 4194304 },
     GeneratedPublicValidationMessage { tag: 66, operation: "GetClusterStatus", request: "riffdb.v1.GetClusterStatusRequest", request_fields: 1, response: "riffdb.v1.GetClusterStatusResponse", response_fields: 2, request_bytes: 1048576, response_bytes: 4194304 },
-    GeneratedPublicValidationMessage { tag: 67, operation: "ChangeCluster", request: "riffdb.v1.ChangeClusterRequest", request_fields: 7, response: "riffdb.v1.ChangeClusterResponse", response_fields: 2, request_bytes: 1048576, response_bytes: 4194304 },
+    GeneratedPublicValidationMessage { tag: 67, operation: "ChangeCluster", request: "riffdb.v1.ChangeClusterRequest", request_fields: 9, response: "riffdb.v1.ChangeClusterResponse", response_fields: 2, request_bytes: 1048576, response_bytes: 4194304 },
 ];
 /// Descriptor-checked audit-exempt maintenance declaration (ADR-0203).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

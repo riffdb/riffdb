@@ -167,6 +167,19 @@ enum ReplicationRefusal {
   // does not retry the open, and rebuilds from the designee. It names no
   // node, hold or position, and writes nothing.
   REPLICATION_REFUSAL_BEHIND_FORK_ANCHOR = 14;
+  // Under a control plane (ADR-0410 Amendment 8 decisions 3 and 4): a ready
+  // `Fork` designee's answer to a member-bound follower open of the
+  // predecessor incarnation its minting fact names, above that fact's
+  // predecessor tail, given only after its audited suffix receipt is
+  // durable. The member truncates exactly that suffix by rebuilding from the
+  // designee. It names no node, hold or position.
+  REPLICATION_REFUSAL_TRUNCATE_SUFFIX = 15;
+  // Under a control plane (ADR-0410 Amendment 8 decisions 2 and 4): an open
+  // of that predecessor incarnation above its tail that no receipt may
+  // cover. The member keeps its data, neither crosses nor rebuilds, and
+  // reopens with bounded backoff; it rejoins only through `riffdb follower
+  // rebootstrap`. It names no node, hold or position, and writes nothing.
+  REPLICATION_REFUSAL_HISTORY_DIVERGED = 16;
 }
 
 // Non-durable source progress in the frame's immutable publication pin.

@@ -12672,7 +12672,9 @@ fn validate_change_cluster(message: &v1::ChangeClusterRequest) -> Result<(), Pub
             cluster_text(&learner.tls_identity)
         }
         v1::change_cluster_request::Change::PromoteLearner(node)
-        | v1::change_cluster_request::Change::RemoveMember(node) => cluster_node(*node),
+        | v1::change_cluster_request::Change::RemoveMember(node)
+        | v1::change_cluster_request::Change::RebootstrapMember(node)
+        | v1::change_cluster_request::Change::SwitchoverTo(node) => cluster_node(*node),
         v1::change_cluster_request::Change::ReplaceVoter(replacement) => {
             cluster_node(replacement.voter_node_id)?;
             cluster_node(replacement.learner_node_id)

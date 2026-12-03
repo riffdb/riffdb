@@ -270,7 +270,7 @@ fn replication_wire_binds_the_complete_position_and_refuses_malformed_or_oversiz
                 .is_err()
         );
     }
-    for code in 1..=14 {
+    for code in 1..=16 {
         let response = v1::StreamChangelogResponse {
             replication_protocol: 3,
             source_head: None,
@@ -283,7 +283,7 @@ fn replication_wire_binds_the_complete_position_and_refuses_malformed_or_oversiz
             response
         );
     }
-    for code in [0, 15, -1] {
+    for code in [0, 17, -1] {
         assert!(
             validate_public_message(&v1::StreamChangelogResponse {
                 replication_protocol: 3,

@@ -1326,6 +1326,9 @@ enum ClusterRefusal {
   // `cluster init` on a node that already holds a control store, seeds or
   // joins a cluster, or was initialised since it started.
   CLUSTER_REFUSAL_ALREADY_INITIALISED = 16;
+  // The switchover target did not acknowledge the hand-off point within the
+  // lease duration; nothing was written (ADR-0387 Amendment 2 item 4).
+  CLUSTER_REFUSAL_TARGET_BEHIND = 17;
 }
 
 message GetClusterStatusRequest {
@@ -1372,6 +1375,13 @@ message ChangeClusterRequest {
     ClusterVoterReplacement replace_voter = 5;
     ClusterPolicy set_policy = 6;
     ClusterInitialization initialize = 7;
+    // `riffdb cluster switchover --target <node>` (ADR-0387 decision 12 and
+    // Amendment 2): a lossless hand-over to this voter.
+    uint64 switchover_to = 8;
+    // `riffdb follower rebootstrap <node>` (ADR-0410 Amendment 8 decision
+    // 10): an audited accepted-loss permission for the node, consumed by
+    // its next follower open past its fork point.
+    uint64 rebootstrap_member = 9;
   }
 }
 

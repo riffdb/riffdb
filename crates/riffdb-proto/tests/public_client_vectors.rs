@@ -561,6 +561,16 @@ fn expected_enum_values() -> BTreeSet<String> {
             "REPLICATION_REFUSAL_BEHIND_FORK_ANCHOR",
         ),
         (
+            "riffdb.v1.ReplicationRefusal",
+            15,
+            "REPLICATION_REFUSAL_TRUNCATE_SUFFIX",
+        ),
+        (
+            "riffdb.v1.ReplicationRefusal",
+            16,
+            "REPLICATION_REFUSAL_HISTORY_DIVERGED",
+        ),
+        (
             "riffdb.v1.CapabilityApplicationExportScope",
             0,
             "CAPABILITY_APPLICATION_EXPORT_SCOPE_UNSPECIFIED",
@@ -1695,6 +1705,11 @@ fn expected_enum_values() -> BTreeSet<String> {
             "riffdb.v1.ClusterRefusal",
             16,
             "CLUSTER_REFUSAL_ALREADY_INITIALISED",
+        ),
+        (
+            "riffdb.v1.ClusterRefusal",
+            17,
+            "CLUSTER_REFUSAL_TARGET_BEHIND",
         ),
         (
             "riffdb.v1.PromotionReceiptLossAcknowledgement",

@@ -317,6 +317,7 @@ enum-value riffdb.v1.ClusterRefusal 13 CLUSTER_REFUSAL_CUTOVER_UNSETTLED
 enum-value riffdb.v1.ClusterRefusal 14 CLUSTER_REFUSAL_BARRIER_NOT_COVERED
 enum-value riffdb.v1.ClusterRefusal 15 CLUSTER_REFUSAL_INVALID_POLICY
 enum-value riffdb.v1.ClusterRefusal 16 CLUSTER_REFUSAL_ALREADY_INITIALISED
+enum-value riffdb.v1.ClusterRefusal 17 CLUSTER_REFUSAL_TARGET_BEHIND
 enum-value riffdb.v1.ClusterRefusal 2 CLUSTER_REFUSAL_NOT_LEADER
 enum-value riffdb.v1.ClusterRefusal 3 CLUSTER_REFUSAL_IN_PROGRESS
 enum-value riffdb.v1.ClusterRefusal 4 CLUSTER_REFUSAL_ALREADY_MEMBER
@@ -534,6 +535,8 @@ enum-value riffdb.v1.ReplicationRefusal 11 REPLICATION_REFUSAL_NOT_MEMBER
 enum-value riffdb.v1.ReplicationRefusal 12 REPLICATION_REFUSAL_NOT_DESIGNEE
 enum-value riffdb.v1.ReplicationRefusal 13 REPLICATION_REFUSAL_BOOTSTRAP_NOT_PERMITTED
 enum-value riffdb.v1.ReplicationRefusal 14 REPLICATION_REFUSAL_BEHIND_FORK_ANCHOR
+enum-value riffdb.v1.ReplicationRefusal 15 REPLICATION_REFUSAL_TRUNCATE_SUFFIX
+enum-value riffdb.v1.ReplicationRefusal 16 REPLICATION_REFUSAL_HISTORY_DIVERGED
 enum-value riffdb.v1.ReplicationRefusal 2 REPLICATION_REFUSAL_STALE_EPOCH
 enum-value riffdb.v1.ReplicationRefusal 3 REPLICATION_REFUSAL_HISTORY_PRUNED
 enum-value riffdb.v1.ReplicationRefusal 4 REPLICATION_REFUSAL_UNSUPPORTED_FORMAT

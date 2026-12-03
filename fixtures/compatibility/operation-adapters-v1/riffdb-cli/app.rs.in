@@ -18221,6 +18221,7 @@ fn render_cluster_refusal(identity: CommandIdentity, refusal: i32) -> Terminal {
         Ok(Refusal::BarrierNotCovered) => ("cluster_barrier_not_covered", "the new configuration did not acknowledge what was quorum-acknowledged; membership is unchanged"),
         Ok(Refusal::InvalidPolicy) => ("cluster_invalid_policy", "the policy is invalid"),
         Ok(Refusal::AlreadyInitialised) => ("cluster_already_initialised", "this node already holds a control store or belongs to a cluster"),
+        Ok(Refusal::TargetBehind) => ("cluster_target_behind", "the switchover target did not acknowledge the hand-off point in time; nothing was written"),
         Ok(Refusal::Unspecified) | Err(_) => ("output_render_failed", "output rendering failed"),
     };
     local_error(identity, code, message)

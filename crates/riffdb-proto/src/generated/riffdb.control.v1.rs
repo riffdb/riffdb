@@ -438,6 +438,8 @@ pub struct ControlFrontierReportV1 {
     pub history_hash: ::prost::alloc::vec::Vec<u8>,
     #[prost(message, optional, tag = "6")]
     pub prepared_cutover: ::core::option::Option<ControlPreparedCutoverRankV1>,
+    #[prost(bool, tag = "7")]
+    pub handed_off: bool,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ControlFrontierReportResponseV1 {

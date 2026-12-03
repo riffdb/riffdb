@@ -66,6 +66,8 @@ pub fn encode_replication_administration_v1(
             before: Some(before),
             after: Some(source_hold_v2::to_wire(value.after())),
             origin: Some(origin),
+            suffix_discard: None,
+            accepted_loss_permission: None,
         },
     )
 }

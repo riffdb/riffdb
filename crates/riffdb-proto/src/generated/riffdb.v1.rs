@@ -1403,7 +1403,7 @@ pub struct ClusterInitialization {
 pub struct ChangeClusterRequest {
     #[prost(bytes = "vec", tag = "1")]
     pub request_id: ::prost::alloc::vec::Vec<u8>,
-    #[prost(oneof = "change_cluster_request::Change", tags = "2, 3, 4, 5, 6, 7")]
+    #[prost(oneof = "change_cluster_request::Change", tags = "2, 3, 4, 5, 6, 7, 8, 9")]
     pub change: ::core::option::Option<change_cluster_request::Change>,
 }
 /// Nested message and enum types in `ChangeClusterRequest`.
@@ -1422,6 +1422,10 @@ pub mod change_cluster_request {
         SetPolicy(super::ClusterPolicy),
         #[prost(message, tag = "7")]
         Initialize(super::ClusterInitialization),
+        #[prost(uint64, tag = "8")]
+        SwitchoverTo(u64),
+        #[prost(uint64, tag = "9")]
+        RebootstrapMember(u64),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -3394,6 +3398,7 @@ pub enum ClusterRefusal {
     BarrierNotCovered = 14,
     InvalidPolicy = 15,
     AlreadyInitialised = 16,
+    TargetBehind = 17,
 }
 impl ClusterRefusal {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -3423,6 +3428,7 @@ impl ClusterRefusal {
             Self::BarrierNotCovered => "CLUSTER_REFUSAL_BARRIER_NOT_COVERED",
             Self::InvalidPolicy => "CLUSTER_REFUSAL_INVALID_POLICY",
             Self::AlreadyInitialised => "CLUSTER_REFUSAL_ALREADY_INITIALISED",
+            Self::TargetBehind => "CLUSTER_REFUSAL_TARGET_BEHIND",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -3449,6 +3455,7 @@ impl ClusterRefusal {
             "CLUSTER_REFUSAL_BARRIER_NOT_COVERED" => Some(Self::BarrierNotCovered),
             "CLUSTER_REFUSAL_INVALID_POLICY" => Some(Self::InvalidPolicy),
             "CLUSTER_REFUSAL_ALREADY_INITIALISED" => Some(Self::AlreadyInitialised),
+            "CLUSTER_REFUSAL_TARGET_BEHIND" => Some(Self::TargetBehind),
             _ => None,
         }
     }
@@ -7069,6 +7076,8 @@ pub enum ReplicationRefusal {
     NotDesignee = 12,
     BootstrapNotPermitted = 13,
     BehindForkAnchor = 14,
+    TruncateSuffix = 15,
+    HistoryDiverged = 16,
 }
 impl ReplicationRefusal {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -7092,6 +7101,8 @@ impl ReplicationRefusal {
             Self::NotDesignee => "REPLICATION_REFUSAL_NOT_DESIGNEE",
             Self::BootstrapNotPermitted => "REPLICATION_REFUSAL_BOOTSTRAP_NOT_PERMITTED",
             Self::BehindForkAnchor => "REPLICATION_REFUSAL_BEHIND_FORK_ANCHOR",
+            Self::TruncateSuffix => "REPLICATION_REFUSAL_TRUNCATE_SUFFIX",
+            Self::HistoryDiverged => "REPLICATION_REFUSAL_HISTORY_DIVERGED",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -7114,6 +7125,8 @@ impl ReplicationRefusal {
                 Some(Self::BootstrapNotPermitted)
             }
             "REPLICATION_REFUSAL_BEHIND_FORK_ANCHOR" => Some(Self::BehindForkAnchor),
+            "REPLICATION_REFUSAL_TRUNCATE_SUFFIX" => Some(Self::TruncateSuffix),
+            "REPLICATION_REFUSAL_HISTORY_DIVERGED" => Some(Self::HistoryDiverged),
             _ => None,
         }
     }

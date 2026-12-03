@@ -4399,6 +4399,14 @@ pub struct StoredReplicationAdministrationV1 {
     pub observed: ::core::option::Option<stored_changelog_history_state_v3::Position>,
     #[prost(message, optional, tag = "10")]
     pub after: ::core::option::Option<StoredReplicationSourceHoldV2>,
+    #[prost(message, optional, tag = "14")]
+    pub suffix_discard: ::core::option::Option<
+        stored_replication_administration_v1::SuffixDiscard,
+    >,
+    #[prost(message, optional, tag = "15")]
+    pub accepted_loss_permission: ::core::option::Option<
+        stored_replication_administration_v1::AcceptedLossPermission,
+    >,
     #[prost(oneof = "stored_replication_administration_v1::Before", tags = "7, 8, 9")]
     pub before: ::core::option::Option<stored_replication_administration_v1::Before>,
     #[prost(oneof = "stored_replication_administration_v1::Origin", tags = "11, 12, 13")]
@@ -4427,6 +4435,34 @@ pub mod stored_replication_administration_v1 {
         #[prost(uint64, tag = "2")]
         pub designation_epoch: u64,
     }
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+    pub struct SuffixDiscard {
+        #[prost(uint64, tag = "1")]
+        pub node_id: u64,
+        #[prost(uint64, tag = "2")]
+        pub predecessor_incarnation: u64,
+        #[prost(uint64, tag = "3")]
+        pub lineage_epoch: u64,
+        #[prost(message, optional, tag = "4")]
+        pub fork_point: ::core::option::Option<
+            super::stored_changelog_history_state_v3::Position,
+        >,
+        #[prost(message, optional, tag = "5")]
+        pub range_end: ::core::option::Option<
+            super::stored_changelog_history_state_v3::Position,
+        >,
+        #[prost(bool, tag = "6")]
+        pub accepted_loss: bool,
+    }
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+    pub struct AcceptedLossPermission {
+        #[prost(uint64, tag = "1")]
+        pub node_id: u64,
+        #[prost(uint64, optional, tag = "2")]
+        pub predecessor_incarnation: ::core::option::Option<u64>,
+        #[prost(uint64, tag = "3")]
+        pub primary_epoch: u64,
+    }
     #[derive(
         Clone,
         Copy,
@@ -4444,6 +4480,8 @@ pub mod stored_replication_administration_v1 {
         RegisterFollower = 1,
         RetireFollower = 2,
         ExpireFollower = 3,
+        DiscardSuffix = 4,
+        PermitAcceptedLoss = 5,
     }
     impl Action {
         /// String value of the enum field names used in the ProtoBuf definition.
@@ -4456,6 +4494,8 @@ pub mod stored_replication_administration_v1 {
                 Self::RegisterFollower => "ACTION_REGISTER_FOLLOWER",
                 Self::RetireFollower => "ACTION_RETIRE_FOLLOWER",
                 Self::ExpireFollower => "ACTION_EXPIRE_FOLLOWER",
+                Self::DiscardSuffix => "ACTION_DISCARD_SUFFIX",
+                Self::PermitAcceptedLoss => "ACTION_PERMIT_ACCEPTED_LOSS",
             }
         }
         /// Creates an enum from field names used in the ProtoBuf definition.
@@ -4465,6 +4505,8 @@ pub mod stored_replication_administration_v1 {
                 "ACTION_REGISTER_FOLLOWER" => Some(Self::RegisterFollower),
                 "ACTION_RETIRE_FOLLOWER" => Some(Self::RetireFollower),
                 "ACTION_EXPIRE_FOLLOWER" => Some(Self::ExpireFollower),
+                "ACTION_DISCARD_SUFFIX" => Some(Self::DiscardSuffix),
+                "ACTION_PERMIT_ACCEPTED_LOSS" => Some(Self::PermitAcceptedLoss),
                 _ => None,
             }
         }

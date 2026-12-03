@@ -14,6 +14,10 @@ message StoredReplicationAdministrationV1 {
     ACTION_REGISTER_FOLLOWER = 1;
     ACTION_RETIRE_FOLLOWER = 2;
     ACTION_EXPIRE_FOLLOWER = 3;
+    // ADR-0410 Amendment 8 decision 3: a suffix receipt.
+    ACTION_DISCARD_SUFFIX = 4;
+    // ADR-0410 Amendment 8 decision 10: an accepted-loss permission.
+    ACTION_PERMIT_ACCEPTED_LOSS = 5;
   }
   message Explicit {
     bytes request_id = 1;
@@ -32,6 +36,26 @@ message StoredReplicationAdministrationV1 {
     AuditPrincipalV1 principal = 1;
     uint64 designation_epoch = 2;
   }
+  // The suffix a member past its fork point discards (ADR-0410 Amendment 8
+  // decision 3). The range is the fork point's sequence + 1 through the
+  // range end's; its first digest is the fork point's history hash, and its
+  // last and chained digest the range end's.
+  message SuffixDiscard {
+    uint64 node_id = 1;
+    uint64 predecessor_incarnation = 2;
+    uint64 lineage_epoch = 3;
+    StoredChangelogHistoryStateV3.Position fork_point = 4;
+    StoredChangelogHistoryStateV3.Position range_end = 5;
+    bool accepted_loss = 6;
+  }
+  // `riffdb follower rebootstrap`'s permission (ADR-0410 Amendment 8
+  // decision 10): the node, the predecessor incarnation the primary's
+  // minting fact names, if any, and the primary's epoch.
+  message AcceptedLossPermission {
+    uint64 node_id = 1;
+    optional uint64 predecessor_incarnation = 2;
+    uint64 primary_epoch = 3;
+  }
   uint64 administration_sequence = 1;
   TimestampV1 timestamp = 2;
   Action action = 3;
@@ -49,4 +73,8 @@ message StoredReplicationAdministrationV1 {
     ConfiguredExpiry configured_expiry = 12;
     ControlPlane control_plane = 13;
   }
+  // Present exactly for `ACTION_DISCARD_SUFFIX`.
+  SuffixDiscard suffix_discard = 14;
+  // Present exactly for `ACTION_PERMIT_ACCEPTED_LOSS`.
+  AcceptedLossPermission accepted_loss_permission = 15;
 }

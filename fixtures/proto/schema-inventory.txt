@@ -650,13 +650,14 @@ messages
   riffdb.control.v1.ControlFrontierReportResponseV1 fields=2
     1 report optional .riffdb.control.v1.ControlFrontierReportV1 oneof=result
     2 refusal optional .riffdb.control.v1.ControlRpcRefusalV1 oneof=result
-  riffdb.control.v1.ControlFrontierReportV1 fields=6
+  riffdb.control.v1.ControlFrontierReportV1 fields=7
     1 vote_term optional uint64
     2 leadership_epoch optional uint64
     3 transaction_sequence optional uint64
     4 history_incarnation optional uint64
     5 history_hash optional bytes
     6 prepared_cutover optional .riffdb.control.v1.ControlPreparedCutoverRankV1
+    7 handed_off optional bool
   riffdb.control.v1.ControlIdentityV1 fields=2
     1 node_id optional uint64
     2 cluster_id optional bytes
@@ -2049,7 +2050,7 @@ messages
     2 history_incarnation optional uint64
     3 registry_digest optional bytes
   riffdb.storage.v1.StoredRecordRegistryV3.Pending fields=0
-  riffdb.storage.v1.StoredReplicationAdministrationV1 fields=13
+  riffdb.storage.v1.StoredReplicationAdministrationV1 fields=15
     1 administration_sequence optional uint64
     2 timestamp optional .riffdb.storage.v1.TimestampV1
     3 action optional .riffdb.storage.v1.StoredReplicationAdministrationV1.Action
@@ -2063,6 +2064,12 @@ messages
     11 explicit optional .riffdb.storage.v1.StoredReplicationAdministrationV1.Explicit oneof=origin
     12 configured_expiry optional .riffdb.storage.v1.StoredReplicationAdministrationV1.ConfiguredExpiry oneof=origin
     13 control_plane optional .riffdb.storage.v1.StoredReplicationAdministrationV1.ControlPlane oneof=origin
+    14 suffix_discard optional .riffdb.storage.v1.StoredReplicationAdministrationV1.SuffixDiscard
+    15 accepted_loss_permission optional .riffdb.storage.v1.StoredReplicationAdministrationV1.AcceptedLossPermission
+  riffdb.storage.v1.StoredReplicationAdministrationV1.AcceptedLossPermission fields=3
+    1 node_id optional uint64
+    2 predecessor_incarnation optional uint64 proto3-optional oneof=_predecessor_incarnation
+    3 primary_epoch optional uint64
   riffdb.storage.v1.StoredReplicationAdministrationV1.ConfiguredExpiry fields=1
     1 registration_administration_sequence optional uint64
   riffdb.storage.v1.StoredReplicationAdministrationV1.ControlPlane fields=2
@@ -2072,6 +2079,13 @@ messages
     1 request_id optional bytes
     2 principal optional .riffdb.storage.v1.AuditPrincipalV1
     3 approval_id optional string proto3-optional oneof=_approval_id
+  riffdb.storage.v1.StoredReplicationAdministrationV1.SuffixDiscard fields=6
+    1 node_id optional uint64
+    2 predecessor_incarnation optional uint64
+    3 lineage_epoch optional uint64
+    4 fork_point optional .riffdb.storage.v1.StoredChangelogHistoryStateV3.Position
+    5 range_end optional .riffdb.storage.v1.StoredChangelogHistoryStateV3.Position
+    6 accepted_loss optional bool
   riffdb.storage.v1.StoredReplicationFollowerStateV3 fields=3
     1 detached optional .riffdb.storage.v1.StoredReplicationFollowerStateV3.Detached oneof=state
     2 attached optional .riffdb.storage.v1.StoredReplicationFollowerStateV3.Attached oneof=state
@@ -2565,7 +2579,7 @@ messages
     2 entity_type_id optional uint32
     3 field_id optional uint32
     4 allow_counts optional bool
-  riffdb.v1.ChangeClusterRequest fields=7
+  riffdb.v1.ChangeClusterRequest fields=9
     1 request_id optional bytes
     2 add_learner optional .riffdb.v1.ClusterLearner oneof=change
     3 promote_learner optional uint64 oneof=change
@@ -2573,6 +2587,8 @@ messages
     5 replace_voter optional .riffdb.v1.ClusterVoterReplacement oneof=change
     6 set_policy optional .riffdb.v1.ClusterPolicy oneof=change
     7 initialize optional .riffdb.v1.ClusterInitialization oneof=change
+    8 switchover_to optional uint64 oneof=change
+    9 rebootstrap_member optional uint64 oneof=change
   riffdb.v1.ChangeClusterResponse fields=2
     1 changed optional .riffdb.v1.ClusterStatus oneof=result
     2 refused optional .riffdb.v1.ClusterRefusal oneof=result
@@ -4293,11 +4309,13 @@ enums
     0 RECEIPT_EVIDENCE_UNSPECIFIED
     1 RECEIPT_EVIDENCE_JOINED
     2 RECEIPT_EVIDENCE_ABSENT_ACCEPTED
-  riffdb.storage.v1.StoredReplicationAdministrationV1.Action values=4
+  riffdb.storage.v1.StoredReplicationAdministrationV1.Action values=6
     0 ACTION_UNSPECIFIED
     1 ACTION_REGISTER_FOLLOWER
     2 ACTION_RETIRE_FOLLOWER
     3 ACTION_EXPIRE_FOLLOWER
+    4 ACTION_DISCARD_SUFFIX
+    5 ACTION_PERMIT_ACCEPTED_LOSS
   riffdb.storage.v1.StoredReplicationSourceHoldV1.Kind values=4
     0 KIND_UNSPECIFIED
     1 KIND_FOLLOWER_ACKNOWLEDGEMENT
@@ -4487,7 +4505,7 @@ enums
     0 CLUSTER_ACKNOWLEDGEMENT_MODE_UNSPECIFIED
     1 CLUSTER_ACKNOWLEDGEMENT_MODE_LOCAL
     2 CLUSTER_ACKNOWLEDGEMENT_MODE_QUORUM
-  riffdb.v1.ClusterRefusal values=17
+  riffdb.v1.ClusterRefusal values=18
     0 CLUSTER_REFUSAL_UNSPECIFIED
     1 CLUSTER_REFUSAL_NOT_CONFIGURED
     2 CLUSTER_REFUSAL_NOT_LEADER
@@ -4505,6 +4523,7 @@ enums
     14 CLUSTER_REFUSAL_BARRIER_NOT_COVERED
     15 CLUSTER_REFUSAL_INVALID_POLICY
     16 CLUSTER_REFUSAL_ALREADY_INITIALISED
+    17 CLUSTER_REFUSAL_TARGET_BEHIND
   riffdb.v1.CommandDurability values=3
     0 COMMAND_DURABILITY_UNSPECIFIED
     1 COMMAND_DURABILITY_SYNCHRONOUS
@@ -4825,7 +4844,7 @@ enums
     4 RECOVERY_ACTION_OBTAIN_PERMISSION
     5 RECOVERY_ACTION_REFRESH_CONTRACT
     6 RECOVERY_ACTION_CONTACT_OPERATOR
-  riffdb.v1.ReplicationRefusal values=15
+  riffdb.v1.ReplicationRefusal values=17
     0 REPLICATION_REFUSAL_UNSPECIFIED
     1 REPLICATION_REFUSAL_FOREIGN_LINEAGE
     2 REPLICATION_REFUSAL_STALE_EPOCH
@@ -4841,6 +4860,8 @@ enums
     12 REPLICATION_REFUSAL_NOT_DESIGNEE
     13 REPLICATION_REFUSAL_BOOTSTRAP_NOT_PERMITTED
     14 REPLICATION_REFUSAL_BEHIND_FORK_ANCHOR
+    15 REPLICATION_REFUSAL_TRUNCATE_SUFFIX
+    16 REPLICATION_REFUSAL_HISTORY_DIVERGED
   riffdb.v1.ReplicationRole values=3
     0 REPLICATION_ROLE_UNSPECIFIED
     1 REPLICATION_ROLE_PRIMARY
