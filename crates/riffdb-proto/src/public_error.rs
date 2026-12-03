@@ -147,6 +147,9 @@ pub fn public_error_from_proto(
         (DomainKind::FollowerMode, None) => DomainPublicError::follower_mode(),
         (DomainKind::PrimaryFenced, None) => DomainPublicError::primary_fenced(),
         (DomainKind::Overloaded, None) => DomainPublicError::overloaded(),
+        (DomainKind::StorageCapacityExhausted, None) => {
+            DomainPublicError::storage_capacity_exhausted()
+        }
         _ => return Err(PublicErrorWireError::InconsistentBoundary),
     };
 
@@ -234,6 +237,7 @@ const fn proto_kind(kind: DomainKind) -> v1::PublicErrorKind {
         DomainKind::FollowerMode => v1::PublicErrorKind::FollowerMode,
         DomainKind::PrimaryFenced => v1::PublicErrorKind::PrimaryFenced,
         DomainKind::Overloaded => v1::PublicErrorKind::Overloaded,
+        DomainKind::StorageCapacityExhausted => v1::PublicErrorKind::StorageCapacityExhausted,
     }
 }
 
@@ -257,6 +261,9 @@ fn domain_kind(value: i32) -> Result<DomainKind, PublicErrorWireError> {
         Ok(v1::PublicErrorKind::FollowerMode) => Ok(DomainKind::FollowerMode),
         Ok(v1::PublicErrorKind::PrimaryFenced) => Ok(DomainKind::PrimaryFenced),
         Ok(v1::PublicErrorKind::Overloaded) => Ok(DomainKind::Overloaded),
+        Ok(v1::PublicErrorKind::StorageCapacityExhausted) => {
+            Ok(DomainKind::StorageCapacityExhausted)
+        }
         Ok(v1::PublicErrorKind::Unspecified) | Err(_) => Err(PublicErrorWireError::UnknownKind),
     }
 }

@@ -118,7 +118,8 @@ pub fn expectation(code: &str) -> Option<Expectation> {
         | C::InternalDefect
         | C::CommandExecutionFailed
         | C::ProtocolInvalid
-        | C::PrimaryFenced => E::Never,
+        | C::PrimaryFenced
+        | C::StorageCapacityExhausted => E::Never,
     })
 }
 

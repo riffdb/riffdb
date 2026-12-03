@@ -1,7 +1,8 @@
 //! Redacted conversion from redb and durable-codec failures.
 
 use riffdb_storage_api::{
-    DurableCodecError, DurableCodecErrorKind, StorageError, StorageErrorKind,
+    DurableCodecError, DurableCodecErrorKind, StorageCapacityRefusal, StorageError,
+    StorageErrorKind,
 };
 
 /// Constructs one source-free storage error at the adapter boundary.
@@ -95,6 +96,11 @@ fn classify_table_error(error: redb::TableError) -> StorageError {
 /// Redacts and classifies a redb storage failure proven to precede commit.
 #[must_use]
 pub(crate) fn precommit_storage_error(error: redb::StorageError) -> StorageError {
+    if let redb::StorageError::Io(io) = &error
+        && io.kind() == std::io::ErrorKind::StorageFull
+    {
+        return StorageError::capacity_refused(StorageCapacityRefusal::StorageExhausted);
+    }
     let kind = match error {
         redb::StorageError::Corrupted(_) => StorageErrorKind::CorruptData,
         redb::StorageError::ValueTooLarge(_) => StorageErrorKind::LimitExceeded,
@@ -109,8 +115,18 @@ pub(crate) fn precommit_storage_error(error: redb::StorageError) -> StorageError
 
 /// Redacts a returned commit failure without inferring rollback or durability.
 #[must_use]
-pub(crate) fn commit_error(_error: redb::CommitError) -> StorageError {
-    storage_error(StorageErrorKind::CommitStatusUnknown)
+pub(crate) fn commit_error(error: redb::CommitError) -> StorageError {
+    let uncertain = storage_error(StorageErrorKind::CommitStatusUnknown);
+    match error {
+        // The commit stays uncertain; the full device is why (`ADR-0420`
+        // decision 8), so the fence it causes refuses later writes as such.
+        redb::CommitError::Storage(redb::StorageError::Io(io))
+            if io.kind() == std::io::ErrorKind::StorageFull =>
+        {
+            uncertain.with_capacity_refusal(StorageCapacityRefusal::StorageExhausted)
+        }
+        _ => uncertain,
+    }
 }
 
 #[cfg(test)]
@@ -190,6 +206,26 @@ mod tests {
         ));
         assert_eq!(redacted.kind(), StorageErrorKind::CorruptData);
         assert!(!format!("{redacted:?} {redacted}").contains("secret"));
+    }
+
+    // req: TXN-042
+    #[test]
+    fn a_full_device_is_a_typed_storage_capacity_refusal() {
+        let full = || io::Error::from(io::ErrorKind::StorageFull);
+        let refused = precommit_storage_error(redb::StorageError::Io(full()));
+        assert_eq!(refused.kind(), StorageErrorKind::Unavailable);
+        assert_eq!(
+            refused.capacity_refusal(),
+            Some(StorageCapacityRefusal::StorageExhausted)
+        );
+        let committed = commit_error(redb::CommitError::Storage(redb::StorageError::Io(full())));
+        assert_eq!(committed.kind(), StorageErrorKind::CommitStatusUnknown);
+        assert_eq!(
+            committed.capacity_refusal(),
+            Some(StorageCapacityRefusal::StorageExhausted)
+        );
+        let other = precommit_storage_error(redb::StorageError::Io(io::Error::other("x")));
+        assert_eq!(other.capacity_refusal(), None);
     }
 
     #[test]

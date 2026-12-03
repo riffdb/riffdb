@@ -1343,7 +1343,7 @@ fn legacy_journal_is_refused_empty_or_not_and_never_migrated() {
 fn extent_preflight_maps_only_storage_exhaustion_to_capacity() {
     assert_eq!(
         classify_extent_creation_error(&io::Error::from(io::ErrorKind::StorageFull)),
-        JournalIoError::Capacity
+        JournalIoError::StorageExhausted
     );
     assert_eq!(
         classify_extent_creation_error(&io::Error::other("injected non-capacity failure")),

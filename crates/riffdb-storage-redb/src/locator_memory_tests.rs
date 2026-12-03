@@ -80,6 +80,15 @@ fn locator_admission_precedes_constructor_and_reserves_maintenance_bytes() {
         .is_err()
     );
     assert_eq!(constructor_calls.load(AtomicOrdering::SeqCst), 0);
+    // ADR-0420 decision 8: an exhausted ceiling is a typed storage capacity
+    // refusal, never untyped unavailability.
+    let Err(refused) = pool.admit(1, LocatorAllocationClass::Ordinary) else {
+        panic!("the ordinary ceiling is exhausted");
+    };
+    assert_eq!(
+        refused.capacity_refusal(),
+        Some(riffdb_storage_api::StorageCapacityRefusal::StorageExhausted)
+    );
     let maintenance = pool
         .admit(1024, LocatorAllocationClass::Maintenance)
         .expect("reserved progress capacity");

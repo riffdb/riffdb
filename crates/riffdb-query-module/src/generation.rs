@@ -4941,6 +4941,7 @@ fn emit_typescript_application_errors(output: &mut String) {
   "RDB-PROJECTION-0104": ["nearest query requires a compiler-owned projected source", "query", "refresh_contract", ["pin_active_module"]],
   "RDB-REP-0101": ["operation is unavailable in follower mode", "control", "correct_request", []],
   "RDB-REP-0102": ["primary is durably fenced", "control", "contact_operator", []],
+  "RDB-CAPACITY-0102": ["database storage capacity is exhausted", "capacity", "contact_operator", ["free_storage_or_retain_less"]],
 } as const;
 
 export type ApplicationErrorCode = keyof typeof APPLICATION_ERROR_REGISTRY;

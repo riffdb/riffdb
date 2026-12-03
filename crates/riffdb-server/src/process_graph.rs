@@ -278,6 +278,8 @@ pub(crate) struct ProductionGraphBuilder {
     startup: CheckedRedbStartup,
     activator: RiffDbServiceActivator,
     digest_keys: ProductionDigestKeys,
+    /// Names this database in its `RDB-LOG-0311` records.
+    database_alias: riffdb_types::DatabaseAlias,
     environment: Environment,
     authorization_diagnostics: bool,
     grpc_audience: Audience,
@@ -336,6 +338,7 @@ impl ProductionGraphBuilder {
             startup,
             activator,
             digest_keys,
+            database_alias: database.alias().clone(),
             environment: database.environment().clone(),
             authorization_diagnostics: database.authorization_diagnostics(),
             grpc_audience,
@@ -408,6 +411,7 @@ impl ProductionGraphBuilder {
             mut startup,
             activator,
             digest_keys,
+            database_alias,
             environment,
             authorization_diagnostics,
             grpc_audience,
@@ -1131,7 +1135,10 @@ impl ProductionGraphBuilder {
             maintenance.promotion_receipt_loss_acknowledgement(&blocking),
         )
         .with_contract_migration(migration)
-        .with_application_installation(installation);
+        .with_application_installation(installation)
+        .with_storage_capacity_reporter(Arc::new(
+            crate::storage_capacity_log::StorageCapacityLog::new(database_alias),
+        ));
         let providers = providers
             .with_application_export(application_export)
             .with_application_reimport(application_reimport)

@@ -162,8 +162,8 @@ use redb::{
 };
 use riffdb_storage_api::{
     CommandSegmentDigestV1, DatabaseIdentityProbe, DatabaseIdentityProbePort,
-    DatabaseInitializationPort, DatabaseInitializationResult, DeferredCommandFence, StorageError,
-    StorageErrorKind, StorageFormatVersion,
+    DatabaseInitializationPort, DatabaseInitializationResult, DeferredCommandFence,
+    StorageCapacityRefusal, StorageError, StorageErrorKind, StorageFormatVersion,
     proto_codec::{
         decode_administration_sequence_allocator_v1, decode_application_sequence_allocator_v1,
         decode_database_identity_v1, decode_history_incarnation_v1, decode_record_registry_digest,
@@ -483,6 +483,9 @@ impl SealerJob {
 fn rotation_preparation_refusal(failure: crate::journal::JournalIoError) -> StorageError {
     match failure {
         crate::journal::JournalIoError::Capacity => storage_error(StorageErrorKind::LimitExceeded),
+        crate::journal::JournalIoError::StorageExhausted => {
+            StorageError::capacity_refused(StorageCapacityRefusal::StorageExhausted)
+        }
         _ => storage_error(StorageErrorKind::Unavailable),
     }
 }
@@ -550,6 +553,9 @@ pub(crate) struct SharedRedb {
     pub(crate) extent_profile: crate::journal::JournalExtentProfile,
     pub(crate) mutation_gate: ExclusiveGate,
     pub(crate) write_fenced: AtomicBool,
+    /// Set with `write_fenced` when the fence was caused by exhausted
+    /// storage (`ADR-0420` decision 8).
+    pub(crate) write_fenced_for_capacity: AtomicBool,
     /// `ADR-0380` decision 5: the cutover store flag, one of the
     /// `CUTOVER_SEAL_*` states. Set while a contract cutover is `Proposed`
     /// or `Activating` on this predecessor. Reversible; refuses
@@ -901,6 +907,26 @@ impl SharedRedb {
 
     pub(crate) fn fence_writes(&self) {
         self.write_fenced.store(true, Ordering::Release);
+    }
+
+    /// Fences writes after `error`; a failure for exhausted storage makes
+    /// every later write refuse with that capacity reason (`ADR-0420`
+    /// decision 8).
+    pub(crate) fn fence_writes_after(&self, error: &StorageError) {
+        if error.capacity_refusal() == Some(StorageCapacityRefusal::StorageExhausted) {
+            self.write_fenced_for_capacity
+                .store(true, Ordering::Release);
+        }
+        self.fence_writes();
+    }
+
+    /// The refusal of a write that finds the store fenced or sealed.
+    pub(crate) fn fenced_write_refusal(&self) -> StorageError {
+        if self.write_fenced_for_capacity.load(Ordering::Acquire) {
+            StorageError::capacity_refused(StorageCapacityRefusal::StorageExhausted)
+        } else {
+            storage_error(StorageErrorKind::Unavailable)
+        }
     }
 
     /// Whether an authoritative write site must refuse because a cutover is
@@ -3115,7 +3141,7 @@ impl RedbStore {
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
         if self.shared.write_fenced.load(Ordering::Acquire) {
-            return Err(storage_error(StorageErrorKind::Unavailable));
+            return Err(self.shared.fenced_write_refusal());
         }
         Ok(())
     }
@@ -3894,7 +3920,7 @@ impl RedbOperationalPorts {
             self.shared.cutover_sealed()
         };
         if self.shared.write_fenced.load(Ordering::Acquire) || sealed {
-            return Err(storage_error(StorageErrorKind::Unavailable));
+            return Err(self.shared.fenced_write_refusal());
         }
         self.shared.publish_pending_journal_prefix()?;
         if let Some(pending) = pending_retention {
@@ -4037,7 +4063,7 @@ impl RedbOperationalPorts {
                 || self.shared.cutover_sealed()
                 || self.shared.application_commit_profile != RedbCommitProfile::Standard
             {
-                return Err(storage_error(StorageErrorKind::Unavailable));
+                return Err(self.shared.fenced_write_refusal());
             }
             self.shared
                 .ensure_command_derived_indexes_ready_under_mutation_lease()?;
@@ -4154,7 +4180,7 @@ impl RedbOperationalPorts {
                 || sealed
                 || self.shared.application_commit_profile != RedbCommitProfile::Standard
             {
-                return Err(storage_error(StorageErrorKind::Unavailable));
+                return Err(self.shared.fenced_write_refusal());
             }
             if yield_pending && self.shared.retention_native_dependency_pending()? {
                 timing.drain_us = elapsed_us(acquired, Instant::now());
@@ -5165,7 +5191,7 @@ impl RedbDurabilityEpoch {
             || self.lease.is_none()
             || self.shared.write_fenced.load(Ordering::Acquire)
         {
-            return Err(storage_error(StorageErrorKind::Unavailable));
+            return Err(self.shared.fenced_write_refusal());
         }
         let shared = Arc::clone(&self.shared);
         let journal_mutations = std::mem::take(&mut self.journal_mutations);
@@ -6305,7 +6331,11 @@ impl SharedRedb {
                 // Quiescence is required to install a successful checkpoint,
                 // not to notice failure. Pending publication must not hide an
                 // observed I/O failure from the next authoritative apply.
-                self.fence_writes();
+                self.fence_writes_after(error);
+                if error.capacity_refusal().is_some() {
+                    // The writer that observes it has staged nothing yet.
+                    return Err(self.fenced_write_refusal());
+                }
                 return Err(error.clone());
             }
         }
@@ -6964,6 +6994,9 @@ pub(crate) fn journal_io_error(error: crate::journal::JournalIoError) -> Storage
         crate::journal::JournalIoError::Corrupt => storage_error(StorageErrorKind::CorruptData),
         crate::journal::JournalIoError::LegacyFormat => legacy_journal_error(),
         crate::journal::JournalIoError::Capacity => storage_error(StorageErrorKind::LimitExceeded),
+        crate::journal::JournalIoError::StorageExhausted => {
+            StorageError::capacity_refused(StorageCapacityRefusal::StorageExhausted)
+        }
         crate::journal::JournalIoError::Io | crate::journal::JournalIoError::Stopped => {
             storage_error(StorageErrorKind::CommitStatusUnknown)
         }
@@ -6975,6 +7008,9 @@ pub(crate) fn recovery_journal_error(error: crate::journal::JournalIoError) -> S
         crate::journal::JournalIoError::Corrupt => storage_error(StorageErrorKind::CorruptData),
         crate::journal::JournalIoError::LegacyFormat => legacy_journal_error(),
         crate::journal::JournalIoError::Capacity => storage_error(StorageErrorKind::LimitExceeded),
+        crate::journal::JournalIoError::StorageExhausted => {
+            StorageError::capacity_refused(StorageCapacityRefusal::StorageExhausted)
+        }
         crate::journal::JournalIoError::Io | crate::journal::JournalIoError::Stopped => {
             storage_error(StorageErrorKind::Unavailable)
         }

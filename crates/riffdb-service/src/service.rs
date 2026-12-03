@@ -242,6 +242,7 @@ pub struct ServiceProviders {
     pub(crate) application_head_notification:
         Option<Arc<dyn crate::ApplicationHeadNotificationPort>>,
     pub(crate) proposal_audit: Option<Arc<dyn crate::ProposalAuditPort>>,
+    pub(crate) storage_capacity_reporter: Option<Arc<dyn crate::StorageCapacityRefusalReporter>>,
 }
 
 impl ServiceProviders {
@@ -317,7 +318,19 @@ impl ServiceProviders {
             saga_coordinator: None,
             application_head_notification: None,
             proposal_audit: None,
+            storage_capacity_reporter: None,
         }
+    }
+
+    /// Installs the operator sink for storage capacity refusals
+    /// (`ADR-0420` decision 8).
+    #[must_use]
+    pub fn with_storage_capacity_reporter(
+        mut self,
+        reporter: Arc<dyn crate::StorageCapacityRefusalReporter>,
+    ) -> Self {
+        self.storage_capacity_reporter = Some(reporter);
+        self
     }
 
     /// Installs the register-before-read wake source for the locally applied
@@ -1015,7 +1028,11 @@ const fn service_terminal_class<T>(result: &ServiceResult<T>) -> crate::ServiceT
                 crate::ServiceTerminalClass::HistoryIncarnationMismatch
             }
             PublicErrorKind::HistoryPruned => crate::ServiceTerminalClass::HistoryPruned,
-            PublicErrorKind::Overloaded => crate::ServiceTerminalClass::Overloaded,
+            // Both capacity refusals keep the coarse capacity telemetry class;
+            // the public code and the RDB-LOG-0311 reason tell them apart.
+            PublicErrorKind::Overloaded | PublicErrorKind::StorageCapacityExhausted => {
+                crate::ServiceTerminalClass::Overloaded
+            }
             // A follower has no authoritative writer; retain the existing coarse
             // dependency-unavailable telemetry class without changing the public refusal.
             PublicErrorKind::FollowerMode | PublicErrorKind::PrimaryFenced => {

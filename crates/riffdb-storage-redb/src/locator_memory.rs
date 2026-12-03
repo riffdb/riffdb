@@ -84,7 +84,12 @@ impl Budget {
             state.ordinary
         };
         if total > self.total_limit || ordinary > self.ordinary_limit {
-            return Err(unavailable());
+            // Retained history outgrew the locator ceiling: retrying cannot
+            // succeed, so the write is refused for exhausted storage capacity
+            // until WP-1015 moves locators to redb (`ADR-0420` decision 8).
+            return Err(StorageError::capacity_refused(
+                riffdb_storage_api::StorageCapacityRefusal::StorageExhausted,
+            ));
         }
         state.total = total;
         state.ordinary = ordinary;

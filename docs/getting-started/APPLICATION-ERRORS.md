@@ -64,6 +64,16 @@ snapshot response requires a new first-page/current-snapshot request. None of
 these codes authorizes client-side filtering, page walking, or weaker
 consistency.
 
+Two codes report a write refused for storage capacity before it became
+durable. `RDB-CAPACITY-0101` (`capacity`, `retry`, `retry_later`) is
+transient overload: retry within the caller's bounded policy.
+`RDB-CAPACITY-0102` (`capacity`, `contact_operator`,
+`free_storage_or_retain_less`) means the database's storage is exhausted;
+retrying cannot succeed until an operator frees storage or retains less
+history. Neither leaves an uncertain outcome: the refused write was not
+committed, and earlier acknowledged writes are kept. See
+[Errors and Outcomes](../reference/ERRORS.md).
+
 ## Safety boundary
 
 An application error may contain:

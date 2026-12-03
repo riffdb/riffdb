@@ -864,7 +864,10 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // extent-profile open; no table recipe changed. Renewed for ADR-0418
         // Amendment 1: frame headroom reports whether the frame took the
         // bounded backpressure, and offline maintenance opens in the extent
-        // profile the store records; no table recipe changed.
+        // profile the store records; no table recipe changed. Renewed for
+        // WP-1016 (ADR-0420 decision 8): a write fence records a storage
+        // capacity cause and fenced writes refuse with it; no table recipe
+        // changed.
         "store.rs",
         "d2a84c774a3c3f8bbc6b25c8511a698be9453412709c017cef6962c70ff39f42",
     ),

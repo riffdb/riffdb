@@ -388,9 +388,9 @@ const fn code_for_application(code: ApplicationErrorCode) -> Code {
         | ApplicationErrorCode::SnapshotRetired
         | ApplicationErrorCode::FreshnessUnsatisfied
         | ApplicationErrorCode::ProjectedSourceRequired => Code::FailedPrecondition,
-        ApplicationErrorCode::ResponseTooLarge | ApplicationErrorCode::Overloaded => {
-            Code::ResourceExhausted
-        }
+        ApplicationErrorCode::ResponseTooLarge
+        | ApplicationErrorCode::Overloaded
+        | ApplicationErrorCode::StorageCapacityExhausted => Code::ResourceExhausted,
         ApplicationErrorCode::StorageUnavailable => Code::Unavailable,
         ApplicationErrorCode::OutcomeUnknown => Code::Unknown,
         ApplicationErrorCode::OperationCancelled => Code::Cancelled,

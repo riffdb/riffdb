@@ -67,6 +67,10 @@ mod saga_operations;
 #[cfg(feature = "test-fixtures")]
 pub mod saga_test_probe;
 mod service;
+mod storage_capacity;
+pub use storage_capacity::{
+    StorageCapacityRefusal, StorageCapacityRefusalReporter, storage_capacity_public_error,
+};
 mod submitted;
 mod symbolic_query;
 mod symbolic_query_continuation;

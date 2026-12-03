@@ -185,6 +185,7 @@ fn parse_application_error_code(code: &str) -> Option<ApplicationErrorCode> {
         ApplicationErrorCode::ProjectedSourceRequired,
         ApplicationErrorCode::FollowerMode,
         ApplicationErrorCode::PrimaryFenced,
+        ApplicationErrorCode::StorageCapacityExhausted,
     ]
     .into_iter()
     .find(|candidate| candidate.as_str() == code)

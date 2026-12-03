@@ -102,6 +102,8 @@ pub use control_store::{
 };
 #[cfg(feature = "test-fixtures")]
 pub use control_store::{arm_control_store_create_kill, arm_control_store_create_race};
+#[cfg(feature = "test-fixtures")]
+mod capacity_fixture;
 mod composite_view;
 mod consumer;
 mod consumer_ports;

@@ -123,6 +123,8 @@ pub use outcome::{CommittedOutcome, CommittedOutcomeDisposition, CommittedOutcom
 pub use provenance::{ProvenanceIdSource, ProvenanceIdSourceError};
 pub use read_only_execution::{ReadOnlyExecuted, ReadOnlyExecutionResult};
 pub use read_only_preparation::{ReadOnlyExecutionPreparation, ReadOnlyExecutionPreparationError};
+/// The closed reason of [`CommandExecutionErrorKind::StorageCapacity`].
+pub use riffdb_storage_api::StorageCapacityRefusal;
 pub use service_values::{ServiceUuidV7Source, ServiceUuidV7SourceError};
 pub use telemetry::{
     CommandPipelineStage, CommitCallTerminal, CommitCommandTerminal, CommitExecutionFailureKind,

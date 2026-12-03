@@ -216,7 +216,7 @@ pub(crate) async fn execute_reimport_record(
 fn is_capacity_overload(failure: &ServiceFailure) -> bool {
     matches!(
         failure.public_error().map(PublicError::kind),
-        Some(PublicErrorKind::Overloaded)
+        Some(PublicErrorKind::Overloaded | PublicErrorKind::StorageCapacityExhausted)
     )
 }
 
@@ -3214,6 +3214,15 @@ async fn finish_failure_with_link(
         if terminal.audit_failure_is_outcome_unknown() {
             return PublicError::outcome_unknown().into();
         }
+        // ADR-0420 decision 8: a terminal audit storage refused for capacity
+        // keeps the command's own capacity refusal, or reports its own; it
+        // never becomes `StorageUnavailable`.
+        if let AuditFailureCause::StorageCapacity(reason) = audit_failure.cause() {
+            if is_capacity_overload(&failure) {
+                return failure;
+            }
+            return service.storage_capacity_refusal(reason).into();
+        }
         // ADR-0374 decision 4: a reused `request_id` names another request's
         // durable audit lifecycle, so the fused `Started` + terminal pair of a
         // start that never became durable conflicts exactly as the command's
@@ -3687,6 +3696,10 @@ fn map_command_execution(
         CommandExecutionErrorKind::StorageUnavailable
         | CommandExecutionErrorKind::CoordinatorStopped => (
             PublicError::storage_unavailable().into(),
+            TerminalKind::Ordinary,
+        ),
+        CommandExecutionErrorKind::StorageCapacity(reason) => (
+            service.storage_capacity_refusal(reason).into(),
             TerminalKind::Ordinary,
         ),
         CommandExecutionErrorKind::OutcomeUnknown => match execution_class {

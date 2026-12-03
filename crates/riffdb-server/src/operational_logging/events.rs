@@ -147,6 +147,13 @@ pub(crate) enum OperationalEvent<'a> {
         reason: crate::replication_follower_refusal::SourceRefusalReason,
         refused_for: std::time::Duration,
     },
+    /// Writes to `database` were refused for storage capacity (`ADR-0420`
+    /// decision 8). Written at most once a minute per reason and database;
+    /// it carries no key, value, path or principal.
+    StorageCapacityRefused {
+        database: &'a riffdb_types::DatabaseAlias,
+        reason: riffdb_service::StorageCapacityRefusal,
+    },
     Lifecycle(Lifecycle),
     ReloadUnavailable,
     ReloadRejected {
@@ -314,6 +321,12 @@ impl OperationalEvent<'_> {
                 "the replication source accepts this follower again",
                 Component::Replication,
                 Level::INFO,
+            ),
+            Self::StorageCapacityRefused { .. } => (
+                "RDB-LOG-0311",
+                "writes refused for storage capacity",
+                Component::Storage,
+                Level::WARN,
             ),
             Self::RetentionRefused { .. } => (
                 "RDB-LOG-0302",
@@ -513,6 +526,9 @@ impl OperationalEvent<'_> {
             }),
             Self::RetentionRefused { site, kind } => {
                 json!({"diagnostic": crate::retention_worker::format_retention_refusal(*site, *kind)})
+            }
+            Self::StorageCapacityRefused { database, reason } => {
+                json!({"database_alias": database.as_str(), "reason": reason.as_str()})
             }
             Self::Failure(error) => {
                 use crate::daemon::DaemonError;

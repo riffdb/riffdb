@@ -136,6 +136,33 @@ impl FormatRefusalCause {
     }
 }
 
+/// Why a write was refused for storage capacity (`ADR-0420` decision 8). The
+/// closed set is also the closed reason of the `RDB-LOG-0311` daemon event; it
+/// carries no key, value, path or principal.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum StorageCapacityRefusal {
+    /// The composite overlay stayed at its admission bound until the write's
+    /// bounded wait for the in-flight checkpoint expired. Retryable:
+    /// `Overloaded`, `RDB-CAPACITY-0101`.
+    OverlayCeiling,
+    /// A checkpoint, extent allocation or bounded in-memory storage
+    /// structure failed for exhausted storage capacity. Writes are refused
+    /// until an operator frees storage or retains less:
+    /// `StorageCapacityExhausted`, `RDB-CAPACITY-0102`.
+    StorageExhausted,
+}
+
+impl StorageCapacityRefusal {
+    /// The closed `RDB-LOG-0311` reason token.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OverlayCeiling => "overlay_ceiling",
+            Self::StorageExhausted => "storage_exhausted",
+        }
+    }
+}
+
 /// A safe failure crossing the semantic storage boundary.
 #[derive(Clone, Eq, PartialEq)]
 pub struct StorageError {
@@ -147,6 +174,9 @@ pub struct StorageError {
     /// (`ADR-0399` decision 3, AFC-009); manifest identities only, never a
     /// path or stored value.
     format_refusal: Option<crate::DurableFormatPreflightError>,
+    /// Set when the failure is a storage capacity refusal (`ADR-0420`
+    /// decision 8).
+    capacity: Option<StorageCapacityRefusal>,
 }
 
 impl StorageError {
@@ -159,7 +189,29 @@ impl StorageError {
             remedy: None,
             cause: None,
             format_refusal: None,
+            capacity: None,
         }
+    }
+
+    /// A write refused before durability for storage capacity. Its kind is
+    /// [`StorageErrorKind::Unavailable`]: nothing was committed.
+    #[must_use]
+    pub const fn capacity_refused(reason: StorageCapacityRefusal) -> Self {
+        Self::new(StorageErrorKind::Unavailable, None).with_capacity_refusal(reason)
+    }
+
+    /// Marks this failure as caused by `reason`, keeping its kind: a commit
+    /// that failed for exhausted storage stays uncertain.
+    #[must_use]
+    pub const fn with_capacity_refusal(mut self, reason: StorageCapacityRefusal) -> Self {
+        self.capacity = Some(reason);
+        self
+    }
+
+    /// The storage capacity refusal this failure is, if any.
+    #[must_use]
+    pub const fn capacity_refusal(&self) -> Option<StorageCapacityRefusal> {
+        self.capacity
     }
 
     /// An [`StorageErrorKind::IncompatibleFormat`] refusal naming the closed
@@ -172,6 +224,7 @@ impl StorageError {
             remedy: Some(remedy),
             cause: Some(cause),
             format_refusal: None,
+            capacity: None,
         }
     }
 
@@ -188,6 +241,7 @@ impl StorageError {
             remedy: Some(remedy),
             cause: Some(cause),
             format_refusal: Some(refusal),
+            capacity: None,
         }
     }
 
@@ -242,6 +296,7 @@ impl fmt::Debug for StorageError {
             .field("remedy", &self.remedy)
             .field("cause", &self.cause)
             .field("format_refusal", &self.format_refusal)
+            .field("capacity", &self.capacity)
             .finish()
     }
 }
@@ -254,6 +309,9 @@ impl fmt::Display for StorageError {
             write!(formatter, "; RDB-FORMAT-0101: {refusal}")?;
         } else if let Some(remedy) = self.remedy {
             write!(formatter, "; {}", remedy.safe_message())?;
+        }
+        if let Some(reason) = self.capacity {
+            write!(formatter, "; capacity: {}", reason.as_str())?;
         }
         if let Some(incident_id) = self.incident_id {
             write!(formatter, " (incident {incident_id})")?;

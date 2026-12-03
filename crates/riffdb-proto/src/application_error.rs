@@ -289,6 +289,9 @@ const fn proto_code(value: DomainCode) -> app_v1::ApplicationErrorCode {
         DomainCode::Overloaded => app_v1::ApplicationErrorCode::Overloaded,
         DomainCode::FollowerMode => app_v1::ApplicationErrorCode::FollowerMode,
         DomainCode::PrimaryFenced => app_v1::ApplicationErrorCode::PrimaryFenced,
+        DomainCode::StorageCapacityExhausted => {
+            app_v1::ApplicationErrorCode::StorageCapacityExhausted
+        }
         DomainCode::ProjectionDiverged => app_v1::ApplicationErrorCode::ProjectionDiverged,
         DomainCode::SnapshotRetired => app_v1::ApplicationErrorCode::SnapshotRetired,
         DomainCode::FreshnessUnsatisfied => app_v1::ApplicationErrorCode::FreshnessUnsatisfied,
@@ -324,6 +327,7 @@ fn domain_code(value: i32) -> Result<DomainCode, ApplicationErrorWireError> {
         Ok(Wire::Overloaded) => Ok(DomainCode::Overloaded),
         Ok(Wire::FollowerMode) => Ok(DomainCode::FollowerMode),
         Ok(Wire::PrimaryFenced) => Ok(DomainCode::PrimaryFenced),
+        Ok(Wire::StorageCapacityExhausted) => Ok(DomainCode::StorageCapacityExhausted),
         Ok(Wire::ProjectionDiverged) => Ok(DomainCode::ProjectionDiverged),
         Ok(Wire::SnapshotRetired) => Ok(DomainCode::SnapshotRetired),
         Ok(Wire::FreshnessUnsatisfied) => Ok(DomainCode::FreshnessUnsatisfied),
@@ -382,6 +386,7 @@ const fn proto_fix(value: DomainFix) -> app_v1::ApplicationFixCode {
         DomainFix::ContactOperatorWithIncident => {
             app_v1::ApplicationFixCode::ContactOperatorWithIncident
         }
+        DomainFix::FreeStorageOrRetainLess => app_v1::ApplicationFixCode::FreeStorageOrRetainLess,
     }
 }
 
@@ -398,6 +403,7 @@ fn domain_fix(value: i32) -> Result<DomainFix, ApplicationErrorWireError> {
         Ok(Wire::RetryLater) => Ok(DomainFix::RetryLater),
         Ok(Wire::ResolveWithSameIdempotencyKey) => Ok(DomainFix::ResolveWithSameIdempotencyKey),
         Ok(Wire::ContactOperatorWithIncident) => Ok(DomainFix::ContactOperatorWithIncident),
+        Ok(Wire::FreeStorageOrRetainLess) => Ok(DomainFix::FreeStorageOrRetainLess),
         Ok(Wire::Unspecified) | Err(_) => Err(ApplicationErrorWireError::UnknownFix),
     }
 }

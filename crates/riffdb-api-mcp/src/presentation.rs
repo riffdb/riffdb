@@ -400,7 +400,7 @@ mod tests {
         MCP_OUTBOUND_MESSAGE_MAX_BYTES, SchemaDocument, bounded_json, fixed_tool_registry,
     };
 
-    const PUBLIC_ERROR_KINDS: [PublicErrorKind; 14] = [
+    const PUBLIC_ERROR_KINDS: [PublicErrorKind; 15] = [
         PublicErrorKind::Validation,
         PublicErrorKind::IdempotencyKeyReuse,
         PublicErrorKind::AuthorizationDenied,
@@ -415,6 +415,7 @@ mod tests {
         PublicErrorKind::Overloaded,
         PublicErrorKind::FollowerMode,
         PublicErrorKind::PrimaryFenced,
+        PublicErrorKind::StorageCapacityExhausted,
     ];
 
     #[test]
@@ -594,6 +595,7 @@ mod tests {
             PublicErrorKind::Overloaded => PublicError::overloaded(),
             PublicErrorKind::FollowerMode => PublicError::follower_mode(),
             PublicErrorKind::PrimaryFenced => PublicError::primary_fenced(),
+            PublicErrorKind::StorageCapacityExhausted => PublicError::storage_capacity_exhausted(),
         }
     }
 

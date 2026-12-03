@@ -134,10 +134,13 @@ pub enum ApplicationErrorCode {
     FollowerMode,
     /// Durable source fencing permanently refuses new command admission.
     PrimaryFenced,
+    /// Database storage capacity is exhausted; writes are refused before
+    /// durability until an operator frees storage or retains less.
+    StorageCapacityExhausted,
 }
 
 /// Complete v1 application error code registry in stable wire order.
-pub const APPLICATION_ERROR_CODES: [ApplicationErrorCode; 27] = [
+pub const APPLICATION_ERROR_CODES: [ApplicationErrorCode; 28] = [
     ApplicationErrorCode::InvalidRequest,
     ApplicationErrorCode::InputInvalid,
     ApplicationErrorCode::AuthorizationDenied,
@@ -165,6 +168,7 @@ pub const APPLICATION_ERROR_CODES: [ApplicationErrorCode; 27] = [
     ApplicationErrorCode::ProjectedSourceRequired,
     ApplicationErrorCode::FollowerMode,
     ApplicationErrorCode::PrimaryFenced,
+    ApplicationErrorCode::StorageCapacityExhausted,
 ];
 
 impl ApplicationErrorCode {
@@ -186,6 +190,7 @@ impl ApplicationErrorCode {
             PublicErrorKind::Overloaded => Self::Overloaded,
             PublicErrorKind::FollowerMode => Self::FollowerMode,
             PublicErrorKind::PrimaryFenced => Self::PrimaryFenced,
+            PublicErrorKind::StorageCapacityExhausted => Self::StorageCapacityExhausted,
         }
     }
 
@@ -220,6 +225,7 @@ impl ApplicationErrorCode {
             Self::ProjectedSourceRequired => "RDB-PROJECTION-0104",
             Self::FollowerMode => "RDB-REP-0101",
             Self::PrimaryFenced => "RDB-REP-0102",
+            Self::StorageCapacityExhausted => "RDB-CAPACITY-0102",
         }
     }
 
@@ -252,6 +258,7 @@ impl ApplicationErrorCode {
             Self::Overloaded => "service is over capacity",
             Self::FollowerMode => "operation is unavailable in follower mode",
             Self::PrimaryFenced => "primary is durably fenced",
+            Self::StorageCapacityExhausted => "database storage capacity is exhausted",
             Self::ProjectionDiverged => "query projections cannot prove one common snapshot",
             Self::SnapshotRetired => "the requested query snapshot has been retired",
             Self::FreshnessUnsatisfied => "no query snapshot satisfies the requested freshness",
@@ -293,7 +300,7 @@ impl ApplicationErrorCode {
             Self::HistoryIncarnationMismatch | Self::HistoryPruned => {
                 ApplicationErrorCategory::History
             }
-            Self::Overloaded => ApplicationErrorCategory::Capacity,
+            Self::Overloaded | Self::StorageCapacityExhausted => ApplicationErrorCategory::Capacity,
         }
     }
 
@@ -328,7 +335,8 @@ impl ApplicationErrorCode {
             Self::InternalDefect
             | Self::CommandExecutionFailed
             | Self::ProtocolInvalid
-            | Self::PrimaryFenced => ApplicationRecoveryAction::ContactOperator,
+            | Self::PrimaryFenced
+            | Self::StorageCapacityExhausted => ApplicationRecoveryAction::ContactOperator,
         }
     }
 
@@ -361,6 +369,7 @@ impl ApplicationErrorCode {
             | Self::FreshnessUnsatisfied => &[ApplicationFixCode::RetryLater],
             Self::OutcomeUnknown => &[ApplicationFixCode::ResolveWithSameIdempotencyKey],
             Self::InternalDefect => &[ApplicationFixCode::ContactOperatorWithIncident],
+            Self::StorageCapacityExhausted => &[ApplicationFixCode::FreeStorageOrRetainLess],
             Self::OperationCancelled
             | Self::CommandExecutionFailed
             | Self::ProtocolInvalid
@@ -487,6 +496,8 @@ pub enum ApplicationFixCode {
     ResolveWithSameIdempotencyKey,
     /// Contact an operator and include only the opaque incident ID.
     ContactOperatorWithIncident,
+    /// An operator frees database storage or retains less history.
+    FreeStorageOrRetainLess,
 }
 
 impl ApplicationFixCode {
@@ -504,6 +515,7 @@ impl ApplicationFixCode {
             Self::RetryLater => "retry_later",
             Self::ResolveWithSameIdempotencyKey => "resolve_with_same_idempotency_key",
             Self::ContactOperatorWithIncident => "contact_operator_with_incident",
+            Self::FreeStorageOrRetainLess => "free_storage_or_retain_less",
         }
     }
 }
@@ -958,6 +970,9 @@ pub enum PublicErrorKind {
     FollowerMode,
     /// Durable source fencing permanently refuses new command admission.
     PrimaryFenced,
+    /// Database storage capacity is exhausted; the write was refused before
+    /// durability (`ADR-0420` decision 8).
+    StorageCapacityExhausted,
 }
 
 impl PublicErrorKind {
@@ -979,6 +994,7 @@ impl PublicErrorKind {
             Self::Overloaded => "overloaded",
             Self::FollowerMode => "follower_mode",
             Self::PrimaryFenced => "primary_fenced",
+            Self::StorageCapacityExhausted => "storage_capacity_exhausted",
         }
     }
 
@@ -1000,6 +1016,7 @@ impl PublicErrorKind {
             Self::Overloaded => "service is over capacity",
             Self::FollowerMode => "operation is unavailable in follower mode",
             Self::PrimaryFenced => "primary is durably fenced",
+            Self::StorageCapacityExhausted => "database storage capacity is exhausted",
         }
     }
 
@@ -1016,7 +1033,9 @@ impl PublicErrorKind {
             | Self::HistoryPruned
             | Self::FollowerMode
             | Self::PrimaryFenced => ErrorClass::FailedPrecondition,
-            Self::StorageUnavailable | Self::Overloaded => ErrorClass::Unavailable,
+            Self::StorageUnavailable | Self::Overloaded | Self::StorageCapacityExhausted => {
+                ErrorClass::Unavailable
+            }
             Self::OutcomeUnknown => ErrorClass::Uncertain,
             Self::InternalDefect => ErrorClass::Internal,
             Self::CommandExecutionFailed => ErrorClass::FailedPrecondition,
@@ -1046,7 +1065,9 @@ impl PublicErrorKind {
             | Self::FollowerMode
             | Self::PrimaryFenced => PublicErrorStatusCode::FailedPrecondition,
             Self::StorageUnavailable => PublicErrorStatusCode::Unavailable,
-            Self::Overloaded => PublicErrorStatusCode::ResourceExhausted,
+            Self::Overloaded | Self::StorageCapacityExhausted => {
+                PublicErrorStatusCode::ResourceExhausted
+            }
             Self::OutcomeUnknown => PublicErrorStatusCode::Unknown,
             Self::InternalDefect => PublicErrorStatusCode::Internal,
         }
@@ -1067,9 +1088,10 @@ impl PublicErrorKind {
             }
             Self::ContractMismatch => RecoveryAction::RefreshContract,
             Self::OutcomeUnknown => RecoveryAction::ResolveWithSameIdempotencyKey,
-            Self::InternalDefect | Self::CommandExecutionFailed | Self::PrimaryFenced => {
-                RecoveryAction::ContactOperator
-            }
+            Self::InternalDefect
+            | Self::CommandExecutionFailed
+            | Self::PrimaryFenced
+            | Self::StorageCapacityExhausted => RecoveryAction::ContactOperator,
         }
     }
 }
@@ -1618,6 +1640,13 @@ impl PublicError {
         Self::contextless(PublicErrorKind::Overloaded)
     }
 
+    /// Creates the exhausted-storage refusal (`RDB-CAPACITY-0102`), made
+    /// before durability. It never recommends retrying.
+    #[must_use]
+    pub const fn storage_capacity_exhausted() -> Self {
+        Self::contextless(PublicErrorKind::StorageCapacityExhausted)
+    }
+
     /// Adds an opaque incident identifier for trusted diagnostic correlation.
     #[must_use]
     pub const fn with_incident_id(mut self, incident_id: IncidentId) -> Self {
@@ -1670,6 +1699,9 @@ impl PublicError {
             PublicErrorKind::Overloaded => code == ApplicationErrorCode::Overloaded,
             PublicErrorKind::FollowerMode => code == ApplicationErrorCode::FollowerMode,
             PublicErrorKind::PrimaryFenced => code == ApplicationErrorCode::PrimaryFenced,
+            PublicErrorKind::StorageCapacityExhausted => {
+                code == ApplicationErrorCode::StorageCapacityExhausted
+            }
         };
         if !compatible {
             return Err(ApplicationErrorHintError);
@@ -1857,7 +1889,7 @@ mod tests {
 
     use super::*;
 
-    const KINDS: [PublicErrorKind; 14] = [
+    const KINDS: [PublicErrorKind; 15] = [
         PublicErrorKind::Validation,
         PublicErrorKind::IdempotencyKeyReuse,
         PublicErrorKind::AuthorizationDenied,
@@ -1872,6 +1904,7 @@ mod tests {
         PublicErrorKind::Overloaded,
         PublicErrorKind::FollowerMode,
         PublicErrorKind::PrimaryFenced,
+        PublicErrorKind::StorageCapacityExhausted,
     ];
 
     const VALIDATION_CODES: [ValidationCode; 8] = [
@@ -2053,13 +2086,23 @@ mod tests {
                 ErrorClass::FailedPrecondition,
                 RecoveryAction::ContactOperator,
             ),
+            (
+                "storage_capacity_exhausted",
+                "database storage capacity is exhausted",
+                ErrorClass::Unavailable,
+                RecoveryAction::ContactOperator,
+            ),
         ];
 
-        assert_eq!(KINDS.len(), 14);
+        assert_eq!(KINDS.len(), 15);
         assert_eq!(KINDS[9], PublicErrorKind::HistoryIncarnationMismatch);
         assert_eq!(KINDS[10], PublicErrorKind::HistoryPruned);
         assert_eq!(KINDS[11], PublicErrorKind::Overloaded);
-        assert_eq!(APPLICATION_ERROR_CODES.len(), 27);
+        assert_eq!(APPLICATION_ERROR_CODES.len(), 28);
+        assert_eq!(
+            APPLICATION_ERROR_CODES[27],
+            ApplicationErrorCode::StorageCapacityExhausted
+        );
         assert_eq!(
             APPLICATION_ERROR_CODES[18],
             ApplicationErrorCode::HistoryIncarnationMismatch

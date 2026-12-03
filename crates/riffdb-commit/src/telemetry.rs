@@ -21,7 +21,8 @@ impl From<crate::CommandExecutionErrorKind> for CommitExecutionFailureKind {
             | crate::CommandExecutionErrorKind::ContractMismatch { .. } => {
                 Self::RetryBudgetExhausted
             }
-            crate::CommandExecutionErrorKind::StorageUnavailable => Self::StorageUnavailable,
+            crate::CommandExecutionErrorKind::StorageUnavailable
+            | crate::CommandExecutionErrorKind::StorageCapacity(_) => Self::StorageUnavailable,
             crate::CommandExecutionErrorKind::OutcomeUnknown => Self::OutcomeUnknown,
             crate::CommandExecutionErrorKind::InternalDefect => Self::InternalDefect,
             crate::CommandExecutionErrorKind::CoordinatorStopped => Self::CoordinatorStopped,

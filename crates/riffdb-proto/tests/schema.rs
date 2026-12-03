@@ -258,6 +258,7 @@ fn exact_closed_enum_registries_are_frozen() {
             ("PUBLIC_ERROR_KIND_OVERLOADED", 11),
             ("PUBLIC_ERROR_KIND_FOLLOWER_MODE", 13),
             ("PUBLIC_ERROR_KIND_PRIMARY_FENCED", 14),
+            ("PUBLIC_ERROR_KIND_STORAGE_CAPACITY_EXHAUSTED", 15),
         ]
     );
     assert_eq!(

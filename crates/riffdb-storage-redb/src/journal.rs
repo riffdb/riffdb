@@ -3336,6 +3336,8 @@ pub(crate) enum JournalIoError {
     Io,
     Stopped,
     Capacity,
+    /// Extent allocation found the device full (`ADR-0420` decision 8).
+    StorageExhausted,
     /// A legacy (pre-extent) journal, empty or not: another release's format,
     /// refused and never migrated (`ADR-0407` decision 4). Carries no path.
     LegacyFormat,
@@ -5232,7 +5234,7 @@ fn create_extent_file_with_media(
 
 fn classify_extent_creation_error(error: &io::Error) -> JournalIoError {
     if error.kind() == io::ErrorKind::StorageFull {
-        JournalIoError::Capacity
+        JournalIoError::StorageExhausted
     } else {
         JournalIoError::Io
     }

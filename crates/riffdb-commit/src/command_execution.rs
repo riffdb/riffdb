@@ -246,7 +246,10 @@ fn classify_proven_storage_error_kind(
     lifecycle: &dyn CommandExecutionLifecycle,
 ) -> CommandExecutionErrorKind {
     match cause.kind() {
-        StorageErrorKind::Unavailable => CommandExecutionErrorKind::StorageUnavailable,
+        StorageErrorKind::Unavailable => match cause.capacity_refusal() {
+            Some(reason) => CommandExecutionErrorKind::StorageCapacity(reason),
+            None => CommandExecutionErrorKind::StorageUnavailable,
+        },
         StorageErrorKind::LimitExceeded => CommandExecutionErrorKind::ResourceLimit,
         StorageErrorKind::RequestConflict => CommandExecutionErrorKind::RequestConflict,
         _ => {
@@ -962,6 +965,9 @@ pub enum CommandExecutionErrorKind {
     },
     /// A retryable process or storage dependency was unavailable.
     StorageUnavailable,
+    /// Storage refused the write before durability for capacity (`ADR-0420`
+    /// decision 8): overlay pressure or exhausted storage.
+    StorageCapacity(riffdb_storage_api::StorageCapacityRefusal),
     /// An authoritative write cannot yet be distinguished from rollback.
     OutcomeUnknown,
     /// Checked internal state was contradictory or structurally invalid.
@@ -990,6 +996,7 @@ impl CommandExecutionErrorKind {
             Self::ResourceLimit => "command exceeded a fixed resource limit",
             Self::ContractMismatch { .. } => "command execution requires refreshing the contract",
             Self::StorageUnavailable => "command storage is unavailable",
+            Self::StorageCapacity(_) => "command storage refused the write for capacity",
             Self::OutcomeUnknown => "command outcome is not yet known",
             Self::InternalDefect => "command execution encountered an internal defect",
             Self::CoordinatorStopped => "command coordinator stopped",
@@ -5348,7 +5355,8 @@ fn group_peer_terminal_error(error: &CommandExecutionError) -> Option<CommandExe
         | CommandExecutionErrorKind::SagaStepSuperseded
         | CommandExecutionErrorKind::ResourceLimit
         | CommandExecutionErrorKind::ContractMismatch { .. }
-        | CommandExecutionErrorKind::StorageUnavailable => None,
+        | CommandExecutionErrorKind::StorageUnavailable
+        | CommandExecutionErrorKind::StorageCapacity(_) => None,
     }
 }
 
@@ -6663,7 +6671,10 @@ fn storage_error(
 ) -> CommandExecutionError {
     match error.kind() {
         StorageErrorKind::Unavailable => CommandExecutionError::with_storage(
-            CommandExecutionErrorKind::StorageUnavailable,
+            match error.capacity_refusal() {
+                Some(reason) => CommandExecutionErrorKind::StorageCapacity(reason),
+                None => CommandExecutionErrorKind::StorageUnavailable,
+            },
             error,
         ),
         StorageErrorKind::LimitExceeded => {

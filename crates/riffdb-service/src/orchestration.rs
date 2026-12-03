@@ -2216,6 +2216,11 @@ impl RiffDbServiceInner {
             Err(AdministrationAuditExecutionError::MatchingStart) => Err(AuditAppendFailure {
                 cause: AuditFailureCause::MatchingStart,
             }),
+            Err(error) if let Some(reason) = error.storage_capacity_refusal() => {
+                Err(AuditAppendFailure {
+                    cause: AuditFailureCause::StorageCapacity(reason),
+                })
+            }
             Err(error) if error.is_transient_storage_unavailable() => {
                 Err(AuditAppendFailure::request_scoped())
             }
@@ -2381,6 +2386,10 @@ impl RiffDbServiceInner {
             AuditFailureCause::RequestConflict | AuditFailureCause::MatchingStart => {
                 reused_request_id_refusal()
             }
+            AuditFailureCause::StorageCapacity(reason) => {
+                self.note_audit_failure_with_cause(operation, failure.cause());
+                self.storage_capacity_refusal(reason)
+            }
             cause => {
                 self.note_audit_failure_with_cause(operation, cause);
                 PublicError::storage_unavailable()
@@ -2415,7 +2424,8 @@ impl RiffDbServiceInner {
             }
             AuditFailureCause::RequestConflict
             | AuditFailureCause::MatchingStart
-            | AuditFailureCause::ProposalRefused => {}
+            | AuditFailureCause::ProposalRefused
+            | AuditFailureCause::StorageCapacity(_) => {}
         }
     }
 }
@@ -2491,6 +2501,10 @@ pub(crate) enum AuditFailureCause {
     /// An open cutover proposal's sidecar refused a stream audit; the request
     /// is refused retryably and readiness never stops (`ADR-0380` decision 6).
     ProposalRefused,
+    /// Storage refused the audit for capacity before durability; the request
+    /// gets the typed capacity refusal and readiness never stops (`ADR-0420`
+    /// decision 8).
+    StorageCapacity(crate::StorageCapacityRefusal),
 }
 
 /// Consecutive request-scoped audit failures before permanent readiness stop.

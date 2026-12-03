@@ -697,6 +697,7 @@ impl RedbStore {
                 extent_profile,
                 mutation_gate: ExclusiveGate::default(),
                 write_fenced: AtomicBool::new(open_mode.is_private_validation()),
+                write_fenced_for_capacity: AtomicBool::new(false),
                 cutover_seal: std::sync::atomic::AtomicU8::new(crate::store::CUTOVER_SEAL_OPEN),
                 engine_repaired_at_open: repair_observed.load(Ordering::Acquire)
                     | initialize_marker_witness.is_some()

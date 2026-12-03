@@ -359,6 +359,22 @@ above are reported; the others end the follower's stream as described in
 [follower administration](FOLLOWER-ADMINISTRATION.md). Being refused as
 behind an epoch step is reported separately, as `RDB-LOG-0308` above.
 
+## Writes are refused for storage capacity
+
+A database that refuses writes for storage capacity logs `RDB-LOG-0311`
+(`storage`, warning, `"writes refused for storage capacity"`) with
+attributes `database_alias` and `reason`. It is written at most once a
+minute for each reason and database however many writes are refused, and
+carries no key, value, path or principal. Applications receive the typed
+codes in [Errors and Outcomes](../reference/ERRORS.md), never
+`StorageUnavailable`; readiness is unaffected, reads keep working, and
+every acknowledged write is kept.
+
+| `reason` | Application code | Meaning | Fix |
+| --- | --- | --- | --- |
+| `overlay_ceiling` | `RDB-CAPACITY-0101` | A write waited ten seconds for the in-flight checkpoint to drain the journal overlay, and the overlay stayed above its bound. The checkpoint is slower than the write rate, usually because the device is saturated. | Transient: writes are admitted again once the checkpoint completes. If it persists, reduce the write rate or move the database to faster storage. |
+| `storage_exhausted` | `RDB-CAPACITY-0102` | The device was full when a checkpoint or a new journal extent was written, or the command locator memory pool is exhausted. | Free space on the database's device, or retain less history, then restart `riffdbd`. A checkpoint that failed for space refuses every later write until the restart; recovery replays every acknowledged write. |
+
 ## A promoted primary reports a missing promotion receipt
 
 `RDB-LOG-0307` (`replication`, warning, `"the external receipt of this

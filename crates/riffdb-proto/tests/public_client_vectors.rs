@@ -1709,6 +1709,11 @@ fn expected_enum_values() -> BTreeSet<String> {
             "PUBLIC_ERROR_KIND_PRIMARY_FENCED",
         ),
         (
+            "riffdb.v1.PublicErrorKind",
+            15,
+            "PUBLIC_ERROR_KIND_STORAGE_CAPACITY_EXHAUSTED",
+        ),
+        (
             "riffdb.v1.ResourceDiscoveryKind",
             0,
             "RESOURCE_DISCOVERY_KIND_UNSPECIFIED",

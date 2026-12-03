@@ -3,6 +3,28 @@
 
 use super::*;
 
+/// The overlay bytes a write may stage over (`ADR-0417`); zero while the
+/// `test-fixtures` overlay ceiling hook is armed.
+fn overlay_stage_bound() -> usize {
+    #[cfg(feature = "test-fixtures")]
+    if crate::capacity_fixture::overlay_ceiling_armed() {
+        return 0;
+    }
+    JOURNAL_STAGE_OVERLAY_MAX_PREDECESSOR_BYTES
+}
+
+/// How long a write above the overlay bound waits for the in-flight
+/// checkpoint before it is refused as overload (`ADR-0420` decision 8).
+const OVERLAY_ADMISSION_WAIT: Duration = Duration::from_secs(10);
+
+fn overlay_admission_wait() -> Duration {
+    #[cfg(feature = "test-fixtures")]
+    if crate::capacity_fixture::overlay_ceiling_armed() {
+        return crate::capacity_fixture::ARMED_OVERLAY_WAIT;
+    }
+    OVERLAY_ADMISSION_WAIT
+}
+
 enum JournalRuntimePurpose {
     Writer,
     GracefulClose,
@@ -413,10 +435,16 @@ impl SharedRedb {
         Ok(())
     }
 
+    /// Admits a stage only below the overlay bound. Above it the write waits
+    /// for the in-flight checkpoint to drain the overlay; when that wait's
+    /// deadline expires first, or no checkpoint can drain it, the write is
+    /// refused before durability as retryable overload (`ADR-0420`
+    /// decision 8).
     pub(super) fn ensure_overlay_stage_headroom(self: &Arc<Self>) -> Result<(), StorageError> {
+        let bound = overlay_stage_bound();
+        let deadline = Instant::now() + overlay_admission_wait();
         for _ in 0..5 {
-            if self.private_overlay_charged_bytes()? <= JOURNAL_STAGE_OVERLAY_MAX_PREDECESSOR_BYTES
-            {
+            if self.private_overlay_charged_bytes()? <= bound {
                 return Ok(());
             }
             let has_unpublished = {
@@ -430,12 +458,27 @@ impl SharedRedb {
                 continue;
             }
             if self.async_checkpoint_in_flight()? {
-                self.poll_async_checkpoint_locked(true)?;
+                let completion = self
+                    .journal_checkpoint
+                    .lock()
+                    .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?
+                    .as_ref()
+                    .and_then(|state| state.completion.clone());
+                if let Some(completion) = completion
+                    && !completion.wait_until(deadline)
+                {
+                    return Err(StorageError::capacity_refused(
+                        StorageCapacityRefusal::OverlayCeiling,
+                    ));
+                }
+                self.poll_async_checkpoint_locked(false)?;
                 continue;
             }
             self.maybe_start_async_checkpoint()?;
             if !self.async_checkpoint_in_flight()? {
-                return Err(storage_error(StorageErrorKind::LimitExceeded));
+                return Err(StorageError::capacity_refused(
+                    StorageCapacityRefusal::OverlayCeiling,
+                ));
             }
         }
         self.fence_writes();
@@ -955,6 +998,8 @@ impl SharedRedb {
                     worker_shared.journal_media.as_ref(),
                     &worker_shared.path,
                 );
+                #[cfg(feature = "test-fixtures")]
+                crate::capacity_fixture::hold_checkpoint_while_overlay_armed();
                 if let Some(cut) = &cut {
                     crate::journal::reach_in_place_anchor_point(
                         crate::journal::InPlaceAnchorPoint::BeforeCommit,

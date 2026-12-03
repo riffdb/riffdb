@@ -4909,6 +4909,7 @@ pub enum PublicErrorKind {
     Overloaded = 11,
     FollowerMode = 13,
     PrimaryFenced = 14,
+    StorageCapacityExhausted = 15,
 }
 impl PublicErrorKind {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -4936,6 +4937,9 @@ impl PublicErrorKind {
             Self::Overloaded => "PUBLIC_ERROR_KIND_OVERLOADED",
             Self::FollowerMode => "PUBLIC_ERROR_KIND_FOLLOWER_MODE",
             Self::PrimaryFenced => "PUBLIC_ERROR_KIND_PRIMARY_FENCED",
+            Self::StorageCapacityExhausted => {
+                "PUBLIC_ERROR_KIND_STORAGE_CAPACITY_EXHAUSTED"
+            }
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -4962,6 +4966,9 @@ impl PublicErrorKind {
             "PUBLIC_ERROR_KIND_OVERLOADED" => Some(Self::Overloaded),
             "PUBLIC_ERROR_KIND_FOLLOWER_MODE" => Some(Self::FollowerMode),
             "PUBLIC_ERROR_KIND_PRIMARY_FENCED" => Some(Self::PrimaryFenced),
+            "PUBLIC_ERROR_KIND_STORAGE_CAPACITY_EXHAUSTED" => {
+                Some(Self::StorageCapacityExhausted)
+            }
             _ => None,
         }
     }

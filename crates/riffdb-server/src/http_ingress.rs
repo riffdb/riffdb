@@ -2415,6 +2415,10 @@ fn map_public_error_response(error: &PublicError) -> Response<Body> {
         PublicErrorKind::Overloaded => (StatusCode::SERVICE_UNAVAILABLE, "overloaded"),
         PublicErrorKind::FollowerMode => (StatusCode::MISDIRECTED_REQUEST, "follower_mode"),
         PublicErrorKind::PrimaryFenced => (StatusCode::SERVICE_UNAVAILABLE, "primary_fenced"),
+        PublicErrorKind::StorageCapacityExhausted => (
+            StatusCode::INSUFFICIENT_STORAGE,
+            "storage_capacity_exhausted",
+        ),
     };
     json_error(status, code, error.safe_message())
 }

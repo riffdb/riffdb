@@ -44877,6 +44877,50 @@ work_packages:
     interface_safety: The only public addition is a typed refusal with a remedy that replaces an untyped one; no caller can suppress it or opt out of capacity refusal.
     scale: Log reasons are closed and rate-limited per reason and database.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-03'
+    requirements_satisfied: [TXN-042, REC-001]
+    evidence: >-
+      RED first through a real daemon (storage_capacity_refusals_are_typed_and_logged): with the
+      test-fixtures overlay bound at zero and the draining checkpoint held, write 16 was neither
+      committed nor refused within 30 s; with injected checkpoint ENOSPC the SDK read
+      RDB-STORAGE-0101, not RDB-CAPACITY-0102. GREEN: three overlay refusals read RDB-CAPACITY-0101
+      and three exhausted-storage refusals RDB-CAPACITY-0102 on both the application and the public
+      error, never RDB-STORAGE-0101; exactly one RDB-LOG-0311 storage warning per reason carrying
+      only database_alias and reason (no path, token or principal); after a restart every
+      acknowledged write replays at its sequence and new writes commit. A further hang was found
+      on the way: the refused write's terminal audit is a direct write that waits for the
+      in-flight checkpoint, so the fixture holds each checkpoint one second, not until disarmed.
+    decisions_taken:
+    - Locator memory pool exhaustion (Budget::admit) is StorageCapacityExhausted, since retrying cannot
+      succeed and retaining less is the remedy.
+    - The overlay admission wait is a compiled 10 s under the mutation lease, as before; a stage
+      that no checkpoint can drain is refused OverlayCeiling at once instead of LimitExceeded.
+    - A checkpoint that fails for space fences writes with a sticky capacity cause, so every later
+      write is refused RDB-CAPACITY-0102 until restart; a journal extent ENOSPC is the new
+      JournalIoError::StorageExhausted and a rotation refusal is not fenced; a commit-time ENOSPC
+      stays CommitStatusUnknown, tagged.
+    - StorageError carries an optional closed StorageCapacityRefusal; CommandExecutionErrorKind
+      gains StorageCapacity(reason) and the service maps it, and a terminal or start audit refused
+      for capacity (new AuditFailureCause::StorageCapacity), to Overloaded or
+      StorageCapacityExhausted without failing readiness.
+    - PublicErrorKind::StorageCapacityExhausted is class Unavailable with gRPC RESOURCE_EXHAUSTED
+      and HTTP 507; application code 28, fix code FreeStorageOrRetainLess 11, public kind 15; its
+      service terminal telemetry class is the existing Overloaded.
+    - RDB-LOG-0311 is emitted by a per-database server reporter installed on ServiceProviders,
+      which owns the alias and the once-a-minute limit per reason.
+    - Provisional - a write refused for overlay pressure still writes its terminal audit, a
+      direct write that waits for the in-flight checkpoint, so the refusal reaches the caller only
+      once that checkpoint completes. Skipping or deferring the audit would change audit
+      semantics for an admitted command, which ADR-0420 does not decide, so the existing audit
+      path is kept and the refusal latency is bounded by the checkpoint, not the 10 s wait alone.
+    - Provisional - requirements_satisfied lists TXN-042 and REC-001, which this package's tests
+      tag; STO-031, STO-032 and REC-005 are named by the package but owned by ADR-0420's retention
+      and recovery packages, whose existing tagged proofs this change leaves untouched.
+    - plan scope edit approved by the coordinator under delegated authority -
+      templates/generators/typescript/client.ts.j2 and examples/** were added to allowed_paths for
+      the TypeScript registry row and its regenerated clients.
 
 - id: WP-1017
   name: Event consumers acknowledge a batch of leases in one request on every surface

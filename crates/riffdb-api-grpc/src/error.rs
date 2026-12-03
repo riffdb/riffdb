@@ -131,9 +131,9 @@ pub const fn application_grpc_code(code: ApplicationErrorCode) -> Code {
         | ApplicationErrorCode::SnapshotRetired
         | ApplicationErrorCode::FreshnessUnsatisfied
         | ApplicationErrorCode::ProjectedSourceRequired => Code::FailedPrecondition,
-        ApplicationErrorCode::ResponseTooLarge | ApplicationErrorCode::Overloaded => {
-            Code::ResourceExhausted
-        }
+        ApplicationErrorCode::ResponseTooLarge
+        | ApplicationErrorCode::Overloaded
+        | ApplicationErrorCode::StorageCapacityExhausted => Code::ResourceExhausted,
         ApplicationErrorCode::StorageUnavailable => Code::Unavailable,
         ApplicationErrorCode::OutcomeUnknown => Code::Unknown,
         ApplicationErrorCode::OperationCancelled => Code::Cancelled,
@@ -318,6 +318,7 @@ mod tests {
             PublicErrorKind::Overloaded,
             PublicErrorKind::FollowerMode,
             PublicErrorKind::PrimaryFenced,
+            PublicErrorKind::StorageCapacityExhausted,
         ];
         for kind in kinds {
             let error = match kind {
@@ -351,6 +352,9 @@ mod tests {
                 PublicErrorKind::Overloaded => PublicError::overloaded(),
                 PublicErrorKind::FollowerMode => PublicError::follower_mode(),
                 PublicErrorKind::PrimaryFenced => PublicError::primary_fenced(),
+                PublicErrorKind::StorageCapacityExhausted => {
+                    PublicError::storage_capacity_exhausted()
+                }
             };
             assert_eq!(error.kind(), kind);
             let status = status_from_public_error(&error);
@@ -394,6 +398,23 @@ mod tests {
         assert_eq!(
             decode_application_error(overloaded_status.details()),
             Ok(overloaded)
+        );
+
+        let exhausted = ApplicationError::new(
+            ApplicationErrorCode::StorageCapacityExhausted,
+            ApplicationOperation::ExecuteCommand,
+            ApplicationErrorContext::empty(),
+            None,
+        );
+        let exhausted_status = status_from_application_error(&exhausted);
+        assert_eq!(exhausted_status.code(), Code::ResourceExhausted);
+        assert_eq!(
+            exhausted_status.message(),
+            "database storage capacity is exhausted"
+        );
+        assert_eq!(
+            decode_application_error(exhausted_status.details()),
+            Ok(exhausted)
         );
     }
 

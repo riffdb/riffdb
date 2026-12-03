@@ -114,6 +114,20 @@ impl AdministrationAuditExecutionError {
             Self::Storage(error) if error.kind() == riffdb_storage_api::StorageErrorKind::Unavailable
         )
     }
+
+    /// The storage capacity refusal (`ADR-0420` decision 8) that refused
+    /// this audit before durability, if it was one.
+    #[must_use]
+    pub fn storage_capacity_refusal(&self) -> Option<riffdb_storage_api::StorageCapacityRefusal> {
+        match self {
+            Self::Storage(error)
+                if error.kind() == riffdb_storage_api::StorageErrorKind::Unavailable =>
+            {
+                error.capacity_refusal()
+            }
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for AdministrationAuditExecutionError {

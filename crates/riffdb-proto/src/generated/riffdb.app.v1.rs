@@ -890,6 +890,7 @@ pub enum ApplicationErrorCode {
     ProjectedSourceRequired = 25,
     FollowerMode = 26,
     PrimaryFenced = 27,
+    StorageCapacityExhausted = 28,
 }
 impl ApplicationErrorCode {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -932,6 +933,9 @@ impl ApplicationErrorCode {
             }
             Self::FollowerMode => "APPLICATION_ERROR_CODE_FOLLOWER_MODE",
             Self::PrimaryFenced => "APPLICATION_ERROR_CODE_PRIMARY_FENCED",
+            Self::StorageCapacityExhausted => {
+                "APPLICATION_ERROR_CODE_STORAGE_CAPACITY_EXHAUSTED"
+            }
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -983,6 +987,9 @@ impl ApplicationErrorCode {
             }
             "APPLICATION_ERROR_CODE_FOLLOWER_MODE" => Some(Self::FollowerMode),
             "APPLICATION_ERROR_CODE_PRIMARY_FENCED" => Some(Self::PrimaryFenced),
+            "APPLICATION_ERROR_CODE_STORAGE_CAPACITY_EXHAUSTED" => {
+                Some(Self::StorageCapacityExhausted)
+            }
             _ => None,
         }
     }
@@ -1119,6 +1126,7 @@ pub enum ApplicationFixCode {
     RetryLater = 8,
     ResolveWithSameIdempotencyKey = 9,
     ContactOperatorWithIncident = 10,
+    FreeStorageOrRetainLess = 11,
 }
 impl ApplicationFixCode {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -1141,6 +1149,9 @@ impl ApplicationFixCode {
             }
             Self::ContactOperatorWithIncident => {
                 "APPLICATION_FIX_CODE_CONTACT_OPERATOR_WITH_INCIDENT"
+            }
+            Self::FreeStorageOrRetainLess => {
+                "APPLICATION_FIX_CODE_FREE_STORAGE_OR_RETAIN_LESS"
             }
         }
     }
@@ -1167,6 +1178,9 @@ impl ApplicationFixCode {
             }
             "APPLICATION_FIX_CODE_CONTACT_OPERATOR_WITH_INCIDENT" => {
                 Some(Self::ContactOperatorWithIncident)
+            }
+            "APPLICATION_FIX_CODE_FREE_STORAGE_OR_RETAIN_LESS" => {
+                Some(Self::FreeStorageOrRetainLess)
             }
             _ => None,
         }

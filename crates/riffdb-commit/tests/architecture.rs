@@ -1268,6 +1268,8 @@ fn command_driver_public_surface_is_closed_and_has_no_storage_or_transport_autho
             "ResourceLimit",
             "ContractMismatch",
             "StorageUnavailable",
+            // ADR-0420 decision 8: a typed storage capacity refusal.
+            "StorageCapacity",
             "OutcomeUnknown",
             "InternalDefect",
             "CoordinatorStopped",
