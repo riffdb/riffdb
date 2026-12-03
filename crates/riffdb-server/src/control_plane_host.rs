@@ -1124,7 +1124,7 @@ pub(crate) fn bind_member_source(
     let mut own_hold = settings.own.registration_hold;
     let mut designated_lineage = None;
     if exists || bound.is_none() {
-        let owner = riffdb_storage_redb::RedbMaintenanceStorage::acquire_for_startup_recovery(
+        let mut owner = riffdb_storage_redb::RedbMaintenanceStorage::acquire_for_startup_recovery(
             &store_path,
             database.backup_root(),
         )
@@ -1134,7 +1134,29 @@ pub(crate) fn bind_member_source(
                 .read_attached_follower_history_state()
                 .map_err(MemberSourceError::Store)?
             {
-                Some(history) => local_lineage = Some(history.lineage()),
+                Some(history) => {
+                    // An attached follower holding a committed promotion's
+                    // receipt was a deposed primary converted or rebuilt
+                    // (ADR-0410 Amendment 9 decisions 3 and 4) by a process
+                    // killed before it retired the primary's sidecars and
+                    // receipts; they are retired now, idempotently.
+                    let converted = owner.promotion_receipts().is_ok_and(|receipts| {
+                        receipts.receipts().iter().any(|receipt| {
+                            matches!(
+                                receipt.phase(),
+                                riffdb_storage_api::ReplicationPromotionPhaseV1::CutoverCommitted
+                                    | riffdb_storage_api::ReplicationPromotionPhaseV1::Validated
+                                    | riffdb_storage_api::ReplicationPromotionPhaseV1::Succeeded
+                            )
+                        })
+                    });
+                    if converted {
+                        owner
+                            .finalize_demoted_follower_post_commit_cleanup()
+                            .map_err(MemberSourceError::Store)?;
+                    }
+                    local_lineage = Some(history.lineage());
+                }
                 // A primary store: one its designation promoted (ADR-0405
                 // decision 6) is this member's own; any other may hold
                 // writes outside the cluster.
@@ -1353,6 +1375,88 @@ pub(crate) fn rebuild_done(rebuilt: Option<bool>) {
         Some(false) => ForkCrossing::Refused,
         None => ForkCrossing::Rebuild,
     };
+}
+
+/// A deposed primary's decisive designee answer (ADR-0410 Amendment 9
+/// decision 2), set when its primary graph is closed for the follower start
+/// that acts on it, and taken by that start.
+static DEPOSED: Mutex<Option<DeposedAnswer>> = Mutex::new(None);
+
+/// What a deposed primary's follower start does with its store.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum DeposedAnswer {
+    /// The designee sent its `Fork` anchor alone, encoded: the store is
+    /// converted across it in place (decision 3).
+    Cross(Vec<u8>),
+    /// `BEHIND_FORK_ANCHOR`: the store is rebuilt (decision 4).
+    Rebuild,
+}
+
+/// Records a deposed primary's answer for the follower start that replaces
+/// its primary graph; a rebuild is requested as any member's is.
+pub(crate) fn deposed_answered(answer: DeposedAnswer) {
+    if answer == DeposedAnswer::Rebuild {
+        request_rebuild();
+    }
+    *DEPOSED.lock().unwrap_or_else(PoisonError::into_inner) = Some(answer);
+}
+
+/// Whether a deposed primary's graph closed to start its follower runtime.
+pub(crate) fn deposed_restart_pending() -> bool {
+    DEPOSED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some()
+}
+
+/// Takes the deposed primary's answer for the follower start acting on it.
+pub(crate) fn take_deposed_answer() -> Option<DeposedAnswer> {
+    DEPOSED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+}
+
+/// When this node serves a primary graph and its applied latest designation
+/// is a `Fork` of another node, the member source it probes that designee
+/// with and the primary's durable history (ADR-0410 Amendment 9 decisions 1
+/// and 6): the lineage and tail come from the store's history roots, the
+/// hold from the control store's record of this member, never from
+/// configuration. `None` otherwise; a designation of this node ends it.
+pub(crate) fn deposed_probe(
+    alias: &riffdb_types::DatabaseAlias,
+) -> Option<(crate::config::FollowerSourceConfig, ChangelogHistoryStateV3)> {
+    let settings = SETTINGS.get()?;
+    if settings.database != alias.as_str() || deposed_restart_pending() {
+        return None;
+    }
+    let plane = running()?;
+    let applied = plane.applied();
+    let me = plane.node_id();
+    let designation = applied.designation?;
+    if designation.node_id == me
+        || designation.kind != riffdb_storage_api::control_store::ControlDesignationKindV1::Fork
+    {
+        return None;
+    }
+    // Only a primary graph steps; a follower's has no stepper.
+    GRAPH.stepper()?;
+    let history = GRAPH.history()?;
+    let hold = applied
+        .membership
+        .members()
+        .get(&me)
+        .and_then(|record| record.registration_hold)
+        .or(settings.own.registration_hold)
+        .and_then(riffdb_storage_api::ReplicationSourceHoldIdV1::new)?;
+    let source = crate::config::FollowerSourceConfig {
+        tls: None,
+        credential: riffdb_config::ProtectedFilePath::new(settings.credential_file.clone()).ok()?,
+        database: alias.clone(),
+        lineage: history.lineage(),
+        hold,
+    };
+    Some((source, history))
 }
 
 /// Whether this node starts from its join file into an empty directory:

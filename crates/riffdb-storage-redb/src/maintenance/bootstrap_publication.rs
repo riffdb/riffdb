@@ -108,6 +108,30 @@ impl RedbValidatedBootstrapCandidate {
     /// Existing private candidate links remain for crash retry; no full-file copy
     /// or population scan occurs at this boundary. Requires a shared filesystem.
     pub fn publish(self, path: &Path) -> Result<RedbPublishedBootstrapCandidate, StorageError> {
+        self.publish_replacing(path, None)
+    }
+
+    /// As [`Self::publish`], replacing a deposed primary's closed store whose
+    /// history is `primary` (ADR-0410 Amendment 9 decision 4): the target
+    /// must be that primary store, not a follower, and the primary's journal
+    /// sidecars, sealed extents and locator snapshot are retired once the
+    /// replacement is durable. A crash before they are retired leaves the
+    /// attached follower beside them, which its next open retires
+    /// (`finalize_demoted_follower_post_commit_cleanup`). The caller has
+    /// already proved the primary's history a prefix of this candidate's.
+    pub fn publish_over_deposed_primary(
+        self,
+        path: &Path,
+        primary: riffdb_storage_api::ChangelogHistoryStateV3,
+    ) -> Result<RedbPublishedBootstrapCandidate, StorageError> {
+        self.publish_replacing(path, Some(primary))
+    }
+
+    fn publish_replacing(
+        self,
+        path: &Path,
+        primary: Option<riffdb_storage_api::ChangelogHistoryStateV3>,
+    ) -> Result<RedbPublishedBootstrapCandidate, StorageError> {
         self.owner.verify()?;
         let parent = PinnedDirectory::open(
             path.parent()
@@ -117,7 +141,9 @@ impl RedbValidatedBootstrapCandidate {
         let name = path.file_name().ok_or_else(corrupt)?.to_os_string();
         let marker_path = crate::durable_format_marker_path(path);
         let marker_name = marker_path.file_name().ok_or_else(corrupt)?.to_os_string();
-        reject_source_sidecars(&parent, path)?;
+        if primary.is_none() {
+            reject_source_sidecars(&parent, path)?;
+        }
         let mut marker = self
             .owner
             .directory
@@ -167,7 +193,10 @@ impl RedbValidatedBootstrapCandidate {
         let old = if same {
             None
         } else {
-            lock_target(&parent, path, self.manifest(), recovering)?
+            match primary {
+                None => lock_target(&parent, path, self.manifest(), recovering)?,
+                Some(primary) => Some(lock_primary_target(&parent, path, primary)?),
+            }
         };
         let old_marker = if parent.regular_file_length(&marker_name)?.is_some() {
             Some(parent.open_file(&marker_name)?.into_std())
@@ -197,7 +226,9 @@ impl RedbValidatedBootstrapCandidate {
         publication_edge("publication-prepared");
         parent.verify()?;
         self.owner.verify()?;
-        reject_source_sidecars(&parent, path)?;
+        if primary.is_none() {
+            reject_source_sidecars(&parent, path)?;
+        }
         let target_matches = if same {
             parent.regular_file_matches(&name, &self.owner.file)?
         } else {
@@ -232,6 +263,9 @@ impl RedbValidatedBootstrapCandidate {
         parent.rename(&marker_temporary, &marker_name)?;
         publication_edge("publication-marker-renamed");
         parent.sync()?;
+        if primary.is_some() {
+            retire_primary_sidecars(&parent, path)?;
+        }
         let published = RedbPublishedBootstrapCandidate {
             database,
             candidate: self,
@@ -314,6 +348,55 @@ fn lock_target(
         _legacy_custody: None,
         file,
     }))
+}
+
+/// Locks a deposed primary's closed store as the target a rebuild replaces
+/// (ADR-0410 Amendment 9 decision 4): a store of this database that is not an
+/// attached follower, whose history roots are exactly `primary`.
+fn lock_primary_target(
+    parent: &PinnedDirectory,
+    path: &Path,
+    primary: riffdb_storage_api::ChangelogHistoryStateV3,
+) -> Result<OldTarget, StorageError> {
+    let name = path.file_name().ok_or_else(corrupt)?;
+    let file = parent.open_file_read_write(name)?.into_std();
+    let database = read_only_target(&file)?;
+    let read = database.begin_read().map_err(unavailable)?;
+    if crate::follower_lifecycle::is_attached(&read)?
+        || crate::changelog_v3_roots::read_checkpoint_roots(&read)? != Some(primary)
+    {
+        return Err(corrupt());
+    }
+    drop(read);
+    if !parent.regular_file_matches(name, &file)? {
+        return Err(corrupt());
+    }
+    Ok(OldTarget {
+        _database: Some(database),
+        _legacy_custody: None,
+        file,
+    })
+}
+
+/// Retires the replaced primary's journal sidecars, sealed extents and
+/// locator snapshot beside the published follower store, then syncs.
+fn retire_primary_sidecars(parent: &PinnedDirectory, path: &Path) -> Result<(), StorageError> {
+    let mut names = Vec::new();
+    for sidecar in [
+        crate::journal::journal_path(path),
+        crate::journal::checkpoint_journal_path(path),
+        crate::journal::spare_journal_path(path),
+        crate::locator_snapshot_path(path),
+    ] {
+        names.push(sidecar.file_name().ok_or_else(corrupt)?.to_os_string());
+    }
+    for (_, extent) in crate::backup::sealed_extents_beside(path)? {
+        names.push(extent.file_name().ok_or_else(corrupt)?.to_os_string());
+    }
+    for name in names {
+        let _ = parent.remove_file_if_present(&name)?;
+    }
+    parent.sync()
 }
 
 fn ensure_link(

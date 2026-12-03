@@ -94,6 +94,17 @@ pub trait SourceMaintenanceAccessV1:
         &mut self,
         encoded_anchor_receipt: &[u8],
     ) -> Result<riffdb_storage_api::ChangelogLineageV3, StorageError>;
+    /// Converts a deposed primary's closed store across a `Fork` anchor at
+    /// its predecessor tail in place (ADR-0410 Amendment 9 decision 3).
+    fn demote_primary_across_fork_anchor(
+        &mut self,
+        encoded_anchor_receipt: &[u8],
+    ) -> Result<riffdb_storage_api::ChangelogLineageV3, StorageError>;
+    /// The durable history of a closed primary store after its journal
+    /// suffix is replayed, if it is one (ADR-0410 Amendment 9 decision 4).
+    fn recover_primary_history_state(
+        &self,
+    ) -> Result<Option<riffdb_storage_api::ChangelogHistoryStateV3>, StorageError>;
     /// Delegates the existing checked ordinary operation without changing ownership.
     fn persist_promotion_receipt(
         &mut self,
@@ -276,6 +287,17 @@ impl SourceMaintenanceAccessV1 for RedbMaintenanceStorage {
             encoded_anchor_receipt,
         )
     }
+    fn demote_primary_across_fork_anchor(
+        &mut self,
+        encoded_anchor_receipt: &[u8],
+    ) -> Result<riffdb_storage_api::ChangelogLineageV3, StorageError> {
+        RedbMaintenanceStorage::demote_primary_across_fork_anchor(self, encoded_anchor_receipt)
+    }
+    fn recover_primary_history_state(
+        &self,
+    ) -> Result<Option<riffdb_storage_api::ChangelogHistoryStateV3>, StorageError> {
+        RedbMaintenanceStorage::recover_primary_history_state(self)
+    }
     fn persist_promotion_receipt(
         &mut self,
         receipt: &riffdb_storage_api::ReplicationPromotionReceiptV1,
@@ -453,6 +475,18 @@ impl SourceMaintenanceAccessV1 for SourceOrdinaryMaintenanceV1<'_> {
     ) -> Result<riffdb_storage_api::ChangelogLineageV3, StorageError> {
         self.owner
             .advance_attached_follower_across_fork_anchor(encoded_anchor_receipt)
+    }
+    fn demote_primary_across_fork_anchor(
+        &mut self,
+        encoded_anchor_receipt: &[u8],
+    ) -> Result<riffdb_storage_api::ChangelogLineageV3, StorageError> {
+        self.owner
+            .demote_primary_across_fork_anchor(encoded_anchor_receipt)
+    }
+    fn recover_primary_history_state(
+        &self,
+    ) -> Result<Option<riffdb_storage_api::ChangelogHistoryStateV3>, StorageError> {
+        self.owner.recover_primary_history_state()
     }
     fn persist_promotion_receipt(
         &mut self,

@@ -236,6 +236,7 @@ impl BootstrapReceiverTransferJob {
             requested: self.requested,
             stated: self.stated,
             rebuilding: None,
+            rebuilding_primary: false,
         })
     }
     /// Transfers complete durable pages into a private physical candidate. Resume
@@ -270,6 +271,7 @@ impl BootstrapReceiverTransferJob {
             requested: self.requested,
             stated: self.stated,
             rebuilding: None,
+            rebuilding_primary: false,
         })
     }
 }
@@ -292,6 +294,10 @@ pub struct BootstrapReceiverBuildJob {
     /// one (ADR-0410 decision 3): publication requires that store to be a
     /// prefix of the candidate's history and the vote to map to its epoch.
     rebuilding: Option<riffdb_storage_api::ChangelogHistoryStateV3>,
+    /// Whether the store it rebuilds is a deposed primary's (ADR-0410
+    /// Amendment 9 decision 4), which publication replaces with its
+    /// sidecars.
+    rebuilding_primary: bool,
 }
 
 /// Whether a store whose history is `old` is a prefix of `new`, a candidate
@@ -330,6 +336,20 @@ impl BootstrapReceiverBuildJob {
     #[must_use]
     pub fn rebuilding_over(mut self, old: riffdb_storage_api::ChangelogHistoryStateV3) -> Self {
         self.rebuilding = Some(old);
+        self
+    }
+
+    /// Marks this candidate as the rebuild of a deposed primary's closed
+    /// store whose history roots are `old` (ADR-0410 Amendment 9 decision
+    /// 4): the primary store is kept, serving no read, until this candidate
+    /// validates, and is then replaced as a follower's would be.
+    #[must_use]
+    pub fn rebuilding_over_primary(
+        mut self,
+        old: riffdb_storage_api::ChangelogHistoryStateV3,
+    ) -> Self {
+        self.rebuilding = Some(old);
+        self.rebuilding_primary = true;
         self
     }
 
@@ -416,6 +436,7 @@ impl BootstrapReceiverBuildJob {
         let inputs = self.inputs;
         let requested = self.requested;
         let rebuilding = self.rebuilding;
+        let rebuilding_primary = self.rebuilding_primary;
         let stated = self.stated;
         let returned = run_step(owner, move |state, cancellation| {
             let Build::Ready(candidate) = state else {
@@ -453,15 +474,22 @@ impl BootstrapReceiverBuildJob {
                     // member that disowns the sibling discards it (decision
                     // 6).
                     let epoch = stated.ok_or_else(unavailable)?.leadership_epoch();
+                    let publish = |candidate: Box<BootstrapRebuiltCandidate>| {
+                        if rebuilding_primary {
+                            candidate.publish_over_deposed_primary(&path, old)
+                        } else {
+                            candidate.publish(&path)
+                        }
+                    };
                     match crate::control_plane_host::vote_cell() {
                         Some(vote) => vote
                             .under_report_lock(|voted| {
                                 voted
                                     .is_none_or(|voted| voted <= epoch)
-                                    .then(|| candidate.publish(&path))
+                                    .then(|| publish(candidate))
                             })
                             .ok_or_else(unavailable)??,
-                        None => candidate.publish(&path)?,
+                        None => publish(candidate)?,
                     }
                 }
             };

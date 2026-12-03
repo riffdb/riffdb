@@ -45,35 +45,8 @@ impl RedbMaintenanceStorage {
         self.verify_path_custody()?;
         let anchor = SwitchoverAnchor::decode(new_lineage, encoded_promotion_anchor_receipt)?;
         let (file, mut marker) = self.pin_admissible_store()?;
-        let mut inspection = self.inspect_pinned_store(&file)?;
-
-        // A closed former primary on the Standard (Group) profile may still
-        // hold an uncheckpointed journal suffix, which a Hardened open replays
-        // into the engine tables. That replay is recovery: it materialises
-        // only transactions the store already committed. It runs only when the
-        // journal is not proven to sit at the engine's frontier, and before the
-        // state-dependent checks, which must see the replayed state.
-        let has_journal_sidecar = [
-            crate::journal::journal_path(&self.database_file),
-            crate::journal::checkpoint_journal_path(&self.database_file),
-            crate::journal::spare_journal_path(&self.database_file),
-            crate::journal::sealing_journal_path(&self.database_file),
-        ]
-        .iter()
-        .any(|p| p.exists());
-        if has_journal_sidecar && !inspection.journal_at_engine_frontier(&self.database_file)? {
-            drop(inspection);
-            #[cfg(any(test, feature = "test-fixtures"))]
-            if let Ok(mut replayed) = DEMOTION_JOURNAL_REPLAYS.lock() {
-                replayed.push(self.database_file.clone());
-            }
-            let store = crate::RedbStore::open_with_commit_profile(
-                &self.database_file,
-                crate::RedbCommitProfile::Hardened,
-            )?;
-            drop(store);
-            inspection = self.inspect_pinned_store(&file)?;
-        }
+        let inspection = self.inspect_pinned_store(&file)?;
+        let inspection = self.replay_unfolded_journal(&file, inspection)?;
 
         let (plan, _extent_resolver) = {
             let read = inspection.begin_read()?;
@@ -143,47 +116,9 @@ impl RedbMaintenanceStorage {
         for mutation in anchor.receipt.mutations() {
             apply_mutation(&transaction, mutation)?;
         }
-
-        if tables.contains(redb::TableHandle::name(&HISTORY)) {
-            let _ = transaction.delete_table(HISTORY).map_err(table_error)?;
-        }
-        drop(transaction.open_table(HISTORY).map_err(table_error)?);
-        if tables.contains(redb::TableHandle::name(&SOURCE_HOLDS)) {
-            let _ = transaction
-                .delete_table(SOURCE_HOLDS)
-                .map_err(table_error)?;
-        }
-        drop(transaction.open_table(SOURCE_HOLDS).map_err(table_error)?);
-        if tables.contains(redb::TableHandle::name(&VALIDATED_PREFIX_ENTITY_HEADS)) {
-            let _ = transaction
-                .delete_table(VALIDATED_PREFIX_ENTITY_HEADS)
-                .map_err(table_error)?;
-        }
-        drop(
-            transaction
-                .open_table(VALIDATED_PREFIX_ENTITY_HEADS)
-                .map_err(table_error)?,
-        );
-
+        retire_source_state(&transaction, &tables)?;
         {
             let mut meta = transaction.open_table(META).map_err(table_error)?;
-            for namespace in N::ALL {
-                if namespace.class()
-                    == ReplicationAuthorityClassV1::ReplicationControl(
-                        ReplicationTransferV1::SourceOnly,
-                    )
-                    && let Some(meta_key) = namespace.metadata_key()
-                {
-                    meta.remove(meta_key).map_err(precommit_storage_error)?;
-                }
-            }
-            meta.remove(crate::primary_admission_roots::key()?)
-                .map_err(precommit_storage_error)?;
-            meta.remove(META_CLEAN_CLOSE_LIFECYCLE)
-                .map_err(precommit_storage_error)?;
-            meta.remove(META_VALIDATED_PREFIX_CHECKPOINT)
-                .map_err(precommit_storage_error)?;
-
             for (meta_key, value) in [
                 (dest_key(N::ReplicationFollowerState)?, attached.as_bytes()),
                 (dest_key(N::LeadershipEpoch)?, epoch.as_bytes()),
@@ -219,6 +154,163 @@ impl RedbMaintenanceStorage {
             &crate::media::RealJournalMedia,
         )?;
         Ok(anchor.point)
+    }
+
+    /// Converts a deposed primary's closed store, whose tail is exactly a
+    /// `Fork` anchor's predecessor tail, into a follower attached at the
+    /// anchor in one durable transaction (ADR-0410 Amendment 9 decision 3).
+    /// The anchor must be the canonical anchor of its promotion and its
+    /// inheritance fact must name exactly this store's lineage and tail: a
+    /// store holding any record past that tail, even a source-only one, is
+    /// refused and left unchanged. After journal replay, which recovers only
+    /// committed transactions, the write inlines history stubs, applies the
+    /// anchor's mutations, drops the source-only population and installs the
+    /// new lineage with the anchor as its tail and resume point, keeping the
+    /// store's instance identity. After the commit it retires the primary's
+    /// sidecars, sealed extents and promotion receipts, idempotently, as
+    /// [`Self::finalize_demoted_follower_post_commit_cleanup`] does at the
+    /// next open. Returns the new lineage.
+    pub fn demote_primary_across_fork_anchor(
+        &mut self,
+        encoded_anchor_receipt: &[u8],
+    ) -> Result<ChangelogLineageV3, StorageError> {
+        self.verify_path_custody()?;
+        let receipt =
+            AuthoritativeTransactionV3::decode(encoded_anchor_receipt).map_err(|_| corrupt())?;
+        let anchor = crate::promotion_cutover::fork_anchor(&receipt)?;
+        let new_lineage = anchor.successor;
+        let (file, mut marker) = self.pin_admissible_store()?;
+        let inspection = self.inspect_pinned_store(&file)?;
+        let inspection = self.replay_unfolded_journal(&file, inspection)?;
+        edge("replayed");
+        let (plan, _extent_resolver) = {
+            let read = inspection.begin_read()?;
+            let resolver =
+                crate::history_stub::HistoryResolver::register_beside(&self.database_file, &read);
+            (plan_fork_demotion(&read, &anchor, &receipt)?, resolver)
+        };
+
+        let database = inspection.into_writable(&file)?;
+        let mut transaction = database.begin_write().map_err(transaction_error)?;
+        transaction.set_two_phase_commit(true);
+        transaction
+            .set_durability(Durability::Immediate)
+            .map_err(|_| invariant())?;
+        // As the switchover demotion: the maintenance lock excludes writers,
+        // and the inspected state is bound by its roots.
+        if crate::changelog_v3_roots::read_checkpoint_roots_for_write(&transaction)?
+            != Some(plan.before)
+        {
+            return Err(corrupt());
+        }
+        let after = ChangelogHistoryStateV3::new(
+            new_lineage,
+            anchor.point,
+            anchor.point,
+            anchor.point,
+            new_lineage.leadership_epoch(),
+        )
+        .map_err(|_| corrupt())?;
+        let tables = table_inventory(&transaction)?;
+        if !plan.hydrated.is_empty() {
+            let mut commits = transaction.open_table(COMMITS).map_err(table_error)?;
+            for (k, v) in &plan.hydrated {
+                commits
+                    .insert(k.as_slice(), v.as_slice())
+                    .map_err(precommit_storage_error)?;
+            }
+        }
+        for mutation in receipt.mutations() {
+            if !tables.contains(mutation.namespace().table()) {
+                return Err(corrupt());
+            }
+            check_predecessor(&transaction, mutation)?;
+        }
+        let encoded_history = encode_changelog_history_state_v3(after).map_err(codec_error)?;
+        let allocator = encode_changelog_transaction_allocator_v3(after.expected_allocator())
+            .map_err(codec_error)?;
+        // The store keeps its instance identity (ADR-0398 decision 3).
+        let attached = encode_replication_follower_state_v3(
+            crate::follower_lifecycle::current_for_write(&transaction)?
+                .reattached(new_lineage, anchor.point, Some(anchor.point))
+                .map_err(|_| corrupt())?,
+        )
+        .map_err(codec_error)?;
+        let epoch =
+            encode_leadership_epoch_v1(new_lineage.leadership_epoch()).map_err(codec_error)?;
+        for mutation in receipt.mutations() {
+            apply_mutation(&transaction, mutation)?;
+        }
+        retire_source_state(&transaction, &tables)?;
+        {
+            let mut meta = transaction.open_table(META).map_err(table_error)?;
+            for (meta_key, value) in [
+                (dest_key(N::ReplicationFollowerState)?, attached.as_bytes()),
+                (dest_key(N::LeadershipEpoch)?, epoch.as_bytes()),
+                (
+                    dest_key(N::ChangelogHistoryState)?,
+                    encoded_history.as_bytes(),
+                ),
+                (dest_key(N::NextChangelogTransaction)?, allocator.as_bytes()),
+            ] {
+                meta.insert(meta_key, value)
+                    .map_err(precommit_storage_error)?;
+            }
+        }
+        if crate::changelog_v3_roots::read_checkpoint_roots_for_write(&transaction)? != Some(after)
+        {
+            return Err(corrupt());
+        }
+        self.verify_path_custody()?;
+        self.require_pinned_store(&file)?;
+        super::super::path_guard::check_admissible_marker(&mut marker)?;
+        edge("before-commit");
+        transaction.commit().map_err(commit_error)?;
+        edge("committed");
+        self.cleanup_demoted_follower_artifacts()?;
+        edge("retired");
+        crate::store::validate_follower_open(
+            &database,
+            &self.database_file,
+            &crate::media::RealJournalMedia,
+        )?;
+        Ok(new_lineage)
+    }
+
+    /// Replays a closed former primary's uncheckpointed journal suffix into
+    /// its engine tables before inspection decides anything. A store on the
+    /// Standard (Group) profile may hold one, which a Hardened open replays.
+    /// That replay is recovery: it materialises only transactions the store
+    /// already committed. It runs only when the journal is not proven to sit
+    /// at the engine's frontier, and before the state-dependent checks, which
+    /// must see the replayed state.
+    fn replay_unfolded_journal(
+        &self,
+        file: &File,
+        inspection: InspectionEngine,
+    ) -> Result<InspectionEngine, StorageError> {
+        let has_journal_sidecar = [
+            crate::journal::journal_path(&self.database_file),
+            crate::journal::checkpoint_journal_path(&self.database_file),
+            crate::journal::spare_journal_path(&self.database_file),
+            crate::journal::sealing_journal_path(&self.database_file),
+        ]
+        .iter()
+        .any(|p| p.exists());
+        if !has_journal_sidecar || inspection.journal_at_engine_frontier(&self.database_file)? {
+            return Ok(inspection);
+        }
+        drop(inspection);
+        #[cfg(any(test, feature = "test-fixtures"))]
+        if let Ok(mut replayed) = DEMOTION_JOURNAL_REPLAYS.lock() {
+            replayed.push(self.database_file.clone());
+        }
+        let store = crate::RedbStore::open_with_commit_profile(
+            &self.database_file,
+            crate::RedbCommitProfile::Hardened,
+        )?;
+        drop(store);
+        self.inspect_pinned_store(file)
     }
 
     fn cleanup_demoted_follower_artifacts(&mut self) -> Result<(), StorageError> {
@@ -282,6 +374,7 @@ impl RedbMaintenanceStorage {
             crate::changelog_v3_roots::read_checkpoint_roots(&read)?.ok_or_else(corrupt)?
         };
         self.cleanup_demoted_follower_artifacts()?;
+        edge("retired");
         inspection.validate_follower_open(&self.database_file)?;
         Ok(Some(history))
     }
@@ -308,6 +401,26 @@ impl RedbMaintenanceStorage {
         let inspection = self.inspect_pinned_store(&file)?;
         let read = inspection.begin_read()?;
         if !crate::follower_lifecycle::is_attached(&read)? {
+            return Ok(None);
+        }
+        crate::changelog_v3_roots::read_checkpoint_roots(&read)
+    }
+
+    /// The durable `ChangelogHistoryStateV3` of a closed primary store, read
+    /// from its history roots under pinned custody after its uncheckpointed
+    /// journal suffix, if any, is replayed (recovery of committed
+    /// transactions only), so the tail is the store's own; `Ok(None)` if the
+    /// database is an attached follower (ADR-0410 Amendment 9 decisions 4
+    /// and 6).
+    pub fn recover_primary_history_state(
+        &self,
+    ) -> Result<Option<ChangelogHistoryStateV3>, StorageError> {
+        self.verify_path_custody()?;
+        let (file, _marker) = self.pin_admissible_store()?;
+        let inspection = self.inspect_pinned_store(&file)?;
+        let inspection = self.replay_unfolded_journal(&file, inspection)?;
+        let read = inspection.begin_read()?;
+        if crate::follower_lifecycle::is_attached(&read)? {
             return Ok(None);
         }
         crate::changelog_v3_roots::read_checkpoint_roots(&read)
@@ -916,7 +1029,74 @@ fn plan_demotion(
         return Err(corrupt());
     }
     rewind.require_tables(&tables)?;
+    let hydrated = hydrated_commits(read, &tables)?;
+    for mutation in anchor.receipt.mutations() {
+        if !tables.contains(mutation.namespace().table()) {
+            return Err(corrupt());
+        }
+        rewind.check_predecessor(read, mutation)?;
+    }
+    Ok(Plan {
+        before,
+        rewind,
+        hydrated,
+    })
+}
 
+/// Drops the source-only population a demoted store no longer holds: the
+/// `HISTORY` and `SOURCE_HOLDS` tables, validated-prefix rows, and the
+/// source-only, admission-root and lifecycle metadata.
+fn retire_source_state(
+    transaction: &WriteTransaction,
+    tables: &BTreeSet<&'static str>,
+) -> Result<(), StorageError> {
+    if tables.contains(redb::TableHandle::name(&HISTORY)) {
+        let _ = transaction.delete_table(HISTORY).map_err(table_error)?;
+    }
+    drop(transaction.open_table(HISTORY).map_err(table_error)?);
+    if tables.contains(redb::TableHandle::name(&SOURCE_HOLDS)) {
+        let _ = transaction
+            .delete_table(SOURCE_HOLDS)
+            .map_err(table_error)?;
+    }
+    drop(transaction.open_table(SOURCE_HOLDS).map_err(table_error)?);
+    if tables.contains(redb::TableHandle::name(&VALIDATED_PREFIX_ENTITY_HEADS)) {
+        let _ = transaction
+            .delete_table(VALIDATED_PREFIX_ENTITY_HEADS)
+            .map_err(table_error)?;
+    }
+    drop(
+        transaction
+            .open_table(VALIDATED_PREFIX_ENTITY_HEADS)
+            .map_err(table_error)?,
+    );
+    let mut meta = transaction.open_table(META).map_err(table_error)?;
+    for namespace in N::ALL {
+        if namespace.class()
+            == ReplicationAuthorityClassV1::ReplicationControl(ReplicationTransferV1::SourceOnly)
+            && let Some(meta_key) = namespace.metadata_key()
+        {
+            meta.remove(meta_key).map_err(precommit_storage_error)?;
+        }
+    }
+    meta.remove(crate::primary_admission_roots::key()?)
+        .map_err(precommit_storage_error)?;
+    meta.remove(META_CLEAN_CLOSE_LIFECYCLE)
+        .map_err(precommit_storage_error)?;
+    meta.remove(META_VALIDATED_PREFIX_CHECKPOINT)
+        .map_err(precommit_storage_error)?;
+    Ok(())
+}
+
+/// One `COMMITS` key with its resolved segment.
+type HydratedRow = (Vec<u8>, Vec<u8>);
+
+/// The history stubs in `COMMITS`, each with its resolved segment, to inline
+/// before the source's sealed extents are retired.
+fn hydrated_commits(
+    read: &ReadTransaction,
+    tables: &BTreeSet<&'static str>,
+) -> Result<Vec<HydratedRow>, StorageError> {
     let mut hydrated = Vec::new();
     if tables.contains(redb::TableHandle::name(&COMMITS)) {
         let commits = read.open_table(COMMITS).map_err(table_error)?;
@@ -928,7 +1108,35 @@ fn plan_demotion(
             }
         }
     }
-    for mutation in anchor.receipt.mutations() {
+    Ok(hydrated)
+}
+
+/// Decides every refusal of a deposed primary's `Fork` demotion on a read
+/// transaction (ADR-0410 Amendment 9 decision 3): a primary store whose
+/// retained history ends exactly at the anchor's predecessor tail, with no
+/// rewind, and whose rows the anchor's mutations expect.
+fn plan_fork_demotion(
+    read: &ReadTransaction,
+    anchor: &crate::promotion_cutover::ForkAnchor,
+    receipt: &AuthoritativeTransactionV3,
+) -> Result<Plan, StorageError> {
+    if crate::follower_lifecycle::is_attached(read)? {
+        return Err(corrupt());
+    }
+    let before =
+        crate::changelog_v3_roots::validate_retained_history_for_registry_completion(read)?
+            .ok_or_else(corrupt)?;
+    let predecessor = anchor.predecessor.lineage();
+    if before.lineage().database_id() != predecessor.database_id()
+        || before.lineage().history_incarnation() != predecessor.history_incarnation()
+        || before.lineage().catalog_digest() != anchor.successor.catalog_digest()
+        || before.tail() != anchor.predecessor.tail()
+    {
+        return Err(corrupt());
+    }
+    let tables = table_inventory(read)?;
+    let rewind = Rewind::default();
+    for mutation in receipt.mutations() {
         if !tables.contains(mutation.namespace().table()) {
             return Err(corrupt());
         }
@@ -937,7 +1145,7 @@ fn plan_demotion(
     Ok(Plan {
         before,
         rewind,
-        hydrated,
+        hydrated: hydrated_commits(read, &tables)?,
     })
 }
 

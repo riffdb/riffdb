@@ -852,7 +852,9 @@ async fn run_server(
     emit_diagnostic(Diagnostic::ProcessBaseline);
     demotion::reconcile_pending_attachment_intents(&mut config).await?;
     crate::control_plane_host::check_startup(config.databases()).map_err(DaemonError::Config)?;
+    // A control-plane member runs it in any role (ADR-0410 Amendment 9).
     if config.mode() == crate::config::ServerMode::Follower
+        || crate::control_plane_host::hosted()
         || config.databases().len() > 1
         || config.uses_named_databases()
         || config
@@ -1585,6 +1587,8 @@ pub(crate) enum MultiDatabaseEvent {
     MaintenanceClosed {
         database_index: usize,
     },
+    /// A deposed primary's decisive answer and source (ADR-0410 Amendment 9).
+    Deposed(usize, Box<follower::DeposedRestart>),
 }
 
 enum MultiDatabaseStop {
@@ -2495,6 +2499,8 @@ async fn run_multi_database_server(
             graph.routing.clone(),
             event_sender.clone(),
         ));
+        let probe = follower::spawn_deposed_probe(database_index, &graph.alias, &event_sender);
+        monitors.extend(probe);
     }
 
     let mut reloadable_inventory =
@@ -2583,9 +2589,8 @@ async fn run_multi_database_server(
                             .get(database_index)
                             .is_some_and(|graph| graph.generation == generation)
                         {
-                            let crossing = graphs[database_index].follower.is_some()
-                                && (crate::control_plane_host::fork_crossing_requested()
-                                    || generation_restart_requested());
+                            let crossing =
+                                follower::restarts_as_follower(&graphs[database_index]);
                             quarantine_multi_database_generation(
                                 database_index,
                                 &routes,
@@ -2650,6 +2655,10 @@ async fn run_multi_database_server(
                                 }
                             }
                         }
+                        continue;
+                    }
+                    MultiDatabaseEvent::Deposed(index, restart) => {
+                        follower::close_deposed_primary(&mut config, graphs.get(index), *restart);
                         continue;
                     }
                     MultiDatabaseEvent::MaintenanceClosed { database_index } => {
@@ -3162,19 +3171,6 @@ pub(crate) fn spawn_multi_runtime_monitor(
             })
             .await;
     })
-}
-
-/// Whether a test asked for a follower generation's restart over the same
-/// store; never outside test fixtures.
-fn generation_restart_requested() -> bool {
-    #[cfg(feature = "test-fixtures")]
-    {
-        crate::control_plane_host::fixture::take_generation_restart()
-    }
-    #[cfg(not(feature = "test-fixtures"))]
-    {
-        false
-    }
 }
 
 async fn quarantine_multi_database_generation(

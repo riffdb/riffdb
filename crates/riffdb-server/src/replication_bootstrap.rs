@@ -82,6 +82,19 @@ impl BootstrapRebuiltCandidate {
             path: path.to_path_buf(),
         })
     }
+
+    /// As [`Self::publish`], replacing a deposed primary's closed store whose
+    /// history roots are `primary` (ADR-0410 Amendment 9 decision 4).
+    pub fn publish_over_deposed_primary(
+        self,
+        path: &std::path::Path,
+        primary: riffdb_storage_api::ChangelogHistoryStateV3,
+    ) -> Result<BootstrapPublishedCandidate, StorageError> {
+        Ok(BootstrapPublishedCandidate {
+            candidate: self.candidate.publish_over_deposed_primary(path, primary)?,
+            path: path.to_path_buf(),
+        })
+    }
 }
 
 /// Published, fully rebuilt bootstrap with the actual engine lock retained.

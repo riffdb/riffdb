@@ -586,12 +586,31 @@ pub(super) async fn open_managed_with_maintenance(
     .map_err(|_| ReplicationFailure::Unavailable)??;
     let mut lineage = source.lineage;
     // The history of a store this start rebuilds from the designee instead
-    // of reopening (ADR-0410 decision 3).
+    // of reopening (ADR-0410 decision 3), and whether it is a deposed
+    // primary's (Amendment 9 decision 4).
     let mut rebuilding = None;
+    let mut rebuilding_primary = false;
     if exists
         && crate::control_plane_host::hosted()
         && let Some(maint) = maintenance_storage
     {
+        // A deposed primary whose designee sent its `Fork` anchor alone
+        // converts its store into a follower attached at the anchor, in one
+        // durable transaction, before it reopens as one (ADR-0410 Amendment
+        // 9 decision 3). A refused conversion leaves the primary store, which
+        // no reopen admits, so this start fails and the store is kept.
+        if let Some(crate::control_plane_host::DeposedAnswer::Cross(anchor)) =
+            crate::control_plane_host::take_deposed_answer()
+        {
+            let converted = convert_deposed_primary(maint, anchor).await;
+            #[cfg(feature = "test-fixtures")]
+            crate::control_plane_host::fixture::observe(if converted {
+                "deposed-crossed"
+            } else {
+                "deposed-crossing-refused"
+            });
+            let _ = converted;
+        }
         // A receiver sent a designee's `Fork` anchor alone asked for this
         // start to cross it in place (ADR-0410 decision 2) before the store
         // reopens. The designee's answer decides: crossed, behind its anchor
@@ -622,11 +641,28 @@ pub(super) async fn open_managed_with_maintenance(
             if crate::control_plane_host::rebuild_pending() {
                 rebuilding = Some(local);
             }
+        } else if crate::control_plane_host::rebuild_pending()
+            && let Some(primary) = local_primary_history(maint).await?
+        {
+            // A deposed primary behind the designee's anchor is rebuilt as
+            // any member is; its primary store is kept, serving no read,
+            // until the sibling validates (Amendment 9 decision 4).
+            lineage = primary.lineage();
+            rebuilding = Some(primary);
+            rebuilding_primary = true;
         }
     }
     if let Some(local) = rebuilding {
-        let rebuilt =
-            rebuild_from_designee(jobs, peer, path, inputs, source, local, store_instance).await;
+        let rebuilt = rebuild_from_designee(
+            jobs,
+            peer,
+            path,
+            inputs,
+            source,
+            (local, rebuilding_primary),
+            store_instance,
+        )
+        .await;
         #[cfg(feature = "test-fixtures")]
         crate::control_plane_host::fixture::observe(&match &rebuilt {
             Ok(_) => "rebuilt".to_owned(),
@@ -752,7 +788,7 @@ async fn rebuild_from_designee(
     path: PathBuf,
     inputs: StartupValidationInputs,
     source: &FollowerSourceConfig,
-    local: riffdb_storage_api::ChangelogHistoryStateV3,
+    (local, primary): (riffdb_storage_api::ChangelogHistoryStateV3, bool),
     store_instance: riffdb_types::StoreInstanceId,
 ) -> Result<FollowerReceiver, RebuildFailure> {
     let lineage = local.lineage();
@@ -778,13 +814,17 @@ async fn rebuild_from_designee(
     let failed = RebuildFailure::Failed;
     let mut transfer = jobs.connect_managed(peer, request).await.map_err(failed)?;
     while !transfer.receive_next().await.map_err(failed)? {}
-    let mut build = transfer
+    let build = transfer
         .finish()
         .map_err(failed)?
         .materialize_managed(inputs, store_instance)
         .await
-        .map_err(|error| failed(storage(error)))?
-        .rebuilding_over(local);
+        .map_err(|error| failed(storage(error)))?;
+    let mut build = if primary {
+        build.rebuilding_over_primary(local)
+    } else {
+        build.rebuilding_over(local)
+    };
     while !build
         .advance()
         .await
@@ -819,6 +859,129 @@ async fn local_follower_history(
     })
     .await
     .map_err(|_| ReplicationFailure::Unavailable)
+}
+
+/// The history of a deposed primary's closed store, read from its history
+/// roots once its journal suffix is replayed (ADR-0410 Amendment 9 decision
+/// 4); `None` for an attached follower or a store that cannot be read.
+async fn local_primary_history(
+    maintenance_storage: &crate::maintenance_adapter::SharedMaintenanceStorage,
+) -> Result<Option<riffdb_storage_api::ChangelogHistoryStateV3>, ReplicationFailure> {
+    let maint_read = maintenance_storage.clone();
+    tokio::task::spawn_blocking(move || {
+        let slot = maint_read.read().ok()?;
+        let owner = slot.ordinary_ref().ok()?;
+        owner.recover_primary_history_state().ok().flatten()
+    })
+    .await
+    .map_err(|_| ReplicationFailure::Unavailable)
+}
+
+/// Converts a deposed primary's closed store across the designee's `Fork`
+/// anchor in one durable transaction (ADR-0410 Amendment 9 decision 3); the
+/// store checks the anchor and its own tail again. True once converted.
+async fn convert_deposed_primary(
+    maintenance_storage: &crate::maintenance_adapter::SharedMaintenanceStorage,
+    anchor: Vec<u8>,
+) -> bool {
+    let maint_write = maintenance_storage.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut slot = maint_write.write().ok()?;
+        let mut owner = slot.ordinary_mut().ok()?;
+        owner.demote_primary_across_fork_anchor(&anchor).ok()
+    })
+    .await
+    .ok()
+    .flatten()
+    .is_some()
+}
+
+/// A deposed primary's designee answer to a follower open of its own
+/// lineage and tail (ADR-0410 Amendment 9 decision 2).
+pub(super) enum DeposedProbe {
+    /// The designee's `Fork` anchor alone, encoded: the store is at its
+    /// predecessor tail.
+    Cross(Vec<u8>),
+    /// `BEHIND_FORK_ANCHOR`: the store is rebuilt.
+    Behind,
+    /// `FOREIGN_LINEAGE`, or an anchor this store cannot cross: terminal.
+    Foreign,
+    /// `UNAVAILABLE`, any other refusal or the transport's: nothing is
+    /// decided, and the probe is retried at a bounded backoff.
+    Retry,
+}
+
+/// Probes the designee with the existing follower open under this node's
+/// membership hold, naming its primary store's own lineage and tail
+/// (ADR-0410 Amendment 9 decision 2). The designee classifies it as any
+/// member's. Nothing is written to the store; the stream is dropped after
+/// its first item.
+pub(super) async fn probe_designee(
+    source: &FollowerSourceConfig,
+    history: riffdb_storage_api::ChangelogHistoryStateV3,
+) -> DeposedProbe {
+    let answered = |failure: ReplicationFailure| match failure {
+        ReplicationFailure::BehindForkAnchor => DeposedProbe::Behind,
+        ReplicationFailure::Source(riffdb_service::ReplicationStreamErrorV3::ForeignLineage) => {
+            DeposedProbe::Foreign
+        }
+        _ => DeposedProbe::Retry,
+    };
+    let peer = DesigneePeer {
+        source: source.clone(),
+        endpoint: None,
+    };
+    let lineage = history.lineage();
+    let request = ReplicationRequest {
+        cutover_reports: Default::default(),
+        replication_protocol: riffdb_service::REPLICATION_PROTOCOL_REVISION,
+        database_id: lineage.database_id(),
+        history_incarnation: lineage.history_incarnation(),
+        leadership_epoch: lineage.leadership_epoch().get(),
+        phase: ReplicationPhase::Follower {
+            hold_id: *source.hold.as_bytes(),
+        },
+        after_sequence: history.tail().sequence().get(),
+        after_hash: history.tail().history_hash(),
+        after_frontier: history.tail().frontier(),
+        readable_format: ChangelogFrameV3::IDENTITY.to_owned(),
+        catalog_digest: lineage.catalog_digest(),
+        maximum_frame_bytes: MAX_CHANGELOG_FRAME_BYTES as u64,
+        maximum_transitions: MAX_STAGED_COMMANDS as u64,
+    };
+    let mut stream = match tokio::time::timeout(Duration::from_secs(30), peer.open(request)).await {
+        Err(_) => return DeposedProbe::Retry,
+        Ok(Err(failure)) => return answered(failure),
+        Ok(Ok(stream)) => stream,
+    };
+    let first = match tokio::time::timeout(Duration::from_secs(10), stream.next_item()).await {
+        Err(_) => return DeposedProbe::Retry,
+        Ok(Err(failure)) => return answered(failure),
+        Ok(Ok(first)) => first,
+    };
+    drop(stream);
+    // Anything but one frame of another incarnation decides nothing.
+    let Some(riffdb_service::ReplicationItem::Frame(frame_bytes)) = first else {
+        return DeposedProbe::Retry;
+    };
+    let Ok(frame) = ChangelogFrameV3::decode(&frame_bytes) else {
+        return DeposedProbe::Retry;
+    };
+    let [anchor] = frame.receipts() else {
+        return DeposedProbe::Retry;
+    };
+    if anchor.binding().history_incarnation == lineage.history_incarnation() {
+        return DeposedProbe::Retry;
+    }
+    if anchor.attribution() != riffdb_storage_api::ChangelogAttributionV3::Promotion
+        || anchor.binding().predecessor.is_some()
+    {
+        return DeposedProbe::Foreign;
+    }
+    match anchor.encode() {
+        Ok(encoded) => DeposedProbe::Cross(encoded),
+        Err(_) => DeposedProbe::Foreign,
+    }
 }
 
 /// Crosses the designee's `Fork` anchor in place from this store's applied
@@ -984,6 +1147,146 @@ async fn try_repoint_follower_across_switchover(
     .await
     .map_err(|_| ReplicationFailure::Unavailable)?;
     Ok(advanced.is_some())
+}
+
+/// The first and largest waits between a deposed primary's probes.
+const DEPOSED_PROBE_INITIAL: Duration = Duration::from_millis(250);
+const DEPOSED_PROBE_MAXIMUM: Duration = Duration::from_secs(5);
+
+/// Watches the control-plane database for a primary deposed by a `Fork` of
+/// another node, at start or once it applies that designation, and probes
+/// that designee with a follower open of its own lineage and tail under its
+/// membership hold (ADR-0410 Amendment 9 decisions 1 and 2). Until an
+/// answer decides, the primary graph keeps its store, admits no write,
+/// releases nothing and reports its frontier as before. `UNAVAILABLE` and
+/// any undecided answer are retried at a bounded backoff; `FOREIGN_LINEAGE`
+/// is terminal (decision 5). An anchor sent alone or `BEHIND_FORK_ANCHOR`
+/// is handed to the server loop, which closes the primary graph and starts
+/// the follower runtime that converts or rebuilds the store.
+pub(super) fn spawn_deposed_probe(
+    database_index: usize,
+    alias: &DatabaseAlias,
+    events: &tokio::sync::mpsc::Sender<MultiDatabaseEvent>,
+) -> Option<TokioJoinHandle<()>> {
+    if !crate::control_plane_host::hosted() {
+        return None;
+    }
+    let (alias, events) = (alias.clone(), events.clone());
+    Some(tokio::spawn(async move {
+        let mut retry = DEPOSED_PROBE_INITIAL;
+        loop {
+            tokio::time::sleep(retry).await;
+            let Some((source, history)) = crate::control_plane_host::deposed_probe(&alias) else {
+                retry = DEPOSED_PROBE_INITIAL;
+                continue;
+            };
+            #[cfg(feature = "test-fixtures")]
+            crate::control_plane_host::fixture::observe(&format!(
+                "deposed-probe\t{}",
+                history.tail().sequence().get()
+            ));
+            let answer = match probe_designee(&source, history).await {
+                DeposedProbe::Cross(anchor) => {
+                    crate::control_plane_host::DeposedAnswer::Cross(anchor)
+                }
+                DeposedProbe::Behind => crate::control_plane_host::DeposedAnswer::Rebuild,
+                DeposedProbe::Foreign => {
+                    #[cfg(feature = "test-fixtures")]
+                    crate::control_plane_host::fixture::observe(
+                        "follower-ended\tSource(ForeignLineage)",
+                    );
+                    return;
+                }
+                DeposedProbe::Retry => {
+                    retry = retry.saturating_mul(2).min(DEPOSED_PROBE_MAXIMUM);
+                    continue;
+                }
+            };
+            #[cfg(feature = "test-fixtures")]
+            crate::control_plane_host::fixture::observe(match &answer {
+                crate::control_plane_host::DeposedAnswer::Cross(_) => "deposed-answer\tanchor",
+                crate::control_plane_host::DeposedAnswer::Rebuild => "deposed-answer\tbehind",
+            });
+            if events
+                .send(MultiDatabaseEvent::Deposed(
+                    database_index,
+                    Box::new(DeposedRestart { answer, source }),
+                ))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            retry = DEPOSED_PROBE_MAXIMUM;
+        }
+    }))
+}
+
+/// A deposed primary's decisive designee answer and the member source its
+/// follower runtime starts over (ADR-0410 Amendment 9 decisions 2 and 6).
+pub(crate) struct DeposedRestart {
+    answer: crate::control_plane_host::DeposedAnswer,
+    source: FollowerSourceConfig,
+}
+
+/// Whether a stopped generation restarts as a follower over its store: a
+/// control-plane follower whose designee moved to another incarnation, which
+/// crosses the `Fork` anchor in place before it reopens (ADR-0410 decision
+/// 2), a follower a test asked to restart, or a deposed primary whose graph
+/// closed to start its follower runtime (Amendment 9 decision 6).
+pub(super) fn restarts_as_follower(graph: &MultiDatabaseGraph) -> bool {
+    if graph.follower.is_none() {
+        return crate::control_plane_host::deposed_restart_pending();
+    }
+    crate::control_plane_host::fork_crossing_requested() || generation_restart_requested()
+}
+
+/// Whether a test asked for a follower generation's restart over the same
+/// store; never outside test fixtures.
+fn generation_restart_requested() -> bool {
+    #[cfg(feature = "test-fixtures")]
+    {
+        crate::control_plane_host::fixture::take_generation_restart()
+    }
+    #[cfg(not(feature = "test-fixtures"))]
+    {
+        false
+    }
+}
+
+/// Closes a deposed primary's serving graph for the follower runtime that
+/// acts on its designee's answer (ADR-0410 Amendment 9 decision 6): its
+/// database names , whose lineage comes from the store's history
+/// roots and hold from the control store, never from configuration; the
+/// graph's runtime monitor then restarts it as a follower over the store.
+/// Anything but a serving primary graph is left as it is.
+pub(super) fn close_deposed_primary(
+    config: &mut ServerConfig,
+    graph: Option<&MultiDatabaseGraph>,
+    DeposedRestart { answer, source }: DeposedRestart,
+) {
+    let Some(graph) = graph else {
+        return;
+    };
+    if graph.deprovisioned
+        || graph.follower.is_some()
+        || crate::control_plane_host::deposed_restart_pending()
+    {
+        return;
+    }
+    let Some(database) = config
+        .databases_mut()
+        .iter_mut()
+        .find(|database| database.alias() == &graph.alias)
+    else {
+        return;
+    };
+    database.set_follower_override(Some(source));
+    crate::control_plane_host::deposed_answered(answer);
+    riffdb_service::ServiceHealthHooks::fail_authoritative_readiness(
+        &graph.routing,
+        riffdb_service::AuthoritativeReadinessFailure::CoordinatorFenced,
+    );
 }
 
 #[cfg(test)]
