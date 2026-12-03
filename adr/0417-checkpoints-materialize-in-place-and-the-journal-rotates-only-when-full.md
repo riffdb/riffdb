@@ -17,11 +17,11 @@ packages: [WP-1010]
 obligations:
   - id: OBL-0417-2
     package: WP-1010
-    summary: A kill before the redb commit, between it and the header sync, during the header write, on a torn header and after it, for a scheduled in-place checkpoint and an on-demand one started by a follower attaching while the published suffix exceeds its bound (Amendment 2), recovers every acknowledged command on each of two reopens with unchanged receipts, creates no commit, event or outcome, delivers pending outbox events, and does not rotate
+    summary: A kill before the redb commit, between it and the header sync, during the header write, on a torn header and after it, for a scheduled in-place checkpoint and an on-demand one started by a follower's delta-switchover attach to a primary promoted under load (Amendment 2), recovers every acknowledged command on each of two reopens with unchanged receipts, creates no commit, event or outcome, delivers pending outbox events, and does not rotate
     proof: in_place_checkpoint_crash_recovers_every_acknowledged_command
   - id: OBL-0417-3
     package: WP-1010
-    summary: With writes past the scheduled transition trigger (lowered by a test-fixtures hook so it falls inside a compact extent; the 128 MiB byte and overlay triggers cannot, and start the same in-place cut) and a follower attaching while the published suffix exceeds its bound (Amendment 2), every checkpoint start is a scheduled or on-demand in-place cut or a fullness rotation, at least one on demand, and the extent rotates only at the threshold; a frame that would cross capacity lands whole in the new extent; the attach's checkpoint request is served in place
+    summary: With writes past the scheduled transition trigger (lowered by a test-fixtures hook so it falls inside a compact extent; the 128 MiB byte and overlay triggers cannot, and start the same in-place cut) and a follower's delta-switchover attach to a primary promoted under load (Amendment 2), every checkpoint start is a scheduled or on-demand in-place cut or a fullness rotation, at least one on demand, and the extent rotates only at the threshold; a frame that would cross capacity lands whole in the new extent; the attach's checkpoint request is served in place
     proof: journal_rotates_only_when_the_extent_is_full
   - id: OBL-0417-4
     package: WP-1010
@@ -96,9 +96,9 @@ complementary record drafted separately.
    reclamation or a follower) only start an in-place checkpoint. *(Amended by
    ADR-0418, effective with WP-1012, as corrected by Amendment 2: under
    Standard, checkpoints are scheduled, at fullness, or on demand when a
-   follower's attach acknowledgement finds the published suffix over its
-   bound (256 transitions or 1 MiB). Outbox, consumer and retention request
-   none.)* The 65,536
+   follower's delta-switchover attach finds the published suffix over 256
+   transitions or 1 MiB. Outbox, consumer, retention, a bootstrap attach and
+   on-stream acknowledgements request none.)* The 65,536
    transition and 256 MiB suffix admission ceilings are unchanged.
 3. **Fullness.** The rotation threshold is the data capacity less one maximum
    padded frame: about 304 MiB Standard, and about 4 MiB for Compact's 8 MiB
@@ -164,7 +164,7 @@ complementary record drafted separately.
    record removes this bound for outbox and consumer transitions. *(Amended
    by ADR-0418, effective with WP-1012, as corrected by Amendment 2: this
    bound no longer applies to outbox and consumer transitions; under Standard
-   it remains only for a follower's attach acknowledgement.)*
+   it remains only for a follower's delta-switchover attach.)*
 10. **Retention, backup and followers.** Logical pruning already works inside
     an extent (ADR-0263 Amendment 4) and its step boundaries still recover
     (STO-032). Physical reclamation retires whole sealed extents, so a sealed
@@ -256,61 +256,85 @@ asserts the typed refusal, the unrenamed sealing name and unchanged bytes.
 through a real daemon with many small commands and then a large one, rotates
 it, and reads, backs up, restores and retires the sealed extent.
 
-### Amendment 2: OBL-0417-1 is withdrawn, and a follower attach is the one on-demand trigger (proposed)
+### Amendment 2: OBL-0417-1 is withdrawn, and a delta-switchover attach is the one on-demand trigger (proposed)
 
 ADR-0418 decision 9 (accepted 2026-12-02) deletes
 `sustained_outbox_delivery_never_rotates_the_journal` and its storage-level
 consumer variant, whose drains WP-1012 removes, but this record's front
 matter still owed OBL-0417-1 with that proof. ADR-0418's acceptance also
-marked decision 2 and decision 9 as leaving retention source reclamation and
+marked decisions 2 and 9 as leaving retention source reclamation and
 follower checkpoint requests as on-demand triggers. Under Standard that is
-false for retention, and true for a follower only at attach.
+false for retention, and true for a follower only at a delta-switchover
+attach.
 
-Evidence, at WP-1012's head:
+**The gate.** A stream acknowledgement first runs `follower_open_check`
+(`store_changelog_source_control.rs`). An `Attached` registration returns
+true and the acknowledgement rides a hold-advance offer, which exists
+exactly under Standard (`replication_hold_advance_offers_v3`; ADR-0413
+Amendment 2). It returns false only for an `AwaitingBootstrap` registration
+that `permits_delta_switchover_attach` (`changelog_registered_ack.rs`)
+admits: a lineage anchored past sequence 1, with the fence between the
+minimum resume point and the tail. Only that acknowledgement reaches
+`acknowledge_or_validate`, the executor's follower acknowledgement,
+`advance_prepared_follower_acknowledgement`,
+`Barrier::try_from_continuation_observed` and `prepare_online_source_root`,
+whose oversized-suffix yield calls `note_source_publication_request`, the
+only setter of the flag `store_journal_runtime.rs` reads to choose
+`InPlaceTrigger::OnDemand`.
 
-- Retention never requests. `reclaim_history_online_step`
-  (`store_changelog_source_control.rs`) returns
-  `reclaim_history_journaled_online_step` under Standard, which takes the
-  source lease and journals its step; it never calls
-  `prepare_online_source_root`, the only caller of
-  `note_source_publication_request`, which sets the flag
-  `store_journal_runtime.rs` reads to choose `InPlaceTrigger::OnDemand`. Its
-  two drained-root admissions follow that return and run only under
-  Hardened, which has no journal.
-- A streaming follower never requests. On-stream acknowledgements are
-  hold-advance offers (`replication_source.rs`, `request_hold_advance`) that
-  ride on materializing transactions. A real-daemon probe, a Compact primary
-  with one follower attached at start, then eight rounds of 320 ordered
-  writes, 2,560 commands, ended with `in_place_on_demand=0`,
-  `in_place_scheduled=0`, `rotations_fullness=1`, and every
-  retention-source admission and turn counter 0.
-- An attach can request. A registration the stream attaches goes through
-  `acknowledge_or_validate`, the coordinator's `acknowledge_follower`,
-  `advance_prepared_follower_acknowledgement`
-  (`changelog_follower_acknowledgement.rs`) and
-  `Barrier::try_from_continuation_observed`, which calls
-  `prepare_online_source_root`. A published suffix over 256 transitions or
-  1 MiB yields and requests the checkpoint that this record makes in place.
+**The flows, at WP-1012's head.**
+
+1. Bootstrap attach: no request. `attach_bootstrap` takes `Barrier::acquire`,
+   which drains the published suffix under the lease, and leaves the
+   registration `Attached`. A real daemon attaching a fresh follower after
+   1,280 writes ended with `in_place_on_demand=0` and no source-lease turn.
+2. Delta-switchover attach: requests. In a real daemon, a lossless
+   switchover whose promoted primary took 400 journaled audits before the
+   demoted primary re-attached by delta logged 48,558 source checkpoint
+   requests and then one in-place checkpoint with trigger `OnDemand`.
+3. A registration attached after the suffix grew: a member without a store
+   bootstraps (flow 1); one with a store on a lineage anchored past 1 takes
+   flow 2; on a lineage anchored at 1 the delta attach is refused, as ADR-0410
+   decision 3 states.
+4. A follower restarting: its registration is `Attached`, so its
+   acknowledgements ride hold-advance offers. No request.
+5. Several databases: each database's source has the same two entries,
+   `acknowledge_or_validate` and the Hardened-only `persist`. Same answers.
+6. ADR-0410 decision 3 re-registers every member `AwaitingBootstrap` at a
+   promotion, so a member that keeps its store re-attaches by flow 2 after
+   failover or switchover. ADR-0413 Amendments 1 and 2 count on-stream
+   acknowledgements without a writer turn and carry hold advances on
+   materializing transactions. Retention under Standard runs
+   `reclaim_history_journaled_online_step`, which never reaches
+   `prepare_online_source_root`.
+
+Under Hardened, `prepare_online_source_root` still runs, from `persist` and
+from retention's two drained-root admissions, but with no journal runtime it
+clears the request and returns ready, so no on-demand checkpoint exists.
 
 1. **Withdrawn.** OBL-0417-1 is withdrawn and its identifier is never
    reused. Its subject, an outbox or consumer admission that finds an
    oversized suffix, no longer exists: under Standard those transitions are
    journal frames (ADR-0418 decisions 1 and 9), and under Hardened there is
    no journal.
-2. **Triggers.** Under Standard, checkpoints are scheduled, at fullness, or
-   on demand when a follower's attach acknowledgement finds the published
-   suffix over its bound (256 transitions or 1 MiB). Outbox, consumer and
-   retention request none. Decisions 2 and 9's marked notes, this record's
-   Checks, and ADR-0418 decisions 8 and 9 are corrected in place and marked.
-   The on-demand machinery stays: only the outbox and consumer request
-   paths go, as ADR-0418 decision 9 already says.
+2. **Trigger.** Under Standard, checkpoints are scheduled, at fullness, or
+   on demand when a follower's delta-switchover attach, the first
+   acknowledgement of an `AwaitingBootstrap` registration on a lineage
+   anchored past sequence 1, as after any promotion or switchover, finds the
+   published suffix over 256 transitions or 1 MiB. A bootstrap attach drains
+   under the barrier and requests nothing; on-stream acknowledgements ride
+   hold-advance offers; outbox, consumer and retention request none.
+   Decisions 2 and 9's marked notes, this record's Checks, and ADR-0418
+   decisions 8 and 9 are corrected in place and marked. The on-demand
+   machinery stays; only the outbox and consumer request paths go, as
+   ADR-0418 decision 9 already says.
 3. **OBL-0417-2.** Its on-demand case is the first on-demand in-place
-   checkpoint started by a follower attaching while the published suffix
-   exceeds its bound, killed at each point. The proof is unchanged.
-4. **OBL-0417-3.** Its on-demand cuts come from a follower attaching under
-   load; at least one is required, and every checkpoint start is still a
-   scheduled or on-demand in-place cut or a fullness rotation. The proof is
-   unchanged.
+   checkpoint started by a delta-switchover attach to a primary promoted
+   under load, killed at each point. The proof is unchanged.
+4. **OBL-0417-3.** Its on-demand cuts come from a delta-switchover attach
+   to a primary promoted under load; at least one is required, and every
+   checkpoint start is still a scheduled or on-demand in-place cut or a
+   fullness rotation. The proof is unchanged.
 5. **OBL-0417-4.** Narrowed in its test, not its summary: the test runs no
    follower, so its check that an on-demand cut happened, which only an
    outbox admission drove, is removed. Its rotation checks stand.
@@ -375,7 +399,8 @@ WP-1010 writes each test first, runs it RED on its paused head (a668647b5), and 
   rotates, is prepared or is sealed before fullness; a consumer variant too.
   *(Amended by ADR-0418: deleted with WP-1012, whose drains no longer exist;
   `journal_rotates_only_when_the_extent_is_full` still covers in-place
-  follower attach requests, as corrected by Amendment 2.)*
+  a follower's delta-switchover attach request, as corrected by
+  Amendment 2.)*
 - `in_place_checkpoint_crash_recovers_every_acknowledged_command`
   (`tests/storage_recovery/in_place_checkpoint_crash.rs`): kills before the
   redb commit, between it and the header sync, during the header write and
