@@ -1,6 +1,6 @@
 //! One owned durable-local or HTTP/HTTPS webhook outbox dispatcher, outside command acknowledgement.
 
-use std::io::{Read as _, Write as _};
+use std::io::Write as _;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 use std::path::PathBuf;
@@ -26,6 +26,10 @@ use crate::storage::SharedRedbOperationalPorts;
 use crate::telemetry_exporter::{build_tls_client_config, load_bearer_token};
 
 const MAX_WEBHOOK_RESPONSE_BYTES: u64 = 65_536;
+/// How long an idle kept-alive webhook connection may be reused. A peer that
+/// closed it sooner is found by the liveness probe before reuse; this bound
+/// also limits how long a connection verified under an older trust root lives.
+const WEBHOOK_POOL_IDLE: Duration = Duration::from_secs(30);
 const WEBHOOK_JSON_CONTENT_TYPE: &str = "application/json";
 
 #[cfg(test)]
@@ -43,6 +47,9 @@ impl Drop for ResolverInFlightGuard {
 pub(crate) struct VerifiedWebhookConnector {
     config: ConfiguredWebhookOutbox,
     last_failed: bool,
+    /// The destination's connection pool. A connector serves one destination
+    /// and delivers serially, so its pool is bounded at one idle connection.
+    idle: Option<PooledWebhookConnection>,
     resolver_in_flight: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
     timeout_override: Option<Duration>,
@@ -55,6 +62,7 @@ impl VerifiedWebhookConnector {
         Self {
             config,
             last_failed: false,
+            idle: None,
             resolver_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
             timeout_override: None,
@@ -71,6 +79,7 @@ impl VerifiedWebhookConnector {
         Self {
             config,
             last_failed: false,
+            idle: None,
             resolver_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             timeout_override: Some(timeout),
             resolver_hook: None,
@@ -86,6 +95,7 @@ impl VerifiedWebhookConnector {
         Self {
             config,
             last_failed: false,
+            idle: None,
             resolver_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             timeout_override: Some(timeout),
             resolver_hook: Some(resolver_hook),
@@ -94,6 +104,36 @@ impl VerifiedWebhookConnector {
 
     pub(crate) const fn last_failed(&self) -> bool {
         self.last_failed
+    }
+
+    /// Connects to the destination: loopback cleartext, or TLS verified
+    /// against the configured trust root.
+    fn open_stream(&self, deadline: std::time::Instant) -> Result<WebhookStream, &'static str> {
+        match self.config.endpoint() {
+            TelemetryPushEndpoint::LoopbackHttp { address, .. } => Ok(WebhookStream::Plain(
+                DeadlineTcpStream::connect(address, deadline)?,
+            )),
+            TelemetryPushEndpoint::Https {
+                host,
+                port,
+                ca_certificate_path,
+                ..
+            } => {
+                let client_config = build_tls_client_config(
+                    ca_certificate_path
+                        .as_ref()
+                        .map(riffdb_config::ProtectedFilePath::as_path),
+                )
+                .map_err(|()| "webhook TLS trust root unavailable")?;
+                let server_name = ServerName::try_from(host.clone())
+                    .map_err(|_| "webhook TLS server name invalid")?;
+                let addr = self.resolve_https_addr(host.as_str(), *port, deadline)?;
+                let tcp = DeadlineTcpStream::connect(&addr, deadline)?;
+                let conn = ClientConnection::new(client_config, server_name)
+                    .map_err(|_| "webhook TLS connection init failed")?;
+                Ok(WebhookStream::Tls(Box::new(StreamOwned::new(conn, tcp))))
+            }
+        }
     }
 
     fn resolve_https_addr(
@@ -163,6 +203,265 @@ struct DeadlineTcpStream {
     deadline: std::time::Instant,
 }
 
+/// One webhook connection, cleartext loopback or verified TLS.
+enum WebhookStream {
+    Plain(DeadlineTcpStream),
+    Tls(Box<StreamOwned<ClientConnection, DeadlineTcpStream>>),
+}
+
+impl WebhookStream {
+    fn tcp(&mut self) -> &mut DeadlineTcpStream {
+        match self {
+            Self::Plain(tcp) => tcp,
+            Self::Tls(tls) => &mut tls.sock,
+        }
+    }
+
+    /// The safe errors for a failed write, flush and read on this stream.
+    const fn failures(&self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Plain(_) => (
+                "webhook HTTP write failed",
+                "webhook HTTP flush failed",
+                "webhook HTTP read failed",
+            ),
+            Self::Tls(_) => (
+                "webhook HTTPS write failed",
+                "webhook HTTPS flush failed",
+                "webhook HTTPS read failed",
+            ),
+        }
+    }
+}
+
+impl std::io::Read for WebhookStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(tcp) => tcp.read(buf),
+            Self::Tls(tls) => tls.read(buf),
+        }
+    }
+}
+
+impl std::io::Write for WebhookStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(tcp) => tcp.write(buf),
+            Self::Tls(tls) => tls.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Plain(tcp) => tcp.flush(),
+            Self::Tls(tls) => tls.flush(),
+        }
+    }
+}
+
+/// A kept-alive connection whose last response was read to its framed end.
+struct PooledWebhookConnection {
+    stream: WebhookStream,
+    idle_since: std::time::Instant,
+}
+
+impl PooledWebhookConnection {
+    /// Whether the connection may carry another request: idle within
+    /// [`WEBHOOK_POOL_IDLE`], and with nothing to read, since a peer that
+    /// closed it or sent anything unsolicited makes it unusable.
+    fn is_live(&mut self) -> bool {
+        if self.idle_since.elapsed() >= WEBHOOK_POOL_IDLE {
+            return false;
+        }
+        let tcp = &self.stream.tcp().stream;
+        if tcp.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let mut probe = [0_u8; 1];
+        let quiet = matches!(
+            tcp.peek(&mut probe),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+        );
+        tcp.set_nonblocking(false).is_ok() && quiet
+    }
+}
+
+/// Reads one response within [`MAX_WEBHOOK_RESPONSE_BYTES`].
+struct ResponseReader<'a, S> {
+    stream: &'a mut S,
+    buf: Vec<u8>,
+    pos: usize,
+    failure: &'static str,
+}
+
+impl<S: std::io::Read> ResponseReader<'_, S> {
+    /// Reads more bytes; false at end of stream or at the byte bound.
+    fn fill(&mut self) -> Result<bool, &'static str> {
+        let bound = usize::try_from(MAX_WEBHOOK_RESPONSE_BYTES).unwrap_or(usize::MAX);
+        let room = bound.saturating_sub(self.buf.len());
+        if room == 0 {
+            return Ok(false);
+        }
+        let mut chunk = [0_u8; 4096];
+        let read = self
+            .stream
+            .read(&mut chunk[..room.min(4096)])
+            .map_err(|_| self.failure)?;
+        self.buf.extend_from_slice(&chunk[..read]);
+        Ok(read != 0)
+    }
+
+    /// The next CRLF-terminated line, consumed; `None` if it never ends.
+    fn line(&mut self) -> Result<Option<std::ops::Range<usize>>, &'static str> {
+        let mut searched = self.pos;
+        loop {
+            if let Some(offset) = self.buf[searched..]
+                .windows(2)
+                .position(|pair| pair == b"\r\n")
+            {
+                let line = self.pos..searched + offset;
+                self.pos = searched + offset + 2;
+                return Ok(Some(line));
+            }
+            searched = self.buf.len().saturating_sub(1).max(self.pos);
+            if !self.fill()? {
+                return Ok(None);
+            }
+        }
+    }
+
+    /// Consumes `count` bytes; false if the stream ends first.
+    fn skip(&mut self, mut count: usize) -> Result<bool, &'static str> {
+        loop {
+            let available = self.buf.len() - self.pos;
+            if available >= count {
+                self.pos += count;
+                return Ok(true);
+            }
+            count -= available;
+            self.pos = self.buf.len();
+            if !self.fill()? {
+                return Ok(false);
+            }
+        }
+    }
+
+    /// Consumes a chunked body and its trailers; false if it is not one.
+    fn chunked(&mut self) -> Result<bool, &'static str> {
+        loop {
+            let Some(line) = self.line()? else {
+                return Ok(false);
+            };
+            let size = std::str::from_utf8(&self.buf[line])
+                .ok()
+                .and_then(|text| text.split(';').next())
+                .and_then(|size| usize::from_str_radix(size.trim(), 16).ok());
+            match size {
+                None => return Ok(false),
+                Some(0) => loop {
+                    match self.line()? {
+                        None => return Ok(false),
+                        Some(trailer) if trailer.is_empty() => return Ok(true),
+                        Some(_) => {}
+                    }
+                },
+                Some(size) => {
+                    if !self.skip(size)? {
+                        return Ok(false);
+                    }
+                    match self.line()? {
+                        Some(end) if end.is_empty() => {}
+                        _ => return Ok(false),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Reads one HTTP/1.1 response, skipping interim 1xx responses, and returns
+/// its head and whether the connection may be reused: HTTP/1.1, no
+/// `Connection: close`, and a body framed by its length, by chunked coding or
+/// by its status, read to its end with nothing after it. A response delimited
+/// by the peer closing is read to the end of the stream as before, and every
+/// read stays within [`MAX_WEBHOOK_RESPONSE_BYTES`] in all.
+fn read_webhook_response<S: std::io::Read>(
+    stream: &mut S,
+    failure: &'static str,
+) -> Result<(Vec<u8>, bool), &'static str> {
+    let mut reader = ResponseReader {
+        stream,
+        buf: Vec::new(),
+        pos: 0,
+        failure,
+    };
+    loop {
+        let head_start = reader.pos;
+        let mut lines = Vec::new();
+        loop {
+            let Some(line) = reader.line()? else {
+                return Ok((reader.buf[head_start..].to_vec(), false));
+            };
+            if line.is_empty() {
+                break;
+            }
+            lines.push(line);
+        }
+        let head = reader.buf[head_start..reader.pos].to_vec();
+        let text = |range: &std::ops::Range<usize>| {
+            String::from_utf8_lossy(&reader.buf[range.clone()]).to_ascii_lowercase()
+        };
+        let Some(status_line) = lines.first().map(text) else {
+            return Ok((head, false));
+        };
+        let mut words = status_line.split_whitespace();
+        let version = words.next().unwrap_or_default().to_owned();
+        let code = words.next().and_then(|code| code.parse::<u16>().ok());
+        if code.is_some_and(|code| (100..200).contains(&code) && code != 101) {
+            continue;
+        }
+        let mut keep = version == "http/1.1";
+        let mut length = None;
+        let mut chunked = false;
+        for header in lines.iter().skip(1).map(text) {
+            let Some((name, value)) = header.split_once(':') else {
+                keep = false;
+                continue;
+            };
+            let value = value.trim();
+            match name.trim() {
+                "connection" if value.split(',').any(|token| token.trim() == "close") => {
+                    keep = false;
+                }
+                "content-length" => match value.parse::<usize>() {
+                    Ok(parsed) if length.is_none_or(|length| length == parsed) => {
+                        length = Some(parsed);
+                    }
+                    _ => keep = false,
+                },
+                "transfer-encoding" => {
+                    chunked = value.rsplit(',').next().map(str::trim) == Some("chunked");
+                    keep &= chunked;
+                }
+                _ => {}
+            }
+        }
+        let framed = if matches!(code, Some(204 | 304)) {
+            true
+        } else if chunked {
+            keep &= length.is_none();
+            reader.chunked()?
+        } else if let Some(length) = length {
+            reader.skip(length)?
+        } else {
+            while reader.fill()? {}
+            false
+        };
+        let reusable = keep && framed && reader.pos == reader.buf.len();
+        return Ok((head, reusable));
+    }
+}
+
 impl DeadlineTcpStream {
     fn connect(
         address: &std::net::SocketAddr,
@@ -175,6 +474,10 @@ impl DeadlineTcpStream {
         let stream = TcpStream::connect_timeout(address, remaining)
             .map_err(|_| "webhook TCP connect failed")?;
         Ok(Self { stream, deadline })
+    }
+
+    fn set_deadline(&mut self, deadline: std::time::Instant) {
+        self.deadline = deadline;
     }
 
     fn remaining(&self) -> std::io::Result<Duration> {
@@ -385,8 +688,7 @@ impl OutboxConnector for VerifiedWebhookConnector {
              X-RiffDB-Event-Hash: {event_hash_hex}\r\n\
              X-RiffDB-Delivery-Attempt: {attempt_num}\r\n\
              X-RiffDB-Destination-Id: {destination_id}\r\n\
-             Content-Length: {}\r\n\
-             Connection: close\r\n",
+             Content-Length: {}\r\n",
             body.len()
         );
         if let Some(token) = bearer_token.as_ref() {
@@ -404,49 +706,32 @@ impl OutboxConnector for VerifiedWebhookConnector {
         #[cfg(not(test))]
         let timeout = Duration::from_secs(u64::from(attempt.timeout_seconds().get()));
         let deadline = std::time::Instant::now() + timeout;
-        let response_result: Result<Vec<u8>, &'static str> = match self.config.endpoint() {
-            TelemetryPushEndpoint::LoopbackHttp { address, .. } => (|| {
-                let mut stream = DeadlineTcpStream::connect(address, deadline)?;
-                stream
-                    .write_all(request.as_bytes())
-                    .map_err(|_| "webhook HTTP write failed")?;
-                stream.flush().map_err(|_| "webhook HTTP flush failed")?;
-                let mut buf = Vec::new();
-                stream
-                    .take(MAX_WEBHOOK_RESPONSE_BYTES)
-                    .read_to_end(&mut buf)
-                    .map_err(|_| "webhook HTTP read failed")?;
-                Ok(buf)
-            })(),
-            TelemetryPushEndpoint::Https {
-                host,
-                port,
-                ca_certificate_path,
-                ..
-            } => (|| {
-                let client_config = build_tls_client_config(
-                    ca_certificate_path
-                        .as_ref()
-                        .map(riffdb_config::ProtectedFilePath::as_path),
-                )
-                .map_err(|()| "webhook TLS trust root unavailable")?;
-                let server_name = ServerName::try_from(host.clone())
-                    .map_err(|_| "webhook TLS server name invalid")?;
-                let addr = self.resolve_https_addr(host.as_str(), *port, deadline)?;
-                let tcp = DeadlineTcpStream::connect(&addr, deadline)?;
-                let conn = ClientConnection::new(client_config, server_name)
-                    .map_err(|_| "webhook TLS connection init failed")?;
-                let mut tls = StreamOwned::new(conn, tcp);
-                tls.write_all(request.as_bytes())
-                    .map_err(|_| "webhook HTTPS write failed")?;
-                tls.flush().map_err(|_| "webhook HTTPS flush failed")?;
-                let mut buf = Vec::new();
-                tls.take(MAX_WEBHOOK_RESPONSE_BYTES)
-                    .read_to_end(&mut buf)
-                    .map_err(|_| "webhook HTTPS read failed")?;
-                Ok(buf)
-            })(),
-        };
+        let reused = self
+            .idle
+            .take()
+            .and_then(|mut pooled| pooled.is_live().then_some(pooled.stream));
+        let response_result = match reused {
+            Some(mut stream) => {
+                stream.tcp().set_deadline(deadline);
+                Ok(stream)
+            }
+            None => self.open_stream(deadline),
+        }
+        .and_then(|mut stream| {
+            let (write_failed, flush_failed, read_failed) = stream.failures();
+            stream
+                .write_all(request.as_bytes())
+                .map_err(|_| write_failed)?;
+            stream.flush().map_err(|_| flush_failed)?;
+            let (head, reusable) = read_webhook_response(&mut stream, read_failed)?;
+            if reusable {
+                self.idle = Some(PooledWebhookConnection {
+                    stream,
+                    idle_since: std::time::Instant::now(),
+                });
+            }
+            Ok(head)
+        });
 
         let response_bytes = match response_result {
             Ok(bytes) => bytes,
@@ -1755,5 +2040,230 @@ mod native_stage_diagnostic_tests {
 
         trickle_task.abort();
         server_task.abort();
+    }
+}
+
+/// The webhook connector keeps its destination's connection alive between
+/// deliveries, as HTTP/1.1 clients do, and reuses it only when the last
+/// response was read to its framed end and the peer has not closed it.
+#[cfg(test)]
+mod webhook_keep_alive_tests {
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+    use std::num::NonZeroU32;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    use riffdb_outbox::{ConnectorDisposition, DeliveryAttempt, OutboxConnector as _};
+    use riffdb_storage_api::{OutboxDestinationIdV1, StoredDurableEventV1, derive_event_hash_v1};
+    use riffdb_types::{
+        CanonicalRecord, CanonicalValue, CommitSequence, EventId, EventTypeId, FieldId,
+    };
+
+    use crate::config::{ConfiguredOutbox, ConfiguredWebhookOutbox, ServerConfig};
+
+    /// What the test server does with the request it numbers `n` from zero.
+    enum Reply {
+        /// Writes these bytes and keeps the connection.
+        Keep(&'static [u8]),
+        /// Writes these bytes, closes the connection, and signals it closed.
+        ThenClose(&'static [u8]),
+        /// Closes the connection without answering.
+        Drop,
+    }
+
+    struct Server {
+        address: std::net::SocketAddr,
+        connections: Arc<AtomicUsize>,
+        requests: Arc<AtomicUsize>,
+        closed: mpsc::Receiver<()>,
+    }
+
+    /// A loopback webhook server answering request `n` with `reply(n)`.
+    fn serve(reply: fn(usize) -> Reply) -> Server {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        let connections = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let (closed_tx, closed) = mpsc::channel();
+        let (accepted, served) = (Arc::clone(&connections), Arc::clone(&requests));
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { return };
+                accepted.fetch_add(1, Ordering::SeqCst);
+                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                let mut writer = stream;
+                loop {
+                    let mut length = 0;
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        let lower = line.to_ascii_lowercase();
+                        if let Some(value) = lower.strip_prefix("content-length:") {
+                            length = value.trim().parse().expect("length");
+                        }
+                    }
+                    let mut body = vec![0_u8; length];
+                    reader.read_exact(&mut body).expect("body");
+                    match reply(served.fetch_add(1, Ordering::SeqCst)) {
+                        Reply::Keep(bytes) => writer.write_all(bytes).expect("reply"),
+                        Reply::ThenClose(bytes) => {
+                            writer.write_all(bytes).expect("reply");
+                            let _ = writer.shutdown(std::net::Shutdown::Both);
+                            let _ = closed_tx.send(());
+                            break;
+                        }
+                        Reply::Drop => {
+                            let _ = writer.shutdown(std::net::Shutdown::Both);
+                            let _ = closed_tx.send(());
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Server {
+            address,
+            connections,
+            requests,
+            closed,
+        }
+    }
+
+    fn config(address: std::net::SocketAddr) -> (tempfile::TempDir, ConfiguredWebhookOutbox) {
+        let temp = tempfile::TempDir::with_prefix("riffdb-webhook-keep-alive-").expect("temp");
+        let path = temp.path().join("outbox.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "[server]\ndatabase = '{0}/db.redb'\ncapability_keys = '{0}/cap.keys'\nidempotency_keys = '{0}/idem.keys'\n\
+                 [maintenance]\nbackup_root = '{0}/backups'\nprojections_root = '{0}/projections'\n\
+                 [maintenance.outbox]\nkind = 'http_webhook'\ndestination_id = 'broker/orders'\nendpoint = 'http://{address}/v1/events'\ntimeout_seconds = 5\nmax_attempts = 8\n",
+                temp.path().display(),
+            ),
+        )
+        .expect("config");
+        let parsed = ServerConfig::parse_config_file(&path, temp.path()).expect("parse");
+        let Some(ConfiguredOutbox::HttpWebhook(webhook)) = parsed.databases()[0].outbox().cloned()
+        else {
+            panic!("expected a webhook outbox");
+        };
+        (temp, webhook)
+    }
+
+    fn deliver(
+        connector: &mut super::VerifiedWebhookConnector,
+        sequence: u64,
+    ) -> ConnectorDisposition {
+        let event_id = EventId::new(CommitSequence::new(sequence).expect("sequence"), 0);
+        let event_type = EventTypeId::try_from(7).expect("event type");
+        let payload = CanonicalRecord::new(vec![(
+            FieldId::try_from(1).expect("field"),
+            CanonicalValue::U64(sequence),
+        )])
+        .expect("payload");
+        let hash = derive_event_hash_v1(event_id, event_type, &payload).expect("hash");
+        let event = StoredDurableEventV1::new(event_id, event_type, payload, hash).expect("event");
+        let destination = OutboxDestinationIdV1::new("broker/orders").expect("destination");
+        connector.deliver(DeliveryAttempt::new(
+            &event,
+            NonZeroU32::MIN,
+            &destination,
+            NonZeroU32::new(5).expect("timeout"),
+        ))
+    }
+
+    const NO_CONTENT: &[u8] = b"HTTP/1.1 204 No Content\r\n\r\n";
+
+    // req: EFF-001, NET-003
+    #[test]
+    fn serial_deliveries_share_one_kept_alive_connection() {
+        let server = serve(|_| Reply::Keep(NO_CONTENT));
+        let (_temp, webhook) = config(server.address);
+        let mut connector = super::VerifiedWebhookConnector::new(webhook);
+        for sequence in 1..=8 {
+            assert_eq!(
+                deliver(&mut connector, sequence),
+                ConnectorDisposition::Accepted
+            );
+        }
+        assert_eq!(server.requests.load(Ordering::SeqCst), 8);
+        assert_eq!(
+            server.connections.load(Ordering::SeqCst),
+            1,
+            "eight deliveries opened more than one connection"
+        );
+    }
+
+    /// Chunked and length-framed bodies keep the connection; a response that
+    /// says `Connection: close`, or a peer that closed while idle, makes the
+    /// next delivery connect afresh without failing.
+    // req: EFF-001, NET-003
+    #[test]
+    fn a_closed_or_closing_connection_is_replaced_without_a_failure() {
+        let server = serve(|request| match request {
+            0 => Reply::Keep(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+            ),
+            1 => {
+                Reply::Keep(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+            }
+            2 => Reply::ThenClose(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"),
+            _ => Reply::Keep(NO_CONTENT),
+        });
+        let (_temp, webhook) = config(server.address);
+        let mut connector = super::VerifiedWebhookConnector::new(webhook);
+        for sequence in 1..=3 {
+            assert_eq!(
+                deliver(&mut connector, sequence),
+                ConnectorDisposition::Accepted
+            );
+        }
+        // The third response kept the connection, then the peer closed it.
+        server
+            .closed
+            .recv()
+            .expect("the server closed the connection");
+        assert_eq!(deliver(&mut connector, 4), ConnectorDisposition::Accepted);
+        assert_eq!(server.requests.load(Ordering::SeqCst), 4);
+        assert_eq!(server.connections.load(Ordering::SeqCst), 3);
+    }
+
+    /// A kept-alive connection that fails mid-exchange reports the attempt
+    /// retryable, as a fresh connection failing would, and never resends it
+    /// inline: the retry is the outbox's next attempt under the same event id.
+    // req: EFF-001, EFF-002
+    #[test]
+    fn a_reused_connection_failing_mid_exchange_is_retryable_and_not_resent() {
+        let server = serve(|request| match request {
+            0 => Reply::Keep(NO_CONTENT),
+            1 => Reply::Drop,
+            _ => Reply::Keep(NO_CONTENT),
+        });
+        let (_temp, webhook) = config(server.address);
+        let mut connector = super::VerifiedWebhookConnector::new(webhook);
+        assert_eq!(deliver(&mut connector, 1), ConnectorDisposition::Accepted);
+        assert!(matches!(
+            deliver(&mut connector, 2),
+            ConnectorDisposition::Retryable { .. }
+        ));
+        server
+            .closed
+            .recv()
+            .expect("the server dropped the connection");
+        assert_eq!(
+            server.requests.load(Ordering::SeqCst),
+            2,
+            "the attempt was resent"
+        );
+        assert_eq!(server.connections.load(Ordering::SeqCst), 1);
+        assert_eq!(deliver(&mut connector, 2), ConnectorDisposition::Accepted);
+        assert_eq!(server.connections.load(Ordering::SeqCst), 2);
     }
 }
