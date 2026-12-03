@@ -15,7 +15,7 @@ amends:
   - SPEC CPC-029, and the replication refusal enum by `REPLICATION_REFUSAL_BEHIND_FORK_ANCHOR` (Amendment 5 decisions 2 and 6, accepted 2026-12-02).
   - SPEC CPC-029, the replication stream response by `sender_lineage` (field 10) and the replication protocol revision to 3 (Amendment 6 decisions 1, 2 and 8, proposed).
   - ADR-0414 Amendment 3 decision 1, decision 6 and Amendment 4 decisions 4 and 10 here, SPEC CPC-030, and the replication stream response by `designee_node_id` (field 11) within protocol revision 3 (Amendment 7 decisions 1 to 6, proposed).
-  - SPEC CPC-019 and CPC-029, ADR-0387 annex 4.6 step (2), Amendment 5 decision 2 for an open past the predecessor tail, the replication refusal enum by `REPLICATION_REFUSAL_TRUNCATE_SUFFIX` and `REPLICATION_REFUSAL_HISTORY_DIVERGED`, and the replication administration record by `ACTION_DISCARD_SUFFIX` (Amendment 8 decisions 1 to 7, proposed).
+  - SPEC CPC-019 and CPC-029, ADR-0387 annex 4.6 step (2), Amendment 5 decision 2 for an open past the predecessor tail, the replication refusal enum by `REPLICATION_REFUSAL_TRUNCATE_SUFFIX` and `REPLICATION_REFUSAL_HISTORY_DIVERGED`, the replication administration record by `ACTION_DISCARD_SUFFIX` and `ACTION_PERMIT_ACCEPTED_LOSS`, SPEC CPC-011, and `ChangeClusterRequest` by `rebootstrap_member` (Amendment 8 decisions 1 to 10, proposed).
 supersedes: []
 requirements: [CPC-011, CPC-012, CPC-018, CPC-029]
 packages: [WP-984]
@@ -36,7 +36,10 @@ packages: [WP-984]
 # Amendment 8's proofs, listed in its decision 9, become obligations once they
 # exist: a_deposed_primary_truncates_its_quorum_suffix_after_a_durable_receipt,
 # a_truncation_killed_at_each_step_resumes_inside_its_receipt and
-# a_local_acknowledgement_suffix_is_refused_as_history_diverged.
+# a_local_acknowledgement_suffix_is_refused_as_history_diverged, and its
+# decision 10's a_diverged_member_rejoins_by_rebootstrap_with_an_accepted_loss_receipt,
+# a_rebootstrap_permission_survives_a_primary_kill_and_is_consumed_once and
+# follower_rebootstrap_is_refused_for_application_roles_and_served_only_by_the_leader.
 obligations: []
 review_triggers:
   - A member's store is replaced, wiped or rewound while it holds a frame past its fork point, other than by decision 10's truncation after its receipt.
@@ -966,7 +969,8 @@ point.
    retained and carry quorum mode (annex 4.8). It verifies nothing else: the
    fork point is T by decision 1, and the range end is the open's own point.
    If the check fails, or the open is a tail open, or the stream is not bound
-   to a member, the answer is `HISTORY_DIVERGED`. The member's statement is
+   to a member, the answer is `HISTORY_DIVERGED`, unless decision 10's
+   permission covers it. The member's statement is
    its request lineage and its `after` point, which every open already
    carries. `StreamChangelogRequest` gains no field.
 3. **The receipt.** When the check passes, the designee commits one record
@@ -986,8 +990,8 @@ point.
    `accepted_loss`, which is false on this path. The target is the member's
    registration, and before and after are its hold, unchanged. The receipt
    is idempotent by node id, P's incarnation, and the range end's sequence
-   and hash. A repeated open finds the receipt, commits
-   nothing, and answers again. Like any history it is in the primary's backups
+   and hash. A repeated open finds the receipt, commits nothing, and answers
+   again. Like any history it is in the primary's backups
    and archives (annex 4.6).
 4. **The answers.** `ReplicationRefusal` gains
    `REPLICATION_REFUSAL_TRUNCATE_SUFFIX = 15`, given only after the receipt
@@ -1069,6 +1073,90 @@ point.
      open is answered `HISTORY_DIVERGED`, no receipt is written, the store's
      bytes and tail are unchanged, and the node keeps reopening. RED: the
      answer is `FOREIGN_LINEAGE`.
+10. **Accepted loss by `riffdb follower rebootstrap`.** A node answered
+    `HISTORY_DIVERGED` rejoins through two audited records, never by
+    changing one after it is committed.
+    1. *The permission.* `riffdb follower rebootstrap <node>` sends
+       `ChangeClusterRequest` arm `rebootstrap_member = 9` (a node id). Like
+       the other arms, it is served by the leader, under the same operator
+       authority (capability administration, promotion's authority, never an
+       application role), with `request_id` idempotency and `ClusterRefusal`
+       outcomes. Under a control plane the leader is the designated primary
+       (ADR-0387 decision 5). A node that does not lead, or that leads but
+       has not applied its own designation and admitted at it, refuses
+       `NOT_LEADER` with the usual redirect, so no request is routed between
+       nodes. The primary commits, through the commit coordinator, a
+       `StoredReplicationAdministrationV1` record with
+       `ACTION_PERMIT_ACCEPTED_LOSS = 5` and `StoredAcceptedLossPermissionV1
+       accepted_loss_permission = 15`. That record names the node, P's
+       incarnation and the primary's epoch, with the `Explicit` origin
+       (request id and operator principal). In the same transaction it writes
+       a source-only permission row keyed by node id. A node that is not a
+       member is refused `UNKNOWN_MEMBER`. The designated primary itself is
+       refused `REMOVES_DESIGNATED_PRIMARY`. A node with an outstanding
+       permission is refused `IN_PROGRESS`, so a node has at most one.
+    2. *Lapse.* A permission lapses when a receipt consumes it, when a later
+       designation moves the store's epoch past the one it records, or when
+       the node leaves the membership. A lapsed row covers nothing, and the
+       next registration round removes it. There is no revoke command:
+       removing the member revokes it.
+    3. *The receipt.* At the node's next follower open bound to that member,
+       an open that decision 2 would answer `HISTORY_DIVERGED` and that an
+       unlapsed permission covers gets the decision 3 receipt instead. The
+       receipt has `accepted_loss = true` and the range from the open's own
+       point. In the same transaction the permission row is removed. The
+       open is then answered `TRUNCATE_SUFFIX`. Without a covering
+       permission the answer stays `HISTORY_DIVERGED`. An open answered
+       `FOREIGN_LINEAGE` (another database, catalog or incarnation) is never
+       covered: such a node is removed and added again.
+    4. *Rebuild whole.* The node runs decision 5 unchanged. It rebuilds
+       whole, by bootstrapping a sibling store from the designee, not from
+       T, as every truncation does (U9 is false, and no node holds the
+       history below the anchor). That is the standard choice, as etcd
+       re-adds a member with an empty data directory and Raft sends an
+       InstallSnapshot.
+    5. *Crashes.* A kill of the primary after the permission commits leaves
+       the row: a retry under the same `request_id` replays the outcome, and
+       one under a new id is refused `IN_PROGRESS`. A kill after the receipt
+       commits and before the answer leaves the receipt and no permission:
+       the next open finds the receipt under decision 3's idempotency and
+       answers `TRUNCATE_SUFFIX` again. A kill of the node resumes from its
+       intent (decision 5).
+    6. *Text.* The acceptance commit adds to SPEC `CPC-011`:
+       "`riffdb follower rebootstrap` MUST commit on the designated primary,
+       under the operator authority and never an application role, an
+       audited accepted-loss permission naming the node, at most one
+       outstanding per node, which lapses when consumed, at the next
+       designation, or when the node leaves the membership; the node's next
+       follower open past its fork point MUST consume it by `CPC-019`'s
+       receipt marked accepted loss, in one transaction, before the node
+       rebuilds whole from the designee." It appends to decision 7's
+       `CPC-019` sentence, after "designated under quorum", the words "or an
+       accepted-loss permission under `CPC-011` covers the node".
+    7. *Design tests.* The arm names a node, never an epoch, term, vote,
+       designation or range. It cannot discard anything by itself; only the
+       node's own open does that, past its fork point. It is the only path
+       that records accepted loss. Scale: one row per member, and at most
+       `MAX_CLUSTER_MEMBERS` rows.
+    8. *Proofs*, in `tests/replication_control_plane/`, RED first and
+       tagged `CPC-011` and `CPC-019`:
+       - `a_diverged_member_rejoins_by_rebootstrap_with_an_accepted_loss_receipt`.
+         A local-acknowledgement suffix is refused `HISTORY_DIVERGED`. The
+         command commits one permission, with its provenance and audit. A
+         replay under the same `request_id` commits nothing more, and a
+         second request is refused `IN_PROGRESS`. The node's next open
+         commits one receipt with `accepted_loss = true` and removes the
+         row. The node rebuilds whole, re-attaches and holds no suffix
+         write. RED: the arm does not exist.
+       - `a_rebootstrap_permission_survives_a_primary_kill_and_is_consumed_once`.
+         The primary is killed after the permission, and after the receipt
+         and before the answer. Exactly one permission and one receipt
+         exist, and the node re-attaches. RED: the arm does not exist.
+       - `follower_rebootstrap_is_refused_for_application_roles_and_served_only_by_the_leader`.
+         An application principal is refused authorization with nothing
+         written. A non-leader member refuses `NOT_LEADER`. Only the
+         operator authority of the other arms is admitted. RED: the arm does
+         not exist.
 
 ## Options considered
 
