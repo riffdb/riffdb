@@ -44281,6 +44281,40 @@ work_packages:
       Succeeded row, synced) 3.1 to 5.1 ms, prepare and inspect 0.2 ms; round trip p50 6.2 to 6.5
       ms, p99 29 to 53 ms. In debug begin 10.6 to 18.8 ms, prefix 13.5 to 13.9 ms, submit 6.1 to 8.9
       ms, finish 9.0 to 15.5 ms, round trip p50 26.6 ms.
+      Second adversarial review (c9). I-A and N2/N3 (87104c1ee) - the webhook connector drops a
+      pooled connection 60 s after its handshake or when the CA file's identity changes, resends
+      once on a fresh connection when a reused one fails before any response byte, and retires a TLS
+      connection holding buffered plaintext or close_notify; RED on the unpatched connector -
+      past-age reuse 1 connection against 3, CA rotation Accepted against Retryable, buffered
+      plaintext 1 connection against 2, the stale-connection resend Retryable against Accepted - and
+      all eleven connector tests GREEN, the TLS cases over a real rustls server. N1 (a8864acb7) -
+      claims applied beside a changed success are kept as the lookahead;
+      claims_applied_beside_a_changed_success_are_delivered_by_the_next_dispatch was RED with 0 of 4
+      delivered and is GREEN. I-B (9ca8781ac) - the memo holds two pages (128 segments, still
+      charged within 4 MiB) and spans a page's claim and its success in the next dispatch,
+      end_outbox_page keeping only the next page's segments;
+      a_backlog_of_single_command_segments_decodes_each_at_most_once (one serial emitter, 140
+      events, combined frames) was RED at 280 decodes and is GREEN at 0, the serial-emitter test
+      GREEN at 0 for 464 events. I-C (d31f9de18) - a probe of the follower parity test with the
+      yields file armed never wrote it under Standard, so no boundary path reaches submission;
+      every_transition_frame_kind_keeps_the_qualification_epoch covers a claim group, a combined
+      frame, a success group alone and a consumer transition, and ADR-0418 Amendment 3 (proposed,
+      aaa0c1e27) gives OBL-0418-4 a boundary_exempt_reason. I-E (70b3f39b5) -
+      a_command_is_never_held_and_a_transition_group_is_held_at_most_the_bound drives the lane's
+      group loop over an explicit schedule with a virtual clock; holding every gathered group or
+      letting a command keep a hold waiting both turn it RED ('a command waited behind a hold'). The
+      daemon ratio is reported and asserted only against an in-run baseline with the hold disabled
+      (RIFFDB_TEST_DISABLE_TRANSITION_HOLD, test-fixtures) - at a load average of 18 to 22 without
+      the hold 42, 48 and 52 per thousand, with it 83, 68 and 69. I-F and N6 (ded80d6d4) -
+      offline_retention_status_past_its_view_bound_refuses_as_a_limit lowers the view bound over a
+      killed store in 4 KiB steps; RED as Unavailable at every bound from 4 to 100 KiB, GREEN as
+      LimitExceeded with no file changed.
+      offline_retention_status_holds_a_stopped_or_killed_store_against_a_daemon was RED - a daemon
+      opened the killed store while status held its view - and is GREEN for both. N4 (63744c6f7) -
+      the combined crash check asserts exactly 64 Delivered and 64 Delivering, or 64 Delivering
+      alone; GREEN. N5 (b36b87098) - eleven refused outbox shapes are frozen in
+      journal-frame-v7-outbox-refusals.hex and the decoder refuses each; with its outbox shape check
+      removed the test fails.
     decisions_taken:
     - The segment memo reuses only identical row bytes, one memo per request or page; a
       cross-request cache was rejected because it changes refusal timing for reclaimed stubs.
@@ -44378,6 +44412,28 @@ work_packages:
       and its digests; check-allowed-paths passes from b0d13332e (the last allowed-paths widening).
     - Coordinator ruling, provisional - consumer acknowledgement throughput is out of WP-1012's
       scope; batched acknowledgement is drafted separately as a proposed ADR.
+    - Provisional (c9) - the page memo holds two pages' segments (128), not one; with 64 the next
+      page's scan evicts the delivered page's entries before its success reads them. Its 4 MiB
+      decoded-bytes charge is unchanged.
+    - Provisional (c9) - the pooled webhook connection's trust root identity is the CA file's
+      TransportFileIdentity (size, mtime, device, inode), the system bundle's when no CA is
+      configured; 60 s from the handshake is the maximum age.
+    - Provisional (c9) - the single resend covers only a reused pooled connection that failed before
+      any response byte, as the same delivery attempt; a fresh or partly answered connection's
+      failure stays retryable.
+    - Maintainer ruling 2026-12-03 (I-D), recorded in ADR-0418 Amendment 3 (proposed, aaa0c1e27) -
+      the sustained Check's sink is the in-memory keep-alive webhook test sink, unpaced.
+    - Provisional (c9) - the qualification-epoch clause moves to OBL-0418-4 with a
+      boundary_exempt_reason (Amendment 3), since no boundary path submits a prepared
+      acknowledgement under Standard.
+    - Provisional (c9) - the hold test's tolerance is 60 per thousand above the in-run baseline; the
+      explicit-schedule unit test carries the hold's correctness.
+    - Provisional (c9) - an outgrown status view is refused as LimitExceeded, the remedy (start and
+      stop the daemon once so it checkpoints, then retry) stated in RedbOfflineRetention::status's
+      documentation. Status over an unrepaired engine holds a shared whole-file range lock through
+      redb's FileBackend; the caller holds either lock until status returns.
+    - Provisional (c9) - refusal vectors are encoded past the encoder's shape check through a
+      unit-test-only JournalMutationBuffer switch; the decoder's check is unchanged.
     hazards: The barrier-drain error path returns CorruptData without fencing. copy_progress fails
       5 of 6 runs on main, and the native_source_row_commitment counter tests flake under
       parallelism. A checkpoint-publication yield while only the sealer's publication is pending
@@ -44397,10 +44453,12 @@ work_packages:
       batched or cumulative acknowledgement (coordinator follow-up, a proposed ADR). Under
       Amendment 2 a delivered event waits one page scan longer for its success, so a crash in
       that window re-delivers it under a higher attempt, deduplicated by event id.
-      an_ordered_writer_seldom_waits_behind_a_transition_only_sync failed once in the full debug
-      acceptance run (210 of 4,114 commands behind a transition-only sync against at most 45 per
-      thousand) and passed three of three runs alone; its ratio is sensitive to host contention,
-      and the bound is unchanged.
+      Under heavy host contention (load average 18 to 22) the transition hold raised the share of
+      commands behind a transition-only sync (42 to 83 per thousand) rather than lowering it,
+      because the writer's next command then follows its sync by more than 2 ms; on a quiet host it
+      cuts it from 84 to 26 to 29. The CLI's retention status still reports every refusal as
+      retention_status_failed - naming LimitExceeded and its remedy there needs crates/riffdb-cli,
+      outside allowed_paths (follow-up). N7 (second review) is left as is because it matches Recover. The refusal vector fixture is about 200 KB.
       read_outbox_status returns CorruptData,
       not AuthoritativeIntentMissing, for an event ordinal its command lacks. perf-surface's
       ordered variant fails StorageUnavailable near 900,000 writes on both this head and WP-1010's
