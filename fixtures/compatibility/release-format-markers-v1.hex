@@ -1,9 +1,9 @@
-# ADR-0399 decision 5 (ADR-0384 decision 13): the durable-format identity of
-# this release, carried by every store and backup it writes (CVT-013). First
-# the permanent v1 fence marker (`.riffdb-format-v1`: epoch 2, writer 4, zero
-# registry and compatibility digests), written first as a downgrade guard;
-# then the v2 marker (`.riffdb-format-v2`: epoch 2, layout 1, minimum reader 4,
-# writer 4). A release opens only a store whose pair equals these bytes.
+# ADR-0399 decision 5 (ADR-0384 decision 13), as ADR-0418 decision 10
+# advances it: the durable-format identity of this release, carried by every
+# store and backup it writes (CVT-013). First the permanent v1 fence marker
+# (`.riffdb-format-v1`: epoch 2, writer 5, zero registry and compatibility
+# digests), written first as a downgrade guard; then the v2 marker
+# (`.riffdb-format-v2`: epoch 2, layout 1, minimum reader 5, writer 5). A release opens only a store whose pair equals these bytes.
 # Frozen; hex bytes.
-524442464d5430310001000000020000000400000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000d359706e09bfb57576f9a983c392a378130eaa99f199b8045991205b33103c42
-524442464d54303200020000000200010000000400000004955416d58392a6511abc29253017307dd11216a61bade4ceb28af7ee51007b8f
+524442464d5430310001000000020000000500000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000a10815a0e6ef34cd90fd4ef9c2544426849d07fdee0e0d783c52d6df994feb58
+524442464d54303200020000000200010000000500000005e0360ccc99df97176b0d45b585774685dffb2c2c953ac2a9e3c9744e743a0218
