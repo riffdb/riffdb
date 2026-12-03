@@ -122,10 +122,21 @@ impl RedbOfflineRetention {
         }
     }
 
-    /// Reads retention status without mutating.
+    /// Reads retention status without changing logical state.
+    ///
+    /// Status reads the same authority a prune does: opening the ordinary
+    /// store recovers the checkpoint-plus-suffix journal into the engine
+    /// before any fencing input is read. Outbox and event-consumer
+    /// transitions are journal frames (`ADR-0418` decision 1), so the engine
+    /// alone can omit a delivered status or an acknowledged consumer
+    /// checkpoint that the journal already holds durably.
     pub fn status(&self) -> Result<RetentionStatusV1, StorageError> {
-        let database = Database::open(&self.database_path).map_err(database_error)?;
-        let transaction = database.begin_read().map_err(transaction_error)?;
+        let store = RedbStore::open(&self.database_path)?;
+        let preparation = store.prepare_offline_retention()?;
+        let transaction = preparation
+            .database()
+            .begin_read()
+            .map_err(transaction_error)?;
         let _history = crate::history_stub::HistoryResolver::register_beside(
             &self.database_path,
             &transaction,

@@ -2487,9 +2487,24 @@ fn offline_retention_mutations_require_the_journal_rebase_witness() {
     let retention = without_whitespace(&production_source(crate_root().join("src/retention.rs")));
     assert_eq!(
         retention.matches("prepare_offline_retention()?").count(),
-        4,
+        5,
         "hold add/remove, projection administration, and prune each require the internal witness"
     );
+    // Reviewed for ADR-0418 decision 1: status reads the same recovered
+    // checkpoint-plus-suffix authority as prune, because outbox and
+    // event-consumer transitions are journal frames the engine alone can
+    // omit. It never reads the raw engine file.
+    let status = retention
+        .split_once("pubfnstatus(")
+        .expect("offline status")
+        .1
+        .split_once("pubfnadd_hold(")
+        .expect("offline status end")
+        .0;
+    assert!(status.contains("letstore=RedbStore::open(&self.database_path)?;"));
+    assert!(status.contains("letpreparation=store.prepare_offline_retention()?;"));
+    assert!(!status.contains("Database::open"));
+    assert!(!status.contains("begin_durable_write("));
     let prune = retention
         .split_once("pubfnprune_to(")
         .expect("offline prune implementation")
