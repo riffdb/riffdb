@@ -58,10 +58,9 @@ use crate::maintenance_lifecycle::{
 use crate::maintenance_recovery_controller::{
     MaintenanceRecoveryBoundary, MaintenanceRecoveryController,
 };
-use crate::startup::{
-    CheckedRedbStartup, open_redb_startup_with_commit_profile,
-    open_redb_startup_with_extent_profile,
-};
+use crate::startup::{CheckedRedbStartup, open_redb_startup_with_extent_profile};
+#[cfg(test)]
+use crate::startup::open_redb_startup_with_commit_profile;
 
 /// Production dependencies needed only while a private staged database is open.
 pub(crate) struct MaintenanceDriverDependencies<'a> {

@@ -2654,6 +2654,21 @@ impl RedbStore {
         )
     }
 
+    /// Opens a database with explicit application commit and journal extent
+    /// profiles and the default changelog publication port.
+    pub fn open_with_commit_and_extent_profile(
+        path: impl AsRef<Path>,
+        application_commit_profile: RedbCommitProfile,
+        extent_profile: crate::journal::JournalExtentProfile,
+    ) -> Result<Self, StorageError> {
+        Self::open_with_extent_profile(
+            path,
+            application_commit_profile,
+            extent_profile,
+            default_changelog_port(),
+        )
+    }
+
     /// Opens a database with explicit application commit and journal extent profiles.
     pub fn open_with_extent_profile(
         path: impl AsRef<Path>,

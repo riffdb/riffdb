@@ -19,7 +19,7 @@ use riffdb_storage_redb::{
 
 use crate::identifiers::DatabaseIdCandidateSource;
 use crate::projection_worker::MigrationProjectionBuilder;
-use crate::startup::{CheckedRedbStartup, open_redb_startup_with_commit_profile};
+use crate::startup::{CheckedRedbStartup, open_redb_startup_with_extent_profile};
 
 /// Inputs already fixed by server startup before an offline migration is driven.
 pub(crate) struct MigrationDriverInputs<'a> {
@@ -193,11 +193,12 @@ pub(crate) fn drive_contract_migration(
         reservation.release().map_err(|_| MigrationDriverError)?;
     }
 
-    let checked_stage = open_redb_startup_with_commit_profile(
+    let checked_stage = open_redb_startup_with_extent_profile(
         &stage_path,
         inputs.startup.clone(),
         inputs.database_ids,
         inputs.commit_profile,
+        storage.journal_extent_profile(),
     );
     match checked_stage {
         Ok(checked_stage) => {
@@ -219,8 +220,12 @@ pub(crate) fn drive_contract_migration(
             }
         }
         Err(_) => {
-            let store = RedbStore::open_with_commit_profile(&stage_path, inputs.commit_profile)
-                .map_err(|_| MigrationDriverError)?;
+            let store = RedbStore::open_with_commit_and_extent_profile(
+                &stage_path,
+                inputs.commit_profile,
+                storage.journal_extent_profile(),
+            )
+            .map_err(|_| MigrationDriverError)?;
             let context = RedbContractMigrationContext::from_receipt(&receipt)
                 .map_err(|_| MigrationDriverError)?;
             let stage = RedbContractMigrationStage::resume(store, immutable_witness, context)
@@ -232,11 +237,12 @@ pub(crate) fn drive_contract_migration(
     // Cutover changes the stage's active catalog and durable migration graph.
     // A fresh complete startup pass is the publication permit required by
     // MIG-013; it also recognizes a cutover committed before a process crash.
-    let validated_stage = open_redb_startup_with_commit_profile(
+    let validated_stage = open_redb_startup_with_extent_profile(
         &stage_path,
         inputs.startup.clone(),
         inputs.database_ids,
         inputs.commit_profile,
+        storage.journal_extent_profile(),
     )
     .map_err(|_| MigrationDriverError)?;
     if validated_stage
@@ -510,11 +516,12 @@ fn open_database(
     storage: &RedbMaintenanceStorage,
     inputs: &MigrationDriverInputs<'_>,
 ) -> Result<CheckedRedbStartup, MigrationDriverError> {
-    open_redb_startup_with_commit_profile(
+    open_redb_startup_with_extent_profile(
         storage.configured_database_file(),
         inputs.startup.clone(),
         inputs.database_ids,
         inputs.commit_profile,
+        storage.journal_extent_profile(),
     )
     .map_err(|_| MigrationDriverError)
 }

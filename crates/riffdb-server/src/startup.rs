@@ -364,7 +364,10 @@ pub(crate) fn open_redb_startup(
     open_redb_startup_with_commit_profile(path, inputs, database_ids, RedbCommitProfile::Standard)
 }
 
-/// Opens and validates one database under the selected application profile.
+/// Opens and validates one database under the selected application profile
+/// and the Standard extent profile. Production opens name the configured
+/// extent profile through [`open_redb_startup_with_extent_profile`].
+#[cfg(test)]
 pub(crate) fn open_redb_startup_with_commit_profile(
     path: &Path,
     inputs: StartupValidationInputs,

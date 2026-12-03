@@ -362,11 +362,12 @@ fn complete_post_publication_validation(
     let evidence = storage
         .archive_restore_validation_evidence(receipt.operation_id())
         .map_err(DriverFault::ArtifactStorage)?;
-    let startup = open_redb_startup_with_commit_profile(
+    let startup = open_redb_startup_with_extent_profile(
         storage.ordinary_ref().configured_database_file(),
         dependencies.startup_inputs.clone(),
         &dependencies.database_ids,
         dependencies.application_commit_profile,
+        storage.ordinary_ref().journal_extent_profile(),
     )
     .map_err(|_| DriverFault::Validation)?;
     let metadata = startup.retained_metadata();
