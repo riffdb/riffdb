@@ -296,8 +296,16 @@ pub async fn measure_variant_with(
 ) -> Result<VariantMeasurement, SessionError> {
     let concurrency = concurrency.max(1);
     let opened = Instant::now();
-    let daemon = Daemon::start_configured(binary, run_dir, outbox.then_some(OUTBOX_CONFIGURATION))
-        .map_err(|error| SessionError::Rpc(format!("daemon start: {error}")))?;
+    // `PERF_SURFACE_OUTBOX_DIRECTORY` places the durable local archive on
+    // another device, so a diagnostic run can separate the sink's own syncs
+    // from the database device's.
+    let configuration = std::env::var("PERF_SURFACE_OUTBOX_DIRECTORY").map_or_else(
+        |_| OUTBOX_CONFIGURATION.to_owned(),
+        |directory| format!("{OUTBOX_CONFIGURATION}directory = {directory:?}\n"),
+    );
+    let daemon =
+        Daemon::start_configured(binary, run_dir, outbox.then_some(configuration.as_str()))
+            .map_err(|error| SessionError::Rpc(format!("daemon start: {error}")))?;
     let endpoint = daemon.endpoint();
     // The shutdown census lines on stderr are written after `shutdown`
     // consumes the handle, so keep the collector.
