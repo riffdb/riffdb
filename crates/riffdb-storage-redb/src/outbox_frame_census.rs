@@ -6,7 +6,7 @@ use std::time::Instant;
 
 /// The number of outbox transition frame census fields.
 #[doc(hidden)]
-pub const OUTBOX_FRAME_CENSUS_FIELDS_V1: usize = 11;
+pub const OUTBOX_FRAME_CENSUS_FIELDS_V1: usize = 12;
 
 /// Closed field labels, in snapshot order: claim frames and the transitions
 /// they carry, success frames and theirs, every other outbox frame (renew,
@@ -15,7 +15,8 @@ pub const OUTBOX_FRAME_CENSUS_FIELDS_V1: usize = 11;
 /// and composite successor), the lane submission and publication
 /// registration that end the lease, and the off-lease wait for durability
 /// and publication, and of the staging time, the part spent observing each
-/// event, intent and status through the sequenced view.
+/// event, intent and status through the sequenced view, and the full command
+/// segment decodes those observations made under the lease.
 #[doc(hidden)]
 pub const OUTBOX_FRAME_CENSUS_LABELS_V1: [&str; OUTBOX_FRAME_CENSUS_FIELDS_V1] = [
     "claim_frames",
@@ -29,6 +30,7 @@ pub const OUTBOX_FRAME_CENSUS_LABELS_V1: [&str; OUTBOX_FRAME_CENSUS_FIELDS_V1] =
     "submit_us",
     "wait_us",
     "observe_us",
+    "observe_decodes",
 ];
 
 pub(crate) static FRAMES: Census = Census::new();
@@ -79,6 +81,11 @@ impl Census {
         self.add(base + 1, u64::try_from(transitions).unwrap_or(u64::MAX));
     }
 
+    /// Counts `decodes` full command segment decodes made under the lease.
+    pub(crate) fn observe_decodes(&self, decodes: usize) {
+        self.add(11, u64::try_from(decodes).unwrap_or(u64::MAX));
+    }
+
     /// Adds the time from `from` to `to` to `phase`.
     pub(crate) fn span(&self, phase: Phase, from: Instant, to: Instant) {
         self.add(
@@ -103,7 +110,7 @@ mod tests {
         census.span(Phase::Stage, now, now);
         let values = census.snapshot();
         assert_eq!(&values[..6], &[1, 3, 1, 16, 1, 1]);
-        assert_eq!(&values[7..], &[0, 0, 0, 0]);
+        assert_eq!(&values[7..], &[0, 0, 0, 0, 0]);
         assert_eq!(
             OUTBOX_FRAME_CENSUS_LABELS_V1.len(),
             OUTBOX_FRAME_CENSUS_FIELDS_V1

@@ -438,7 +438,6 @@ type RememberedSegment = (Box<[u8]>, std::sync::Arc<StoredCommandSegmentV1>);
 #[derive(Default)]
 pub(crate) struct SegmentMemo {
     last: std::sync::Mutex<Option<RememberedSegment>>,
-    #[cfg(test)]
     decodes: std::sync::atomic::AtomicUsize,
 }
 
@@ -463,7 +462,6 @@ impl SegmentMemo {
         {
             return Ok(std::sync::Arc::clone(segment));
         }
-        #[cfg(test)]
         self.decodes
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let segment = std::sync::Arc::new(
@@ -476,7 +474,6 @@ impl SegmentMemo {
     }
 
     /// Segment decodes this memo has performed.
-    #[cfg(test)]
     pub(crate) fn decodes(&self) -> usize {
         self.decodes.load(std::sync::atomic::Ordering::Relaxed)
     }

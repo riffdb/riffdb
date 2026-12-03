@@ -541,6 +541,19 @@ async fn sustained_delivery_beside_ordered_writes_never_drains() -> TestResult<(
     if census.get("in_place_on_demand")? != 0 {
         defects.push("a transition requested an on-demand checkpoint".to_owned());
     }
+    // Writer-lease cost per delivered event: the reciprocal check decodes an
+    // event's command segment under the lease; a claim and its success
+    // observing the same unchanged row bytes decode it once between them.
+    let frames = frame_census(&all)?;
+    eprintln!("journaled-transitions: {frames:?}");
+    let delivered_events = frames.get("success_transitions").copied().unwrap_or(0);
+    let decodes = frames.get("observe_decodes").copied().unwrap_or(u64::MAX);
+    if delivered_events == 0 || decodes > delivered_events {
+        defects.push(format!(
+            "{decodes} full segment decodes under the writer lease for {delivered_events} \
+             delivered events; at most one per event"
+        ));
+    }
     // ADR-0418's Checks: "no extent rotates before fullness". A fullness
     // rotation that finds its spare unready and completes one on its own path
     // (`rotation_waits`) still rotates only at fullness, so it is reported,
@@ -567,6 +580,30 @@ async fn sustained_delivery_beside_ordered_writes_never_drains() -> TestResult<(
     }
     delivered_exactly_once(&database, incarnation, &allocated)?;
     Ok(())
+}
+
+/// The last outbox transition frame census line, as `label -> value`.
+fn frame_census(lines: &[String]) -> TestResult<std::collections::BTreeMap<String, u64>> {
+    let line = lines
+        .iter()
+        .rev()
+        .find_map(|line| {
+            line.find("riffdb-outbox-transition-frames-v1")
+                .map(|start| &line[start..])
+        })
+        .ok_or_else(|| failure("the daemon emitted no outbox transition frame census"))?;
+    let mut values = std::collections::BTreeMap::new();
+    for field in line.split('\t').skip(1) {
+        let (label, value) = field
+            .split_once('=')
+            .ok_or_else(|| failure(format!("malformed census field {field}")))?;
+        let value = value
+            .trim_end_matches(['"', '}'])
+            .parse::<u64>()
+            .map_err(|_| failure(format!("malformed census field {field}")))?;
+        values.insert(label.to_owned(), value);
+    }
+    Ok(values)
 }
 
 /// The sampler's own credentials, so the sampling task owns no `Database`.

@@ -132,6 +132,7 @@ impl<'a> OutboxWrite<'a> {
                 std::time::Instant::now(),
             );
             let staged = self.staged;
+            census.observe_decodes(self.segments.decodes());
             self.access
                 .submit_journaled_transition(JournaledTransition::Outbox {
                     count: staged,
