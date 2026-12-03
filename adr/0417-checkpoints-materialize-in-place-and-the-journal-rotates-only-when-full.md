@@ -15,10 +15,6 @@ supersedes: []
 requirements: [REC-001, REC-002, STO-032, EFF-002]
 packages: [WP-1010]
 obligations:
-  - id: OBL-0417-1
-    package: WP-1010
-    summary: A real daemon delivers to the local archive beside ordered writes paced at 2,000 per second for at least 200 drain turns that find an oversized suffix, each checkpointed in place on demand; every event is delivered exactly once, and no extent rotates or is sealed before fullness - no reanchor rotation, spare wait or fill refusal, and every sealed extent full when it rotated, the fullness rotations the ordered writes cause counted; a spare is prepared, by design, only from a quarter of fullness, never below it; the rate reached is asserted at least 100 per second and logged, the C3D perf gate proving 2,000; the consumer variant is the storage-level sustained_consumer_delivery_never_rotates_the_journal
-    proof: sustained_outbox_delivery_never_rotates_the_journal
   - id: OBL-0417-2
     package: WP-1010
     summary: A kill before the redb commit, between it and the header sync, during the header write, on a torn header and after it, for a scheduled and an on-demand in-place checkpoint, recovers every acknowledged command on each of two reopens with unchanged receipts, creates no commit, event or outcome, delivers pending outbox events, and does not rotate
@@ -257,6 +253,38 @@ asserts the typed refusal, the unrenamed sealing name and unchanged bytes.
 (`tests/storage_recovery/in_place_checkpoint_crash.rs`) fills an extent
 through a real daemon with many small commands and then a large one, rotates
 it, and reads, backs up, restores and retires the sealed extent.
+
+### Amendment 2: OBL-0417-1 is withdrawn with the drain it proved (proposed)
+
+ADR-0418 decision 9 (accepted 2026-12-02) deletes
+`sustained_outbox_delivery_never_rotates_the_journal` and its storage-level
+consumer variant `sustained_consumer_delivery_never_rotates_the_journal`,
+because WP-1012 journals outbox and event-consumer transitions under Standard
+and removes the drain and the on-demand trigger they exercised. ADR-0418's
+acceptance marked decision 2, decision 9 and the Checks of this record, but
+its front matter still owed OBL-0417-1 with that proof, so
+`./scripts/check-adr-obligations` fails once WP-1012 deletes the test.
+
+1. **Withdrawn.** OBL-0417-1 is withdrawn and its identifier is never
+   reused. Its subject, an outbox or consumer admission that finds an
+   oversized suffix and checkpoints it in place on demand, no longer exists:
+   under Standard those transitions are journal frames and drain nothing
+   (ADR-0418 decisions 1 and 9), and under Hardened there is no journal.
+2. **The remaining on-demand triggers keep their proofs.** Retention source
+   reclamation and follower checkpoint requests, the only on-demand triggers
+   left (decision 2 as amended), are covered by OBL-0417-3
+   (`journal_rotates_only_when_the_extent_is_full`), whose on-demand cuts now
+   come from the retention lane it already runs, and by OBL-0417-2
+   (`in_place_checkpoint_crash_recovers_every_acknowledged_command`), whose
+   on-demand case is now started by the retention lane instead of an outbox
+   admission. Their summaries and proofs are unchanged.
+3. **What replaces it.** ADR-0418's
+   `sustained_delivery_beside_ordered_writes_never_drains` proves outbox
+   delivery and consumer acknowledgement beside ordered writes with no drain,
+   checkpoint wait, direct commit, on-demand checkpoint or rotation before
+   fullness. It is declared as ADR-0418's obligation at WP-1012 closure.
+4. **Nothing else changes.** Every other decision, obligation, review trigger
+   and amendment of this record stands as written.
 
 ## Options considered
 
