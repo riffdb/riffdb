@@ -116,7 +116,7 @@ impl RedbMaintenanceStorage {
         for mutation in anchor.receipt.mutations() {
             apply_mutation(&transaction, mutation)?;
         }
-        retire_source_state(&transaction, &tables)?;
+        retire_source_state(&transaction, &tables, ValidatedPrefix::Retire)?;
         {
             let mut meta = transaction.open_table(META).map_err(table_error)?;
             for (meta_key, value) in [
@@ -255,7 +255,11 @@ impl RedbMaintenanceStorage {
         for mutation in receipt.mutations() {
             apply_mutation(&transaction, mutation)?;
         }
-        retire_source_state(&transaction, &tables)?;
+        // The state at T is the designee's at T: its replicated validated
+        // prefix stays, so the designee's next validated-prefix receipt finds
+        // the prior it names (ADR-0410 Amendment 9 decision 3, Amendment 10
+        // decision 3).
+        retire_source_state(&transaction, &tables, ValidatedPrefix::Keep)?;
         {
             let mut meta = transaction.open_table(META).map_err(table_error)?;
             for (meta_key, value) in [
@@ -437,6 +441,9 @@ impl RedbMaintenanceStorage {
         if crate::follower_lifecycle::is_attached(&read)? {
             return Ok(None);
         }
+        // A killed primary's tail can be a stub over its sealed extents.
+        let _resolver =
+            crate::history_stub::HistoryResolver::register_beside(&self.database_file, &read);
         crate::changelog_v3_roots::read_checkpoint_roots(&read)
     }
 
@@ -1086,12 +1093,26 @@ fn plan_demotion(
     })
 }
 
+/// Whether a demotion retires the store's validated prefix, which is
+/// replicated authoritative state.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ValidatedPrefix {
+    /// A switchover demotion: its rewind cannot restore the prefix at the
+    /// handoff (ADR-0353).
+    Retire,
+    /// A `Fork` conversion at T: the state at T is kept whole (ADR-0410
+    /// Amendment 11).
+    Keep,
+}
+
 /// Drops the source-only population a demoted store no longer holds: the
-/// `HISTORY` and `SOURCE_HOLDS` tables, validated-prefix rows, and the
-/// source-only, admission-root and lifecycle metadata.
+/// `HISTORY` and `SOURCE_HOLDS` tables, the source-only, admission-root and
+/// lifecycle metadata, and, unless `validated_prefix` keeps them, the
+/// validated-prefix rows.
 fn retire_source_state(
     transaction: &WriteTransaction,
     tables: &BTreeSet<&'static str>,
+    validated_prefix: ValidatedPrefix,
 ) -> Result<(), StorageError> {
     if tables.contains(redb::TableHandle::name(&HISTORY)) {
         let _ = transaction.delete_table(HISTORY).map_err(table_error)?;
@@ -1103,7 +1124,9 @@ fn retire_source_state(
             .map_err(table_error)?;
     }
     drop(transaction.open_table(SOURCE_HOLDS).map_err(table_error)?);
-    if tables.contains(redb::TableHandle::name(&VALIDATED_PREFIX_ENTITY_HEADS)) {
+    if validated_prefix == ValidatedPrefix::Retire
+        && tables.contains(redb::TableHandle::name(&VALIDATED_PREFIX_ENTITY_HEADS))
+    {
         let _ = transaction
             .delete_table(VALIDATED_PREFIX_ENTITY_HEADS)
             .map_err(table_error)?;
@@ -1126,8 +1149,10 @@ fn retire_source_state(
         .map_err(precommit_storage_error)?;
     meta.remove(META_CLEAN_CLOSE_LIFECYCLE)
         .map_err(precommit_storage_error)?;
-    meta.remove(META_VALIDATED_PREFIX_CHECKPOINT)
-        .map_err(precommit_storage_error)?;
+    if validated_prefix == ValidatedPrefix::Retire {
+        meta.remove(META_VALIDATED_PREFIX_CHECKPOINT)
+            .map_err(precommit_storage_error)?;
+    }
     Ok(())
 }
 

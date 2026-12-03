@@ -1114,3 +1114,95 @@ fn a_deposed_primary_store_converts_over_a_source_only_suffix() {
     }
     assert_eq!(golden, std::fs::read_to_string(&path).unwrap());
 }
+
+/// ADR-0410 Amendment 11: the `Fork` conversion keeps the store's replicated
+/// authoritative validated prefix, which the designee holds identically at
+/// T, so the designee's next validated-prefix receipt finds the prior it
+/// names; it drops only source-only state. RED before Amendment 11: the
+/// conversion removed the checkpoint meta row and the entity-head rows, and a
+/// converted node failed the designee's next validated-prefix receipt as
+/// corrupt history.
+// req: CPC-011, CPC-019
+#[test]
+fn a_deposed_primary_conversion_keeps_its_replicated_validated_prefix() {
+    use redb::ReadableTable as _;
+    let scope = crate::test_path::ScopedDirectory::new("deposed-primary-keeps-validated-prefix");
+    let (database_path, mut owner, record, history) = fixture_with(
+        &scope,
+        pending_designated,
+        ServiceIngressKindV1::ControlPlane,
+    );
+    owner.apply_promotion_cutover(&record).unwrap();
+    drop(owner);
+    let anchor = {
+        let database = redb::Database::open(&database_path).unwrap();
+        let read = database.begin_read().unwrap();
+        let rows = read
+            .open_table(crate::changelog_v3_activation::HISTORY)
+            .unwrap();
+        let row = rows.get(1u64.to_be_bytes().as_slice()).unwrap().unwrap();
+        crate::history_stub::resolve_history_value(row.value())
+            .unwrap()
+            .into_owned()
+    };
+    let source = scope.join("source.redb");
+    let (checkpoint, head) = (b"replicated checkpoint".to_vec(), b"replicated head".to_vec());
+    {
+        let database = redb::Database::open(&source).unwrap();
+        let write = database.begin_write().unwrap();
+        write
+            .open_table(crate::layout::META)
+            .unwrap()
+            .insert(crate::layout::META_VALIDATED_PREFIX_CHECKPOINT, checkpoint.as_slice())
+            .unwrap();
+        write
+            .open_table(crate::layout::VALIDATED_PREFIX_ENTITY_HEADS)
+            .unwrap()
+            .insert(b"entity".as_slice(), head.as_slice())
+            .unwrap();
+        write.commit().unwrap();
+    }
+    let mut demoter =
+        RedbMaintenanceStorage::acquire_for_startup_recovery(&source, scope.join("source-backups"))
+            .unwrap();
+    let range_end = demoter
+        .read_primary_suffix(history.tail().sequence())
+        .unwrap()
+        .expect("a primary store past T")
+        .tail;
+    demoter
+        .demote_primary_across_fork_anchor(&anchor, Some(range_end))
+        .unwrap();
+    drop(demoter);
+    let database = redb::Database::open(&source).unwrap();
+    let read = database.begin_read().unwrap();
+    assert!(crate::follower_lifecycle::is_attached(&read).unwrap());
+    assert_eq!(
+        read.open_table(crate::layout::META)
+            .unwrap()
+            .get(crate::layout::META_VALIDATED_PREFIX_CHECKPOINT)
+            .unwrap()
+            .map(|row| row.value().to_vec()),
+        Some(checkpoint),
+        "the replicated checkpoint row is kept"
+    );
+    assert_eq!(
+        read.open_table(crate::layout::VALIDATED_PREFIX_ENTITY_HEADS)
+            .unwrap()
+            .get(b"entity".as_slice())
+            .unwrap()
+            .map(|row| row.value().to_vec()),
+        Some(head),
+        "the replicated entity heads are kept"
+    );
+    for (name, table) in [
+        ("history", crate::changelog_v3_activation::HISTORY),
+        ("source_holds", crate::changelog_v3_activation::SOURCE_HOLDS),
+    ] {
+        assert_eq!(
+            read.open_table(table).unwrap().iter().unwrap().count(),
+            0,
+            "the source-only {name} rows are dropped"
+        );
+    }
+}
