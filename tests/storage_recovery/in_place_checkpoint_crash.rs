@@ -195,7 +195,7 @@ async fn crash_at(point: &str, trigger: &str) -> TestResult<()> {
         let mut committed_now = Vec::new();
         if reopen == 1 {
             let metadata = database.authenticated()?;
-            let mut client = connect(address).await?;
+            let mut client = database.connect(address).await?;
             for (workload, index) in std::mem::take(&mut unresolved) {
                 let (status, commit_sequence) = rpc(
                     "in-flight command resolution",
