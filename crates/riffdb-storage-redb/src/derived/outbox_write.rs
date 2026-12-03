@@ -12,16 +12,23 @@ pub(super) struct OutboxWrite<'a> {
     /// The composite view a journaled write sequences against; `None` for
     /// the Hardened direct transaction.
     sequenced: Option<RedbReadAccess>,
-    /// The last command segment this write decoded: a claim or success group
-    /// observes up to sixteen events, usually of one segment.
-    segments: SegmentMemo,
+    /// The command segments this write decoded: its own memo, or the
+    /// dispatch page's, which its claim and success writes share.
+    segments: Segments<'a>,
+    /// The memo's decodes when this write began, for the frame census.
+    decodes_before: usize,
     staged: usize,
     /// When the writer lease was taken, for the outbox frame census.
     held: std::time::Instant,
 }
 
 impl<'a> OutboxWrite<'a> {
-    pub(super) fn begin(ports: &'a RedbOperationalPorts) -> Result<Self, StorageError> {
+    /// Begins a write that decodes command segments through `page`, the
+    /// open dispatch page's memo, or through its own memo when none is open.
+    pub(super) fn begin(
+        ports: &'a RedbOperationalPorts,
+        page: Option<&'a SegmentMemo>,
+    ) -> Result<Self, StorageError> {
         ports.refuse_transition_on_follower()?;
         let (access, sequenced) = if ports.standard_writer_journal_enabled() {
             // Under Standard there is no direct fallback: a fenced or not yet
@@ -36,11 +43,13 @@ impl<'a> OutboxWrite<'a> {
             (access, None)
         };
         access.ensure_outbox_indexes_available()?;
+        let segments = page.map_or_else(|| Segments::Own(SegmentMemo::default()), Segments::Page);
         Ok(Self {
             ports,
             access,
             sequenced,
-            segments: SegmentMemo::default(),
+            decodes_before: segments.memo().decodes(),
+            segments,
             staged: 0,
             held: std::time::Instant::now(),
         })
@@ -54,7 +63,7 @@ impl<'a> OutboxWrite<'a> {
     ) -> Result<Option<ReciprocalOutboxItem>, StorageError> {
         if let Some(view) = &self.sequenced {
             let began = std::time::Instant::now();
-            let observed = reciprocal_outbox_item_access(view, event_id, &self.segments);
+            let observed = reciprocal_outbox_item_access(view, event_id, self.segments.memo());
             crate::outbox_frame_census::FRAMES.span(
                 crate::outbox_frame_census::Phase::Observe,
                 began,
@@ -132,7 +141,12 @@ impl<'a> OutboxWrite<'a> {
                 std::time::Instant::now(),
             );
             let staged = self.staged;
-            census.observe_decodes(self.segments.decodes());
+            census.observe_decodes(
+                self.segments
+                    .memo()
+                    .decodes()
+                    .saturating_sub(self.decodes_before),
+            );
             self.access
                 .submit_journaled_transition(JournaledTransition::Outbox {
                     count: staged,
@@ -168,5 +182,22 @@ fn require_prior(
             OutboxStatusObservationV1::AbsentInitialPending | OutboxStatusObservationV1::Present(_),
             None | Some(_),
         ) => Err(corrupt()),
+    }
+}
+
+/// The segment memo one outbox write decodes through.
+enum Segments<'a> {
+    /// The write's own memo, dropped with it.
+    Own(SegmentMemo),
+    /// The open dispatch page's memo (`RedbOutboxPorts::begin_outbox_page`).
+    Page(&'a SegmentMemo),
+}
+
+impl Segments<'_> {
+    fn memo(&self) -> &SegmentMemo {
+        match self {
+            Self::Own(memo) => memo,
+            Self::Page(memo) => memo,
+        }
     }
 }

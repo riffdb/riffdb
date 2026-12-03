@@ -1030,6 +1030,17 @@ pub enum OutboxStatusReadResultV1 {
 
 /// Specialized synchronous derived delivery-state repository.
 pub trait OutboxRepository {
+    /// Opens one dispatch page's scope: until [`Self::end_outbox_page`], the
+    /// page's scan and its claim, renew, success, retry and dead-letter writes
+    /// may reuse work that depends only on bytes each re-reads, such as a
+    /// decoded command segment. Every result and refusal is the one it
+    /// yields without the scope. The default keeps no scope.
+    fn begin_outbox_page(&mut self) {}
+
+    /// Closes the scope [`Self::begin_outbox_page`] opened, dropping
+    /// whatever it held. Closing without an open scope does nothing.
+    fn end_outbox_page(&mut self) {}
+
     /// Declares real atomic successful-completion support. A repository that
     /// retains individual commits must keep this false.
     fn supports_outbox_succeed_groups(&self) -> bool {

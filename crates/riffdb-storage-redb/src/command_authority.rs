@@ -433,43 +433,86 @@ type RememberedSegment = (Box<[u8]>, std::sync::Arc<StoredCommandSegmentV1>);
 ///
 /// The validation walks resolve several commands of one segment, and each
 /// command several times, in a row; without this each lookup decoded the
-/// whole segment (resolving its stub from the journal) again. It holds one
-/// segment, so its memory is bounded by the largest segment.
-#[derive(Default)]
+/// whole segment (resolving its stub from the journal) again. The default
+/// memo holds one segment, so its memory is bounded by the largest segment.
+///
+/// [`SegmentMemo::page`] holds up to [`PAGE_SEGMENTS`] segments within
+/// [`PAGE_SEGMENT_BYTES`] of row bytes, for one outbox dispatch page whose
+/// claim and success writes each re-read the same rows under their own
+/// writer lease (`ADR-0418` decision 3). Lookups still match on the exact
+/// bytes re-read, so a row that changed between them (a stub reclaimed or
+/// rewritten) is decoded afresh or refused, never served from the memo.
+/// A refused decode, or a new row that does not fit, drops every entry.
 pub(crate) struct SegmentMemo {
-    last: std::sync::Mutex<Option<RememberedSegment>>,
+    entries: std::sync::Mutex<Vec<RememberedSegment>>,
     decodes: std::sync::atomic::AtomicUsize,
+    limit: usize,
+    byte_limit: usize,
+}
+
+/// The most segments one dispatch page's memo holds: a claim or success
+/// group observes at most sixteen events (`MAX_OUTBOX_CLAIM_GROUP_ENTRIES`).
+pub(crate) const PAGE_SEGMENTS: usize = 16;
+/// The most `COMMITS` row bytes one dispatch page's memo holds.
+pub(crate) const PAGE_SEGMENT_BYTES: usize = 4 * 1024 * 1024;
+
+impl Default for SegmentMemo {
+    fn default() -> Self {
+        Self {
+            entries: std::sync::Mutex::new(Vec::with_capacity(1)),
+            decodes: std::sync::atomic::AtomicUsize::new(0),
+            limit: 1,
+            byte_limit: usize::MAX,
+        }
+    }
 }
 
 impl SegmentMemo {
+    /// A memo for one outbox dispatch page: at most [`PAGE_SEGMENTS`]
+    /// segments within [`PAGE_SEGMENT_BYTES`] of row bytes.
+    pub(crate) fn page() -> Self {
+        Self {
+            entries: std::sync::Mutex::new(Vec::with_capacity(PAGE_SEGMENTS)),
+            decodes: std::sync::atomic::AtomicUsize::new(0),
+            limit: PAGE_SEGMENTS,
+            byte_limit: PAGE_SEGMENT_BYTES,
+        }
+    }
+
     /// The segment in `row`, decoded by
-    /// [`crate::history_stub::decode_segment_value`] unless it was the last
-    /// one decoded.
+    /// [`crate::history_stub::decode_segment_value`] unless a remembered
+    /// segment was decoded from the same bytes.
     pub(crate) fn decode(
         &self,
         row: &[u8],
     ) -> Result<std::sync::Arc<StoredCommandSegmentV1>, riffdb_storage_api::DurableCodecError> {
-        // One session owns one entry even when its bounded offline inspectors
+        // One session owns one memo even when its bounded offline inspectors
         // run concurrently. Keep admission, decode and publication under the
         // same lock so workers cannot retain competing replacement entries.
-        let mut last = self.last.lock().map_err(|_| {
+        let mut entries = self.entries.lock().map_err(|_| {
             riffdb_storage_api::DurableCodecError::new(
                 riffdb_storage_api::DurableCodecErrorKind::InvariantViolation,
             )
         })?;
-        if let Some((bytes, segment)) = last.as_ref()
-            && **bytes == *row
-        {
+        if let Some((_, segment)) = entries.iter().find(|(bytes, _)| **bytes == *row) {
             return Ok(std::sync::Arc::clone(segment));
         }
         self.decodes
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let segment = std::sync::Arc::new(
-            crate::history_stub::decode_segment_value(row)?
-                .into_parts()
-                .0,
-        );
-        *last = Some((row.into(), std::sync::Arc::clone(&segment)));
+        let segment = match crate::history_stub::decode_segment_value(row) {
+            Ok(segment) => std::sync::Arc::new(segment.into_parts().0),
+            Err(error) => {
+                entries.clear();
+                return Err(error);
+            }
+        };
+        let held = entries.iter().map(|(bytes, _)| bytes.len()).sum::<usize>();
+        if entries.len() >= self.limit || held.saturating_add(row.len()) > self.byte_limit {
+            entries.clear();
+        }
+        if row.len() <= self.byte_limit {
+            entries.push((row.into(), std::sync::Arc::clone(&segment)));
+        }
         Ok(segment)
     }
 

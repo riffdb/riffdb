@@ -8,13 +8,15 @@ use std::sync::Arc;
 
 use riffdb_storage_api::{
     OutboxClaimV1, OutboxDeadLetterV1, OutboxPageLimit, OutboxRenewV1, OutboxRepository,
-    OutboxRetryV1, OutboxStatusReadResultV1, OutboxSucceedV1, OutboxTransitionResultV1,
-    PendingOutboxScanV1, StorageError, UndeliveredOutboxStatusScanRequestV1,
-    UndeliveredOutboxStatusScanV1,
+    OutboxRetryV1, OutboxStatusObservationV1, OutboxStatusReadResultV1, OutboxSucceedV1,
+    OutboxTransitionResultV1, PendingOutboxScanV1, StorageError,
+    UndeliveredOutboxStatusScanRequestV1, UndeliveredOutboxStatusScanV1,
 };
 use riffdb_types::EventId;
 
 use crate::RedbOperationalPorts;
+use crate::command_authority::SegmentMemo;
+use crate::journal::transition_kill::TransitionLabel;
 
 /// Move-only native outbox capability obtained from the activated storage bundle.
 ///
@@ -27,6 +29,11 @@ use crate::RedbOperationalPorts;
 /// ```
 pub struct RedbOutboxPorts {
     ports: RedbOperationalPorts,
+    /// The open dispatch page's decoded command segments (`ADR-0418`
+    /// decision 3): at most sixteen segments within a byte cap, matched on
+    /// the exact row bytes each scan and write re-reads, and dropped when the
+    /// page ends.
+    page: Option<SegmentMemo>,
 }
 
 impl RedbOperationalPorts {
@@ -38,11 +45,20 @@ impl RedbOperationalPorts {
             ports: RedbOperationalPorts {
                 shared: Arc::clone(&self.shared),
             },
+            page: None,
         }
     }
 }
 
 impl OutboxRepository for RedbOutboxPorts {
+    fn begin_outbox_page(&mut self) {
+        self.page = Some(SegmentMemo::page());
+    }
+
+    fn end_outbox_page(&mut self) {
+        self.page = None;
+    }
+
     fn supports_outbox_claim_groups(&self) -> bool {
         OutboxRepository::supports_outbox_claim_groups(&self.ports)
     }
@@ -51,7 +67,7 @@ impl OutboxRepository for RedbOutboxPorts {
         &mut self,
         group: &riffdb_storage_api::OutboxClaimGroupV1,
     ) -> Result<riffdb_storage_api::OutboxClaimGroupResultV1, StorageError> {
-        OutboxRepository::claim_outbox_group(&mut self.ports, group)
+        self.ports.claim_outbox_group_in(group, self.page.as_ref())
     }
 
     fn supports_outbox_succeed_groups(&self) -> bool {
@@ -62,7 +78,8 @@ impl OutboxRepository for RedbOutboxPorts {
         &mut self,
         group: &riffdb_storage_api::OutboxSucceedGroupV1,
     ) -> Result<riffdb_storage_api::OutboxSucceedGroupResultV1, StorageError> {
-        OutboxRepository::succeed_outbox_group(&mut self.ports, group)
+        self.ports
+            .succeed_outbox_group_in(group, self.page.as_ref())
     }
 
     fn has_undelivered_outbox(&self) -> Result<bool, StorageError> {
@@ -81,7 +98,10 @@ impl OutboxRepository for RedbOutboxPorts {
         after: Option<EventId>,
         limit: OutboxPageLimit,
     ) -> Result<PendingOutboxScanV1, StorageError> {
-        OutboxRepository::scan_pending_outbox(&self.ports, after, limit)
+        match &self.page {
+            Some(page) => self.ports.scan_pending_outbox_in(after, limit, page),
+            None => OutboxRepository::scan_pending_outbox(&self.ports, after, limit),
+        }
     }
 
     fn scan_undelivered_outbox_statuses(
@@ -95,34 +115,64 @@ impl OutboxRepository for RedbOutboxPorts {
         &mut self,
         transition: &OutboxClaimV1,
     ) -> Result<OutboxTransitionResultV1, StorageError> {
-        OutboxRepository::claim_outbox(&mut self.ports, transition)
+        self.ports.transition_outbox(
+            transition.event_id(),
+            transition.expected(),
+            transition.updated(),
+            TransitionLabel::Claim,
+            self.page.as_ref(),
+        )
     }
 
     fn renew_outbox(
         &mut self,
         transition: &OutboxRenewV1,
     ) -> Result<OutboxTransitionResultV1, StorageError> {
-        OutboxRepository::renew_outbox(&mut self.ports, transition)
+        self.ports.transition_outbox(
+            transition.event_id(),
+            &OutboxStatusObservationV1::Present(transition.expected().clone()),
+            transition.updated(),
+            TransitionLabel::Renew,
+            self.page.as_ref(),
+        )
     }
 
     fn succeed_outbox(
         &mut self,
         transition: &OutboxSucceedV1,
     ) -> Result<OutboxTransitionResultV1, StorageError> {
-        OutboxRepository::succeed_outbox(&mut self.ports, transition)
+        self.ports.transition_outbox(
+            transition.event_id(),
+            &OutboxStatusObservationV1::Present(transition.expected().clone()),
+            transition.updated(),
+            TransitionLabel::Success,
+            self.page.as_ref(),
+        )
     }
 
     fn retry_outbox(
         &mut self,
         transition: &OutboxRetryV1,
     ) -> Result<OutboxTransitionResultV1, StorageError> {
-        OutboxRepository::retry_outbox(&mut self.ports, transition)
+        self.ports.transition_outbox(
+            transition.event_id(),
+            &OutboxStatusObservationV1::Present(transition.expected().clone()),
+            transition.updated(),
+            TransitionLabel::Retry,
+            self.page.as_ref(),
+        )
     }
 
     fn dead_letter_outbox(
         &mut self,
         transition: &OutboxDeadLetterV1,
     ) -> Result<OutboxTransitionResultV1, StorageError> {
-        OutboxRepository::dead_letter_outbox(&mut self.ports, transition)
+        self.ports.transition_outbox(
+            transition.event_id(),
+            transition.expected(),
+            transition.updated(),
+            TransitionLabel::DeadLetter,
+            self.page.as_ref(),
+        )
     }
 }

@@ -72,7 +72,7 @@ impl OutboxRepository for RedbOperationalPorts {
         &mut self,
         group: &riffdb_storage_api::OutboxSucceedGroupV1,
     ) -> Result<riffdb_storage_api::OutboxSucceedGroupResultV1, StorageError> {
-        outbox_success_group::complete(self, group)
+        outbox_success_group::complete(self, None, group)
     }
 
     fn supports_outbox_claim_groups(&self) -> bool {
@@ -83,7 +83,7 @@ impl OutboxRepository for RedbOperationalPorts {
         &mut self,
         group: &riffdb_storage_api::OutboxClaimGroupV1,
     ) -> Result<riffdb_storage_api::OutboxClaimGroupResultV1, StorageError> {
-        outbox_claim_group::claim(self, group)
+        outbox_claim_group::claim(self, None, group)
     }
 
     fn has_undelivered_outbox(&self) -> Result<bool, StorageError> {
@@ -111,40 +111,7 @@ impl OutboxRepository for RedbOperationalPorts {
         after: Option<EventId>,
         limit: OutboxPageLimit,
     ) -> Result<PendingOutboxScanV1, StorageError> {
-        self.shared.ensure_transient_indexes_ready()?;
-        let _lease = self.acquire_indexed_read_lease()?;
-        let wanted = usize::from(limit.get().get());
-        let (event_ids, mut has_more) = self.pending_outbox_page(after, wanted)?;
-        let transaction = self.begin_composite_read()?;
-        let mut items = Vec::with_capacity(wanted);
-        let mut encoded_bytes = 0usize;
-        // A page's events come from few command segments; decode each once.
-        let segments = SegmentMemo::default();
-
-        for event_id in event_ids {
-            let item = reciprocal_outbox_item_access(&transaction, event_id, &segments)?
-                .ok_or_else(corrupt)?;
-            if !item.status.is_pending() {
-                return Err(corrupt());
-            }
-            let next_bytes = encoded_bytes
-                .checked_add(item.encoded_bytes)
-                .ok_or_else(corrupt)?;
-            if next_bytes > riffdb_storage_api::MAX_SCAN_PAGE_BYTES {
-                if items.is_empty() {
-                    return Err(storage_error(StorageErrorKind::LimitExceeded));
-                }
-                has_more = true;
-                break;
-            }
-            let charge = EncodedContentCharge::new(item.encoded_bytes).ok_or_else(corrupt)?;
-            let pending = PendingOutboxItemV1::new(item.event, item.intent, item.status)
-                .map_err(stored_value_error)?;
-            items.push(EncodedPageItem::new(pending, charge));
-            encoded_bytes = next_bytes;
-        }
-
-        PendingOutboxScanV1::page(items, has_more).map_err(stored_value_error)
+        self.scan_pending_outbox_in(after, limit, &SegmentMemo::default())
     }
 
     fn scan_undelivered_outbox_statuses(
@@ -232,6 +199,7 @@ impl OutboxRepository for RedbOperationalPorts {
             transition.expected(),
             transition.updated(),
             TransitionLabel::Claim,
+            None,
         )
     }
 
@@ -244,6 +212,7 @@ impl OutboxRepository for RedbOperationalPorts {
             &OutboxStatusObservationV1::Present(transition.expected().clone()),
             transition.updated(),
             TransitionLabel::Renew,
+            None,
         )
     }
 
@@ -256,6 +225,7 @@ impl OutboxRepository for RedbOperationalPorts {
             &OutboxStatusObservationV1::Present(transition.expected().clone()),
             transition.updated(),
             TransitionLabel::Success,
+            None,
         )
     }
 
@@ -268,6 +238,7 @@ impl OutboxRepository for RedbOperationalPorts {
             &OutboxStatusObservationV1::Present(transition.expected().clone()),
             transition.updated(),
             TransitionLabel::Retry,
+            None,
         )
     }
 
@@ -280,22 +251,89 @@ impl OutboxRepository for RedbOperationalPorts {
             transition.expected(),
             transition.updated(),
             TransitionLabel::DeadLetter,
+            None,
         )
     }
 }
 
 impl RedbOperationalPorts {
-    fn transition_outbox(
+    /// [`OutboxRepository::scan_pending_outbox`], decoding command segments
+    /// through `segments`: a page's events come from few segments, and the
+    /// open dispatch page's memo then serves its claim and success too.
+    pub(crate) fn scan_pending_outbox_in(
+        &self,
+        after: Option<EventId>,
+        limit: OutboxPageLimit,
+        segments: &SegmentMemo,
+    ) -> Result<PendingOutboxScanV1, StorageError> {
+        self.shared.ensure_transient_indexes_ready()?;
+        let _lease = self.acquire_indexed_read_lease()?;
+        let wanted = usize::from(limit.get().get());
+        let (event_ids, mut has_more) = self.pending_outbox_page(after, wanted)?;
+        let transaction = self.begin_composite_read()?;
+        let mut items = Vec::with_capacity(wanted);
+        let mut encoded_bytes = 0usize;
+
+        for event_id in event_ids {
+            let item = reciprocal_outbox_item_access(&transaction, event_id, segments)?
+                .ok_or_else(corrupt)?;
+            if !item.status.is_pending() {
+                return Err(corrupt());
+            }
+            let next_bytes = encoded_bytes
+                .checked_add(item.encoded_bytes)
+                .ok_or_else(corrupt)?;
+            if next_bytes > riffdb_storage_api::MAX_SCAN_PAGE_BYTES {
+                if items.is_empty() {
+                    return Err(storage_error(StorageErrorKind::LimitExceeded));
+                }
+                has_more = true;
+                break;
+            }
+            let charge = EncodedContentCharge::new(item.encoded_bytes).ok_or_else(corrupt)?;
+            let pending = PendingOutboxItemV1::new(item.event, item.intent, item.status)
+                .map_err(stored_value_error)?;
+            items.push(EncodedPageItem::new(pending, charge));
+            encoded_bytes = next_bytes;
+        }
+
+        PendingOutboxScanV1::page(items, has_more).map_err(stored_value_error)
+    }
+
+    /// [`OutboxRepository::claim_outbox_group`] through the open dispatch
+    /// page's memo.
+    pub(crate) fn claim_outbox_group_in(
+        &self,
+        group: &riffdb_storage_api::OutboxClaimGroupV1,
+        page: Option<&SegmentMemo>,
+    ) -> Result<riffdb_storage_api::OutboxClaimGroupResultV1, StorageError> {
+        outbox_claim_group::claim(self, page, group)
+    }
+
+    /// [`OutboxRepository::succeed_outbox_group`] through the open dispatch
+    /// page's memo.
+    pub(crate) fn succeed_outbox_group_in(
+        &self,
+        group: &riffdb_storage_api::OutboxSucceedGroupV1,
+        page: Option<&SegmentMemo>,
+    ) -> Result<riffdb_storage_api::OutboxSucceedGroupResultV1, StorageError> {
+        outbox_success_group::complete(self, page, group)
+    }
+}
+
+impl RedbOperationalPorts {
+    pub(crate) fn transition_outbox(
         &self,
         event_id: EventId,
         expected: &OutboxStatusObservationV1,
         updated: &StoredOutboxStatusV1,
         label: TransitionLabel,
+        page: Option<&SegmentMemo>,
     ) -> Result<OutboxTransitionResultV1, StorageError> {
         if updated.event_id() != event_id {
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
-        let mut write = outbox_write::OutboxWrite::begin(self)?;
+        let mut write = outbox_write::OutboxWrite::begin(self, page)?;
         let Some(current) = write.observe(event_id)? else {
             write.abort()?;
             return Ok(OutboxTransitionResultV1::AuthoritativeIntentMissing);

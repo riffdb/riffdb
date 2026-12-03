@@ -6,8 +6,9 @@ use riffdb_storage_api::{
     OutboxSucceedGroupCompletionV1, OutboxSucceedGroupResultV1, OutboxSucceedGroupV1,
 };
 
-pub(super) fn complete(
-    ports: &RedbOperationalPorts,
+pub(super) fn complete<'a>(
+    ports: &'a RedbOperationalPorts,
+    page: Option<&'a SegmentMemo>,
     group: &OutboxSucceedGroupV1,
 ) -> Result<OutboxSucceedGroupResultV1, StorageError> {
     // Recheck the semantic boundary and all encodings before admission.
@@ -15,7 +16,7 @@ pub(super) fn complete(
     for transition in group.transitions() {
         encode_outbox_status_v1(transition.updated())?;
     }
-    let mut write = outbox_write::OutboxWrite::begin(ports)?;
+    let mut write = outbox_write::OutboxWrite::begin(ports, page)?;
     let mut results = Vec::with_capacity(group.transitions().len());
     let mut matched = Vec::with_capacity(group.transitions().len());
     for (index, transition) in group.transitions().iter().enumerate() {

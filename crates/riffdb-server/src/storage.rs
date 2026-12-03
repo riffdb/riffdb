@@ -103,6 +103,10 @@ pub(crate) struct SharedRedbOperationalPorts {
     cell: SharedStorageCell<RedbOperationalPorts>,
     shared: RedbSharedPorts,
     outbox: SharedStorageCell<RedbOutboxPorts>,
+    /// Whether this handle opened a dispatch page on the outbox ports
+    /// (`OutboxRepository::begin_outbox_page`), so its pending scan reads
+    /// through them. A clone opens none.
+    outbox_page: bool,
     consumer: SharedStorageCell<RedbEventConsumerPorts>,
     catalog: Arc<CurrentCatalogView>,
     capabilities: Arc<CurrentCapabilityView>,
@@ -227,6 +231,7 @@ impl SharedRedbOperationalPorts {
             cell,
             shared,
             outbox,
+            outbox_page: false,
             consumer,
             catalog: Arc::new(catalog),
             capabilities: Arc::new(capabilities),
@@ -451,6 +456,7 @@ impl Clone for SharedRedbOperationalPorts {
             cell: self.cell.clone(),
             shared: self.shared.clone(),
             outbox: self.outbox.clone(),
+            outbox_page: false,
             consumer: self.consumer.clone(),
             catalog: Arc::clone(&self.catalog),
             capabilities: Arc::clone(&self.capabilities),
@@ -2679,6 +2685,26 @@ impl FilteredAuthoritativeScanReader for SharedRedbOperationalPorts {
 }
 
 impl OutboxRepository for SharedRedbOperationalPorts {
+    fn begin_outbox_page(&mut self) {
+        // The scope only saves repeated decodes: when the bridge is poisoned
+        // no page opens, and the page's reads and writes refuse on their own.
+        self.outbox_page = self
+            .with_outbox(|ports| {
+                ports.begin_outbox_page();
+                Ok(())
+            })
+            .is_ok();
+    }
+
+    fn end_outbox_page(&mut self) {
+        self.outbox_page = false;
+        // A poisoned bridge holds no usable page; there is nothing to drop.
+        let _ = self.with_outbox(|ports| {
+            ports.end_outbox_page();
+            Ok(())
+        });
+    }
+
     fn supports_outbox_succeed_groups(&self) -> bool {
         true
     }
@@ -2717,6 +2743,12 @@ impl OutboxRepository for SharedRedbOperationalPorts {
         after: Option<EventId>,
         limit: OutboxPageLimit,
     ) -> Result<PendingOutboxScanV1, StorageError> {
+        if self.outbox_page {
+            self.cell.check_poison()?;
+            return self
+                .outbox
+                .with_mut(|ports| OutboxRepository::scan_pending_outbox(ports, after, limit));
+        }
         OutboxRepository::scan_pending_outbox(&self.shared, after, limit)
     }
 

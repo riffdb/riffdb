@@ -163,7 +163,17 @@ where
     /// Connector I/O begins only after `claim_outbox` returns `Applied`.
     /// Exact status transitions make uncertain completion visible as a future
     /// retry rather than silently claiming exactly-once delivery.
+    ///
+    /// The page is one repository scope (`OutboxRepository::begin_outbox_page`)
+    /// from its scan to its last success group, closed on every return.
     pub fn dispatch_once(&mut self) -> Result<OutboxDispatchReport, OutboxWorkerError> {
+        self.repository.begin_outbox_page();
+        let dispatched = self.dispatch_page();
+        self.repository.end_outbox_page();
+        dispatched
+    }
+
+    fn dispatch_page(&mut self) -> Result<OutboxDispatchReport, OutboxWorkerError> {
         let scan = self
             .repository
             .scan_pending_outbox(self.scan_after, self.policy.scan_limit())

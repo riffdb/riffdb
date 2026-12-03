@@ -6,8 +6,9 @@ use riffdb_storage_api::{
     OutboxClaimGroupCompletionV1, OutboxClaimGroupResultV1, OutboxClaimGroupV1,
 };
 
-pub(super) fn claim(
-    ports: &RedbOperationalPorts,
+pub(super) fn claim<'a>(
+    ports: &'a RedbOperationalPorts,
+    page: Option<&'a SegmentMemo>,
     group: &OutboxClaimGroupV1,
 ) -> Result<OutboxClaimGroupResultV1, StorageError> {
     // Recheck the semantic boundary and all encodings before admission.
@@ -15,7 +16,7 @@ pub(super) fn claim(
     for claim in group.claims() {
         encode_outbox_status_v1(claim.updated())?;
     }
-    let mut write = outbox_write::OutboxWrite::begin(ports)?;
+    let mut write = outbox_write::OutboxWrite::begin(ports, page)?;
     let mut results = Vec::with_capacity(group.claims().len());
     let mut matched = Vec::with_capacity(group.claims().len());
     for (index, claim) in group.claims().iter().enumerate() {

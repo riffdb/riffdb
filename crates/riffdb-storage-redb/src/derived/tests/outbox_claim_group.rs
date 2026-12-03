@@ -369,3 +369,68 @@ fn owned_outbox_port_preserves_atomic_claim_group_receipt() {
     );
     assert!(dispatcher.has_undelivered_outbox().unwrap());
 }
+
+/// A dispatch page's memo (`ADR-0418` decision 3): its scan, claim and
+/// success re-read the rows of up to sixteen segments, and each row decodes
+/// once while its bytes are unchanged. A segment is served only for its own
+/// exact bytes; a refused decode drops every entry and is refused again on
+/// the next lookup; a row beyond the page's sixteen drops the memo first.
+// req: EFF-002, REC-001
+#[test]
+fn a_dispatch_page_memo_decodes_each_segment_row_once() {
+    use super::follower_indexes::{capsule, segment};
+    use crate::command_authority::{PAGE_SEGMENTS, SegmentMemo};
+    let rows = (0..=PAGE_SEGMENTS as u64)
+        .map(|index| {
+            let first = 1 + index * 4;
+            let commands = (first..first + 4)
+                .map(|sequence| capsule(CommitSequence::new(sequence).unwrap()))
+                .collect::<Vec<_>>();
+            segment(commands, None).1.as_bytes().to_vec()
+        })
+        .collect::<Vec<_>>();
+    let decodes = || crate::history_stub::SEGMENT_DECODES.with(std::cell::Cell::get);
+    let page = SegmentMemo::page();
+    let before = decodes();
+    // A page's scan, claim group and success group each look up every row.
+    let mut decoded = Vec::new();
+    for _ in 0..3 {
+        decoded = rows[..PAGE_SEGMENTS]
+            .iter()
+            .map(|row| page.decode(row).unwrap())
+            .collect::<Vec<_>>();
+    }
+    assert_eq!(decodes() - before, PAGE_SEGMENTS);
+    assert_eq!(page.decodes(), PAGE_SEGMENTS);
+    for (row, segment) in rows.iter().zip(&decoded) {
+        let fresh = crate::history_stub::decode_segment_value(row)
+            .unwrap()
+            .into_parts()
+            .0;
+        assert_eq!(**segment, fresh, "a remembered segment is its own row's");
+    }
+    // A changed row is never served a remembered segment: it is refused,
+    // the memo drops, and the refusal repeats.
+    let mut changed = rows[0].clone();
+    let last = changed.len() - 1;
+    changed[last] ^= 0xff;
+    assert!(page.decode(&changed).is_err());
+    assert!(page.decode(&changed).is_err());
+    let after_refusal = page.decodes();
+    page.decode(&rows[0]).unwrap();
+    assert_eq!(
+        page.decodes(),
+        after_refusal + 1,
+        "a refusal drops the memo"
+    );
+    // Sixteen rows fill the page; a seventeenth drops it before it is kept.
+    for row in &rows[1..PAGE_SEGMENTS] {
+        page.decode(row).unwrap();
+    }
+    let full = page.decodes();
+    page.decode(&rows[PAGE_SEGMENTS]).unwrap();
+    page.decode(&rows[PAGE_SEGMENTS]).unwrap();
+    assert_eq!(page.decodes(), full + 1);
+    page.decode(&rows[0]).unwrap();
+    assert_eq!(page.decodes(), full + 2, "a full page drops before keeping");
+}
