@@ -436,24 +436,38 @@ type RememberedSegment = (Box<[u8]>, std::sync::Arc<StoredCommandSegmentV1>);
 /// whole segment (resolving its stub from the journal) again. The default
 /// memo holds one segment, so its memory is bounded by the largest segment.
 ///
-/// [`SegmentMemo::page`] holds up to [`PAGE_SEGMENTS`] segments within
-/// [`PAGE_SEGMENT_BYTES`] of row bytes, for one outbox dispatch page whose
-/// claim and success writes each re-read the same rows under their own
-/// writer lease (`ADR-0418` decision 3). Lookups still match on the exact
-/// bytes re-read, so a row that changed between them (a stub reclaimed or
-/// rewritten) is decoded afresh or refused, never served from the memo.
-/// A refused decode, or a new row that does not fit, drops every entry.
+/// [`SegmentMemo::page`] holds up to [`PAGE_SEGMENTS`] segments charged
+/// within [`PAGE_SEGMENT_BYTES`], for one outbox dispatch page whose claim
+/// and success writes each re-read the same rows under their own writer
+/// lease (`ADR-0418` decision 3). Each entry is charged its row bytes plus
+/// its decoded segment's canonical encoded bytes, so a history-stub row of
+/// about a hundred bytes is charged for the segment of up to 16 MiB it
+/// resolves to. Lookups still match on the exact bytes re-read, so a row
+/// that changed between them (a stub reclaimed or rewritten) is decoded
+/// afresh or refused, never served from the memo; a successful decode
+/// replaces any entry for the same segment (the same first commit sequence)
+/// decoded from other bytes. A refused decode drops every entry; a new entry
+/// evicts the oldest until it fits, and one charged past the bound alone is
+/// not kept.
 pub(crate) struct SegmentMemo {
-    entries: std::sync::Mutex<Vec<RememberedSegment>>,
+    entries: std::sync::Mutex<Vec<RememberedEntry>>,
     decodes: std::sync::atomic::AtomicUsize,
     limit: usize,
     byte_limit: usize,
 }
 
+/// A remembered segment and its charge: its row bytes plus its decoded
+/// segment's canonical encoded bytes.
+struct RememberedEntry {
+    segment: RememberedSegment,
+    charge: usize,
+}
+
 /// The most segments one dispatch page's memo holds: a claim or success
 /// group observes at most sixteen events (`MAX_OUTBOX_CLAIM_GROUP_ENTRIES`).
 pub(crate) const PAGE_SEGMENTS: usize = 16;
-/// The most `COMMITS` row bytes one dispatch page's memo holds.
+/// The most bytes one dispatch page's memo is charged: row bytes plus
+/// decoded segment bytes over its entries.
 pub(crate) const PAGE_SEGMENT_BYTES: usize = 4 * 1024 * 1024;
 
 impl Default for SegmentMemo {
@@ -469,7 +483,7 @@ impl Default for SegmentMemo {
 
 impl SegmentMemo {
     /// A memo for one outbox dispatch page: at most [`PAGE_SEGMENTS`]
-    /// segments within [`PAGE_SEGMENT_BYTES`] of row bytes.
+    /// segments charged within [`PAGE_SEGMENT_BYTES`].
     pub(crate) fn page() -> Self {
         Self {
             entries: std::sync::Mutex::new(Vec::with_capacity(PAGE_SEGMENTS)),
@@ -486,6 +500,21 @@ impl SegmentMemo {
         &self,
         row: &[u8],
     ) -> Result<std::sync::Arc<StoredCommandSegmentV1>, riffdb_storage_api::DurableCodecError> {
+        self.decode_with(row, crate::history_stub::decode_segment_value)
+    }
+
+    /// [`Self::decode`] through `decoder`, which the memo's own tests replace
+    /// to resolve a small row to a large segment as a history stub does.
+    fn decode_with(
+        &self,
+        row: &[u8],
+        decoder: impl FnOnce(
+            &[u8],
+        ) -> Result<
+            riffdb_storage_api::EncodedPageItem<StoredCommandSegmentV1>,
+            riffdb_storage_api::DurableCodecError,
+        >,
+    ) -> Result<std::sync::Arc<StoredCommandSegmentV1>, riffdb_storage_api::DurableCodecError> {
         // One session owns one memo even when its bounded offline inspectors
         // run concurrently. Keep admission, decode and publication under the
         // same lock so workers cannot retain competing replacement entries.
@@ -494,26 +523,69 @@ impl SegmentMemo {
                 riffdb_storage_api::DurableCodecErrorKind::InvariantViolation,
             )
         })?;
-        if let Some((_, segment)) = entries.iter().find(|(bytes, _)| **bytes == *row) {
-            return Ok(std::sync::Arc::clone(segment));
+        if let Some(entry) = entries.iter().find(|entry| *entry.segment.0 == *row) {
+            return Ok(std::sync::Arc::clone(&entry.segment.1));
         }
         self.decodes
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let segment = match crate::history_stub::decode_segment_value(row) {
-            Ok(segment) => std::sync::Arc::new(segment.into_parts().0),
+        let (segment, decoded_bytes) = match decoder(row) {
+            Ok(segment) => {
+                let decoded_bytes = segment.encoded_content_charge().get();
+                (std::sync::Arc::new(segment.into_parts().0), decoded_bytes)
+            }
             Err(error) => {
                 entries.clear();
                 return Err(error);
             }
         };
-        let held = entries.iter().map(|(bytes, _)| bytes.len()).sum::<usize>();
-        if entries.len() >= self.limit || held.saturating_add(row.len()) > self.byte_limit {
-            entries.clear();
+        // The same segment decoded from other bytes is stale: its row
+        // changed. The new decode replaces it.
+        let first = segment.first_commit_sequence();
+        entries.retain(|entry| entry.segment.1.first_commit_sequence() != first);
+        let charge = row.len().saturating_add(decoded_bytes);
+        if charge > self.byte_limit {
+            return Ok(segment);
         }
-        if row.len() <= self.byte_limit {
-            entries.push((row.into(), std::sync::Arc::clone(&segment)));
+        while !entries.is_empty()
+            && (entries.len() >= self.limit
+                || entries
+                    .iter()
+                    .map(|entry| entry.charge)
+                    .sum::<usize>()
+                    .saturating_add(charge)
+                    > self.byte_limit)
+        {
+            entries.remove(0);
         }
+        entries.push(RememberedEntry {
+            segment: (row.into(), std::sync::Arc::clone(&segment)),
+            charge,
+        });
         Ok(segment)
+    }
+
+    /// The bytes the remembered entries are charged.
+    #[cfg(test)]
+    pub(crate) fn charged_bytes(&self) -> usize {
+        self.entries
+            .lock()
+            .map(|entries| entries.iter().map(|entry| entry.charge).sum())
+            .unwrap_or(usize::MAX)
+    }
+
+    /// The memo's own test hook: [`Self::decode_with`].
+    #[cfg(test)]
+    pub(crate) fn decode_through(
+        &self,
+        row: &[u8],
+        decoder: impl FnOnce(
+            &[u8],
+        ) -> Result<
+            riffdb_storage_api::EncodedPageItem<StoredCommandSegmentV1>,
+            riffdb_storage_api::DurableCodecError,
+        >,
+    ) -> Result<std::sync::Arc<StoredCommandSegmentV1>, riffdb_storage_api::DurableCodecError> {
+        self.decode_with(row, decoder)
     }
 
     /// Segment decodes this memo has performed.

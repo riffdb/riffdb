@@ -526,3 +526,69 @@ fn a_changed_or_reclaimed_segment_misses_the_page_memo_and_is_refused_as_before(
         "a reclaimed segment's event is never observed from the memo"
     );
 }
+
+/// A history-stub row of about a hundred bytes resolves to a segment of up
+/// to 16 MiB, so a page memo charged by row bytes alone could pin sixteen
+/// such segments. It is charged each segment's decoded bytes: sixteen
+/// stubbed segments of 1 MiB each stay within [`PAGE_SEGMENT_BYTES`], the
+/// newest are kept, and each lookup is still served only for its own bytes.
+/// A stub rewritten to other bytes for the same segment replaces its entry
+/// rather than pinning a second copy.
+// req: EFF-002, REC-001
+#[test]
+fn a_dispatch_page_memo_charges_stubbed_segments_their_decoded_bytes() {
+    use super::follower_indexes::{capsule, segment};
+    use crate::command_authority::{PAGE_SEGMENT_BYTES, PAGE_SEGMENTS, SegmentMemo};
+    const DECODED_BYTES: usize = 1024 * 1024;
+    let segments = (0..PAGE_SEGMENTS as u64)
+        .map(|index| {
+            let first = 1 + index * 4;
+            let commands = (first..first + 4)
+                .map(|sequence| capsule(CommitSequence::new(sequence).unwrap()))
+                .collect::<Vec<_>>();
+            segment(commands, None).0
+        })
+        .collect::<Vec<_>>();
+    // Each stub row: 100 bytes naming its segment.
+    let stub = |index: usize, version: u8| {
+        let mut row = vec![version; 100];
+        row[..8].copy_from_slice(&(index as u64).to_be_bytes());
+        row
+    };
+    let resolve = |index: usize| {
+        let segment = segments[index].clone();
+        move |_: &[u8]| {
+            Ok(riffdb_storage_api::EncodedPageItem::new(
+                segment,
+                riffdb_storage_api::EncodedContentCharge::new(DECODED_BYTES).unwrap(),
+            ))
+        }
+    };
+    let page = SegmentMemo::page();
+    for index in 0..PAGE_SEGMENTS {
+        let decoded = page.decode_through(&stub(index, 0), resolve(index)).unwrap();
+        assert_eq!(*decoded, segments[index]);
+        assert!(
+            page.charged_bytes() <= PAGE_SEGMENT_BYTES,
+            "{} bytes charged after {} stubbed segments",
+            page.charged_bytes(),
+            index + 1
+        );
+    }
+    let kept = PAGE_SEGMENT_BYTES / (DECODED_BYTES + 100);
+    assert_eq!(page.charged_bytes(), kept * (DECODED_BYTES + 100));
+    // The newest are served from the memo; an evicted one decodes again.
+    let decodes = page.decodes();
+    page.decode_through(&stub(PAGE_SEGMENTS - 1, 0), |_| unreachable!())
+        .unwrap();
+    assert_eq!(page.decodes(), decodes);
+    page.decode_through(&stub(0, 0), resolve(0)).unwrap();
+    assert_eq!(page.decodes(), decodes + 1);
+    // The same segment from rewritten stub bytes replaces its entry.
+    let charged = page.charged_bytes();
+    page.decode_through(&stub(0, 1), resolve(0)).unwrap();
+    assert_eq!(page.charged_bytes(), charged);
+    let decodes = page.decodes();
+    page.decode_through(&stub(0, 0), resolve(0)).unwrap();
+    assert_eq!(page.decodes(), decodes + 1, "the old bytes' entry is gone");
+}
