@@ -3039,7 +3039,10 @@ pub(crate) mod fixture {
     /// it and waits for the file to change. The steps are `begun` (the
     /// source's artifact is built and its bootstrap hold committed),
     /// `transfer` (the receiver made its
-    /// first page durable), `attach-before` (the source is about to commit
+    /// first page durable), `stated` (a receiver resuming a recovered
+    /// transfer has read the sender's statement and not judged it),
+    /// `refused` (a receiver refused a sender's statement and has not
+    /// answered), `attach-before` (the source is about to commit
     /// an attachment) and `attach-after` (it committed one and has not
     /// answered). It gives up after two minutes, so a lost release cannot
     /// hold a daemon forever.

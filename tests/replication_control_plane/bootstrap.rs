@@ -1086,3 +1086,250 @@ async fn a_bootstrap_naming_a_lineage_the_source_does_not_continue_is_refused() 
     voters.stop(5 - designee);
 }
 
+/// A store's rows by table, as [`logical_content`] reads them.
+type Rows = std::collections::BTreeMap<String, std::collections::BTreeMap<Vec<u8>, Vec<u8>>>;
+
+/// What a killed node `id`'s data directory holds, but its control store:
+/// each file, by path, with its bytes, or, for a redb store (the bootstrap
+/// stage among them), its logical rows read from a recovered copy, since
+/// opening a store rewrites its header without changing a row.
+fn data_files(voters: &Voters, id: u64) -> std::collections::BTreeMap<std::path::PathBuf, Rows> {
+    let database = voters.fixture.database(name(id));
+    let control = riffdb_storage_redb::control_store_path(&database);
+    let copy = voters.fixture.root().join("stage-copy.redb");
+    super::failover::files_under(database.parent().unwrap())
+        .into_iter()
+        .filter(|(path, _)| {
+            !path
+                .to_str()
+                .is_some_and(|path| path.starts_with(control.to_str().unwrap()))
+        })
+        .map(|(path, bytes)| {
+            let content = if path
+                .extension()
+                .is_some_and(|extension| extension == "redb")
+            {
+                std::fs::write(&copy, &bytes).unwrap();
+                drop(redb::Database::open(&copy).unwrap());
+                let content = logical_content(&copy);
+                std::fs::remove_file(&copy).unwrap();
+                content
+            } else {
+                std::collections::BTreeMap::from([(
+                    String::new(),
+                    std::collections::BTreeMap::from([(Vec::new(), bytes)]),
+                )])
+            };
+            (path, content)
+        })
+        .collect()
+}
+
+/// ADR-0410 Amendment 6 decision 10, second proof (decisions 3 step 4, 6
+/// and 7). The learner, its store lost before a `Fork`, makes a page
+/// of the artifact the designee D cut at E durable. It resumes from D, which
+/// states E, and is held before it judges the statement. D is then cut off
+/// from the control plane while it keeps serving the stream, and the other
+/// two voters designate one of them by `Fork` at E', and the learner's vote
+/// moves to E'. Released, the resume is refused at step 4 and the learner is
+/// held there: nothing is written, so the stage bytes and the page count are
+/// unchanged. Restarted, the learner names the new designee, which answers
+/// the resume `INVALID_POSITION`; the learner
+/// discards the sibling, bootstraps from it and attaches: it holds the new
+/// designee's incarnation and every quorum-acknowledged commit, and the new
+/// designee keeps its registration and no bootstrap hold for it. RED: before Amendment 6, `STALE_EPOCH` ended the learner's start.
+// req: CPC-029
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bootstrap_from_a_sender_the_vote_does_not_admit_writes_nothing() {
+    use super::failover::{LEARNER, Seen, seen};
+    let deadline = Instant::now() + 12 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare_with_learner(75).await;
+    let root = voters.fixture.root().to_path_buf();
+    let cut = |id: u64| root.join(format!("control-{id}.cut"));
+    let cuts = [1, 2, 3].map(|id| cut(id).to_str().unwrap().to_owned());
+    // Each voter's own cut, and one source hold file that, holding
+    // `attach-after`, holds a source after it commits an attachment.
+    let source = root.join("source.hold");
+    let source_path = source.to_str().unwrap().to_owned();
+    let cut_of = |id: u64| {
+        [
+            (
+                "RIFFDB_TEST_CONTROL_CUT",
+                cuts[usize::try_from(id - 1).unwrap()].as_str(),
+            ),
+            ("RIFFDB_TEST_BOOTSTRAP_HOLD", source_path.as_str()),
+        ]
+    };
+    voters
+        .form_each(&cut_of(1), [&cut_of(2), &cut_of(3)], deadline)
+        .await;
+    released_on(&voters, 1, 0x72, deadline).await;
+    // The learner's store is lost before the `Fork`, so the designee
+    // registers it at its anchor and it acknowledges nothing past it. Its
+    // control store survives, so its vote maps to an epoch throughout.
+    voters.stop(LEARNER);
+    super::designee_view::empty_store(&voters, LEARNER);
+    voters.kill(1);
+    let (designee, _) = await_designee(&voters, None, deadline);
+    let other = 5 - designee;
+    let acknowledged = released_on(&voters, designee, 0x73, deadline).await;
+    // The deposed primary returns and re-attaches, so that two voters other
+    // than D serve and can designate one of them.
+    voters.start(1, &cut_of(1));
+    expect_line(voters.node(1), "riffdbd-ready-v1\t", deadline);
+
+    // The joiner makes a page of the artifact D cut at E durable and is
+    // killed there.
+    let step = root.join("bootstrap.hold");
+    let step_path = step.to_str().unwrap().to_owned();
+    let first = format!(
+        "{designee}:{}:{}",
+        hex(voters.lineage.database_id().as_bytes()),
+        voters.lineage.history_incarnation()
+    );
+    let joiner = [
+        ("RIFFDB_TEST_CONTROL_FIRST_BOOTSTRAP", first.as_str()),
+        ("RIFFDB_TEST_BOOTSTRAP_HOLD", step_path.as_str()),
+    ];
+    std::fs::write(&step, "transfer").unwrap();
+    voters.start_logged(LEARNER, &joiner);
+    expect_line(
+        voters.node(LEARNER),
+        &format!("{OBSERVED}\tbootstrap-held\ttransfer"),
+        deadline,
+    );
+    voters.kill(LEARNER);
+    let staged = data_files(&voters, LEARNER);
+
+    // It resumes from D, which states E, and is held before it judges that.
+    std::fs::write(&step, "stated").unwrap();
+    voters.start_logged(LEARNER, &joiner);
+    let resumed = expect_line(
+        voters.node(LEARNER),
+        &format!("{OBSERVED}\tbootstrap-resumed\t"),
+        deadline,
+    );
+    expect_line(
+        voters.node(LEARNER),
+        &format!("{OBSERVED}\tbootstrap-held\tstated"),
+        deadline,
+    );
+    // D is cut off from the control plane, its stream to the learner
+    // untouched, and the other two voters designate one of them.
+    std::fs::write(cut(designee), b"").unwrap();
+    let (successor, term) = 'designated: loop {
+        assert!(Instant::now() < deadline, "no other voter was designated");
+        for id in [1, other] {
+            match seen(voters.node(id), Duration::from_millis(100)) {
+                Seen::Line(line) => {
+                    assert!(
+                        !line.starts_with("riffdbd-test-failure-v1"),
+                        "node {id}: {line}"
+                    );
+                    if line.starts_with(&format!("{OBSERVED}\tdesignation\t"))
+                        && line.ends_with("\tDesignated")
+                    {
+                        let term: u64 = line.split('\t').nth(2).unwrap().parse().unwrap();
+                        break 'designated (id, term);
+                    }
+                }
+                Seen::Exited => panic!("node {id} exited"),
+                Seen::Quiet => {}
+            }
+        }
+    };
+    // The successor's epoch E' is the epoch base (the seed's) plus its
+    // designation's term. The learner's vote is in E' once the successor's
+    // append reaches it.
+    let successor_epoch = voters.lineage.leadership_epoch().get() + term;
+    let mut votes = Vec::new();
+    while votes.last().is_none_or(|vote| *vote < successor_epoch) {
+        assert!(
+            Instant::now() < deadline,
+            "the learner's vote never reached {successor_epoch}: {votes:?}"
+        );
+        if let Seen::Line(line) = seen(voters.node(LEARNER), Duration::from_millis(100))
+            && let Some(vote) = line.strip_prefix(&format!("{OBSERVED}\tvoted\t"))
+        {
+            votes.push(vote.parse::<u64>().unwrap());
+        }
+    }
+
+    // Released, the resume is refused at step 4 and writes nothing.
+    std::fs::write(&step, "refused").unwrap();
+    expect_line(
+        voters.node(LEARNER),
+        &format!("{OBSERVED}\tbootstrap-sender-not-admitted"),
+        deadline,
+    );
+    expect_line(
+        voters.node(LEARNER),
+        &format!("{OBSERVED}\tbootstrap-held\trefused"),
+        deadline,
+    );
+    voters.kill(LEARNER);
+    assert_eq!(
+        data_files(&voters, LEARNER),
+        staged,
+        "the refused resume wrote nothing: the stage's bytes and page count are unchanged"
+    );
+
+    // Restarted, the learner names the new designee, which answers the
+    // resume `INVALID_POSITION`: it discards the sibling, bootstraps from the
+    // new designee and attaches.
+    std::fs::remove_file(&step).unwrap();
+    std::fs::write(&source, "attach-after").unwrap();
+    voters.start_logged(LEARNER, &joiner);
+    assert_eq!(
+        expect_line(
+            voters.node(LEARNER),
+            &format!("{OBSERVED}\tbootstrap-resumed\t"),
+            deadline,
+        ),
+        resumed,
+        "the same durable pages are resumed"
+    );
+    expect_line(
+        voters.node(LEARNER),
+        &format!("{OBSERVED}\tbootstrap-sibling-discarded"),
+        deadline,
+    );
+    // The new designee commits the learner's attachment.
+    expect_line(
+        voters.node(successor),
+        &format!("{OBSERVED}\tbootstrap-held\tattach-after"),
+        deadline,
+    );
+    std::fs::remove_file(&source).unwrap();
+    voters.stop(LEARNER);
+    voters.stop(designee);
+    voters.stop(6 - successor - designee);
+    voters.stop(successor);
+    use riffdb_storage_api::ReplicationPrimaryAdmissionReadPort as _;
+    let lineage = open_primary(&voters.fixture.database(name(successor)))
+        .read_replication_primary_admission()
+        .unwrap()
+        .lineage();
+    let history = super::oracle::follower(&voters.fixture.database(name(LEARNER)))
+        .durable_history()
+        .unwrap();
+    assert_eq!(
+        history.lineage().history_incarnation(),
+        lineage.history_incarnation(),
+        "the learner holds the new designee's incarnation"
+    );
+    assert!(
+        history
+            .tail()
+            .frontier()
+            .application()
+            .map(|head| head.get())
+            >= acknowledged.commit_sequence,
+        "the learner holds every quorum-acknowledged commit"
+    );
+    let (registered, held) = hold_rows(&voters, successor, LEARNER);
+    assert!(
+        registered && !held,
+        "attached to the new designee: one registration, no bootstrap hold"
+    );
+}

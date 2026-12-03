@@ -92,6 +92,16 @@ impl BootstrapReceiverJobs {
         // and nothing is discarded here.
         if let Some(manifest) = expected {
             validate_manifest(&request, manifest)?;
+            // The resumed transfer's durable page count, which a test
+            // compares across a refused resume.
+            #[cfg(feature = "test-fixtures")]
+            crate::control_plane_host::fixture::observe(&format!(
+                "bootstrap-resumed\t{}",
+                owner
+                    .value
+                    .as_ref()
+                    .map_or(0, |stage| stage.progress().page_count())
+            ));
             request.phase = ReplicationPhase::Bootstrap {
                 hold_id: *manifest.fence().hold_id().as_bytes(),
                 resume_manifest: manifest.encode().map_err(|_| corrupt())?,
@@ -152,7 +162,18 @@ impl BootstrapReceiverJobs {
             return Err(corrupt());
         }
         let manifest = Manifest::decode(&bytes).map_err(|_| corrupt())?;
-        let stated = judge_sender(&request, manifest, sender, expected)?;
+        // A test holds a resume here, after the sender stated its lineage
+        // and before the receiver judges it, and again after a refusal.
+        #[cfg(feature = "test-fixtures")]
+        if expected.is_some() {
+            crate::control_plane_host::fixture::hold_bootstrap_step("stated").await;
+        }
+        let judged = judge_sender(&request, manifest, sender, expected);
+        #[cfg(feature = "test-fixtures")]
+        if judged.is_err() {
+            crate::control_plane_host::fixture::hold_bootstrap_step("refused").await;
+        }
+        let stated = judged?;
         // The statement a test reads: the stated epoch, the artifact's own,
         // and whether this stream resumed a recovered transfer.
         #[cfg(feature = "test-fixtures")]
