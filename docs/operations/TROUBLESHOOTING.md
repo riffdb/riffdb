@@ -355,6 +355,8 @@ interruption, such as a source restart, logs neither.
 | `not_designee` | A control-plane node streamed from a member that is not the designated primary; each retry streams from the member the applied designation names. | `riffdb cluster status`: that the cluster has a designated primary. |
 | `behind_fork_anchor` | After a failover that started a new history, a control-plane member's store ends before the point the new primary's history forked from. Not retried: the follower logs `RDB-LOG-0309` once with `retry` `false`, then rebuilds itself from the new primary with no operator step, and logs `RDB-LOG-0310` once it re-attaches. | `riffdb cluster status`: that the rebuild from the designated primary completes. |
 | `bootstrap_not_permitted` | A control-plane member asked to bootstrap although its registration already acknowledged writes past the designated primary's anchor: its store was lost, replaced or rewound. Not retried: the follower logs `RDB-LOG-0309` at once with `retry` `false` and its start ends. A member that has made progress is never bootstrapped again, because its earlier acknowledgements may have released commits. | Remove the member and add it again (`riffdb cluster member remove`, then `riffdb cluster member add`); it gets a new registration. |
+| `truncate_suffix` | After a failover that started a new history, a control-plane member's store, such as the deposed primary's, holds writes past the point the new primary's history forked from that no quorum acknowledged. The new primary first records one audited suffix receipt naming the member, the fork point and the range, then answers. Not retried: the member logs `RDB-LOG-0309` once with `retry` `false`, discards exactly that range (in place when it holds no write, otherwise by rebuilding from the new primary), and logs `RDB-LOG-0310` once it re-attaches. A start interrupted at any step resumes under the same receipt. | `riffdb cluster status`: that the rebuild from the designated primary completes. |
+| `history_diverged` | A control-plane member's store holds writes past the fork point that the new primary cannot prove were never released, as when the deposed primary's epoch was designated under local acknowledgement. Nothing is written and the store is kept; the member reopens at the bounded replication backoff. | Remove the member and add it again (`riffdb cluster member remove`, then `riffdb cluster member add`). |
 
 An authorization refusal after the follower's bootstrap is not retried: the
 follower stops replicating, logs one `RDB-LOG-0309` at once with `reason`
@@ -369,10 +371,10 @@ join file is stale.
 `reason` takes one value for each typed refusal of the replication protocol
 (`foreign_lineage`, `stale_epoch`, `history_pruned`, `unsupported_format`,
 `unsupported_catalog`, `unsupported_bounds`, `invalid_position`,
-`corrupt_history`) besides the seven above. Of these, only
+`corrupt_history`) besides the nine above. Of these, only
 `foreign_lineage` is reported, and only by a control-plane member: a new
 primary's answer that the member's store is of another history of the
-database, or past the point the new history forked from. It is not retried:
+database. It is not retried:
 the member keeps its store, stops replicating and logs `RDB-LOG-0309` at once
 with `retry` `false` and fix
 `check_the_follower_source_configuration_or_bootstrap_the_follower_again`;

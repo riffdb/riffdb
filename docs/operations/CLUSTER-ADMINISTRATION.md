@@ -235,13 +235,37 @@ primary then answers each member from its own history:
   and the member checks that its old store is a prefix of the new history.
   It logs `RDB-LOG-0310` once it re-attaches. A rebuild that is interrupted
   resumes at the next start.
-- A member whose store is of another history of this database, or past the
-  point the new history forked from, is answered `foreign_lineage`. (A store
+- A member whose store holds writes past the point the new history forked
+  from is answered from the policy that designated its epoch. When every
+  epoch from the fork point to the member's own was designated under quorum
+  acknowledgement, no write past the fork point was released, so the new
+  primary first commits one audited suffix receipt naming the member, the
+  fork point and the range, and then answers `truncate_suffix`. The member
+  logs `RDB-LOG-0309` once with `retry` `false`, discards exactly that
+  range, in place when the range holds no write and otherwise by a rebuild
+  from the new primary under the receipt, and logs `RDB-LOG-0310` once it
+  re-attaches. A start killed at any step resumes under the same receipt;
+  a second open commits no second receipt. Otherwise, as under local
+  acknowledgement, it is answered `history_diverged`: it keeps its store,
+  writes nothing and reopens at the bounded replication backoff. Remove it
+  and add it again.
+- A member whose store is of another history of this database is answered `foreign_lineage`. (A store
   of another database is refused `authorization_denied` by the
   database-scoped replication credential, and one of another catalog
   `unsupported_catalog`, before any history is compared.) It keeps its store, stops replicating and logs
   `RDB-LOG-0309` at once with `retry` `false`; it neither crosses nor
   rebuilds. Remove it and add it again.
+
+The primary that the failover replaced rejoins the same way. From the moment
+its control plane applies the designation of another node, at start or while
+it runs, it admits no write, releases no result and writes nothing to its
+store. It closes its primary service and asks the new primary, under its own
+membership registration, as any member does, retrying at a bounded backoff
+while the new primary is not ready; until it re-attaches it serves no read.
+At the fork point it converts its store in place into an attached follower,
+keeping the store's identity, with no rebuild. Behind it, or past it, it is
+rebuilt or discards its range as described above. Restarted later, it starts
+as the follower it became, whatever its configuration's role.
 
 Under a quorum policy with too few re-attached members, writes are admitted
 but not released.
