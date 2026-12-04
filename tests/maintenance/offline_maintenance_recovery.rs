@@ -849,6 +849,166 @@ async fn recovery_restore_authorizes_before_staging_and_hides_missing_backup_nam
     Ok(())
 }
 
+// A restore that names a backup the root does not hold (an operator typo) is
+// a refusal of that one request. It must leave the live database able to take
+// later backups and to restart.
+// req: REC-001
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "RED: a ready restore of a missing backup name fails closed, then every later backup fails closed and riffdbd refuses to restart (receipt_reconciliation CorruptData); fix needs guarantee change in maintenance receipt admission/reconciliation"]
+async fn ready_restore_of_a_missing_backup_name_keeps_backups_and_restart_working()
+-> TestResult<()> {
+    let temporary = TemporaryDirectory::new()?;
+    let ReadyFixture {
+        mut process,
+        mut client,
+        authenticated,
+    } = ready_fixture(&temporary).await?;
+
+    let missing_restore = RestoreOfflineBackup::new(
+        generate_offline_maintenance_operation_id()?,
+        BackupNameV1::new("no-such-backup")?,
+        OfflineMaintenanceReplacementConfirmation::AllowReplaceNonemptyTarget,
+    );
+    // Either a start refusal or a failed terminal receipt is an acceptable
+    // answer to the typo; what follows must keep working.
+    if bounded_rpc(
+        "RestoreOfflineBackup of a missing name",
+        client.restore_offline_backup_with_retry(&missing_restore, one_attempt(), &authenticated),
+    )
+    .await
+    .is_ok()
+    {
+        poll_until_terminal(&mut client, missing_restore.operation_id(), &authenticated).await?;
+    }
+
+    let after = CreateOfflineBackup::new(
+        generate_offline_maintenance_operation_id()?,
+        BackupNameV1::new("after-missing-restore")?,
+    );
+    let _ = bounded_rpc(
+        "CreateOfflineBackup after a missing-name restore",
+        client.create_offline_backup_with_retry(&after, one_attempt(), &authenticated),
+    )
+    .await?;
+    poll_terminal_operation(&mut client, after.operation_id(), &authenticated).await?;
+    drop(client);
+    process.shutdown_cleanly()?;
+
+    let mut restarted = ServerProcess::spawn(
+        &temporary.path().join("riffdb.redb"),
+        &temporary.path().join("backups"),
+        &temporary.path().join("capability.keys"),
+        &temporary.path().join("idempotency.keys"),
+    )?;
+    restarted.wait_for_ready_address(PROCESS_START_TIMEOUT)?;
+    restarted.shutdown_cleanly()?;
+    Ok(())
+}
+
+struct ReadyFixture {
+    process: ServerProcess,
+    client: RiffDbClient,
+    authenticated: CallMetadata,
+}
+
+/// A ready primary with the bootstrap operator and the budget contract.
+async fn ready_fixture(temporary: &TemporaryDirectory) -> TestResult<ReadyFixture> {
+    let database_path = temporary.path().join("riffdb.redb");
+    let backup_root = temporary.path().join("backups");
+    let capability_keys_path = temporary.path().join("capability.keys");
+    let idempotency_keys_path = temporary.path().join("idempotency.keys");
+    let bootstrap_path = temporary.path().join("bootstrap.credential");
+
+    write_protected_file(&capability_keys_path, CAPABILITY_KEY_DOCUMENT)?;
+    write_protected_file(&idempotency_keys_path, IDEMPOTENCY_KEY_DOCUMENT)?;
+    let generated_bootstrap =
+        generate_bootstrap_credential(BOOTSTRAP_UNIX_MILLISECONDS, &SystemEntropy)?;
+    write_protected_file(
+        &bootstrap_path,
+        generated_bootstrap.render_document().expose_secret(),
+    )?;
+    drop(generated_bootstrap);
+    let retained_bootstrap = load_bootstrap_credential_file(&bootstrap_path)?;
+    let authenticated = CallMetadata::authenticated(bearer_credential(&retained_bootstrap)?);
+
+    let process = ServerProcess::spawn(
+        &database_path,
+        &backup_root,
+        &capability_keys_path,
+        &idempotency_keys_path,
+    )?;
+    let address = process.wait_for_ready_address(PROCESS_START_TIMEOUT)?;
+    let mut client = connect(address).await?;
+    assert_bootstrap_created(
+        bounded_rpc(
+            "ready fixture bootstrap",
+            client.create_bootstrap_capability(
+                bootstrap_request(&retained_bootstrap)?,
+                &bootstrap_metadata(&retained_bootstrap)?,
+            ),
+        )
+        .await?,
+    )?;
+    assert_contract_activated(
+        bounded_rpc(
+            "ready fixture deployment",
+            client.deploy_contract(
+                v1::DeployContractRequest {
+                    request_id: fresh_request_id_bytes()?,
+                    source: BUDGET_CONTRACT.to_owned(),
+                    expected_active_version: None,
+                    expected_active_bundle_hash: Vec::new(),
+                    expected_candidate_bundle_hash: Vec::new(),
+                    retire_serving_versions_before: None,
+                },
+                &authenticated,
+            ),
+        )
+        .await?,
+    )?;
+    Ok(ReadyFixture {
+        process,
+        client,
+        authenticated,
+    })
+}
+
+/// Polls one receipt to any terminal phase, successful or failed.
+async fn poll_until_terminal(
+    client: &mut RiffDbClient,
+    operation_id: OfflineMaintenanceOperationId,
+    metadata: &CallMetadata,
+) -> TestResult<v1::OfflineMaintenanceOperation> {
+    timeout(MAINTENANCE_TIMEOUT, async {
+        loop {
+            let response = bounded_rpc(
+                "GetOfflineMaintenanceOperation until terminal",
+                client.get_offline_maintenance_operation(
+                    v1::GetOfflineMaintenanceOperationRequest {
+                        request_id: fresh_request_id_bytes()?,
+                        operation_id: operation_id.into_bytes().to_vec(),
+                    },
+                    metadata,
+                ),
+            )
+            .await?;
+            let Some(v1::get_offline_maintenance_operation_response::Result::Found(operation)) =
+                response.result
+            else {
+                return Err(test_failure("maintenance receipt was not found"));
+            };
+            if operation.phase == v1::OfflineMaintenancePhase::Succeeded as i32
+                || operation.phase == v1::OfflineMaintenancePhase::FailedClosed as i32
+            {
+                return Ok(operation);
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map_err(|_| test_failure("maintenance operation did not reach a terminal phase"))?
+}
+
 fn assert_no_mcp_maintenance_surface() -> TestResult<()> {
     for forbidden in [
         "CreateOfflineBackup",
