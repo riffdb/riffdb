@@ -40,7 +40,7 @@ fn separate_sources_share_actual_resolver_and_view_metadata_owners() {
     if !metadata_isolated_child("separate_sources_share_actual_resolver_and_view_metadata_owners") {
         return;
     }
-    let (_scope, store, snapshot, root) = pending_checkpoint_composite_fixture();
+    let (_scope, store, snapshot, root) = checkpoint_composite_fixture();
     let RedbReadAccess::Composite(view) = &snapshot.access else {
         panic!("genuine composite source required");
     };
@@ -91,7 +91,7 @@ fn resolver_only_alias_keeps_its_actual_metadata_charge_until_queued_retirement(
     ) {
         return;
     }
-    let (_scope, store, snapshot, root) = pending_checkpoint_composite_fixture();
+    let (_scope, store, snapshot, root) = checkpoint_composite_fixture();
     let resolver = root.history_resolver_for_tests().unwrap().clone();
     let physical_bound = resolver.retained_charge_bound() as u64;
     assert!(physical_bound > 0);
@@ -120,7 +120,7 @@ fn root_only_alias_keeps_lazy_table_handle_ownership_after_source_capsules_drop(
     ) {
         return;
     }
-    let (_scope, store, snapshot, root) = pending_checkpoint_composite_fixture();
+    let (_scope, store, snapshot, root) = checkpoint_composite_fixture();
     // Open real redb handles, including their owned table-name Strings.
     root.meta_table().unwrap();
     root.journal_byte_table(crate::journal::JournalTable::Commits)
@@ -142,16 +142,11 @@ fn root_only_alias_keeps_lazy_table_handle_ownership_after_source_capsules_drop(
             .unwrap()
             .is_some()
     );
-    let family = root.locator_capability().provider_family_pool().unwrap();
-    let guard = family.lock_provider_family().unwrap();
-    let other_live_owners =
-        guard.provider_owned_bytes() + root.engine_custody().unwrap().provider_charge_bytes();
+    let other_live_owners = root.engine_custody().unwrap().provider_charge_bytes();
     assert!(
         budget.observation().unwrap().owned_bytes >= other_live_owners + resolver_bound + 32 * 1024,
-        "the actual root owns its bounded lazy table handles separately from source capsules, engine and locator owners"
+        "the actual root owns its bounded lazy table handles separately from source capsules and engine owners"
     );
-    drop(guard);
-    drop(family);
     drop(root);
     drain_metadata_retirement();
     assert_eq!(budget.observation().unwrap().owned_bytes, 0);

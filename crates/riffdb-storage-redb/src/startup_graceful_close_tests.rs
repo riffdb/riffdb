@@ -1,98 +1,6 @@
-// req: STO-023, REC-001, REC-002, REC-004, PERF-013
-#[cfg(feature = "test-fixtures")]
-#[test]
-fn graceful_close_drains_locator_builder_source_before_final_clean() {
-    use crate::hooks::{RedbCheckpointTestPoint, RedbCheckpointTestSchedule};
-    struct Release {
-        schedule: Option<RedbCheckpointTestSchedule>,
-        close: Option<
-            std::thread::JoinHandle<(
-                crate::RedbOperationalPorts,
-                crate::GracefulCheckpointCloseReceiptV1,
-            )>,
-        >,
-    }
-    impl Drop for Release {
-        fn drop(&mut self) {
-            drop(self.schedule.take());
-            if let Some(close) = self.close.take() {
-                let _ = close.join();
-            }
-        }
-    }
-    let path = TestDatabasePath::new("close-builder-source-green");
-    let (store, _) = fresh_checkpointable_history_store(&path, 3);
-    let ports = open_cleanly(store);
-    assert_eq!(
-        ports.complete_graceful_close().lifecycle(),
-        crate::GracefulLifecycleOutcomeV1::CleanCommitted
-    );
-    drop(ports);
-    let (controller, schedule) = crate::RedbTestController::checkpoint_schedule();
-    schedule.arm(RedbCheckpointTestPoint::BeforeLocatorJobSourceRelease);
-    schedule.arm(RedbCheckpointTestPoint::LocatorCloseDrainWaiting);
-    schedule.arm(RedbCheckpointTestPoint::BeforeFinalCleanCommit);
-    let ports = open_cleanly(
-        RedbStore::open_with_test_controller(&path.0, controller).expect("bounded reopen"),
-    );
-    assert!(ports.bounded_startup());
-    schedule.wait(RedbCheckpointTestPoint::BeforeLocatorJobSourceRelease);
-    let capability = {
-        let access = ports.begin_composite_read().expect("original source");
-        access.locator_capability().clone()
-    };
-    assert!(capability.builder_active_for_close_test());
-    let shared = Arc::downgrade(&ports.shared);
-    let domain = ports.shared.database.locator_build_domain().clone();
-    let gate = ports.shared.locator_close_gate_for_test();
-    let before = checkpoint_storage_bytes(&ports);
-    let mut release = Release {
-        schedule: Some(schedule),
-        close: None,
-    };
-    release.close = Some(std::thread::spawn(move || {
-        let receipt = ports.complete_graceful_close();
-        (ports, receipt)
-    }));
-    let schedule = release.schedule.as_ref().expect("release guard");
-    schedule.wait(RedbCheckpointTestPoint::LocatorCloseDrainWaiting);
-    assert!(
-        !gate.is_held(),
-        "locator drain must not own the publication mutation lease"
-    );
-    // Actual acknowledgment can lock its predicate only after wait atomically releases it.
-    schedule.release(RedbCheckpointTestPoint::LocatorCloseDrainWaiting);
-    schedule.release(RedbCheckpointTestPoint::BeforeLocatorJobSourceRelease);
-    schedule.wait(RedbCheckpointTestPoint::BeforeFinalCleanCommit);
-    assert!(!capability.builder_active_for_close_test());
-    assert_eq!(domain.registrations_for_test(), 0);
-    assert!(domain.is_cancelled());
-    drop(release.schedule.take());
-    let (ports, receipt) = release
-        .close
-        .take()
-        .expect("close thread")
-        .join()
-        .expect("close returned");
-    assert_eq!(
-        receipt.lifecycle(),
-        crate::GracefulLifecycleOutcomeV1::CleanCommitted
-    );
-    assert_eq!(checkpoint_storage_bytes(&ports), before);
-    drop(ports);
-    assert_eq!(shared.strong_count(), 0);
-    // The immediate exclusive reopen below checks actual final engine custody release.
-    let reopened =
-        open_cleanly(RedbStore::open(&path.0).expect("single immediate exclusive reopen"));
-    assert_eq!(
-        reopened.complete_graceful_close().lifecycle(),
-        crate::GracefulLifecycleOutcomeV1::CleanCommitted
-    );
-}
-
 // req: STO-032, REC-001, TXN-042
 #[test]
-fn graceful_close_preserves_complete_protected_source_and_refuses_pending_reschedule() {
+fn graceful_close_preserves_locator_answers_of_a_protected_source() {
     let directory = crate::test_path::ScopedDirectory::new("close-protected-commands");
     native_source_admission::fresh_command_fixture(&directory.join(""));
     let source_path = directory.join("db.redb");
@@ -124,61 +32,34 @@ fn graceful_close_preserves_complete_protected_source_and_refuses_pending_resche
     let opened = session.finish(structural_end, historical_end).unwrap();
     let (_, _, _, dormant) = opened.into_parts();
     let ports = dormant.into_operational_after_catalog_validation().unwrap();
-    // Use the supported production admission path if this actual source starts Pending.
-    // This is not a fixture completion helper or a fabricated directory.
-    if let Some(waiter) = ports.initial_native_dependency().unwrap() {
-        waiter.wait().unwrap();
-    }
     let protected = ports
         .begin_composite_read()
         .expect("captured protected source");
-    let capability = protected.locator_capability().clone();
-    {
-        let complete = capability
-            .require_complete()
-            .expect("genuine command construction");
+    let assert_answers = |access: &crate::store::RedbReadAccess| {
         for outcome in &expected {
-            assert!(complete.has_command_at(outcome.commit_sequence()).unwrap());
+            let found =
+                crate::command_locator_read::command_at(access, None, outcome.commit_sequence())
+                    .unwrap();
+            assert!(found.is_some());
         }
-        assert!(!complete.has_command_at(absent).unwrap());
-    }
-    let pending = crate::checkpoint_root::CheckpointRoot::new(
-        ports.shared.database.begin_read().unwrap(),
-        0x1615,
-    )
-    .unwrap()
-    .retain_engine_and_history(ports.shared.database.clone(), None);
-    let pending = crate::store::RedbReadAccess::Current(
-        crate::checkpoint_root::CheckpointRootOwner::new(pending),
-    );
-    assert!(pending.locator_capability().is_pending());
+        assert!(
+            crate::command_locator_read::command_at(access, None, absent)
+                .unwrap()
+                .is_none()
+        );
+    };
+    assert_answers(&protected);
     assert_eq!(
         ports.complete_graceful_close().lifecycle(),
         crate::GracefulLifecycleOutcomeV1::CleanCommitted
     );
-    assert_eq!(
-        crate::locator_builder::start_locator_builder(pending.clone(), None)
-            .unwrap_err()
-            .kind(),
-        riffdb_storage_api::StorageErrorKind::Unavailable,
-    );
-    assert!(pending.locator_capability().is_pending());
-    assert!(!pending.locator_capability().builder_active_for_close_test());
     drop(ports);
     assert!(
         RedbStore::open(&source_path).is_err(),
         "protected pins still retain the actual native writer lock"
     );
-    {
-        let complete = capability.require_complete().unwrap();
-        for outcome in &expected {
-            assert!(complete.has_command_at(outcome.commit_sequence()).unwrap());
-        }
-        assert!(!complete.has_command_at(absent).unwrap());
-    }
+    assert_answers(&protected);
     drop(protected);
-    drop(pending);
-    drop(capability);
     // The actual reopen below proves final native lock release after all protected pins retire.
     let reopened =
         open_cleanly(RedbStore::open(&source_path).expect("reopen after final protected pin"));
@@ -479,7 +360,6 @@ fn graceful_checkpoint_close_crash_matrix_preserves_dirty_fallback() {
             RedbStore::open_with_test_controller(&path.0, controller)
                 .expect("open with graceful-stage failure"),
         );
-        finish_locator_builder_before_uncertified_drop(&ports);
         let checkpoint_before = checkpoint_storage_bytes(&ports);
         let authority_before = allocator_bytes(&ports);
         let receipt = ports.complete_graceful_close();
@@ -515,7 +395,6 @@ fn graceful_checkpoint_close_crash_matrix_preserves_dirty_fallback() {
         RedbStore::open_with_test_controller(&before_path.0, controller)
             .expect("open with before-commit failure"),
     );
-    finish_locator_builder_before_uncertified_drop(&ports);
     let checkpoint_before = checkpoint_storage_bytes(&ports);
     let authority_before = allocator_bytes(&ports);
     let receipt = ports.complete_graceful_close();
@@ -553,7 +432,6 @@ fn graceful_checkpoint_close_crash_matrix_preserves_dirty_fallback() {
         RedbStore::open_with_test_controller(&after_path.0, controller)
             .expect("open with after-commit uncertainty"),
     );
-    finish_locator_builder_before_uncertified_drop(&ports);
     let checkpoint_before = checkpoint_storage_bytes(&ports);
     let authority_before = allocator_bytes(&ports);
     let receipt = ports.complete_graceful_close();
@@ -703,7 +581,6 @@ fn assert_ineligible_checkpoint_unchanged(
 
 fn assert_dirty_reopen_reaches_exact_ends(path: &TestDatabasePath) {
     let activated = open_cleanly(RedbStore::open(&path.0).expect("consume clean lifecycle"));
-    finish_locator_builder_before_uncertified_drop(&activated);
     drop(activated);
 
     let reopened = RedbStore::open(&path.0).expect("dirty unusable-checkpoint reopen");
@@ -715,26 +592,6 @@ fn assert_dirty_reopen_reaches_exact_ends(path: &TestDatabasePath) {
     drop(session
             .finish(structural_end, historical_end)
             .expect("unusable-checkpoint exact ends"));
-}
-
-/// These fixtures deliberately omit graceful certification to exercise DIRTY
-/// fallback. Finish only their original nondurable builder before raw Drop;
-/// this writes no CLEAN record and changes no checkpoint or allocator bytes.
-fn finish_locator_builder_before_uncertified_drop(ports: &crate::RedbOperationalPorts) {
-    let original = ports
-        .begin_composite_read()
-        .expect("capture original startup source");
-    if original.locator_capability().is_pending() {
-        crate::locator_builder::start_locator_builder(
-            original.clone(),
-            Some(std::sync::Arc::clone(&ports.shared)),
-        )
-        .expect("request original admitted construction");
-    }
-    original
-        .locator_capability()
-        .wait_for_builder_for_test()
-        .expect("release the original builder's source before deliberate uncertified Drop");
 }
 
 fn allocator_bytes(ports: &crate::RedbOperationalPorts) -> (Vec<u8>, Vec<u8>) {
@@ -753,273 +610,4 @@ fn allocator_bytes(ports: &crate::RedbOperationalPorts) -> (Vec<u8>, Vec<u8>) {
         .value()
         .to_vec();
     (application, administration)
-}
-
-// A Fresh current-format native-command database supplies the exact full source.
-// Hook arming happens only AFTER its supported initial construction has finished.
-#[cfg(feature = "test-fixtures")]
-fn genuine_close_schedule_source(
-    controller: Option<crate::RedbTestController>,
-) -> (
-    crate::test_path::ScopedDirectory,
-    std::path::PathBuf,
-    crate::RedbOperationalPorts,
-) {
-    let directory = crate::test_path::ScopedDirectory::new("close-genuine-command-schedule");
-    native_source_admission::fresh_command_fixture(&directory.join(""));
-    let path = directory.join("db.redb");
-    let store = match controller {
-        Some(controller) => RedbStore::open_with_test_controller(&path, controller).unwrap(),
-        None => RedbStore::open(&path).unwrap(),
-    };
-    let mut session = store.begin_structural_evidence(inputs()).unwrap();
-    let structural_end = finish_structural(&mut session);
-    let (_catalog, historical_end) = validate_catalog_history(&mut session).unwrap().into_parts();
-    let opened = session.finish(structural_end, historical_end).unwrap();
-    let (_, _, _, dormant) = opened.into_parts();
-    let ports = dormant.into_operational_after_catalog_validation().unwrap();
-    if let Some(waiter) = ports.initial_native_dependency().unwrap() {
-        waiter.wait().unwrap();
-    }
-    {
-        let expected_text =
-            std::fs::read_to_string(directory.join("expected-outcomes.hex")).unwrap();
-        assert!(expected_text.len() <= 64 * 1024);
-        let lines: Vec<_> = expected_text.lines().take(3).collect();
-        assert_eq!(lines.len(), 2);
-        let expected = lines
-            .into_iter()
-            .map(|line| {
-                assert!(line.len() <= 32 * 1024 && line.len() % 2 == 0);
-                let bytes: Vec<_> = line
-                    .as_bytes()
-                    .chunks_exact(2)
-                    .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
-                    .collect();
-                codec::decode_stored_outcome_v1(&bytes)
-                    .unwrap()
-                    .into_parts()
-                    .0
-            })
-            .collect::<Vec<_>>();
-        let current = ports.begin_composite_read().unwrap();
-        let complete = current.locator_capability().require_complete().unwrap();
-        for outcome in &expected {
-            assert!(complete.has_command_at(outcome.commit_sequence()).unwrap());
-        }
-        let absent = expected[1].commit_sequence().checked_next().unwrap();
-        assert!(!complete.has_command_at(absent).unwrap());
-    }
-    (directory, path, ports)
-}
-
-#[cfg(feature = "test-fixtures")]
-fn independent_pending_close_capture(
-    ports: &crate::RedbOperationalPorts,
-    identity: u64,
-) -> crate::store::RedbReadAccess {
-    let root = crate::checkpoint_root::CheckpointRoot::new(
-        ports.shared.database.begin_read().unwrap(),
-        identity,
-    )
-    .unwrap()
-    .retain_engine_and_history(ports.shared.database.clone(), None);
-    let access = crate::store::RedbReadAccess::Current(
-        crate::checkpoint_root::CheckpointRootOwner::new(root),
-    );
-    assert!(access.locator_capability().is_pending());
-    access
-}
-
-// req: STO-032, REC-001, TXN-042
-#[cfg(feature = "test-fixtures")]
-#[test]
-fn graceful_close_drains_builder_waiting_for_publication_mutation_lease() {
-    use crate::hooks::{RedbCheckpointTestPoint, RedbCheckpointTestSchedule};
-    struct Release {
-        schedule: Option<RedbCheckpointTestSchedule>,
-        lease: Option<crate::gate::ExclusiveLease>,
-        close: Option<
-            std::thread::JoinHandle<(
-                crate::RedbOperationalPorts,
-                crate::GracefulCheckpointCloseReceiptV1,
-            )>,
-        >,
-    }
-    impl Drop for Release {
-        fn drop(&mut self) {
-            drop(self.schedule.take());
-            drop(self.lease.take());
-            if let Some(close) = self.close.take() {
-                let _ = close.join();
-            }
-        }
-    }
-    let (controller, schedule) = crate::RedbTestController::checkpoint_schedule();
-    let (_directory, path, ports) = genuine_close_schedule_source(Some(controller));
-    let mut release = Release {
-        schedule: Some(schedule),
-        lease: None,
-        close: None,
-    };
-    let pending = independent_pending_close_capture(&ports, 0x1633);
-    let capability = pending.locator_capability().clone();
-    let domain = ports.shared.database.locator_build_domain().clone();
-    let gate = ports.shared.locator_close_gate_for_test();
-    let before = checkpoint_storage_bytes(&ports);
-    {
-        let schedule = release.schedule.as_ref().unwrap();
-        schedule.arm(RedbCheckpointTestPoint::BeforeLocatorPublicationLease);
-        schedule.arm(RedbCheckpointTestPoint::LocatorCloseDrainWaiting);
-        schedule.arm(RedbCheckpointTestPoint::BeforeFinalCleanCommit);
-    }
-    crate::locator_builder::start_locator_builder(pending.clone(), Some(Arc::clone(&ports.shared)))
-        .unwrap();
-    eprintln!("locator close schedule phase=await_validated_publication");
-    release
-        .schedule
-        .as_ref()
-        .unwrap()
-        .wait(RedbCheckpointTestPoint::BeforeLocatorPublicationLease);
-    release.lease = Some(gate.acquire().unwrap());
-    release
-        .schedule
-        .as_ref()
-        .unwrap()
-        .release(RedbCheckpointTestPoint::BeforeLocatorPublicationLease);
-    gate.wait_for_queued(1);
-    assert_eq!(domain.registrations_for_test(), 1);
-    eprintln!("locator close schedule phase=worker_has_real_queued_mutation_ticket");
-    release.close = Some(std::thread::spawn(move || {
-        let receipt = ports.complete_graceful_close();
-        (ports, receipt)
-    }));
-    let schedule = release.schedule.as_ref().unwrap();
-    schedule.wait(RedbCheckpointTestPoint::LocatorCloseDrainWaiting);
-    assert!(capability.builder_active_for_close_test());
-    // The paused close owns the registration predicate mutex. Observe only
-    // the lock-free active bit here, then release its real atomic wait.
-    schedule.release(RedbCheckpointTestPoint::LocatorCloseDrainWaiting);
-    drop(release.lease.take());
-    schedule.wait(RedbCheckpointTestPoint::BeforeFinalCleanCommit);
-    assert!(!capability.builder_active_for_close_test());
-    assert_eq!(domain.registrations_for_test(), 0);
-    assert!(
-        capability.is_pending(),
-        "close cancellation must not fabricate completion"
-    );
-    drop(release.schedule.take());
-    let (ports, receipt) = release.close.take().unwrap().join().unwrap();
-    assert_eq!(
-        receipt.lifecycle(),
-        crate::GracefulLifecycleOutcomeV1::CleanCommitted,
-        "{receipt:?}"
-    );
-    assert_eq!(checkpoint_storage_bytes(&ports), before);
-    drop(pending);
-    drop(ports);
-    // The actual reopen below proves final native lock release after all protected pins retire.
-    let reopened =
-        open_cleanly(RedbStore::open(&path).expect("single reopen after publication drain"));
-    // The original close already proved source drain, exact CLEAN and final
-    // engine release. This new cold open has its own admitted construction;
-    // finish the supported native dependency before testing its separate close.
-    if let Some(waiter) = reopened.initial_native_dependency().unwrap() {
-        waiter.wait().unwrap();
-    }
-    let reopened_receipt = reopened.complete_graceful_close();
-    assert_eq!(
-        reopened_receipt.lifecycle(),
-        crate::GracefulLifecycleOutcomeV1::CleanCommitted,
-        "{reopened_receipt:?}"
-    );
-}
-
-// req: STO-032, REC-001, TXN-042
-#[cfg(feature = "test-fixtures")]
-#[test]
-fn graceful_close_extracts_global_queued_work_without_waiting_for_other_engine() {
-    use crate::hooks::{RedbCheckpointTestPoint, RedbCheckpointTestSchedule};
-    struct Release(Option<RedbCheckpointTestSchedule>);
-    impl Drop for Release {
-        fn drop(&mut self) {
-            drop(self.0.take());
-        }
-    }
-    let (_target_directory, target_path, target) = genuine_close_schedule_source(None);
-    let (controller, schedule) = crate::RedbTestController::checkpoint_schedule();
-    let (_other_directory, _other_path, other) = genuine_close_schedule_source(Some(controller));
-    let mut release = Release(Some(schedule));
-    release
-        .0
-        .as_ref()
-        .unwrap()
-        .arm(RedbCheckpointTestPoint::BeforeLocatorJobSourceRelease);
-    let other_pending = independent_pending_close_capture(&other, 0x1634);
-    let other_capability = other_pending.locator_capability().clone();
-    let other_domain = other.shared.database.locator_build_domain().clone();
-    crate::locator_builder::start_locator_builder(
-        other_pending.clone(),
-        Some(Arc::clone(&other.shared)),
-    )
-    .unwrap();
-    release
-        .0
-        .as_ref()
-        .unwrap()
-        .wait(RedbCheckpointTestPoint::BeforeLocatorJobSourceRelease);
-    let pending = independent_pending_close_capture(&target, 0x1635);
-    let capability = pending.locator_capability().clone();
-    let domain = target.shared.database.locator_build_domain().clone();
-    let before = checkpoint_storage_bytes(&target);
-    crate::locator_builder::start_locator_builder(
-        pending.clone(),
-        Some(Arc::clone(&target.shared)),
-    )
-    .unwrap();
-    assert!(crate::locator_builder::global_queue_contains_source_for_test(&pending));
-    assert!(capability.builder_active_for_close_test());
-    assert_eq!(domain.registrations_for_test(), 1);
-    let receipt = target.complete_graceful_close();
-    assert_eq!(
-        receipt.lifecycle(),
-        crate::GracefulLifecycleOutcomeV1::CleanCommitted,
-        "{receipt:?}"
-    );
-    assert_eq!(checkpoint_storage_bytes(&target), before);
-    assert!(!crate::locator_builder::global_queue_contains_source_for_test(&pending));
-    assert_eq!(domain.registrations_for_test(), 0);
-    assert!(!capability.builder_active_for_close_test());
-    assert!(capability.is_pending());
-    assert!(other_capability.builder_active_for_close_test());
-    assert_eq!(other_domain.registrations_for_test(), 1);
-    assert!(!other_domain.is_cancelled());
-    // The target completed while the other database's actual worker stayed paused.
-    drop(release.0.take());
-    let other_receipt = other.complete_graceful_close();
-    assert_eq!(
-        other_receipt.lifecycle(),
-        crate::GracefulLifecycleOutcomeV1::CleanCommitted,
-        "{other_receipt:?}"
-    );
-    drop(other_pending);
-    drop(other);
-    drop(target);
-    assert!(
-        RedbStore::open(&target_path).is_err(),
-        "protected pending source still retains the actual native writer lock"
-    );
-    drop(pending);
-    drop(capability);
-    // The actual reopen below proves final native lock release after all protected pins retire.
-    let reopened = open_cleanly(
-        RedbStore::open(&target_path).expect("single reopen after queued job extraction"),
-    );
-    if let Some(waiter) = reopened.initial_native_dependency().unwrap() {
-        waiter.wait().unwrap();
-    }
-    assert_eq!(
-        reopened.complete_graceful_close().lifecycle(),
-        crate::GracefulLifecycleOutcomeV1::CleanCommitted
-    );
 }

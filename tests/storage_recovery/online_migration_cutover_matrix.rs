@@ -1186,7 +1186,7 @@ async fn real_daemon_gate_a_online_migration_and_attached_follower_cut_over_unde
         );
     }
 
-    // Cleanly stop follower and primary, then cold-restart primary to prove `locator.riffsnapshot` + startup validation!
+    // Cleanly stop follower and primary, then cold-restart primary to prove startup validation.
     fixture.stop(&mut follower);
     fixture.stop(&mut primary);
     let mut restarted_primary = fixture.start("primary", None);

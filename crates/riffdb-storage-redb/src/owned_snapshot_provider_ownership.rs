@@ -1,6 +1,4 @@
 //! Native source ownership charged before retaining it in an exact provider.
-#[cfg(test)]
-use std::sync::Arc;
 
 use riffdb_storage_api::{StorageError, StorageErrorKind};
 use riffdb_types::exact_provider_budget_v1::{ProviderBudget, SharedOwnershipCharge};
@@ -9,15 +7,21 @@ use super::RedbOwnedSnapshot;
 use crate::error::storage_error;
 use crate::store::RedbReadAccess;
 
+static NATIVE_PROVIDER_ADMISSION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// One bounded numerical plan covers both provider discovery and attachment.
+/// Lock order is global admission, stable sharing-family guards, then engine
+/// attachment guards and provider accounting.
+pub(crate) fn native_provider_admission_gate()
+-> Result<std::sync::MutexGuard<'static, ()>, StorageError> {
+    NATIVE_PROVIDER_ADMISSION
+        .lock()
+        .map_err(|_| storage_error(StorageErrorKind::Unavailable))
+}
+
 pub(crate) struct ProviderSnapshotOwnership {
-    // Source descriptors remain charged through every snapshot/source-pin
-    // clone. Actual engine owners separately share each physical cache charge.
-    _generation: SharedOwnershipCharge,
-    // A complete checkpoint's generation charge, or a pending checkpoint's
-    // fixed ownership/graph marker. Pending completion admits its full data
-    // charge before it can become visible through the captured capability.
-    _checkpoint_generation: Option<SharedOwnershipCharge>,
     // The final retirement ticket also retains this fixed source charge.
+    // Actual engine owners separately share each physical cache charge.
     _source: SharedOwnershipCharge,
     // Last: queued native descriptors retain the numerical source charge until
     // bounded retirement has released their actual physical allocations.
@@ -36,7 +40,6 @@ impl ProviderSnapshotOwnership {
         >,
         budget: &ProviderBudget,
     ) -> Result<riffdb_types::OwnedCapacitySharedV1<Self>, StorageError> {
-        let generation = access.locator_capability().require_complete()?.clone();
         let root = match access {
             RedbReadAccess::Current(root) | RedbReadAccess::Durable(root) => (root).clone(),
             RedbReadAccess::Composite(view) => view.checkpoint_root_shared(),
@@ -44,12 +47,6 @@ impl ProviderSnapshotOwnership {
         let primary_engine = root
             .engine_custody()
             .ok_or_else(|| storage_error(StorageErrorKind::Unavailable))?;
-        let checkpoint_capability = match access {
-            RedbReadAccess::Composite(view) => {
-                Some(view.checkpoint_root_shared().locator_capability().clone())
-            }
-            _ => None,
-        };
         let resolver = root.history_resolver_shared();
         let resolver_bound = resolver
             .map(|resolver| {
@@ -71,56 +68,22 @@ impl ProviderSnapshotOwnership {
             crate::locator_memory::LocatorAllocationClass::Ordinary,
             std::mem::size_of::<ProviderSnapshotOwnership>() + 64,
         )?;
-        // Completion installation uses this same bounded gate. A checkpoint
-        // still pending at preflight cannot grow between this complete plan's
-        // reserve and its immutable provider-graph attachment.
-        let _admission = crate::locator_capability::native_provider_admission_gate()?;
-        let current_pool = (generation.provider_family_pool()).clone();
-        let capability_pool = access.locator_capability().provider_family_pool()?;
-        if !current_pool.same_provider_family(&capability_pool) {
-            return Err(storage_error(StorageErrorKind::InvariantViolation));
-        }
-        let checkpoint_pool = checkpoint_capability
-            .as_ref()
-            .map(|capability| capability.provider_family_pool())
-            .transpose()?;
-        // Four closed sharing domains at most: current/checkpoint locator
-        // generations, original receipt sources, and the composite overlay.
-        // Each admission consults cached physical counters, never a graph walk.
-        let current_family = current_pool.provider_accounting_family()?;
-        let (suffix_family, overlay_family) = match access {
-            RedbReadAccess::Composite(view) => (
+        let _admission = native_provider_admission_gate()?;
+        // Two closed sharing domains at most: original receipt sources and the
+        // composite overlay. Each admission consults cached physical counters.
+        let mut families = match access {
+            RedbReadAccess::Composite(view) => [
                 view.changelog_suffix()
                     .provider_ownership_family()?
                     .cloned(),
                 view.overlay().provider_ownership_family().cloned(),
-            ),
-            _ => (None, None),
+            ],
+            _ => [None, None],
         };
-        let checkpoint_family = checkpoint_pool
-            .as_ref()
-            .map(|pool| pool.provider_accounting_family().cloned())
-            .transpose()?;
-        // Fixed arrays keep the complete preflight free of unadmitted heaps.
-        let mut families = [
-            Some((current_family).clone()),
-            checkpoint_family,
-            suffix_family,
-            overlay_family,
-        ];
-        families.sort_unstable_by_key(|family| {
-            family
-                .as_ref()
-                .map_or(usize::MAX, |family| family.identity())
-        });
-        for index in 1..4 {
-            if matches!((&families[index - 1], &families[index]),
-                (Some(first), Some(second)) if first.same_family(second))
-            {
-                families[index - 1] = None;
-            }
+        if matches!(&families, [Some(first), Some(second)] if first.same_family(second)) {
+            families[1] = None;
         }
-        let [first, second, third, fourth] = &families;
+        let [first, second] = &families;
         let mut family_guards = [
             first
                 .as_ref()
@@ -131,22 +94,6 @@ impl ProviderSnapshotOwnership {
                 })
                 .transpose()?,
             second
-                .as_ref()
-                .map(|family| {
-                    family
-                        .lock()
-                        .map_err(|_| storage_error(StorageErrorKind::Unavailable))
-                })
-                .transpose()?,
-            third
-                .as_ref()
-                .map(|family| {
-                    family
-                        .lock()
-                        .map_err(|_| storage_error(StorageErrorKind::Unavailable))
-                })
-                .transpose()?,
-            fourth
                 .as_ref()
                 .map(|family| {
                     family
@@ -166,15 +113,6 @@ impl ProviderSnapshotOwnership {
                     .checked_add(needed)
                     .ok_or_else(|| storage_error(StorageErrorKind::LimitExceeded))
             })?;
-        let current_binding = access
-            .locator_capability()
-            .prepare_provider_binding(budget)?;
-        let checkpoint_binding = match &checkpoint_capability {
-            Some(checkpoint) if !checkpoint.same_construction(access.locator_capability()) => {
-                Some(checkpoint.prepare_provider_binding(budget)?)
-            }
-            _ => None,
-        };
         let primary_needed = primary_engine.provider_ownership_needed(budget)?;
         let derived_needed = match derived_engine {
             Some(derived) if !primary_engine.is_writable_owner(derived) => {
@@ -210,7 +148,7 @@ impl ProviderSnapshotOwnership {
         let mut work = budget
             .reserve(total)
             .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
-        let [first, second, third, fourth] = &mut family_guards;
+        let [first, second] = &mut family_guards;
         let first_plan = first
             .as_mut()
             .map(|family| {
@@ -227,40 +165,7 @@ impl ProviderSnapshotOwnership {
                     .map_err(|_| storage_error(StorageErrorKind::Unavailable))
             })
             .transpose()?;
-        let third_plan = third
-            .as_mut()
-            .map(|family| {
-                family
-                    .prepare_provider_ownership(&mut work, budget)
-                    .map_err(|_| storage_error(StorageErrorKind::Unavailable))
-            })
-            .transpose()?;
-        let fourth_plan = fourth
-            .as_mut()
-            .map(|family| {
-                family
-                    .prepare_provider_ownership(&mut work, budget)
-                    .map_err(|_| storage_error(StorageErrorKind::Unavailable))
-            })
-            .transpose()?;
-        let family_plans = [first_plan, second_plan, third_plan, fourth_plan];
-        let marker_for =
-            |family: &riffdb_types::exact_provider_budget_v1::PhysicalOwnershipFamily| {
-                families
-                    .iter()
-                    .position(|candidate| {
-                        candidate
-                            .as_ref()
-                            .is_some_and(|candidate| candidate.same_family(family))
-                    })
-                    .and_then(|index| family_plans[index].as_ref().map(|plan| plan.marker()))
-                    .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))
-            };
-        let generation_owner = marker_for(current_family)?;
-        let checkpoint_owner = checkpoint_pool
-            .as_ref()
-            .map(|pool| marker_for(pool.provider_accounting_family()?))
-            .transpose()?;
+        let family_plans = [first_plan, second_plan];
         // Keep both bounded engine slots locked and all new charges PRIVATE
         // until every remaining plan piece has passed its fallible preparation.
         let primary_plan = primary_engine.prepare_provider_ownership_from(&mut work, budget)?;
@@ -291,16 +196,10 @@ impl ProviderSnapshotOwnership {
         // Every remaining operation only transfers already prepared ownership.
         let ownership = riffdb_types::OwnedCapacitySharedV1::new(ProviderSnapshotOwnership {
             _source: source,
-            _generation: generation_owner.clone(),
-            _checkpoint_generation: checkpoint_owner.clone(),
             _retirement: retirement,
         });
         for plan in family_plans.into_iter().flatten() {
             plan.commit();
-        }
-        current_binding.commit(generation_owner);
-        if let (Some(binding), Some(marker)) = (checkpoint_binding, checkpoint_owner) {
-            binding.commit(marker);
         }
         primary_plan.commit();
         if let Some(derived_plan) = derived_plan {
@@ -328,7 +227,7 @@ impl RedbOwnedSnapshot {
             }
             return Err(storage_error(StorageErrorKind::Unavailable));
         }
-        self.request_locator_construction()?;
+        self.verify_snapshot_custody()?;
         if self.derived.is_some() != self._derived_engine.is_some() {
             return Err(storage_error(StorageErrorKind::Unavailable));
         }
@@ -336,9 +235,7 @@ impl RedbOwnedSnapshot {
     }
 
     /// First-party exact providers retain native source ownership in the same
-    /// aggregate budget as their own state. The requested logical source must
-    /// be complete; a retained checkpoint may remain pending with its future
-    /// completion bound to this same budget graph.
+    /// aggregate budget as their own state.
     #[doc(hidden)]
     pub fn with_provider_ownership_admitted_v1(
         mut self,
@@ -357,7 +254,6 @@ mod tests {
     include!("owned_snapshot_root_weak_tests.rs");
     use super::*;
     use crate::locator_memory::LocatorAllocationClass;
-    use crate::transient::LocatorGeneration;
     use riffdb_storage_api::OwnedSnapshotReader;
     use riffdb_types::exact_provider_budget_v1::EXACT_PROVIDER_BUDGET_BYTES;
 
@@ -392,15 +288,7 @@ mod tests {
         )
         .unwrap();
         write.commit().unwrap();
-        let generation = LocatorGeneration::rebuild_from_segments(
-            [Ok(Arc::new(segment))],
-            LocatorAllocationClass::Ordinary,
-        )
-        .unwrap();
-        store
-            .shared
-            .bind_test_locator_generation(generation)
-            .unwrap();
+        store.shared.republish_test_root().unwrap();
         let ports = crate::RedbOperationalPorts {
             shared: store.shared.clone(),
         };
@@ -409,7 +297,7 @@ mod tests {
         (scope, store, snapshot)
     }
 
-    fn pending_checkpoint_composite_fixture() -> (
+    fn checkpoint_composite_fixture() -> (
         crate::test_path::ScopedDirectory,
         crate::RedbStore,
         RedbOwnedSnapshot,
@@ -422,7 +310,7 @@ mod tests {
         let (base_segment, base_bytes) = segment(vec![capsule(first)], None);
         let (suffix_segment, suffix_bytes) =
             segment(vec![capsule(second)], Some(base_segment.segment_digest()));
-        let scope = crate::test_path::ScopedDirectory::new("provider-pending-checkpoint-composite");
+        let scope = crate::test_path::ScopedDirectory::new("provider-checkpoint-composite");
         let mut store = crate::RedbStore::open(scope.join("db.redb")).unwrap();
         // A Fresh V3 store; the base command and its allocators are planted
         // under one direct receipt, so the receipt tail covers them.
@@ -476,17 +364,12 @@ mod tests {
             shared: store.shared.clone(),
         };
         let root = ports.begin_read().unwrap().into_shared().unwrap();
-        assert!(root.locator_capability().is_pending());
         let base_view = riffdb_types::OwnedCapacitySharedV1::new(
             crate::composite_view::RedbCompositeViewBuilder::from_root(root.clone(), [0; 32])
                 .unwrap()
                 .freeze(),
         );
-        let generation = LocatorGeneration::rebuild_from_segments(
-            [Ok(Arc::new(base_segment)), Ok(Arc::new(suffix_segment))],
-            LocatorAllocationClass::Ordinary,
-        )
-        .unwrap();
+        let database_id = base_segment.database_id();
         let mut stage =
             crate::composite_view::RedbCompositeMutationStage::from_published(&base_view).unwrap();
         let next_application = crate::codec::encode_application_sequence_allocator_v1(
@@ -533,11 +416,11 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-        stage.set_locator_generation(generation).unwrap();
+        let _ = suffix_segment;
         let view = stage
             .seal_encoded_frame(
                 riffdb_storage_api::CompositeFrameKindV1::Command,
-                root.locator_capability().source_binding().unwrap().0,
+                database_id,
                 Some(first),
                 Some(second),
                 AdministrationSequence::new(2),
@@ -552,170 +435,6 @@ mod tests {
             riffdb_types::OwnedCapacitySharedV1::new(view),
         ));
         (scope, store, snapshot, root)
-    }
-
-    // req: OQ-040, TXN-042, STO-032
-    #[test]
-    fn complete_provider_composite_admits_pending_checkpoint_and_charges_future_completion() {
-        let (_scope, _store, snapshot, root) = pending_checkpoint_composite_fixture();
-        let budget = ProviderBudget::new();
-        let snapshot = snapshot
-            .with_provider_ownership_admitted_v1(&budget)
-            .unwrap();
-        let view_generation = snapshot
-            .access
-            .locator_capability()
-            .require_complete()
-            .unwrap();
-        assert!(
-            view_generation
-                .has_command_at(riffdb_types::CommitSequence::first())
-                .unwrap()
-        );
-        assert!(
-            view_generation
-                .has_command_at(riffdb_types::CommitSequence::new(2).unwrap())
-                .unwrap()
-        );
-        assert!(root.locator_capability().is_pending());
-        assert_eq!(
-            root.locator_capability()
-                .require_complete()
-                .err()
-                .unwrap()
-                .kind(),
-            StorageErrorKind::Unavailable
-        );
-        assert!(
-            snapshot
-                .provider_ownership
-                .as_ref()
-                .unwrap()
-                ._checkpoint_generation
-                .is_some()
-        );
-        let base = RedbReadAccess::Current(root.clone());
-        let generation = LocatorGeneration::rebuild_from_access_with_owner(
-            &base,
-            root.locator_capability().construction_owner().unwrap(),
-            LocatorAllocationClass::Ordinary,
-            || false,
-        )
-        .unwrap();
-        let before = budget.observation().unwrap();
-        let occupied = budget
-            .reserve(EXACT_PROVIDER_BUDGET_BYTES - before.fixed_owner_bytes - before.owned_bytes)
-            .unwrap();
-        assert_eq!(
-            root.locator_capability()
-                .install_generation(generation.clone())
-                .err()
-                .unwrap()
-                .kind(),
-            StorageErrorKind::Unavailable
-        );
-        assert!(root.locator_capability().is_pending());
-        assert_eq!(
-            budget.observation().unwrap().owned_bytes,
-            before.owned_bytes
-        );
-        drop(occupied);
-        root.locator_capability()
-            .install_generation(generation)
-            .unwrap();
-        let complete = root.locator_capability().require_complete().unwrap();
-        assert!(
-            complete
-                .has_command_at(riffdb_types::CommitSequence::first())
-                .unwrap()
-        );
-        assert!(
-            !complete
-                .has_command_at(riffdb_types::CommitSequence::new(2).unwrap())
-                .unwrap()
-        );
-        assert!(budget.observation().unwrap().owned_bytes > before.owned_bytes);
-        assert!(
-            view_generation
-                .has_command_at(riffdb_types::CommitSequence::new(2).unwrap())
-                .unwrap()
-        );
-    }
-
-    // req: OQ-040, TXN-042, STO-032
-    #[test]
-    fn pending_checkpoint_foreign_graph_refuses_before_attaching_complete_view() {
-        let (_scope, _store, snapshot, root) = pending_checkpoint_composite_fixture();
-        let attached = ProviderBudget::new();
-        {
-            let _admission = crate::locator_capability::native_provider_admission_gate().unwrap();
-            let pending = root.locator_capability();
-            let mut work = attached
-                .reserve(pending.provider_ownership_needed(&attached).unwrap() + 128)
-                .unwrap();
-            pending
-                .admit_provider_ownership_from(&mut work, &attached)
-                .unwrap();
-            drop(work);
-        }
-        let foreign = ProviderBudget::new();
-        let generation = snapshot
-            .access
-            .locator_capability()
-            .require_complete()
-            .unwrap()
-            .clone();
-        assert_eq!(
-            snapshot
-                .with_provider_ownership_admitted_v1(&foreign)
-                .err()
-                .unwrap()
-                .kind(),
-            StorageErrorKind::Unavailable
-        );
-        assert_eq!(foreign.observation().unwrap().owned_bytes, 0);
-        assert_eq!(foreign.observation().unwrap().reserved_bytes, 0);
-        // Failed checkpoint preflight must leave the view free to join the
-        // checkpoint's original graph, rather than strand a foreign charge.
-        assert!(generation.provider_ownership_needed(&attached).unwrap() > 0);
-    }
-
-    // req: OQ-040, TXN-042
-    #[test]
-    fn provider_native_snapshot_admission_counts_generation_and_retains_alias_charge() {
-        let (_scope, _store, snapshot) = fixture();
-        let budget = ProviderBudget::new();
-        let generation = snapshot
-            .access
-            .locator_capability()
-            .require_complete()
-            .unwrap();
-        let native_bound = generation.retained_ownership_bound().unwrap();
-        let snapshot = snapshot
-            .with_provider_ownership_admitted_v1(&budget)
-            .unwrap();
-        let owned = budget.observation().unwrap().owned_bytes;
-        assert!(owned >= native_bound + crate::store::PRIMARY_REDB_CACHE_SIZE_BYTES as u64);
-        let alias = snapshot.clone();
-        assert_eq!(budget.observation().unwrap().owned_bytes, owned);
-        drop(snapshot);
-        assert_eq!(budget.observation().unwrap().owned_bytes, owned);
-        // A second source descriptor shares the immutable generation owner.
-        let next = RedbOwnedSnapshot::from_read_access(alias.access.clone())
-            .with_provider_ownership_admitted_v1(&budget)
-            .unwrap();
-        let next_owned = budget.observation().unwrap().owned_bytes;
-        let source_charge = next.provider_ownership.as_ref().unwrap()._source.bytes();
-        assert_eq!(next_owned, owned + source_charge);
-        drop(next);
-        assert!(
-            budget.observation().unwrap().owned_bytes >= owned,
-            "the live alias remains charged while retired source cleanup may also be pending"
-        );
-        drop(alias);
-        // The database's actual generation still owns its one attached charge;
-        // queued source descriptors may conservatively retain additional bytes.
-        assert!(budget.observation().unwrap().owned_bytes >= native_bound);
     }
 
     // req: OQ-040, TXN-042, STO-032
@@ -738,8 +457,7 @@ mod tests {
             .with_provider_ownership_admitted_v1(&budget)
             .unwrap();
         let before = budget.observation().unwrap();
-        // The second source shares the exact existing root, generation and
-        // actual engine. Only its separate bounded control owner is new.
+        // The second source shares the exact existing root and actual engine. Only its separate bounded control owner is new.
         let second = RedbOwnedSnapshot::from_read_access(first.access.clone());
         let other_build = budget
             .reserve(
@@ -782,97 +500,7 @@ mod tests {
 
     // req: OQ-040, TXN-042
     #[test]
-    fn competing_provider_families_share_one_native_generation_attachment() {
-        let (_scope, _store, snapshot) = fixture();
-        let budget = ProviderBudget::new();
-        let start = Arc::new(std::sync::Barrier::new(3));
-        let mut jobs = Vec::new();
-        for _ in 0..2 {
-            let source = snapshot.clone();
-            let budget = budget.clone();
-            let start = start.clone();
-            jobs.push(std::thread::spawn(move || {
-                start.wait();
-                source.with_provider_ownership_admitted_v1(&budget).unwrap()
-            }));
-        }
-        start.wait();
-        let first = jobs.remove(0).join().unwrap();
-        let second = jobs.remove(0).join().unwrap();
-        let first_owner = first.provider_ownership.as_ref().unwrap();
-        let second_owner = second.provider_ownership.as_ref().unwrap();
-        assert!(
-            first_owner
-                ._generation
-                .same_allocation(&second_owner._generation)
-        );
-        let _admission = crate::locator_capability::native_provider_admission_gate().unwrap();
-        let family = first
-            .access
-            .locator_capability()
-            .provider_family_pool()
-            .unwrap();
-        let checkpoint = match &first.access {
-            RedbReadAccess::Composite(view) => Some(
-                view.checkpoint_root_shared()
-                    .locator_capability()
-                    .provider_family_pool()
-                    .unwrap(),
-            ),
-            _ => None,
-        };
-        // Physical reclamation legitimately changes the family balance. Hold
-        // its bounded guards until the exact whole-budget observation completes.
-        let family_guard = family.lock_provider_family().unwrap();
-        let checkpoint_guard = match &checkpoint {
-            Some(checkpoint) if !family.same_provider_family(checkpoint) => {
-                Some(checkpoint.lock_provider_family().unwrap())
-            }
-            _ => None,
-        };
-        let native_owned = family_guard.provider_owned_bytes()
-            + checkpoint_guard
-                .as_ref()
-                .map_or(0, |guard| guard.provider_owned_bytes());
-        let metadata_root = match &first.access {
-            RedbReadAccess::Current(root) | RedbReadAccess::Durable(root) => (root).clone(),
-            RedbReadAccess::Composite(view) => view.checkpoint_root_shared(),
-        };
-        let shared_metadata = metadata_root.provider_metadata_charge_bytes()
-            + metadata_root
-                .history_resolver_shared()
-                .map_or(0, |resolver| {
-                    resolver.provider_metadata_cell().owned_bytes().unwrap()
-                })
-            + match &first.access {
-                RedbReadAccess::Composite(view) => view.provider_metadata_charge_bytes(),
-                _ => 0,
-            };
-        assert_eq!(
-            budget.observation().unwrap().owned_bytes,
-            native_owned
-                + shared_metadata
-                + first_owner._source.bytes()
-                + second_owner._source.bytes()
-                + match &first.access {
-                    RedbReadAccess::Current(root) | RedbReadAccess::Durable(root) =>
-                        root.engine_custody().unwrap().provider_charge_bytes(),
-                    RedbReadAccess::Composite(view) => view
-                        .checkpoint_root_shared()
-                        .engine_custody()
-                        .unwrap()
-                        .provider_charge_bytes(),
-                }
-                + first
-                    ._derived_engine
-                    .as_ref()
-                    .map_or(0, |engine| engine.provider_charge_bytes())
-        );
-    }
-
-    // req: OQ-040, TXN-042
-    #[test]
-    fn foreign_provider_graph_cannot_reuse_an_attached_native_generation_charge() {
+    fn foreign_provider_graph_cannot_reuse_an_attached_engine_charge() {
         let (_scope, _store, snapshot) = fixture();
         let first = ProviderBudget::new();
         let owner = snapshot
@@ -917,51 +545,6 @@ mod tests {
 
     // req: OQ-040, TXN-042
     #[test]
-    fn provider_native_partial_capacity_refuses_before_attaching_generation() {
-        let (_scope, _store, snapshot) = fixture();
-        let budget = ProviderBudget::new();
-        let generation_bytes = snapshot
-            .access
-            .locator_capability()
-            .require_complete()
-            .unwrap()
-            .retained_ownership_bound()
-            .unwrap();
-        let fixed = budget.observation().unwrap().fixed_owner_bytes;
-        let occupied = budget
-            .reserve(EXACT_PROVIDER_BUDGET_BYTES - fixed - generation_bytes)
-            .unwrap();
-        assert_eq!(
-            snapshot
-                .clone()
-                .with_provider_ownership_admitted_v1(&budget)
-                .err()
-                .unwrap()
-                .kind(),
-            StorageErrorKind::Unavailable
-        );
-        assert_eq!(
-            budget.observation().unwrap().owned_bytes,
-            0,
-            "the complete native capture must fit before its first immutable attachment"
-        );
-        drop(occupied);
-        assert_eq!(budget.observation().unwrap().reserved_bytes, 0);
-        let later_graph = ProviderBudget::new();
-        let admitted = snapshot.with_provider_ownership_admitted_v1(&later_graph)
-            .expect("refusal cannot leave either engine, capability or native family bound to the failed graph");
-        assert!(
-            admitted
-                .provider_ownership
-                .as_ref()
-                .unwrap()
-                .belongs_to(&later_graph)
-        );
-        assert_eq!(budget.observation().unwrap().owned_bytes, 0);
-    }
-
-    // req: OQ-040, TXN-042
-    #[test]
     fn provider_source_charge_survives_bounded_native_descriptor_retirement() {
         use crate::locator_memory::{
             ChargedLocatorAllocation, LocatorOwner, LocatorRetireContents, NativeLocatorPool,
@@ -988,8 +571,6 @@ mod tests {
         let retirement = LocatorOwner::try_new(&pool, LocatorAllocationClass::Ordinary).unwrap();
         retirement.attach_provider_charge(source.clone()).unwrap();
         let ownership = ProviderSnapshotOwnership {
-            _generation: budget.reserve(1024).unwrap().commit().unwrap(),
-            _checkpoint_generation: None,
             _source: source,
             _retirement: retirement,
         };
@@ -1006,36 +587,5 @@ mod tests {
             pool.drain_retired_step();
         }
         assert_eq!(budget.observation().unwrap().owned_bytes, 0);
-    }
-
-    // req: OQ-040, TXN-042
-    #[test]
-    fn provider_native_pending_directory_never_admits_zero_owned_bytes() {
-        let scope = crate::test_path::ScopedDirectory::new("provider-pending-generation");
-        let mut store = crate::RedbStore::open(scope.join("db.redb")).unwrap();
-        store
-            .initialize_database(
-                riffdb_types::DatabaseId::from_unix_milliseconds_and_random(
-                    1_700_000_000_000,
-                    [0x76; 10],
-                )
-                .unwrap(),
-            )
-            .unwrap();
-        let ports = crate::RedbOperationalPorts {
-            shared: store.shared.clone(),
-        };
-        let snapshot = ports.open_owned_snapshot().unwrap();
-        let access = snapshot.complete_logical_access_for_test();
-        let budget = ProviderBudget::new();
-        assert_eq!(
-            ProviderSnapshotOwnership::admit(access, None, &budget)
-                .err()
-                .unwrap()
-                .kind(),
-            StorageErrorKind::Unavailable
-        );
-        assert_eq!(budget.observation().unwrap().owned_bytes, 0);
-        assert_eq!(budget.observation().unwrap().reserved_bytes, 0);
     }
 }

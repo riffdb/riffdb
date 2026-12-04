@@ -58,35 +58,6 @@ fn fresh_operational() -> (
     super::native_source_command_fixture::append_journaled(&ports, 1).unwrap();
     (directory, ports)
 }
-// The component-only Fresh fixture intentionally leaves native locator work
-// Pending. Commands need the same real builder completion as ordinary startup;
-// this does not construct a Source worker, warm Source state, or fabricate absence.
-fn join_actual_native_command_prerequisite(ports: &crate::RedbOperationalPorts) {
-    let access = ports.begin_composite_read().unwrap();
-    assert!(access.locator_capability().is_pending());
-    assert_eq!(
-        access
-            .locator_capability()
-            .require_complete()
-            .err()
-            .unwrap()
-            .kind(),
-        StorageErrorKind::Unavailable
-    );
-    crate::locator_builder::start_locator_builder(access.clone(), Some(Arc::clone(&ports.shared)))
-        .unwrap();
-    access
-        .locator_capability()
-        .wait_for_builder_for_test()
-        .unwrap();
-    access.locator_capability().require_complete().unwrap();
-    ports
-        .begin_composite_read()
-        .unwrap()
-        .locator_capability()
-        .require_complete()
-        .unwrap();
-}
 fn actual_allocator_bytes(ports: &crate::RedbOperationalPorts) -> u64 {
     let read = ports.shared.database.begin_read().unwrap();
     let meta = read.open_table(crate::layout::META).unwrap();
@@ -369,7 +340,6 @@ fn actual_source_publication_window_refuses_census_before_old_root_changes() {
 #[test]
 fn ordinary_admitted_command_preserves_census_and_does_not_borrow_source_capacity() {
     let (_directory, ports) = fresh(None);
-    join_actual_native_command_prerequisite(&ports);
     let initial = finish(SourceUsageCensus::start(&ports).unwrap());
     let census = SourceUsageCensus::start(&ports).unwrap();
     let budget = ports.shared.database.source_working_budget();

@@ -41,7 +41,6 @@ fn unknown_file_fixture() -> (
 #[test]
 fn actual_primary_context_reads_same_published_checkpoint_and_keeps_compiled_writes_independent() {
     let (_root, ports, active) = fixture();
-    join_actual_cold_locator_prerequisite(&ports);
     // The ordinary command published this view before any source worker exists.
     assert!(matches!(
         ports.begin_composite_read().unwrap(),
@@ -161,7 +160,6 @@ fn actual_primary_context_requires_closed_backend_provenance_and_preserves_ordin
     let (_root, ports) = unknown_file_fixture();
     let (_known_root, known_ports, _) = fixture();
     let known_prefix = known_ports.capture_original_prefix_retention().unwrap();
-    join_actual_cold_locator_prerequisite(&ports);
     let budget = ports.shared.database.source_working_budget();
     let before = budget.observation().unwrap();
     assert!(
@@ -205,7 +203,6 @@ fn actual_primary_context_requires_closed_backend_provenance_and_preserves_ordin
 fn actual_primary_context_forgotten_children_retain_same_base_engine_after_outer_ports_close() {
     for kind in [0_u8, 1, 2, 3] {
         let (root, ports, _) = fixture();
-        join_actual_cold_locator_prerequisite(&ports);
         let weak_engine = ports
             .shared
             .database
@@ -295,7 +292,6 @@ fn actual_primary_context_forgotten_children_retain_same_base_engine_after_outer
 #[test]
 fn actual_primary_context_normal_drop_releases_new_charge_and_final_base_engine() {
     let (root, ports, _) = fixture();
-    join_actual_cold_locator_prerequisite(&ports);
     let weak_engine = ports
         .shared
         .database

@@ -82,7 +82,6 @@ fn assert_file_released(path: &Path) {
 #[test]
 fn source_native_read_preadmits_peak_on_actual_prefix_ledger_and_keeps_all_children_charged() {
     let (root, ports, _) = fixture();
-    join_actual_cold_locator_prerequisite(&ports);
     let path = artifact(&root, false);
     let handoff = handoff(&path, true);
     let peak = handoff.peak_bytes();
@@ -212,7 +211,6 @@ fn source_native_read_early_return_destroys_native_custody_before_refund() {
 #[test]
 fn source_native_read_keeps_ordinary_compiled_writes_independent_of_its_full_ledger() {
     let (root, ports, _) = fixture();
-    join_actual_cold_locator_prerequisite(&ports);
     let path = artifact(&root, false);
     let handoff = handoff(&path, true);
     let prefix = ports.capture_original_prefix_retention().unwrap();

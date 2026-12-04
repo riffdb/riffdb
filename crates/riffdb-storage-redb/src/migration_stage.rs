@@ -463,13 +463,7 @@ impl RedbContractMigrationStage {
                     return Err(corrupt());
                 }
                 if let Some(journal) = read_journal_v2_read(&transaction, context.operation_id)? {
-                    validate_online_journal_witness(
-                        &transaction,
-                        &ports,
-                        receipt,
-                        &journal,
-                        history,
-                    )?;
+                    validate_online_journal_witness(&transaction, receipt, &journal, history)?;
                 } else if history.tail() != anchor_point {
                     return Err(corrupt());
                 }
@@ -581,17 +575,13 @@ impl RedbContractMigrationStage {
         capture_v3_history(&transaction)
     }
 
-    /// Materializes `<stage>.locator.riffsnapshot` and returns its SHA-256 digest.
-    pub fn persist_locator_snapshot(&self) -> Result<Option<[u8; 32]>, StorageError> {
+    /// Folds a source-mode stage's journal suffix into its database before
+    /// the stage is renamed into place. A follower stage has no suffix.
+    pub fn checkpoint_for_cutover(&self) -> Result<(), StorageError> {
         if self.ports.is_source_mode() {
             self.ports.checkpoint_journal_suffix_for_migration()?;
         }
-        if self.ports.shared.is_native_file_backend_for_snapshot() {
-            let db_path = self.ports.shared.database_path_for_snapshot();
-            let access = self.ports.begin_composite_read()?;
-            crate::locator_snapshot::build_or_extend_for_stage(db_path, &access)?;
-        }
-        locator_snapshot_digest(self.ports.shared.database_path_for_snapshot())
+        Ok(())
     }
 
     /// Consumes the private stage after a terminal coordinator result.
@@ -1545,13 +1535,14 @@ impl MigrationStagePort for RedbContractMigrationStage {
             return Err(MigrationStageError::Integrity);
         }
         if let Some((expected_hold, expected_anchor)) = self.online_anchor {
-            let locator_digest = if step == ContractMigrationJournalStepV1::ReadyForCutover
+            if step == ContractMigrationJournalStepV1::ReadyForCutover
                 && self.ports.is_source_mode()
             {
-                self.persist_locator_snapshot().map_err(stage_error)?
-            } else {
-                None
-            };
+                // The witness binds the complete materialized stage history.
+                self.ports
+                    .checkpoint_journal_suffix_for_migration()
+                    .map_err(stage_error)?;
+            }
             let access = self.ports.begin_stage_local_write().map_err(stage_error)?;
             let transaction = access.transaction().map_err(stage_error)?;
             let prior = read_journal_v2_raw(transaction, self.context.operation_id)
@@ -1585,7 +1576,8 @@ impl MigrationStagePort for RedbContractMigrationStage {
                 prior.witness().stage_v3_point(),
             )?;
             let next_witness = if step == ContractMigrationJournalStepV1::ReadyForCutover {
-                prior.witness().with_locator_snapshot_sha256(locator_digest)
+                // Command locators are redb rows (ADR-0420): no sidecar exists.
+                prior.witness().with_locator_snapshot_sha256(None)
             } else {
                 prior.witness()
             };
@@ -1701,7 +1693,7 @@ impl MigrationStagePort for RedbContractMigrationStage {
             let history = capture_v3_history(&transaction)
                 .map_err(stage_error)?
                 .ok_or(MigrationStageError::Integrity)?;
-            validate_online_witness_counts(&transaction, &self.ports, &journal.witness(), history)
+            validate_online_witness_counts(&transaction, &journal.witness(), history)
                 .map_err(stage_error)?;
             return Ok(());
         }
@@ -2686,22 +2678,6 @@ fn compute_migration_batch_digest(batch: &MigrationBatch) -> [u8; 32] {
     digest.finalize().into()
 }
 
-fn locator_snapshot_digest(
-    database_path: &std::path::Path,
-) -> Result<Option<[u8; 32]>, StorageError> {
-    Ok(
-        crate::locator_snapshot::read_locator_snapshot_bytes(database_path)?
-            .map(|bytes| Sha256::digest(&bytes).into()),
-    )
-}
-
-fn attach_locator_snapshot_digest(
-    witness: IncrementalMigrationWitnessV1,
-    digest: Option<[u8; 32]>,
-) -> IncrementalMigrationWitnessV1 {
-    witness.with_locator_snapshot_sha256(digest)
-}
-
 fn verify_raw_write_table_counts(
     transaction: &crate::store::StageLocalWriteTransaction,
     expected_entities: u64,
@@ -2739,7 +2715,6 @@ fn verify_raw_write_table_counts(
 
 fn validate_online_witness_counts(
     transaction: &redb::ReadTransaction,
-    ports: &RedbOperationalPorts,
     witness: &IncrementalMigrationWitnessV1,
     history: riffdb_storage_api::ChangelogHistoryStateV3,
 ) -> Result<(), StorageError> {
@@ -2765,18 +2740,11 @@ fn validate_online_witness_counts(
     {
         return Err(corrupt());
     }
-    if witness.locator_snapshot_sha256().is_some()
-        && ports.is_source_mode()
-        && locator_snapshot_digest(ports.shared.database_path_for_snapshot())?.is_none()
-    {
-        return Err(corrupt());
-    }
     Ok(())
 }
 
 fn validate_online_journal_witness(
     transaction: &redb::ReadTransaction,
-    ports: &RedbOperationalPorts,
     receipt: &OnlineContractMigrationReceiptV1,
     journal: &StoredContractMigrationJournalV2,
     history: riffdb_storage_api::ChangelogHistoryStateV3,
@@ -2792,7 +2760,7 @@ fn validate_online_journal_witness(
     {
         return Err(corrupt());
     }
-    validate_online_witness_counts(transaction, ports, &journal.witness(), history)
+    validate_online_witness_counts(transaction, &journal.witness(), history)
 }
 
 fn read_journal_v2_read(

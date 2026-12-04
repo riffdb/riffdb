@@ -302,34 +302,12 @@ fn validate_administration_tail(
     };
     let key = encode_audit_key(expected_last);
     // A command's service audits live inside its command segment and have no
-    // physical AUDIT row, so the transient index is normally their only lookup.
-    // On a bounded clean-close start that index is dormant by design, and the
-    // fail-closed join below reads `(None, None)` as corruption -- an intact
-    // database declaring itself corrupt on its first write.
-    //
-    // Warming the index here is not available: this runs on a write access with
-    // the mutation gate already held, and `ExclusiveGate` is a non-reentrant
-    // ticket lock. Instead use the same bounded fallback the read-only twin in
-    // `validate_administration_stream_readonly` already uses, which decodes at
-    // most the final command segment and takes no lease.
-    let derived = match access.command_audit_record(expected_last)? {
-        Some(indexed) => Some(indexed),
-        // Dormant only. With a warm index a miss is a real answer -- notably a
-        // sealed epoch that has not published yet -- and must not be overridden.
-        None if access.transient_indexes_dormant()? => {
-            // Read through the access rather than opening COMMITS from the write
-            // transaction directly. `validate_administration_tail` is also
-            // reached from the audit-append path, where the transaction has
-            // already been taken -- opening it there answered
-            // `InvariantViolation`, which surfaced as `storage_unavailable` on
-            // every commit subscription. The access-level range read is the same
-            // shape `command_member_at_write_access` already uses and is valid
-            // whether or not a live transaction remains.
-            command_audit_at_command_tail(access, expected_last)?
-        }
-        None => None,
-    }
-    .map(StoredAdministrationAuditRecordV1::Service);
+    // physical AUDIT row. Its audit-sequence locator row, read through this
+    // writer's own view (staged and sealed commands included), answers; its
+    // absence is authoritative for that view (ADR-0420 decision 4).
+    let derived = access
+        .command_audit_record(expected_last)?
+        .map(StoredAdministrationAuditRecordV1::Service);
     let physical_bytes = access.read_command_value(JournalTable::Audit, key.as_slice())?;
     let native_origin = physical_bytes
         .as_deref()
@@ -392,73 +370,6 @@ fn validate_no_later_audit_row(
         return Err(corrupt());
     }
     Ok(())
-}
-
-/// Resolves only the newest command-owned audit member from redb's current
-/// root. This covers a sealed standard-durability epoch that is visible to the
-/// next writer but deliberately absent from the published read indexes until
-/// its journal fence completes. The normal path is the O(1) transient lookup
-/// above; this fallback decodes at most the final command segment.
-/// Access-level twin of [`command_audit_at_transaction_tail`], valid on a write
-/// access whose transaction has already been taken.
-fn command_audit_at_command_tail(
-    access: &crate::store::RedbWriteAccess,
-    sequence: AdministrationSequence,
-) -> Result<Option<StoredServiceAuditRecordV1>, StorageError> {
-    // The tail administration sequence belongs to the NEWEST command, whose
-    // commit sequence is the application frontier. That is a META point read,
-    // which turns "last COMMITS row" into the existing bounded window lookup
-    // keyed by commit sequence -- never a full-table scan, which is exactly what
-    // the bounded-startup skip exists to eliminate.
-    let Some(encoded_allocator) = access.read_command_value(
-        JournalTable::Meta,
-        crate::layout::META_APPLICATION_SEQUENCE.as_bytes(),
-    )?
-    else {
-        return Ok(None);
-    };
-    let allocator = decoded_value(
-        riffdb_storage_api::decode_application_sequence_allocator_v1(&encoded_allocator)
-            .map_err(crate::error::codec_error)?,
-    );
-    let last = match allocator {
-        riffdb_storage_api::ApplicationSequenceAllocator::Next(next) => {
-            riffdb_types::CommitSequence::new(next.get().saturating_sub(1))
-        }
-        riffdb_storage_api::ApplicationSequenceAllocator::Exhausted => {
-            riffdb_types::CommitSequence::new(u64::MAX)
-        }
-    };
-    let Some(last) = last else {
-        return Ok(None);
-    };
-    let Some(member) = crate::command_authority::command_member_at_write_access(access, last)?
-    else {
-        return Ok(None);
-    };
-    let base = member.base();
-    for audit in [base.started_audit(), base.terminal_audit()] {
-        if audit.administration_sequence() == sequence {
-            return Ok(Some(audit.clone()));
-        }
-    }
-    return Ok(None);
-    #[allow(unreachable_code)]
-    let Ok(segment) = riffdb_storage_api::decode_command_segment_v1(&[][..]) else {
-        return Ok(None);
-    };
-    let Some(command) = segment.value().commands().last() else {
-        return Err(corrupt());
-    };
-    for record in [
-        command.base().started_audit(),
-        command.base().terminal_audit(),
-    ] {
-        if record.administration_sequence() == sequence {
-            return Ok(Some(record.clone()));
-        }
-    }
-    Ok(None)
 }
 
 fn command_audit_at_transaction_tail<T>(
@@ -1046,29 +957,10 @@ impl CatalogRepository for RedbOperationalPorts {
 
 impl RedbOperationalPorts {
     /// Publishes and checkpoints any pending/published journal suffix under
-    /// the mutation gate after awaiting background locator readiness so
-    /// migration witnesses and private stages observe complete durable history
-    /// and ready command-derived indexes.
+    /// the mutation gate so migration witnesses and private stages observe
+    /// complete durable history. Command locators are durable rows of that
+    /// history (ADR-0420), so there is no directory to await.
     pub(crate) fn checkpoint_journal_suffix_for_migration(&self) -> Result<(), StorageError> {
-        const MIGRATION_LOCATOR_WAIT_TIMEOUT: std::time::Duration =
-            std::time::Duration::from_secs(60);
-        let deadline = std::time::Instant::now() + MIGRATION_LOCATOR_WAIT_TIMEOUT;
-        for _ in 0..8 {
-            let access = self.shared.begin_composite_operational_read()?;
-            if !access.locator_capability().is_pending() {
-                access.locator_capability().require_complete()?;
-                break;
-            }
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                return Err(storage_error(StorageErrorKind::Unavailable));
-            }
-            crate::locator_builder::start_locator_builder(
-                access.clone(),
-                Some(std::sync::Arc::clone(&self.shared)),
-            )?;
-            access.locator_capability().wait_for_builder(remaining)?;
-        }
         let _lease = self.shared.mutation_gate.acquire()?;
         if self
             .shared
@@ -1079,9 +971,7 @@ impl RedbOperationalPorts {
         }
         self.shared.publish_pending_journal_prefix()?;
         self.shared
-            .checkpoint_published_journal_suffix_for_barrier()?;
-        self.shared
-            .ensure_command_derived_indexes_ready_under_mutation_lease()
+            .checkpoint_published_journal_suffix_for_barrier()
     }
 }
 

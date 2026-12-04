@@ -777,12 +777,9 @@ impl NonEmptyCommandBatch for RedbNonEmptyBatch {
         crate::command_locator_read::seed_payload(
             self.core.access.locator_cache_scope(),
             Arc::clone(&segment),
-            Arc::clone(&canonical),
+            canonical,
         )?;
-        let delta = Some(TransientIndexDelta::CommandSegmentPublished(
-            segment,
-            Some(canonical),
-        ));
+        let delta = Some(TransientIndexDelta::CommandSegmentPublished(segment));
         flush_index_generation_post_images(&mut self.core)?;
         stage_application_allocator(&self.core.access, self.core.allocator)?;
         let selection_resume_keys = self.core.selection_resume_keys.take();
@@ -984,12 +981,9 @@ impl DeferredNonEmptyCommandBatch for RedbNonEmptyBatch {
         crate::command_locator_read::seed_payload(
             self.core.access.locator_cache_scope(),
             Arc::clone(&segment),
-            Arc::clone(&canonical),
+            canonical,
         )?;
-        let delta = Some(TransientIndexDelta::CommandSegmentPublished(
-            segment,
-            Some(canonical),
-        ));
+        let delta = Some(TransientIndexDelta::CommandSegmentPublished(segment));
         flush_index_generation_post_images(&mut self.core)?;
         stage_application_allocator(&self.core.access, self.core.allocator)?;
         let selection_resume_keys = self.core.selection_resume_keys.take();
@@ -3706,7 +3700,6 @@ mod tests {
             ports.lookup_admission(candidates).expect("covered miss"),
             AdmissionLookupResultV1::NotFound
         );
-        assert_eq!(ports.shared.fresh_locator_history_fallback_scans(), 0);
     }
 
     fn vector_index_entry(value: u64) -> VectorEvidenceIndexEntryV1 {

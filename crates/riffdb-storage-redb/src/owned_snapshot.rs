@@ -81,12 +81,6 @@ pub struct RedbOwnedSnapshot {
 }
 
 impl RedbOwnedSnapshot {
-    pub(crate) fn build_locator_snapshot(
-        &self,
-    ) -> Result<crate::locator_snapshot::RiffLocatorSnapshotV1, StorageError> {
-        crate::locator_snapshot::build_from_access(&self.access)
-    }
-
     fn snapshot_command_member(
         &self,
         kind: riffdb_storage_api::CommandDerivedIndexKindV1,
@@ -113,20 +107,6 @@ impl RedbOwnedSnapshot {
         };
         crate::command_locator_read::require_command_member(&locator)?;
         Ok(Some((segment, locator)))
-    }
-
-    /// Admission is bounded; population work remains on the background worker.
-    /// Metadata-only authorization and restore walks do not request a directory.
-    fn request_locator_construction(&self) -> Result<(), StorageError> {
-        self.verify_snapshot_custody()?;
-        if self.access.locator_capability().is_pending() {
-            crate::locator_builder::start_locator_builder_with_custody(
-                self.access.clone(),
-                self.shared.as_ref().and_then(std::sync::Weak::upgrade),
-                self.validated_custody.clone(),
-            )?;
-        }
-        Ok(())
     }
 
     fn verify_snapshot_custody(&self) -> Result<(), StorageError> {

@@ -184,7 +184,6 @@ fn allocator(write: &crate::changelog_v3_write::CapturedImmediateWrite, next: u6
 #[test]
 fn actual_source_census_counts_selected_superseded_retiring_and_full_candidate_in_bounded_pages() {
     let (_directory, ports) = fresh(None);
-    super::join_actual_native_command_prerequisite(&ports);
     super::super::native_source_command_fixture::append(&ports, 1).unwrap();
     let history = crate::changelog_v3_cursor::capture_history_position_v1(
         &ports.begin_composite_read().unwrap(),
@@ -307,7 +306,6 @@ fn actual_source_census_counts_selected_superseded_retiring_and_full_candidate_i
 #[test]
 fn actual_source_census_refuses_orphan_rows_without_releasing_previous_usage() {
     let (_directory, ports) = fresh(None);
-    super::join_actual_native_command_prerequisite(&ports);
     super::super::native_source_command_fixture::append(&ports, 1).unwrap();
     let history = crate::changelog_v3_cursor::capture_history_position_v1(
         &ports.begin_composite_read().unwrap(),

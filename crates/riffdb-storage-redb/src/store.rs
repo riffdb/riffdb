@@ -204,9 +204,7 @@ use crate::layout::{
 };
 use crate::locator_memory::LocatorAllocationClass;
 use crate::media::{DynStorageBackend, JournalMedia, RealJournalMedia, RedbStorageMedia};
-use crate::transient::{
-    LocatorGeneration, TransientIndexDelta, TransientIndexState, TransientIndexes,
-};
+use crate::transient::{TransientIndexDelta, TransientIndexState, TransientIndexes};
 
 /// Fixed redb page-cache budget for the derived sidecar.
 ///
@@ -249,7 +247,6 @@ pub(crate) fn owned_store_files(database: &Path) -> Vec<PathBuf> {
 
 /// Drops derived state that belonged to a replaced timeline.
 pub(crate) fn discard_replaced_derived_sidecar(database: &Path) -> Result<(), StorageError> {
-    crate::locator_snapshot::discard_locator_snapshot_files(database);
     let sidecar = derived_store_path(database);
     if !owned_store_files(database)
         .iter()
@@ -587,9 +584,6 @@ pub(crate) struct SharedRedb {
     /// Readers use the adjacent condition variable only while an odd value is
     /// observed. The writer never holds that mutex across engine I/O.
     durable_root_publication: AtomicU64,
-    /// Exact locator ownership published under the same odd/even engine fence.
-    /// An absent or pending entry never proves a command-derived absence.
-    durable_locator_capability: RwLock<Option<(u64, crate::locator_capability::LocatorCapability)>>,
     durable_root_publication_wait: Mutex<()>,
     durable_root_publication_changed: Condvar,
     /// Predecessor read root installed before the first unpublished subgroup.
@@ -651,6 +645,7 @@ pub(crate) struct SharedRedb {
     /// caches.
     pub(crate) locator_cache_scope: u64,
     transient_indexes: RwLock<TransientIndexState>,
+    outbox_index_builder: Mutex<outbox_index_builder::OutboxIndexBuilder>,
     /// True only after this handle's startup validation session finished with
     /// ZERO structural findings of any scope. Gates every validated-prefix
     /// checkpoint write (ADR-0019 A1: a finding of any severity vetoes the
@@ -673,15 +668,6 @@ pub(crate) struct SharedRedb {
     /// false, so a caller that skips normalization on the strength of this flag
     /// can only do so on proof.
     outbox_delivering_proven_absent: AtomicBool,
-    /// Synchronous population-index rebuilds and their walked `COMMITS` rows.
-    /// Full source/follower activation records this work; a bounded handoff
-    /// and its subsequent request paths must not synchronously scan population
-    /// authority. The separately admitted background locator builder does not
-    /// increment these counters, whether it finishes before or after Ready.
-    transient_index_rebuilds: AtomicU64,
-    transient_index_commit_rows: AtomicU64,
-    fresh_locator_history_fallback_scans: AtomicU64,
-    fresh_locator_history_fallback_rows: AtomicU64,
     /// Retention watermark sequence, loaded and self-hash-verified once at
     /// open. The watermark advances only under exclusive OFFLINE maintenance,
     /// which cannot run while this handle holds the database open, so reads
@@ -717,7 +703,6 @@ pub(crate) struct SharedRedb {
     /// Set once, at the single open site, and never replaced: the publication
     /// edge therefore needs no lock to reach it and cannot be re-pointed at
     /// runtime. The default observes nothing.
-    pub(crate) locator_snapshot_state: crate::locator_snapshot::LocatorSnapshotPersistState,
     changelog_port: Arc<dyn riffdb_storage_api::ChangelogPublicationPort>,
 }
 
@@ -878,14 +863,6 @@ impl SharedRedb {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn locator_close_gate_for_test(&self) -> ExclusiveGate {
-        self.mutation_gate.clone_for_test()
-    }
-    #[cfg(feature = "test-fixtures")]
-    pub(crate) fn locator_test_controller(&self) -> Option<RedbTestController> {
-        self.test_controller.clone()
-    }
     pub(crate) fn before_test_commit(
         &self,
         operation: RedbTestOperation,
@@ -1060,15 +1037,6 @@ impl SharedRedb {
         self.outbox_delivering_proven_absent.load(Ordering::Acquire)
     }
 
-    pub(crate) fn note_transient_index_rebuild(&self, commit_rows: u64) {
-        let _ = self
-            .transient_index_rebuilds
-            .fetch_add(1, Ordering::Relaxed);
-        let _ = self
-            .transient_index_commit_rows
-            .fetch_add(commit_rows, Ordering::Relaxed);
-    }
-
     /// Gate-free journal activity for the online retention lane: the
     /// journal's last application sequence, and how many journaled
     /// transitions are not yet materialized in the engine.
@@ -1120,20 +1088,6 @@ impl SharedRedb {
             .wait_timeout_while(finished, timeout, |finished| *finished == seen)
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *finished
-    }
-
-    pub(crate) fn transient_index_rebuilds(&self) -> u64 {
-        self.transient_index_rebuilds.load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn transient_index_commit_rows(&self) -> u64 {
-        self.transient_index_commit_rows.load(Ordering::Relaxed)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn fresh_locator_history_fallback_scans(&self) -> u64 {
-        self.fresh_locator_history_fallback_scans
-            .load(Ordering::Relaxed)
     }
 
     pub(crate) fn clean_close_decline_counts(&self) -> [(&'static str, u64); 8] {
@@ -1356,7 +1310,6 @@ impl SharedRedb {
             return Ok(());
         }
         drop(read);
-        self.database.locator_build_domain().rearm_precondition()?;
         let mut transaction = self.database.begin_write().map_err(transaction_error)?;
         transaction
             .set_durability(Durability::Immediate)
@@ -1403,9 +1356,6 @@ impl SharedRedb {
         #[cfg(test)]
         changelog_lifecycle::crash_edge("dirty-staged");
         self.commit_durable(transaction)?;
-        self.database
-            .locator_build_domain()
-            .rearm_after_verified_dirty()?;
         #[cfg(test)]
         changelog_lifecycle::crash_edge("dirty-committed");
         self.observe_changelog_checkpoint_v3();
@@ -1427,44 +1377,11 @@ impl SharedRedb {
             && self.durable_root_publication.load(Ordering::Acquire) == publication
     }
 
-    pub(crate) fn owns_current_locator_source(&self, access: &RedbReadAccess) -> bool {
-        let root = match access {
-            RedbReadAccess::Current(root) | RedbReadAccess::Durable(root) => root,
-            RedbReadAccess::Composite(_) => return false,
-        };
-        let publication = self.durable_root_publication.load(Ordering::Acquire);
-        if !publication.is_multiple_of(2) || publication != root.identity() {
-            return false;
-        }
-        let Ok(current) = self.durable_locator_capability.read() else {
-            return false;
-        };
-        // This is an ownership/cancellation check, not a completeness proof.
-        // Require the exact admitted source owner and both stable epoch reads;
-        // a scalar application head cannot establish this relationship.
-        current.as_ref().is_some_and(|(epoch, capability)| {
-            *epoch == publication
-                && capability.same_construction(root.locator_capability())
-                && self.durable_root_publication.load(Ordering::Acquire) == publication
-        })
-    }
-
     pub(crate) fn commit_durable(&self, transaction: WriteTransaction) -> Result<(), StorageError> {
         self.commit_with_source_footprint(
             transaction,
             crate::source_continuation::SourceContinuationFootprint::unknown(),
         )
-    }
-
-    pub(crate) fn commit_with_source_footprint(
-        &self,
-        transaction: WriteTransaction,
-        footprint: crate::source_continuation::SourceContinuationFootprint,
-    ) -> Result<(), StorageError> {
-        let capability = crate::locator_capability::LocatorCapability::try_pending(
-            LocatorAllocationClass::Maintenance,
-        )?;
-        self.commit_with_source_footprint_and_locator(transaction, footprint, capability)
     }
 
     fn begin_operational_read(&self) -> Result<RedbReadAccess, StorageError> {
@@ -1616,19 +1533,7 @@ impl SharedRedb {
             let transaction = self.database.begin_read().map_err(transaction_error)?;
             let after = self.durable_root_publication.load(Ordering::Acquire);
             if version == after && after.is_multiple_of(2) {
-                let capability = self
-                    .durable_locator_capability
-                    .read()
-                    .map_err(|_| storage_error(StorageErrorKind::Unavailable))?
-                    .as_ref()
-                    .filter(|(publication, _)| *publication == after)
-                    .map(|(_, capability)| capability.clone());
-                let root = match capability {
-                    Some(capability) => {
-                        CheckpointRoot::new_with_locator_capability(transaction, after, capability)
-                    }
-                    None => CheckpointRoot::new(transaction, after),
-                }?;
+                let root = CheckpointRoot::new(transaction, after)?;
                 let root = CheckpointRootOwner::new(self.retain_snapshot_root(root)?);
                 extent_roots.push(CheckpointRoot::downgrade_for_tracking(&root));
                 return Ok(root);
@@ -1668,17 +1573,10 @@ impl SharedRedb {
         self.extent_roots.clone()
     }
 
-    /// Binds a genuinely committed raw fixture to a fresh source owner. Tests
-    /// call this only while quiescent; old pins retain their original owner.
+    /// Republishes the current physical root after quiescent raw fixture
+    /// writes, so the next composite read observes them. Old pins keep theirs.
     #[cfg(test)]
-    pub(crate) fn bind_test_locator_generation(
-        &self,
-        generation: LocatorGeneration,
-    ) -> Result<(), StorageError> {
-        let capability = crate::locator_capability::LocatorCapability::try_complete(
-            generation,
-            LocatorAllocationClass::Ordinary,
-        )?;
+    pub(crate) fn republish_test_root(&self) -> Result<(), StorageError> {
         let previous = self.stable_durable_root_version()?;
         let successor = previous
             .checked_add(2)
@@ -1686,43 +1584,11 @@ impl SharedRedb {
         self.durable_root_publication
             .compare_exchange(previous, successor - 1, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
-        *self
-            .durable_locator_capability
-            .write()
-            .map_err(|_| storage_error(StorageErrorKind::Unavailable))? =
-            Some((successor, capability));
         self.retire_current_read_root();
         self.durable_root_publication
             .store(successor, Ordering::Release);
         self.durable_root_publication_changed.notify_all();
         let root = self.capture_checkpoint_root()?;
-        let metadata = root.meta_table().map_err(table_error)?;
-        let database = metadata
-            .get(META_DATABASE_ID)
-            .map_err(precommit_storage_error)?
-            .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
-        let incarnation = metadata
-            .get(META_HISTORY_INCARNATION)
-            .map_err(precommit_storage_error)?
-            .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
-        let registry = metadata
-            .get(META_RECORD_REGISTRY)
-            .map_err(precommit_storage_error)?
-            .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
-        root.locator_capability().bind_source(
-            *decode_database_identity_v1(database.value())
-                .map_err(crate::error::codec_error)?
-                .value(),
-            *decode_history_incarnation_v1(incarnation.value())
-                .map_err(crate::error::codec_error)?
-                .value(),
-            *decode_record_registry_digest(registry.value())
-                .map_err(crate::error::codec_error)?
-                .value(),
-        )?;
-        drop(database);
-        drop(incarnation);
-        drop(registry);
         let mut frontier = self
             .durable_read_frontier
             .write()
@@ -1735,10 +1601,11 @@ impl SharedRedb {
         Ok(())
     }
 
-    /// Rebuilds the exact fresh physical source after quiescent raw-row fixture
-    /// writes. Callers already holding the mutation lease must remain its sole
-    /// writer. This is not a startup bypass or an authoritative journal drain:
-    /// fixtures with a published/unpublished suffix must retain that source.
+    /// Republishes the exact fresh physical source after quiescent raw-row
+    /// fixture writes and builds its outbox membership synchronously. Callers
+    /// already holding the mutation lease must remain its sole writer. This is
+    /// not a startup bypass or an authoritative journal drain: fixtures with a
+    /// published/unpublished suffix must retain that source.
     #[cfg(test)]
     pub(crate) fn rebuild_test_source_indexes(&self) -> Result<(), StorageError> {
         let _lease = if self.mutation_gate.is_held() {
@@ -1750,20 +1617,12 @@ impl SharedRedb {
         if unmaterialized != 0 {
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
-        let identity = self
-            .stable_durable_root_version()?
-            .checked_add(2)
-            .ok_or_else(|| storage_error(StorageErrorKind::SequenceExhausted))?;
-        let transaction = self.database.begin_read().map_err(transaction_error)?;
-        let root = self.retain_snapshot_root(CheckpointRoot::new(transaction, identity)?)?;
-        let access = RedbReadAccess::Current(CheckpointRootOwner::new(root));
-        let (indexes, _) = TransientIndexes::rebuild_from_access_with_owner(
-            &access,
-            access.locator_capability().construction_owner()?,
-            LocatorAllocationClass::Ordinary,
-            || false,
-        )?;
-        self.bind_test_locator_generation(indexes.locator_generation()?)?;
+        self.republish_test_root()?;
+        // A raw root, not a published composite view, so no view outlives
+        // this fixture step.
+        let access = RedbReadAccess::Current(self.capture_checkpoint_root()?);
+        let indexes = TransientIndexes::build_from_view(&access, &|| false)?;
+        drop(access);
         *self
             .transient_indexes
             .write()
@@ -1978,8 +1837,9 @@ enum RedbWriteOwnership {
     Direct {
         _lease: ExclusiveLease,
         // The exact logical state drained into this access's transaction. It
-        // can include acknowledged commands absent from the physical root.
-        predecessor: RedbReadAccess,
+        // can include acknowledged commands absent from the physical root;
+        // the pin is held for the whole write.
+        _predecessor: RedbReadAccess,
     },
     Epoch(Box<RedbDurabilityEpoch>),
     ServiceAudit {
@@ -2132,7 +1992,6 @@ struct CommandPublication {
 
 struct RetentionPrunePublication {
     through: CommitSequence,
-    segments: Vec<Arc<riffdb_storage_api::StoredCommandSegmentV1>>,
 }
 
 struct ServiceAuditPublication {
@@ -2343,13 +2202,6 @@ pub(crate) enum RedbReadAccess {
 }
 
 impl RedbReadAccess {
-    pub(crate) fn locator_capability(&self) -> &crate::locator_capability::LocatorCapability {
-        match self {
-            Self::Current(root) | Self::Durable(root) => root.locator_capability(),
-            Self::Composite(view) => view.locator_capability(),
-        }
-    }
-
     #[cfg(test)]
     pub(crate) fn into_shared(self) -> Result<CheckpointRootOwner, StorageError> {
         match self {
@@ -2508,13 +2360,6 @@ impl RedbReadAccess {
             Self::Current(transaction) => read_administration_tail(transaction),
             Self::Durable(transaction) => read_administration_tail(transaction),
             Self::Composite(view) => Ok(view.overlay().published_administration()),
-        }
-    }
-
-    pub(crate) fn checkpoint_application_frontier(&self) -> Option<CommitSequence> {
-        match self {
-            Self::Composite(view) => view.overlay().checkpoint().application_frontier(),
-            Self::Current(_) | Self::Durable(_) => self.application_frontier().ok().flatten(),
         }
     }
 }
@@ -3222,17 +3067,7 @@ impl RedbStore {
                 0,
             ]);
         }
-        let closed = match self.shared.drain_locator_builders_before_close(started) {
-            Ok(closed) => closed,
-            Err(_) => {
-                self.shared.note_clean_close_write_failure();
-                return crate::GracefulCheckpointCloseReceiptV1::barrier_failed([
-                    saturating_elapsed_microseconds(started),
-                    0,
-                    0,
-                ]);
-            }
-        };
+        self.shared.stop_outbox_index_builder();
         let drain_us = saturating_elapsed_microseconds(started);
         let Ok(_lease) = self.acquire_mutation_lease() else {
             self.shared.note_clean_close_write_failure();
@@ -3242,7 +3077,7 @@ impl RedbStore {
                 0,
             ]);
         };
-        if self.ensure_writable().is_err() || closed.verify_under_mutation_lease().is_err() {
+        if self.ensure_writable().is_err() {
             self.shared.note_clean_close_write_failure();
             return crate::GracefulCheckpointCloseReceiptV1::barrier_failed([
                 saturating_elapsed_microseconds(started),
@@ -3252,7 +3087,7 @@ impl RedbStore {
         }
         let receipt = self
             .shared
-            .complete_graceful_close_under_locator_drain(&closed)
+            .complete_graceful_close_under_mutation_lease()
             .with_prior_barrier_elapsed(drain_us);
         if receipt.lifecycle() != crate::GracefulLifecycleOutcomeV1::CleanCommitted {
             self.shared.note_clean_close_write_failure();
@@ -3441,110 +3276,21 @@ fn activate_operational_ports(
             crate::primary_admission_roots::read_source_admission(&read)?;
         }
     }
-    if shared.bounded_startup.load(Ordering::Acquire) {
-        let state = shared
-            .transient_indexes
-            .read()
-            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
-        if !matches!(*state, TransientIndexState::Dormant) {
-            return Err(storage_error(StorageErrorKind::InvariantViolation));
-        }
-        drop(state);
-        // Preserve bounded readiness: population work belongs to the admitted
-        // background owner of this exact captured source, never this handoff.
-        let access = shared.begin_composite_operational_read()?;
-        let mut empty = true;
-        for table in [
-            JournalTable::Commits,
-            JournalTable::EventRoutes,
-            JournalTable::Outbox,
-            JournalTable::OutboxStatus,
-        ] {
-            if access
-                .visit_next_locator_row(table, None, |_, _| Ok(()))?
-                .is_some()
-            {
-                empty = false;
-                break;
-            }
-        }
-        if empty {
-            // Four borrowed first-row probes prove exact empty membership.
-            // No operational port has escaped this handoff; an activation lease
-            // may already be held, so do not reacquire the mutation gate here.
-            let indexes = TransientIndexes::try_empty_with_owner(
-                access.locator_capability().construction_owner()?,
-                LocatorAllocationClass::Ordinary,
-            )?;
-            access
-                .locator_capability()
-                .install_generation(indexes.locator_generation()?)?;
-            let mut state = shared
-                .transient_indexes
-                .write()
-                .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
-            if !matches!(*state, TransientIndexState::Dormant) {
-                return Err(storage_error(StorageErrorKind::InvariantViolation));
-            }
-            *state = TransientIndexState::Ready(indexes);
-            drop(state);
-        } else {
-            #[cfg(feature = "test-fixtures")]
-            let force_background_builder = shared
-                .test_controller
-                .as_ref()
-                .is_some_and(crate::hooks::RedbTestController::is_locator_builder_test_point_armed);
-            #[cfg(not(feature = "test-fixtures"))]
-            let force_background_builder = false;
-            if force_background_builder
-                || !crate::locator_snapshot::try_complete_startup_from_snapshot(&shared, &access)?
-            {
-                crate::locator_builder::start_locator_builder(access, Some(Arc::clone(&shared)))?;
-            }
-        }
-        return Ok(RedbOperationalPorts { shared });
-    }
-    // Startup control can already own a composite suffix. Construct against
-    // that exact source and complete its admitted owner: rebuilding the raw
-    // engine and replacing only its capability would leave the operational
-    // composite owner pending, or attach evidence for a different command set.
+    // Command locators are durable rows read through each reader's own view
+    // (ADR-0420 decision 9): activation performs no locator or population
+    // work. Three one-row probes prove empty outbox membership; otherwise it
+    // is built lazily on its first use.
     let access = shared.begin_composite_operational_read()?;
-    let capability = access.locator_capability();
-    let (indexes, commit_rows) = TransientIndexes::rebuild_from_access_with_owner(
-        &access,
-        capability.construction_owner()?,
-        LocatorAllocationClass::Ordinary,
-        || false,
-    )?;
-    let generation = indexes.locator_generation()?;
-    generation.validate_source(&access)?;
-    capability.install_generation(generation)?;
-    // Preserve a complete raw-root capability when this is the captured
-    // physical source. A composite generation cannot authorize a potentially
-    // different checkpoint root. Existing startup exclusion protects both
-    // this installation and the ancillary state handoff; do not reacquire it.
-    if matches!(
-        &access,
-        RedbReadAccess::Current(_) | RedbReadAccess::Durable(_)
-    ) {
-        let epoch = shared.stable_durable_root_version()?;
-        *shared
-            .durable_locator_capability
+    if let Some(indexes) = TransientIndexes::empty_in_view(&access)? {
+        let mut state = shared
+            .transient_indexes
             .write()
-            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))? =
-            Some((epoch, capability.clone()));
+            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
+        if matches!(*state, TransientIndexState::Dormant) {
+            *state = TransientIndexState::Ready(indexes);
+        }
     }
-    shared.note_transient_index_rebuild(commit_rows);
-    let mut state = shared
-        .transient_indexes
-        .write()
-        .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
-    if !matches!(*state, TransientIndexState::Dormant) {
-        return Err(storage_error(StorageErrorKind::InvariantViolation));
-    }
-    *state = TransientIndexState::Ready(indexes);
-    drop(state);
-    crate::locator_snapshot::persist_for_shared(&shared);
+    drop(access);
     Ok(RedbOperationalPorts { shared })
 }
 
@@ -3590,44 +3336,6 @@ impl RedbOperationalPorts {
     /// This open's scope in the ADR-0420 locator and payload caches.
     pub(crate) fn locator_cache_scope(&self) -> u64 {
         self.shared.locator_cache_scope
-    }
-
-    pub(crate) fn command_derived_frontier(&self) -> Result<Option<CommitSequence>, StorageError> {
-        let state = self
-            .shared
-            .transient_indexes
-            .read()
-            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
-        match &*state {
-            TransientIndexState::Ready(indexes) => indexes
-                .command_segment_coverage()
-                .ok_or_else(|| storage_error(StorageErrorKind::Unavailable)),
-            TransientIndexState::Dormant => Ok(None),
-            TransientIndexState::Invalid => Err(storage_error(StorageErrorKind::Unavailable)),
-        }
-    }
-
-    /// Populates the command-derived index before an administration-audit read.
-    ///
-    /// A command-owned administration audit member is durable only inside its
-    /// command segment: no locator row is written into `AUDIT` for it, so the
-    /// command-derived transient index is its only lookup structure. Clean-close
-    /// fast startup (ADR-0156 section 5) deliberately leaves that index cold,
-    /// and a cold index answers "no record" — which the administration read path
-    /// cannot distinguish from a durably absent record, because it pairs the
-    /// index against the physical row and treats absence on both sides as
-    /// corruption. Leaving the index cold therefore reports an intact database
-    /// as corrupt.
-    ///
-    /// WP-704 requires every integrity fact skipped at clean startup to move
-    /// onto the operational path that first uses it, so the first such read
-    /// populates the index here — the same deferred population that
-    /// `pending_outbox_page` and `partition_event_route_page` already perform.
-    /// This narrows what the read path accepts rather than widening it: a
-    /// sequence still absent from a populated index remains a corruption
-    /// incident, and `Invalid` still fails closed.
-    fn ensure_command_audit_index(&self) -> Result<(), StorageError> {
-        self.shared.ensure_transient_indexes_ready()
     }
 
     /// Exclusive-gate tickets ever issued on this database.
@@ -3710,22 +3418,20 @@ impl RedbOperationalPorts {
 
     /// Synchronous population-index rebuilds performed on startup/read paths.
     ///
-    /// Expected to be zero for the whole life of a handle that reached
-    /// readiness through bounded clean-close startup. A nonzero value means the
-    /// bounded path's saving was given back by a later derived read. Admitted
-    /// background locator construction is independent and is not counted here.
+    /// Always zero: activation and request paths never scan population
+    /// authority synchronously (ADR-0420 decision 9). Outbox membership is
+    /// built only by its lazily started background owner, not counted here.
     #[doc(hidden)]
     #[must_use]
     pub fn transient_index_rebuilds(&self) -> u64 {
-        self.shared.transient_index_rebuilds()
+        0
     }
 
-    /// `COMMITS` rows walked by those synchronous population-index rebuilds.
-    /// Admitted background locator construction is not counted here.
+    /// `COMMITS` rows walked by synchronous population-index rebuilds: zero.
     #[doc(hidden)]
     #[must_use]
     pub fn transient_index_commit_rows(&self) -> u64 {
-        self.shared.transient_index_commit_rows()
+        0
     }
 
     /// Per-reason counts of ignored validated-prefix checkpoints on this database.
@@ -3848,7 +3554,6 @@ impl RedbOperationalPorts {
                 false,
                 wait.is_some(),
                 None,
-                None,
                 admits_proposed,
             )? {
                 return Ok(access);
@@ -3920,7 +3625,7 @@ impl RedbOperationalPorts {
         checkpoint_first: bool,
         timing: &mut WriteBeginTiming,
     ) -> Result<Option<RedbWriteAccess>, StorageError> {
-        self.begin_attributed_write_inner(source, checkpoint_first, true, Some(timing), None, false)
+        self.begin_attributed_write_inner(source, checkpoint_first, true, Some(timing), false)
     }
 
     fn begin_attributed_write_inner(
@@ -3929,7 +3634,6 @@ impl RedbOperationalPorts {
         checkpoint_first: bool,
         yield_to_checkpoint: bool,
         mut timing: Option<&mut WriteBeginTiming>,
-        pending_retention: Option<&mut bool>,
         admits_proposed: bool,
     ) -> Result<Option<RedbWriteAccess>, StorageError> {
         crate::changelog_v3_write::require_direct_attribution(source)?;
@@ -3965,33 +3669,12 @@ impl RedbOperationalPorts {
             return Err(self.shared.fenced_write_refusal());
         }
         self.shared.publish_pending_journal_prefix()?;
-        if let Some(pending) = pending_retention {
-            if source != riffdb_storage_api::ChangelogAttributionV3::RetentionPrune {
-                return Err(storage_error(StorageErrorKind::InvariantViolation));
-            }
-            if self.shared.retention_native_dependency_pending()? {
-                *pending = true;
-                if let Some(timing) = timing.as_deref_mut() {
-                    timing.drain_us = elapsed_us(gate_acquired, Instant::now());
-                }
-                return Ok(None);
-            }
-        }
         if yield_to_checkpoint {
             self.shared.poll_async_checkpoint_locked(false)?;
             if self.shared.async_checkpoint_in_flight()? {
                 drop(lease);
                 return Ok(None);
             }
-        }
-        if !matches!(
-            source,
-            riffdb_storage_api::ChangelogAttributionV3::ColumnarProjectionControl
-                | riffdb_storage_api::ChangelogAttributionV3::OutboxTransition
-                | riffdb_storage_api::ChangelogAttributionV3::EventConsumerTransition
-        ) {
-            self.shared
-                .ensure_command_derived_indexes_ready_under_mutation_lease()?;
         }
         if checkpoint_first {
             self.shared
@@ -4085,7 +3768,7 @@ impl RedbOperationalPorts {
             direct_changelog_attribution: Some(source),
             ownership: Some(RedbWriteOwnership::Direct {
                 _lease: lease,
-                predecessor: direct_predecessor,
+                _predecessor: direct_predecessor,
             }),
             journal_mutations: None,
             journal_mutation_start: 0,
@@ -4173,8 +3856,6 @@ impl RedbOperationalPorts {
             {
                 return Err(self.shared.fenced_write_refusal());
             }
-            self.shared
-                .ensure_command_derived_indexes_ready_under_mutation_lease()?;
             self.shared
                 .drain_pending_prefix_for_checkpoint_if_needed()?;
             self.shared.poll_async_checkpoint_locked(false)?;
@@ -4265,13 +3946,7 @@ impl RedbOperationalPorts {
         &self,
         wait: &riffdb_storage_api::WriteAdmissionWait,
     ) -> Result<RedbWriteAccess, StorageError> {
-        self.begin_deferred_maintenance_write_inner(
-            &mut WriteBeginTiming::default(),
-            false,
-            false,
-            wait,
-        )?
-        .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))
+        self.begin_deferred_maintenance_write_inner(&mut WriteBeginTiming::default(), false, wait)
     }
 
     /// The deferred write of a primary fence's own service audits: admitted
@@ -4282,13 +3957,7 @@ impl RedbOperationalPorts {
         &self,
         wait: &riffdb_storage_api::WriteAdmissionWait,
     ) -> Result<RedbWriteAccess, StorageError> {
-        self.begin_deferred_maintenance_write_inner(
-            &mut WriteBeginTiming::default(),
-            false,
-            true,
-            wait,
-        )?
-        .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))
+        self.begin_deferred_maintenance_write_inner(&mut WriteBeginTiming::default(), true, wait)
     }
 
     /// The direct write of a primary fence's own service audits, admitted as
@@ -4307,10 +3976,9 @@ impl RedbOperationalPorts {
     fn begin_deferred_maintenance_write_inner(
         &self,
         timing: &mut WriteBeginTiming,
-        yield_pending: bool,
         admits_proposed: bool,
         wait: &riffdb_storage_api::WriteAdmissionWait,
-    ) -> Result<Option<RedbWriteAccess>, StorageError> {
+    ) -> Result<RedbWriteAccess, StorageError> {
         let mut checkpoint_waits = 0;
         let (lease, acquired) = loop {
             let waiting = Instant::now();
@@ -4328,12 +3996,6 @@ impl RedbOperationalPorts {
             {
                 return Err(self.shared.fenced_write_refusal());
             }
-            if yield_pending && self.shared.retention_native_dependency_pending()? {
-                timing.drain_us = elapsed_us(acquired, Instant::now());
-                return Ok(None);
-            }
-            self.shared
-                .ensure_command_derived_indexes_ready_under_mutation_lease()?;
             self.shared
                 .drain_pending_prefix_for_checkpoint_if_needed()?;
             self.shared.poll_async_checkpoint_locked(false)?;
@@ -4378,7 +4040,7 @@ impl RedbOperationalPorts {
                 LocatorAllocationClass::Maintenance,
             )?;
         timing.drain_us = elapsed_us(acquired, Instant::now());
-        Ok(Some(RedbWriteAccess {
+        Ok(RedbWriteAccess {
             shared: Arc::clone(&self.shared),
             transaction: None,
             ownership: Some(RedbWriteOwnership::ServiceAudit { _lease: lease }),
@@ -4392,7 +4054,7 @@ impl RedbOperationalPorts {
             composite_predecessor: Some(composite_predecessor),
             composite_stage: Some(RefCell::new(composite_stage)),
             command_prefix_capture: RefCell::default(),
-        }))
+        })
     }
 
     pub(crate) fn acquire_indexed_read_lease(&self) -> Result<RedbIndexedReadLease, StorageError> {
@@ -4438,9 +4100,7 @@ impl RedbOperationalPorts {
             TransientIndexState::Ready(indexes) => indexes
                 .outbox_intent_last()
                 .ok_or_else(|| storage_error(StorageErrorKind::Unavailable)),
-            TransientIndexState::Dormant | TransientIndexState::Invalid => {
-                Err(storage_error(StorageErrorKind::Unavailable))
-            }
+            _ => Err(storage_error(StorageErrorKind::Unavailable)),
         }
     }
 
@@ -4458,42 +4118,16 @@ impl RedbOperationalPorts {
         ),
         StorageError,
     > {
-        let state = self
-            .shared
-            .transient_indexes
-            .read()
-            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
-        if let TransientIndexState::Ready(indexes) = &*state {
-            return indexes
-                .partition_event_route_page(partition_hash, after, requested_upper, limit)
-                .ok_or_else(|| storage_error(StorageErrorKind::Unavailable))?;
-        }
-        if matches!(*state, TransientIndexState::Invalid) {
-            return Err(storage_error(StorageErrorKind::Unavailable));
-        }
-        drop(state);
-        if !self.shared.bounded_startup.load(Ordering::Acquire) {
-            // Dormant low-level conformance handles retain the historical
-            // private exact-view behavior; only a verified clean operational
-            // handle installs a deferred shared accelerator.
-            let transaction = self.begin_read()?;
-            let indexes = TransientIndexes::rebuild(&transaction)?;
-            return indexes
-                .partition_event_route_page(partition_hash, after, requested_upper, limit)
-                .ok_or_else(|| storage_error(StorageErrorKind::Unavailable))?;
-        }
-        self.shared.ensure_transient_indexes_ready()?;
-        let state = self
-            .shared
-            .transient_indexes
-            .read()
-            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
-        let TransientIndexState::Ready(indexes) = &*state else {
-            return Err(storage_error(StorageErrorKind::Unavailable));
-        };
-        indexes
-            .partition_event_route_page(partition_hash, after, requested_upper, limit)
-            .ok_or_else(|| storage_error(StorageErrorKind::Unavailable))?
+        // Per-request bounded ranges of this request's own pinned view.
+        let access = self.begin_composite_read()?;
+        crate::transient::partition_event_route_page(
+            &access,
+            Some(self.shared.locator_cache_scope),
+            partition_hash,
+            after,
+            requested_upper,
+            limit,
+        )
     }
 }
 
@@ -4588,28 +4222,6 @@ impl RedbWriteAccess {
             .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))
     }
 
-    /// The mutation lease fixes this exact private predecessor. Sealed FIFO
-    /// frames belong to its immutable directory; unsealed commands remain in
-    /// this epoch's explicit deltas until their admitted successor is sealed.
-    pub(crate) fn command_locator_generation(&self) -> Result<LocatorGeneration, StorageError> {
-        let capability = match self.ownership.as_ref() {
-            Some(RedbWriteOwnership::Direct { predecessor, .. }) => {
-                predecessor.locator_capability()
-            }
-            Some(RedbWriteOwnership::Epoch(epoch)) => {
-                epoch.composite_predecessor.locator_capability()
-            }
-            Some(RedbWriteOwnership::ServiceAudit { .. }) => self
-                .composite_predecessor
-                .as_ref()
-                .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?
-                .locator_capability(),
-            None => return Err(storage_error(StorageErrorKind::InvariantViolation)),
-        };
-        // Pending refuses; it cannot establish absence for the drained source.
-        Ok(capability.require_complete()?.clone())
-    }
-
     /// This open's scope in the ADR-0420 locator and payload caches.
     pub(crate) fn locator_cache_scope(&self) -> u64 {
         self.shared.locator_cache_scope
@@ -4622,23 +4234,6 @@ impl RedbWriteAccess {
     ) -> Result<bool, StorageError> {
         self.command_derived_member(kind, exact_key)
             .map(|value| value.is_some())
-    }
-
-    /// True when the transient population indexes are dormant, which is what a
-    /// bounded clean-close start leaves them.
-    ///
-    /// A write-path caller cannot warm them: it already holds the mutation
-    /// lease and `ExclusiveGate` is a non-reentrant ticket lock. So a caller
-    /// that must not manufacture absence uses this to select a durable fallback
-    /// for the dormant case ONLY, leaving the warm case -- where an index miss
-    /// is a real, meaningful answer such as "not published yet" -- untouched.
-    pub(crate) fn transient_indexes_dormant(&self) -> Result<bool, StorageError> {
-        let state = self
-            .shared
-            .transient_indexes
-            .read()
-            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
-        Ok(matches!(*state, TransientIndexState::Dormant))
     }
 
     pub(crate) const fn retains_journal_mutations(&self) -> bool {
@@ -4999,47 +4594,8 @@ impl RedbWriteAccess {
         if let Some(controller) = &self.shared.test_controller {
             controller.before_commit(operation)?;
         }
-        let locator_class = if matches!(&delta, Some(TransientIndexDelta::HistoryPruned { .. })) {
-            LocatorAllocationClass::Maintenance
-        } else {
-            LocatorAllocationClass::Ordinary
-        };
-        let pending_metadata = delta.is_none()
-            && execution_failure_rows == 0
-            && matches!(
-                self.direct_changelog_attribution,
-                Some(
-                    riffdb_storage_api::ChangelogAttributionV3::EventConsumerTransition
-                        | riffdb_storage_api::ChangelogAttributionV3::OutboxTransition
-                        | riffdb_storage_api::ChangelogAttributionV3::ColumnarProjectionControl
-                )
-            );
-        let generation = {
-            let state = self
-                .shared
-                .transient_indexes
-                .read()
-                .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
-            match &*state {
-                TransientIndexState::Ready(indexes) => Some(match &delta {
-                    Some(delta) => indexes.prepare_locator_delta(delta, locator_class)?,
-                    None => indexes.locator_generation()?,
-                }),
-                TransientIndexState::Dormant if pending_metadata => None,
-                TransientIndexState::Dormant | TransientIndexState::Invalid => {
-                    return Err(storage_error(StorageErrorKind::Unavailable));
-                }
-            }
-        };
-        let capability = generation
-            .as_ref()
-            .map(|generation| {
-                crate::locator_capability::LocatorCapability::try_complete(
-                    generation.clone(),
-                    locator_class,
-                )
-            })
-            .transpose()?;
+        // Command locators are rows of this transaction (ADR-0420): no commit
+        // depends on any in-memory index's readiness.
         let transaction = self
             .transaction
             .take()
@@ -5049,11 +4605,7 @@ impl RedbWriteAccess {
             // No transient delta has been applied; keep the valid published
             // indexes and let Drop restore the original journal source.
         })?;
-        let committed = match capability {
-            Some(capability) => prepared.commit_with_locator(&self.shared, capability),
-            None => prepared.commit_pending_metadata(&self.shared),
-        };
-        if let Err(error) = committed {
+        if let Err(error) = prepared.commit(&self.shared) {
             self.invalidate_transient_indexes();
             // `commit_durable` fences writes on any commit error, and a fenced
             // handle can no longer pass `ensure_writable`, so no checkpoint is
@@ -5088,12 +4640,8 @@ impl RedbWriteAccess {
             .transient_indexes
             .write()
             .map_err(|_| storage_error(StorageErrorKind::CommitStatusUnknown))?;
-        let remains_pending = generation.is_none();
-        if let Some(generation) = generation {
-            state.install_locator_generation(generation)?;
-        }
         if let Some(delta) = delta {
-            state.apply_disposable_delta(delta)?;
+            state.publish(delta);
         }
         drop(state);
         if let Some(controller) = &self.shared.test_controller
@@ -5103,19 +4651,6 @@ impl RedbWriteAccess {
             return Err(error);
         }
         self.shared.observe_changelog_checkpoint_v3();
-        if remains_pending
-            && let Ok(access) = self.shared.begin_composite_operational_read()
-            && access.locator_capability().is_pending()
-        {
-            // Metadata durability is already known. Request construction of
-            // this exact successor without waiting or claiming completion. If
-            // disposable admission is pressured, the capability stays Pending
-            // and the existing indexed-access path can request it again.
-            let _ = crate::locator_builder::start_locator_builder(
-                access,
-                Some(Arc::clone(&self.shared)),
-            );
-        }
         Ok(())
     }
 
@@ -5453,19 +4988,6 @@ impl RedbDurabilityEpoch {
                     .rebuild_composite_stage_for_frame(&self.composite_predecessor, &frame)?;
                 composite_stage.restore_segments(segments);
             }
-            // Admit the exact immutable successor before submitting any bytes.
-            // The captured private predecessor includes every earlier FIFO frame,
-            // even when its public durability fence has not completed yet.
-            let mut locator_generation = self
-                .composite_predecessor
-                .locator_capability()
-                .require_complete()?
-                .clone();
-            for delta in &self.transient_deltas {
-                locator_generation =
-                    locator_generation.prepare_delta(delta, LocatorAllocationClass::Ordinary)?;
-            }
-            composite_stage.set_locator_generation(locator_generation)?;
             let physical_bytes = crate::journal::extent_frame_bytes(encoded_bytes)
                 .ok_or_else(|| storage_error(StorageErrorKind::LimitExceeded))?;
             let audit_count = usize::from(frame.audit_count());
@@ -5739,22 +5261,6 @@ impl SharedRedb {
         let Some(runtime) = self.take_published_journal_suffix_locked(true)? else {
             return Ok(());
         };
-        // This barrier owns a quiescent, fully published suffix. Materializing
-        // those same frames changes their location, never their membership.
-        let locator_capability = match (|| {
-            let covered = self.capture_or_initialize_composite_view()?;
-            crate::locator_capability::LocatorCapability::try_complete_from_source(
-                covered.locator_capability().require_complete()?.clone(),
-                covered.locator_capability(),
-                LocatorAllocationClass::Maintenance,
-            )
-        })() {
-            Ok(capability) => capability,
-            Err(error) => {
-                self.restore_journal_runtime(runtime)?;
-                return Err(error);
-            }
-        };
         let mut transaction = match self.database.begin_write() {
             Ok(transaction) => transaction,
             Err(error) => {
@@ -5810,7 +5316,7 @@ impl SharedRedb {
         }
         #[cfg(test)]
         crate::changelog_v3_journal::recovery_crash_edge("checkpoint-staged");
-        self.commit_with_source_footprint_and_locator(transaction, footprint, locator_capability)?;
+        self.commit_with_source_footprint(transaction, footprint)?;
         carried.committed_now(&self.hold_advance_offers);
         #[cfg(test)]
         crate::changelog_v3_journal::recovery_crash_edge("checkpoint-committed");
@@ -6083,14 +5589,8 @@ impl SharedRedb {
             .transient_indexes
             .write()
             .map_err(|_| storage_error(StorageErrorKind::CommitStatusUnknown))?;
-        let prepared_generation = publication
-            .composite_successor
-            .locator_capability()
-            .require_complete()?
-            .clone();
-        transient.install_locator_generation(prepared_generation)?;
         for delta in publication.transient_deltas.drain(..) {
-            transient.apply_disposable_delta(delta)?;
+            transient.publish(delta);
         }
         if let Err(error) = self.publish_composite_successor(
             &publication.composite_predecessor,
@@ -6183,27 +5683,22 @@ impl SharedRedb {
             return Err(storage_error(StorageErrorKind::CommitStatusUnknown));
         }
         self.after_test_commit(publication.operation)?;
-        let prepared_generation = publication
-            .composite_successor
-            .locator_capability()
-            .require_complete()?
-            .clone();
+        // Deltas and the composite view they describe publish under one
+        // transient guard, so an outbox build's captured view and its buffered
+        // deltas never overlap or leave a gap.
         let mut transient = self
             .transient_indexes
             .write()
             .map_err(|_| storage_error(StorageErrorKind::CommitStatusUnknown))?;
-        transient.install_locator_generation(prepared_generation)?;
         if let Some(delta) = publication.transient_delta {
-            transient.apply_disposable_delta(delta)?;
+            transient.publish(delta);
         }
         if let Some(prune) = publication.prune {
             self.publish_retention_watermark(prune.through.get());
-            transient.apply_disposable_delta(TransientIndexDelta::HistoryPruned {
+            transient.publish(TransientIndexDelta::HistoryPruned {
                 through: prune.through,
-                segments: prune.segments,
-            })?;
+            });
         }
-        drop(transient);
         if publication.source_reclamation {
             changelog_source_control::crash_edge("reclamation-before-publication");
         }
@@ -6212,9 +5707,11 @@ impl SharedRedb {
             &publication.composite_predecessor,
             publication.composite_successor,
         ) {
+            drop(transient);
             self.fence_writes(error.capacity_refusal());
             return Err(error);
         }
+        drop(transient);
         let mut frontier = match self.durable_read_frontier.write() {
             Ok(frontier) => frontier,
             Err(poisoned) => {
@@ -7001,7 +6498,6 @@ impl SharedRedb {
             });
         }
         self.note_journal_checkpoint_finished();
-        crate::locator_snapshot::schedule_persist_for_shared(self);
         Ok(())
     }
 
@@ -7299,12 +6795,6 @@ impl RedbSubmittedCommandFence {
             .transient_indexes
             .write()
             .map_err(|_| storage_error(StorageErrorKind::CommitStatusUnknown))?;
-        transient.install_locator_generation(
-            self.successor
-                .locator_capability()
-                .require_complete()?
-                .clone(),
-        )?;
         let mut frontier = self
             .shared
             .durable_read_frontier
@@ -7317,7 +6807,7 @@ impl RedbSubmittedCommandFence {
         *frontier = Some((self.successor).clone());
         drop(frontier);
         for delta in self.transient_deltas.drain(..) {
-            transient.apply_disposable_delta(delta)?;
+            transient.publish(delta);
         }
         Ok(())
     }
@@ -7566,145 +7056,6 @@ impl SharedRedb {
         }
     }
 
-    pub(crate) fn ensure_command_derived_indexes_ready(
-        self: &Arc<Self>,
-    ) -> Result<(), StorageError> {
-        let access = self.begin_composite_operational_read()?;
-        if access.locator_capability().is_pending() {
-            crate::locator_builder::start_locator_builder(access, Some(Arc::clone(self)))?;
-            return Err(storage_error(StorageErrorKind::Unavailable));
-        }
-        access.locator_capability().require_complete().map(|_| ())
-    }
-
-    pub(crate) fn ensure_command_derived_indexes_ready_under_mutation_lease(
-        self: &Arc<Self>,
-    ) -> Result<(), StorageError> {
-        self.ensure_command_derived_indexes_ready()
-    }
-
-    pub(crate) fn complete_locator_indexes(
-        self: &Arc<Self>,
-        access: &RedbReadAccess,
-        indexes: TransientIndexes,
-    ) -> Result<(), StorageError> {
-        let generation = indexes.locator_generation()?;
-        generation.validate_source(access)?;
-        if crate::locator_builder::source_construction_cancelled(access)? {
-            return Err(storage_error(StorageErrorKind::Unavailable));
-        }
-        #[cfg(feature = "test-fixtures")]
-        if let Some(controller) = &self.test_controller {
-            controller.checkpoint_test_pause(
-                crate::hooks::RedbCheckpointTestPoint::BeforeLocatorPublicationLease,
-            );
-        }
-        let _lease = self.mutation_gate.acquire()?;
-        if crate::locator_builder::source_construction_cancelled(access)? {
-            return Err(storage_error(StorageErrorKind::Unavailable));
-        }
-        access.locator_capability().install_generation(generation)?;
-        let current = self.begin_composite_operational_read()?;
-        let same_source = match (access, &current) {
-            (
-                RedbReadAccess::Current(old) | RedbReadAccess::Durable(old),
-                RedbReadAccess::Current(new) | RedbReadAccess::Durable(new),
-            ) => old.same_allocation(new),
-            (RedbReadAccess::Composite(old), RedbReadAccess::Composite(new)) => {
-                old.same_allocation(new)
-            }
-            _ => false,
-        };
-        if same_source {
-            let mut state = self
-                .transient_indexes
-                .write()
-                .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
-            if matches!(*state, TransientIndexState::Dormant) {
-                *state = TransientIndexState::Ready(indexes);
-            }
-            drop(state);
-            drop(_lease);
-            crate::locator_snapshot::persist_for_shared(self);
-            return Ok(());
-        }
-        // Completion remains valid for its original protected source. It must
-        // not attach ancillary status derived from that source to a newer one.
-        drop(_lease);
-        if current.locator_capability().is_pending() {
-            crate::locator_builder::start_locator_builder(current, Some(Arc::clone(self)))?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn ensure_transient_indexes_ready(self: &Arc<Self>) -> Result<(), StorageError> {
-        {
-            let state = self
-                .transient_indexes
-                .read()
-                .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
-            match &*state {
-                TransientIndexState::Ready(_) => return Ok(()),
-                TransientIndexState::Invalid => {
-                    return Err(storage_error(StorageErrorKind::Unavailable));
-                }
-                TransientIndexState::Dormant => {}
-            }
-        }
-        // Ancillary membership is derived from the same captured source by
-        // the admitted startup worker. An indexed operation cannot turn its
-        // first access into a population scan or publish an incomplete index.
-        let access = self.begin_composite_operational_read()?;
-        if access.locator_capability().is_pending() {
-            crate::locator_builder::start_locator_builder(access, Some(Arc::clone(self)))?;
-        }
-        Err(storage_error(StorageErrorKind::Unavailable))
-    }
-
-    pub(crate) fn is_native_file_backend_for_snapshot(&self) -> bool {
-        self.source_native_file_backend && !self.open_mode.is_private_validation()
-    }
-
-    pub(crate) fn database_path_for_snapshot(&self) -> &Path {
-        &self.path
-    }
-
-    pub(crate) fn transient_indexes_read_for_snapshot(
-        &self,
-    ) -> Result<std::sync::RwLockReadGuard<'_, TransientIndexState>, StorageError> {
-        self.transient_indexes
-            .read()
-            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))
-    }
-
-    pub(crate) fn install_snapshot_completed_indexes(
-        &self,
-        access: &RedbReadAccess,
-        capability: &crate::locator_capability::LocatorCapability,
-        indexes: TransientIndexes,
-    ) -> Result<(), StorageError> {
-        if matches!(
-            access,
-            RedbReadAccess::Current(_) | RedbReadAccess::Durable(_)
-        ) {
-            let epoch = self.stable_durable_root_version()?;
-            *self
-                .durable_locator_capability
-                .write()
-                .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))? =
-                Some((epoch, capability.clone()));
-        }
-        let mut state = self
-            .transient_indexes
-            .write()
-            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
-        if !matches!(*state, TransientIndexState::Dormant) {
-            return Err(storage_error(StorageErrorKind::InvariantViolation));
-        }
-        *state = TransientIndexState::Ready(indexes);
-        Ok(())
-    }
-
     fn pending_outbox_page(
         self: &Arc<Self>,
         after: Option<riffdb_types::EventId>,
@@ -7722,9 +7073,7 @@ impl SharedRedb {
             TransientIndexState::Ready(indexes) => indexes
                 .pending_outbox_page(after, limit)
                 .ok_or_else(|| storage_error(StorageErrorKind::Unavailable)),
-            TransientIndexState::Dormant | TransientIndexState::Invalid => {
-                Err(storage_error(StorageErrorKind::Unavailable))
-            }
+            _ => Err(storage_error(StorageErrorKind::Unavailable)),
         }
     }
 
@@ -7745,9 +7094,7 @@ impl SharedRedb {
             TransientIndexState::Ready(indexes) => indexes
                 .undelivered_outbox_page(after, limit)
                 .ok_or_else(|| storage_error(StorageErrorKind::Unavailable)),
-            TransientIndexState::Dormant | TransientIndexState::Invalid => {
-                Err(storage_error(StorageErrorKind::Unavailable))
-            }
+            _ => Err(storage_error(StorageErrorKind::Unavailable)),
         }
     }
 }
@@ -7758,27 +7105,6 @@ fn exclusive_byte_prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
     end[position] = end[position].checked_add(1)?;
     end.truncate(position + 1);
     Some(end)
-}
-
-impl TransientIndexState {
-    fn install_locator_generation(
-        &mut self,
-        generation: LocatorGeneration,
-    ) -> Result<(), StorageError> {
-        let Self::Ready(indexes) = self else {
-            return Err(storage_error(StorageErrorKind::Unavailable));
-        };
-        indexes.install_locator_generation(generation);
-        Ok(())
-    }
-
-    fn apply_disposable_delta(&mut self, delta: TransientIndexDelta) -> Result<(), StorageError> {
-        let Self::Ready(indexes) = self else {
-            return Err(storage_error(StorageErrorKind::Unavailable));
-        };
-        indexes.apply_disposable_delta(delta);
-        Ok(())
-    }
 }
 
 impl std::fmt::Debug for RedbStore {
@@ -7979,9 +7305,6 @@ fn classify_table_names(
 mod tests;
 
 #[cfg(test)]
-mod locator_publication_tests;
-
-#[cfg(test)]
 #[path = "store_follower_tests.rs"]
 mod follower_tests;
 
@@ -8001,9 +7324,7 @@ fn frame_changelog_binding(
 
 impl Drop for SharedRedb {
     fn drop(&mut self) {
-        if self.bounded_startup.load(Ordering::Acquire) {
-            let _ = self.drain_locator_builders_before_close(Instant::now());
-        }
+        self.stop_outbox_index_builder();
         drop(
             self.idle_journal_lane
                 .get_mut()
@@ -8015,10 +7336,6 @@ impl Drop for SharedRedb {
         self.join_journal_sealer();
     }
 }
-
-#[cfg(test)]
-#[path = "locator_close_preflight_tests.rs"]
-mod locator_close_preflight_tests;
 
 #[cfg(test)]
 #[path = "store/retention_rotation_fixture.rs"]
@@ -8034,6 +7351,9 @@ use configured_source_open::{
 
 #[path = "store/source_usage_commit.rs"]
 mod source_usage_commit;
+
+#[path = "store/outbox_index_builder.rs"]
+mod outbox_index_builder;
 #[path = "source_usage_domain.rs"]
 pub(crate) mod source_usage_domain;
 #[path = "store/stage_local_write.rs"]

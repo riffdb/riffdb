@@ -49,8 +49,9 @@ pub enum OnlineRetentionHold {
     /// background checkpoint to materialize it rather than drain it under the
     /// writer gate; retry shortly.
     AwaitingCheckpoint,
-    /// The exact current command directory is still being constructed. No
-    /// retention write was admitted; recheck without restarting construction.
+    /// Retained for lane-state compatibility. Command locators are durable
+    /// rows (ADR-0420), so no step waits on locator construction and this
+    /// hold is no longer produced.
     AwaitingNativeDependency,
 }
 
@@ -163,7 +164,6 @@ pub enum OnlineRetentionStep {
 struct StepPlan {
     first: u64,
     last: u64,
-    pruned_segments: Vec<Arc<StoredCommandSegmentV1>>,
 }
 
 /// The least-authority handle a background retention lane holds: it runs
@@ -332,8 +332,8 @@ impl RedbOnlineRetentionLane {
     pub fn emit_maintenance_drain_observations(&self, retain_sequences: NonZeroU64) {
         if self
             .shared
-            .retention_native_dependency_pending()
-            .unwrap_or(true)
+            .write_fenced
+            .load(std::sync::atomic::Ordering::Acquire)
         {
             return;
         }
@@ -537,12 +537,6 @@ impl RedbOnlineRetentionLane {
         max_sequences: NonZeroU64,
         after_checkpoint: bool,
     ) -> Result<(OnlineRetentionStep, OnlineRetentionPhases), StorageError> {
-        if self.shared.retention_native_dependency_pending()? {
-            return Ok((
-                OnlineRetentionStep::Held(OnlineRetentionHold::AwaitingNativeDependency),
-                OnlineRetentionPhases::default(),
-            ));
-        }
         // Independent accounting capture belongs to the worker's observation
         // callbacks. A plain retention step must progress without that owner.
         self.physical_bytes
@@ -756,11 +750,6 @@ impl RedbOperationalPorts {
                     OnlineRetentionHold::CheckpointInFlight,
                 ));
             }
-            RetentionWriteBegin::AwaitingNativeDependency => {
-                return Ok(OnlineRetentionStep::Held(
-                    OnlineRetentionHold::AwaitingNativeDependency,
-                ));
-            }
         };
         self.online_retention_step_with(access, retain_sequences, allowance, phases)
     }
@@ -786,11 +775,7 @@ impl RedbOperationalPorts {
         let validating = std::time::Instant::now();
         phases.gate_wait_us = begin.gate_wait_us;
         phases.drain_us = begin.drain_us;
-        let Some(access) = opened? else {
-            return Ok(OnlineRetentionStep::Held(
-                OnlineRetentionHold::AwaitingNativeDependency,
-            ));
-        };
+        let access = opened?;
         let read = self
             .shared
             .database
@@ -874,7 +859,7 @@ impl RedbOperationalPorts {
             .source_prefix_pins()
             .prepare_prune_in_incarnation(prepared.incarnation, prepared.last)?;
         source_prune.submission_started();
-        let fence = access.submit_retention_prune(through, prepared.segments)?;
+        let fence = access.submit_retention_prune(through)?;
         let released = std::time::Instant::now();
         phases.commit_us = elapsed_us(submitting, released);
         // Submission released the sole gate. The existing ordered durability
@@ -1070,10 +1055,7 @@ impl RedbOperationalPorts {
         let previous = self.shared.publish_retention_watermark(plan.last);
         if let Err(error) = access.commit_for_with_delta(
             RedbTestOperation::OnlineRetentionStep,
-            Some(TransientIndexDelta::HistoryPruned {
-                through,
-                segments: plan.pruned_segments,
-            }),
+            Some(TransientIndexDelta::HistoryPruned { through }),
         ) {
             self.shared.restore_retention_watermark(previous);
             return Err(error);
@@ -1195,7 +1177,6 @@ fn plan_step(
 
     let mut last = current;
     let mut bytes = 0_usize;
-    let mut pruned_segments = Vec::new();
     // A row that crosses the limit leaves the step at a row boundary unless
     // a fence, not the target, is what the row crosses.
     let crossed_limit = if max_permissible < target {
@@ -1254,9 +1235,6 @@ fn plan_step(
             break;
         }
         last = end;
-        if let Some(segment) = segment {
-            pruned_segments.push(Arc::new(segment));
-        }
         if last >= limit.min(budget_end) {
             break;
         }
@@ -1264,11 +1242,7 @@ fn plan_step(
     if last == current {
         return Ok(Err(stopped));
     }
-    Ok(Ok(StepPlan {
-        first,
-        last,
-        pruned_segments,
-    }))
+    Ok(Ok(StepPlan { first, last }))
 }
 
 /// The fencing set without the whole-history undelivered-outbox scan: an

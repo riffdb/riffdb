@@ -13,7 +13,6 @@ type ObservedRows = BTreeMap<(JournalTable, Vec<u8>), Option<Vec<u8>>>;
 pub(crate) struct PreparedPrune {
     pub(super) first: u64,
     pub(super) last: u64,
-    pub(super) segments: Vec<Arc<riffdb_storage_api::StoredCommandSegmentV1>>,
     pub(super) incarnation: u64,
     observed: ObservedRows,
     mutations: Vec<JournalMutation>,
@@ -453,7 +452,6 @@ impl PreparedPrune {
         Ok(Ok(Self {
             first,
             last,
-            segments,
             incarnation,
             observed: views.observed.into_inner(),
             mutations: views.mutations,

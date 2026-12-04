@@ -5969,13 +5969,6 @@ fn missing_projection_source_finding(
     }))
 }
 
-/// Live retention watermark sequence (0 when the meta key is absent).
-pub(crate) fn retention_watermark_sequence_for_transient(
-    transaction: &ReadTransaction,
-) -> Result<u64, StorageError> {
-    retention_watermark_sequence(transaction)
-}
-
 fn retention_watermark_sequence(transaction: &ReadTransaction) -> Result<u64, StorageError> {
     Ok(crate::retention::load_watermark(transaction)?
         .map(|w| w.watermark_sequence())

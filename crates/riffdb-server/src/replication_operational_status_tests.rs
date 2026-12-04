@@ -41,8 +41,7 @@ async fn production_statistics_report_committed_events_without_delivery_or_popul
     drop(executor);
     coordinator.shutdown().unwrap();
     let (publisher, publications) = ReplicationPublication::channel();
-    let (controller, schedule) = riffdb_storage_redb::RedbTestController::checkpoint_schedule();
-    schedule.arm(riffdb_storage_redb::RedbCheckpointTestPoint::BeforeLocatorPublicationLease);
+    let (controller, _schedule) = riffdb_storage_redb::RedbTestController::checkpoint_schedule();
     let ports = open_operational(
         RedbStore::open_with_test_controller_and_changelog_publication_port(
             database.path(),
@@ -85,10 +84,11 @@ async fn production_statistics_report_committed_events_without_delivery_or_popul
         shared.pending_outbox_delivery_count().unwrap_err().kind(),
         riffdb_storage_api::StorageErrorKind::Unavailable
     );
-    schedule.release(riffdb_storage_redb::RedbCheckpointTestPoint::BeforeLocatorPublicationLease);
+    // The outbox membership is built lazily off readiness; request and join
+    // that build after the cold assertions.
     fixture_source
         .wait_for_exact_locator_fixture_completion()
-        .expect("finish the original native construction after the cold assertions");
+        .expect("finish the lazy outbox membership build after the cold assertions");
     // This is the existing production graph/worker recovery observation, not
     // part of a statistics request. It validates the disposable membership.
     outbox.refresh(&shared);

@@ -1049,20 +1049,6 @@ fn online_staged_restore_verifies_while_ready_and_cuts_over_atomically() {
     assert_eq!(lifecycle.stage(), MaintenanceLifecycleStage::Ready);
     assert!(lifecycle.ordinary_admission_available());
 
-    let locator_snapshot_path = {
-        let mut os = valid_fixture
-            .storage
-            .configured_database_file()
-            .as_os_str()
-            .to_os_string();
-        os.push(".locator.riffsnapshot");
-        std::path::PathBuf::from(os)
-    };
-    assert!(
-        locator_snapshot_path.is_file(),
-        "cutover must atomically publish the pre-built locator snapshot alongside the database"
-    );
-
     let (receipt, startup) = success.into_parts();
     assert!(matches!(
         receipt,

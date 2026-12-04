@@ -284,7 +284,6 @@ fn prepare_stage_and_authorize(
     if checked_database != database_id {
         return Err(DriverFault::ValidationIdentity);
     }
-    prepared.record_prebuilt_locator_snapshot(&snapshot);
     authorize_staged_restore(
         snapshot,
         database_id,

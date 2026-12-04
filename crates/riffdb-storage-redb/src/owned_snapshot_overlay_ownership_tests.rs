@@ -2,7 +2,7 @@
 #[test]
 fn separate_provider_sources_share_the_actual_overlay_allocation_owners() {
     use riffdb_storage_api::AuthoritativePointReader;
-    let (_scope, store, snapshot, root) = pending_checkpoint_composite_fixture();
+    let (_scope, store, snapshot, root) = checkpoint_composite_fixture();
     let RedbReadAccess::Composite(view) = &snapshot.access else {
         panic!("fixture must contain a genuine command overlay");
     };

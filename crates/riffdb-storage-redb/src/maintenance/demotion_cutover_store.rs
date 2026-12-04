@@ -386,10 +386,6 @@ impl RedbMaintenanceStorage {
         for (_, extent_path) in crate::backup::sealed_extents_beside(&self.database_file)? {
             let _ = fs::remove_file(extent_path);
         }
-        let locator_snap = crate::locator_snapshot_path(&self.database_file);
-        if locator_snap.exists() {
-            let _ = fs::remove_file(locator_snap);
-        }
         self.database_parent_guard.sync()?;
 
         // Clear any prior-epoch external primary promotion receipts from the

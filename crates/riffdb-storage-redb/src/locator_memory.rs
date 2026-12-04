@@ -4,9 +4,7 @@
 //! reference only moves a precreated task into that descriptor. A task may drop
 //! other locator handles: their destructors enqueue, rather than recurse.
 
-use std::borrow::Borrow;
 use std::cell::Cell;
-use std::cmp::Ordering;
 use std::fmt;
 use std::ops::Deref;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
@@ -143,28 +141,27 @@ impl fmt::Debug for LocatorFamily {
     }
 }
 
+#[cfg(test)]
 pub(crate) struct LocatorFamilyGuard<'a> {
     inner: riffdb_types::exact_provider_budget_v1::PhysicalOwnershipFamilyGuard<'a>,
 }
 
+#[cfg(test)]
 pub(crate) struct PreparedLocatorFamilyAdmission<'a>(
     riffdb_types::exact_provider_budget_v1::PreparedPhysicalFamilyAdmission<'a>,
 );
+#[cfg(test)]
 impl PreparedLocatorFamilyAdmission<'_> {
     pub(crate) fn commit(self) -> riffdb_types::exact_provider_budget_v1::SharedOwnershipCharge {
         self.0.commit()
     }
 }
+#[cfg(test)]
 impl LocatorFamilyGuard<'_> {
-    #[cfg(test)]
     pub(crate) fn observation(
         &self,
     ) -> riffdb_types::exact_provider_budget_v1::PhysicalOwnershipFamilyObservation {
         self.inner.observation()
-    }
-    #[cfg(test)]
-    pub(crate) fn provider_owned_bytes(&self) -> u64 {
-        self.inner.provider_owned_bytes()
     }
     pub(crate) fn provider_ownership_needed(
         &self,
@@ -403,6 +400,7 @@ impl NativeLocatorPool {
         Arc::ptr_eq(&self.budget, &other.budget)
     }
 
+    #[cfg(test)]
     pub(crate) fn same_provider_family(&self, other: &Self) -> bool {
         match (&self.family, &other.family) {
             (Some(first), Some(second)) => first.same_allocation(second),
@@ -410,17 +408,18 @@ impl NativeLocatorPool {
         }
     }
 
-    pub(crate) fn provider_family_identity(&self) -> usize {
-        self.family
-            .as_ref()
-            .map_or(0, |family| family.accounting.identity())
-    }
-
+    #[cfg(test)]
     pub(crate) fn lock_provider_family(&self) -> Result<LocatorFamilyGuard<'_>, StorageError> {
         let family = self.family.as_ref().ok_or_else(unavailable)?;
         Ok(LocatorFamilyGuard {
             inner: family.accounting.lock().map_err(|_| unavailable())?,
         })
+    }
+
+    pub(crate) fn provider_family_identity(&self) -> usize {
+        self.family
+            .as_ref()
+            .map_or(0, |family| family.accounting.identity())
     }
 
     pub(crate) fn provider_accounting_family(
@@ -799,9 +798,6 @@ impl<T: LocatorRetireContents> AllocationTaskOwner<T> {
     fn value(&self) -> Option<&T> {
         Some(&self.0.as_ref()?.payload.as_ref()?.value)
     }
-    fn value_mut(&mut self) -> Option<&mut T> {
-        Some(&mut self.0.as_mut()?.payload.as_mut()?.value)
-    }
     fn charge(&self) -> Option<&LocatorCharge> {
         Some(&self.0.as_ref()?.payload.as_ref()?._charge)
     }
@@ -861,22 +857,6 @@ impl<T: LocatorRetireContents> Deref for ChargedLocatorAllocation<T> {
     }
 }
 impl<T: LocatorRetireContents> ChargedLocatorAllocation<T> {
-    pub(crate) fn get_mut(&mut self) -> Option<&mut T> {
-        self.0
-            .get_mut()?
-            .task
-            .as_mut()
-            .and_then(AllocationTaskOwner::value_mut)
-    }
-
-    /// Independent test allowance for exactly the two wrapper allocations.
-    #[cfg(test)]
-    pub(crate) fn two_allocation_bound_for_tests() -> usize {
-        std::mem::size_of::<AllocationOwner<T>>()
-            + std::mem::size_of::<AllocationTask<T>>()
-            + 2 * ALLOCATION_OVERHEAD
-    }
-
     pub(crate) fn allocation_charge_bound(content_bytes: usize) -> Option<usize> {
         content_bytes
             .checked_add(std::mem::size_of::<AllocationOwner<T>>())
@@ -900,30 +880,6 @@ impl<T: LocatorRetireContents> ChargedLocatorAllocation<T> {
             .and_then(AllocationTaskOwner::charge)
             .map_or(usize::MAX, LocatorCharge::bytes)
             .saturating_add(Self::retirement_descriptor_bound())
-    }
-
-    pub(crate) fn ptr_eq(left: &Self, right: &Self) -> bool {
-        left.0.same_allocation(&right.0)
-    }
-
-    pub(crate) fn validate_family_pool(
-        &self,
-        pool: &NativeLocatorPool,
-    ) -> Result<(), StorageError> {
-        let charge = self
-            .0
-            .task
-            .as_ref()
-            .and_then(AllocationTaskOwner::charge)
-            .ok_or_else(unavailable)?;
-        match (&charge.family, &pool.family) {
-            (Some(first), Some(second)) if first.same_allocation(second) => Ok(()),
-            (None, None) => Ok(()),
-            _ => Err(StorageError::new(
-                StorageErrorKind::InvariantViolation,
-                None,
-            )),
-        }
     }
 
     pub(crate) fn try_new(
@@ -950,108 +906,10 @@ impl<T: LocatorRetireContents> ChargedLocatorAllocation<T> {
     }
 }
 
-const INLINE_KEY_CAPACITY: usize = 30;
-
-#[derive(Debug)]
-enum KeyAllocation {
-    Inline {
-        len: u8,
-        bytes: [u8; INLINE_KEY_CAPACITY],
-    },
-    Heap(Box<[u8]>),
-}
-impl KeyAllocation {
-    fn as_slice(&self) -> &[u8] {
-        match self {
-            Self::Inline { len, bytes } => &bytes[..usize::from(*len)],
-            Self::Heap(bytes) => bytes,
-        }
-    }
-}
-impl LocatorRetireContents for KeyAllocation {
-    const ADDITIONAL_ALLOCATION_ALLOWANCE: usize = 0;
-
-    fn retire_one(&mut self) -> bool {
-        // Any separately charged physical allocation consumes its own step.
-        if let Self::Heap(bytes) = self {
-            drop(std::mem::take(bytes));
-        }
-        true
-    }
-}
-#[derive(Clone, Debug)]
-pub(crate) struct ChargedLocatorKey(ChargedLocatorAllocation<KeyAllocation>);
-impl ChargedLocatorKey {
-    pub(crate) fn validate_family_pool(
-        &self,
-        pool: &NativeLocatorPool,
-    ) -> Result<(), StorageError> {
-        self.0.validate_family_pool(pool)
-    }
-
-    pub(crate) fn retained_charge_bound(&self) -> usize {
-        self.0.retained_charge_bound()
-    }
-
-    pub(crate) fn try_new(
-        pool: &NativeLocatorPool,
-        class: LocatorAllocationClass,
-        bytes: &[u8],
-    ) -> Result<Self, StorageError> {
-        // Both any heap byte buffer and the final-release descriptor are admitted
-        // before copying a key. Final release only queues its precreated task.
-        let content_bytes = if bytes.len() <= INLINE_KEY_CAPACITY {
-            0
-        } else {
-            bytes
-                .len()
-                .checked_add(ALLOCATION_OVERHEAD)
-                .ok_or_else(unavailable)?
-        };
-        ChargedLocatorAllocation::try_new(pool, class, content_bytes, || {
-            if let Ok(len) = u8::try_from(bytes.len())
-                && bytes.len() <= INLINE_KEY_CAPACITY
-            {
-                let mut inline = [0_u8; INLINE_KEY_CAPACITY];
-                inline[..bytes.len()].copy_from_slice(bytes);
-                Ok(KeyAllocation::Inline { len, bytes: inline })
-            } else {
-                Ok(KeyAllocation::Heap(bytes.into()))
-            }
-        })
-        .map(Self)
-    }
-}
-impl AsRef<[u8]> for ChargedLocatorKey {
-    fn as_ref(&self) -> &[u8] {
-        self.0.as_slice()
-    }
-}
-impl Borrow<[u8]> for ChargedLocatorKey {
-    fn borrow(&self) -> &[u8] {
-        self.as_ref()
-    }
-}
-impl PartialEq for ChargedLocatorKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_ref() == other.as_ref()
-    }
-}
-impl Eq for ChargedLocatorKey {}
-impl PartialOrd for ChargedLocatorKey {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ChargedLocatorKey {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.as_ref().cmp(other.as_ref())
-    }
-}
-
 struct OwnerContents {
     budget: Arc<Budget>,
-    pool: NativeLocatorPool,
+    // Keeps the owning pool, and its retirement worker, alive with the owner.
+    _pool: NativeLocatorPool,
     class: LocatorAllocationClass,
     released: bool,
     provider_charge: Mutex<Option<riffdb_types::exact_provider_budget_v1::SharedOwnershipCharge>>,
@@ -1110,10 +968,6 @@ impl fmt::Debug for LocatorOwner {
     }
 }
 impl LocatorOwner {
-    pub(crate) fn family_pool(&self) -> NativeLocatorPool {
-        self.0.pool.clone()
-    }
-
     /// The pending-provider graph marker has its own fixed slot: it must not
     /// conflict with the later complete generation's distinct numerical charge.
     #[cfg(test)]
@@ -1149,15 +1003,6 @@ impl LocatorOwner {
             *charge = Some(candidate);
         }
         Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn retained_charge_bound(&self) -> usize {
-        self.0.retained_charge_bound()
-    }
-
-    pub(crate) fn same_owner(&self, other: &Self) -> bool {
-        ChargedLocatorAllocation::ptr_eq(&self.0, &other.0)
     }
 
     #[cfg(test)]
@@ -1201,7 +1046,7 @@ impl LocatorOwner {
         let result = ChargedLocatorAllocation::try_new(&pool, class, content_bytes, || {
             Ok(OwnerContents {
                 budget: pool.budget.clone(),
-                pool: pool.clone(),
+                _pool: pool.clone(),
                 class,
                 released: false,
                 provider_charge: Mutex::new(None),

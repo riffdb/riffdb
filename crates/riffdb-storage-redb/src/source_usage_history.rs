@@ -8,8 +8,6 @@ use crate::{
     error::{codec_error, precommit_storage_error, storage_error, table_error, transaction_error},
     gate::ExclusiveLease,
     layout::{self, AUDIT, CATALOG_ACTIVE, CATALOG_ACTIVE_KEY, META},
-    locator_capability::LocatorCapability,
-    locator_memory::LocatorAllocationClass,
     source_checkpoint_adapter::{NativeSourceCheckpointRequest, NativeSourceStepIntent},
     store::{RedbReadAccess, SourceReadWork},
 };
@@ -62,7 +60,6 @@ pub(crate) struct PreparedSourceHistoryControls<'work> {
     successor: ChangelogHistoryStateV3,
     encoded_history: Vec<u8>,
     encoded_allocator: Vec<u8>,
-    locator: Option<LocatorCapability>,
     _read_work: SourceReadWork,
     // All owned canonical buffers/control fields die before their admission.
     _control: ProjectionSourceWorkReservationV1,
@@ -245,16 +242,6 @@ impl<'work> PreparedSourceHistoryControls<'work> {
         if encoded_history.len() > FIXED_ROOT_BYTES || encoded_allocator.len() > FIXED_ROOT_BYTES {
             return Err(unavailable());
         }
-        let predecessor = root.locator_capability();
-        let locator = if predecessor.is_pending() {
-            LocatorCapability::try_pending(LocatorAllocationClass::Maintenance)?
-        } else {
-            LocatorCapability::try_complete_from_source(
-                predecessor.require_complete()?.clone(),
-                predecessor,
-                LocatorAllocationClass::Maintenance,
-            )?
-        };
         // Drop this actual immutable root before returning. Primary appends may
         // continue; preinstall below rechecks the exact observed root/head.
         check_epoch(&epoch, actual, &intent)?;
@@ -277,7 +264,6 @@ impl<'work> PreparedSourceHistoryControls<'work> {
             successor,
             encoded_history,
             encoded_allocator,
-            locator: Some(locator),
             _read_work: scratch,
             _control: control,
         })

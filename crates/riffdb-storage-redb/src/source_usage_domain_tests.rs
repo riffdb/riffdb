@@ -309,17 +309,11 @@ fn source_usage_physical_commit_borrow_verifies_owner_lease_and_preserves_pendin
         StorageErrorKind::InvariantViolation
     );
     let transaction = ports.shared.database.begin_write().unwrap();
-    let capability = ports
-        .begin_composite_read()
-        .unwrap()
-        .locator_capability()
-        .clone();
     ports
         .shared
-        .commit_with_prepared_source_usage_and_locator(
+        .commit_with_prepared_source_usage(
             transaction,
             crate::source_continuation::SourceContinuationFootprint::fresh(),
-            capability,
             borrow,
         )
         .unwrap();

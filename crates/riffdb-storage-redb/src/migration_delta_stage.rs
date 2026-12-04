@@ -215,7 +215,7 @@ impl RedbContractMigrationStage {
             {
                 return Err(corrupt());
             }
-            validate_online_witness_counts(&transaction, &ports, &journal.witness(), history)?;
+            validate_online_witness_counts(&transaction, &journal.witness(), history)?;
         } else if history.tail() != follower_anchor_point {
             return Err(corrupt());
         }
@@ -801,11 +801,12 @@ impl OnlineMigrationDeltaStagePort for RedbContractMigrationStage {
     ) -> Result<(), MigrationStageError> {
         let (expected_hold, expected_anchor) =
             self.online_anchor.ok_or(MigrationStageError::Integrity)?;
-        let locator_digest = if self.ports.is_source_mode() {
-            self.persist_locator_snapshot().map_err(stage_error)?
-        } else {
-            None
-        };
+        if self.ports.is_source_mode() {
+            // The witness binds the complete materialized stage history.
+            self.ports
+                .checkpoint_journal_suffix_for_migration()
+                .map_err(stage_error)?;
+        }
         let access = self.ports.begin_stage_local_write().map_err(stage_error)?;
         let transaction = access.transaction().map_err(stage_error)?;
         let prior = read_journal_v2_raw(transaction, self.context.operation_id)
@@ -825,7 +826,9 @@ impl OnlineMigrationDeltaStagePort for RedbContractMigrationStage {
             prior.witness().retired_entity_count(),
             prior.witness().stage_v3_point(),
         )?;
-        let next_witness = super::attach_locator_snapshot_digest(prior.witness(), locator_digest);
+        // Command locators are redb rows (ADR-0420): no sidecar digest is
+        // recorded, so the witness carries over unchanged.
+        let next_witness = prior.witness();
         let next = StoredContractMigrationJournalV2::new(StoredContractMigrationJournalV2Parts {
             database_id: prior.database_id(),
             operation_id: prior.operation_id(),
@@ -885,11 +888,6 @@ pub fn snapshot_follower_for_online_migration(
     let dst_marker = crate::durable_format_marker_path(&stage_path);
     std::fs::copy(&src_marker, &dst_marker)
         .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
-    let src_locator = crate::locator_snapshot::locator_snapshot_path(follower_db_path);
-    let dst_locator = crate::locator_snapshot::locator_snapshot_path(&stage_path);
-    if let Ok(bytes) = std::fs::read(&src_locator) {
-        let _ = std::fs::write(&dst_locator, bytes);
-    }
     Ok(stage_path)
 }
 
@@ -1045,9 +1043,7 @@ pub fn try_resume_follower_online_migration_stage(
             {
                 return Ok(None);
             }
-            if validate_online_witness_counts(&transaction, &ports, &journal.witness(), history)
-                .is_err()
-            {
+            if validate_online_witness_counts(&transaction, &journal.witness(), history).is_err() {
                 return Ok(None);
             }
             Ok(Some(anchor_point))
@@ -1203,7 +1199,7 @@ pub(crate) enum FollowerCutoverStep {
     BaseRenamed,
     /// The derived sidecar was promoted, or the predecessor's discarded.
     DerivedSettled,
-    /// The locator snapshot was promoted, or the predecessor's discarded.
+    /// Retained step point; no locator sidecar exists since ADR-0420.
     LocatorSettled,
     /// The stage format marker replaced the follower's.
     MarkerRenamed,
@@ -1288,7 +1284,8 @@ pub(crate) fn publish_follower_online_migration_stage_observed(
         &stage_path,
         FollowerCutoverIntentV1 {
             derived: path_exists(&crate::store::derived_store_path(&stage_path))?,
-            locator: path_exists(&crate::locator_snapshot::locator_snapshot_path(&stage_path))?,
+            // Command locators are redb rows (ADR-0420): no locator sidecar.
+            locator: false,
         },
     )?;
     crate::backup::sync_parent(follower_db_path)?;
@@ -1313,8 +1310,6 @@ fn finalize_published_follower_online_migration_sidecars(
 ) -> Result<(), StorageError> {
     let stage_marker = crate::durable_format_marker_path(stage_path);
     let target_marker = crate::durable_format_marker_path(follower_db_path);
-    let stage_locator = crate::locator_snapshot::locator_snapshot_path(stage_path);
-    let target_locator = crate::locator_snapshot::locator_snapshot_path(follower_db_path);
     let stage_derived = crate::store::derived_store_path(stage_path);
     let target_derived = crate::store::derived_store_path(follower_db_path);
     let intent = read_follower_cutover_intent(stage_path)?;
@@ -1330,15 +1325,6 @@ fn finalize_published_follower_online_migration_sidecars(
         remove_file_if_present(&target_derived)?;
     }
     observe(FollowerCutoverStep::DerivedSettled)?;
-    if path_exists(&stage_locator)? {
-        let _ = std::fs::remove_file(crate::locator_snapshot::locator_snapshot_temp_path(
-            follower_db_path,
-        ));
-        std::fs::rename(&stage_locator, &target_locator)
-            .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
-    } else if !intent.is_some_and(|intent| intent.locator) {
-        crate::locator_snapshot::discard_locator_snapshot_files(follower_db_path);
-    }
     observe(FollowerCutoverStep::LocatorSettled)?;
     // F-65: sync parent directory before renaming the format marker so the
     // marker cannot become durable ahead of derived-sidecar replacement.
@@ -1364,7 +1350,7 @@ fn finalize_published_follower_online_migration_sidecars(
 
 /// Completes a follower online-migration cutover interrupted after
 /// `fs::rename(&stage_path, follower_db_path)` and before all stage sidecars
-/// (derived store, locator snapshot, format marker) were moved into place
+/// (derived store, format marker) were moved into place
 /// (F-130/F-131).
 ///
 /// Because `discard_follower_stage_path` removes `stage_marker` before the base
@@ -1471,7 +1457,6 @@ fn discard_follower_stage_path(stage_path: &Path) -> Result<(), StorageError> {
         Err(_) => return Err(storage_error(StorageErrorKind::Unavailable)),
     }
     crate::store::discard_replaced_derived_sidecar(stage_path)?;
-    crate::locator_snapshot::discard_locator_snapshot_files(stage_path);
     crate::backup::remove_sealed_extents_beside(stage_path)?;
     // Remove the format marker before the base `.stage` file so an interrupted
     // discard can never look like an interrupted post-rename cutover
@@ -1804,11 +1789,6 @@ mod sweep_tests {
         )
         .unwrap();
         std::fs::write(crate::store::derived_store_path(&stage_path), b"v2-derived").unwrap();
-        std::fs::write(
-            crate::locator_snapshot::locator_snapshot_path(&stage_path),
-            b"v2-locator",
-        )
-        .unwrap();
         std::fs::write(crate::durable_format_marker_path(&stage_path), b"v2-marker").unwrap();
 
         let resumed =
@@ -1821,10 +1801,6 @@ mod sweep_tests {
         assert_eq!(
             std::fs::read(crate::store::derived_store_path(&follower_db)).unwrap(),
             b"v2-derived"
-        );
-        assert_eq!(
-            std::fs::read(crate::locator_snapshot::locator_snapshot_path(&follower_db)).unwrap(),
-            b"v2-locator"
         );
         assert_eq!(
             std::fs::read(crate::durable_format_marker_path(&follower_db)).unwrap(),
@@ -1988,19 +1964,17 @@ mod sweep_tests {
 
     // req: REP-005, REC-001
     #[test]
-    fn follower_cutover_resume_keeps_promoted_locator_and_removes_orphan_sentinel() {
+    fn follower_cutover_resume_keeps_promoted_derived_and_removes_orphan_sentinel() {
         let dir = crate::test_path::ScopedDirectory::new("follower-cutover-intent-locator");
         let follower_db = dir.join("follower.redb");
         let op = ContractMigrationOperationId::from_unix_milliseconds_and_random(32, [0x72; 10])
             .expect("op id");
         let stage_path = follower_online_migration_stage_path(&follower_db, op);
-        let target_locator = crate::locator_snapshot::locator_snapshot_path(&follower_db);
         let target_derived = crate::store::derived_store_path(&follower_db);
 
-        // Cut after both sidecars were promoted and before the marker rename.
+        // Cut after the derived sidecar was promoted and before the marker rename.
         std::fs::write(&follower_db, b"v2-db").unwrap();
         std::fs::write(&target_derived, b"v2-derived").unwrap();
-        std::fs::write(&target_locator, b"v2-locator").unwrap();
         std::fs::write(crate::durable_format_marker_path(&stage_path), b"v2-marker").unwrap();
         write_follower_cutover_intent(
             &stage_path,
@@ -2014,7 +1988,6 @@ mod sweep_tests {
             complete_interrupted_follower_online_migration_cutover_if_needed(&follower_db).unwrap()
         );
         assert_eq!(std::fs::read(&target_derived).unwrap(), b"v2-derived");
-        assert_eq!(std::fs::read(&target_locator).unwrap(), b"v2-locator");
         assert_eq!(
             std::fs::read(crate::durable_format_marker_path(&follower_db)).unwrap(),
             b"v2-marker"
@@ -2038,6 +2011,5 @@ mod sweep_tests {
         );
         assert!(!follower_cutover_intent_path(&stage_path).exists());
         assert_eq!(std::fs::read(&target_derived).unwrap(), b"v2-derived");
-        assert_eq!(std::fs::read(&target_locator).unwrap(), b"v2-locator");
     }
 }

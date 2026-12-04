@@ -1,6 +1,6 @@
 //! Same actual Fresh owner; no caller-supplied Next, catalog or origin authority.
 use super::*;
-use riffdb_storage_api::{AuthoritativePointReader, DeferredCommandEpochPort};
+use riffdb_storage_api::AuthoritativePointReader;
 
 fn fixture() -> (
     crate::test_path::ScopedDirectory,
@@ -189,10 +189,7 @@ fn cold_new_engine_original_capture_reconstructs_exact_prefix_and_keeps_writes_q
     );
     assert_eq!(budget.observation().unwrap(), saturated);
     assert!(budget.try_acquire_worker().is_ok());
-    // ADR0319 permits a cold pending directory after bounded readiness. Join
-    // its actual construction before testing the independent Source quota;
-    // pressure remains saturated and no Source read warms the locator owner.
-    join_actual_cold_locator_prerequisite(&ports);
+    // Pressure remains saturated; a command needs no locator construction.
     assert_eq!(budget.observation().unwrap(), saturated);
     super::native_source_command_fixture::append_journaled(&ports, 2).unwrap();
     let expected_second = ports
@@ -247,31 +244,12 @@ fn cold_new_engine_original_capture_reconstructs_exact_prefix_and_keeps_writes_q
     assert!(budget.try_acquire_worker().is_ok());
 }
 
-fn join_actual_cold_locator_prerequisite(ports: &crate::RedbOperationalPorts) {
-    let access = ports.begin_composite_read().unwrap();
-    crate::locator_builder::start_locator_builder(
-        access.clone(),
-        Some(std::sync::Arc::clone(&ports.shared)),
-    )
-    .unwrap();
-    access
-        .locator_capability()
-        .wait_for_builder_for_test()
-        .unwrap();
-    access.locator_capability().require_complete().unwrap();
-}
-
 // req: PRJ-004, STO-012, STO-020, REC-001, LOG-001
-#[cfg(feature = "test-fixtures")]
 #[test]
-fn cold_locator_pending_refusal_and_completion_are_independent_of_source_quota() {
-    use crate::hooks::{RedbCheckpointTestPoint, RedbCheckpointTestSchedule};
-    struct Release(Option<RedbCheckpointTestSchedule>);
-    impl Drop for Release {
-        fn drop(&mut self) {
-            drop(self.0.take());
-        }
-    }
+fn cold_open_admits_commands_without_locator_work_independent_of_source_quota() {
+    // Command locators are redb rows (ADR-0420): a reopened store has no
+    // locator construction to wait for, and a full Source quota does not
+    // delay or refuse a journaled command.
     for saturate_source in [false, true] {
         let (root, old_ports, _) = fixture();
         let old_owner = std::sync::Arc::downgrade(&old_ports.shared);
@@ -283,14 +261,7 @@ fn cold_locator_pending_refusal_and_completion_are_independent_of_source_quota()
         );
         drop(old_ports);
         assert!(old_owner.upgrade().is_none());
-        let (controller, schedule) = crate::RedbTestController::checkpoint_schedule();
-        let release = Release(Some(schedule));
-        release
-            .0
-            .as_ref()
-            .unwrap()
-            .arm(RedbCheckpointTestPoint::BeforeLocatorPublicationLease);
-        let store = RedbStore::open_with_test_controller(root.join("db.redb"), controller).unwrap();
+        let store = RedbStore::open(root.join("db.redb")).unwrap();
         let mut session = store.begin_structural_evidence(inputs()).unwrap();
         let structural = finish_structural(&mut session);
         let (_, historical) = session
@@ -317,41 +288,6 @@ fn cold_locator_pending_refusal_and_completion_are_independent_of_source_quota()
             None
         };
         let held = budget.observation().unwrap();
-        let access = ports.begin_composite_read().unwrap();
-        let capability = access.locator_capability().clone();
-        let history = crate::changelog_v3_cursor::capture_history_position_v1(&access).unwrap();
-        crate::locator_builder::start_locator_builder(
-            access.clone(),
-            Some(std::sync::Arc::clone(&ports.shared)),
-        )
-        .unwrap();
-        release
-            .0
-            .as_ref()
-            .unwrap()
-            .wait(RedbCheckpointTestPoint::BeforeLocatorPublicationLease);
-        assert!(
-            capability.is_pending(),
-            "real locator publication remains paused"
-        );
-        assert_eq!(
-            ports.begin_deferred_command_epoch().err().unwrap().kind(),
-            StorageErrorKind::Unavailable,
-            "ADR0319 pending mutation refusal must occur with and without Source pressure"
-        );
-        assert_eq!(
-            crate::changelog_v3_cursor::capture_history_position_v1(&access).unwrap(),
-            history
-        );
-        assert_live_gauges_equal(budget.observation().unwrap(), held);
-        release
-            .0
-            .as_ref()
-            .unwrap()
-            .release(RedbCheckpointTestPoint::BeforeLocatorPublicationLease);
-        capability.wait_for_builder_for_test().unwrap();
-        capability.require_complete().unwrap();
-        assert_live_gauges_equal(budget.observation().unwrap(), held);
         super::native_source_command_fixture::append_journaled(&ports, 2).unwrap();
         assert_eq!(
             ports

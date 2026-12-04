@@ -142,10 +142,7 @@ impl SharedRedb {
         drop(runtime_guard);
         drop(checkpoint);
         match rebase_result {
-            Ok(()) => {
-                crate::locator_snapshot::schedule_persist_for_shared(self);
-                Ok(())
-            }
+            Ok(()) => Ok(()),
             Err(error) => {
                 if publication_began
                     || !matches!(

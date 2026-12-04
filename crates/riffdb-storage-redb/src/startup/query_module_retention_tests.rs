@@ -336,7 +336,7 @@ fn cold_query_module_read_still_refuses_substituted_activation_audit() {
 
 // req: TXN-042, STO-032, REC-004
 #[test]
-fn locator_generation_publication_never_splices_two_source_views() {
+fn locator_reads_never_splice_two_source_views() {
     // The helper captures an immutable source before genuine online retention,
     // then captures its successor after the single publication. The retained
     // old pin deliberately survives the intervening physical membership cut.
@@ -345,12 +345,13 @@ fn locator_generation_publication_never_splices_two_source_views() {
     let new = fixture.current.complete_logical_access_for_test();
     let one = CommitSequence::first();
     let two = one.checked_next().unwrap();
-    let old_generation = old.locator_capability().require_complete().unwrap();
-    let new_generation = new.locator_capability().require_complete().unwrap();
-    for (access, generation, command_one_present) in
-        [(old, old_generation, true), (new, new_generation, false)]
-    {
-        assert_eq!(generation.has_command_at(one).unwrap(), command_one_present);
+    for (access, command_one_present) in [(old, true), (new, false)] {
+        assert_eq!(
+            crate::command_locator_read::command_at(access, None, one)
+                .unwrap()
+                .is_some(),
+            command_one_present
+        );
         assert_eq!(
             access
                 .read_value(
@@ -362,7 +363,11 @@ fn locator_generation_publication_never_splices_two_source_views() {
             command_one_present,
             "a captured directory describes its own exact command source"
         );
-        assert!(generation.has_command_at(two).unwrap());
+        assert!(
+            crate::command_locator_read::command_at(access, None, two)
+                .unwrap()
+                .is_some()
+        );
         assert!(
             crate::command_authority::command_member_at_access(access, two)
                 .unwrap()
@@ -372,12 +377,14 @@ fn locator_generation_publication_never_splices_two_source_views() {
         let identity_key = fixture.outcome.identity().storage_key().unwrap();
         let identity = keys::encode_idempotency_key(&identity_key);
         assert_eq!(
-            generation
-                .has_command_member(
-                    riffdb_storage_api::CommandDerivedIndexKindV1::Idempotency,
-                    identity,
-                )
-                .unwrap(),
+            crate::command_locator_read::command_member(
+                access,
+                None,
+                riffdb_storage_api::CommandDerivedIndexKindV1::Idempotency,
+                identity,
+            )
+            .unwrap()
+            .is_some(),
             command_one_present
         );
     }
@@ -521,15 +528,20 @@ fn published_retention_preserves_thirty_two_provider_source_pins() {
             .unwrap()
             .is_none()
     );
-    let current_generation = access.locator_capability().require_complete().unwrap();
-    assert!(!current_generation.has_command_at(one).unwrap());
     assert!(
-        !current_generation
-            .has_command_member(
-                riffdb_storage_api::CommandDerivedIndexKindV1::Idempotency,
-                identity,
-            )
+        crate::command_locator_read::command_at(access, None, one)
             .unwrap()
+            .is_none()
+    );
+    assert!(
+        crate::command_locator_read::command_member(
+            access,
+            None,
+            riffdb_storage_api::CommandDerivedIndexKindV1::Idempotency,
+            identity,
+        )
+        .unwrap()
+        .is_none()
     );
 
     for snapshot in &retained {
@@ -541,15 +553,20 @@ fn published_retention_preserves_thirty_two_provider_source_pins() {
             Some(original_bytes.clone()),
             "a real published prune cannot splice the current source into an old pin"
         );
-        let generation = access.locator_capability().require_complete().unwrap();
-        assert!(generation.has_command_at(one).unwrap());
         assert!(
-            generation
-                .has_command_member(
-                    riffdb_storage_api::CommandDerivedIndexKindV1::Idempotency,
-                    identity,
-                )
+            crate::command_locator_read::command_at(access, None, one)
                 .unwrap()
+                .is_some()
+        );
+        assert!(
+            crate::command_locator_read::command_member(
+                access,
+                None,
+                riffdb_storage_api::CommandDerivedIndexKindV1::Idempotency,
+                identity,
+            )
+            .unwrap()
+            .is_some()
         );
     }
     // Retention preserves these first-party authoritative records in its new
@@ -591,68 +608,12 @@ fn published_retention_preserves_thirty_two_provider_source_pins() {
     assert_eq!(budget.observation().unwrap().owned_bytes, 0);
 }
 
-/// Publish a fresh, admitted construction owner over unchanged genuine
-/// command history. The empty engine transaction changes no authoritative
-/// row, receipt, allocator or watermark; only its derived source owner is new.
-/// The test controls the already-admitted construction handoff explicitly.
-fn pending_retention_fixture_source(
-    ports: &RedbOperationalPorts,
-) -> (
-    crate::store::RedbReadAccess,
-    crate::locator_capability::LocatorCapability,
-) {
-    use crate::locator_memory::LocatorAllocationClass;
-    use crate::store::RedbReadAccess;
-
-    let original = ports.begin_composite_read().unwrap();
-    assert!(matches!(
-        &original,
-        RedbReadAccess::Current(_) | RedbReadAccess::Durable(_)
-    ));
-    assert_eq!(ports.shared.journal_suffix_activity().unwrap().1, 0);
-    original.locator_capability().require_complete().unwrap();
-    let (database, incarnation, registry) = original.locator_capability().source_binding().unwrap();
-    let before_head = original.application_frontier().unwrap();
-    let pending =
-        crate::locator_capability::LocatorCapability::try_pending(LocatorAllocationClass::Ordinary)
-            .unwrap();
-    pending
-        .bind_source(database, incarnation, registry)
-        .unwrap();
-    let store = crate::RedbStore {
-        shared: Arc::clone(&ports.shared),
-    };
-    let lease = store.acquire_mutation_lease().unwrap();
-    let transaction = ports.shared.database.begin_write().unwrap();
-    ports
-        .shared
-        .commit_with_source_footprint_and_locator(
-            transaction,
-            crate::source_continuation::SourceContinuationFootprint::unknown(),
-            pending.clone(),
-        )
-        .unwrap();
-    // A direct commit publishes to the durable read frontier, as every direct
-    // writer does: journaled outbox transitions (`ADR-0418`) put this fixture
-    // store in durable-epoch reads.
-    ports.shared.refresh_durable_read_frontier().unwrap();
-    drop(lease);
-    let captured = ports.begin_composite_read().unwrap();
-    assert!(captured.locator_capability().same_construction(&pending));
-    assert!(pending.is_pending());
-    assert_eq!(captured.application_frontier().unwrap(), before_head);
-    assert!(pending.request_build());
-    (captured, pending)
-}
-
 // req: STO-030, STO-031, STO-032, REC-001, END-008
 #[test]
-fn eligible_prune_yields_for_healthy_pending_then_advances_after_original_completion() {
-    use crate::journal::JournalTable;
-    use crate::locator_memory::LocatorAllocationClass;
-
+fn eligible_prune_advances_without_waiting_for_locator_construction() {
+    // Command locators are redb rows (ADR-0420): retention never holds for a
+    // locator directory, and the pruned command's locator rows go with it.
     let (_scope, ports, _contract) = successor_fixture();
-    let (captured, pending) = pending_retention_fixture_source(&ports);
     let prepared =
         crate::retention::prepared::PreparedPrune::prepare(&ports, NonZeroU64::MIN, 1).unwrap();
     assert!(
@@ -660,53 +621,6 @@ fn eligible_prune_yields_for_healthy_pending_then_advances_after_original_comple
         "the genuine first command is eligible for pruning"
     );
     drop(prepared);
-    let before_head = captured.application_frontier().unwrap();
-    let watermark_key = crate::layout::META_RETENTION_WATERMARK.as_bytes();
-    let before_watermark = captured
-        .read_value(JournalTable::Meta, watermark_key)
-        .unwrap();
-    // Construct the real exact directory with the original reserved owner, but
-    // hold its publication at the existing completion predicate. No sleeping,
-    // actor retry or uncontrolled background scheduling chooses this order.
-    let (indexes, _) = crate::transient::TransientIndexes::rebuild_from_access_with_owner(
-        &captured,
-        pending.construction_owner().unwrap(),
-        LocatorAllocationClass::Ordinary,
-        || false,
-    )
-    .unwrap();
-    indexes
-        .locator_generation()
-        .unwrap()
-        .validate_source(&captured)
-        .unwrap();
-    let lane = ports.online_retention_lane();
-    let (lane_step, phases) = lane
-        .step_timed(NonZeroU64::MIN, NonZeroU64::MIN, false)
-        .unwrap();
-    assert_eq!(
-        lane_step,
-        crate::OnlineRetentionStep::Held(crate::OnlineRetentionHold::AwaitingNativeDependency)
-    );
-    assert_eq!(phases, crate::OnlineRetentionPhases::default());
-    let initial = ports.online_retention_step(NonZeroU64::MIN, NonZeroU64::MIN);
-    let unchanged = ports.begin_composite_read().unwrap();
-    assert!(unchanged.locator_capability().same_construction(&pending));
-    assert_eq!(unchanged.application_frontier().unwrap(), before_head);
-    assert_eq!(
-        unchanged
-            .read_value(JournalTable::Meta, watermark_key)
-            .unwrap(),
-        before_watermark,
-        "Pending admission cannot advance the watermark"
-    );
-    drop(unchanged);
-    ports
-        .shared
-        .complete_locator_indexes(&captured, indexes)
-        .unwrap();
-    pending.release_build_request();
-    pending.require_complete().unwrap();
     assert!(matches!(
         ports
             .online_retention_step(NonZeroU64::MIN, NonZeroU64::MIN)
@@ -729,127 +643,12 @@ fn eligible_prune_yields_for_healthy_pending_then_advances_after_original_comple
             .unwrap()
             .is_some()
     );
-    // Keep this assertion last: the unchanged runtime RED still releases the
-    // controlled construction owner and proves completion permits real progress.
-    // The implementation must supply an explicit native-dependency hold, never
-    // disguise this as a checkpoint/fence or retry arbitrary storage errors.
-    assert!(
-        matches!(
-            initial,
-            Ok(crate::OnlineRetentionStep::Held(
-                crate::OnlineRetentionHold::AwaitingNativeDependency
-            ))
-        ),
-        "healthy Pending is a pre-admission hold, not a terminal lane error: {initial:?}"
-    );
 }
 
 // req: STO-030, STO-031, STO-032, REC-001, END-008
 #[test]
-fn eligible_prune_keeps_invalid_locator_corruption_as_a_terminal_error() {
-    use crate::journal::JournalTable;
-
+fn retention_admission_does_not_hide_write_fencing() {
     let (_scope, ports, _contract) = successor_fixture();
-    let (captured, pending) = pending_retention_fixture_source(&ports);
-    let prepared =
-        crate::retention::prepared::PreparedPrune::prepare(&ports, NonZeroU64::MIN, 1).unwrap();
-    assert!(
-        prepared.is_ok(),
-        "the same genuine prune is otherwise eligible"
-    );
-    drop(prepared);
-    let watermark_key = crate::layout::META_RETENTION_WATERMARK.as_bytes();
-    let before = captured
-        .read_value(JournalTable::Meta, watermark_key)
-        .unwrap();
-    pending.invalidate(riffdb_storage_api::StorageErrorKind::CorruptData);
-    pending.release_build_request();
-    let error = ports
-        .online_retention_step(NonZeroU64::MIN, NonZeroU64::MIN)
-        .unwrap_err();
-    assert_eq!(
-        error.kind(),
-        riffdb_storage_api::StorageErrorKind::CorruptData
-    );
-    assert_eq!(
-        ports
-            .begin_composite_read()
-            .unwrap()
-            .read_value(JournalTable::Meta, watermark_key)
-            .unwrap(),
-        before
-    );
-}
-
-// req: STO-030, STO-031, STO-032, REC-001, END-008
-#[test]
-fn retention_admission_rechecks_source_changed_after_complete_precheck() {
-    let (_scope, ports, _contract) = successor_fixture();
-    assert!(!ports.shared.retention_native_dependency_pending().unwrap());
-    // The deterministic schedule publishes a different actual owner after
-    // the off-gate check and before either write entry acquires its lease.
-    let (_captured, pending) = pending_retention_fixture_source(&ports);
-    let mut timing = crate::store::WriteBeginTiming::default();
-    assert!(
-        ports
-            .begin_deferred_retention_write(&mut timing)
-            .unwrap()
-            .is_none()
-    );
-    assert!(matches!(
-        ports
-            .begin_retention_write_unless_checkpointing(false, &mut timing,)
-            .unwrap(),
-        crate::store::RetentionWriteBegin::AwaitingNativeDependency
-    ));
-    assert!(pending.is_pending());
-    assert!(
-        !pending.request_build(),
-        "retention must not replace or restart the original owner"
-    );
-    pending.release_build_request();
-}
-
-// req: STO-030, STO-031, STO-032, REC-001, END-008
-#[test]
-fn retention_admission_rejects_invalid_source_changed_after_pending_precheck() {
-    let (_scope, ports, _contract) = successor_fixture();
-    let (_captured, pending) = pending_retention_fixture_source(&ports);
-    assert!(ports.shared.retention_native_dependency_pending().unwrap());
-    pending.invalidate(riffdb_storage_api::StorageErrorKind::CorruptData);
-    pending.release_build_request();
-    let mut timing = crate::store::WriteBeginTiming::default();
-    assert_eq!(
-        ports
-            .begin_deferred_retention_write(&mut timing)
-            .err()
-            .unwrap()
-            .kind(),
-        riffdb_storage_api::StorageErrorKind::CorruptData
-    );
-    assert_eq!(
-        ports
-            .begin_retention_write_unless_checkpointing(false, &mut timing,)
-            .err()
-            .unwrap()
-            .kind(),
-        riffdb_storage_api::StorageErrorKind::CorruptData
-    );
-    assert_eq!(
-        ports
-            .online_retention_lane()
-            .step_timed(NonZeroU64::MIN, NonZeroU64::MIN, false)
-            .unwrap_err()
-            .kind(),
-        riffdb_storage_api::StorageErrorKind::CorruptData
-    );
-}
-
-// req: STO-030, STO-031, STO-032, REC-001, END-008
-#[test]
-fn retention_pending_hold_does_not_hide_write_fencing() {
-    let (_scope, ports, _contract) = successor_fixture();
-    let (_captured, pending) = pending_retention_fixture_source(&ports);
     ports.shared.fence_writes(None);
     assert_eq!(
         ports
@@ -868,5 +667,4 @@ fn retention_pending_hold_does_not_hide_write_fencing() {
             .kind(),
         riffdb_storage_api::StorageErrorKind::Unavailable
     );
-    pending.release_build_request();
 }

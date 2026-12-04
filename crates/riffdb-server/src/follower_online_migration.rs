@@ -762,8 +762,7 @@ impl FollowerOnlineMigrationTracker {
 
         // Clear stage-local `0x67` V2 journal row, apply Primary's
         // `ContractMigrationCutover` receipt directly onto the retained stage
-        // so `CATALOG_ACTIVE` flips to `v2` before startup validation, and
-        // persist `<stage>.locator.riffsnapshot` for O(1) reopen.
+        // so `CATALOG_ACTIVE` flips to `v2` before startup validation.
         let cutover_point = {
             let point = active
                 .stage
@@ -772,7 +771,7 @@ impl FollowerOnlineMigrationTracker {
                     &frame.receipts()[cutover_idx],
                 )
                 .map_err(|_| corrupt())?;
-            let _ = active.stage.persist_locator_snapshot()?;
+            active.stage.checkpoint_for_cutover()?;
             let _ = active.stage.into_ports();
             point
         };

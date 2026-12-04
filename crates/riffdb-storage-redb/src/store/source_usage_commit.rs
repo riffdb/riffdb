@@ -36,32 +36,28 @@ impl SourceCommitCustody<'_, '_> {
 }
 
 impl SharedRedb {
-    pub(crate) fn commit_with_source_footprint_and_locator(
+    pub(crate) fn commit_with_source_footprint(
         &self,
         transaction: WriteTransaction,
         footprint: crate::source_continuation::SourceContinuationFootprint,
-        capability: crate::locator_capability::LocatorCapability,
     ) -> Result<(), StorageError> {
         // Closed legacy/raw producer inventory: these writers do not mutate
         // Source44..47/114. Fresh retains its separately prepared exact guard.
         // Complete typed receipts/follower Source mutations use the distinct
         // method below; unknown continuation is not Source absence evidence.
-        self.commit_with_source_usage_footprint_and_locator(
+        self.commit_with_source_usage_footprint(
             transaction,
             footprint,
             crate::source_usage_footprint::SourceUsageFootprint::fixed_source_absent(),
-            capability,
         )
     }
 
-    pub(crate) fn commit_with_source_usage_footprint_and_locator(
+    pub(crate) fn commit_with_source_usage_footprint(
         &self,
         transaction: WriteTransaction,
         footprint: crate::source_continuation::SourceContinuationFootprint,
         source_usage: crate::source_usage_footprint::SourceUsageFootprint,
-        capability: crate::locator_capability::LocatorCapability,
     ) -> Result<(), StorageError> {
-        self.bind_source_commit_locator(&transaction, &capability)?;
         // Ordinary complete receipts retain the existing unaccounted fence.
         // The actual prepared producer uses its distinct typed seam below.
         let custody = if source_usage.changed() {
@@ -73,70 +69,29 @@ impl SharedRedb {
         } else {
             SourceCommitCustody::SourceAbsent
         };
-        self.commit_with_source_custody_and_locator(transaction, footprint, capability, custody)
+        self.commit_with_source_custody(transaction, footprint, custody)
     }
 
-    pub(crate) fn commit_with_prepared_source_usage_and_locator(
+    pub(crate) fn commit_with_prepared_source_usage(
         &self,
         transaction: WriteTransaction,
         footprint: crate::source_continuation::SourceContinuationFootprint,
-        capability: crate::locator_capability::LocatorCapability,
         prepared: crate::source_usage_domain::SourceUsagePhysicalCommitBorrow<'_, '_>,
     ) -> Result<(), StorageError> {
         prepared.require_for_shared(self)?;
-        self.bind_source_commit_locator(&transaction, &capability)?;
         // The underlying prepared mutation remains owned by the native producer
         // through finish_publication, composite refresh and exact read-back.
-        self.commit_with_source_custody_and_locator(
+        self.commit_with_source_custody(
             transaction,
             footprint,
-            capability,
             SourceCommitCustody::Prepared(prepared),
         )
     }
 
-    fn bind_source_commit_locator(
-        &self,
-        transaction: &WriteTransaction,
-        capability: &crate::locator_capability::LocatorCapability,
-    ) -> Result<(), StorageError> {
-        // These fixed metadata roots bind the admitted directory to the staged
-        // database incarnation and registered durable schema. Exact membership
-        // is established by the captured predecessor plus its complete delta.
-        if let Ok(generation) = capability.prepared_generation() {
-            let metadata = transaction.open_table(META).map_err(table_error)?;
-            let database = metadata
-                .get(META_DATABASE_ID)
-                .map_err(precommit_storage_error)?
-                .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
-            let incarnation = metadata
-                .get(META_HISTORY_INCARNATION)
-                .map_err(precommit_storage_error)?
-                .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
-            let registry = metadata
-                .get(META_RECORD_REGISTRY)
-                .map_err(precommit_storage_error)?
-                .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
-            let database = *decode_database_identity_v1(database.value())
-                .map_err(crate::error::codec_error)?
-                .value();
-            let incarnation = *decode_history_incarnation_v1(incarnation.value())
-                .map_err(crate::error::codec_error)?
-                .value();
-            let registry = *decode_record_registry_digest(registry.value())
-                .map_err(crate::error::codec_error)?
-                .value();
-            generation.validate_database_incarnation(database, incarnation)?;
-            capability.bind_source(database, incarnation, registry)?;
-        }
-        Ok(())
-    }
-
-    fn commit_with_source_custody_and_locator(
+    fn commit_with_source_custody(
         &self,
         transaction: WriteTransaction,
         footprint: crate::source_continuation::SourceContinuationFootprint,
-        capability: crate::locator_capability::LocatorCapability,
         custody: SourceCommitCustody<'_, '_>,
     ) -> Result<(), StorageError> {
         custody.require_for_shared(self)?;
@@ -216,20 +171,6 @@ impl SharedRedb {
         {
             controller.wait_after_engine_commit_before_root_publication();
         }
-        // This slot is installed while engine publication is odd: no reader
-        // may capture the new physical root with an older locator directory.
-        let locator_publication = self.durable_locator_capability.write();
-        let locator_poisoned = match locator_publication {
-            Ok(mut slot) => {
-                *slot = Some((stable_successor, capability));
-                false
-            }
-            Err(poisoned) => {
-                *poisoned.into_inner() = None;
-                self.fence_writes(None);
-                true
-            }
-        };
         let publication_wait = self.durable_root_publication_wait.lock();
         #[cfg(not(test))]
         PROCESS_DURABLE_ROOT_PUBLICATION_FLOOR.fetch_max(stable_successor, Ordering::AcqRel);
@@ -253,7 +194,7 @@ impl SharedRedb {
             self.fence_writes(error.capacity_refusal());
             return Err(error);
         }
-        if publication_wait_poisoned || locator_poisoned {
+        if publication_wait_poisoned {
             return Err(storage_error(StorageErrorKind::CommitStatusUnknown));
         }
         if self

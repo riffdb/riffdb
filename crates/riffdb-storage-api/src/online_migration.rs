@@ -260,7 +260,8 @@ impl IncrementalMigrationWitnessV1 {
         self
     }
 
-    /// Returns a copy recording the pre-built `<stage>.locator.riffsnapshot` SHA-256.
+    /// Returns a copy with the retired locator-snapshot digest slot set. Since
+    /// ADR-0420 no sidecar exists and writers record `None`.
     #[must_use]
     pub const fn with_locator_snapshot_sha256(mut self, sha256: Option<[u8; 32]>) -> Self {
         self.locator_snapshot_sha256 = sha256;
@@ -303,7 +304,8 @@ impl IncrementalMigrationWitnessV1 {
         self.mutation_accumulator_hash
     }
 
-    /// Returns the SHA-256 digest of the pre-built `<stage>.locator.riffsnapshot` sidecar.
+    /// Returns the retired locator-snapshot digest slot, `None` since ADR-0420
+    /// removed the sidecar; the field remains in the versioned encoding.
     #[must_use]
     pub const fn locator_snapshot_sha256(self) -> Option<[u8; 32]> {
         self.locator_snapshot_sha256

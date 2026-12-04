@@ -19,23 +19,10 @@ fn archive_readonly_snapshot_admits_its_actual_cache_capacity() {
     drop(store);
     let file = fs::File::open(&path).unwrap();
     let engine = super::archive_backup::owned_read_only_database(&file).unwrap();
-    let generation = crate::transient::LocatorGeneration::try_empty(
-        crate::locator_memory::LocatorAllocationClass::Ordinary,
-    )
-    .unwrap();
-    let capability = crate::locator_capability::LocatorCapability::try_complete(
-        generation,
-        crate::locator_memory::LocatorAllocationClass::Ordinary,
-    )
-    .unwrap();
     let root = crate::checkpoint_root::CheckpointRootOwner::new(
-        crate::checkpoint_root::CheckpointRoot::new_with_locator_capability(
-            engine.begin_read().unwrap(),
-            0,
-            capability,
-        )
-        .unwrap()
-        .retain_engine_and_history(engine.clone(), None),
+        crate::checkpoint_root::CheckpointRoot::new(engine.begin_read().unwrap(), 0)
+            .unwrap()
+            .retain_engine_and_history(engine.clone(), None),
     );
     let snapshot =
         crate::RedbOwnedSnapshot::from_read_access(crate::store::RedbReadAccess::Durable(root));

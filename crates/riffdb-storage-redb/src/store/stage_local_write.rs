@@ -86,28 +86,10 @@ impl StageLocalWriteAccess {
             .transaction
             .take()
             .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
-        let class = LocatorAllocationClass::Maintenance;
-        let source = RedbReadAccess::Durable(self.shared.capture_checkpoint_root()?);
-        let predecessor = source.locator_capability();
-        let capability = if predecessor.is_pending() {
-            crate::locator_capability::LocatorCapability::try_pending(class)?
-        } else {
-            let generation = predecessor.require_complete()?.clone();
-            if generation.validate_source(&source).is_ok() {
-                crate::locator_capability::LocatorCapability::try_complete_from_source(
-                    generation,
-                    predecessor,
-                    class,
-                )?
-            } else {
-                crate::locator_capability::LocatorCapability::try_pending(class)?
-            }
-        };
         self.shared.before_test_commit(operation)?;
-        if let Err(error) = self.shared.commit_with_source_footprint_and_locator(
+        if let Err(error) = self.shared.commit_with_source_footprint(
             transaction,
             crate::source_continuation::SourceContinuationFootprint::unknown(),
-            capability,
         ) {
             self.shared.fence_writes(error.capacity_refusal());
             return Err(error);

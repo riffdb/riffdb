@@ -1458,7 +1458,7 @@ mod tests {
 
     // req: OUT-001, OUT-002, TXN-042, REC-001
     #[test]
-    fn restored_consumer_recovery_waits_for_the_pending_locator_source_then_commits_metadata() {
+    fn restored_consumer_recovery_commits_metadata_without_waiting_for_locators() {
         let path = TestDatabasePath::new("pending-restored-consumer-recovery");
         // A restore stamps a materialized backup, so the seed commits directly.
         let mut store =
@@ -1481,9 +1481,9 @@ mod tests {
         );
         drop(ports);
 
-        // Use the native offline restore-incarnation transition. The next
-        // source has a real fresh Pending owner and Dormant accelerators; this
-        // test deliberately starts no worker and manufactures no completion.
+        // Use the native offline restore-incarnation transition. Command
+        // locators are redb rows (ADR-0420), so the reopened store needs no
+        // locator construction before a journaled consumer transition.
         crate::stamp_history_incarnation(
             &path.0,
             2,
@@ -1496,30 +1496,9 @@ mod tests {
             shared: store.shared,
         };
         let source = ports.begin_composite_read().unwrap();
-        assert!(source.locator_capability().is_pending());
         let before = crate::changelog_v3_cursor::history(&source).unwrap();
         assert_eq!(before.lineage().history_incarnation(), 2);
         let observed_at = Timestamp::new(10, 0).unwrap();
-        // A Standard consumer transition is journaled, so it waits for the
-        // native source: refused `Unavailable`, with nothing written, until
-        // the locator builder the refusal starts completes (`ADR-0418`
-        // decision 8).
-        assert_eq!(
-            riffdb_storage_api::recover_event_consumers(&mut ports, observed_at, 2)
-                .unwrap_err()
-                .kind(),
-            StorageErrorKind::Unavailable
-        );
-        assert!(
-            crate::changelog_v3_cursor::history(&ports.begin_composite_read().unwrap()).unwrap()
-                == before
-        );
-        ports
-            .begin_composite_read()
-            .unwrap()
-            .locator_capability()
-            .wait_for_builder_for_test()
-            .unwrap();
         riffdb_storage_api::recover_event_consumers(&mut ports, observed_at, 2)
             .expect("incarnation-only consumer recovery does not require command membership");
         let recovered = ports.inspect_event_consumer(identity).unwrap().unwrap();
@@ -1545,25 +1524,6 @@ mod tests {
             before.tail().sequence().checked_next().unwrap()
         );
         assert_eq!(after.tail().frontier(), before.tail().frontier());
-        match current.locator_capability().require_complete() {
-            Ok(generation) => assert_eq!(generation.coverage(), None),
-            Err(error) => assert_eq!(error.kind(), StorageErrorKind::Unavailable),
-        }
-        // The successor request cannot strand the new owner when an older
-        // construction is cancelled. Wait for the real admitted worker's
-        // completion predicate, including its ancillary Ready handoff.
-        current
-            .locator_capability()
-            .wait_for_builder_for_test()
-            .unwrap();
-        assert_eq!(
-            current
-                .locator_capability()
-                .require_complete()
-                .unwrap()
-                .coverage(),
-            None
-        );
     }
     // req: TXN-042, REC-001, STO-032
     #[test]
@@ -1580,7 +1540,6 @@ mod tests {
             shared: store.shared,
         };
         let source = ports.begin_composite_read().unwrap();
-        assert!(source.locator_capability().is_pending());
         let before_history = crate::changelog_v3_cursor::history(&source).unwrap();
         let before_incarnation = source
             .read_value(
@@ -1594,7 +1553,6 @@ mod tests {
                 riffdb_storage_api::ChangelogAttributionV3::EventConsumerTransition,
             )
             .unwrap();
-        assert!(access.transient_indexes_dormant().unwrap());
         let altered = crate::codec::encode_history_incarnation_v1(2).unwrap();
         access
             .transaction()
@@ -1622,16 +1580,6 @@ mod tests {
                 .unwrap()
                 .unwrap(),
             before_incarnation
-        );
-        assert!(source.locator_capability().is_pending());
-        assert_eq!(
-            current
-                .locator_capability()
-                .require_complete()
-                .err()
-                .unwrap()
-                .kind(),
-            StorageErrorKind::Unavailable
         );
     }
 }

@@ -49,7 +49,6 @@ use crate::store::{read_administration_tail, read_commit_tail};
 pub(crate) struct RedbCompositeViewBuilder {
     changelog: crate::changelog_v3_cursor::ChangelogSuffix,
     root: crate::checkpoint_root::CheckpointRootOwner,
-    locator_capability: crate::locator_capability::LocatorCapability,
     locator_descriptor: LocatorCharge,
     overlay: CompositeOverlayBuilder,
 }
@@ -72,7 +71,6 @@ impl RedbCompositeViewBuilder {
         let checkpoint = checkpoint_identity(&root, checkpoint_frame_hash)?;
         Ok(Self {
             changelog: crate::changelog_v3_cursor::ChangelogSuffix::from_checkpoint(&root)?,
-            locator_capability: root.locator_capability().clone(),
             locator_descriptor: RedbCompositeReadView::admit_descriptor(
                 LocatorAllocationClass::Ordinary,
             )?,
@@ -86,18 +84,6 @@ impl RedbCompositeViewBuilder {
     #[cfg(test)]
     pub(crate) fn apply_frame(&mut self, frame: &JournalFrame) -> Result<(), StorageError> {
         let composite = frame.composite().map_err(corrupt_value)?;
-        if frame
-            .mutations()
-            .iter()
-            .any(|mutation| mutation.table() == crate::journal::JournalTable::Commits)
-        {
-            let (database, incarnation, registry) = self.locator_capability.source_binding()?;
-            let successor = crate::locator_capability::LocatorCapability::try_pending(
-                LocatorAllocationClass::Ordinary,
-            )?;
-            successor.bind_source(database, incarnation, registry)?;
-            self.locator_capability = successor;
-        }
         if frame.kind() == crate::journal::JournalFrameKind::RetentionPrune {
             let predecessor = self.overlay.clone().freeze();
             let mut stage = CompositeMutationStage::new(&predecessor);
@@ -125,7 +111,6 @@ impl RedbCompositeViewBuilder {
         Ok(Self {
             changelog: published.changelog.clone(),
             root: published.root.clone(),
-            locator_capability: published.locator_capability.clone(),
             locator_descriptor: RedbCompositeReadView::admit_descriptor(
                 LocatorAllocationClass::Ordinary,
             )?,
@@ -145,7 +130,6 @@ impl RedbCompositeViewBuilder {
         RedbCompositeReadView {
             changelog: self.changelog,
             root: self.root,
-            locator_capability: self.locator_capability,
             locator_descriptor: self.locator_descriptor,
             overlay: self.overlay.freeze(),
             snapshot_head: OnceLock::new(),
@@ -161,7 +145,6 @@ impl RedbCompositeViewBuilder {
 pub(crate) struct RedbCompositeReadView {
     changelog: crate::changelog_v3_cursor::ChangelogSuffix,
     root: crate::checkpoint_root::CheckpointRootOwner,
-    locator_capability: crate::locator_capability::LocatorCapability,
     overlay: FrozenCompositeOverlay,
     /// The snapshot-visible application frontier of THIS view, derived once.
     ///
@@ -184,7 +167,6 @@ pub(crate) struct RedbCompositeReadView {
 pub(crate) struct RedbCompositeMutationStage {
     changelog: crate::changelog_v3_cursor::ChangelogSuffix,
     root: crate::checkpoint_root::CheckpointRootOwner,
-    locator_capability: crate::locator_capability::LocatorCapability,
     locator_descriptor: LocatorCharge,
     stage: CompositeMutationStage,
     /// Staged command segments by mutation index, with the summary their
@@ -193,47 +175,6 @@ pub(crate) struct RedbCompositeMutationStage {
 }
 
 impl RedbCompositeMutationStage {
-    pub(crate) fn set_locator_generation(
-        &mut self,
-        generation: crate::transient::LocatorGeneration,
-    ) -> Result<(), StorageError> {
-        self.set_locator_generation_with_class(
-            generation,
-            crate::locator_memory::LocatorAllocationClass::Ordinary,
-        )
-    }
-
-    pub(crate) fn set_locator_generation_with_class(
-        &mut self,
-        generation: crate::transient::LocatorGeneration,
-        class: crate::locator_memory::LocatorAllocationClass,
-    ) -> Result<(), StorageError> {
-        // Operational journal stages cannot replace database/format identity.
-        // Their captured predecessor has already checked these fixed roots;
-        // retain that exact binding without an unadmitted metadata copy.
-        if self.stage.staged_mutations().iter().any(|mutation| {
-            mutation.table() == CompositeTableV1::Meta
-                && [
-                    META_DATABASE_ID,
-                    META_HISTORY_INCARNATION,
-                    META_RECORD_REGISTRY,
-                ]
-                .iter()
-                .any(|key| mutation.key() == key.as_bytes())
-        }) {
-            return Err(crate::error::storage_error(
-                StorageErrorKind::InvariantViolation,
-            ));
-        }
-        let capability = crate::locator_capability::LocatorCapability::try_complete_from_source(
-            generation,
-            &self.locator_capability,
-            class,
-        )?;
-        self.locator_capability = capability;
-        Ok(())
-    }
-
     pub(crate) fn staged_mutations(&self) -> &[riffdb_storage_api::CompositeMutationV1] {
         self.stage.staged_mutations()
     }
@@ -251,7 +192,6 @@ impl RedbCompositeMutationStage {
         Ok(Self {
             changelog: published.changelog.clone(),
             root: published.root.clone(),
-            locator_capability: published.locator_capability.clone(),
             locator_descriptor: RedbCompositeReadView::admit_descriptor(class)?,
             stage: CompositeMutationStage::new(&published.overlay),
             segments: Vec::new(),
@@ -447,7 +387,6 @@ impl RedbCompositeMutationStage {
         Ok(RedbCompositeReadView {
             changelog: self.changelog,
             root: self.root,
-            locator_capability: self.locator_capability,
             locator_descriptor: self.locator_descriptor,
             overlay,
             snapshot_head: OnceLock::new(),
@@ -497,7 +436,6 @@ impl RedbCompositeMutationStage {
             RedbCompositeReadView {
                 changelog: self.changelog,
                 root: self.root,
-                locator_capability: self.locator_capability,
                 locator_descriptor: self.locator_descriptor,
                 overlay,
                 snapshot_head: OnceLock::new(),
@@ -669,7 +607,6 @@ impl RedbCompositePublication {
 pub(crate) struct PreparedRedbCompositeRebase {
     changelog: crate::changelog_v3_cursor::ChangelogSuffix,
     root: crate::checkpoint_root::CheckpointRootOwner,
-    locator_capability: crate::locator_capability::LocatorCapability,
     overlay: FrozenCompositeOverlay,
 }
 
@@ -678,7 +615,6 @@ impl PreparedRedbCompositeRebase {
         RedbCompositeReadView {
             changelog: self.changelog,
             root: self.root,
-            locator_capability: self.locator_capability,
             locator_descriptor,
             overlay: self.overlay,
             snapshot_head: OnceLock::new(),
@@ -741,10 +677,6 @@ impl RedbCompositeReadView {
             .and_then(|bytes| u64::try_from(bytes).ok())
             .ok_or_else(|| storage_error(StorageErrorKind::LimitExceeded))
     }
-    #[cfg(test)]
-    pub(crate) fn provider_metadata_charge_bytes(&self) -> u64 {
-        self.provider.owned_bytes().unwrap()
-    }
     /// Cached native ownership retained by a provider pin, excluding locator
     /// generations which have their own shared provider accounting owners.
     #[cfg(test)]
@@ -765,10 +697,6 @@ impl RedbCompositeReadView {
             class,
         )
     }
-    pub(crate) fn locator_capability(&self) -> &crate::locator_capability::LocatorCapability {
-        &self.locator_capability
-    }
-
     pub(crate) fn changelog_suffix(&self) -> &crate::changelog_v3_cursor::ChangelogSuffix {
         &self.changelog
     }
@@ -857,7 +785,6 @@ impl RedbCompositeReadView {
         let changelog = self.changelog.rebase_after(&covered.changelog, &root)?;
         Ok(PreparedRedbCompositeRebase {
             changelog,
-            locator_capability: self.locator_capability.clone(),
             root,
             overlay,
         })

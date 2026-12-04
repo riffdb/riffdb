@@ -18,21 +18,9 @@ use crate::error::{storage_error, transaction_error};
 mod tests;
 
 impl SharedRedb {
-    #[cfg(test)]
     pub(super) fn materialize_checkpoint_batch(
         &self,
         batch: &JournalCheckpointBatch,
-    ) -> Result<(), StorageError> {
-        let capability = crate::locator_capability::LocatorCapability::try_pending(
-            crate::locator_memory::LocatorAllocationClass::Maintenance,
-        )?;
-        self.materialize_checkpoint_batch_with_locator(batch, capability)
-    }
-
-    pub(super) fn materialize_checkpoint_batch_with_locator(
-        &self,
-        batch: &JournalCheckpointBatch,
-        locator_capability: crate::locator_capability::LocatorCapability,
     ) -> Result<(), StorageError> {
         #[cfg(feature = "test-fixtures")]
         if let Some(controller) = &self.test_controller {
@@ -357,7 +345,7 @@ impl SharedRedb {
             crate::journal::transition_kill::TransitionKillStep::DuringCheckpointCommit,
             batch.frames.iter().map(|frame| frame.frame_hash),
         );
-        self.commit_with_source_footprint_and_locator(transaction, footprint, locator_capability)?;
+        self.commit_with_source_footprint(transaction, footprint)?;
         crate::journal::transition_kill::reach_checkpoint(
             crate::journal::transition_kill::TransitionKillStep::AfterCheckpointCommit,
             batch.frames.iter().map(|frame| frame.frame_hash),

@@ -455,9 +455,6 @@ impl CheckpointRootOwner {
     pub(crate) fn same_allocation(&self, other: &Self) -> bool {
         Arc::ptr_eq(self.inner(), other.inner())
     }
-    pub(crate) fn is_uniquely_owned(&self) -> bool {
-        Arc::strong_count(self.inner()) == 1
-    }
     pub(crate) fn try_into_value(mut self) -> Result<CheckpointRoot, Self> {
         let Some(owner) = self.0.take() else {
             return Err(self);
@@ -510,14 +507,12 @@ pub(crate) struct CheckpointRoot {
     decoded_cache: OnceLock<SnapshotDecodedCache>,
     transaction: ReadTransaction,
     // Original retained extents remain resolvable after the live ports close.
-    // A resolver holds no shared engine or later locator generations.
+    // A resolver holds no shared engine.
     history_resolver: Option<crate::history_stub::SnapshotHistoryResolverRef>,
     engine: Option<CheckpointEngineCustody>,
-    // Cached handles, transaction and engine disappear before this owner. The
-    // capability is last: its size-derived construction allowance covers the
-    // plain control while strong, and tracking covers residual weak ownership.
+    // Cached handles, transaction and engine disappear before this owner;
+    // tracking covers residual weak ownership.
     allocation_control: riffdb_types::OwnedCapacitySharedV1<RootAllocationControl>,
-    locator_capability: crate::locator_capability::LocatorCapability,
 }
 
 impl CheckpointRoot {
@@ -608,21 +603,8 @@ impl CheckpointRoot {
         transaction: ReadTransaction,
         identity: u64,
     ) -> Result<Self, riffdb_storage_api::StorageError> {
-        let capability = crate::locator_capability::LocatorCapability::try_pending(
-            crate::locator_memory::LocatorAllocationClass::Ordinary,
-        )?;
-        Self::new_with_locator_capability(transaction, identity, capability)
-    }
-
-    pub(crate) fn new_with_locator_capability(
-        transaction: ReadTransaction,
-        identity: u64,
-        locator_capability: crate::locator_capability::LocatorCapability,
-    ) -> Result<Self, riffdb_storage_api::StorageError> {
-        bind_locator_source(&transaction, &locator_capability)?;
         Ok(Self {
             identity,
-            locator_capability,
             meta: OnceLock::new(),
             capabilities: OnceLock::new(),
             journal_tables: std::array::from_fn(|_| OnceLock::new()),
@@ -631,8 +613,6 @@ impl CheckpointRoot {
             transaction,
             history_resolver: None,
             engine: None,
-            // Native construction/class allowance was admitted by the source
-            // capability before this actual control allocation is created.
             allocation_control: riffdb_types::OwnedCapacitySharedV1::new(RootAllocationControl {
                 provider: riffdb_types::exact_provider_budget_v1::SharedPhysicalOwnershipCell::new(
                 ),
@@ -672,10 +652,6 @@ impl CheckpointRoot {
         self.history_resolver
             .as_ref()
             .map_or(0, |resolver| resolver.retained_charge_bound())
-    }
-
-    pub(crate) fn locator_capability(&self) -> &crate::locator_capability::LocatorCapability {
-        &self.locator_capability
     }
 
     pub(crate) fn decoded_cache(&self) -> &SnapshotDecodedCache {
@@ -813,36 +789,6 @@ impl CheckpointRoot {
             .map_err(|_| JournalIoError::Corrupt)
             .map(|value| value.map(|value| value.value().to_vec()))
     }
-}
-
-pub(crate) fn bind_locator_source(
-    transaction: &ReadTransaction,
-    capability: &crate::locator_capability::LocatorCapability,
-) -> Result<(), riffdb_storage_api::StorageError> {
-    use crate::codec::{
-        decode_database_identity_v1, decode_history_incarnation_v1, decode_record_registry_digest,
-    };
-    use crate::error::{precommit_storage_error, storage_error, table_error};
-    use crate::layout::{META_DATABASE_ID, META_HISTORY_INCARNATION, META_RECORD_REGISTRY};
-    let metadata = transaction.open_table(META).map_err(table_error)?;
-    let missing = || storage_error(riffdb_storage_api::StorageErrorKind::CorruptData);
-    let database = metadata
-        .get(META_DATABASE_ID)
-        .map_err(precommit_storage_error)?
-        .ok_or_else(missing)?;
-    let history = metadata
-        .get(META_HISTORY_INCARNATION)
-        .map_err(precommit_storage_error)?
-        .ok_or_else(missing)?;
-    let registry = metadata
-        .get(META_RECORD_REGISTRY)
-        .map_err(precommit_storage_error)?
-        .ok_or_else(missing)?;
-    capability.bind_source(
-        *decode_database_identity_v1(database.value())?.value(),
-        *decode_history_incarnation_v1(history.value())?.value(),
-        *decode_record_registry_digest(registry.value())?.value(),
-    )
 }
 
 impl Deref for CheckpointRoot {

@@ -74,18 +74,12 @@ fn background_locator_construction_completes_under_the_callers_live_read_transac
             .shared
             .begin_composite_operational_read()
             .expect("caller read access");
-        assert!(
-            store.shared.owns_current_locator_source(&read),
-            "the caller retains the actual engine-owned source being warmed"
-        );
         let pending = store
             .shared
             .ensure_transient_indexes_ready()
             .expect_err("pending construction refuses without a synchronous population walk");
         assert_eq!(pending.kind(), StorageErrorKind::Unavailable);
-        read.locator_capability()
-            .wait_for_builder_for_test()
-            .expect("background construction completes under a live read transaction");
+        store.shared.join_outbox_index_build_for_test();
         store
             .shared
             .ensure_transient_indexes_ready()

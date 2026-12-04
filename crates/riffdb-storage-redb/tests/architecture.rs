@@ -155,8 +155,9 @@ fn graceful_close_drops_immutable_classification_before_one_final_write_transact
     assert!(store_owner.contains("#[path = \"store_graceful_close.rs\"]"));
     let store = production_source(crate_root().join("src/store_graceful_close.rs"));
     // The compatibility wrapper and pre-drain eligibility probe are separate
-    // functions. Inspect only the real owner retained under the locator drain.
-    let close = compact_function(&store, "complete_graceful_close_under_locator_drain");
+    // functions. Inspect only the real owner under the mutation lease; ADR-0420
+    // left no locator drain.
+    let close = compact_function(&store, "complete_graceful_close_under_mutation_lease");
     let read = close
         .find("letread=matchself.database.begin_read()")
         .expect("immutable classification view");
@@ -1210,38 +1211,21 @@ fn every_live_database_engine_commit_routes_through_the_epoch_boundary() {
         .split_once("pub(crate)fncommit_durable(")
         .expect("unclassified commit boundary")
         .1
-        .split_once("pub(crate)fncommit_with_source_footprint(")
-        .expect("sealed-footprint commit boundary")
+        .split_once("fnbegin_operational_read(")
+        .expect("unclassified commit boundary end")
         .0;
     assert!(unclassified_commit.contains(
         "self.commit_with_source_footprint(transaction,crate::source_continuation::SourceContinuationFootprint::unknown(),)"
     ));
     assert!(!unclassified_commit.contains("transaction.commit()"));
-    let engine_commit = format!(
-        "{}{source_usage_commit}",
-        store
-            .split_once("pub(crate)fncommit_with_source_footprint(")
-            .unwrap()
-            .1
-            .split_once("fnbegin_operational_read(")
-            .expect("common commit boundary end")
-            .0
-    );
-    assert_eq!(engine_commit.matches("transaction.commit()").count(), 1);
-    let classified_commit = engine_commit
-        .split_once("pub(crate)fncommit_with_source_footprint_and_locator(")
-        .expect("joint source and locator commit boundary")
+    // ADR-0420: the commit binds no locator capability; locator rows commit
+    // inside the same transaction as their COMMITS row.
+    let engine_commit = source_usage_commit
+        .split_once("pub(crate)fncommit_with_source_footprint(")
+        .expect("sealed-footprint commit boundary")
         .1;
-    for binding in [
-        "generation.validate_database_incarnation(database,incarnation)?",
-        "capability.bind_source(database,incarnation,registry)?",
-    ] {
-        assert!(
-            classified_commit.find(binding).unwrap()
-                < classified_commit.find("transaction.commit()").unwrap()
-        );
-    }
-    assert!(classified_commit.contains("*slot=Some((stable_successor,capability))"));
+    assert_eq!(engine_commit.matches("transaction.commit()").count(), 1);
+    assert!(!engine_commit.contains("locator_capability"));
     assert!(
         engine_commit
             .contains("if!footprint.is_append_only(){self.invalidate_source_continuation();}")
@@ -1265,28 +1249,21 @@ fn every_live_database_engine_commit_routes_through_the_epoch_boundary() {
     assert!(!export_ledger.contains(".commit()"));
     assert!(!export_ledger.contains("RedbOperationalPorts"));
     let follower = without_whitespace(&production_source(source_dir.join("store_follower.rs")));
+    assert_eq!(follower.matches(".database.begin_write()").count(), 2);
+    // ADR-0420: follower commits bind no locator capability.
     assert_eq!(
         follower
-            .matches("self.shared.database.begin_write()")
-            .count(),
-        2
-    );
-    assert_eq!(
-        follower
-            .matches("self.shared.commit_with_source_usage_footprint_and_locator(")
+            .matches("self.shared.commit_with_source_usage_footprint(")
             .count(),
         1
     );
     assert_eq!(
         follower
-            .matches("self.shared.commit_with_source_footprint_and_locator(")
+            .matches("self.shared.commit_with_source_footprint(")
             .count(),
         1
     );
-    assert_eq!(
-        follower.matches("LocatorCapability::try_complete(").count(),
-        2
-    );
+    assert!(!follower.contains("LocatorCapability"));
     assert!(!follower.contains("commit_durable("));
     assert_eq!(follower.matches(".commit()").count(), 0);
     assert_eq!(
@@ -1313,7 +1290,7 @@ fn every_live_database_engine_commit_routes_through_the_epoch_boundary() {
     );
     assert_eq!(
         projection
-            .matches("self.shared.commit_with_source_footprint_and_locator(")
+            .matches("self.shared.commit_with_source_footprint(")
             .count(),
         1
     );
@@ -1323,24 +1300,15 @@ fn every_live_database_engine_commit_routes_through_the_epoch_boundary() {
     let lease = rebuild
         .find("self.shared.mutation_gate.acquire()?")
         .unwrap();
-    let predecessor = rebuild
-        .find("letpredecessor=self.shared.capture_checkpoint_root()?")
-        .unwrap();
-    let locator = rebuild
-        .find("letlocator=predecessor.locator_capability().clone()")
-        .unwrap();
     let begin_write = rebuild.find("self.shared.database.begin_write()").unwrap();
-    assert!(fuse < lease && lease < predecessor && predecessor < locator && locator < begin_write);
-    assert!(rebuild.contains("if!locator.is_pending(){locator.require_complete()?;}"));
-    assert!(rebuild.contains("self.shared.commit_with_source_footprint_and_locator(write,crate::source_continuation::SourceContinuationFootprint::unknown(),locator,)?"));
+    assert!(fuse < lease && lease < begin_write);
+    assert!(rebuild.contains("self.shared.commit_with_source_footprint(write,crate::source_continuation::SourceContinuationFootprint::unknown(),)?"));
     assert!(
         rebuild
-            .find("self.shared.commit_with_source_footprint_and_locator(")
+            .find("self.shared.commit_with_source_footprint(")
             .unwrap()
             < rebuild.find("self.failed=false").unwrap()
     );
-    assert!(!rebuild.contains("LocatorCapability::try_complete"));
-    assert!(!rebuild.contains("LocatorCapability::try_pending"));
     assert_eq!(
         projection
             .matches("shared.mutation_gate.acquire()?")
@@ -1385,7 +1353,7 @@ fn every_live_database_engine_commit_routes_through_the_epoch_boundary() {
     assert_eq!(checkpoint.matches("self.database.begin_write()").count(), 1);
     assert_eq!(
         checkpoint
-            .matches("self.commit_with_source_footprint_and_locator(transaction,footprint,locator_capability)?")
+            .matches("self.commit_with_source_footprint(transaction,footprint)?")
             .count(),
         1
     );
@@ -1402,12 +1370,11 @@ fn every_live_database_engine_commit_routes_through_the_epoch_boundary() {
     );
     assert_eq!(
         control
-            .matches("shared.commit_with_source_footprint_and_locator(")
+            .matches("shared.commit_with_source_footprint(")
             .count(),
         1
     );
-    assert!(control.contains("letpredecessor=self.barrier.root.locator_capability()"));
-    assert!(control.contains("LocatorCapability::try_complete_from_source("));
+    assert!(!control.contains("LocatorCapability"));
     assert!(!control.contains("commit_durable("));
     assert_eq!(control.matches(".commit()").count(), 0);
     assert!(control.contains("set_durability(Durability::Immediate)"));
@@ -1470,16 +1437,16 @@ fn every_live_database_engine_commit_routes_through_the_epoch_boundary() {
         .split_once("pub(crate)fncommit_for_test")
         .expect("test-only direct commit boundary")
         .0;
+    // ADR-0420: the sealed receipt commits through the one source-usage root
+    // fence and binds no locator generation or capability.
     assert_eq!(
         sealed_commit
-            .matches("shared.commit_with_source_usage_footprint_and_locator(self.transaction,self.footprint,self.source_usage,capability,)?")
+            .matches("shared.commit_with_source_usage_footprint(self.transaction,self.footprint,self.source_usage,)?")
             .count(),
-        2,
-        "ordinary and explicitly preadmitted receipts use the same joint root fence"
+        1
     );
-    assert!(sealed_commit.contains("generation.validate_source(&source)?"));
-    assert!(sealed_commit.contains("LocatorSourceOrigin::Physical"));
-    assert!(sealed_commit.contains("LocatorSourceOrigin::Drained"));
+    assert!(!sealed_commit.contains("generation"));
+    assert!(!sealed_commit.contains("capability"));
     assert!(!sealed_commit.contains("transaction.commit()"));
 }
 
@@ -1500,14 +1467,20 @@ fn captured_immediate_owner_keeps_one_transaction_and_no_raw_mutation_escape() {
     let finish = captured.split_once("pub(crate)fnfinish(").unwrap().1;
     assert!(!finish.contains("begin_write("));
     assert!(!finish.contains(".commit("));
+    // ADR-0420: the receipt carries no locator predecessor; locator rows are
+    // written by the same transaction.
     assert!(finish.contains(
-        "PreparedImmediateReceipt{transaction:self.transaction,footprint,source_usage,locator_predecessor,}"
+        "PreparedImmediateReceipt{transaction:self.transaction,footprint,source_usage,}"
     ));
-    assert!(finish.contains(".filter(|_|preserves_locator_membership(&mutations))"));
-    assert!(finish.contains(".map(|history|(self.locator_origin,history))"));
+    assert!(!finish.contains("locator_predecessor"));
     assert!(finish.contains("letmutations=self.capture.finish()?"));
     assert!(finish.contains("SourceContinuationFootprint::captured(history,&mutations,)"));
-    assert!(!captured.contains("->&WriteTransaction"));
+    // The one reference escape is the ADR-0420 locator-row writer on this
+    // same transaction; locator rows are derived and never captured.
+    assert_eq!(captured.matches("->&WriteTransaction").count(), 1);
+    assert!(captured.contains(
+        "pub(crate)fncommand_locator_transaction(&self)->&WriteTransaction{&self.transaction}"
+    ));
     assert!(!captured.contains("Result<WriteTransaction"));
     let store = without_whitespace(&production_source(crate_root().join("src/store.rs")));
     assert!(store.contains(
@@ -1534,7 +1507,7 @@ fn captured_immediate_owner_keeps_one_transaction_and_no_raw_mutation_escape() {
     assert!(capture < take);
     assert!(take < direct.find("database.begin_write()").unwrap());
     assert!(direct.contains(
-        "ownership:Some(RedbWriteOwnership::Direct{_lease:lease,predecessor:direct_predecessor,})"
+        "ownership:Some(RedbWriteOwnership::Direct{_lease:lease,_predecessor:direct_predecessor,})"
     ));
     assert!(
         direct
@@ -1568,23 +1541,19 @@ fn captured_immediate_owner_keeps_one_transaction_and_no_raw_mutation_escape() {
         .split_once("pub(crate)fnapply_unpublished(")
         .unwrap()
         .0;
+    // ADR-0420: locator rows commit in this transaction; only the interim
+    // outbox delta is published after the commit.
     assert!(
         commit.find("transaction.finish()").unwrap()
-            < commit
-                .find("prepared.commit_with_locator(&self.shared,capability)")
-                .unwrap()
-    );
-    assert!(commit.contains("prepared.commit_pending_metadata(&self.shared)"));
-    assert!(
-        commit
-            .find("indexes.prepare_locator_delta(delta,locator_class)?")
-            .unwrap()
-            < commit.find("transaction.finish()").unwrap()
+            < commit.find("prepared.commit(&self.shared)").unwrap()
     );
     assert!(commit.contains("refresh_durable_read_frontier()"));
     assert!(commit.contains("finish_journal_checkpoint(runtime)"));
-    assert!(commit.contains("state.install_locator_generation(generation)?"));
-    assert!(commit.contains("state.apply_disposable_delta(delta)?"));
+    assert!(
+        commit.find("prepared.commit(&self.shared)").unwrap()
+            < commit.find("state.publish(delta)").unwrap()
+    );
+    assert!(!commit.contains("locator_generation"));
     let capture = without_whitespace(&production_source(
         crate_root().join("src/changelog_v3_capture.rs"),
     ));
@@ -1793,20 +1762,11 @@ fn pipelined_writers_resolve_command_audits_from_the_unpublished_exact_index() {
     let source_dir = crate_root().join("src");
     let store = production_source(source_dir.join("store/transient_access.rs"));
     let lookup = compact_function(&store, "command_audit_record");
-    // The old unpublished map is now represented by the captured private
-    // predecessor and this writer's own unsealed deltas, never a process-wide
-    // lookup that can move independently of the transaction's source.
-    assert_eq!(
-        lookup.matches("self.command_locator_generation()?").count(),
-        1
-    );
-    assert!(lookup.contains("generation.capture_command_member("));
-    assert!(lookup.contains("CommandDerivedIndexKindV1::AuditSequence"));
-    assert!(lookup.contains("payload.resolve(|first|{self.read_command_value("));
-    assert!(lookup.contains("fordeltainepoch.transient_deltas.iter().rev()"));
-    assert!(lookup.contains("delta.command_audit_record(sequence)"));
-    assert!(lookup.contains("found.replace(record).is_some()"));
-    assert!(lookup.contains("StorageErrorKind::CorruptData"));
+    // ADR-0420: the audit locator is a durable row read through this access's
+    // own view, the writer's own transaction included; there is no
+    // process-wide or unpublished side index.
+    assert!(lookup.contains("command_locator_read::command_audit(self,"));
+    assert!(!lookup.contains("generation"));
     assert!(!lookup.contains("unpublished_command_indexes"));
     assert!(!lookup.contains("transient_indexes"));
 
@@ -2166,7 +2126,7 @@ fn source_controls_are_crate_private_closed_barrier_owners_without_application_e
     for owner in [
         "mutation_gate.acquire()",
         "checkpoint_published_journal_suffix_for_barrier()",
-        "shared.commit_with_source_footprint_and_locator(",
+        "shared.commit_with_source_footprint(",
         "refresh_durable_read_frontier()",
         "validate_retained_history_for_write",
         "CleanCloseState::Clean(_)",
@@ -2174,17 +2134,10 @@ fn source_controls_are_crate_private_closed_barrier_owners_without_application_e
         assert!(transaction.contains(owner));
     }
     let commit = compact_function(&transaction, "commit_published");
-    assert!(commit.contains("letpredecessor=self.barrier.root.locator_capability()"));
-    assert!(commit.contains("ifpredecessor.is_pending()"));
-    assert!(commit.contains("LocatorCapability::try_pending("));
-    assert!(commit.contains("LocatorCapability::try_complete_from_source("));
+    assert!(!commit.contains("LocatorCapability"));
     assert!(
-        commit
-            .find("LocatorCapability::try_complete_from_source(")
-            .unwrap()
-            < commit
-                .find("shared.commit_with_source_footprint_and_locator(")
-                .unwrap()
+        commit.find("shared.commit_with_source_footprint(").unwrap()
+            < commit.find("finish_publication(").unwrap()
     );
     assert!(pruning.contains("MAX_RECLAIMED_RECEIPTS: u64 = 256"));
     assert!(pruning.contains("maximum.min(hold.fence().sequence().get())"));
@@ -2744,9 +2697,7 @@ fn journal_runtime_rotation_stays_with_the_shared_store_owner() {
     assert!(runtime.contains("fn journal_runtime("));
     assert!(runtime.contains("fn maybe_start_async_checkpoint("));
     let compact = without_whitespace(&runtime);
-    assert!(compact.contains(
-        "worker_shared.materialize_checkpoint_batch_with_locator(&batch,locator_capability)"
-    ));
+    assert!(compact.contains(".materialize_checkpoint_batch(&batch)"));
     assert!(
         compact_function(&runtime, "maybe_start_async_checkpoint")
             .contains("self.start_async_checkpoint(false,RotationRule::WhenRequired)")
@@ -2758,18 +2709,10 @@ fn journal_runtime_rotation_stays_with_the_shared_store_owner() {
             .contains("self.start_async_checkpoint_once(")
     );
     let checkpoint = compact_function(&runtime, "start_async_checkpoint_once");
-    assert_eq!(
-        checkpoint
-            .matches("LocatorCapability::try_complete_from_source(")
-            .count(),
-        1
-    );
-    assert!(checkpoint.contains("covered_view.locator_capability().require_complete()?.clone()"));
+    assert!(!checkpoint.contains("LocatorCapability"));
     // The one capture precedes both ways the attempt starts its worker: in
     // place, or by rotation; only the worker spawn starts the thread.
-    let capture = checkpoint
-        .find("LocatorCapability::try_complete_from_source(")
-        .unwrap();
+    let capture = checkpoint.find("letcovered_view=").unwrap();
     assert!(capture < checkpoint.find("self.start_in_place_checkpoint(").unwrap());
     assert!(capture < checkpoint.find("self.spawn_checkpoint_worker(").unwrap());
     assert!(!checkpoint.contains(".spawn(move||"));
@@ -2783,81 +2726,26 @@ fn journal_runtime_rotation_stays_with_the_shared_store_owner() {
     assert!(!runtime.contains("JournalFrame::decode"));
 }
 
-/// Each lookup captures one immutable directory from its exact private source
-/// and combines it only with that access's own unsealed epoch deltas. Looking
-/// up either half through mutable process-current indexes would allow source
-/// publication between probes to manufacture absence or duplicate membership.
+/// Every command locator lookup resolves through the caller's own view
+/// (ADR-0420 decision 4): no process-current directory or index is consulted.
 #[test]
-fn paired_command_index_lookups_hold_one_transient_guard_across_both_probes() {
-    let store = production_source(crate_root().join("src/store.rs"));
+fn command_locator_lookups_resolve_through_the_callers_own_view() {
     let access = production_source(crate_root().join("src/store/transient_access.rs"));
     let write_access = access.split_once("impl RedbWriteAccess {").unwrap().1;
-    let capture = compact_function(&store, "command_locator_generation");
-    assert!(capture.contains(
-        "Some(RedbWriteOwnership::Direct{predecessor,..})=>{predecessor.locator_capability()}"
-    ));
-    assert!(capture.contains(
-        "Some(RedbWriteOwnership::Epoch(epoch))=>{epoch.composite_predecessor.locator_capability()}"
-    ));
-    assert!(capture.contains(
-        "Some(RedbWriteOwnership::ServiceAudit{..})=>self.composite_predecessor.as_ref()"
-    ));
-    assert!(
-        capture.contains("None=>returnErr(storage_error(StorageErrorKind::InvariantViolation))")
-    );
-    assert_eq!(
-        capture
-            .matches("capability.require_complete()?.clone()")
-            .count(),
-        1
-    );
-    assert!(!capture.contains("capture_checkpoint_root("));
-    assert!(!capture.contains("transient_indexes"));
-    assert!(!capture.contains("unpublished_command_indexes"));
-    for (source, name, inherited, private) in [
+    for (name, read) in [
         (
-            store.as_str(),
-            "command_segment_tail",
-            "self.command_locator_generation()?.tail()",
-            ".and_then(TransientIndexDelta::command_segment)",
-        ),
-        (
-            write_access,
             "command_derived_member",
-            "generation.capture_command_member(kind,exact_key)?",
-            "delta.command_derived_member(kind,exact_key)",
+            "command_locator_read::command_member(",
         ),
         (
-            write_access,
             "command_audit_record",
-            "generation.capture_command_member(",
-            "delta.command_audit_record(sequence)",
-        ),
-        (
-            store.as_str(),
-            "service_audit_sequences_for",
-            ".command_audit_sequences_for(request_ids)?",
-            "delta.command_audit_sequences_for(request_ids,&mutderived)?",
+            "command_locator_read::command_audit(",
         ),
     ] {
-        let body = compact_function(source, name);
-        assert_eq!(
-            body.matches("command_locator_generation()?").count(),
-            1,
-            "{name} captures one source-bound directory"
-        );
-        assert!(
-            body.contains(inherited),
-            "{name} probes its captured generation"
-        );
-        assert!(
-            body.contains(private),
-            "{name} probes only its own unsealed delta"
-        );
-        assert!(body.contains("epoch.transient_deltas"));
+        let body = compact_function(write_access, name);
+        assert!(body.contains(read), "{name} reads through its own view");
         for forbidden in [
             "transient_indexes",
-            "unpublished_command_indexes",
             "capture_checkpoint_root(",
             ".begin_read(",
             "open_table(",
@@ -2866,10 +2754,6 @@ fn paired_command_index_lookups_hold_one_transient_guard_across_both_probes() {
                 !body.contains(forbidden),
                 "{name} must not select another source through {forbidden}"
             );
-        }
-        if matches!(name, "command_derived_member" | "command_audit_record") {
-            assert!(body.contains("found.replace("));
-            assert!(body.contains("StorageErrorKind::CorruptData"));
         }
     }
 }
@@ -3116,27 +3000,20 @@ fn absence_resolution_keeps_its_order_and_its_evidence_private() {
         );
     }
 
+    // ADR-0420 decision 4: the caller's own pinned view answers, and its
+    // absence is authoritative; no derived-index predicate or history scan.
     let application = without_whitespace(&production_source(source_dir.join("application.rs")));
     let operational = application
         .split_once("fncommand_outcome_from_operational_indexes(")
         .expect("operational lookup")
         .1
-        .split_once("fncommand_derived_index_covers(")
+        .split_once("fnadmission_result(")
         .expect("operational lookup end")
         .0;
-    let locator = operational
-        .find("ports.command_derived_member(")
-        .expect("transient command-derived locator");
-    let covers = operational
-        .find("command_derived_index_covers(")
-        .expect("command-derived coverage predicate");
-    let scan = operational
-        .find("JournalTable::Commits")
-        .expect("bounded history fallback");
-    assert!(
-        locator < covers && covers < scan,
-        "the transient locator read precedes the derived-index predicate, which precedes the scan"
-    );
+    assert!(operational.contains("crate::command_locator_read::command_member(access,"));
+    assert!(operational.contains("else{returnOk(None);}"));
+    assert!(!operational.contains("JournalTable::Commits"));
+    assert!(!operational.contains("command_derived_index_covers"));
 }
 
 /// The `riffdb_catalog` crate path, not an identifier that only shares its

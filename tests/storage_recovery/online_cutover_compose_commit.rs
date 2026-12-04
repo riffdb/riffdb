@@ -1167,9 +1167,9 @@ fn a_committed_follower_marker_survives_publication_and_the_startup_sweeps() {
             &CutoverHeldNoticeV1::new(harness_operation(), NonZeroU64::MIN, composed.position()),
         )
         .expect("commit");
-    let _ = follower
-        .persist_locator_snapshot()
-        .expect("locator snapshot");
+    follower
+        .checkpoint_for_cutover()
+        .expect("checkpoint the stage");
     drop(follower.into_ports());
     store.close().expect("close the follower store");
     publish_follower_online_migration_stage(&layout.follower, harness_operation())

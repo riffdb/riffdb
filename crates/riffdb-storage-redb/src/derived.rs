@@ -2864,6 +2864,8 @@ contract Recovery version 1 {
         let reopened = dormant
             .into_operational_after_catalog_validation()
             .expect("rebuild transient indexes");
+        // Outbox membership is built lazily off readiness; join that build.
+        reopened.shared.await_outbox_indexes_for_test().unwrap();
         let limit = OutboxPageLimit::new(NonZeroU16::new(5).expect("nonzero")).expect("limit");
         let PendingOutboxScanV1::ExactEnd { items } = reopened
             .scan_pending_outbox(None, limit)

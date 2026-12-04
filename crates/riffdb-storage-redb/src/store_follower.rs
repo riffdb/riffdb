@@ -222,8 +222,9 @@ impl RedbDormantPorts {
         )
     }
 
-    /// Rebuilds the same transient indexes with cancellation between records.
-    /// The separate catalog proof remains a prerequisite owned by composition.
+    /// Hands the validated follower to its sole applier; no population work
+    /// precedes it. The separate catalog proof remains a prerequisite owned by
+    /// composition.
     pub fn into_follower_after_catalog_validation_cancellable(
         self,
         cancellation: &std::sync::atomic::AtomicBool,
@@ -237,46 +238,9 @@ impl RedbDormantPorts {
         {
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
-        // The applier consumes this exact source capability. Populating only
-        // the ancillary maps would leave its authoritative reads Pending and
-        // make the first real replay fail before durability.
-        let access = self.shared.begin_composite_operational_read()?;
-        let capability = access.locator_capability();
-        let (indexes, rows) = TransientIndexes::rebuild_from_access_with_owner(
-            &access,
-            capability.construction_owner()?,
-            LocatorAllocationClass::Ordinary,
-            || cancellation.load(Ordering::Acquire),
-        )?;
-        let generation = indexes.locator_generation()?;
-        generation.validate_source(&access)?;
-        let mut state = self
-            .shared
-            .transient_indexes
-            .write()
-            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
-        if !matches!(*state, TransientIndexState::Dormant) {
-            return Err(storage_error(StorageErrorKind::InvariantViolation));
-        }
-        if cancellation.load(Ordering::Acquire) {
-            return Err(storage_error(StorageErrorKind::Unavailable));
-        }
-        capability.install_generation(generation)?;
-        if matches!(
-            &access,
-            RedbReadAccess::Current(_) | RedbReadAccess::Durable(_)
-        ) {
-            let epoch = self.shared.stable_durable_root_version()?;
-            *self
-                .shared
-                .durable_locator_capability
-                .write()
-                .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))? =
-                Some((epoch, capability.clone()));
-        }
-        *state = TransientIndexState::Ready(indexes);
-        drop(state);
-        self.shared.note_transient_index_rebuild(rows);
+        // Command locators are durable rows read through each view (ADR-0420
+        // decision 9): the applier needs no startup directory. Outbox
+        // membership is built lazily on its first use.
         RedbFollowerApplier::from_validated_shared(self.shared)
     }
 }
@@ -630,7 +594,10 @@ impl RedbFollowerApplier {
             return Ok(applied);
         }
         let tables = table_inventory(&write)?;
-        let mut indexes = self.take_indexes_for_frames(&decoded)?;
+        // Outbox membership is tracked only while it is built or building.
+        // This sole applier holds the mutation gate, so no build captures a
+        // view between this check and the publication below.
+        let mut outbox_events = self.tracks_outbox_indexes()?.then(BTreeSet::new);
         let mut successor = history;
         let mut prior_frame_hash = self.prior_frame_hash;
         let mut source_usage =
@@ -680,11 +647,15 @@ impl RedbFollowerApplier {
                     }
                     check_predecessor(&write, mutation)?;
                 }
+                if let Some(events) = &mut outbox_events {
+                    crate::outbox_follower::note_receipt_outbox_events(
+                        &write,
+                        receipt.mutations(),
+                        events,
+                    )?;
+                }
                 for mutation in receipt.mutations() {
                     apply_mutation(&write, mutation)?;
-                }
-                if let Some(indexes) = &mut indexes {
-                    indexes.apply_follower_receipt(&write, receipt.mutations())?;
                 }
                 // A later receipt cannot hide a false intermediate frontier.
                 let meta = write.open_table(META).map_err(table_error)?;
@@ -722,45 +693,28 @@ impl RedbFollowerApplier {
             return Err(corrupt());
         }
         crash_edge("roots");
-        // The entire received batch and its exact locator successor are
-        // private until this single hardened fence. Metadata-only batches
-        // inherit the exact predecessor membership, never a head hint.
-        let locator_generation = match &indexes {
-            Some(indexes) => indexes.locator_generation()?,
-            None => self
-                .shared
-                .capture_checkpoint_root()?
-                .locator_capability()
-                .require_complete()?
-                .clone(),
-        };
-        let locator_capability = crate::locator_capability::LocatorCapability::try_complete(
-            locator_generation,
-            LocatorAllocationClass::Maintenance,
-        )?;
+        let outbox_delta = outbox_events
+            .map(|events| crate::outbox_follower::observe_outbox_events(&write, &events))
+            .transpose()?;
         source_usage.combine(
             crate::source_usage_footprint::SourceUsageFootprint::lineage_transition(
                 history, successor,
             ),
         );
-        self.shared.commit_with_source_usage_footprint_and_locator(
+        self.shared.commit_with_source_usage_footprint(
             write,
             crate::source_continuation::SourceContinuationFootprint::unknown(),
             source_usage,
-            locator_capability,
         )?;
         crash_edge("committed");
         note_durable_transaction(covered);
-        if let Some(indexes) = indexes {
+        if let Some(observed) = outbox_delta {
             let mut state = self
                 .shared
                 .transient_indexes
                 .write()
-                .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
-            if !matches!(*state, TransientIndexState::Invalid) {
-                return Err(storage_error(StorageErrorKind::InvariantViolation));
-            }
-            *state = TransientIndexState::Ready(indexes);
+                .map_err(|_| storage_error(StorageErrorKind::CommitStatusUnknown))?;
+            state.publish(TransientIndexDelta::OutboxObserved(observed));
             drop(state);
             crash_edge("indexes-published");
         }
@@ -769,36 +723,16 @@ impl RedbFollowerApplier {
         Ok(covered)
     }
 
-    fn take_indexes_for_frames(
-        &self,
-        frames: &[(ChangelogFrameV3, [u8; 32])],
-    ) -> Result<Option<TransientIndexes>, StorageError> {
-        if !frames
-            .iter()
-            .flat_map(|(frame, _)| frame.receipts())
-            .flat_map(|receipt| receipt.mutations())
-            .any(|mutation| crate::transient::follower::affects_indexes(mutation.namespace()))
-        {
-            return Ok(None);
-        }
-        let mut state = self
+    fn tracks_outbox_indexes(&self) -> Result<bool, StorageError> {
+        let state = self
             .shared
             .transient_indexes
-            .write()
+            .read()
             .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
-        // Private opaque-row transaction tests intentionally do not run startup.
-        // No production applier is released before its full cache rebuild.
-        #[cfg(test)]
-        if matches!(*state, TransientIndexState::Dormant) && !self.shared.startup_validation_clean()
-        {
-            return Ok(None);
-        }
-        match std::mem::replace(&mut *state, TransientIndexState::Invalid) {
-            TransientIndexState::Ready(indexes) => Ok(Some(indexes)),
-            TransientIndexState::Dormant | TransientIndexState::Invalid => {
-                Err(storage_error(StorageErrorKind::Unavailable))
-            }
-        }
+        Ok(matches!(
+            *state,
+            TransientIndexState::Ready(_) | TransientIndexState::Building { .. }
+        ))
     }
 
     /// The acknowledged point the follower state records, read without
@@ -891,25 +825,11 @@ impl RedbFollowerApplier {
         )
         .map_err(precommit_storage_error)?;
         drop(meta);
-        // Only the attached acknowledgement changes. Retain the exact command
-        // directory with its successor source rather than making the next frame
-        // depend on an unscheduled population rebuild. Pending still refuses
-        // before this transaction reaches its durability boundary.
-        let generation = self
-            .shared
-            .capture_checkpoint_root()?
-            .locator_capability()
-            .require_complete()?
-            .clone();
-        let capability = crate::locator_capability::LocatorCapability::try_complete(
-            generation,
-            LocatorAllocationClass::Maintenance,
-        )?;
+        // Only the attached acknowledgement changes.
         crash_edge("acknowledgement");
-        self.shared.commit_with_source_footprint_and_locator(
+        self.shared.commit_with_source_footprint(
             write,
             crate::source_continuation::SourceContinuationFootprint::unknown(),
-            capability,
         )?;
         crash_edge("acknowledgement-committed");
         note_durable_transaction(applied);

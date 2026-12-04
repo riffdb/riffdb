@@ -16,7 +16,6 @@ pub(crate) struct EngineOwner<T> {
     native_origin_context: crate::native_source_fresh::OriginContextCellV1,
     _control: LocatorCharge,
     provider: SharedPhysicalOwnershipCell,
-    locator_build_domain: crate::locator_build_domain::LocatorBuildDomain,
     source_working_domain: crate::source_working_domain::SourceWorkingDomain,
 }
 
@@ -25,7 +24,6 @@ pub(crate) struct EngineOwner<T> {
 struct EngineOwnerConstruction<T> {
     database: T,
     control: Option<LocatorCharge>,
-    locator_build_domain: Option<crate::locator_build_domain::LocatorBuildDomain>,
     source_working_domain: Option<crate::source_working_domain::SourceWorkingDomain>,
 }
 
@@ -47,7 +45,6 @@ impl<T> OrdinaryPairedEngineConstructionV1<'_, T> {
         let mut pending = EngineOwnerConstruction {
             database,
             control: None,
-            locator_build_domain: None,
             source_working_domain: None,
         };
         pending.source_working_domain =
@@ -104,7 +101,6 @@ impl<T> EngineOwner<T> {
             EngineOwnerConstruction {
                 database,
                 control: None,
-                locator_build_domain: None,
                 source_working_domain,
             },
             cache_bytes,
@@ -120,9 +116,6 @@ impl<T> EngineOwner<T> {
         pool: &NativeLocatorPool,
     ) -> Result<riffdb_types::OwnedCapacitySharedV1<Self>, StorageError> {
         pending.control = Some(pool.admit(std::mem::size_of::<Self>() + 128, class)?);
-        pending.locator_build_domain = Some(
-            crate::locator_build_domain::LocatorBuildDomain::try_new(pool, class)?,
-        );
         if pending.source_working_domain.is_none() {
             pending.source_working_domain =
                 Some(crate::source_working_domain::SourceWorkingDomain::try_new()?);
@@ -133,7 +126,6 @@ impl<T> EngineOwner<T> {
             EngineOwnerConstruction {
                 database,
                 control: Some(control),
-                locator_build_domain: Some(locator_build_domain),
                 source_working_domain: Some(source_working_domain),
             } => Ok(riffdb_types::OwnedCapacitySharedV1::new(Self {
                 database,
@@ -141,7 +133,6 @@ impl<T> EngineOwner<T> {
                 native_origin_context: crate::native_source_fresh::OriginContextCellV1::new(),
                 _control: control,
                 provider: SharedPhysicalOwnershipCell::new(),
-                locator_build_domain,
                 source_working_domain,
             })),
             pending => {
@@ -167,9 +158,6 @@ impl<T> EngineOwner<T> {
         })
     }
 
-    pub(crate) fn locator_build_domain(&self) -> &crate::locator_build_domain::LocatorBuildDomain {
-        &self.locator_build_domain
-    }
     // Heap-bearing authoritative source DTOs use this ledger. Fixed-scalar
     // command metadata validation must not depend on worker capacity.
     pub(crate) fn source_working_budget(
@@ -202,8 +190,7 @@ impl<T> EngineOwner<T> {
 
     #[cfg(test)]
     pub(crate) fn provider_charge_bytes(&self) -> u64 {
-        let own = self.provider.owned_bytes().unwrap()
-            + self.locator_build_domain.provider_charge_bytes();
+        let own = self.provider.owned_bytes().unwrap();
         if self.source_working_domain.is_paired_derived() {
             own
         } else {
@@ -233,12 +220,6 @@ impl<T> EngineOwner<T> {
             .provider
             .provider_ownership_needed(self.provider_bound()?, budget)
             .map_err(|_| unavailable())?;
-        let engine = engine
-            .checked_add(
-                self.locator_build_domain
-                    .provider_ownership_needed(budget)?,
-            )
-            .ok_or_else(unavailable)?;
         if self.source_working_domain.is_paired_derived() {
             return Ok(engine);
         }
@@ -282,9 +263,6 @@ impl<T> EngineOwner<T> {
             .provider
             .prepare_provider_ownership_from(self.provider_bound()?, work, budget)
             .map_err(|_| unavailable())?;
-        let domain = self
-            .locator_build_domain
-            .prepare_provider_ownership_from(work, budget)?;
         let (execution, source_accountant, source_pins) =
             if self.source_working_domain.is_paired_derived() {
                 (None, None, None)
@@ -305,7 +283,6 @@ impl<T> EngineOwner<T> {
             execution,
             source_pins,
             engine,
-            domain,
             source_accountant,
         })
     }
@@ -315,7 +292,6 @@ pub(crate) struct PreparedEngineProviderOwnership<'a> {
     execution: Option<PreparedSharedPhysicalOwnership<'a>>,
     source_pins: Option<PreparedSharedPhysicalOwnership<'a>>,
     engine: PreparedSharedPhysicalOwnership<'a>,
-    domain: PreparedSharedPhysicalOwnership<'a>,
     source_accountant: Option<PreparedSharedPhysicalOwnership<'a>>,
 }
 impl PreparedEngineProviderOwnership<'_> {
@@ -324,7 +300,6 @@ impl PreparedEngineProviderOwnership<'_> {
         if let Some(source_pins) = self.source_pins {
             source_pins.commit();
         }
-        self.domain.commit();
         if let Some(source_accountant) = self.source_accountant {
             source_accountant.commit();
         }
@@ -389,7 +364,7 @@ mod tests {
     }
 
     fn admit<T>(engine: &EngineOwner<T>, budget: &ProviderBudget) -> Result<(), StorageError> {
-        let _gate = crate::locator_capability::native_provider_admission_gate()?;
+        let _gate = crate::owned_snapshot::provider_ownership::native_provider_admission_gate()?;
         let needed = engine.provider_ownership_needed(budget)?;
         if needed == 0 {
             return Ok(());
@@ -461,7 +436,8 @@ mod tests {
             EngineOwner::try_new((), 128 * 1024, LocatorAllocationClass::Ordinary).unwrap();
         let first = ProviderBudget::new();
         {
-            let _gate = crate::locator_capability::native_provider_admission_gate().unwrap();
+            let _gate = crate::owned_snapshot::provider_ownership::native_provider_admission_gate()
+                .unwrap();
             let needed = engine.provider_ownership_needed(&first).unwrap();
             let mut work = first.reserve(needed + 1).unwrap();
             let prepared = engine
@@ -500,23 +476,6 @@ mod tests {
         drop(maintenance);
         assert_eq!(pool.charged_bytes(), before);
         drop(occupied);
-    }
-    // req: OQ-040, TXN-042, STO-032
-    #[test]
-    fn domain_provider_charge_outlives_engine_until_final_registered_control_drop() {
-        let budget = ProviderBudget::new();
-        let engine = EngineOwner::try_new((), 0, LocatorAllocationClass::Ordinary).unwrap();
-        admit(&engine, &budget).unwrap();
-        let owner = engine.locator_build_domain().clone();
-        let domain_bytes = owner.provider_charge_bytes();
-        assert!(domain_bytes > 0);
-        let work = owner.register().unwrap();
-        drop(engine);
-        assert_eq!(budget.observation().unwrap().owned_bytes, domain_bytes);
-        drop(owner);
-        assert_eq!(budget.observation().unwrap().owned_bytes, domain_bytes);
-        drop(work);
-        assert_eq!(budget.observation().unwrap().owned_bytes, 0);
     }
 }
 

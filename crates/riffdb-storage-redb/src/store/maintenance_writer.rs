@@ -41,11 +41,10 @@ impl RedbWriteAccess {
     pub(crate) fn submit_retention_prune(
         self,
         through: CommitSequence,
-        segments: Vec<Arc<riffdb_storage_api::StoredCommandSegmentV1>>,
     ) -> Result<RedbSubmittedServiceAuditFence, StorageError> {
         self.submit_maintenance(
             Vec::new(),
-            Some(RetentionPrunePublication { through, segments }),
+            Some(RetentionPrunePublication { through }),
             None,
             None,
         )
@@ -431,20 +430,6 @@ impl RedbWriteAccess {
                     .shared
                     .rebuild_composite_stage_for_frame(&composite_predecessor, &frame)?;
             }
-            // Pruning changes exact command membership. Admit and attach its
-            // successor directory before the journal lane can make it durable.
-            let mut locator_generation = composite_predecessor
-                .locator_capability()
-                .require_complete()?
-                .clone();
-            if let Some(prune) = &prune {
-                locator_generation = locator_generation
-                    .prepare_history_prune(&prune.segments, LocatorAllocationClass::Maintenance)?;
-            }
-            composite_stage.set_locator_generation_with_class(
-                locator_generation,
-                LocatorAllocationClass::Maintenance,
-            )?;
             let physical_bytes = crate::journal::extent_frame_bytes(encoded_bytes)
                 .ok_or_else(|| storage_error(StorageErrorKind::LimitExceeded))?;
             let next_transitions = runtime

@@ -423,7 +423,6 @@ impl RedbOnlineMigrationController {
                     .to_vec();
                 let _ =
                     Self::commit_activated_cutover(maintenance, &stage, operation_id, &required)?;
-                stage.persist_locator_snapshot()?;
                 drop(stage);
             }
             OnlineSourceStageStanding::AtCutover => {}

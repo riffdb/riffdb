@@ -304,9 +304,6 @@ impl<'turn, 'work: 'turn> SourceHistoryPreinstall<'turn, 'work> {
             Ok(physical) => physical,
             Err(error) => return Err(self.abort_before_submission(mutation, error)),
         };
-        let Some(locator) = self.controls.locator.take() else {
-            return Err(self.abort_before_submission(mutation, integrity()));
-        };
         let Some(raw) = self.raw.take() else {
             return Err(SourceHistoryApplyFailure::Uncertain(integrity()));
         };
@@ -315,9 +312,7 @@ impl<'turn, 'work: 'turn> SourceHistoryPreinstall<'turn, 'work> {
             self.controls.intent.predecessor_history(),
             self.controls.intent.receipt().mutations(),
         );
-        if let Err(error) =
-            shared.commit_with_prepared_source_usage_and_locator(raw, footprint, locator, physical)
-        {
+        if let Err(error) = shared.commit_with_prepared_source_usage(raw, footprint, physical) {
             shared.fence_writes(error.capacity_refusal());
             return Err(SourceHistoryApplyFailure::Uncertain(error));
         }

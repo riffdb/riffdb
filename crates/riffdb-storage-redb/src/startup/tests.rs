@@ -611,36 +611,10 @@ fn fresh_full_startup_completes_its_captured_locator_owner_before_writes() {
         .finish(structural, historical)
         .expect("complete genuine startup evidence");
     let (_, _, _, dormant) = opened.into_parts();
-    // Capture only the source for this test before operational handoff. Its
-    // admitted owner must complete rather than being replaced by a newly
-    // allocated proof that leaves this original protected owner pending.
-    let capture = crate::store::RedbOperationalPorts {
-        shared: Arc::clone(&dormant.shared),
-    };
-    let original = capture
-        .begin_composite_read()
-        .expect("capture startup source");
-    assert!(original.locator_capability().is_pending());
-    drop(capture);
     let ports = dormant
         .into_operational_after_catalog_validation()
         .expect("activate full startup");
-    let current = ports
-        .begin_composite_read()
-        .expect("capture activated source");
-    assert!(
-        original
-            .locator_capability()
-            .same_construction(current.locator_capability())
-    );
-    original
-        .locator_capability()
-        .require_complete()
-        .expect("original source completed");
-    current
-        .locator_capability()
-        .require_complete()
-        .expect("operational source completed");
+    // Three one-row probes prove the fresh source's empty outbox membership.
     assert_eq!(
         ports
             .pending_outbox_delivery_count()
@@ -1079,9 +1053,9 @@ fn activate_without_certifying(store: RedbStore) {
     );
 }
 
-/// ADR-0311 permits four borrowed first-row probes to prove an empty directory
-/// during bounded activation. Derived reads then use that complete proof; they
-/// cannot trigger a hidden synchronous population walk.
+/// Bounded activation does no locator or outbox population work: three
+/// one-row probes prove an empty source's outbox membership, and derived
+/// reads use that proof without a population walk.
 // req: TXN-042, STO-032, PERF-019
 #[test]
 fn bounded_empty_startup_proves_membership_without_a_population_rebuild() {
@@ -1108,17 +1082,7 @@ fn bounded_empty_startup_proves_membership_without_a_population_rebuild() {
         .into_operational_after_catalog_validation()
         .expect("activate bounded ports");
 
-    // Activation proved empty membership without a population rebuild.
     assert!(ports.bounded_startup());
-    assert_eq!(ports.transient_index_rebuilds(), 0);
-    assert_eq!(ports.transient_index_commit_rows(), 0);
-
-    ports
-        .begin_composite_read()
-        .expect("capture empty source")
-        .locator_capability()
-        .require_complete()
-        .expect("bounded empty proof is complete");
     let limit = OutboxPageLimit::new(std::num::NonZeroU16::new(8).expect("nonzero"))
         .expect("bounded outbox page limit");
     let _ = OutboxRepository::scan_undelivered_outbox_statuses(
@@ -1126,19 +1090,11 @@ fn bounded_empty_startup_proves_membership_without_a_population_rebuild() {
         UndeliveredOutboxStatusScanRequestV1::initial(None, limit),
     )
     .expect("derived read over a bounded-start database");
-    assert_eq!(
-        ports.transient_index_rebuilds(),
-        0,
-        "a derived read must not turn the bounded empty proof into a population walk"
-    );
-
-    // Repeated reads retain the same complete empty proof.
     let _ = OutboxRepository::scan_undelivered_outbox_statuses(
         &ports,
         UndeliveredOutboxStatusScanRequestV1::initial(None, limit),
     )
     .expect("second derived read");
-    assert_eq!(ports.transient_index_rebuilds(), 0);
 }
 
 /// A positively observed in-flight `Delivering` entry is never proven absent.
@@ -6493,9 +6449,6 @@ mod native_source_staging_map;
 
 #[path = "native_source_runtime_projection_tests.rs"]
 mod native_source_runtime_projection;
-
-#[path = "../locator_snapshot_tests.rs"]
-mod locator_snapshot_tests;
 
 #[cfg(feature = "projection-source-driver")]
 #[path = "native_source_staging_bridge_tests.rs"]

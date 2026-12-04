@@ -86,16 +86,9 @@ fn open_existing_at(
     let opened = session.finish(structural, historical).unwrap();
     let (_, _, _, dormant) = opened.into_parts();
     let ports = dormant.into_operational_after_catalog_validation().unwrap();
-    // These source-reclamation fixtures inspect indexed outcomes and outbox
-    // rows immediately. Keep the genuine bounded startup path, then join its
-    // original captured construction through the explicit completion signal.
-    let access = ports.begin_composite_read().unwrap();
-    crate::locator_builder::start_locator_builder(access.clone(), Some(Arc::clone(&ports.shared)))
-        .unwrap();
-    access
-        .locator_capability()
-        .wait_for_builder_for_test()
-        .unwrap();
+    // These source-reclamation fixtures inspect outbox membership
+    // immediately, so build the lazy outbox sets before handing them over.
+    ports.shared.build_test_outbox_indexes().unwrap();
     ports
 }
 

@@ -292,26 +292,6 @@ fn locator_worker_exit_disables_admission_without_abandoning_existing_ownership(
 }
 
 #[test]
-fn locator_key_final_release_is_an_independently_queued_physical_item() {
-    let pool = NativeLocatorPool::isolated_for_tests();
-    let key = ChargedLocatorKey::try_new(&pool, LocatorAllocationClass::Ordinary, b"warm")
-        .expect("warm key");
-    drop(key);
-    drain(&pool);
-    let baseline = pool.charged_bytes();
-    let key = ChargedLocatorKey::try_new(&pool, LocatorAllocationClass::Ordinary, b"retained-key")
-        .expect("key");
-    let last = key.clone();
-    drop(key);
-    assert_eq!(lock(&pool.retirement.state).queued_count, 0);
-    drop(last);
-    assert_eq!(lock(&pool.retirement.state).queued_count, 1);
-    assert!(pool.charged_bytes() > baseline);
-    assert!(!pool.drain_retired_step());
-    assert_eq!(pool.charged_bytes(), baseline);
-}
-
-#[test]
 fn locator_provider_charge_survives_all_queued_child_destruction() {
     let pool = NativeLocatorPool::isolated_for_tests();
     let budget = riffdb_types::exact_provider_budget_v1::ProviderBudget::new();
@@ -557,85 +537,6 @@ fn locator_pending_provider_marker_and_generation_charge_share_final_retirement_
     drain(&pool);
     assert_eq!(retired.load(AtomicOrdering::SeqCst), 600);
     assert_eq!(budget.observation().unwrap().owned_bytes, 0);
-}
-
-#[test]
-fn locator_maximum_legal_identity_key_is_charged_once_across_pins_and_retirement() {
-    use riffdb_storage_api::{
-        IdempotencyIdentity, IdempotencyIdentityKey, IdempotencyKeyDigest,
-        MAX_IDEMPOTENCY_IDENTITY_KEY_V1_BYTES,
-    };
-    use riffdb_types::{
-        ActorId, CommandId, ContractLineage, DatabaseId, DigestKeyId, Environment, TenantId,
-        TenantScope,
-    };
-    let identity = IdempotencyIdentity::new(
-        DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x91; 10]).unwrap(),
-        Environment::new("e".repeat(riffdb_types::MAX_ENVIRONMENT_BYTES)).unwrap(),
-        TenantScope::Tenant(TenantId::new("t".repeat(riffdb_types::MAX_TENANT_ID_BYTES)).unwrap()),
-        ActorId::new("a".repeat(riffdb_types::MAX_ACTOR_ID_BYTES)).unwrap(),
-        ContractLineage::new("l".repeat(riffdb_types::MAX_CONTRACT_LINEAGE_BYTES)).unwrap(),
-        CommandId::new(u32::MAX).unwrap(),
-        IdempotencyKeyDigest::from_hmac_bytes(DigestKeyId::new(u32::MAX).unwrap(), [0xa1; 32]),
-    );
-    let encoded = identity.storage_key().unwrap();
-    assert_eq!(
-        encoded.as_bytes().len(),
-        MAX_IDEMPOTENCY_IDENTITY_KEY_V1_BYTES
-    );
-    assert_eq!(
-        IdempotencyIdentityKey::decode(encoded.as_bytes()).unwrap(),
-        identity
-    );
-    let pool = NativeLocatorPool::isolated_for_tests();
-    drop(ChargedLocatorKey::try_new(&pool, LocatorAllocationClass::Ordinary, b"warm").unwrap());
-    drain(&pool);
-    let baseline = pool.charged_bytes();
-    let key =
-        ChargedLocatorKey::try_new(&pool, LocatorAllocationClass::Ordinary, encoded.as_bytes())
-            .unwrap();
-    let admitted = pool.charged_bytes();
-    assert!(admitted - baseline >= encoded.as_bytes().len());
-    let pins: Vec<_> = (0..32).map(|_| key.clone()).collect();
-    assert_eq!(
-        pool.charged_bytes(),
-        admitted,
-        "pinning never copies key capacity"
-    );
-    let pressure = pool.exhaust_ordinary_for_tests();
-    let pressured = pool.charged_bytes();
-    assert!(
-        ChargedLocatorKey::try_new(&pool, LocatorAllocationClass::Ordinary, encoded.as_bytes())
-            .is_err()
-    );
-    assert_eq!(pool.charged_bytes(), pressured);
-    let progress = ChargedLocatorKey::try_new(
-        &pool,
-        LocatorAllocationClass::Maintenance,
-        encoded.as_bytes(),
-    )
-    .unwrap();
-    assert_eq!(progress.as_ref(), encoded.as_bytes());
-    drop(progress);
-    drain(&pool);
-    drop(pressure);
-    drop(key);
-    assert_eq!(
-        pool.charged_bytes(),
-        admitted,
-        "protected pins retain the original physical key"
-    );
-    for pin in &pins {
-        assert_eq!(pin.as_ref(), encoded.as_bytes());
-    }
-    drop(pins);
-    assert_eq!(
-        pool.charged_bytes(),
-        admitted,
-        "queued key storage remains admitted"
-    );
-    drain(&pool);
-    assert_eq!(pool.charged_bytes(), baseline);
 }
 
 // req: TXN-042, STO-032, REC-001, OQ-040

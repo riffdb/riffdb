@@ -1106,36 +1106,27 @@ fn damaged_sealed_extent_child() {
                     .map_err(|error| error.kind()),
                 Err(StorageErrorKind::CorruptData)
             );
-            // ADR-0244 requires a complete proven derived locator index.
-            // Corrupt retained history prevents that proof even for another
-            // command. Direct healthy sequence reads still resolve exactly;
-            // locator-dependent reads must refuse rather than report absence.
-            let healthy = command_fixture_at(3);
-            assert_committed(&ports, 3);
-            for event in healthy.records.events() {
+            // ADR-0420: each locator answer resolves through its own durable
+            // row and segment. The damaged command's locator reads refuse
+            // rather than report absence; a healthy command's history is not
+            // hidden behind another command's damage.
+            for result in [
+                ports
+                    .read_provenance(fixture.records.provenance().provenance_id())
+                    .map(|_| ()),
+                ports
+                    .read_stored_outcome(fixture.pending.identity())
+                    .map(|_| ()),
+                ports
+                    .lookup_admission(fixture.candidates.clone())
+                    .map(|_| ()),
+            ] {
                 assert_eq!(
-                    ports.read_durable_event(event.event_id()).unwrap(),
-                    Some(event.clone())
+                    result.map_err(|error| error.kind()),
+                    Err(StorageErrorKind::CorruptData)
                 );
             }
-            assert_eq!(
-                ports
-                    .read_provenance(healthy.records.provenance().provenance_id())
-                    .map_err(|error| error.kind()),
-                Err(StorageErrorKind::CorruptData)
-            );
-            assert_eq!(
-                ports
-                    .read_stored_outcome(healthy.pending.identity())
-                    .map_err(|error| error.kind()),
-                Err(StorageErrorKind::CorruptData)
-            );
-            assert_eq!(
-                ports
-                    .lookup_admission(healthy.candidates.clone())
-                    .map_err(|error| error.kind()),
-                Err(StorageErrorKind::CorruptData)
-            );
+            assert_history_readers(&ports, 3);
         }
     }
 }

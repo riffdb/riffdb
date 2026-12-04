@@ -1864,7 +1864,6 @@ fn validate_and_authorize_stage(
     if staged_database_id != stage.manifest_identity().database_id() {
         return Err(DriverFault::ValidationIdentity);
     }
-    stage.record_prebuilt_locator_snapshot(&snapshot);
     let admission = authorize_staged_restore(
         snapshot,
         staged_database_id,

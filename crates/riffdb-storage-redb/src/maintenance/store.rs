@@ -1202,12 +1202,6 @@ impl RedbMaintenanceStorage {
         remove_regular_file_if_present(
             &crate::format_preflight::durable_format_fence_marker_path(&stage),
         )?;
-        let stage_locator = crate::locator_snapshot::locator_snapshot_path(&stage);
-        if stage_locator.try_exists().map_err(io_unavailable)? {
-            let target_locator =
-                crate::locator_snapshot::locator_snapshot_path(&self.database_file);
-            fs::rename(&stage_locator, &target_locator).map_err(io_unavailable)?;
-        }
         self.hit(RedbMaintenanceFailpoint::AfterTargetPublication, true)?;
         self.database_parent_guard.sync()?;
         self.hit(RedbMaintenanceFailpoint::AfterTargetParentSync, true)?;
@@ -1290,9 +1284,7 @@ impl RedbMaintenanceStorage {
         let target_checkpoint_journal =
             crate::journal::checkpoint_journal_path(&self.database_file);
         let target_spare_journal = crate::journal::spare_journal_path(&self.database_file);
-        let target_locator = crate::locator_snapshot::locator_snapshot_path(&self.database_file);
         remove_regular_file_if_present(&target_format_marker)?;
-        remove_regular_file_if_present(&target_locator)?;
         remove_regular_file_if_present(&target_checkpoint_journal)?;
         remove_regular_file_if_present(&target_spare_journal)?;
         // F-65: discard the replaced derived sidecar BEFORE syncing and

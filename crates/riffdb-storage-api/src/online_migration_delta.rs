@@ -726,7 +726,7 @@ pub trait OnlineMigrationDeltaStagePort: MigrationStagePort {
             &StoredEntityRecordV1,
         ) -> Result<OnlineMigrationDeltaPriorCleanupV1, MigrationStageError>;
 
-    /// Refreshes `<stage>.locator.riffsnapshot` and records the required successor
+    /// Checkpoints the stage and records the required successor
     /// projections on `StoredContractMigrationJournalV2` once catch-up converges (`lag <= 32`).
     fn refresh_online_ready_for_cutover(
         &mut self,

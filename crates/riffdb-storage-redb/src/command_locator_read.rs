@@ -162,6 +162,18 @@ pub(crate) fn command_member<V: LocatorView>(
     Ok(Some((segment, locator)))
 }
 
+/// The segment a range-read locator row names in `view`. A row naming a
+/// segment the view lacks is corruption, never absence.
+pub(crate) fn named_segment<V: LocatorView>(
+    view: &V,
+    scope: Option<u64>,
+    kind: CommandDerivedIndexKindV1,
+    exact_key: &[u8],
+    locator: CommandDerivedLocator,
+) -> Result<Arc<StoredCommandSegmentV1>, StorageError> {
+    resolve_named(view, scope, kind, exact_key, locator)?.ok_or_else(corrupt)
+}
+
 /// The segment `locator` names in `view`, when it holds the command that
 /// produces `exact_key` at that member. `None` when the view has no row at the
 /// segment's first sequence; a present but different segment is corruption.
@@ -524,16 +536,12 @@ impl LocatorCache {
     }
 
     /// Entry bytes currently held, never above the compiled bound.
+    #[cfg(test)]
     pub(crate) fn charged_bytes(&self) -> usize {
         self.shards
             .iter()
             .filter_map(|shard| shard.lock().ok().map(|shard| shard.bytes))
             .sum()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn plant(&self, scope: u64, key: Vec<u8>, locator: CommandDerivedLocator) {
-        self.insert(scope, key, locator);
     }
 }
 
@@ -626,13 +634,6 @@ fn payload_cache() -> &'static PayloadCache {
     CACHE.get_or_init(|| PayloadCache {
         state: Mutex::new(PayloadEntries::default()),
     })
-}
-
-#[cfg(test)]
-pub(crate) fn clear_payload_cache() {
-    if let Ok(mut state) = payload_cache().state.lock() {
-        *state = PayloadEntries::default();
-    }
 }
 
 fn allocation_charge<T>(count: usize) -> Option<usize> {

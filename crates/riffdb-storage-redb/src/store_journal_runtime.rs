@@ -803,23 +803,13 @@ impl SharedRedb {
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
         let overlay_charge = covered_view.overlay().charged_bytes();
-        // Checkpointing preserves the exact captured command set. Reserve the
-        // rebased source owner before changing journal names or committing it.
-        let locator_capability =
-            crate::locator_capability::LocatorCapability::try_complete_from_source(
-                covered_view
-                    .locator_capability()
-                    .require_complete()?
-                    .clone(),
-                covered_view.locator_capability(),
-                crate::locator_memory::LocatorAllocationClass::Maintenance,
-            )?;
+        // Reserve the rebased view's descriptor before changing journal names
+        // or committing the checkpoint.
         let locator_descriptor = crate::composite_view::RedbCompositeReadView::admit_descriptor(
             crate::locator_memory::LocatorAllocationClass::Maintenance,
         )?;
         let prepared = PreparedCheckpoint {
             covered_view,
-            locator_capability,
             locator_descriptor,
             overlay_charge,
             checkpoint_triggers,
@@ -1055,7 +1045,6 @@ impl SharedRedb {
     ) -> Result<CheckpointStart, StorageError> {
         let PreparedCheckpoint {
             covered_view,
-            locator_capability,
             locator_descriptor,
             overlay_charge,
             checkpoint_triggers,
@@ -1096,7 +1085,7 @@ impl SharedRedb {
                     );
                 }
                 let result = worker_shared
-                    .materialize_checkpoint_batch_with_locator(&batch, locator_capability)
+                    .materialize_checkpoint_batch(&batch)
                     .and_then(|()| match &cut {
                         Some(cut) => worker_shared.anchor_in_place_checkpoint(cut),
                         None => Ok(()),
@@ -1157,7 +1146,6 @@ impl SharedRedb {
 /// What a checkpoint start prepared before choosing in place or rotation.
 struct PreparedCheckpoint {
     covered_view: OwnedCapacitySharedV1<RedbCompositeReadView>,
-    locator_capability: crate::locator_capability::LocatorCapability,
     locator_descriptor: crate::locator_memory::LocatorCharge,
     overlay_charge: usize,
     checkpoint_triggers: [bool; 4],

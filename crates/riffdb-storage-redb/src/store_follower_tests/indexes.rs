@@ -18,11 +18,9 @@ fn event() -> StoredDurableEventV1 {
 
 fn indexed_applier(path: &Path) -> RedbFollowerApplier {
     let follower = RedbFollowerStore::open(path).unwrap();
-    let read = follower.0.shared.database.begin_read().unwrap();
-    let indexes = TransientIndexes::rebuild(&read).unwrap();
-    *follower.0.shared.transient_indexes.write().unwrap() = TransientIndexState::Ready(indexes);
-    drop(read);
-    isolated_applier(follower)
+    let applier = isolated_applier(follower);
+    applier.shared.build_test_outbox_indexes().unwrap();
+    applier
 }
 
 fn assert_membership(applier: &RedbFollowerApplier, pending: bool, undelivered: bool, route: bool) {
@@ -45,10 +43,17 @@ fn assert_membership(applier: &RedbFollowerApplier, pending: bool, undelivered: 
         indexes.undelivered_outbox_page(None, 8),
         Some((expected(undelivered), false))
     );
-    let (_, rows, more) = indexes
-        .partition_event_route_page(PartitionKeyHash::from_bytes([9; 32]), None, None, 8)
-        .unwrap()
-        .unwrap();
+    drop(state);
+    let access = applier.shared.begin_composite_operational_read().unwrap();
+    let (_, rows, more) = crate::transient::partition_event_route_page(
+        &access,
+        None,
+        PartitionKeyHash::from_bytes([9; 32]),
+        None,
+        None,
+        8,
+    )
+    .unwrap();
     assert_eq!(rows.len(), usize::from(route));
     assert!(!more);
 }
@@ -109,7 +114,6 @@ fn follower_updates_outbox_and_route_indexes_without_rebuilding_history() {
     let bytes = frame(applier.durable_history().unwrap(), vec![deletes]);
     applier.apply_frame(&bytes).unwrap();
     assert_membership(&applier, false, false, false);
-    assert_eq!(applier.shared.transient_index_rebuilds(), 0);
 }
 
 #[test]
@@ -138,11 +142,7 @@ fn follower_index_publication_releases_its_lock_across_durability() {
             applier
         });
         schedule.wait_until_commit_is_visible();
-        let unlocked = shared
-            .transient_indexes
-            .try_read()
-            .map(|state| matches!(*state, TransientIndexState::Invalid))
-            .unwrap_or(false);
+        let unlocked = shared.transient_indexes.try_read().is_ok();
         let remains_old = old
             .open_table(OUTBOX)
             .unwrap()
@@ -211,10 +211,8 @@ fn follower_bad_index_transition_rolls_back_authority_and_fences_the_handle() {
             .is_empty()
             .unwrap()
     );
-    assert!(matches!(
-        *applier.shared.transient_indexes.read().unwrap(),
-        TransientIndexState::Invalid
-    ));
+    // The rolled-back frame published nothing: membership is unchanged.
+    assert_membership(&applier, false, false, false);
     assert!(applier.resume_stream().is_err());
     assert!(applier.acknowledge_durable_position().is_err());
     drop(applier);

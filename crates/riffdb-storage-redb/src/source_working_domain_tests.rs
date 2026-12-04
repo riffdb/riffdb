@@ -142,7 +142,8 @@ fn provider_overlap_follows_source_accountant_after_engine_and_work_wrapper_rele
     let engine = EngineOwner::try_new((), 0, LocatorAllocationClass::Ordinary).unwrap();
     let provider = ProviderBudget::new();
     {
-        let _gate = crate::locator_capability::native_provider_admission_gate().unwrap();
+        let _gate =
+            crate::owned_snapshot::provider_ownership::native_provider_admission_gate().unwrap();
         let needed = engine.provider_ownership_needed(&provider).unwrap();
         let mut plan = provider.reserve(needed + 1).unwrap();
         engine
@@ -292,7 +293,6 @@ fn ordinary_pairing_inherits_only_its_primary_ledger_and_failed_binding_retires_
             observed: observed.clone(),
         },
         control: None,
-        locator_build_domain: None,
         source_working_domain: Some(domain),
     };
     let pressure = pool.exhaust_ordinary_for_tests();

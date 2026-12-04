@@ -25,9 +25,7 @@ impl RedbOperationalPorts {
             TransientIndexState::Ready(indexes) => indexes
                 .undelivered_outbox_count()
                 .ok_or_else(|| storage_error(StorageErrorKind::Unavailable)),
-            TransientIndexState::Dormant | TransientIndexState::Invalid => {
-                Err(storage_error(StorageErrorKind::Unavailable))
-            }
+            _ => Err(storage_error(StorageErrorKind::Unavailable)),
         }
     }
 
@@ -132,24 +130,7 @@ impl RedbOperationalPorts {
             )
             .unwrap();
         write.finish().unwrap().commit_for_test().unwrap();
-        self.bind_fixture_generation(segment);
-    }
-
-    /// Until WP-1015 removes locator generations, an epoch still needs a
-    /// complete capability; binding it also publishes the current root.
-    /// Locator reads never consult it (ADR-0420 decision 4).
-    fn bind_fixture_generation(&self, segment: &Arc<StoredCommandSegmentV1>) {
-        let mut indexes = TransientIndexes::default();
-        indexes.apply(
-            crate::transient::TransientIndexDelta::CommandSegmentPublished(
-                Arc::clone(segment),
-                None,
-            ),
-        );
-        let generation = indexes.locator_generation().unwrap();
-        self.shared
-            .bind_test_locator_generation(generation)
-            .unwrap();
+        self.shared.republish_test_root().unwrap();
     }
 
     pub(crate) fn assert_private_epoch_resolves_every_command_audit(
@@ -252,6 +233,32 @@ impl RedbOperationalPorts {
         );
     }
 
+    /// A seeded payload whose bytes differ from the view's durable row is
+    /// never served: the lookup decodes the durable row itself.
+    pub(crate) fn assert_foreign_seed_is_never_served(
+        &self,
+        durable: Arc<StoredCommandSegmentV1>,
+        encoded: &[u8],
+        foreign: Arc<StoredCommandSegmentV1>,
+        foreign_bytes: Arc<[u8]>,
+    ) {
+        self.install_payload_fixture(&durable, encoded);
+        let first = durable.first_commit_sequence();
+        assert_eq!(foreign.first_commit_sequence(), first);
+        command_locator_read::seed_payload(self.shared.locator_cache_scope, foreign, foreign_bytes)
+            .unwrap();
+        assert_eq!(
+            self.indexed_command_at(first).unwrap(),
+            Some(durable.commands()[0].clone())
+        );
+        let entry = &durable.manifest().entries()[0];
+        let (found, _) = self
+            .command_derived_member(entry.kind(), entry.exact_key())
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.segment_digest(), durable.segment_digest());
+    }
+
     /// A pinned view keeps its original segment while a later root holds a
     /// corrupt successor, which no cache hit may hide from a new pin.
     pub(crate) fn assert_cached_payload_never_hides_successor_corruption(
@@ -274,7 +281,7 @@ impl RedbOperationalPorts {
             .insert(key.as_slice(), b"corrupt successor".as_slice())
             .unwrap();
         self.shared.commit_durable(write).unwrap();
-        self.bind_fixture_generation(&segment);
+        self.shared.republish_test_root().unwrap();
         assert_eq!(
             command_locator_read::command_at(&pinned, self.locator_scope(), first).unwrap(),
             Some(segment.commands()[0].clone()),

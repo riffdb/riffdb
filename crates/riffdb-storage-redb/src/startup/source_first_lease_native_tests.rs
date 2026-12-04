@@ -85,7 +85,6 @@ fn original_first_entry_uses_native_admission_without_shared_table_cache_growth_
         "Source cursor must not populate persistent checkpoint journal-table caches"
     );
     // Normal command readiness runs only AFTER the real first Source entry.
-    join_actual_cold_locator_prerequisite(&ports);
     let admitted = budget.observation().unwrap();
     let available = riffdb_types::PROJECTION_SOURCE_WORKING_MEMORY_BYTES
         - admitted.fixed_owner_bytes
@@ -217,7 +216,6 @@ fn original_first_entry_preserves_genuine_stale_current_after_runtime_immediate_
     let ports = complete_reopen(&root);
     // An actual normal command prerequisite, followed by real runtime execution
     // and Immediate publication; no cache manipulation or ordinary read afterward.
-    join_actual_cold_locator_prerequisite(&ports);
     let second =
         super::super::native_source_command_fixture::append_runtime_immediate(&ports, 2).unwrap();
     let initial_publications = ports.shared.source_read_publications_for_test().unwrap();

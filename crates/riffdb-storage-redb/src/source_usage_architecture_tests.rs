@@ -653,10 +653,12 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         // Renewed for WP-978 (ADR-0399): the verified-CLEAN predecessor
         // argument is gone with the clean-close fast startup; the DIRTY
         // successor write and its Source absence argument are unchanged.
+        // Renewed for WP-1015 (ADR-0420 decision 5): only the locator build
+        // domain rearm calls left; the DIRTY write is unchanged.
         "store.rs",
         "advance_dirty_lifecycle_before_activation",
         1,
-        &["2a114197b70f9d981059cf788ef13a2ce2199fe6b2ca015fd44c3811b0d9507c"],
+        &["356d11ad3b036bd4d801664c4262998d2175b203de8bafea463bf8aed1e1c9bf"],
     ),
     (
         "store.rs",
@@ -675,12 +677,6 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         &["bb8edab6bc87f6bc1fce781f9829dc0a98e8027b7b8b583306e67e7d162a9574"],
     ),
     (
-        "store/locator_publication_tests.rs",
-        "locator_builder_current_ownership_requires_exact_capability_and_stable_epoch",
-        1,
-        &["6a78cc9e48d35cda7e288353755b162ac82e57f7de67e25dd2e31c68a5ef7d9e"],
-    ),
-    (
         "store/source_reclamation_drain_tests.rs",
         "off_gate_validation_corruption_releases_proof_and_reader_without_a_writer_turn",
         1,
@@ -696,17 +692,21 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         "store/transient_access.rs",
         // Renewed for WP-1015 (ADR-0420): the fixture plants a corrupt
         // successor row under the pinned locator read.
+        // Renewed for WP-1015 (ADR-0420 decision 5): the fixture republishes
+        // its test root instead of binding a locator generation.
         "assert_cached_payload_never_hides_successor_corruption",
         1,
-        &["96e6112adacb168ddb2de7a114ea0e9774a1e404d6cd1c91dcf0c960e4d4447f"],
+        &["d1f67746c7c4641556277ef0dd76d851782154e037a41c88f85426a697fdff63"],
     ),
     (
         // Renewed for WP-978 (ADR-0399): only the removed verified-CLEAN
         // argument left its lifecycle calls.
+        // Renewed for WP-1015 (ADR-0420 decision 5): only the locator build
+        // domain assertions left; the raw write is unchanged.
         "store_changelog_lifecycle_tests.rs",
         "follower_restart_lifecycle_must_preserve_the_exact_upstream_successor",
         1,
-        &["f363333e8c3f073265cf0083da7d050a5898581f8b2c18f57e310332811b59fb"],
+        &["a9b2f3a171b0ad549fd8ef4890cff4d2ffa0931cc5b56ae110bfca15d7edd852"],
     ),
     (
         // Renewed for WP-1009 (ADR-0413 Amendment 2): the clean close stages
@@ -781,8 +781,11 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // COMMAND_LOCATORS rows in the same transaction, checked against the
         // before-image; the engine-derived table is admitted beside the
         // catalog's namespaces. No source-table recipe changed.
+        // Renewed for WP-1015 (ADR-0420 decision 5): the locator capability
+        // and pending-metadata commit paths left; every receipt commits
+        // through the source-usage footprint. No table recipe changed.
         "changelog_v3_write.rs",
-        "e06ac32c0b0f95672743ed252518522a1aef79bb9c2e91957b26f739f49fe6b3",
+        "7f6e35fa4ea4cae80619ab5ab4b47a66521f94bf488fec1b2bf6e01e5957fcc3",
     ),
     (
         // Renewed for WP-998 (ADR-0399): `BYTE_TABLES` is now compiled only
@@ -897,8 +900,10 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // Renewed for WP-1015 (ADR-0420): COMMAND_LOCATORS rows are derived
         // beside their COMMITS row or stub, and each open gains its locator
         // cache scope; no source-table recipe changed.
+        // Renewed for WP-1015 (ADR-0420 decision 5): locator generation,
+        // capability, builder and sidecar code left; no table recipe changed.
         "store.rs",
-        "81323311725efaff4d4c37ef73f4ceefd142b74b3c4253ddc274b8b7c64612e0",
+        "46aae379fa2a468af247cb1fa71b8bfb8d8951e87fe18f75cf5716bb7862ec0d",
     ),
     (
         // Renewed for WP-978 (ADR-0399): `SourceCreation::LegacyFixture`,
@@ -919,8 +924,10 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // stages carried follower hold advances in its own transaction before
         // the lifecycle record; they write only source-only
         // `ReplicationSourceHolds` rows and open no Source table.
+        // Renewed for WP-1015 (ADR-0420 decision 5): locator generation,
+        // capability, builder and sidecar code left; no table recipe changed.
         "store_graceful_close.rs",
-        "41a292b6ba0a9a738e7a05c8727a8dacd1c79e4ae9ff65737993e89abcbcd126",
+        "dd89cb018a8a4516611402695cfe04cb2175d6d59cbeeb4347b8917a6cba9672",
     ),
     (
         "validated_prefix.rs",

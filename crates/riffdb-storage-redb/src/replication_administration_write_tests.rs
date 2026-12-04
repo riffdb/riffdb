@@ -160,23 +160,29 @@ fn execute(ports: &RedbOperationalPorts, request: Request) -> ResultV1 {
 
 // req: TXN-042, STO-032, REC-001
 #[test]
-fn control_publication_preserves_complete_locator_for_both_source_views() {
+fn control_publication_preserves_locator_answers_for_both_source_views() {
     let (_scope, ports, target) = fixture();
+    let scope = Some(ports.shared.locator_cache_scope);
+    let first = riffdb_types::CommitSequence::first();
     let before = ports.begin_composite_read().unwrap();
-    let predecessor = before.locator_capability();
-    let generation = predecessor.require_complete().unwrap();
-    assert!(!generation.has_command_at(riffdb_types::CommitSequence::first()).unwrap());
+    assert_eq!(
+        crate::command_locator_read::command_at(&before, scope, first).unwrap(),
+        None
+    );
     let previous = crate::changelog_v3_cursor::history(&before).unwrap();
     let count = audit_count(&ports);
 
     assert!(matches!(execute(&ports, register(target)), ResultV1::Applied(_)));
 
     let after = ports.begin_composite_read().unwrap();
-    let successor = after.locator_capability();
-    assert!(!predecessor.same_construction(successor));
-    let current = successor.require_complete().unwrap();
-    assert!(generation.owner_handle().same_owner(&current.owner_handle()));
-    assert!(!current.has_command_at(riffdb_types::CommitSequence::first()).unwrap());
+    assert_eq!(
+        crate::command_locator_read::command_at(&after, scope, first).unwrap(),
+        None
+    );
+    assert_eq!(
+        crate::command_locator_read::command_at(&before, scope, first).unwrap(),
+        None
+    );
     assert_eq!(crate::changelog_v3_cursor::history(&before).unwrap(), previous);
     assert_ne!(crate::changelog_v3_cursor::history(&after).unwrap(), previous);
     assert_eq!(audit_count(&ports), count + 1);

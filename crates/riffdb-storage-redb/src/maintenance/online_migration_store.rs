@@ -518,13 +518,6 @@ impl RedbMaintenanceStorage {
             let database = redb::Database::open(&stage).map_err(crate::error::database_error)?;
             crate::history_stub::hydrate_history_stubs(&database)?;
         }
-        if materialized_now {
-            let live_locator = crate::locator_snapshot::locator_snapshot_path(&self.database_file);
-            let stage_locator = crate::locator_snapshot::locator_snapshot_path(&stage);
-            if let Ok(bytes) = fs::read(&live_locator) {
-                let _ = fs::write(&stage_locator, bytes);
-            }
-        }
         let stage_identity = migration_stage_identity(operation_id, expected_manifest)?;
         if receipt
             .stage_identity()
@@ -640,11 +633,9 @@ impl RedbMaintenanceStorage {
         }
         let stage_format_marker = crate::durable_format_marker_path(&stage);
         let stage_journal = crate::journal::journal_path(&stage);
-        let stage_locator = crate::locator_snapshot::locator_snapshot_path(&stage);
         let stage_derived = crate::store::derived_store_path(&stage);
         let has_pending_stage_sidecar = stage_format_marker.try_exists().map_err(io_unavailable)?
             || stage_journal.try_exists().map_err(io_unavailable)?
-            || stage_locator.try_exists().map_err(io_unavailable)?
             || stage_derived.try_exists().map_err(io_unavailable)?;
         if !has_pending_stage_sidecar {
             return Ok(false);
@@ -666,8 +657,6 @@ impl RedbMaintenanceStorage {
         let target_format_marker = crate::durable_format_marker_path(&self.database_file);
         let stage_journal = crate::journal::journal_path(stage);
         let target_journal = crate::journal::journal_path(&self.database_file);
-        let stage_locator = crate::locator_snapshot::locator_snapshot_path(stage);
-        let target_locator = crate::locator_snapshot::locator_snapshot_path(&self.database_file);
         let stage_derived = crate::store::derived_store_path(stage);
         let target_derived = crate::store::derived_store_path(&self.database_file);
 
@@ -691,11 +680,6 @@ impl RedbMaintenanceStorage {
         crate::store::discard_replaced_derived_sidecar(&self.database_file)?;
         if stage_derived.try_exists().map_err(io_unavailable)? {
             fs::rename(&stage_derived, &target_derived).map_err(io_unavailable)?;
-        }
-        if stage_locator.try_exists().map_err(io_unavailable)? {
-            fs::rename(&stage_locator, &target_locator).map_err(io_unavailable)?;
-        } else {
-            remove_regular_file_if_present(&target_locator)?;
         }
         // F-65: sync parent directory before renaming the format marker so a
         // crash cannot publish the new marker ahead of derived-sidecar replacement.
@@ -726,7 +710,6 @@ impl RedbMaintenanceStorage {
         let stage_copying = stage.with_extension("stage.copying");
         remove_regular_file_if_present(&stage_copying)?;
         crate::store::discard_replaced_derived_sidecar(&stage)?;
-        crate::locator_snapshot::discard_locator_snapshot_files(&stage);
         crate::backup::remove_sealed_extents_beside(&stage)?;
         for owned in crate::store::owned_store_files(&stage) {
             remove_regular_file_if_present(&owned)?;

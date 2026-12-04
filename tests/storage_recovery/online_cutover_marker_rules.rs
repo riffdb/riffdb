@@ -53,7 +53,7 @@ fn a_marker_behind_the_store_is_swept_and_its_stage_is_not_renamed_over_the_stor
         )
         .expect("commit C on the stage");
     assert_eq!(reached, composed.position());
-    let _ = follower.persist_locator_snapshot().expect("locator");
+    follower.checkpoint_for_cutover().expect("checkpoint");
     drop(follower.into_ports());
     store.close().expect("close the follower store");
 

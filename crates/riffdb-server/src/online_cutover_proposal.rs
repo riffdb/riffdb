@@ -329,7 +329,7 @@ pub(crate) fn commit_activated_cutover_on_stage(
         )
         .map_err(|_| ())?;
     }
-    stage.persist_locator_snapshot().map_err(|_| ())?;
+    stage.checkpoint_for_cutover().map_err(|_| ())?;
     drop(stage);
     #[cfg(feature = "test-fixtures")]
     crate::online_cutover_probe::observe(

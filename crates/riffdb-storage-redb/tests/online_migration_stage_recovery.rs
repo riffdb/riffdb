@@ -1416,9 +1416,10 @@ fn online_snapshotting_and_backfilling_run_without_drain_or_v3_sequence_consumpt
     assert_eq!(journal.witness().live_entity_count(), 300);
     assert_eq!(journal.witness().secondary_index_count(), 600);
     assert_eq!(journal.witness().retired_entity_count(), 300);
-    assert!(
-        journal.witness().locator_snapshot_sha256().is_some(),
-        "ReadyForCutover pre-builds <stage>.locator.riffsnapshot and records its SHA-256"
+    assert_eq!(
+        journal.witness().locator_snapshot_sha256(),
+        None,
+        "no locator sidecar exists: command locators live in redb (ADR-0420)"
     );
 }
 
