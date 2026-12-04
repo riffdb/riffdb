@@ -369,7 +369,16 @@ async fn a_primary_killed_at_each_switchover_step_never_writes_at_its_epoch_agai
             .unwrap();
         super::deposed::applied_by_both(&voters, written, deadline).await;
         let (_, formed) = primary_among(&voters, &[1], deadline).await;
-        let answer = switchover(&voters, 1, 2, fresh_request_id()).await;
+        // Under load the target may not acknowledge within L; that refusal
+        // writes nothing and reopens writes, so the command is retried.
+        let answer = loop {
+            let answer = switchover(&voters, 1, 2, fresh_request_id()).await;
+            if !matches!(answer, Ok(Err(v1::ClusterRefusal::TargetBehind)))
+                || Instant::now() >= deadline
+            {
+                break answer;
+            }
+        };
         assert!(
             !matches!(
                 answer,
