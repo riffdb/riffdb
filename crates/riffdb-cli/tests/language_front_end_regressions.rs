@@ -139,3 +139,61 @@ fn reference_arity_mismatch_is_a_diagnostic_not_a_panic() {
         vec![(CompilerDiagnosticCode::InvalidRelationship, name, name + 6)]
     );
 }
+
+/// The contract parser accepts an invariant of 32 conjoined comparisons, but
+/// checked IR construction counts the leaf as one more level and rejects the
+/// expression. The compiler discarded that bound error and reported
+/// `RDB-C023` as an internal invariant ("contact operator", with help about
+/// bounded collection deletes) instead of the source-level expression bound
+/// the author can act on.
+#[test]
+#[ignore = "RED: expression at the parser nesting limit is refused as internal RDB-C023, not a bound diagnostic; fix needs surface change"]
+fn expression_at_the_parser_nesting_limit_is_not_an_internal_invariant() {
+    let mut predicate = String::from("amount >= 0");
+    for _ in 0..31 {
+        predicate.push_str(" && amount >= 0");
+    }
+    let source = format!(
+        "contract P version 1 {{\n  entity E {{\n    key (organization_id: uuid, id: uuid)\n    field amount: i64\n    invariant positive: {predicate}\n  }}\n  aggregate Es {{ root E partition_by organization_id conflict_key (organization_id, id) }}\n}}\n"
+    );
+    let error = match compile_contract_source(&source) {
+        // Accepting the expression is a valid repair.
+        Ok(_) => return,
+        // So is refusing it at the parser's own nesting bound.
+        Err(riffdb_contract_compiler::CompilationError::Syntax(diagnostics)) => {
+            let codes: Vec<_> = diagnostics
+                .as_slice()
+                .iter()
+                .map(|diagnostic| diagnostic.code().as_str())
+                .collect();
+            assert_eq!(codes, vec!["RDB-S006"]);
+            return;
+        }
+        Err(error) => error,
+    };
+    let diagnostics = error.semantic().expect("semantic diagnostics");
+    let predicate_start = source.find(predicate.as_str()).expect("predicate") as u32;
+    let observed: Vec<_> = diagnostics
+        .as_slice()
+        .iter()
+        .map(|diagnostic| {
+            (
+                diagnostic.code(),
+                diagnostic.primary_span().start(),
+                diagnostic.primary_span().end(),
+                diagnostic
+                    .bound()
+                    .map(|bound| (bound.actual(), bound.maximum())),
+            )
+        })
+        .collect();
+    assert_eq!(
+        observed,
+        vec![(
+            CompilerDiagnosticCode::BoundExceeded,
+            predicate_start,
+            predicate_start + predicate.len() as u32,
+            Some((33, 32)),
+        )]
+    );
+}
