@@ -581,6 +581,19 @@ fn sealed_extents_whole(database: &Database) -> TestResult<()> {
     Ok(())
 }
 
+/// The identity of the active journal extent file, or `None` while a
+/// rotation has renamed it away and not yet renamed its successor in: a
+/// fullness rotation renames a fresh extent into the active path, and an
+/// in-place checkpoint keeps the file.
+fn active_extent_identity(database: &Database) -> TestResult<Option<(u64, u64)>> {
+    use std::os::unix::fs::MetadataExt as _;
+    match std::fs::metadata(database.active_extent()) {
+        Ok(metadata) => Ok(Some((metadata.dev(), metadata.ino()))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Sequences the retention lane of the retirement test keeps below the
 /// head: more than one round, so every command of the last round stays
 /// resolvable, and far fewer than a compact extent holds.
@@ -664,36 +677,39 @@ async fn a_full_extent_retires_and_a_mid_extent_backup_restores() -> TestResult<
     // extent seals while it is written, so the round is checkpointed in
     // place and the backup copies a live extent anchored mid-file. The
     // rounds above leave the active extent anywhere up to full, so first
-    // write until the next fullness rotation starts a fresh one.
-    let sealed = database.sealed_extent_names()?;
+    // write until the next fullness rotation starts a fresh one. A rotation
+    // renames a fresh extent into the active path at once, while its
+    // predecessor's sealed file appears only after the checkpoint installs,
+    // which can lag rounds behind under load; so the rotation is observed
+    // by the active extent file's identity, never by the sealed names.
+    let filling = active_extent_identity(&database)?;
     let mut rounds = 0;
-    while database
-        .sealed_extent_names()?
-        .difference(&sealed)
-        .next()
-        .is_none()
-    {
+    loop {
         if rounds >= MAX_ROUNDS {
             return Err(failure("no fullness rotation after the retirement"));
         }
         database.write(address, ORDERED_PER_ROUND, false).await?;
         rounds += 1;
+        if active_extent_identity(&database)? != filling {
+            break;
+        }
     }
     database.wait_for_outbox_idle(address).await?;
-    let sealed_before = database.sealed_extent_names()?;
+    let mid_extent = active_extent_identity(&database)?
+        .ok_or_else(|| failure("the active extent is mid-rotation after the deliveries"))?;
     let mut tail = database.write(address, ORDERED_PER_ROUND, false).await?;
     tail.extend(database.allocate(address, ALLOCATIONS_PER_ROUND).await?);
     database.wait_for_outbox_idle(address).await?;
     let backup = database.backup(address, "mid-extent").await?;
-    if database
-        .sealed_extent_names()?
-        .difference(&sealed_before)
-        .next()
-        .is_some()
-    {
-        return Err(failure(
-            "the extent filled during the mid-extent round; the backup is not mid-extent",
-        ));
+    if active_extent_identity(&database)? != Some(mid_extent) {
+        let used = std::fs::read(database.active_extent())
+            .ok()
+            .and_then(|bytes| frames_of(&bytes).ok())
+            .map(|(used, _, _)| used);
+        return Err(failure(format!(
+            "the extent filled during the mid-extent round; the backup is not mid-extent \
+             (the fresh extent now holds {used:?} bytes)"
+        )));
     }
     // The retired extent is gone from the live store, and the backup holds
     // no copy of it.
