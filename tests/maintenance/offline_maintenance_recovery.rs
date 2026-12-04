@@ -905,6 +905,85 @@ async fn ready_restore_of_a_missing_backup_name_keeps_backups_and_restart_workin
     Ok(())
 }
 
+// A name that already holds a published backup can never be created again.
+// Refusing that start as the retryable `StorageUnavailable` sends an operator
+// or a retrying client into a loop that can never succeed.
+// req: REC-001
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "RED: CreateOfflineBackup of an already published name is refused as retryable StorageUnavailable; fix needs guarantee change (typed non-retryable name refusal from maintenance storage)"]
+async fn create_backup_of_a_published_name_is_not_a_retryable_storage_failure()
+-> TestResult<()> {
+    let temporary = TemporaryDirectory::new()?;
+    let ReadyFixture {
+        mut process,
+        mut client,
+        authenticated,
+    } = ready_fixture(&temporary).await?;
+
+    let backup_name = BackupNameV1::new("published-once")?;
+    let first = CreateOfflineBackup::new(
+        generate_offline_maintenance_operation_id()?,
+        backup_name.clone(),
+    );
+    let _ = bounded_rpc(
+        "first CreateOfflineBackup",
+        client.create_offline_backup_with_retry(&first, one_attempt(), &authenticated),
+    )
+    .await?;
+    poll_terminal_operation(&mut client, first.operation_id(), &authenticated).await?;
+
+    // A new operation ID on the same published name.
+    let answer = timeout(
+        RPC_TIMEOUT,
+        client.create_offline_backup(
+            create_backup_request(
+                fresh_request_id_bytes()?,
+                generate_offline_maintenance_operation_id()?,
+                &backup_name,
+            ),
+            &authenticated,
+        ),
+    )
+    .await
+    .map_err(|_| test_failure("duplicate-name CreateOfflineBackup timed out"))?;
+    let refused_as_unavailable = match answer {
+        Ok(response) => {
+            if response.disposition == v1::OfflineMaintenanceStartDisposition::Accepted as i32 {
+                return Err(test_failure(
+                    "a published backup name was accepted for a second create",
+                ));
+            }
+            false
+        }
+        Err(ClientError::Public(error)) => {
+            error.kind() == riffdb_errors::PublicErrorKind::StorageUnavailable
+        }
+        Err(_) => false,
+    };
+    // A distinct name started right after is accepted, so the refusal above
+    // was not the bounded wait for the first task's release: it was the name.
+    let distinct = CreateOfflineBackup::new(
+        generate_offline_maintenance_operation_id()?,
+        BackupNameV1::new("distinct-name")?,
+    );
+    let distinct_started = bounded_rpc(
+        "CreateOfflineBackup of a distinct name",
+        client.create_offline_backup_with_retry(&distinct, one_attempt(), &authenticated),
+    )
+    .await?;
+    if refused_as_unavailable
+        && distinct_started.disposition == v1::OfflineMaintenanceStartDisposition::Accepted as i32
+    {
+        return Err(test_failure(
+            "a published backup name was refused as retryable StorageUnavailable",
+        ));
+    }
+    poll_terminal_operation(&mut client, distinct.operation_id(), &authenticated).await?;
+    drop(client);
+    process.shutdown_cleanly()?;
+    Ok(())
+}
+
 struct ReadyFixture {
     process: ServerProcess,
     client: RiffDbClient,
