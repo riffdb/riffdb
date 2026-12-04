@@ -1115,15 +1115,17 @@ fn validates_currency_as_exact_uppercase_ascii() {
 
 #[test]
 fn enforces_expression_and_collection_bounds() {
+    // Depth counts like checked expression IR: the leaf is one level and each
+    // operator adds one, so 31 negations of a literal are exactly 32 levels.
     let at_depth = format!(
         "contract C version 1 {{ command C {{ return Done {{ value: {}true }} }} }}",
-        "!".repeat(32)
+        "!".repeat(31)
     );
     assert!(parse_contract(&at_depth).is_ok());
 
     let above_depth = format!(
         "contract C version 1 {{ command C {{ return Done {{ value: {}true }} }} }}",
-        "!".repeat(33)
+        "!".repeat(32)
     );
     let diagnostics = parse_contract(&above_depth).expect_err("deep expression must fail");
     assert_eq!(

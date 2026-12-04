@@ -71,7 +71,7 @@ impl HirExpressionArena {
                 .map(|node| (node.kind.clone(), node.value_type.clone()))
                 .collect(),
         )
-        .map_err(|_| CompilerDiagnostic::new(CompilerDiagnosticCode::InvalidIr, enclosing_span))
+        .map_err(|error| CompilerDiagnostic::from_ir_error(error, enclosing_span))
     }
 
     pub(crate) fn node(&self, id: ExprId) -> Option<&HirExpressionNode> {

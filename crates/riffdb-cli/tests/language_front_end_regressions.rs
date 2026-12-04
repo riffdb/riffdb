@@ -148,8 +148,8 @@ fn reference_arity_mismatch_is_a_diagnostic_not_a_panic() {
 /// `RDB-C023` as an internal invariant ("contact operator", with help about
 /// bounded collection deletes) instead of the source-level expression bound
 /// the author can act on.
+// req: CMP-010
 #[test]
-#[ignore = "RED: expression at the parser nesting limit is refused as internal RDB-C023, not a bound diagnostic; fix needs surface change"]
 fn expression_at_the_parser_nesting_limit_is_not_an_internal_invariant() {
     let mut predicate = String::from("amount >= 0");
     for _ in 0..31 {
@@ -198,6 +198,24 @@ fn expression_at_the_parser_nesting_limit_is_not_an_internal_invariant() {
             Some((33, 32)),
         )]
     );
+}
+
+/// The parser's expression bound is the real one: an invariant of 31 conjoined
+/// comparisons, exactly 32 levels, compiles, with or without parentheses, which
+/// add no level.
+// req: CMP-010
+#[test]
+fn expression_inside_the_parser_nesting_limit_compiles() {
+    let mut predicate = String::from("amount >= 0");
+    for _ in 0..30 {
+        predicate.push_str(" && amount >= 0");
+    }
+    for predicate in [predicate.clone(), format!("(({predicate}))")] {
+        let source = format!(
+            "contract P version 1 {{\n  entity E {{\n    key (organization_id: uuid, id: uuid)\n    field amount: i64\n    invariant positive: {predicate}\n  }}\n  aggregate Es {{ root E partition_by organization_id conflict_key (organization_id, id) }}\n}}\n"
+        );
+        compile_contract_source(&source).unwrap_or_else(|error| panic!("{predicate}: {error:?}"));
+    }
 }
 
 const DIRECTORY_CONTRACT: &str = r#"

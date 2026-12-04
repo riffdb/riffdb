@@ -392,6 +392,12 @@ pub(crate) fn selected_binding(
 }
 
 /// A temporary parser value that enforces expression bounds before boxing.
+///
+/// `depth` counts levels exactly as checked expression IR does: a leaf is one
+/// level, each unary or binary operator adds one, and parentheses add none
+/// (lowering drops them; the lexer bounds their nesting separately). The
+/// parser therefore accepts exactly the expression depths IR construction
+/// accepts, and a too-deep expression is refused here with `RDB-S006`.
 pub(crate) struct ParsedExpression {
     syntax: Spanned<Expression>,
     depth: usize,
@@ -408,7 +414,7 @@ pub(crate) fn literal_expression(literal: Spanned<Literal>) -> ParsedExpression 
     let span = literal.span;
     ParsedExpression {
         syntax: Spanned::new(Expression::Literal(literal), span),
-        depth: 0,
+        depth: 1,
         nodes: 2,
     }
 }
@@ -418,7 +424,7 @@ pub(crate) fn path_expression(path: Spanned<Path>) -> ParsedExpression {
     let nodes = path.value.segments.len().saturating_add(2);
     ParsedExpression {
         syntax: Spanned::new(Expression::Path(path), span),
-        depth: 0,
+        depth: 1,
         nodes,
     }
 }
@@ -432,7 +438,7 @@ pub(crate) fn parenthesized_expression(
             Expression::Parenthesized(Box::new(expression.syntax)),
             outer_span,
         ),
-        expression.depth.saturating_add(1),
+        expression.depth,
         expression.nodes.saturating_add(1),
     )
 }

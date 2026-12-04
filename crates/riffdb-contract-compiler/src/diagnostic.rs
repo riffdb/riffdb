@@ -34,6 +34,8 @@ pub enum CompilerBoundResource {
     ValueBytes,
     /// A declaration or other structurally bounded compiler collection.
     DeclarationCount,
+    /// Operator levels in one checked expression tree, counting a leaf as one.
+    ExpressionNesting,
     /// Redacted fallback for a ceiling not yet assigned a narrower public name.
     CompiledArtifact,
 }
@@ -56,6 +58,7 @@ impl CompilerBoundResource {
             Self::KeyBytes => "key_bytes",
             Self::ValueBytes => "value_bytes",
             Self::DeclarationCount => "declaration_count",
+            Self::ExpressionNesting => "expression_nesting",
             Self::CompiledArtifact => "compiled_artifact",
         }
     }
@@ -72,6 +75,7 @@ impl CompilerBoundResource {
             "command worst-case validation targets" => Self::CommandValidationPositions,
             "command worst-case correlated index work units" => Self::CommandCorrelatedIndexWork,
             "command worst-case affected epoch state bytes" => Self::CommandAffectedEpochStateBytes,
+            "expression nesting" => Self::ExpressionNesting,
             value if value.contains("collection command") && value.contains("graph") => {
                 Self::CommandGraphBytes
             }
@@ -1171,6 +1175,34 @@ mod tests {
         assert_eq!(
             diagnostic.to_string(),
             "RDB-C020: command_affected_prefix_epochs is 23320; maximum is 4096"
+        );
+    }
+
+    // An expression IR construction rejects for depth is the source-level
+    // expression bound the author can act on, never an internal invariant.
+    // req: CMP-010
+    #[test]
+    fn expression_nesting_ir_rejection_is_a_bound_diagnostic() {
+        let primary = Span::new(124, 600).expect("valid expression span");
+        let diagnostic = CompilerDiagnostic::from_ir_error(
+            riffdb_contract_ir::IrValidationError::LimitExceeded {
+                kind: "expression nesting",
+                actual: 33,
+                maximum: riffdb_contract_ir::MAX_EXPRESSION_NESTING,
+            },
+            primary,
+        );
+        assert_eq!(diagnostic.code(), CompilerDiagnosticCode::BoundExceeded);
+        assert_eq!(diagnostic.primary_span(), primary);
+        let observation = diagnostic.bound().expect("known bound observation");
+        assert_eq!(
+            observation.resource(),
+            CompilerBoundResource::ExpressionNesting
+        );
+        assert_eq!((observation.actual(), observation.maximum()), (33, 32));
+        assert_eq!(
+            diagnostic.to_string(),
+            "RDB-C020: expression_nesting is 33; maximum is 32"
         );
     }
 
