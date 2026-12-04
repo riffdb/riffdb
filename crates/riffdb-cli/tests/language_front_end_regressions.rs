@@ -281,9 +281,10 @@ fn string_literal_control_escapes_survive_canonical_formatting() {
 /// type is refused with `RDB-QP001`, but the diagnostic used a hard-coded
 /// `0..0` span, so the CLI located it at line 1, column 1 and an editor drew it
 /// on the first character of the file. It must point at the offending literal.
+// req: RQL-005, CMP-011
 #[test]
-#[ignore = "RED: literal type-mismatch planner diagnostic has a hard-coded 0..0 span; fix needs surface change"]
 fn literal_type_mismatch_points_at_the_literal() {
+    let mut snapshot = String::new();
     for (comparison, literal, field) in [
         ("state == 7", "7", "state"),
         ("state == true", "true", "state"),
@@ -331,7 +332,21 @@ fn literal_type_mismatch_points_at_the_literal() {
             )],
             "`{comparison}`"
         );
+        for diagnostic in diagnostics.as_slice() {
+            snapshot.push_str(&format!(
+                "{}|{}..{}|{}|{}\n",
+                diagnostic.code().as_str(),
+                diagnostic.primary().start,
+                diagnostic.primary().end,
+                diagnostic.symbol_path().join("."),
+                diagnostic.summary(),
+            ));
+        }
     }
+    assert_eq!(
+        snapshot,
+        include_str!("../../../fixtures/riffql/literal-type-mismatch.snapshot")
+    );
 }
 
 const DEEP_CHAIN_CHILD: &str = "RIFFDB_LANGUAGE_REGRESSION_DEEP_CHAIN_CHILD";

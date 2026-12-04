@@ -2519,6 +2519,7 @@ impl<'a> Planner<'a> {
                         field: comparison.field,
                         operator: comparison.operator,
                         value: comparison.value,
+                        value_span: comparison.value_span,
                     })
                     .collect::<Vec<_>>();
                 self.type_check_candidate(
@@ -3711,7 +3712,7 @@ impl<'a> Planner<'a> {
             {
                 return Err(one(
                     PlannerDiagnosticCode::TypeMismatch,
-                    Span { start: 0, end: 0 },
+                    comparison.value_span.unwrap_or(binding.predicate.span),
                     vec![entity.name().to_owned(), comparison.field.to_owned()],
                     "literal type does not match the contract field",
                     None,
@@ -5101,6 +5102,8 @@ struct Comparison<'a> {
     field: &'a str,
     operator: SourcePredicateOperator,
     value: Option<&'a Expression>,
+    /// Source span of `value`, so a diagnostic about it points at it.
+    value_span: Option<Span>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -5369,6 +5372,7 @@ fn collect_comparisons<'a>(expression: &'a Expression, output: &mut Vec<Comparis
                     field,
                     operator: SourcePredicateOperator::Binary(operator.value),
                     value: Some(&right.value),
+                    value_span: Some(right.span),
                 });
             }
         }
@@ -5380,6 +5384,7 @@ fn collect_comparisons<'a>(expression: &'a Expression, output: &mut Vec<Comparis
                     field,
                     operator: SourcePredicateOperator::Unary(operator.value),
                     value: None,
+                    value_span: None,
                 });
             }
         }
@@ -5413,6 +5418,7 @@ fn collect_unguarded_comparisons<'a>(expression: &'a Expression, output: &mut Ve
                     field,
                     operator: SourcePredicateOperator::Binary(operator.value),
                     value: Some(&right.value),
+                    value_span: Some(right.span),
                 });
             }
         }
@@ -5424,6 +5430,7 @@ fn collect_unguarded_comparisons<'a>(expression: &'a Expression, output: &mut Ve
                     field,
                     operator: SourcePredicateOperator::Unary(operator.value),
                     value: None,
+                    value_span: None,
                 });
             }
         }
