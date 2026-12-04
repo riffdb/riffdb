@@ -45062,8 +45062,25 @@ work_packages:
       refusals on every surviving path; storage-redb lib passes 1,608 with 2 ignored at
       --test-threads 3 and storage_capacity_refusals passes 7 of 7. ./scripts/acceptance --wp WP-1015
       --range ead40dde4..HEAD at ae9556a61 passed 23 of 23 checks in one run (nextest 6,989 of 6,989,
-      28 skipped), and check-container-startup and check-generated pass directly. The C3D performance gate and the 2,000,000-command run are pending and
-      owned by the coordinator; this closure becomes complete only once they are recorded.
+      28 skipped), and check-container-startup and check-generated pass directly. The C3D
+      performance gate and the 2,000,000-command run are recorded in
+      docs/performance/wp-1015-command-locators.md (main 99946e24d against 5d1d79ff4, five
+      interleaved pairs, every run kept) and the gate does not hold. Standard c32 throughput
+      4664 against main 5239 docs/s, -11.0% outside main's 8.9% spread (FAIL; every pair -7.2 to
+      -11.9%); c32 p50 +0.3% (spread 9.3%) and p99 +3.6% (10.5%) pass; c1 throughput -2.3% (6.1%),
+      p50 +1.9% (5.7%) and p99 -1.6% (12.8%) pass. Writer busy c32 151.9 to 179.4 us/doc (+18.1%),
+      c1 +7.8%; frame bytes unchanged (5952.6 and 6750.3 B/doc); final apply c32 28.4 to 57.4
+      us/doc. Checkpoint materialization (bpftrace, 300,000 documents) 22 checkpoints totalling
+      36.7 s, mean 1.67 s, max 2.01 s against main's 16 totalling 11.5 s, mean 0.72 s, max 0.97 s.
+      Hardened, reported only - c32 -21.2% throughput, p99 +46.6%; c1 -8.2%. The 2,100,000-document
+      sustained run exited 0 with no refusal; RSS 522.0 MiB at 511,806 commands and 517.7 MiB at
+      1,990,050, ratio 0.9918 (5-sample means 1.0042) - pass. Reopen readiness 48 ms for the
+      20,000-command store against 392 ms for the 2,089,026-command store, with no locator
+      construction; the growth is wholly in the startup census's unnamed graph_rest remainder
+      (9.7 to 347 ms) - FAIL as measured, and main was not reopened on an equal store. The
+      throughput loss tracks the doubled final apply and the longer checkpoint materialization,
+      consistent with COMMAND_LOCATORS writes on the single writer but not yet attributed by
+      counters. Status stays awaiting_performance_gate; the gate is unchanged.
     decisions_taken:
     - Prune-frame decode bound counts covered events from the tombstone's events_count, since
       segment-owned events have no EVENTS deletes - proposed as ADR-0420 Amendment 2 and accepted at
