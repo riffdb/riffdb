@@ -1412,3 +1412,43 @@ rename, directory fsync, old-store removal, intent removal) recovers serving
 nothing before re-attachment; a vote moved before the swap discards the
 sibling. The explored model checks one chain per incarnation and that no
 rebuild removes a quorum-acknowledged commit.
+
+## Amendments
+
+### Amendment 13: a switchover lapses the former primary's permissions, and a replay re-permits (proposed)
+
+WP-984's final review found on 2026-12-04 that Amendment 12 item 1 cannot be
+met across a switchover. It keeps outstanding permissions on every
+`Continue` and lapses them only on a `Fork`. A switchover target X continues
+by a `Continue`, but the entries live in P's source-only admission row
+(ADR-0387 Amendment 4 item 2), which X never receives; P's `handed_off`
+state holds none. X could re-derive them only by scanning every
+replicated permission record and receipt since the incarnation began, since
+a `Continue` carries entries forward from earlier epochs: a scan bounded by
+the history's length, not by the members limit. Today X promotes with no
+entries, and a replay of the permission's `request_id` on X finds the
+replicated record and answers success for a permission that does not
+exist.
+
+1. **Lapse.** Decision 10.2's "a later designation" reads "a later `Fork`
+   designation, or a `Continue` of another node". A switchover target's
+   lossless promotion writes `Active` with no entries, as a `Fork` designee's
+   does. The permission and receipt records are unchanged.
+2. **Replay.** A `follower rebootstrap` replayed under a `request_id` whose
+   record names the same node answers that record only while the store's
+   `Active` row holds the entry, or a suffix receipt at or after the record
+   consumed it. Otherwise the permission lapsed unconsumed, and the replay
+   commits a new permission record for that node, under the same
+   `request_id`, at the store's epoch, as decision 10.1 does; the operator's
+   retry re-permits. A record naming another node is refused (ADR-0387
+   Amendment 6 item 3).
+3. **Text.** `docs/operations/CLUSTER-ADMINISTRATION.md` states that a
+   switchover lapses outstanding permissions and that retrying the
+   rebootstrap request re-permits.
+4. **Design tests.** Interface safety: no surface changes; no answer reports
+   a permission that does not exist. Scale: the replay reads one row and at
+   most the receipts after one record, already in the scan decision 10.5's
+   replay makes.
+5. **Proof**, a real-daemon test in `tests/replication_control_plane/`, RED
+   first, tagged `CPC-029`:
+   `a_permission_lapses_at_a_switchover_and_its_replay_re_permits_on_the_target`.
