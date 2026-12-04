@@ -45218,3 +45218,112 @@ work_packages:
     interface_safety: No caller can split an acknowledgement from its audit or skip the audit.
     scale: One frame and one group sync per acknowledgement request.
   human_review_triggers: *id001
+- id: WP-1019
+  name: Standard followers acknowledge a batch once it is synced in their own journal and materialize lazily
+  tier: guarantee
+  depends_on: [WP-1015, WP-984]
+  objective: After exact acceptance of ADR-0422, give a Standard follower its own journal of
+    ReceivedReceipts frames, acknowledge after every check and the journal sync, materialize by
+    in-place checkpoints, split the journal tail from the materialized point (decisions 1 to 5),
+    recover and replay before reporting or promoting (decisions 6 and 7), act on the journal tail
+    at crossings and truncations (decision 8), and pass the C3D replicated-write gate.
+  requirements: [REP-002, REP-004, REP-005, REP-006, REP-008]
+  required_adrs: [ADR-0422, ADR-0413, ADR-0415, ADR-0417, ADR-0420, ADR-0387, ADR-0403, ADR-0408, ADR-0410, ADR-0399, ADR-0239]
+  allowed_paths:
+  - SPEC.md
+  - work_packages.yaml
+  - adr/0422-followers-acknowledge-a-frame-once-it-is-durable-in-their-own-journal.md
+  - crates/**
+  - fixtures/**
+  - release/durable-format-manifest-v1.json
+  - release/version-topology-v1.json
+  - tests/**
+  - docs/**
+  deliverables:
+  - "Decisions 1 to 3: the follower journal, the ReceivedReceipts frame kind with frozen vectors, and every apply check run before the sync against the composite view."
+  - "Decision 4: separate journal-tail and materialized-point accessors, with every caller of durable_history assigned to one."
+  - "Decisions 5, 9 and 10: continuous in-place follower checkpoints, suffix ceilings with receive backpressure, extent retirement, and journal and read lag in replication health and FOLLOWER-ADMINISTRATION.md."
+  - "Decisions 6 to 8: recovery before any report, promotion replay before serving, and reanchoring at crossings, truncations and rebootstraps."
+  - "Decision 11: the format identity advance and the SPEC text."
+  - "Proofs OBL-0422-1 to 6, each RED on main first, and the C3D gate receipt."
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1019
+  - ./scripts/ci-all
+  exit_gate: A follower killed at every journal and checkpoint step loses no quorum-released write,
+    a designee replays its whole journal before it serves, and quorum-released writes at 32 clients
+    on the C3D pair reach at least 1.8 times main, outside the host's spread.
+  standing_design_tests:
+    interface_safety: No surface can acknowledge before the sync, skip a check, read an unmaterialized frame, or report the materialized point as durable.
+    scale: Per follower at most 32,768 suffix transitions, 128 MiB of frames and 128 MiB of overlay; one sync per batch of at most 32 frames.
+  human_review_triggers: *id001
+- id: WP-1020
+  name: Deterministic simulation runs the production control and data plane seam
+  tier: guarantee
+  depends_on: [WP-984]
+  objective: After exact acceptance of ADR-0423, move seam effects behind the decision 3 ports,
+    build the seeded seam simulator over the production driver, state machine, designation,
+    hand-off, crossing, promotion, bootstrap and follower code (decisions 1, 2 and 6), check the
+    decision 4 invariants after every step with negative controls (decision 5), and re-find four
+    WP-984 seam bugs by reverting their fixes.
+  requirements: [CPC-004, SIM-001, SIM-002, SIM-007]
+  required_adrs: [ADR-0423, ADR-0113, ADR-0387, ADR-0403, ADR-0405, ADR-0408, ADR-0410, ADR-0413]
+  allowed_paths:
+  - SPEC.md
+  - work_packages.yaml
+  - adr/0423-deterministic-simulation-of-the-control-plane-and-data-plane-seam.md
+  - crates/riffdb-sim/**
+  - crates/riffdb-replication/**
+  - crates/riffdb-server/**
+  - crates/riffdb-commit/**
+  - crates/riffdb-storage-api/**
+  - crates/riffdb-storage-redb/**
+  - scripts/seam-sim-teeth
+  - fixtures/seam-sim/**
+  - tests/**
+  deliverables:
+  - "Decision 3: SeamClock, SeamRuntime and SeamEntropy ports with unchanged production implementations, per-node control_plane_host state, and the architecture test."
+  - "Decisions 1, 2 and 6: the seeded single-threaded seam simulator with SIM-001 trace digests and every listed fault."
+  - "Decisions 4 and 5: the invariant checker and one negative control per invariant."
+  - "scripts/seam-sim-teeth and its receipt: seed, invariant and digest for each re-found WP-984 bug."
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1020
+  - ./scripts/ci-all
+  exit_gate: With each of 898234447, 304c65d92, 1fe031def and 5b9a37d2b reverted in a scratch
+    build, the per-change budget finds a violation of its expected invariant, and on the merged
+    head it finds none.
+  standing_design_tests:
+    interface_safety: Ports are crate-internal with one production implementation each; riffdb-sim stays dev-only.
+    scale: At most 5 nodes per run, a fixed step budget and bounded simulated disk.
+  human_review_triggers: *id001
+- id: WP-1021
+  name: Seam simulation sweeps run on every seam change and nightly, and every failing seed replays
+  tier: guarantee
+  depends_on: [WP-1020]
+  objective: After exact acceptance of ADR-0423, wire decision 7 and decision 9's SIM-010 text,
+    with scripts/seam-sim-sweep for the per-change and nightly budgets, its tiers.yaml trigger,
+    the nightly workflow, and the replayed seed corpus.
+  requirements: [SIM-001, SIM-004]
+  required_adrs: [ADR-0423, ADR-0113]
+  allowed_paths:
+  - SPEC.md
+  - work_packages.yaml
+  - adr/0423-deterministic-simulation-of-the-control-plane-and-data-plane-seam.md
+  - scripts/seam-sim-sweep
+  - scripts/acceptance
+  - governance/tiers.yaml
+  - .github/workflows/**
+  - fixtures/seam-sim/**
+  - crates/riffdb-sim/**
+  deliverables:
+  - "scripts/seam-sim-sweep with --budget change, --budget nightly and --replay, and its self-test."
+  - "The governance/tiers.yaml path trigger over the seam paths and the nightly workflow."
+  - "The checked seed corpus, replayed on every seam change."
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1021
+  - ./scripts/ci-all
+  exit_gate: A change to a seam path runs the corpus and 2,000 fresh seeds within 10 minutes in
+    acceptance, the nightly job runs 200,000 seeds, and a corpus seed replays to its pinned digest.
+  standing_design_tests:
+    interface_safety: No surface changes; the sweep is CI-only.
+    scale: Fixed seed and time budgets per run; the corpus only grows by failing seeds.
+  human_review_triggers: *id001
