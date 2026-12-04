@@ -49,6 +49,18 @@ response for workers that keep one gRPC stream open. TypeScript and Python
 additionally expose generated async iterators; reconnecting an iterator uses
 the same durable consumer identity.
 
+Acknowledge a whole pull in one request. Every generated client offers a batch
+acknowledgement beside the single one: Rust `ack_<stream>_batch`, TypeScript
+`ack<Stream>Batch`, Python `ack_<stream>_batch`, and Go `AckBatch` on the
+stream iterator. Each takes 1 to 64 deliveries of one consumer in strictly
+ascending event order, as a pull returns them, and returns one answer per
+delivery in the same order. The single acknowledgement sends a batch of one.
+The runtimes expose the same pair: Rust `acknowledge_events` and
+`acknowledge_event`, TypeScript `acknowledgeEvents` and `acknowledgeEvent`.
+An answer of `already_resolved` means the event was already acknowledged or is
+behind the checkpoint, so a batch resubmitted after an unknown outcome resolves
+each lease once. Contextual subscriptions keep their one-item acknowledgement.
+
 ## Contextual agent subscriptions
 
 Generated contextual clients expose one operation-specific `next`, ack, nack,

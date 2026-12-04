@@ -20,15 +20,15 @@ use riffdb_config::{
 use riffdb_driver_host::in_process::{
     ApplicationCardinality, ApplicationClientError, ApplicationCommand, ApplicationCommandResult,
     ApplicationContextualBatch, ApplicationContextualReaction, ApplicationContract,
-    ApplicationEventBatch, ApplicationEventCheckpoint, ApplicationEventConsumer,
-    ApplicationEventConsumerPublicStatus, ApplicationEventConsumerStatus, ApplicationEventId,
-    ApplicationEventLeaseEvidence, ApplicationEventMutationResult, ApplicationEventProgressCursor,
-    ApplicationEventPullDisposition, ApplicationLiveQueryStream, ApplicationLiveQueryUpdate,
-    ApplicationReactiveOperation, ApplicationRecord, ApplicationValue, BearerCredential,
-    CallMetadata, ClientError, DatabaseAlias, EventConsumerOptions, LiveQueryCursor,
-    LiveQueryPatchOperation, NamedQueryResult, StableApplicationClient, TraceParent,
-    VectorStateInspection, VectorStateInspectionKind, VectorStateInspectionResult, app_v1,
-    load_protected_bearer_credential, raise_query_result, raise_value as raise_wire_value,
+    ApplicationEventAcknowledgement, ApplicationEventBatch, ApplicationEventCheckpoint,
+    ApplicationEventConsumer, ApplicationEventConsumerPublicStatus, ApplicationEventConsumerStatus,
+    ApplicationEventId, ApplicationEventLeaseEvidence, ApplicationEventMutationResult,
+    ApplicationEventProgressCursor, ApplicationEventPullDisposition, ApplicationLiveQueryStream,
+    ApplicationLiveQueryUpdate, ApplicationReactiveOperation, ApplicationRecord, ApplicationValue,
+    BearerCredential, CallMetadata, ClientError, DatabaseAlias, EventConsumerOptions,
+    LiveQueryCursor, LiveQueryPatchOperation, NamedQueryResult, StableApplicationClient,
+    TraceParent, VectorStateInspection, VectorStateInspectionKind, VectorStateInspectionResult,
+    app_v1, load_protected_bearer_credential, raise_query_result, raise_value as raise_wire_value,
 };
 use riffdb_driver_host::{
     BindingError, DriverRequest, DriverResponse, DriverSocketState, DriverValue, InvokeOptions,
@@ -981,6 +981,25 @@ impl NativeAsyncClient {
         })
     }
 
+    /// Acknowledges 1 to 64 leases of one consumer in one request and
+    /// answers each, in order (`ADR-0421`).
+    fn acknowledge_events<'py>(
+        &self,
+        py: Python<'py>,
+        request: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let mut client = self.reactive_client()?;
+        let request = parse_reactive_acknowledgement(&request)?;
+        let metadata = self.metadata.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let answers = client
+                .acknowledge_event_leases(&request.consumer, &request.evidence, &metadata)
+                .await
+                .map_err(application_client_error)?;
+            render_event_acknowledgements(answers)
+        })
+    }
+
     fn mutate_event_consumer<'py>(
         &self,
         py: Python<'py>,
@@ -990,12 +1009,8 @@ impl NativeAsyncClient {
         let request = parse_reactive_mutation(&request)?;
         let metadata = self.metadata.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            // A stream acknowledgement is a batch (`acknowledge_events`).
             let result = match request.action.as_str() {
-                "ack" => {
-                    client
-                        .acknowledge_event_lease(&request.consumer, &request.evidence, &metadata)
-                        .await
-                }
                 "nack" => {
                     client
                         .negative_acknowledge_event_lease(
@@ -1246,6 +1261,29 @@ struct ReactiveMutationRequest {
     retry_delay_nanos: Option<u64>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReactiveAcknowledgementRequest {
+    reactive_module_hash: String,
+    operation_name: String,
+    parameters: BTreeMap<String, Value>,
+    consumer_name: String,
+    leases: Vec<ReactiveAcknowledgementLease>,
+    history_incarnation: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReactiveAcknowledgementLease {
+    event_id: String,
+    lease_token: String,
+}
+
+struct ParsedReactiveAcknowledgement {
+    consumer: ApplicationEventConsumer,
+    evidence: Vec<ApplicationEventLeaseEvidence>,
+}
+
 struct ParsedReactiveMutation {
     consumer: ApplicationEventConsumer,
     action: String,
@@ -1428,6 +1466,35 @@ fn parse_reactive_mutation(source: &str) -> PyResult<ParsedReactiveMutation> {
         )
         .map_err(application_client_error)?,
         retry_delay_nanos: request.retry_delay_nanos.unwrap_or(0),
+    })
+}
+
+fn parse_reactive_acknowledgement(source: &str) -> PyResult<ParsedReactiveAcknowledgement> {
+    let request: ReactiveAcknowledgementRequest = parse_json(source)?;
+    // One pull's bound (`ADR-0421`); the client and service check it again.
+    if request.leases.is_empty() || request.leases.len() > 64 {
+        return Err(native_error("invalid_input", None));
+    }
+    let evidence = request
+        .leases
+        .iter()
+        .map(|lease| {
+            ApplicationEventLeaseEvidence::new(
+                parse_event_id(&lease.event_id)?,
+                parse_hex(&lease.lease_token)?,
+                request.history_incarnation,
+            )
+            .map_err(application_client_error)
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    Ok(ParsedReactiveAcknowledgement {
+        consumer: reactive_consumer(
+            request.reactive_module_hash,
+            request.operation_name,
+            request.parameters,
+            request.consumer_name,
+        )?,
+        evidence,
     })
 }
 
@@ -1845,7 +1912,29 @@ fn render_contextual_batch(batch: ApplicationContextualBatch) -> PyResult<String
 }
 
 fn render_event_mutation(result: ApplicationEventMutationResult) -> PyResult<String> {
-    let result = match result {
+    serialize(&json!({"result": event_mutation_name(result)}))
+}
+
+fn render_event_acknowledgements(
+    answers: Vec<ApplicationEventAcknowledgement>,
+) -> PyResult<String> {
+    let acknowledgements = answers
+        .into_iter()
+        .map(|answer| {
+            json!({
+                "event_id": format!(
+                    "{}:{}",
+                    answer.event_id.commit_sequence, answer.event_id.event_ordinal
+                ),
+                "result": event_mutation_name(answer.result),
+            })
+        })
+        .collect::<Vec<_>>();
+    serialize(&json!({"acknowledgements": acknowledgements}))
+}
+
+fn event_mutation_name(result: ApplicationEventMutationResult) -> &'static str {
+    match result {
         ApplicationEventMutationResult::Applied => "applied",
         ApplicationEventMutationResult::StateChanged => "state_changed",
         ApplicationEventMutationResult::NotFound => "not_found",
@@ -1853,8 +1942,7 @@ fn render_event_mutation(result: ApplicationEventMutationResult) -> PyResult<Str
         ApplicationEventMutationResult::StaleLease => "stale_lease",
         ApplicationEventMutationResult::LeaseExpired => "lease_expired",
         ApplicationEventMutationResult::AlreadyResolved => "already_resolved",
-    };
-    serialize(&json!({"result": result}))
+    }
 }
 
 fn event_status_json(status: ApplicationEventConsumerPublicStatus) -> serde_json::Value {

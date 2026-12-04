@@ -924,6 +924,7 @@ if [[ "${RIFFDB_CONFORMANCE_PACKAGE_MODE:-0}" != 1 ]]; then
     cargo +1.99.1 test --quiet -p riffdb-driver-host --all-features
     GOCACHE="$GOCACHE" GOPATH="$GOPATH" GOPROXY=off go -C clients/go/runtime test ./...
     GOCACHE="$GOCACHE" GOPATH="$GOPATH" GOPROXY=off go -C clients/go/operator test ./...
+    GOCACHE="$GOCACHE" GOPATH="$GOPATH" GOPROXY=off go -C examples/ticketdesk test ./goacceptance/
     npm --prefix clients/typescript/runtime test >/dev/null
     "$python_bin" -m unittest discover \
         -s clients/python/runtime/tests -q

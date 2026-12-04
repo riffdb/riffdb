@@ -336,6 +336,7 @@ class {{ outcome.name }}:
 {% endfor %}{% endfor %}{% endif %}{% endfor %}{% if features.reactive %}
 from collections.abc import AsyncIterator
 from typing import Any, cast
+from riffdb_application import EventAcknowledgement, InvalidInput as _InvalidAcknowledgement
 from riffdb_application._binding import decode_record, encode_reactive_record
 
 {% for reactive in languages.python.reactive_modules %}{{ reactive.constant }}_REACTIVE_MODULE_HASH: Final[str] = "{{ reactive.hash }}"
@@ -427,6 +428,12 @@ class {{ operation.name }}Item:
     async def ack_{{ operation.method }}(self, parameters: {{ operation.name }}Params, consumer_name: str, delivery: {{ operation.name }}Delivery) -> str:
         encoded = encode_reactive_record(parameters, {{ operation.name }}_PARAMETER_SCHEMA)
         return await self._transport._acknowledge_event(reactive_module_hash={{ reactive.constant }}_REACTIVE_MODULE_HASH, operation_name={{ operation.wire_name }}, parameters=encoded, consumer_name=consumer_name, event_id=delivery.event_id, lease_token=delivery.lease_token, history_incarnation=delivery.history_incarnation)
+
+    async def ack_{{ operation.method }}_batch(self, parameters: {{ operation.name }}Params, consumer_name: str, deliveries: Sequence[{{ operation.name }}Delivery]) -> tuple[EventAcknowledgement, ...]:
+        """Acknowledges 1 to 64 deliveries in one request, in strictly ascending event order as a pull returns them, answered per delivery in order (ADR-0421)."""
+        if not deliveries or any(delivery.history_incarnation != deliveries[0].history_incarnation for delivery in deliveries): raise _InvalidAcknowledgement("an acknowledgement carries 1 to 64 deliveries of one history incarnation")
+        encoded = encode_reactive_record(parameters, {{ operation.name }}_PARAMETER_SCHEMA)
+        return await self._transport._acknowledge_events(reactive_module_hash={{ reactive.constant }}_REACTIVE_MODULE_HASH, operation_name={{ operation.wire_name }}, parameters=encoded, consumer_name=consumer_name, leases=[{"event_id": delivery.event_id, "lease_token": delivery.lease_token} for delivery in deliveries], history_incarnation=deliveries[0].history_incarnation)
 
     async def nack_{{ operation.method }}(self, parameters: {{ operation.name }}Params, consumer_name: str, delivery: {{ operation.name }}Delivery, retry_delay_nanos: int = 0) -> str:
         encoded = encode_reactive_record(parameters, {{ operation.name }}_PARAMETER_SCHEMA)

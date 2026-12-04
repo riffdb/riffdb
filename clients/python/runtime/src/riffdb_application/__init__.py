@@ -409,6 +409,18 @@ class CommandBatchResult(Generic[T]):
 
 
 @dataclass(frozen=True, slots=True)
+class EventAcknowledgement:
+    """The answer for one lease of a batched acknowledgement (ADR-0421)."""
+
+    event_id: str
+    result: str
+
+
+# The most leases one acknowledgement carries: one pull's bound (ADR-0421).
+MAX_ACKNOWLEDGEMENT_LEASES = 64
+
+
+@dataclass(frozen=True, slots=True)
 class QueryResponseIdentity:
     contract_lineage: str
     contract_version: int
@@ -1428,10 +1440,69 @@ class AsyncApplicationTransport:
         except BaseException as error:
             raise _translate_native(error, mutating=True) from None
 
-    async def _acknowledge_event(self, **request: object) -> str:
-        request["action"] = "ack"
-        request["retry_delay_nanos"] = None
-        return await self._mutate_event_consumer(request)
+    async def _acknowledge_event(
+        self,
+        *,
+        event_id: str,
+        lease_token: str,
+        history_incarnation: int,
+        **identity: object,
+    ) -> str:
+        """Acknowledges one lease: a batch of one (ADR-0421)."""
+        answers = await self._acknowledge_events(
+            leases=[{"event_id": event_id, "lease_token": lease_token}],
+            history_incarnation=history_incarnation,
+            **identity,
+        )
+        if len(answers) != 1:
+            raise ProtocolError("the native RiffDB consumer mutation was invalid")
+        return answers[0].result
+
+    async def _acknowledge_events(
+        self,
+        *,
+        leases: list[dict[str, str]],
+        history_incarnation: int,
+        **identity: object,
+    ) -> tuple[EventAcknowledgement, ...]:
+        """Acknowledges 1 to 64 leases of one consumer in one request, in
+        strictly ascending event order, answered per lease in order
+        (ADR-0421)."""
+        self._require_open()
+        if not 1 <= len(leases) <= MAX_ACKNOWLEDGEMENT_LEASES:
+            raise InvalidInput("an acknowledgement carries 1 to 64 leases")
+        try:
+            encoded = json.dumps(
+                {**identity, "leases": leases, "history_incarnation": history_incarnation},
+                separators=(",", ":"),
+            )
+            result = json.loads(await self._client.acknowledge_events(encoded))
+            answers = result.get("acknowledgements") if isinstance(result, dict) else None
+            if (
+                not isinstance(answers, list)
+                or len(answers) != len(leases)
+                or any(
+                    not isinstance(answer, dict)
+                    or answer.get("event_id") != lease["event_id"]
+                    or not isinstance(answer.get("result"), str)
+                    for answer, lease in zip(answers, leases, strict=True)
+                )
+            ):
+                raise ProtocolError("the native RiffDB consumer mutation was invalid")
+            return tuple(
+                EventAcknowledgement(event_id=str(answer["event_id"]), result=str(answer["result"]))
+                for answer in answers
+            )
+        except (
+            ProtocolError,
+            InvalidInput,
+            RiffDbApplicationError,
+            ConnectionFailure,
+            OutcomeUnknown,
+        ):
+            raise
+        except BaseException as error:
+            raise _translate_native(error) from None
 
     async def _negative_acknowledge_event(self, **request: object) -> str:
         request["action"] = "nack"
@@ -1761,7 +1832,9 @@ __all__ = [
     "CommandBatchResult",
     "ConnectionFailure",
     "DatabaseAlias",
+    "EventAcknowledgement",
     "InvalidInput",
+    "MAX_ACKNOWLEDGEMENT_LEASES",
     "Money",
     "OutcomeRecoveryUnsupported",
     "OutcomeUnknown",

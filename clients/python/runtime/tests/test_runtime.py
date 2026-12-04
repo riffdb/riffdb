@@ -569,6 +569,75 @@ class RuntimeTests(unittest.TestCase):
 
 
 class AsyncRuntimeTests(unittest.IsolatedAsyncioTestCase):
+    # req: CON-005, CON-008
+    async def test_a_pulled_batch_is_acknowledged_in_one_call_answered_per_lease(self) -> None:
+        from riffdb_application import EventAcknowledgement, InvalidInput, ProtocolError
+
+        class NativeClient:
+            requests: list[dict[str, object]] = []
+
+            async def acknowledge_events(self, request: str) -> str:
+                decoded = json.loads(request)
+                self.requests.append(decoded)
+                leases = decoded["leases"]
+                return json.dumps(
+                    {
+                        "acknowledgements": [
+                            {
+                                "event_id": lease["event_id"],
+                                "result": "applied" if index == 0 else "already_resolved",
+                            }
+                            for index, lease in enumerate(leases)
+                        ][: 1 if decoded["consumer_name"] == "short" else None]
+                    }
+                )
+
+        native = NativeClient()
+        transport = AsyncApplicationTransport(native)  # type: ignore[arg-type]
+        identity = {
+            "reactive_module_hash": "11" * 32,
+            "operation_name": "TicketEvents",
+            "parameters": {},
+            "consumer_name": "worker",
+        }
+        leases = [
+            {"event_id": "7:0", "lease_token": "aa" * 32},
+            {"event_id": "7:1", "lease_token": "bb" * 32},
+        ]
+
+        answers = await transport._acknowledge_events(
+            **identity, leases=leases, history_incarnation=3
+        )
+
+        self.assertEqual(
+            answers,
+            (
+                EventAcknowledgement(event_id="7:0", result="applied"),
+                EventAcknowledgement(event_id="7:1", result="already_resolved"),
+            ),
+        )
+        self.assertEqual(len(native.requests), 1)
+        self.assertEqual(native.requests[0]["leases"], leases)
+        self.assertEqual(native.requests[0]["history_incarnation"], 3)
+        self.assertEqual(
+            await transport._acknowledge_event(
+                **identity, event_id="7:0", lease_token="aa" * 32, history_incarnation=3
+            ),
+            "applied",
+        )
+        self.assertEqual(native.requests[1]["leases"], leases[:1])
+        with self.assertRaises(InvalidInput):
+            await transport._acknowledge_events(**identity, leases=[], history_incarnation=3)
+        with self.assertRaises(InvalidInput):
+            await transport._acknowledge_events(
+                **identity, leases=[leases[0]] * 65, history_incarnation=3
+            )
+        with self.assertRaises(ProtocolError):
+            await transport._acknowledge_events(
+                **{**identity, "consumer_name": "short"}, leases=leases, history_incarnation=3
+            )
+        self.assertEqual(len(native.requests), 3)
+
     async def test_event_batch_preserves_empty_bounded_pull_and_uses_zero_wait(self) -> None:
         class NativeClient:
             request: dict[str, object] | None = None

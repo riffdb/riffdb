@@ -1,7 +1,7 @@
 #[allow(unused_imports, reason = "generated reactive prelude; a module may declare only streams or only live queries")]
 use riffdb_client_rust::generated::{GeneratedEventConsumer, GeneratedLiveQuery};
 #[allow(unused_imports, reason = "generated reactive prelude; a module may declare only streams or only live queries")]
-use riffdb_client_rust::{ApplicationEvent, ApplicationEventCheckpoint, ApplicationEventConsumer, ApplicationEventConsumerPublicStatus, ApplicationEventMutationResult, ApplicationEventProgressCursor, ApplicationLiveQueryUpdate, ApplicationReactiveOperation, EventConsumerOptions, LiveQueryCheckpoint, LiveQueryCursor, TypedContextualBatch, TypedContextualWorkItem, TypedEventBatch, TypedLiveQueryReset, TypedLiveQuerySnapshot, TypedLiveQueryStream};
+use riffdb_client_rust::{ApplicationEvent, ApplicationEventAcknowledgement, ApplicationEventCheckpoint, ApplicationEventConsumer, ApplicationEventConsumerPublicStatus, ApplicationEventMutationResult, ApplicationEventProgressCursor, ApplicationLiveQueryUpdate, ApplicationReactiveOperation, EventConsumerOptions, LiveQueryCheckpoint, LiveQueryCursor, TypedContextualBatch, TypedContextualWorkItem, TypedEventBatch, TypedLiveQueryReset, TypedLiveQuerySnapshot, TypedLiveQueryStream};
 {% for reactive in languages.rust.reactive_modules %}
 pub const {{ reactive.constant }}_REACTIVE_MODULE_HASH: [u8; 32] = [{{ reactive.hash_bytes }}];
 {% for operation in reactive.operations %}{% if operation.kind == "stream" %}#[derive(Clone, Debug, Eq, PartialEq)]
@@ -50,6 +50,12 @@ impl {{ reactive.client_name }} {
     pub async fn ack_{{ operation.method }}(&mut self, consumer: &{{ operation.name }}Consumer, delivery: &{{ operation.name }}Delivery) -> Result<ApplicationEventMutationResult, ApplicationClientError> {
         let identity = consumer.clone().event_consumer()?;
         self.client.acknowledge_event(&identity, delivery.evidence(), &self.metadata).await
+    }
+    /// Acknowledges 1 to 64 deliveries in one request, in strictly ascending event order as a pull returns them, answered per delivery in order (ADR-0421).
+    pub async fn ack_{{ operation.method }}_batch(&mut self, consumer: &{{ operation.name }}Consumer, deliveries: &[{{ operation.name }}Delivery]) -> Result<Vec<ApplicationEventAcknowledgement>, ApplicationClientError> {
+        let identity = consumer.clone().event_consumer()?;
+        let evidence = deliveries.iter().map(|delivery| delivery.evidence().lease_evidence()).collect::<Vec<_>>();
+        self.client.acknowledge_event_leases(&identity, &evidence, &self.metadata).await
     }
     pub async fn nack_{{ operation.method }}(&mut self, consumer: &{{ operation.name }}Consumer, delivery: &{{ operation.name }}Delivery, retry_delay_nanos: u64) -> Result<ApplicationEventMutationResult, ApplicationClientError> {
         let identity = consumer.clone().event_consumer()?;

@@ -415,7 +415,14 @@ class DriverSocketReactiveTests(unittest.IsolatedAsyncioTestCase):
         item = SimpleNamespace(event_id="e", lease_token="t", history_incarnation=1)
         calls = {
             "event batch": lambda: transport._consume_event_batch(**identity),
-            "event ack": lambda: transport._acknowledge_event(**identity, event_id="e"),
+            "event ack": lambda: transport._acknowledge_event(
+                **identity, event_id="1:0", lease_token="aa" * 32, history_incarnation=1
+            ),
+            "event ack batch": lambda: transport._acknowledge_events(
+                **identity,
+                leases=[{"event_id": "1:0", "lease_token": "aa" * 32}],
+                history_incarnation=1,
+            ),
             "event seek": lambda: transport._seek_event_consumer(**identity, checkpoint="0"),
             "event status": lambda: transport._event_consumer_status(**identity),
             "contextual next": lambda: transport._consume_contextual_subscription(**identity),

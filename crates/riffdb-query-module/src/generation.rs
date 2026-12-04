@@ -500,7 +500,34 @@ pub fn generate_mcp_reactive_tools(
                 }),
             );
             let mut required = vec![Value::String("parameters".to_owned())];
-            if matches!(action.as_str(), "ack" | "nack") {
+            if action == "ack" && operation_kind == "stream" {
+                // ADR-0421: a stream acknowledgement carries 1 to 64 leases
+                // of one consumer, answered per lease; one is a batch of one.
+                properties.insert(
+                    "leases".to_owned(),
+                    json!({
+                        "type":"array",
+                        "minItems":1,
+                        "maxItems":64,
+                        "items":{
+                            "type":"object",
+                            "additionalProperties":false,
+                            "properties":{
+                                "event_id":{"type":"string"},
+                                "lease_token":{"type":"string"}
+                            },
+                            "required":["event_id", "lease_token"]
+                        }
+                    }),
+                );
+                properties.insert(
+                    "history_incarnation".to_owned(),
+                    json!({"type":"string", "pattern":"^[1-9][0-9]*$"}),
+                );
+                required.extend(
+                    ["leases", "history_incarnation"].map(|name| Value::String(name.to_owned())),
+                );
+            } else if matches!(action.as_str(), "ack" | "nack") {
                 properties.insert("event_id".to_owned(), json!({"type":"string"}));
                 properties.insert("lease_token".to_owned(), json!({"type":"string"}));
                 properties.insert(

@@ -11,16 +11,16 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use riffdb_client_rust::{
     ApplicationCardinality, ApplicationClientError, ApplicationCommand, ApplicationContextualBatch,
-    ApplicationContextualReaction, ApplicationContract, ApplicationEventBatch,
-    ApplicationEventCheckpoint, ApplicationEventConsumer, ApplicationEventConsumerPublicStatus,
-    ApplicationEventConsumerStatus, ApplicationEventId, ApplicationEventLeaseEvidence,
-    ApplicationEventMutationResult, ApplicationEventPullDisposition, ApplicationLiveQueryUpdate,
-    ApplicationReactiveOperation, ApplicationRecord, ApplicationValue, AttemptBudget, CallMetadata,
-    DatabaseAlias, EventConsumerOptions, LiveQueryCursor, LiveQueryPatchOperation, NamedQuery,
-    QueryOptions, StableApplicationClient, VectorModelVersionItem, VectorStalenessItem,
-    VectorStateInspection, VectorStateInspectionKind, VectorStateInspectionResult, app_v1,
-    load_protected_bearer_credential, raise_query_result as raise_wire_query_result,
-    raise_value as raise_wire_value,
+    ApplicationContextualReaction, ApplicationContract, ApplicationEventAcknowledgement,
+    ApplicationEventBatch, ApplicationEventCheckpoint, ApplicationEventConsumer,
+    ApplicationEventConsumerPublicStatus, ApplicationEventConsumerStatus, ApplicationEventId,
+    ApplicationEventLeaseEvidence, ApplicationEventMutationResult, ApplicationEventPullDisposition,
+    ApplicationLiveQueryUpdate, ApplicationReactiveOperation, ApplicationRecord, ApplicationValue,
+    AttemptBudget, CallMetadata, DatabaseAlias, EventConsumerOptions, LiveQueryCursor,
+    LiveQueryPatchOperation, NamedQuery, QueryOptions, StableApplicationClient,
+    VectorModelVersionItem, VectorStalenessItem, VectorStateInspection, VectorStateInspectionKind,
+    VectorStateInspectionResult, app_v1, load_protected_bearer_credential,
+    raise_query_result as raise_wire_query_result, raise_value as raise_wire_value,
 };
 use riffdb_config::TlsClientConfig;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
@@ -1534,31 +1534,34 @@ impl DriverHost {
                             .await?;
                         Ok((raise_event_batch(batch), None, None))
                     }
-                    (Some(ReactiveKind::Stream), "ack") | (Some(ReactiveKind::Stream), "nack") => {
+                    (Some(ReactiveKind::Stream), "ack") => {
+                        let consumer =
+                            consumer(operation, take_string(&mut input, "consumer_name")?)?;
+                        let evidence = take_leases(&mut input)?;
+                        let answers = client
+                            .acknowledge_event_leases(&consumer, &evidence, metadata)
+                            .await?;
+                        Ok((acknowledgements(answers), None, None))
+                    }
+                    (Some(ReactiveKind::Stream), "nack") => {
                         let consumer =
                             consumer(operation, take_string(&mut input, "consumer_name")?)?;
                         let evidence = take_lease(&mut input)?;
-                        let outcome = if action == "ack" {
-                            client
-                                .acknowledge_event_lease(&consumer, &evidence, metadata)
-                                .await?
-                        } else {
-                            let retry_delay_nanos = take_bounded_u64(
-                                &mut input,
-                                "retry_delay_nanos",
-                                0,
-                                0,
-                                300_000_000_000,
-                            )?;
-                            client
-                                .negative_acknowledge_event_lease(
-                                    &consumer,
-                                    &evidence,
-                                    retry_delay_nanos,
-                                    metadata,
-                                )
-                                .await?
-                        };
+                        let retry_delay_nanos = take_bounded_u64(
+                            &mut input,
+                            "retry_delay_nanos",
+                            0,
+                            0,
+                            300_000_000_000,
+                        )?;
+                        let outcome = client
+                            .negative_acknowledge_event_lease(
+                                &consumer,
+                                &evidence,
+                                retry_delay_nanos,
+                                metadata,
+                            )
+                            .await?;
                         Ok((mutation_result(outcome), None, None))
                     }
                     (Some(ReactiveKind::Stream), "seek") => {
@@ -2467,6 +2470,53 @@ fn take_lease(
     let history = take_bounded_u64(input, "history_incarnation", 0, 1, u64::MAX)?;
     ApplicationEventLeaseEvidence::new(event_id, lease, history)
 }
+/// The leases of one stream acknowledgement (`ADR-0421`): 1 to 64 entries
+/// of `event_id` and base64 `lease_token` under one `history_incarnation`.
+/// Order and the bound are checked again by the client and the service.
+fn take_leases(
+    input: &mut BTreeMap<String, ApplicationValue>,
+) -> Result<Vec<ApplicationEventLeaseEvidence>, ApplicationClientError> {
+    let Some(ApplicationValue::List(entries)) = input.remove("leases") else {
+        return Err(ApplicationClientError::InvalidInput);
+    };
+    if entries.is_empty() || entries.len() > 64 {
+        return Err(ApplicationClientError::InvalidInput);
+    }
+    let history = take_bounded_u64(input, "history_incarnation", 0, 1, u64::MAX)?;
+    entries
+        .into_iter()
+        .map(|entry| {
+            let ApplicationValue::Record(mut entry) = entry else {
+                return Err(ApplicationClientError::InvalidInput);
+            };
+            let event_id = parse_event_id(&take_string(&mut entry, "event_id")?)?;
+            let lease = BASE64
+                .decode(take_string(&mut entry, "lease_token")?)
+                .map_err(|_| ApplicationClientError::InvalidInput)?;
+            if !entry.is_empty() {
+                return Err(ApplicationClientError::InvalidInput);
+            }
+            ApplicationEventLeaseEvidence::new(event_id, lease, history)
+        })
+        .collect()
+}
+/// One answer per acknowledged lease, in request order (`ADR-0421`).
+fn acknowledgements(answers: Vec<ApplicationEventAcknowledgement>) -> DriverValue {
+    DriverValue::Record(BTreeMap::from([(
+        "acknowledgements".to_owned(),
+        DriverValue::List(
+            answers
+                .into_iter()
+                .map(|answer| {
+                    DriverValue::Record(BTreeMap::from([
+                        ("event_id".to_owned(), event_id(answer.event_id)),
+                        ("result".to_owned(), mutation_result(answer.result)),
+                    ]))
+                })
+                .collect(),
+        ),
+    )]))
+}
 fn parse_checkpoint(value: &str) -> Result<ApplicationEventCheckpoint, ApplicationClientError> {
     if value == "before-first" {
         Ok(ApplicationEventCheckpoint::BeforeFirst)
@@ -3034,6 +3084,73 @@ mod tests {
         ]);
         let _evidence = take_lease(&mut input).expect("generated lease evidence");
         assert!(input.is_empty());
+    }
+
+    // req: CON-005
+    #[test]
+    fn stream_acknowledgement_takes_one_to_sixty_four_leases_of_one_incarnation() {
+        let lease = |event_id: &str| {
+            ApplicationValue::Record(BTreeMap::from([
+                (
+                    "event_id".to_owned(),
+                    ApplicationValue::String(event_id.to_owned()),
+                ),
+                (
+                    "lease_token".to_owned(),
+                    ApplicationValue::String(BASE64.encode([7_u8; 32])),
+                ),
+            ]))
+        };
+        let input = |leases: Vec<ApplicationValue>| {
+            BTreeMap::from([
+                ("leases".to_owned(), ApplicationValue::List(leases)),
+                ("history_incarnation".to_owned(), ApplicationValue::U64(1)),
+            ])
+        };
+        let mut batch = input(vec![lease("1:0"), lease("1:1"), lease("2:0")]);
+        let evidence = take_leases(&mut batch).expect("three leases");
+        let expected = [(1, 0), (1, 1), (2, 0)]
+            .map(|(commit_sequence, event_ordinal)| {
+                ApplicationEventLeaseEvidence::new(
+                    ApplicationEventId {
+                        commit_sequence,
+                        event_ordinal,
+                    },
+                    vec![7_u8; 32],
+                    1,
+                )
+                .expect("evidence")
+            })
+            .to_vec();
+        assert_eq!(evidence, expected);
+        assert!(batch.is_empty());
+        assert!(matches!(
+            take_leases(&mut input(Vec::new())),
+            Err(ApplicationClientError::InvalidInput)
+        ));
+        assert!(matches!(
+            take_leases(&mut input(
+                (0..65)
+                    .map(|ordinal| lease(&format!("1:{ordinal}")))
+                    .collect()
+            )),
+            Err(ApplicationClientError::InvalidInput)
+        ));
+        let mut extra = input(vec![ApplicationValue::Record(BTreeMap::from([
+            (
+                "event_id".to_owned(),
+                ApplicationValue::String("1:0".to_owned()),
+            ),
+            (
+                "lease_token".to_owned(),
+                ApplicationValue::String(BASE64.encode([7_u8; 32])),
+            ),
+            ("consumer".to_owned(), ApplicationValue::U64(2)),
+        ]))]);
+        assert!(matches!(
+            take_leases(&mut extra),
+            Err(ApplicationClientError::InvalidInput)
+        ));
     }
 
     fn host() -> DriverHost {

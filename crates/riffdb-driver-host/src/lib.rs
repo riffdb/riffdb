@@ -57,8 +57,9 @@ pub mod in_process {
     pub use riffdb_client_rust::{
         ApplicationCardinality, ApplicationClientError, ApplicationCommand,
         ApplicationCommandResult, ApplicationContextualBatch, ApplicationContextualReaction,
-        ApplicationContract, ApplicationError, ApplicationErrorCode, ApplicationEventBatch,
-        ApplicationEventCheckpoint, ApplicationEventConsumer, ApplicationEventConsumerPublicStatus,
+        ApplicationContract, ApplicationError, ApplicationErrorCode,
+        ApplicationEventAcknowledgement, ApplicationEventBatch, ApplicationEventCheckpoint,
+        ApplicationEventConsumer, ApplicationEventConsumerPublicStatus,
         ApplicationEventConsumerStatus, ApplicationEventId, ApplicationEventLeaseEvidence,
         ApplicationEventMutationResult, ApplicationEventProgressCursor,
         ApplicationEventPullDisposition, ApplicationLiveQueryStream, ApplicationLiveQueryUpdate,

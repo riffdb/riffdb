@@ -479,6 +479,20 @@ fn cross_language_reactive_fixture_freezes_cursor_tools_and_payload_free_wakeup(
     assert_eq!(fixture["schema"], "riffdb.application-reactive-parity/v1");
     assert_eq!(fixture["cursor"]["external_base64"], "AQIDBA==");
     assert_eq!(fixture["terminal_requires_clear"], true);
+    // ADR-0421: every per-lease acknowledgement answer, `already_resolved`
+    // among them.
+    assert_eq!(
+        fixture["event_consumer"]["ack_results"],
+        serde_json::json!([
+            "applied",
+            "already_resolved",
+            "state_changed",
+            "not_found",
+            "outstanding_lease",
+            "stale_lease",
+            "lease_expired"
+        ])
+    );
     let notification = fixture["mcp"]["notification"]
         .as_object()
         .expect("notification object");
