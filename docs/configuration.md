@@ -691,7 +691,10 @@ closed storage failure kind (`unavailable`, `corrupt_data`,
 public-safe text, `remedy` names a format refusal's remedy, and
 `format_refusal` carries the retained and binary format identities and the
 next command when the store's format markers decoded, exactly as
-`riffdb storage preflight` reports them. The human line appends the same
+`riffdb storage preflight` reports them. A file at the database path that is
+not a RiffDB store at all is `incompatible_format` with the remedy
+`create_new_database`, a `reason` naming `reason=not_a_store`, and no
+`format_refusal`, since no release's identity is guessed for it. The human line appends the same
 reason. No refusal names the path it was given. A store whose offline status
 replay would exceed its 1 GiB in-memory view is refused as `limit_exceeded`:
 start the daemon once and stop it so it checkpoints the suffix, then run status

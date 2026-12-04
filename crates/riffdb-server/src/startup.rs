@@ -222,7 +222,9 @@ impl StartupFormatFailure {
             FormatRefusalCause::UnsupportedOrigin => Some(Self::UnsupportedOrigin),
             FormatRefusalCause::EarlierIndexRowEncoding => Some(Self::EarlierIndexRowEncoding),
             FormatRefusalCause::EarlierSagaEncoding => Some(Self::EarlierSagaEncoding),
-            FormatRefusalCause::EarlierRelease | FormatRefusalCause::NewerRelease => None,
+            FormatRefusalCause::EarlierRelease
+            | FormatRefusalCause::NewerRelease
+            | FormatRefusalCause::NotAStore => None,
         }
     }
 
@@ -550,7 +552,8 @@ pub(crate) fn foreign_format_refusal(path: &Path) -> Option<StartupFormatFailure
         Err(
             error @ (RedbDurableFormatPreflightError::Unsupported(_)
             | RedbDurableFormatPreflightError::Marker(_)
-            | RedbDurableFormatPreflightError::EarlierJournalEncoding),
+            | RedbDurableFormatPreflightError::EarlierJournalEncoding
+            | RedbDurableFormatPreflightError::NotAStore),
         ) => Some(StartupFormatFailure::Preflight(error)),
         Ok(_)
         | Err(
@@ -1119,8 +1122,10 @@ mod tests {
     #[test]
     fn an_unmarked_store_is_refused_before_open_as_unsupported_format() {
         let (_scope, path) = temporary_database_scope();
-        let original = b"pre-manifest database bytes remain untouched";
-        std::fs::write(&path, original).expect("write predecessor placeholder");
+        // An earlier release's store is a redb container with no marker.
+        let mut original = b"redb\x1a\x0a\xa9\x0d\x0a".to_vec();
+        original.extend_from_slice(b"pre-manifest database bytes remain untouched");
+        std::fs::write(&path, &original).expect("write predecessor placeholder");
 
         let error = preflight_redb_startup_format(&path).expect_err("refused");
         let RedbStartupError::Format(StartupFormatFailure::Preflight(preflight)) = error else {

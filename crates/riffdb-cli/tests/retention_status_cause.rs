@@ -8,6 +8,16 @@
 
 use std::process::{Command, Stdio};
 
+/// The fixed leading bytes of every redb container file.
+const REDB_FILE_MAGIC: [u8; 9] = [b'r', b'e', b'd', b'b', 0x1A, 0x0A, 0xA9, 0x0D, 0x0A];
+
+/// Writes an unmarked redb container: a store an earlier release wrote.
+fn write_earlier_store(path: &std::path::Path) {
+    let mut bytes = REDB_FILE_MAGIC.to_vec();
+    bytes.extend_from_slice(&[0; 503]);
+    std::fs::write(path, bytes).unwrap();
+}
+
 fn retention_status(path: &std::path::Path) -> (Option<i32>, serde_json::Value) {
     let output = Command::new(env!("CARGO_BIN_EXE_riffdb"))
         .env_clear()
@@ -36,10 +46,15 @@ fn retention_status_refusal_names_its_typed_cause() {
 
     // `storage preflight` names this refusal; status refuses for the same
     // reason and must say so.
+    // A file no release wrote names that cause, never another release.
     let foreign_error = foreign_json["error"].to_string();
     assert!(
-        foreign_error.contains("unsupported_format"),
+        foreign_error.contains("unsupported_format") && foreign_error.contains("not_a_store"),
         "a foreign file's status refusal hides its format cause: {foreign_error}"
+    );
+    assert!(
+        !foreign_error.contains("another release"),
+        "a foreign file is called another release's store: {foreign_error}"
     );
     assert_ne!(
         foreign_json["error"], absent_json["error"],
@@ -78,6 +93,8 @@ fn offline_maintenance_refusals_name_their_typed_cause() {
     let root = tempfile::TempDir::new().unwrap();
     let foreign = root.path().join("foreign.redb");
     std::fs::write(&foreign, b"not a riffdb store\n").unwrap();
+    let earlier = root.path().join("earlier.redb");
+    write_earlier_store(&earlier);
     let absent = root.path().join("absent.redb");
     let commands: [(&[&str], &[&str], &str); 7] = [
         (&["retention", "status"], &[], "retention_status_failed"),
@@ -112,10 +129,12 @@ fn offline_maintenance_refusals_name_their_typed_cause() {
     ];
     for (arguments, rest, code) in commands {
         let (foreign_exit, foreign_json) = offline(arguments, &foreign, rest);
+        let (earlier_exit, earlier_json) = offline(arguments, &earlier, rest);
         let (absent_exit, absent_json) = offline(arguments, &absent, rest);
         assert_eq!(foreign_exit, Some(2), "{code}: {foreign_json}");
+        assert_eq!(earlier_exit, Some(2), "{code}: {earlier_json}");
         assert_eq!(absent_exit, Some(2), "{code}: {absent_json}");
-        for json in [&foreign_json, &absent_json] {
+        for json in [&foreign_json, &earlier_json, &absent_json] {
             assert_eq!(json["ok"], false, "{code}: {json}");
             assert_eq!(json["error"]["type"], "local", "{code}: {json}");
             assert_eq!(json["error"]["code"], code, "{code}: {json}");
@@ -124,18 +143,32 @@ fn offline_maintenance_refusals_name_their_typed_cause() {
                 "{code}: a refusal discloses its path: {json}"
             );
         }
+        for json in [&foreign_json, &earlier_json] {
+            let error = &json["error"];
+            assert_eq!(
+                error["storage_error"], "incompatible_format",
+                "{code}: {error}"
+            );
+            assert_eq!(error["remedy"], "create_new_database", "{code}: {error}");
+            assert!(
+                error["reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.contains("unsupported_format")),
+                "{code}: {error}"
+            );
+        }
+        // A file no release wrote names that cause and guesses no retained
+        // identity (AFC-003).
         let error = &foreign_json["error"];
-        assert_eq!(
-            error["storage_error"], "incompatible_format",
-            "{code}: {error}"
-        );
-        assert_eq!(error["remedy"], "create_new_database", "{code}: {error}");
         assert!(
             error["reason"]
                 .as_str()
-                .is_some_and(|reason| reason.contains("unsupported_format")),
+                .is_some_and(|reason| reason.contains("reason=not_a_store")),
             "{code}: {error}"
         );
+        assert!(error["format_refusal"].is_null(), "{code}: {error}");
+        // An earlier release's store carries both decoded identities.
+        let error = &earlier_json["error"];
         let refusal = &error["format_refusal"];
         assert!(
             refusal["current"]["alpha_epoch"].is_u64(),

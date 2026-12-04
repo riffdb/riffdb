@@ -497,6 +497,11 @@ riffdb storage preflight --database-path "$HOME/.local/share/riffdb/riffdb.redb"
 
 It reports `initialize_current` for a path with no store, `current` for this
 release's own marker pair, and otherwise the refusal the daemon would give.
+A redb file that carries no format marker is an earlier release's store and
+names `retained=alpha-<epoch>.0`. A file at the database path that is not a
+redb container at all is no release's store: the refusal is still
+`unsupported_format`, with `reason=not_a_store` and no retained identity
+(`current` is `null` in JSON output). Check the `--database-path`.
 There is deliberately no `--force`, `--ignore`, `--reset`, or downgrade option.
 
 The production storage engine in `riffdbd` is redb. Any Fjall comparison lives

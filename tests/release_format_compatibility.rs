@@ -83,7 +83,10 @@ fn assert_unsupported(error: RedbDurableFormatPreflightError) -> DurableFormatId
 fn predecessor_is_refused_for_a_new_database_without_mutation() {
     let root = case_root("predecessor");
     let database = root.join("app.redb");
-    fs::write(&database, b"pre-manifest database bytes").expect("write predecessor fixture");
+    // An earlier release's store is a redb container that no marker describes.
+    let mut predecessor = b"redb\x1a\x0a\xa9\x0d\x0a".to_vec();
+    predecessor.extend_from_slice(b"pre-manifest database bytes");
+    fs::write(&database, predecessor).expect("write predecessor fixture");
     let before = inventory(&root);
 
     let error = preflight_durable_format_path(&database).expect_err("predecessor must refuse");

@@ -880,9 +880,12 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // for the headroom a write's own begin would wait for, before it runs
         // the write, a frame append's ENOSPC is an uncertain capacity failure
         // and an anchor failure fences with its cause; no table recipe
-        // changed.
+        // changed. Renewed for the not-a-store preflight refusal (AFC-003):
+        // `format_preflight_storage_error` maps `NotAStore` to
+        // `IncompatibleFormat` with the new-database remedy and its own
+        // cause; no table recipe changed.
         "store.rs",
-        "50afa74bee4fae1514c80195621e7eb1c1a7266e487439987757d20ce7ef8556",
+        "73d7b48906d5e1ff35c7805298eec74ea140f6e9306860c2c5430b80f97ad876",
     ),
     (
         // Renewed for WP-978 (ADR-0399): `SourceCreation::LegacyFixture`,

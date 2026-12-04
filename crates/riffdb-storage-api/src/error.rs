@@ -113,6 +113,10 @@ impl FormatRemedy {
     }
 }
 
+/// The diagnostic suffix of a file at the database path that is not a RiffDB
+/// store. It names no path, identity or stored value.
+const NOT_A_STORE_DIAGNOSTIC: &str = "; unsupported_format: the file at the database path is not a RiffDB store; reason=not_a_store; action=create_new_database";
+
 /// The fixed operator diagnostic of a store, backup or archive written by a
 /// newer release (`ADR-0401` decision 2). It names no path or stored value.
 pub const NEWER_RELEASE_DIAGNOSTIC: &str = "this database was written by a newer RiffDB release; run that release or a later one; this release changed nothing";
@@ -137,6 +141,10 @@ pub enum FormatRefusalCause {
     /// A saga row, saga journal frame or `.sagalog` in an encoding this
     /// release does not read.
     EarlierSagaEncoding,
+    /// A file at the database path that no release wrote: it has no format
+    /// marker and is not a redb container. No retained identity is guessed
+    /// (`AFC-003`); always paired with [`FormatRemedy::CreateNewDatabase`].
+    NotAStore,
 }
 
 impl FormatRefusalCause {
@@ -149,6 +157,7 @@ impl FormatRefusalCause {
             Self::UnsupportedOrigin => "unsupported_origin",
             Self::EarlierIndexRowEncoding => "earlier_row_encoding",
             Self::EarlierSagaEncoding => "earlier_saga_encoding",
+            Self::NotAStore => "not_a_store",
         }
     }
 }
@@ -598,6 +607,10 @@ impl fmt::Display for StorageError {
         if let Some(refusal) = self.format_refusal {
             // The same line a refused daemon start prints (`RDB-FORMAT-0101`).
             write!(formatter, "; RDB-FORMAT-0101: {refusal}")?;
+        } else if self.cause == Some(FormatRefusalCause::NotAStore) {
+            // The same cause `storage preflight` names, never "another
+            // release" for a file no release wrote.
+            formatter.write_str(NOT_A_STORE_DIAGNOSTIC)?;
         } else if let Some(remedy) = self.remedy {
             write!(formatter, "; {}", remedy.safe_message())?;
         }

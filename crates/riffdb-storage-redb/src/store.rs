@@ -2612,6 +2612,14 @@ pub(crate) fn format_preflight_storage_error(
             return refusal.storage_error();
         }
         RedbDurableFormatPreflightError::EarlierJournalEncoding => return legacy_journal_error(),
+        // No release wrote this file: refused as incompatible with the new
+        // database remedy, naming no retained identity (AFC-003).
+        RedbDurableFormatPreflightError::NotAStore => {
+            return StorageError::incompatible_format(
+                riffdb_storage_api::FormatRemedy::CreateNewDatabase,
+                riffdb_storage_api::FormatRefusalCause::NotAStore,
+            );
+        }
         RedbDurableFormatPreflightError::Unavailable
         | RedbDurableFormatPreflightError::AmbiguousInventory => StorageErrorKind::Unavailable,
     };

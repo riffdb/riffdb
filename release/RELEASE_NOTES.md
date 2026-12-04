@@ -1003,6 +1003,16 @@ are not part of the `v0.2.5` artifacts.
   already retired answered the retryable `storage_unavailable`. Both are now
   refused before any receipt is written as the non-retryable
   `validation_failed` (`invalid_value`), and the database keeps serving.
+- **A file that is not a store is no longer called an earlier release's
+  store.** `riffdb storage preflight`, and `riffdbd` start, reported a file at
+  the database path that is not a redb container (and has no format marker) as
+  `retained=alpha-2.0 ... written by another release`. It is now the
+  unsupported-format refusal with `reason=not_a_store`, naming no retained
+  identity. The offline `riffdb retention` and `riffdb storage compact`
+  refusals name the same cause: `incompatible_format` with the remedy
+  `create_new_database` and no `format_refusal`. An unmarked redb store is
+  still an earlier release's. See `docs/compatibility.md` and
+  `docs/configuration.md`.
 
 ## Product Binaries
 

@@ -53,6 +53,11 @@ pub enum RedbDurableFormatPreflightError {
     /// (`ADR-0407` decision 4). Never migrated; the retained identity is not
     /// decodable from the journal, so only the binary's is named.
     EarlierJournalEncoding,
+    /// The database path holds a file with no format marker that is not a
+    /// redb container at all, so no release of RiffDB wrote it. It is the
+    /// unsupported-format refusal (CVT-012) with reason `not_a_store`, and no
+    /// retained identity is guessed for it (AFC-003).
+    NotAStore,
 }
 
 impl RedbDurableFormatPreflightError {
@@ -66,7 +71,8 @@ impl RedbDurableFormatPreflightError {
             Self::Unavailable
             | Self::AmbiguousInventory
             | Self::Marker(_)
-            | Self::EarlierJournalEncoding => None,
+            | Self::EarlierJournalEncoding
+            | Self::NotAStore => None,
         }
     }
 
@@ -82,7 +88,7 @@ impl RedbDurableFormatPreflightError {
         match self {
             Self::Unsupported(error) => error.next_command(),
             Self::AmbiguousInventory => SafeFormatCommand::RerunInterruptedOperation,
-            Self::EarlierJournalEncoding => SafeFormatCommand::CreateNewDatabase,
+            Self::EarlierJournalEncoding | Self::NotAStore => SafeFormatCommand::CreateNewDatabase,
             Self::Unavailable | Self::Marker(_) => SafeFormatCommand::UseMatchingBinary,
         }
     }
@@ -102,6 +108,16 @@ impl fmt::Display for RedbDurableFormatPreflightError {
                 return write!(
                     formatter,
                     "unsupported_format: this release does not read a durability journal written by an earlier release; reason=earlier_journal_encoding binary=alpha-{}.{}; action=create_new_database; next: {}",
+                    binary.epoch().get(),
+                    binary.writer().get(),
+                    self.next_command().render()
+                );
+            }
+            Self::NotAStore => {
+                let binary = self.binary_identity();
+                return write!(
+                    formatter,
+                    "unsupported_format: the file at the database path is not a RiffDB store; reason=not_a_store binary=alpha-{}.{}; action=create_new_database; next: {}",
                     binary.epoch().get(),
                     binary.writer().get(),
                     self.next_command().render()
@@ -189,8 +205,15 @@ pub(crate) fn preflight_durable_format_path_with_media(
             }
             Ok(RedbDurableFormatPreflight::OpenCurrent)
         }
-        // A store no marker describes is an earlier release's (writer 0).
-        (FileState::Present, false, false) => Err(unsupported(None, None)),
+        // A redb store no marker describes is an earlier release's (writer
+        // 0); a file that is not a redb container is no release's store.
+        (FileState::Present, false, false) => {
+            if is_redb_container(media, database_path)? {
+                Err(unsupported(None, None))
+            } else {
+                Err(RedbDurableFormatPreflightError::NotAStore)
+            }
+        }
         // Only this release's markers, but not its pair: an interrupted
         // restore or publication cut before the v2 marker, or a v2 marker
         // whose fence is gone. Never another release's (AFC-003).
@@ -459,6 +482,26 @@ pub(crate) fn read_legacy_v1_marker(
     decode_durable_format_marker_v1(&encoded).map_err(RedbDurableFormatPreflightError::Marker)
 }
 
+/// The fixed leading bytes of every redb container file.
+const REDB_FILE_MAGIC: [u8; 9] = [b'r', b'e', b'd', b'b', 0x1A, 0x0A, 0xA9, 0x0D, 0x0A];
+
+/// Whether `path` begins with the redb container magic. Reads at most its
+/// first nine bytes and writes nothing.
+fn is_redb_container(
+    media: &dyn JournalMedia,
+    path: &Path,
+) -> Result<bool, RedbDurableFormatPreflightError> {
+    let mut file = media
+        .open_read(path)
+        .map_err(|_| RedbDurableFormatPreflightError::Unavailable)?;
+    let mut magic = [0_u8; REDB_FILE_MAGIC.len()];
+    match file.read_exact(&mut magic) {
+        Ok(()) => Ok(magic == REDB_FILE_MAGIC),
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(_) => Err(RedbDurableFormatPreflightError::Unavailable),
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum FileState {
     Absent,
@@ -534,7 +577,37 @@ mod tests {
             Ok(RedbDurableFormatPreflight::InitializeCurrent)
         );
         fs::write(&database, b"nonempty database placeholder").expect("write database");
-        // An unmarked store is another release's.
+        // An unmarked file that is not a redb container is no release's store.
+        assert_eq!(
+            preflight_durable_format_path(&database),
+            Err(RedbDurableFormatPreflightError::NotAStore)
+        );
+        // Every storage-error surface (offline retention, compaction) names
+        // the same cause and remedy, and no retained identity or release.
+        let storage = crate::store::format_preflight_storage_error(
+            RedbDurableFormatPreflightError::NotAStore,
+        );
+        assert_eq!(
+            storage.kind(),
+            riffdb_storage_api::StorageErrorKind::IncompatibleFormat
+        );
+        assert_eq!(
+            storage.remedy(),
+            Some(riffdb_storage_api::FormatRemedy::CreateNewDatabase)
+        );
+        assert_eq!(
+            storage.format_cause(),
+            Some(riffdb_storage_api::FormatRefusalCause::NotAStore)
+        );
+        assert_eq!(storage.format_refusal(), None);
+        assert_eq!(
+            storage.to_string(),
+            "stored data uses an incompatible format; unsupported_format: the file at the database path is not a RiffDB store; reason=not_a_store; action=create_new_database"
+        );
+        let mut unmarked_redb = REDB_FILE_MAGIC.to_vec();
+        unmarked_redb.extend_from_slice(b"nonempty database placeholder");
+        fs::write(&database, unmarked_redb).expect("write database");
+        // An unmarked redb store is another release's.
         assert!(matches!(
             preflight_durable_format_path(&database),
             Err(RedbDurableFormatPreflightError::Unsupported(_))
