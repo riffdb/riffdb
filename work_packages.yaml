@@ -45167,6 +45167,7 @@ work_packages:
   - clients/**
   - tests/**
   - docs/**
+  - release/RELEASE_NOTES.md
   deliverables:
   - "Decisions 1 and 2: the repeated EventLeaseEvidence request (fields 3 and 4 reserved), 1 to 64 ascending leases of one consumer; single acknowledgement is a batch of one."
   - "Decisions 3 and 4: one prefix read and one net consumer transition; per-entry answers in request order, AlreadyResolved = 7."
