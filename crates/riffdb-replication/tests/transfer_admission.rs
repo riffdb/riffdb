@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use control_net::{
-    BASE, Net, Node, config, eventually, form_group_with, init, membership, propose,
+    BASE, Net, Node, config, eventually, first_primary, form_group_with, init, membership, propose,
 };
 use riffdb_replication::rpc::{ControlFrontierPosition, ControlFrontierSource, ControlRpc};
 use riffdb_replication::{ControlDesignationAttempt, ControlDesignee, ControlPlane};
@@ -115,16 +115,19 @@ async fn a_lagging_transfer_target_admits_within_the_bound_and_the_old_leader_st
         },
     )
     .await;
-    let ids = nodes.iter().map(Node::id).collect::<Vec<_>>();
-    let heads = (0..3)
+    let mut heads = (0..3)
         .map(|_| Arc::new(Head::default()))
         .collect::<Vec<_>>();
     for (node, head) in nodes.iter().zip(&heads) {
         node.plane().attach_frontier_source(head.clone());
         node.plane().start_designation(head.clone());
     }
+    // Node 0 is the first primary from here, whichever node led.
+    let primary = first_primary(&nodes).await;
+    nodes.rotate_left(primary);
+    heads.rotate_left(primary);
+    let ids = nodes.iter().map(Node::id).collect::<Vec<_>>();
     let first = designated_after(nodes[0].plane(), 0).await;
-    eventually("the leader's admission opens", || nodes[0].check().is_ok()).await;
 
     // The target misses one entry: appends to it are dropped while
     // heartbeats pass, so it lags the leader's log when the transfer

@@ -147,6 +147,28 @@ pub(crate) async fn eventually(what: &str, mut condition: impl FnMut() -> bool) 
     panic!("timed out waiting until {what}");
 }
 
+/// Waits until some node's applied designation names that node and its
+/// admission opens, and returns its index. With every driver started, the
+/// leader of whichever term designates first designates itself: the seeded
+/// node leads at formation, but under load another can win a later term
+/// before the first designation, so the first primary is any node.
+pub(crate) async fn first_primary(nodes: &[Node]) -> usize {
+    let mut found = None;
+    eventually("the first primary is designated and admits", || {
+        found = nodes.iter().position(|node| {
+            node.plane.as_ref().is_some_and(|plane| {
+                plane
+                    .applied()
+                    .designation
+                    .is_some_and(|designation| designation.node_id == node.id())
+            }) && node.check().is_ok()
+        });
+        found.is_some()
+    })
+    .await;
+    found.expect("a first primary")
+}
+
 pub(crate) fn epoch(value: u64) -> LeadershipEpochV1 {
     LeadershipEpochV1::new(value).unwrap()
 }

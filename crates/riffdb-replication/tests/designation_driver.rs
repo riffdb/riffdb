@@ -9,7 +9,7 @@ mod control_net;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use control_net::{BASE, Net, Node, config, eventually, form_group_with, init};
+use control_net::{BASE, Net, Node, config, eventually, first_primary, form_group_with, init};
 use riffdb_replication::rpc::{ControlFrontierPosition, ControlFrontierSource};
 use riffdb_replication::{ControlDesignee, ControlPlane};
 use riffdb_storage_api::control_store::{
@@ -135,7 +135,7 @@ async fn two_survivors_designate_the_holder_of_every_quorum_acknowledged_commit(
         auto_failover: true,
     };
     form_group_with(&net, &mut nodes, config(), init_with(quorum)).await;
-    let data = (0..3)
+    let mut data = (0..3)
         .map(|_| Arc::new(DataPlane::default()))
         .collect::<Vec<_>>();
     for plane in &data {
@@ -144,11 +144,12 @@ async fn two_survivors_designate_the_holder_of_every_quorum_acknowledged_commit(
     for (node, plane) in nodes.iter().zip(&data) {
         attach(node.plane(), plane);
     }
-    // The first leader has no designation yet: it designates itself.
-    eventually("the first primary is designated and admits", || {
-        nodes[0].check().is_ok()
-    })
-    .await;
+    // The first leader has no designation yet: it designates itself. From
+    // here node 0 is that primary, node 1 the quorum holder and node 2 the
+    // stale voter, whichever node led.
+    let primary = first_primary(&nodes).await;
+    nodes.rotate_left(primary);
+    data.rotate_left(primary);
     let first = nodes[0].plane().applied().designation.unwrap();
     assert_eq!(first.node_id, nodes[0].id());
     assert_eq!(first.kind, ControlDesignationKindV1::Continue);
@@ -306,14 +307,15 @@ fn quorum_auto() -> ControlReplicationPolicyV1 {
 }
 
 /// Starts three voters under `policy`, each reporting (BASE, 10), and waits
-/// for node 0's first designation.
+/// for the first designation; the returned nodes and data planes start with
+/// the first primary's.
 async fn three_designated(
     net: &Net,
     policy: ControlReplicationPolicyV1,
 ) -> (Vec<Node>, Vec<Arc<DataPlane>>, u64) {
     let mut nodes = (0..3).map(|_| Node::create()).collect::<Vec<_>>();
     form_group_with(net, &mut nodes, config(), init_with(policy)).await;
-    let data = (0..3)
+    let mut data = (0..3)
         .map(|_| Arc::new(DataPlane::default()))
         .collect::<Vec<_>>();
     for plane in &data {
@@ -322,10 +324,10 @@ async fn three_designated(
     for (node, plane) in nodes.iter().zip(&data) {
         attach(node.plane(), plane);
     }
-    eventually("the first primary is designated and admits", || {
-        nodes[0].check().is_ok()
-    })
-    .await;
+    // Node 0 is the first primary from here, whichever node led.
+    let primary = first_primary(&nodes).await;
+    nodes.rotate_left(primary);
+    data.rotate_left(primary);
     let epoch = nodes[0].plane().applied().designation.unwrap().epoch.get();
     (nodes, data, epoch)
 }
