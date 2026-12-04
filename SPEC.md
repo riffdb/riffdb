@@ -11040,7 +11040,11 @@ behavior:
 - `RAP-006`: Policy MUST run before selection, hydration, pagination, cursor
   advancement, count, grouping, aggregation, FTS/vector ranking/statistics/
   snippets, live diff, contextual hydration, available-command presentation,
-  or principal-scoped export.
+  or principal-scoped export. An indexed selection binding over a protected
+  entity MUST choose only among candidates its binding operation's policy
+  admits, evaluated in canonical index order in the selection's read view, so
+  that its outcome equals the outcome with every hidden candidate absent
+  (ADR-0425).
 - `RAP-007`: Unauthorized rows MUST have indistinguishable absence and MUST NOT
   affect released count, rank, page identity, cursor, aggregate, output,
   diagnostic, or observable work class beyond an explicitly accepted bounded-
@@ -11050,7 +11054,10 @@ behavior:
   with nothing persisted. Occupancy disclosed by create, initialize, unique,
   delete-restrict, and cascade checks is the accepted bounded inference for
   commands, and no command discloses a hidden row's field values, version, or
-  count (ADR-0424).
+  count (ADR-0424). For indexed selection, the accepted bounded inference is
+  that a prefix holding the fixed inspection ceiling of hidden candidates ahead
+  of every admitted one ends the command with the resource-limit failure, which
+  carries no count, position, or key (ADR-0425).
 - `RAP-008`: Protected output MUST revalidate current policy/capability revision
   before release. Revocation/narrowing MUST remove no-longer-visible live values
   and close or reset streams before further delivery.

@@ -1,11 +1,11 @@
 ---
 adr: "0425"
 title: Indexed Selection Chooses Only Among Rows Its Policy Admits
-status: proposed
+status: accepted
 tier: guarantee
 date: 2026-12-04
-accepted: null
-acceptance: null
+accepted: "2026-12-04"
+acceptance: 'maintainer, in session, 2026-12-04: exact text accepted as it stands at a312bb1cb, including its read-validation change and its amendments of ADR-0264, ADR-0333 and ADR-0424'
 requires: [ADR-0424, ADR-0264, ADR-0333, ADR-0111, ADR-0003, ADR-0174]
 amends:
   - ADR-0264 decisions 4 and 10, by letting a selector on a protected entity pass over candidates its Update policy hides, within a fixed inspection ceiling, instead of refusing the command at the first hidden candidate (decisions 1 to 3).
@@ -30,6 +30,8 @@ review_triggers:
   - A mutate first selection, empty outcome or ceiling failure commits without re-proving each inspected candidate's decision, or a changed decision is answered other than by rollback and reevaluation.
   - Selection policy filtering adds a conflict key, acquires a hidden candidate's keys, or changes commit order or conflict ownership.
   - A hidden candidate's field values leave the selection read view or reach the runtime.
+struck_obligations:
+  24f4815247bb2f6c3cdd219e2c85a9f3890a3b989cce06dcccd73cd74a845276: "Applied to SPEC RAP-006 and RAP-007 in the acceptance commit, so no package work remains."
 ---
 # ADR-0425: Indexed Selection Chooses Only Among Rows Its Policy Admits
 
