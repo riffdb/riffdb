@@ -44997,6 +44997,80 @@ work_packages:
     interface_safety: No application, CLI, MCP, SDK or configuration surface gains an option; no caller can choose where a locator lives, defer its rows, read another view's rows or make the cache answer absence.
     scale: Locator memory is the 16 MiB cache plus overlay entries under the existing ceiling; a prune step deletes at most 1,536 rows; startup does no history-proportional locator work.
   human_review_triggers: *id001
+  closure:
+    status: awaiting_performance_gate
+    requirements_satisfied: [TXN-042, STO-031, STO-032, REC-001, REC-005]
+    evidence: Proofs at the public boundary, RED on main 83debc5ad first - OBL-0420-8
+      a_store_without_the_locator_table_is_refused_before_open and OBL-0420-4
+      online_retention_removes_every_locator_row_of_a_pruned_command RED as
+      TableDoesNotExist("command_locators"); OBL-0420-3
+      locator_rows_commit_with_their_command_at_every_crash_point RED as "the store has no
+      COMMAND_LOCATORS table"; OBL-0420-5 reopen_reaches_readiness_without_locator_construction RED
+      at readiness; OBL-0420-1 writes_past_the_former_locator_ceiling_keep_memory_flat RED as
+      UnexpectedEof from the daemon past the lowered former ceiling. OBL-0420-2
+      captured_read_keeps_outcome_and_provenance_after_online_retention passes on main, as the
+      coordinator accepted - the captured read was already correct under the pool; it now proves the
+      table path. OBL-0420-7 cached_locator_never_answers_for_another_view is RED by mutation (its
+      test-fixtures hooks do not exist on main) - trusting the cached segment unverified failed with
+      CorruptData. OBL-0420-9 a_reopen_after_delivering_a_backlog_enumerates_only_the_backlog. All
+      GREEN on the branch, the daemon proofs in 115 s and 500 s. Decision 9 -
+      validation_and_scrub_refuse_a_planted_bad_derived_row RED with the scan checks removed
+      (MissingLocator refused nothing). Amendment 1 and 2 - an_online_step_stops_at_the_locator_delete_cap,
+      an_online_step_removes_a_segment_over_the_locator_cap_alone,
+      an_online_step_deletes_remaining_pending_outbox_rows_of_pruned_events,
+      prune_frame_bounds_its_locator_deletes and the frozen
+      journal-frame-prune-locator-deletes-v1.hex vector. Write-side audit - every writer of COMMITS,
+      OUTBOX and OUTBOX_STATUS derives in the same transaction through
+      changelog_v3_write::apply_mutation or copies whole files or tables;
+      follower_bootstrap_and_receipts_derive_exact_locator_and_pending_rows,
+      restore_from_backup_keeps_exact_locator_and_pending_rows and
+      archive_replay_derives_exact_locator_and_pending_rows each RED with its derivation removed
+      (CorruptData, MissingCrossLink x3, MissingCrossLink and CrossLinkMismatch). Follower fail-closed
+      ruling - a_received_status_put_without_its_prior_pending_row_is_refused. The riffdb-storage-redb
+      lib ran three consecutive times at --test-threads 4 (see the PR note for counts); clippy -D
+      warnings and fmt clean. The C3D performance gate and the 2,000,000-command run are pending and
+      owned by the coordinator; this closure becomes complete only once they are recorded.
+    decisions_taken:
+    - Prune-frame decode bound counts covered events from the tombstone's events_count, since
+      segment-owned events have no EVENTS deletes - proposed as ADR-0420 Amendment 2 and accepted at
+      the f3a527f6b text (main bc7db53df, c0fbfa4d8).
+    - Both online planners cap a step by the summed manifest entries of the segments it removes,
+      always admitting one segment alone (provisional).
+    - Hardened and offline retention delete and rewrite locator rows segment by segment and remove
+      OUTBOX_PENDING range rows one at a time, never buffering the range (coordinator ruling).
+    - A follower's received status put with a missing prior OUTBOX_PENDING row is CorruptData,
+      never repaired (coordinator ruling).
+    - Derived-row length comparison runs only when the structural walk has no checkpoint skip;
+      planted-defect tests use corruption_refusal plus complete validation (provisional).
+    - The locator cache census is a riffdb-locator-census-v1 diagnostic at graceful shutdown, and
+      the test-fixtures RIFFDB_TEST_LOCATOR_CACHE_BYTES can only lower the 16 MiB bound
+      (provisional).
+    - Provider accounting moved to its own ProviderFamily under ADR-0266; locator_memory.rs,
+      ChargedLocatorAllocation, transient_index_rebuilds and the history-fallback counters, the
+      native-dependency port and AwaitingNativeDependency are deleted (coordinator ruling).
+    - Dead durable fields removed with no compatibility fields - the stage-journal witness's
+      locator_snapshot_sha256 (journal format 2, format 1 refused) and the cutover-intent locator
+      flag (bit 0b10 now refused); the LocatorSettled crash boundary is gone (coordinator ruling).
+    - Legacy journal test fixtures carry segments and administration frontiers consistent with the
+      stored sequence; no lenient derivation (coordinator ruling).
+    - OBL-0327-3 to 6 withdrawn from ADR-0327 (6e769a70d) and OBL-0335-2 and 3 from ADR-0335
+      (c5be1adf8), both coordinator-approved; c5be1adf8 is listed for the maintainer's review.
+      assert_readiness_path_rebuild_census keeps its name for OBL-0156-1/2 and OBL-0165-1/2
+      (coordinator-approved).
+    - allowed_paths widened in a separate commit (ea9e8a6eb) for the compatibility and endurance
+      docs, migration_delta.rs and the release manifests and notes; the rebase reordered the fixture
+      commits for human review to be951d882, 2bfb8e5c7 and b38daeec3.
+    hazards:
+    - scripts/check-dirty-recovery-evidence and scripts/wp705-lifecycle-referee still read
+      transient_index_rebuilds from evidence JSON; retained evidence passes, but a new capture from
+      the census lacks the field and is refused. Outside WP-1015's paths; needs a follow-up.
+    - riffdb-service keeps InitialNativeDependencyPort and with_initial_native_dependency; production
+      installs no implementer, so every request is Ready. Delete in a follow-up.
+    - crates/riffdb-storage-redb/tests/architecture.rs still asserts store.rs has no
+      fresh_locator_history_fallback_scans; it passes trivially.
+    - The online-backup restore and the promotion and demotion cutovers have no derived-row test of
+      their own; they share the tested apply_mutation path or copy whole tables.
+    - WP-1016 edits Budget::admit; whichever package merges second reconciles.
 
 - id: WP-1016
   name: Storage capacity refusals are typed, logged and never StorageUnavailable
