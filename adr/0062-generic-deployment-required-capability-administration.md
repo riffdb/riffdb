@@ -85,6 +85,37 @@ partitions, and only the contract and health permissions needed to author and
 deploy the first application. Application-specific authority is created or
 bound only after that application contract is active.
 
+### Amendment 1: maintenance before deployment is refused for its cause (accepted 2026-12-04; exact text accepted in session at 53e64dcd3)
+
+This record withholds offline maintenance in `DeploymentRequired` but names no
+answer, and the route answers the absent admission as the retryable
+`StorageUnavailable`. `riffdb backup create` on a database that was just
+bootstrapped and has no contract therefore tells the operator to retry, and no
+retry succeeds until a contract is deployed. The same answer reaches
+`backup restore`, `backup retire`, `storage scrub` and `backup operation`.
+
+1. **Typed refusal.** In `DeploymentRequired` every offline-maintenance RPC
+   (create, restore, archive restore, retire, scrub, and operation status) is
+   refused before any receipt, read or authorization with the non-retryable
+   `ContractMismatch` (`FailedPrecondition`): the database has no active
+   contract. Deploy one, then repeat the request. Nothing is written.
+2. **Unchanged.** The `DeploymentRequired` allowlist above is unchanged:
+   offline maintenance stays withheld. Maintenance contention, drain, cutover
+   and storage failures on a `Ready` database keep `StorageUnavailable`. An
+   empty or corrupt target keeps the recovery restore path of ADR-0050.
+3. **Restore into a bootstrapped database.** An operator who bootstrapped a
+   fresh server and wants a backup restored into it deploys any contract first,
+   or restores into an empty target through recovery mode. The documentation
+   says so.
+4. **Proof.** A process test against a just-bootstrapped daemon: each
+   maintenance RPC answers `ContractMismatch`, writes no receipt, and the same
+   create succeeds after the first contract deploys.
+
+Options considered: admitting backup create before deployment (a backup of
+only the bootstrap capability) reverses the rejected alternative below that
+keeps maintenance out of the closed pre-deployment lifecycle; a new public
+error kind or operator remedy reaches every SDK for one lifecycle state.
+
 ## Consequences
 
 - Source installation can leave the database generic and empty while producing
