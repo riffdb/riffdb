@@ -62,10 +62,11 @@ still behind the required sequence when the `wait` ends answers the typed
 storage error, and a retry with the same sequence is safe. When the request
 deadline ends first, the call fails with the deadline error instead.
 
-A named query over an event projection (`source projected <ProjectionName>`
-with `freshness causal ... max_wait_ms N`) waits the same way, until the
-earlier of `max_wait_ms` and the request deadline. It keeps observing the
-projection while it advances, at most 64 times per second. A projection still
+A named query over an event or columnar projection
+(`source projected <ProjectionName>` with `freshness causal ... max_wait_ms N`)
+waits the same way, until the earlier of `max_wait_ms` and the request
+deadline. It keeps observing the projection while it publishes, however many
+times, at most 64 times per second. A projection still
 behind the caller's commit when `max_wait_ms` ends returns
 `FreshnessUnsatisfied`, never a storage error, and a retry is safe. When the
 request deadline ends first, the call fails with the deadline error instead.

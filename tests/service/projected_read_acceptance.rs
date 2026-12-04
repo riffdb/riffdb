@@ -26,13 +26,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use riffdb_columnar::QueryBudget;
-use riffdb_errors::PublicErrorKind;
+use riffdb_errors::{ApplicationErrorCode, PublicErrorKind};
 use riffdb_service::{
     CommandApplication, ExecuteCommandRequest, ExecuteCommandResult, ExecuteProjectedQueryRequest,
-    ExecuteProjectedQueryResult, ExecuteSymbolicQueryResult, ProjectedAggregateOp,
-    ProjectedAggregateValue as AggregateValue, ProjectedColumnPredicate, ProjectedGroupBySpec,
-    ProjectedQueryApplication, ProjectedQueryBody, QueryResult, SymbolicContractSelector,
-    SymbolicQueryApplication, SymbolicResultField,
+    ExecuteProjectedQueryResult, ExecuteSymbolicQueryResult, NamedSymbolicQueryRequest,
+    ProjectedAggregateOp, ProjectedAggregateValue as AggregateValue, ProjectedColumnPredicate,
+    ProjectedGroupBySpec, ProjectedQueryApplication, ProjectedQueryBody, QueryResult,
+    SubmittedValue, SymbolicContractSelector, SymbolicQueryApplication, SymbolicQueryParameters,
+    SymbolicResultField,
 };
 use riffdb_types::{
     CanonicalValue, CommitSequence, CommitToken, FreshnessPolicy, FrontierPosition,
@@ -887,6 +888,164 @@ fn revocation_mid_wait_denies_at_the_post_wake_safe_point() {
 /// projected reads answer from different machinery, so an empty write set
 /// yields an empty board on both (guards against accidentally wiring one path
 /// into the other in the harness).
+/// A named query over the board columnar projection that waits causally for
+/// the caller's commit.
+const BOARD_FRESH_QUERY: &str = r#"
+query BoardFresh(
+    $organization_id: Ticket.organization_id,
+    $project_id: Ticket.project_id,
+) {
+    source projected board
+    freshness causal inherit_session_commit true max_wait_ms 5000
+
+    many tickets from Ticket
+        where organization_id == $organization_id
+          && project_id == $project_id
+        take 50
+
+    return Found { tickets: tickets { ticket_id title } }
+    outcomes Found
+}
+"#;
+
+/// A board harness serving [`BOARD_FRESH_QUERY`], with one published seed and
+/// one ticket committed behind a paused projection. Returns the named request
+/// that waits for that ticket's commit.
+async fn board_fresh_behind_paused_projection(
+    org: [u8; 16],
+    project: [u8; 16],
+) -> (ServiceHarness, NamedSymbolicQueryRequest) {
+    let (harness, module_hash) =
+        ServiceHarness::columnar_board_named_query("BoardFresh", BOARD_FRESH_QUERY);
+    let seeded = harness.create_note_request("board-fresh-seed", org, uuid(0xc4), "seed");
+    let seeded_sequence = journaled(&harness, 0x70, seeded).await;
+    harness
+        .board_columnar()
+        .wait_until_applied(seeded_sequence, Duration::from_secs(10));
+    harness.board_columnar().set_apply_enabled(false);
+    let request = harness.create_ticket_request(
+        "board-fresh",
+        org,
+        uuid(0x87),
+        project,
+        uuid(0x52),
+        uuid(0x53),
+        "Open",
+        "board-fresh",
+    );
+    let sequence = journaled(&harness, 0x71, request).await;
+    assert!(
+        harness.board_columnar().published_position() < FrontierPosition::AppliedThrough(sequence),
+        "paused apply must be strictly behind the write"
+    );
+    let named = NamedSymbolicQueryRequest::new(
+        SymbolicContractSelector::active(),
+        "BoardFresh".to_owned(),
+        Some(module_hash),
+        SymbolicQueryParameters::new(BTreeMap::from([
+            ("organization_id".to_owned(), SubmittedValue::Uuid(org)),
+            ("project_id".to_owned(), SubmittedValue::Uuid(project)),
+        ]))
+        .expect("board parameters"),
+    )
+    .expect("named board request")
+    .with_minimum_application_head(sequence.get());
+    (harness, named)
+}
+
+/// A named query over a columnar projection that publishes more than 64
+/// times within `max_wait_ms`, still behind the caller's commit, and then
+/// catches up keeps waiting, paced per second, and answers from the fresh
+/// snapshot instead of refusing as unsatisfied while time remains.
+#[test]
+fn columnar_wait_through_more_than_64_publications_answers() {
+    run_async_threads(4, async move {
+        const BEHIND_PUBLICATIONS: usize = 80;
+        let org = uuid(0x42);
+        let project = uuid(0x54);
+        let (mut harness, request) = board_fresh_behind_paused_projection(org, project).await;
+        let observed_before = harness.board_columnar().observations();
+        harness
+            .board_columnar()
+            .publish_behind_then_catch_up(BEHIND_PUBLICATIONS);
+        harness.control_projection_pacing();
+        let (context, _cancellation) = harness.context(0x72);
+
+        let result = harness
+            .service
+            .execute_named_symbolic_query(context, request)
+            .await
+            .unwrap_or_else(|failure| {
+                panic!(
+                    "a columnar wait that keeps seeing publications is answered, not refused: {:?}",
+                    failure
+                        .public_error()
+                        .and_then(|error| error.application_code_hint())
+                )
+            });
+
+        assert_eq!(result.outcome(), "Found");
+        let Some(SymbolicResultField::Many(tickets)) = result.fields().get("tickets") else {
+            panic!("board query returns many tickets");
+        };
+        assert_eq!(tickets.len(), 1, "the awaited ticket is served");
+        assert_eq!(
+            harness.board_columnar().observations() - observed_before,
+            BEHIND_PUBLICATIONS + 1,
+            "one observation per publication, then the caught-up one"
+        );
+        assert_eq!(
+            harness.projection_paced_waits(),
+            1,
+            "the 64 wakes of the first window are followed by one pacing wait"
+        );
+        harness.board_columnar().assert_no_apply_error();
+        harness.stop_coordinator();
+    });
+}
+
+/// A named query over a columnar projection that publishes nothing ends at
+/// its wait deadline with the documented `FreshnessUnsatisfied`, from one
+/// final observation, never with the request deadline.
+#[test]
+fn stalled_columnar_wait_is_unsatisfied_at_its_deadline() {
+    run_async_threads(4, async move {
+        let org = uuid(0x43);
+        let project = uuid(0x55);
+        let (mut harness, request) = board_fresh_behind_paused_projection(org, project).await;
+        harness.control_projection_deadline();
+        let observed_before = harness.board_columnar().observations();
+        let (context, _cancellation) = harness.context(0x73);
+        let service = harness.service.clone();
+        let invocation =
+            tokio::spawn(
+                async move { service.execute_named_symbolic_query(context, request).await },
+            );
+
+        harness.wait_for_projection_waiters(1).await;
+        harness.elapse_projection_deadline();
+        let failure = invocation
+            .await
+            .expect("service task does not panic")
+            .expect_err("a projection still behind at the deadline is unsatisfied");
+
+        assert_eq!(
+            failure
+                .public_error()
+                .and_then(|error| error.application_code_hint()),
+            Some(ApplicationErrorCode::FreshnessUnsatisfied),
+            "the wait deadline answers the typed freshness refusal, not {failure:?}"
+        );
+        assert_eq!(
+            harness.board_columnar().observations() - observed_before,
+            2,
+            "the registered observation, then one final observation at the deadline"
+        );
+        harness.board_columnar().set_apply_enabled(true);
+        harness.stop_coordinator();
+    });
+}
+
 #[test]
 fn empty_board_is_empty_on_both_paths() {
     run_async_threads(4, async move {

@@ -6229,6 +6229,18 @@ query BoardPage(
 "#;
 
 pub(crate) const BOARD_PROJECTION_NAME: &str = "board";
+
+/// The board contract with the board columnar projection declared, so named
+/// queries can read it through `source projected board`.
+fn board_source_with_columnar_projection() -> String {
+    let body = TICKETDESK_BOARD_SOURCE
+        .trim_end()
+        .strip_suffix('}')
+        .expect("board contract closes with a brace");
+    format!(
+        "{body}\n  columnar_projection {BOARD_PROJECTION_NAME} {{\n    source entity Ticket\n    fields (project_id, reporter_id, assignee_id, status, title, story_points, cost)\n  }}\n}}\n"
+    )
+}
 pub(crate) const BOARD_HISTORY_INCARNATION: u64 = 1;
 /// Board select order used by the projected path (ticket_id arrives via PK).
 pub(crate) const BOARD_SELECT: [&str; 5] = [
@@ -6326,7 +6338,7 @@ impl AuditDatabase {
     /// Board-contract twin of [`AuditDatabase::create`]; also resolves the
     /// `CreateNote` plan so irrelevant-entity commands run through the same
     /// real coordinator.
-    fn create_board() -> (Self, ResolvedExecutablePlan) {
+    fn create_board(source: String) -> (Self, ResolvedExecutablePlan) {
         let scope = new_database_scope();
         let path = scope.path().join("database.redb");
         let mut store = RedbStore::open(&path).expect("create board harness database");
@@ -6336,7 +6348,6 @@ impl AuditDatabase {
                 .expect("initialize board harness database"),
             DatabaseInitializationResult::Installed(database_id())
         );
-        let source = TICKETDESK_BOARD_SOURCE.to_owned();
         let checked_bundle = ValidatedContractBundle::from_compiler_bundle(
             compile_contract_source(&source).expect("compile board contract"),
         )
@@ -6433,6 +6444,10 @@ pub(crate) struct HarnessColumnar {
     stop: Arc<AtomicBool>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     last_apply_error: Arc<Mutex<Option<String>>>,
+    /// Observations still to be followed by a publication notification
+    /// before the board catches up; `None` leaves observation uncontrolled.
+    behind_publications: Mutex<Option<usize>>,
+    observations: AtomicUsize,
 }
 
 impl HarnessColumnar {
@@ -6512,7 +6527,46 @@ impl HarnessColumnar {
             stop,
             worker: Mutex::new(Some(worker)),
             last_apply_error,
+            behind_publications: Mutex::new(None),
+            observations: AtomicUsize::new(0),
         })
+    }
+
+    /// Deterministic publication schedule for a paused board: each of the
+    /// next `publications` observations is followed by a notification, as if
+    /// a commit before the caller's had just been published, so the waiter
+    /// wakes still behind. The observation after them applies every
+    /// available commit first and sees the board caught up.
+    pub(crate) fn publish_behind_then_catch_up(&self, publications: usize) {
+        *self
+            .behind_publications
+            .lock()
+            .expect("behind publications mutex") = Some(publications);
+    }
+
+    /// Observations served through [`ColumnarProjectionPort::observe`].
+    pub(crate) fn observations(&self) -> usize {
+        self.observations.load(Ordering::Acquire)
+    }
+
+    /// `Some(true)` when this observation is followed by a notification.
+    fn observe_scheduled(&self) -> Option<bool> {
+        let mut schedule = self
+            .behind_publications
+            .lock()
+            .expect("behind publications mutex");
+        let remaining = schedule.as_mut()?;
+        if *remaining == 0 {
+            *schedule = None;
+            self.engine
+                .lock()
+                .expect("board engine mutex")
+                .apply_available(&self.shared)
+                .expect("board catches up from live storage");
+            return Some(false);
+        }
+        *remaining -= 1;
+        Some(true)
     }
 
     fn read_head(&self) -> Result<FrontierPosition, ColumnarPortError> {
@@ -6580,6 +6634,8 @@ impl ColumnarProjectionPort for HarnessColumnar {
         if projection_name != BOARD_PROJECTION_NAME {
             return Err(ColumnarPortError::Integrity);
         }
+        self.observations.fetch_add(1, Ordering::AcqRel);
+        let notify_after = self.observe_scheduled() == Some(true);
         // Head from storage without holding the engine lock (adapter shape).
         let head_position = self.read_head()?;
         let head = ProjectionFrontier::new(BOARD_HISTORY_INCARNATION, head_position);
@@ -6603,6 +6659,11 @@ impl ColumnarProjectionPort for HarnessColumnar {
             )
         };
         // Engine lock dropped before return; callers query the Arc snapshot.
+        if notify_after {
+            self.notifier
+                .notify(BOARD_PROJECTION_NAME)
+                .map_err(|_| ColumnarPortError::Integrity)?;
+        }
         Ok(observation)
     }
 
@@ -6653,7 +6714,51 @@ impl ServiceHarness {
     /// Board acceptance harness: real coordinator + real redb storage + real
     /// symbolic executor over that storage + real columnar apply + real policy.
     pub(crate) fn columnar_board() -> Self {
-        let (database, note_plan) = AuditDatabase::create_board();
+        Self::compose_columnar_board(TICKETDESK_BOARD_SOURCE.to_owned(), None).0
+    }
+
+    /// Board harness whose contract declares the board columnar projection
+    /// and whose active query module holds one named query over it, with the
+    /// permission to execute it.
+    pub(crate) fn columnar_board_named_query(
+        query_name: &str,
+        query_source: &str,
+    ) -> (Self, riffdb_types::QueryModuleHash) {
+        let (harness, module_hash) = Self::compose_columnar_board(
+            board_source_with_columnar_projection(),
+            Some((query_name, query_source)),
+        );
+        (harness, module_hash.expect("named board query module"))
+    }
+
+    fn compose_columnar_board(
+        source: String,
+        named_query: Option<(&str, &str)>,
+    ) -> (Self, Option<riffdb_types::QueryModuleHash>) {
+        let (database, note_plan) = AuditDatabase::create_board(source);
+        let mut named_permissions = Vec::new();
+        let mut module_hash = None;
+        let query_modules = named_query.map(|(query_name, query_source)| {
+            let validated = database.active_catalog.bundle().clone();
+            let candidate = riffdb_query_module::QueryModuleCandidate::new(
+                riffdb_query_module::QueryModuleName::new("board_reads").expect("module name"),
+                riffdb_query_module::QueryModuleVersion::new(1).expect("module version"),
+                vec![
+                    riffdb_query_module::NamedQuerySource::new(query_name, query_source)
+                        .expect("board query source"),
+                ],
+            )
+            .expect("board module candidate");
+            let module = ValidatedQueryModule::compile(candidate, &validated)
+                .expect("board query module compiles");
+            module_hash = Some(module.identity());
+            named_permissions.push(CapabilityPermissionV1::ExecuteNamedQuery(
+                validated.lineage().clone(),
+                module.identity(),
+                riffdb_types::QueryOperationName::new(query_name).expect("query name"),
+            ));
+            Arc::new(FixedQueryModulePort::new(module)) as Arc<dyn QueryModuleReadPort>
+        });
         let command_reference = database.executable_plan.reference();
         let capability_order = Arc::new(Mutex::new(Vec::new()));
         let discovery_order = Arc::new(Mutex::new(Vec::new()));
@@ -6668,7 +6773,7 @@ impl ServiceHarness {
             true,
             Arc::clone(&capability_order),
             Arc::clone(&discovery_order),
-            Vec::new(),
+            named_permissions,
         ));
         let ports = Arc::new(HarnessPorts::new(
             ReadCommitMode::ImmediateNotFound,
@@ -6718,6 +6823,10 @@ impl ServiceHarness {
                 as Arc<dyn riffdb_query_executor::QueryExecutionPort>,
         )
         .with_columnar(Arc::clone(&columnar) as Arc<dyn ColumnarProjectionPort>);
+        let providers = match query_modules {
+            Some(modules) => providers.with_query_modules(modules),
+            None => providers,
+        };
         let identity = ServiceIdentity::new(
             database_id(),
             environment(),
@@ -6739,7 +6848,7 @@ impl ServiceHarness {
         );
         let (service, pre_bootstrap) =
             RiffDbService::compose(identity, process, executors, providers);
-        Self {
+        let harness = Self {
             service,
             policy,
             ports,
@@ -6762,7 +6871,8 @@ impl ServiceHarness {
                 live_query_clock: None,
             },
             database,
-        }
+        };
+        (harness, module_hash)
     }
 
     /// Real columnar runtime attached by [`ServiceHarness::columnar_board`].

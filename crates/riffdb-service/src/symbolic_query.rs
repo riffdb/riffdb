@@ -90,7 +90,11 @@ use crate::query_discovery_operations::{
     prepare_selected_contract, prepare_selected_contract_for_query,
     read_active_query_module_for_discovery,
 };
-use crate::wait::{ControlledWaitError, wait_with_control};
+use crate::wait::{
+    ControlledWaitError, MAX_PROJECTION_WAIT_OBSERVATIONS_PER_WINDOW,
+    PROJECTION_WAIT_OBSERVATION_WINDOW, ProjectionOperationWaitError,
+    wait_for_projection_operation, wait_with_control,
+};
 use crate::{
     ApplicationCatalogCursorLookup, ApplicationCatalogCursorState, AuthoritativeReadError,
     ContractSelection, CursorAccessError, CursorContractIdentity, CursorToken,
@@ -4597,7 +4601,6 @@ async fn fetch_columnar_projection_candidate_rows(
     Option<(riffdb_types::EntityTypeId, Vec<riffdb_types::EntityKey>)>,
 )> {
     const OPERATION: ServiceOperationV1 = ServiceOperationV1::ExecuteQuery;
-    const MAX_OBSERVATIONS: usize = 64;
     let Some(columnar) = service.providers.columnar.as_ref() else {
         return Err(PublicError::storage_unavailable().into());
     };
@@ -4651,8 +4654,15 @@ async fn fetch_columnar_projection_candidate_rows(
     };
 
     let observation = if minimum_epoch.is_some() && !max_wait.is_zero() {
-        let mut chosen = None;
-        for _ in 0..MAX_OBSERVATIONS {
+        // Only the wait deadline ends the wait. Wakes are paced per window so
+        // a projection that keeps publishing cannot drive unbounded policy
+        // reloads; at the deadline one final observation answers.
+        let scheduler = service.providers.deadline_scheduler.as_ref();
+        let mut window_end = Instant::now()
+            .checked_add(PROJECTION_WAIT_OBSERVATION_WINDOW)
+            .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
+        let mut window_observations = 0usize;
+        loop {
             if context.control().is_cancelled() {
                 return Err(ServiceFailure::Cancelled);
             }
@@ -4681,8 +4691,7 @@ async fn fetch_columnar_projection_candidate_rows(
                 });
             if ready_and_satisfied {
                 drop(registration);
-                chosen = Some(obs);
-                break;
+                break obs;
             }
             if matches!(
                 obs.lifecycle(),
@@ -4699,27 +4708,60 @@ async fn fetch_columnar_projection_candidate_rows(
             }
             if Instant::now() >= wait_deadline {
                 drop(registration);
-                chosen = Some(obs);
-                break;
+                break obs;
             }
-            let wake = registration
-                .wait_controlled_async(wait_deadline, &cancellation)
-                .await
-                .map_err(|_| service.internal_failure(OPERATION, InternalDefect::LowerIntegrity))?;
+            let wake = match wait_for_projection_operation(
+                context.control(),
+                scheduler,
+                Some(wait_deadline),
+                registration.wait_controlled_async(wait_deadline, &cancellation),
+            )
+            .await
+            {
+                Ok(wake) => wake.map_err(|_| {
+                    service.internal_failure(OPERATION, InternalDefect::LowerIntegrity)
+                })?,
+                Err(ProjectionOperationWaitError::Controlled(err)) => {
+                    return Err(controlled_failure(err));
+                }
+                Err(ProjectionOperationWaitError::ProjectionDeadlineElapsed) => {
+                    crate::ColumnarWake::TimedOut
+                }
+            };
             match wake {
                 crate::ColumnarWake::Cancelled => return Err(ServiceFailure::Cancelled),
-                crate::ColumnarWake::TimedOut => {
-                    chosen = Some(observe_once()?);
-                    break;
-                }
+                crate::ColumnarWake::TimedOut => break observe_once()?,
                 crate::ColumnarWake::Notified => {
                     begun.reauthorize_read(service, context).await?;
                 }
             }
-        }
-        match chosen {
-            Some(obs) => obs,
-            None => observe_once()?,
+            window_observations += 1;
+            if window_observations >= MAX_PROJECTION_WAIT_OBSERVATIONS_PER_WINDOW {
+                // The window's wakes are used: wait for the next window. A
+                // deadline during pacing leads to the final observation.
+                match wait_for_projection_operation(
+                    context.control(),
+                    scheduler,
+                    Some(wait_deadline),
+                    scheduler.wait_until(window_end),
+                )
+                .await
+                {
+                    Ok(()) => {}
+                    Err(ProjectionOperationWaitError::Controlled(err)) => {
+                        return Err(controlled_failure(err));
+                    }
+                    Err(ProjectionOperationWaitError::ProjectionDeadlineElapsed) => {
+                        break observe_once()?;
+                    }
+                }
+                window_end = Instant::now()
+                    .checked_add(PROJECTION_WAIT_OBSERVATION_WINDOW)
+                    .ok_or_else(|| {
+                        service.internal_failure(OPERATION, InternalDefect::ProofMismatch)
+                    })?;
+                window_observations = 0;
+            }
         }
     } else {
         observe_once()?
