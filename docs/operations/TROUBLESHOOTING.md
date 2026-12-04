@@ -19,10 +19,8 @@ inside the database.
 
 Startup automatically selects verified clean validation, bounded dirty recovery
 or complete validation from its checked evidence. An abrupt stop can also require
-storage-engine repair proportional to file size. After bounded readiness,
-locator-dependent operations can return typed unavailable while the admitted
-background directory construction finishes; bounded metadata reads remain
-available. Do not remove or modify private metadata to select a different path.
+storage-engine repair proportional to file size. Command locators are durable
+rows, so readiness never waits on locator construction. Do not remove or modify private metadata to select a different path.
 See [Startup Integrity and Clean Restarts](STARTUP-INTEGRITY.md).
 
 If stderr reports `RDB-CONFIG-0001` saying the data directory is owned by

@@ -52,26 +52,24 @@ after an abrupt stop does not require a storage-engine repair walk proportional
 to database file size unless the engine's two-phase root slots themselves fail
 validation and fall back to full repair.
 
-At every journal checkpoint, asynchronous checkpoint installation, locator
-builder completion, and graceful close, RiffDB atomically writes a checksummed
-command-locator snapshot sidecar (`<db>.locator.riffsnapshot`) bound to the
-database identity, history incarnation, record-registry digest, retention
-watermark, and checkpointed frontiers. On a bounded clean or dirty start, when a
-verified snapshot sidecar matches the open database's lineage and checkpointed
-prefix `C`, startup loads the checkpointed segment directory from the sidecar,
-folds only the uncheckpointed `COMMITS` suffix `(C, P]`, and publishes
-`LocatorCapability::Complete` immediately at readiness. If the sidecar is
-missing, truncated, checksum-invalid, or lineage-mismatched, startup logs the
-fallback and starts the admitted background constructor to rebuild exact command
-locators from `COMMITS` without failing readiness. Until the directory is
-complete, operations that require it, including command writes and exact outcome
-or provenance reads, return typed unavailable; they do not report an incomplete
-lookup as absence. Bounded metadata reads remain available. The first dependent
-request cannot trigger a synchronous history walk. A full startup completes the
-directory for its exact source before handoff.
+Command locators are rows of the `command_locators` table in `database.redb`
+(ADR-0420). Each command's rows, which locate its idempotency, provenance,
+audit and event members, are written in the same redb transaction as its
+`COMMITS` segment or stub: at journal checkpoint, Hardened and direct-lane
+commit, follower materialization, and restore. Commands still in the
+unmaterialized journal suffix answer from the journal overlay. Startup builds,
+loads or folds no locator directory, and there is no locator sidecar file, so a
+reopened store serves command writes and exact outcome and provenance reads at
+readiness whatever its retained history. Every lookup reads through the caller's
+own pinned view; a row for a later, pruned or reused key never answers an older
+or newer view. The `outbox_pending` table, derived the same way from outbox
+intents and their statuses, holds one row per undelivered event keyed by its
+delivery state, so a reopen enumerates only the delivery backlog. Complete
+validation and the background scrub verify both tables against their sources
+and refuse a missing or mismatched row as corruption; neither is ever repaired.
 
-Native directory admission accounts for the decoded shapes and collections in a
-command group before allocation. The existing 256-command group limit and native
+Command-group admission accounts for the decoded shapes and collections in a
+command group before allocation. The existing 256-command group limit and
 memory ceilings remain unchanged. A legitimate group whose complete ownership
 exceeds its available window still receives a typed capacity refusal.
 
@@ -81,25 +79,13 @@ its oversized buffer before returning, including when the bytes are rejected.
 This cache limit does not replace an operation's memory admission or increase
 its allowance.
 
-Before an ordinary authenticated request starts work on a live writer service,
-the service checks the exact native source dependency. A complete source enters
-the normal authorization and audit path immediately. A Pending source waits on
-its admitted construction owner using the request's original deadline and
-cancellation signal, without holding a writer lease. After completion, the
-service verifies the current source and runs fresh authorization.
-
-Exact command-directory construction is independent of standalone event-route
-row decoding. Damaged routing rows still return typed corruption on routing
-reads, while the public offline scrub can be admitted to report that damage.
-Command-directory corruption and source traversal failures still refuse native
-admission; no incomplete routing map can prove an empty result.
-
-Only a request refused, cancelled or expired during this initial Pending phase,
-before operation or audit work is accepted, can return without a durable service
-audit row. Once work is admitted, the existing audit and failure-containment
-rules apply. Invalid construction fails closed and affects authoritative health.
-Daemon Ready, pre-bootstrap health, recovery-only authority and the recovery
-timing limits retain their existing boundaries.
+A request on a live writer service enters the normal authorization and audit
+path at readiness; it never waits on command-locator construction. Damaged
+standalone event-route rows return typed corruption on routing reads, and the
+public offline scrub can be admitted to report that damage; no incomplete
+routing map can prove an empty result. Daemon Ready, pre-bootstrap health,
+recovery-only authority and the recovery timing limits retain their existing
+boundaries.
 
 Online retention never waits on the command directory: command locators are
 redb rows, complete at readiness, so the lane has no Pending state. Invalid
@@ -112,9 +98,8 @@ exact database, generation, frame position and content hash; malformed frames or
 failed artifact custody checks refuse the read.
 
 Restore normalizes retained event-consumer leases to the restored incarnation
-before readiness. This metadata recovery can commit while command locators are
-pending. It preserves the refusal of incomplete command lookups and requests
-asynchronous construction for the committed successor.
+before readiness, in the same transactions that keep the restored store's
+locator and pending-outbox rows exact.
 
 Complete startup validation is still used when those bounded-recovery
 preconditions do not hold: a database with neither a loadable validated-prefix
@@ -389,11 +374,8 @@ generation may also be admitted through its normal durable lifecycle. Do not
 weaken freshness or emulate the query against authoritative rows.
 
 Shutdown first stops admission and drains writers, workers, and the journal.
-Native command-locator construction also closes admission for the actual engine,
-cancels its queued work, and releases active construction sources before the
-final mutation gate and clean-close record. Other databases keep their workers.
-This drain has a fixed deadline of one second; failure leaves the barrier failed
-and does not attempt CLEAN. Cancellation preserves incomplete locator status.
+The drain has a fixed deadline of one second; failure leaves the barrier
+failed and does not attempt CLEAN.
 Already completed protected captures remain readable and charged until their
 final references release.
 
@@ -458,19 +440,14 @@ Restore](../backup-restore.md), and [Troubleshooting](TROUBLESHOOTING.md).
 
 ## Command payload cache
 
-Command lookup retains an immutable exact locator generation with each source
-snapshot. Online pruning can remove current membership while an older pin keeps
-its original directory and readable command bytes. A newer directory cannot
-prove either presence or absence for that older snapshot.
-
-Native locator ownership has a process-wide 512-MiB aggregate limit across all
-databases and source constructors. Ordinary work may use 448 MiB; 64 MiB remains
-reserved for maintenance and reclamation. At most 1,024 generation owners exist,
-with one slot reserved for maintenance. Nodes, keys, manifests, descriptors,
-construction scratch and queued retirement remain charged until physical release.
-Cleanup yields after at most 256 ownership items. Capacity refusal happens before
-durable submission and preserves protected pins. These are compiled limits,
-with no tuning or bypass setting.
+Locator rows are read through each reader's composite view, so an older pin
+keeps answering for the commands it saw after online pruning removes their rows
+from the current view. A bounded positive cache of 16 MiB per process holds
+recently read rows; an entry answers only a lookup through the same view
+lineage after its bytes are re-verified, and a cache miss reads the table,
+never answering absence. Locator memory does not grow with retained history.
+At graceful shutdown the daemon logs a `riffdb-locator-census-v1` diagnostic
+line with the cache bound and its charged bytes.
 
 If private checkpoint rebase preparation encounters capacity pressure, the
 completed checkpoint I/O and its admitted descriptor remain owned for a later
@@ -482,7 +459,7 @@ Separately,
 its disposable decoded payload cache is capped at 64 entries and a conservative
 64 MiB ownership charge. Recovery scratch, the journal overlay and exact providers
 retain their separate 64-MiB, 256-MiB and 1-GiB limits. Provider admission also
-accounts for the native generations and source ownership it retains. Shared
+accounts for the source ownership it retains. Shared
 engine caches are charged once at their actual configured capacity, with the
 charge retained through final engine destruction. Derived snapshots retain the
 engine that supplied their transaction; later sidecar creation cannot replace
@@ -494,8 +471,7 @@ Shared resolver, view and cached-root metadata remain charged through their last
 physical owner, including tracked weak root allocations and queued retirement.
 Admitting another provider for the same source reuses those shared charges.
 These limits do not bound total database or
-process memory. Startup construction
-streams one admitted segment at a time. The payload
+process memory. The payload
 cache fills lazily from validated reads, so publication does not encode or
 decode commands again to populate it.
 

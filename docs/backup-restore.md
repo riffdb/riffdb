@@ -290,16 +290,15 @@ backup of that name exists.
 
 For a healthy current database, RiffDB authenticates and authorizes the caller
 against the live database, then executes all restore staging, archive replay,
-physical and semantic verification, command-locator snapshot pre-building
-(`<db>.locator.riffsnapshot`), and fresh staged bearer authentication and
+physical and semantic verification, and fresh staged bearer authentication and
 authorization in private staging while ordinary read and write admission on the
 live database remains open. If staging, verification, or staged authorization
 fails before publication, the receipt records `failed_closed` and the live
 database continues serving in `Ready` without interruption. Only after the
 staged candidate is sealed and authorized does RiffDB close ordinary admission
 for the bounded cutover barrier, drain in-flight requests, atomically swap the
-verified target and its pre-built locator snapshot into place, and reopen with
-`LocatorCapability::Complete` immediately at startup readiness. The current
+verified target into place, and reopen; the target's command locators are
+rows of its own database, so readiness never waits on locator construction. The current
 authorization result cannot satisfy staged authorization.
 
 For an empty, unreadable, or corrupt target, the restricted recovery path
@@ -326,7 +325,7 @@ receipt-bound bounded startup before readiness. Success proves authorized
 materialization and bounded recoverability; it does not certify a complete
 semantic scrub of every entity, audit, outcome or other population row.
 Retained event-consumer leases are normalized to the restored incarnation
-before readiness, without waiting for command-locator reconstruction.
+before readiness.
 First access still validates each record and fails closed on corruption. The
 ordinary background scrub runs after readiness and degrades Health on failure.
 Operators requiring complete semantic assurance can request the existing

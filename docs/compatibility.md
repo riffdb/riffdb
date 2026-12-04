@@ -105,8 +105,11 @@ The current durable format identity is the v2 marker at epoch `2`, layout `1`,
 minimum reader `6`, writer `6`, beside the v1 fence marker at epoch `2`,
 writer `6`. Writer 6 (`ADR-0420`) adds the `command_locators` table, whose
 rows locate each retained command's idempotency, provenance, audit and event
-members and commit with their command, and the journal table tag that lets a
-retention prune frame delete them with before-images. Writer 5 (`ADR-0418`)
+members and commit with their command, the `outbox_pending` table, which
+lists each undelivered event by delivery state, and the journal table tags
+that let a retention prune frame delete both with before-images. A prune frame
+carries at most six locator deletes per command and two per event its
+tombstone covers, and at most 1,536 when it removes more than one segment. Writer 5 (`ADR-0418`)
 added journal frame version 7, whose closed kinds `OutboxTransition` and
 `EventConsumerTransition` carry outbox status and event-consumer transitions
 through the group-commit journal. Every writer-4 or writer-5 store, backup and
