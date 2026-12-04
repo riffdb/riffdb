@@ -710,15 +710,33 @@ pub(super) fn startup_inputs() -> StartupValidationInputs {
 /// this process release the store's file lock only when their background
 /// workers finish dropping it, so an open that finds the store still held
 /// (`Unavailable`) is retried, within [`TIMEOUT`].
+/// A bounded poll's pause between two observations of a condition another
+/// process settles: it doubles from 1 ms to at most 64 ms, so a short wait
+/// stays short and a long one does not spin.
+pub(super) struct PollBackoff(std::time::Duration);
+
+impl PollBackoff {
+    pub(super) const fn new() -> Self {
+        Self(std::time::Duration::from_millis(1))
+    }
+
+    /// Pauses this thread once, then lengthens the next pause.
+    pub(super) fn pause(&mut self) {
+        std::thread::sleep(self.0);
+        self.0 = (self.0 * 2).min(std::time::Duration::from_millis(64));
+    }
+}
+
 pub(super) fn open_primary(path: &Path) -> RedbOperationalPorts {
     let deadline = std::time::Instant::now() + TIMEOUT;
+    let mut backoff = PollBackoff::new();
     let store = loop {
         match RedbStore::open(path) {
             Err(error)
                 if error.kind() == riffdb_storage_api::StorageErrorKind::Unavailable
                     && std::time::Instant::now() < deadline =>
             {
-                std::thread::yield_now();
+                backoff.pause();
             }
             opened => break opened.unwrap(),
         }

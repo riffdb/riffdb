@@ -772,6 +772,7 @@ pub(super) fn registrations_at_incarnation(
     // A reopened promoted store builds its command locator in the
     // background; its audit is unavailable until that completes.
     let started = Instant::now();
+    let mut backoff = PollBackoff::new();
     let scan = loop {
         match ports.scan_administration_audit(AdministrationAuditScanRequest::new(
             None,
@@ -781,7 +782,7 @@ pub(super) fn registrations_at_incarnation(
                 if error.kind() == riffdb_storage_api::StorageErrorKind::Unavailable
                     && started.elapsed() < GROUP_TIMEOUT =>
             {
-                std::thread::yield_now();
+                backoff.pause();
             }
             scan => break scan.unwrap(),
         }

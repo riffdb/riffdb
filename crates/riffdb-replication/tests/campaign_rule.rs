@@ -16,6 +16,13 @@ use support::{Cluster, LEASE, StoreState, metrics, probe_config};
 use std::sync::Arc;
 
 /// Several lease and election periods, enough for any due election.
+///
+/// Each proof here is a negative over a bounded window (no node campaigned),
+/// so it needs the window to elapse; no hook or condition can signal that an
+/// election did not happen. Every test runs with `start_paused = true`, so
+/// this advances tokio's test clock: the paused runtime fires every timer due
+/// in the window, in order, without wall-clock time, and the result does not
+/// depend on scheduling. It is not a synchronization sleep.
 async fn many_election_periods() {
     tokio::time::sleep(LEASE * 8).await;
 }
