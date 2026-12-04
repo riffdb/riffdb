@@ -1001,6 +1001,19 @@ impl TestWorkspace {
     /// Locks, generates, and deploys the application already written to
     /// the workspace, provisioning and binding `role`.
     pub(crate) fn lock_and_deploy_written(&self, role: &str) -> TestResult<DeployedApp> {
+        self.lock_and_deploy_bound(role, None)
+    }
+
+    /// Locks, generates and deploys the written application. With
+    /// `principal`, the role is not provisioned at deploy (a role selecting a
+    /// row policy needs an explicit principal) and the primary credential is
+    /// bound to that principal; otherwise the role is provisioned and bound
+    /// to the default agent principal.
+    pub(crate) fn lock_and_deploy_bound(
+        &self,
+        role: &str,
+        principal: Option<&str>,
+    ) -> TestResult<DeployedApp> {
         require_cli_success(
             run_cli(
                 [
@@ -1027,25 +1040,24 @@ impl TestWorkspace {
             "application generate --locked",
         )?;
 
-        require_cli_success(
-            run_cli(
-                [
-                    "--config".into(),
-                    self.operator_config_path.clone().into_os_string(),
-                    "application".into(),
-                    "deploy".into(),
-                    "riffdb.application.json".into(),
-                    "--lock".into(),
-                    "riffdb.application.lock.json".into(),
-                    "--provision-role".into(),
-                    role.into(),
-                    "--lifetime-seconds".into(),
-                    "3600".into(),
-                ],
-                Some(&self.app_dir),
-            )?,
-            "application deploy",
-        )?;
+        let mut deploy: Vec<std::ffi::OsString> = vec![
+            "--config".into(),
+            self.operator_config_path.clone().into_os_string(),
+            "application".into(),
+            "deploy".into(),
+            "riffdb.application.json".into(),
+            "--lock".into(),
+            "riffdb.application.lock.json".into(),
+        ];
+        if principal.is_none() {
+            deploy.extend([
+                "--provision-role".into(),
+                role.into(),
+                "--lifetime-seconds".into(),
+                "3600".into(),
+            ]);
+        }
+        require_cli_success(run_cli(deploy, Some(&self.app_dir))?, "application deploy")?;
 
         let exact_manifest_path = self.app_dir.join("generated/riffdb.application.exact.json");
         let role_credential_path = self.root().join("primary-role.credential");
@@ -1062,7 +1074,7 @@ impl TestWorkspace {
                     "--role".into(),
                     role.into(),
                     "--principal".into(),
-                    "pg-primary-agent".into(),
+                    principal.unwrap_or("pg-primary-agent").into(),
                     "--actor-kind".into(),
                     "agent".into(),
                     "--lifetime-seconds".into(),
