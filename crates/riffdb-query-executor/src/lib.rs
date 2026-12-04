@@ -3624,7 +3624,9 @@ fn execute_operational_page_in_snapshot_with_policy<V: QueryReadView>(
 }
 
 mod projected_table;
-pub use projected_table::execute_projected_table_rows;
+pub use projected_table::{
+    ProjectedTablePage, execute_projected_table_page_rows, execute_projected_table_rows,
+};
 
 fn execute_covered_page_in_snapshot<V: QueryReadView>(
     program: &QueryAccessProgramV1,

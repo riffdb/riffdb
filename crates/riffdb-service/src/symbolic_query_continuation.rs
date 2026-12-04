@@ -20,10 +20,9 @@ use crate::symbolic_query::{
     validation_failure,
 };
 use crate::{
-    CursorAccessError, CursorContractIdentity, CursorPublicationGuard, CursorToken,
-    ExecuteSymbolicQueryResult, InternalDefect, QueryConsistencyV1, QueryCursorLookup,
-    RequestContext, RiffDbServiceInner, ServiceFailure, ServiceResult, ServiceTelemetryEvent,
-    SymbolicResultField, TokenizedTextCursorState, VectorProjectionResult,
+    CursorAccessError, CursorContractIdentity, CursorPublicationGuard, CursorToken, InternalDefect,
+    QueryConsistencyV1, QueryCursorLookup, RequestContext, RiffDbServiceInner, ServiceFailure,
+    ServiceResult, ServiceTelemetryEvent, TokenizedTextCursorState, VectorProjectionResult,
 };
 
 pub(crate) type ResolvedOffsetCursor = (
@@ -553,23 +552,25 @@ pub(crate) fn build_columnar_query_request(
     }
 
     let max_candidates = usize::try_from(MAX_QUERY_SCANNED_ROWS).unwrap_or(1_024);
-    let request_limit =
-        if all_predicates_exact && all_order_pushed && program.surface().aggregates().is_empty() {
-            let ceiling = match step.row_limit() {
-                QueryRowLimit::Literal(value) => usize::try_from(*value).unwrap_or(max_candidates),
-                QueryRowLimit::Parameter { .. } => {
-                    usize::try_from(step.maximum_rows().min(MAX_QUERY_SCANNED_ROWS))
-                        .unwrap_or(max_candidates)
-                }
-                QueryRowLimit::BoundedParameter { maximum, .. } => {
-                    usize::try_from((*maximum).min(step.maximum_rows())).unwrap_or(max_candidates)
-                }
-                QueryRowLimit::CandidateComplete { maximum } => usize::from(*maximum),
-            };
+    // A tight engine limit is safe only for a single-page result. A runtime
+    // `Limit` pages the complete candidate set retained by its cursor, so it
+    // reads every candidate up to the scan ceiling and a larger set fails
+    // closed, exactly as an unpushed query does.
+    let single_page_ceiling = match step.row_limit() {
+        QueryRowLimit::Literal(value) => Some(usize::try_from(*value).unwrap_or(max_candidates)),
+        QueryRowLimit::CandidateComplete { maximum } => Some(usize::from(*maximum)),
+        QueryRowLimit::Parameter { .. } | QueryRowLimit::BoundedParameter { .. } => None,
+    };
+    let request_limit = match single_page_ceiling {
+        Some(ceiling)
+            if all_predicates_exact
+                && all_order_pushed
+                && program.surface().aggregates().is_empty() =>
+        {
             ceiling.min(max_candidates).saturating_add(1)
-        } else {
-            max_candidates.saturating_add(1)
-        };
+        }
+        _ => max_candidates.saturating_add(1),
+    };
 
     let selected_fields = if program.surface().aggregates().is_empty() {
         let mut needed = BTreeSet::new();
@@ -627,24 +628,16 @@ pub(crate) fn execute_projected_table_page<'a>(
     cursor_lookup: QueryCursorLookup,
     prior: Option<&TokenizedTextCursorState>,
     plan_hash: QueryPlanHash,
-) -> Result<
-    (
-        QueryOwnedSnapshot,
-        u32,
-        u32,
-        Option<CursorPublicationGuard<'a>>,
-    ),
-    ServiceFailure,
-> {
+) -> Result<(QueryOwnedSnapshot, Option<CursorPublicationGuard<'a>>), ServiceFailure> {
     const OPERATION: ServiceOperationV1 = ServiceOperationV1::ExecuteQuery;
     let step = program
         .steps()
         .first()
         .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
-    let validated_limit = riffdb_query_executor::validate_row_limit(step, parameters)
+    riffdb_query_executor::validate_row_limit(step, parameters)
         .map_err(|error| execution_failure(service, OPERATION, error))?;
-    let page_limit = u32::try_from(validated_limit)
-        .map_err(|_| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
+    // The declared maximum is the page bound the cursor binds; it is not a
+    // bound on the paged result.
     let (limit_param_name, result_ceiling) = match step.row_limit() {
         QueryRowLimit::Literal(value) => (None, u32::try_from(*value).unwrap_or(u32::MAX)),
         QueryRowLimit::Parameter { name, .. } => (
@@ -698,46 +691,24 @@ pub(crate) fn execute_projected_table_page<'a>(
         ));
     }
 
-    let mut adjusted_params = parameters.clone();
-    // F-96: Do not widen the limit parameter with a +1 probe when the projected
-    // table query computes aggregates over the binding; otherwise aggregates
-    // would include the probe row.
-    if let Some(param_name) = limit_param_name
-        && program.surface().aggregates().is_empty()
-    {
-        let probe_limit = u64::from(
-            prior_offset
-                .saturating_add(page_limit)
-                .saturating_add(1)
-                .min(result_ceiling),
-        );
-        let mut map: BTreeMap<String, CanonicalValue> = adjusted_params
-            .iter()
-            .map(|(k, v)| (k.to_owned(), v.clone()))
-            .collect();
-        map.insert(param_name.to_owned(), CanonicalValue::U64(probe_limit));
-        if let Some(updated) = QueryParameters::checked(map) {
-            adjusted_params = updated;
-        }
-    }
-
-    let snapshot = riffdb_query_executor::execute_projected_table_rows(
+    // A runtime `Limit` bounds one page, not the result (ADR-0339 decision 1;
+    // OQ-070): the cursor continues over the complete retained candidate set
+    // until no ordered match remains. A literal `take` and an aggregate binding
+    // keep their declared single-page result.
+    let paged = limit_param_name.is_some() && program.surface().aggregates().is_empty();
+    let page = riffdb_query_executor::execute_projected_table_page_rows(
         program,
-        &adjusted_params,
+        parameters,
         candidate_rows_ref,
         application_head,
         epoch_key_ref.to_owned(),
         epoch,
+        if paged { u64::from(prior_offset) } else { 0 },
     )
     .map_err(|error| execution_failure(service, OPERATION, error))?;
-
-    let offset_usize = usize::try_from(prior_offset)
-        .map_err(|_| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
-    let limit_usize = usize::try_from(page_limit)
-        .map_err(|_| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
+    let snapshot = page.snapshot;
 
     let mut returned = 0u32;
-    let mut has_more = false;
     for (name, value) in snapshot.fields() {
         if program
             .surface()
@@ -748,16 +719,14 @@ pub(crate) fn execute_projected_table_page<'a>(
             continue;
         }
         if let QueryResultValue::Many(rows) = value {
-            let total_matched = rows.len();
-            let page_len = total_matched.saturating_sub(offset_usize).min(limit_usize);
-            returned = u32::try_from(page_len).unwrap_or(0);
-            let next_offset = prior_offset.saturating_add(returned);
-            has_more = returned > 0
-                && total_matched > offset_usize.saturating_add(page_len)
-                && next_offset < result_ceiling;
+            returned = u32::try_from(rows.len())
+                .map_err(|_| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
         }
     }
-    let next_offset = prior_offset.saturating_add(returned);
+    let has_more = paged && page.has_more && returned > 0;
+    let next_offset = prior_offset
+        .checked_add(returned)
+        .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
     let cursor_guard = if has_more {
         let retained_snapshot = match rows_source {
             ProjectedRowsSource::Retained(retained) => Some(retained),
@@ -810,37 +779,7 @@ pub(crate) fn execute_projected_table_page<'a>(
     } else {
         None
     };
-    Ok((snapshot, prior_offset, page_limit, cursor_guard))
-}
-
-pub(crate) fn apply_projected_table_page_window(
-    result: &mut ExecuteSymbolicQueryResult,
-    program: &QueryAccessProgramV1,
-    prior_offset: u32,
-    page_limit: u32,
-) {
-    let offset_usize = usize::try_from(prior_offset).unwrap_or(usize::MAX);
-    let limit_usize = usize::try_from(page_limit).unwrap_or(usize::MAX);
-    let fields = Arc::make_mut(result.fields_mut());
-    for (name, value) in fields.iter_mut() {
-        // F-96: Grouped aggregates map to `SymbolicResultField::Many` as well,
-        // and must not be sliced by the entity-binding pagination window.
-        if program
-            .surface()
-            .aggregates()
-            .iter()
-            .any(|aggregate| aggregate.name() == name.as_str())
-        {
-            continue;
-        }
-        if let SymbolicResultField::Many(rows) = value {
-            *rows = rows
-                .drain(..)
-                .skip(offset_usize)
-                .take(limit_usize)
-                .collect();
-        }
-    }
+    Ok((snapshot, cursor_guard))
 }
 
 /// Reciprocal Rank Fusion smoothing constant $k_{\text{rrf}} = 60$ (`ADR-0339`, `hybrid_rrf_v1`).
@@ -1372,10 +1311,9 @@ query QuerySpanAnalytics(
         use crate::{
             VectorProjectionResult,
             symbolic_query_continuation::{
-                apply_projected_table_page_window, execute_projected_table_page,
-                paginate_projected_vector_result, register_exact_provider_cursor,
-                resolve_exact_provider_cursor, resolve_projected_table_cursor,
-                resolve_projected_vector_cursor,
+                execute_projected_table_page, paginate_projected_vector_result,
+                register_exact_provider_cursor, resolve_exact_provider_cursor,
+                resolve_projected_table_cursor, resolve_projected_vector_cursor,
             },
         };
 
@@ -1577,7 +1515,7 @@ query ListCategoryDocs(
                     );
                 }
             }
-            let (snapshot, prior_offset, page_limit, guard) = execute_projected_table_page(
+            let (snapshot, guard) = execute_projected_table_page(
                 inner,
                 &context,
                 program,
@@ -1598,14 +1536,13 @@ query ListCategoryDocs(
                 plan_hash,
             )
             .expect("execute projected table page");
-            let mut res = ExecuteSymbolicQueryResult::from_snapshot(
+            let res = ExecuteSymbolicQueryResult::from_snapshot(
                 program,
                 snapshot,
                 SharedEnumVariantNames::from(BTreeMap::new()),
                 false,
                 false,
             );
-            apply_projected_table_page_window(&mut res, program, prior_offset, page_limit);
             let SymbolicResultField::Many(rows) = &res.fields()["docs"] else {
                 panic!("expected docs");
             };

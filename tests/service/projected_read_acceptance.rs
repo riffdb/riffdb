@@ -2478,3 +2478,148 @@ fn admission_head_projected_continuation_survives_an_intervening_commit() {
         harness.stop_coordinator();
     });
 }
+
+/// Board queries whose declared `Limit<2>` page bound is smaller than the
+/// matching set. One orders by the projected `title` column, the other by the
+/// unprojected `ticket_id` key, so both the engine-ordered and the
+/// executor-ordered projected-table paths page.
+const BOARD_TITLE_PAGES_QUERY: &str = r#"
+query BoardTitlePages(
+    $organization_id: Ticket.organization_id,
+    $project_id: Ticket.project_id,
+    $limit: Limit<2> = 1
+) {
+    source projected board
+    freshness available
+
+    many tickets from Ticket
+        where organization_id == $organization_id
+          && project_id == $project_id
+        order by title asc
+        take $limit
+
+    return Found { tickets: tickets { ticket_id title } }
+    outcomes Found
+}
+"#;
+
+const BOARD_KEY_PAGES_QUERY: &str = r#"
+query BoardKeyPages(
+    $organization_id: Ticket.organization_id,
+    $project_id: Ticket.project_id,
+    $limit: Limit<2> = 1
+) {
+    source projected board
+    freshness available
+
+    many tickets from Ticket
+        where organization_id == $organization_id
+          && project_id == $project_id
+        order by ticket_id asc
+        take $limit
+
+    return Found { tickets: tickets { ticket_id title } }
+    outcomes Found
+}
+"#;
+
+/// `Limit<MAX>` bounds one page (ADR-0339 decision 1: "Each individual page
+/// remains bounded"; docs/riffql/LANGUAGE.md: the submitted limit "controls
+/// only that invocation's cardinality"). A projected-table query whose
+/// matching set is larger than `MAX` keeps issuing a continuation until every
+/// row is returned; it never stops silently after `MAX` rows in total.
+// req: QRY-002, OQ-070
+#[test]
+fn projected_table_pages_continue_past_the_declared_page_maximum() {
+    for (query_name, query_source) in [
+        ("BoardTitlePages", BOARD_TITLE_PAGES_QUERY),
+        ("BoardKeyPages", BOARD_KEY_PAGES_QUERY),
+    ] {
+        run_async_threads(4, async move {
+            let org = uuid(0x45);
+            let project = uuid(0x57);
+            let (mut harness, module_hash) =
+                ServiceHarness::columnar_board_named_query(query_name, query_source);
+            let mut last = None;
+            let tickets = [(0x90_u8, "alpha"), (0x91, "bravo"), (0x92, "charlie")];
+            for (index, (ticket, title)) in tickets.into_iter().enumerate() {
+                let request = harness.create_ticket_request(
+                    &format!("{query_name}-{index}"),
+                    org,
+                    uuid(ticket),
+                    project,
+                    uuid(0x52),
+                    uuid(0x53),
+                    "Open",
+                    title,
+                );
+                let seed = 0x60 + u8::try_from(index).expect("three tickets");
+                last = Some(journaled(&harness, seed, request).await);
+            }
+            let last = last.expect("three tickets");
+            harness
+                .board_columnar()
+                .wait_until_applied(last, Duration::from_secs(10));
+            let named = || {
+                NamedSymbolicQueryRequest::new(
+                    SymbolicContractSelector::active(),
+                    query_name.to_owned(),
+                    Some(module_hash),
+                    SymbolicQueryParameters::new(BTreeMap::from([
+                        ("organization_id".to_owned(), SubmittedValue::Uuid(org)),
+                        ("project_id".to_owned(), SubmittedValue::Uuid(project)),
+                    ]))
+                    .expect("board parameters"),
+                )
+                .expect("named board request")
+            };
+
+            let mut cursor = None;
+            let mut titles = Vec::new();
+            let mut pages = 0_u8;
+            loop {
+                pages += 1;
+                assert!(
+                    pages <= 4,
+                    "{query_name}: three rows end within three pages"
+                );
+                let request = match cursor.take() {
+                    Some(cursor) => named().with_cursor(cursor),
+                    None => named(),
+                };
+                let (context, _cancellation) = harness.context(0x70 + pages);
+                let page = harness
+                    .service
+                    .execute_named_symbolic_query(context, request)
+                    .await
+                    .unwrap_or_else(|failure| {
+                        panic!(
+                            "{query_name}: page {pages} is served, got {:?}",
+                            failure
+                                .public_error()
+                                .and_then(|error| error.application_code_hint())
+                        )
+                    });
+                let Some(SymbolicResultField::Many(rows)) = page.fields().get("tickets") else {
+                    panic!("{query_name}: board query returns many tickets");
+                };
+                assert!(rows.len() <= 1, "{query_name}: one ticket per page");
+                titles.extend(rows.iter().map(|row| row.fields()["title"].clone()));
+                match page.next_cursor() {
+                    Some(next) => cursor = Some(next),
+                    None => break,
+                }
+            }
+            let expected = tickets
+                .iter()
+                .map(|(_, title)| CanonicalValue::string(*title).expect("title"))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                titles, expected,
+                "{query_name}: every matching ticket is returned exactly once and in \
+                 order, although the matching set exceeds the declared page maximum"
+            );
+            harness.stop_coordinator();
+        });
+    }
+}

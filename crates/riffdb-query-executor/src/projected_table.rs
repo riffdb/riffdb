@@ -10,6 +10,43 @@ pub fn execute_projected_table_rows(
     epoch_key: String,
     epoch: u64,
 ) -> Result<QueryOwnedSnapshot, QueryExecutionError> {
+    execute_projected_table_page_rows(
+        program,
+        parameters,
+        candidate_rows,
+        application_head,
+        epoch_key,
+        epoch,
+        0,
+    )
+    .map(|page| page.snapshot)
+}
+
+/// One page of a `source projected` query: the rows after `offset` ordered
+/// matches, bounded by the validated page limit.
+#[derive(Debug)]
+pub struct ProjectedTablePage {
+    /// The page's owned query snapshot.
+    pub snapshot: QueryOwnedSnapshot,
+    /// Whether ordered matches remain after this page.
+    pub has_more: bool,
+}
+
+/// Executes one page of a compiled `source projected` query program over the
+/// complete materialized candidate set of one projection snapshot.
+///
+/// The submitted limit bounds the page, not the result: the page holds the
+/// ordered matches after the first `offset`, at most the validated limit of
+/// them, and reports whether further matches remain (ADR-0339 decision 1).
+pub fn execute_projected_table_page_rows(
+    program: &QueryAccessProgramV1,
+    parameters: &QueryParameters,
+    candidate_rows: &[QueryRow],
+    application_head: u64,
+    epoch_key: String,
+    epoch: u64,
+    offset: u64,
+) -> Result<ProjectedTablePage, QueryExecutionError> {
     if parameters.0.len() > MAX_QUERY_PARAMETERS {
         return Err(QueryExecutionError::BoundExceeded);
     }
@@ -79,7 +116,10 @@ pub fn execute_projected_table_rows(
     }
 
     let limit_usize = usize::try_from(limit).map_err(|_| QueryExecutionError::BoundExceeded)?;
-    if matched_refs.len() > limit_usize {
+    let offset_usize = usize::try_from(offset).map_err(|_| QueryExecutionError::BoundExceeded)?;
+    matched_refs.drain(..offset_usize.min(matched_refs.len()));
+    let has_more = matched_refs.len() > limit_usize;
+    if has_more {
         matched_refs.truncate(limit_usize);
     }
     let matched_rows: Vec<QueryRow> = matched_refs.into_iter().cloned().collect();
@@ -105,7 +145,11 @@ pub fn execute_projected_table_rows(
                 continuation: None,
                 cache_pinned: false,
             },
-        );
+        )
+        .map(|snapshot| ProjectedTablePage {
+            snapshot,
+            has_more: false,
+        });
     }
 
     let mut rows = QueryStepRows::Owned(matched_rows);
@@ -240,4 +284,5 @@ pub fn execute_projected_table_rows(
             cache_pinned: false,
         },
     )
+    .map(|snapshot| ProjectedTablePage { snapshot, has_more })
 }

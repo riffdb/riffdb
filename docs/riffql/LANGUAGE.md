@@ -513,6 +513,14 @@ event projections (`projection <Name>`) and scalar columnar projections
      `group by` blocks (including UTC temporal bucket keys, quantiles, `stddev`,
      and measure-ordered `group by`).
 
+On either source, `take $limit` over a runtime `Limit` or `Limit<MAX>`
+parameter bounds each page, not the result. While ordered matches remain, the
+response carries an opaque continuation cursor over the first page's snapshot,
+until every matching row has been returned. The matching set is bounded by the
+65,534-row scan ceiling; a larger set fails closed as `ResponseTooLarge` rather
+than returning part of it. A literal `take N` and a binding that feeds an
+`aggregate` return their single declared result and carry no cursor.
+
 ## Accepted application-profile target
 
 The following boundary defines the safe application query profile:

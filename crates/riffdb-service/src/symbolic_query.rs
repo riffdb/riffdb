@@ -2171,10 +2171,6 @@ impl ExecuteSymbolicQueryResult {
         &self.fields
     }
 
-    pub(crate) fn fields_mut(&mut self) -> &mut Arc<BTreeMap<String, SymbolicResultField>> {
-        &mut self.fields
-    }
-
     /// Shared handle to name-addressed result fields.
     #[doc(hidden)]
     #[must_use]
@@ -4444,7 +4440,7 @@ async fn execute_projected_table_named_query(
             }
         }
     };
-    let (snapshot, prior_offset, page_limit, cursor_guard) =
+    let (snapshot, cursor_guard) =
         match crate::symbolic_query_continuation::execute_projected_table_page(
             &service,
             &context,
@@ -4497,12 +4493,6 @@ async fn execute_projected_table_named_query(
         (bundle.enum_variant_names()).clone(),
         false,
         false,
-    );
-    crate::symbolic_query_continuation::apply_projected_table_page_window(
-        &mut result,
-        &program,
-        prior_offset,
-        page_limit,
     );
     result.identity.module_hash = Some(module_hash);
     result.identity.plan_hash = response_plan_hash;
