@@ -226,9 +226,7 @@ fn cluster_audit_targets(
                 .ok()
         })
         .ok_or_else(|| {
-            service
-                .maintenance_internal_failure(MaintenanceInternalDefect::ProofMismatch)
-                .into()
+            service.maintenance_internal_failure(MaintenanceInternalDefect::ProofMismatch)
         })
 }
 
