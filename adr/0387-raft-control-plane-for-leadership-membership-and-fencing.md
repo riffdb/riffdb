@@ -681,3 +681,45 @@ checkable: a `Continue` from `S_handoff` by another node needs P's
    `a_switchover_whose_transfer_fails_reverts_and_the_primary_resumes` (a
    test-fixtures hook fails the transfer; P answers `UNAVAILABLE`, releases a
    write, loses none, and a retry hands over).
+
+### Amendment 6: a cluster change's audit names its change, so a reused `request_id` is refused (proposed)
+
+WP-984's final review found on 2026-12-04 that the `request_id` idempotency
+Amendments 2 and 3 and ADR-0410 Amendment 8 decision 10.5 promise is
+incomplete. `ChangeCluster` appends its service audit with no target, and a
+replayable start matches a durable `Started` row by operation, principal,
+ingress, targets and approval only. A retry that reuses a `request_id` with
+another switchover target, rebootstrap member or promotion target is replayed
+as the original, and on a primary that recorded its hand-off it transfers
+leadership to a node never checked against `S_handoff`. Every other
+idempotent surface refuses a reused key with another payload as
+`IDEMPOTENCY_KEY_REUSE` (ADR-0374 decision 4); this applies the same rule.
+
+1. **The target.** `ServiceAuditTargetV4`'s `oneof target` gains
+   `ClusterChangeAuditTargetV1 cluster_change = 14`: `uint32 arm` (the
+   `ChangeClusterRequest` field number of the change), `uint64 node_id` (the
+   switchover target, the rebootstrap member, the promotion target, or the
+   member, voter or learner the arm names; zero for `policy` and `init`),
+   `uint64 second_node_id` (`replace`'s learner, else zero) and `bool
+   accept_loss`. It is written only in `ServiceAuditRecordV5`, as the saga
+   targets are, so no existing record changes. A `ChangeCluster` audit
+   carries exactly one; its canonical key is the tag `0x0e` and the four
+   fields big-endian.
+2. **The match.** A replayable start matches its `Started` row only when
+   that target is equal, so a reused `request_id` with another change is
+   refused `IDEMPOTENCY_KEY_REUSE` with nothing written. `GetClusterStatus`
+   keeps no target.
+3. **The permission's replay.** `permit_accepted_loss` replays a record of
+   the same `request_id` only when it names the same node; otherwise it is
+   refused, and the operator is answered `IDEMPOTENCY_KEY_REUSE`.
+4. **Fixtures.** One fixtures commit regenerates, for human review, the
+   storage descriptors, schema hashes, durable inventory and a V5 vector
+   with the new target.
+5. **Design tests.** Interface safety: no request field, refusal or setting
+   changes; a retry under the same key and change behaves as before, and a
+   reused key can no longer act on another node. Scale: one fixed-size
+   target per audit row.
+6. **Proofs**, real-daemon tests in `tests/replication_control_plane/`, RED
+   first, tagged `CPC-013`:
+   `a_reused_switchover_request_id_with_another_target_is_refused` and
+   `a_reused_rebootstrap_request_id_for_another_member_is_refused`.
