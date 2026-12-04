@@ -183,7 +183,10 @@ async fn a_replaced_dead_voter_lets_the_cluster_survive_a_second_primary_loss() 
     // The first primary dies; a survivor is designated and releases.
     voters.kill(1);
     let (first, _) = await_designee(&voters, None, deadline);
-    assert!(!released_on(&voters, first, 0x61, deadline).await.replayed);
+    // The new primary's first write may answer OUTCOME_UNKNOWN while its
+    // lease is credited; the probe's retry then replays that same write,
+    // which is released either way.
+    released_on(&voters, first, 0x61, deadline).await;
 
     // The dead voter is replaced by the learner, once it has caught up.
     let replaced = loop {
