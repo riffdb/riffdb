@@ -481,6 +481,11 @@ impl LocatorCache {
         }
     }
 
+    /// The compiled bound actually enforced: whole shards.
+    pub(crate) fn bound_bytes(&self) -> usize {
+        self.shard_bytes.saturating_mul(self.shards.len())
+    }
+
     fn shard(&self, scope: u64, key: &[u8]) -> Option<std::sync::MutexGuard<'_, LocatorShard>> {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         scope.hash(&mut hasher);
@@ -529,6 +534,24 @@ impl LocatorCache {
         shard.bytes += charge;
     }
 
+    /// Drops every entry of one database incarnation.
+    #[cfg(feature = "test-fixtures")]
+    fn clear_scope(&self, scope: u64) {
+        for shard in &self.shards {
+            if let Ok(mut shard) = shard.lock() {
+                let keys = shard
+                    .entries
+                    .keys()
+                    .filter(|key| key.0 == scope)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                for key in keys {
+                    shard.remove(&key);
+                }
+            }
+        }
+    }
+
     fn discard(&self, scope: u64, key: &[u8]) {
         if let Some(mut shard) = self.shard(scope, key) {
             shard.remove(&(scope, Arc::from(key)));
@@ -536,7 +559,6 @@ impl LocatorCache {
     }
 
     /// Entry bytes currently held, never above the compiled bound.
-    #[cfg(test)]
     pub(crate) fn charged_bytes(&self) -> usize {
         self.shards
             .iter()
@@ -547,7 +569,31 @@ impl LocatorCache {
 
 pub(crate) fn locator_cache() -> &'static LocatorCache {
     static CACHE: OnceLock<LocatorCache> = OnceLock::new();
-    CACHE.get_or_init(|| LocatorCache::new(LOCATOR_CACHE_BYTES))
+    CACHE.get_or_init(|| LocatorCache::new(cache_bytes()))
+}
+
+/// The compiled 16 MiB bound (ADR-0420 decision 6). A `test-fixtures` build
+/// may lower it through `RIFFDB_TEST_LOCATOR_CACHE_BYTES` so a short proof
+/// run evicts; it can never raise it.
+fn cache_bytes() -> usize {
+    #[cfg(feature = "test-fixtures")]
+    if let Some(lowered) = std::env::var("RIFFDB_TEST_LOCATOR_CACHE_BYTES")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+    {
+        return lowered.clamp(LOCATOR_CACHE_SHARDS, LOCATOR_CACHE_BYTES);
+    }
+    LOCATOR_CACHE_BYTES
+}
+
+/// The positive cache's enforced bound and its charged entry bytes, process
+/// wide. Counts only; no key or value.
+pub(crate) fn locator_cache_census() -> [u64; 2] {
+    let cache = locator_cache();
+    [
+        u64::try_from(cache.bound_bytes()).unwrap_or(u64::MAX),
+        u64::try_from(cache.charged_bytes()).unwrap_or(u64::MAX),
+    ]
 }
 
 // ---------------------------------------------------------------------------
@@ -703,6 +749,44 @@ pub(crate) fn require_command_member(locator: &CommandDerivedLocator) -> Result<
         return Err(corrupt());
     }
     Ok(())
+}
+
+/// `test-fixtures` hooks for OBL-0420-7: the cache is an accelerator, so a
+/// proof may empty it or plant any candidate in it; neither can change an
+/// answer, because every hit is verified against the reader's own view.
+#[cfg(feature = "test-fixtures")]
+impl crate::RedbOperationalPorts {
+    /// Empties this store's entries of the positive locator cache.
+    #[doc(hidden)]
+    pub fn clear_command_locator_cache_for_test(&self) {
+        locator_cache().clear_scope(self.locator_cache_scope());
+    }
+
+    /// Plants an idempotency locator candidate naming command
+    /// `command_ordinal` of the segment at `segment_first`, true or not.
+    #[doc(hidden)]
+    pub fn plant_idempotency_locator_for_test(
+        &self,
+        identity: &riffdb_storage_api::IdempotencyIdentity,
+        segment_first: CommitSequence,
+        command_ordinal: u16,
+    ) -> Result<(), StorageError> {
+        let key = identity.storage_key().map_err(|_| corrupt())?;
+        locator_cache().insert(
+            self.locator_cache_scope(),
+            encode_key(
+                CommandDerivedIndexKindV1::Idempotency,
+                crate::keys::encode_idempotency_key(&key),
+            ),
+            CommandDerivedLocator {
+                segment_first,
+                command_ordinal,
+                member_ordinal: 0,
+                member: CommandDerivedMemberV1::Command,
+            },
+        );
+        Ok(())
+    }
 }
 
 #[cfg(test)]

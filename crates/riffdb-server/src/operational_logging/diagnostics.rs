@@ -15,6 +15,8 @@ pub(crate) enum Diagnostic<'a> {
     SourceTurn,
     SourceReclamation,
     DurableFlushGroups,
+    /// ADR-0420 decision 6: the positive locator cache's bound and bytes.
+    LocatorCache([u64; 2]),
     OutboxNative([[u64; 3]; riffdb_storage_redb::OUTBOX_NATIVE_STAGES_V1]),
     OutboxArchive([[u64; 3]; 3]),
     OutboxFrames([u64; riffdb_storage_redb::OUTBOX_FRAME_CENSUS_FIELDS_V1]),
@@ -57,6 +59,7 @@ impl Diagnostic<'_> {
             Self::SourceTurn => crate::shutdown_census::format_source_turn_line(),
             Self::SourceReclamation => crate::shutdown_census::format_source_reclamation_line(),
             Self::DurableFlushGroups => crate::shutdown_census::format_durable_flush_group_line(),
+            Self::LocatorCache([bound, bytes]) => format!("riffdb-locator-census-v1\tcache_bound_bytes={bound}\tcache_bytes={bytes}"),
             Self::OutboxNative(values) => crate::outbox_worker::format_native_stages(*values),
             Self::OutboxArchive(values) => crate::outbox_worker::format_archive_stages(*values),
             Self::OutboxFrames(values) => crate::outbox_worker::format_outbox_frames(*values),

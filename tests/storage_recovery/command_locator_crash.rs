@@ -1,0 +1,192 @@
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+#![forbid(unsafe_code)]
+
+//! Real-daemon proof of ADR-0420 decision 2: a command's `COMMAND_LOCATORS`
+//! rows become durable in the redb transaction that writes its `COMMITS`
+//! row, so a kill around a checkpoint's commit or its header leaves exactly
+//! the rows of every acknowledged command, and none without one, across two
+//! reopens.
+// req: TXN-042, REC-001, REC-005
+#[allow(
+    dead_code,
+    reason = "each journal daemon test uses part of the shared harness"
+)]
+#[path = "journal_daemon_support.rs"]
+mod support;
+
+use redb::{ReadableDatabase, ReadableTable, TableDefinition};
+use std::collections::{BTreeMap, BTreeSet};
+use support::*;
+
+/// Ordered commands per round of the killed load.
+const ORDERED_PER_ROUND: u64 = 320;
+/// The scheduled checkpoint trigger the killed daemon runs with, so a
+/// checkpoint starts within a few rounds.
+const LOWERED_SCHEDULED_TRANSITIONS: u64 = 512;
+const COMMITS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("commits");
+const COMMAND_LOCATORS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("command_locators");
+/// Kind byte of a provenance row: exactly one per command.
+const PROVENANCE_KIND: u8 = 2;
+
+// req: TXN-042, REC-001, REC-005
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn locator_rows_commit_with_their_command_at_every_crash_point() -> TestResult<()> {
+    for point in [
+        "abort_before_commit",
+        "abort_before_header",
+        "abort_during_header",
+        "abort_after_header",
+    ] {
+        crash_at(point)
+            .await
+            .map_err(|error| failure(format!("{point}: {error}")))?;
+    }
+    Ok(())
+}
+
+async fn crash_at(point: &str) -> TestResult<()> {
+    let armed = format!("{point}:scheduled");
+    let mut database = Database::new("locator-crash", Profile::Standard)?;
+    let mut daemon =
+        database.spawn_killing_scheduled_anchor(&armed, LOWERED_SCHEDULED_TRANSITIONS)?;
+    let address = daemon.address()?;
+    database.bootstrap_and_deploy(address).await?;
+    let mut acknowledged = Vec::new();
+    let mut unresolved = Vec::new();
+    let mut written = 0;
+    while !daemon.exited() {
+        if written >= MAX_LOAD_COMMANDS {
+            return Err(failure("no checkpoint reached the kill point"));
+        }
+        let start = database.next_command;
+        database.next_command += ORDERED_PER_ROUND;
+        let submitted = database
+            .submit(
+                address,
+                Workload::Create,
+                start,
+                ORDERED_PER_ROUND,
+                Refusals::EndWriter,
+            )
+            .await?;
+        acknowledged.extend(submitted.acknowledged);
+        unresolved.extend(submitted.unresolved);
+        written += ORDERED_PER_ROUND;
+    }
+    daemon.wait_for_exit(PROCESS_STOP_TIMEOUT)?;
+    let marker = std::fs::read_to_string(database.kill_marker()).unwrap_or_default();
+    if marker != armed {
+        return Err(failure(format!(
+            "the daemon died with marker {marker:?}, not at {armed}"
+        )));
+    }
+    // The killed store holds rows only beside their commands.
+    locators_match_commits(&database.database, "after the kill")?;
+    for reopen in 1..=2 {
+        let daemon = database.spawn(None)?;
+        let address = daemon.address()?;
+        // Every acknowledged command answers its retry from its own
+        // idempotency locator, with its original sequence.
+        database.verify_recovered(address, &acknowledged).await?;
+        if reopen == 1 {
+            // An in-flight command is either durable (and replays) or
+            // commits now; both leave rows exactly as acknowledged ones do.
+            let metadata = database.authenticated()?;
+            let mut client = database.connect(address).await?;
+            for (workload, index) in std::mem::take(&mut unresolved) {
+                let (_, commit_sequence) = rpc(
+                    "in-flight command resolution",
+                    execute(&mut client, workload, index, retries(), &metadata),
+                )
+                .await?;
+                acknowledged.push(Acknowledged {
+                    workload,
+                    index,
+                    commit_sequence,
+                });
+            }
+        }
+        acknowledged.extend(database.write(address, ORDERED_PER_ROUND, false).await?);
+        database.verify_recovered(address, &acknowledged).await?;
+        daemon.shutdown()?;
+        let materialized = locators_match_commits(&database.database, "after a clean close")?;
+        if acknowledged
+            .iter()
+            .any(|entry| entry.commit_sequence > materialized)
+        {
+            return Err(failure(format!(
+                "reopen {reopen}: a clean close left acknowledged commands past the \
+                 materialized tail {materialized}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Checks that the closed store's `COMMAND_LOCATORS` rows are exactly the
+/// rows of its materialized `COMMITS` segments: every row names a segment
+/// present, and each segment has one provenance row per command, with
+/// contiguous ordinals that tile the sequence space. Returns the last
+/// materialized sequence.
+fn locators_match_commits(path: &std::path::Path, moment: &str) -> TestResult<u64> {
+    let engine = redb::Database::open(path)?;
+    let read = engine.begin_read()?;
+    let commits = read.open_table(COMMITS)?;
+    let mut segments = BTreeSet::new();
+    for entry in commits.iter()? {
+        let (key, _) = entry?;
+        let key: [u8; 8] = key
+            .value()
+            .try_into()
+            .map_err(|_| failure("a COMMITS key is a sequence"))?;
+        segments.insert(u64::from_be_bytes(key));
+    }
+    let locators = read.open_table(COMMAND_LOCATORS).map_err(|error| {
+        failure(format!(
+            "{moment}: the store has no COMMAND_LOCATORS table: {error}"
+        ))
+    })?;
+    let mut provenance: BTreeMap<u64, BTreeSet<u16>> = BTreeMap::new();
+    for entry in locators.iter()? {
+        let (key, value) = entry?;
+        let value = value.value();
+        if value.len() != 15 {
+            return Err(failure(format!(
+                "{moment}: a locator value is not 15 bytes"
+            )));
+        }
+        let first = u64::from_be_bytes(value[2..10].try_into()?);
+        if !segments.contains(&first) {
+            return Err(failure(format!(
+                "{moment}: a locator row names segment {first}, which COMMITS lacks"
+            )));
+        }
+        if key.value().first() == Some(&PROVENANCE_KIND) {
+            let ordinal = u16::from_be_bytes([value[10], value[11]]);
+            if !provenance.entry(first).or_default().insert(ordinal) {
+                return Err(failure(format!("{moment}: a duplicate provenance row")));
+            }
+        }
+    }
+    let mut next = None;
+    let mut tail = 0;
+    for first in &segments {
+        if next.is_some_and(|next| next != *first) {
+            return Err(failure(format!(
+                "{moment}: segment {first} does not follow the previous segment's rows"
+            )));
+        }
+        let ordinals = provenance
+            .get(first)
+            .ok_or_else(|| failure(format!("{moment}: segment {first} has no locator rows")))?;
+        let count = u64::try_from(ordinals.len())?;
+        if ordinals.iter().copied().map(u64::from).ne(0..count) {
+            return Err(failure(format!(
+                "{moment}: segment {first} has non-contiguous command rows"
+            )));
+        }
+        tail = first + count - 1;
+        next = Some(first + count);
+    }
+    Ok(tail)
+}

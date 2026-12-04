@@ -1,9 +1,19 @@
-//! ADR-0420 Amendment 1: durable pending-outbox rows over the shared fixtures.
+//! ADR-0420: command locators live in redb, written with their command,
+//! pruned with it, read through the reader's own view, and refused in a store
+//! an earlier format wrote; Amendment 1's durable pending-outbox rows.
+// req: TXN-042, STO-031, STO-032, REC-001, REC-005
 use super::*;
+use riffdb_storage_api::{
+    AuthoritativePointReader, DurableFormatMarker, DurableFormatReaderVersion, DurableFormatWriter,
+    OwnedSnapshotReader, current_durable_format_marker,
+};
 use riffdb_storage_api::{
     OutboxClaimV1, OutboxSucceedV1, OutboxTransitionResultV1, UndeliveredOutboxStatusScanRequestV1,
     UndeliveredOutboxStatusScanV1,
 };
+use riffdb_storage_redb::{OnlineRetentionStep, RedbDurableFormatPreflightError};
+use std::collections::BTreeSet;
+use std::num::NonZeroU64;
 
 /// Commands per committed segment.
 const GROUP: u64 = 4;
@@ -159,4 +169,824 @@ fn a_reopen_after_delivering_a_backlog_enumerates_only_the_backlog() {
             .expect("undelivered count"),
         0
     );
+}
+
+/// Commands per committed segment in these fixtures.
+const LOCATOR_GROUP: u64 = 8;
+/// Whole segments committed by `locator_history`.
+const LOCATOR_GROUPS: u64 = 4;
+/// The authoritative locator table (ADR-0420 decision 1).
+const COMMAND_LOCATOR_TABLE: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("command_locators");
+/// Kind byte of a provenance row (ADR-0420 decision 1).
+const PROVENANCE_KIND: u8 = 2;
+
+fn locator_sequences(count: u64) -> NonZeroU64 {
+    NonZeroU64::new(count).expect("nonzero sequence count")
+}
+
+/// Commits `LOCATOR_GROUPS` whole segments and delivers every event, so
+/// online retention may prune any of them.
+fn locator_history(path: &Path) -> Vec<CommandFixture> {
+    prepare_command_database(path);
+    let ports =
+        open_operational_completed_fixture(RedbStore::open(path).expect("open locator history"));
+    let mut fixtures = Vec::new();
+    for group in 0..LOCATOR_GROUPS {
+        let batch = (1..=LOCATOR_GROUP)
+            .map(|ordinal| command_fixture_at(group * LOCATOR_GROUP + ordinal))
+            .collect::<Vec<_>>();
+        commit_command_group(&ports, &batch);
+        fixtures.extend(batch);
+    }
+    drop(ports);
+    let database = Database::open(path).expect("open delivery fixture");
+    for sequence in 1..=LOCATOR_GROUP * LOCATOR_GROUPS {
+        retention_deliver_outbox_status_at(&database, sequence);
+    }
+    fixtures
+}
+
+/// Every `COMMAND_LOCATORS` row of a closed store as (kind, segment first
+/// sequence). The value's bytes 2..10 carry the first sequence (decision 1).
+fn locator_rows(path: &Path) -> Vec<(u8, u64)> {
+    let database = Database::open(path).expect("open closed store");
+    let read = database.begin_read().expect("read");
+    let table = read
+        .open_table(COMMAND_LOCATOR_TABLE)
+        .expect("ADR-0420: the store holds a COMMAND_LOCATORS table");
+    table
+        .iter()
+        .expect("iterate locators")
+        .map(|entry| {
+            let (key, value) = entry.expect("locator row");
+            let value = value.value();
+            assert_eq!(value.len(), 15, "a locator value is the 15-byte record");
+            assert_eq!(value[0], 1, "locator value version 1");
+            let first = u64::from_be_bytes(value[2..10].try_into().expect("first sequence"));
+            (key.value()[0], first)
+        })
+        .collect()
+}
+
+// req: STO-031, STO-032
+/// OBL-0420-4: online pruning deletes every locator row of each pruned
+/// command; the table keeps rows only for retained commands, and pruned
+/// commands still answer from their retained views.
+#[test]
+fn online_retention_removes_every_locator_row_of_a_pruned_command() {
+    let path = TestDatabasePath::new("locator-online-prune");
+    let fixtures = locator_history(&path.0);
+    let ports =
+        open_operational_completed_fixture(RedbStore::open(&path.0).expect("open live store"));
+    let retained_from = 2 * LOCATOR_GROUP;
+    for _ in 0..2 {
+        assert!(matches!(
+            ports
+                .online_retention_step(
+                    locator_sequences(LOCATOR_GROUP * LOCATOR_GROUPS - retained_from),
+                    locator_sequences(LOCATOR_GROUP),
+                )
+                .expect("online step"),
+            OnlineRetentionStep::Advanced { .. }
+        ));
+    }
+    for fixture in [
+        &fixtures[0],
+        &fixtures[usize::try_from(retained_from).expect("index")],
+    ] {
+        assert!(matches!(
+            ports
+                .lookup_admission(fixture.candidates.clone())
+                .expect("lookup admission"),
+            AdmissionLookupResultV1::Found(_)
+        ));
+    }
+    // Materialize the journaled prune before reading redb directly.
+    let _ = ports.complete_graceful_close();
+    drop(ports);
+    let rows = locator_rows(&path.0);
+    let segments = rows
+        .iter()
+        .map(|(_, first)| *first)
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        segments,
+        (2..LOCATOR_GROUPS)
+            .map(|group| group * LOCATOR_GROUP + 1)
+            .collect::<BTreeSet<_>>(),
+        "rows remain only for retained segments"
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|(kind, _)| *kind == PROVENANCE_KIND)
+            .count(),
+        usize::try_from(LOCATOR_GROUP * LOCATOR_GROUPS - retained_from).expect("count"),
+        "one provenance row per retained command"
+    );
+}
+
+// req: STO-032
+/// OBL-0420-2: a view pinned before online retention prunes a command still
+/// returns that command's original outcome and provenance; a view opened
+/// after the prune gets the retained views.
+#[test]
+fn captured_read_keeps_outcome_and_provenance_after_online_retention() {
+    let path = TestDatabasePath::new("locator-pinned-prune");
+    let fixtures = locator_history(&path.0);
+    let ports =
+        open_operational_completed_fixture(RedbStore::open(&path.0).expect("open live store"));
+    let pruned = &fixtures[0];
+    let identity = pruned.records.stored_outcome().identity().clone();
+    let provenance_id = pruned.records.provenance().provenance_id();
+    let pinned = ports.open_owned_snapshot().expect("pin a view");
+    assert!(matches!(
+        ports
+            .online_retention_step(
+                locator_sequences(LOCATOR_GROUP * (LOCATOR_GROUPS - 1)),
+                locator_sequences(LOCATOR_GROUP),
+            )
+            .expect("online step"),
+        OnlineRetentionStep::Advanced { through, .. } if through == LOCATOR_GROUP
+    ));
+    assert_eq!(
+        pinned
+            .read_stored_outcome(&identity)
+            .expect("pinned outcome read"),
+        Some(pruned.records.stored_outcome().clone()),
+        "the pinned view keeps the original outcome"
+    );
+    assert_eq!(
+        pinned
+            .read_provenance(provenance_id)
+            .expect("pinned provenance read"),
+        Some(pruned.records.provenance().clone()),
+        "the pinned view keeps the original provenance"
+    );
+    drop(pinned);
+    let later = ports.open_owned_snapshot().expect("a later view");
+    assert_eq!(
+        later.read_stored_outcome(&identity).expect("later outcome"),
+        Some(pruned.records.stored_outcome().clone()),
+        "a later view answers from the retained outcome view"
+    );
+    assert_eq!(
+        later
+            .read_provenance(provenance_id)
+            .expect("later provenance"),
+        Some(pruned.records.provenance().clone()),
+        "a later view answers from the retained provenance view"
+    );
+}
+
+/// The identity of the last format without `COMMAND_LOCATORS`: writer 5,
+/// minimum reader 5 (ADR-0418), in this release's epoch and layout.
+fn marker_without_locator_table() -> DurableFormatMarker {
+    let current = current_durable_format_marker();
+    DurableFormatMarker::new(
+        current.identity().epoch(),
+        current.physical_layout_version(),
+        DurableFormatReaderVersion::new(5).expect("reader 5"),
+        DurableFormatWriter::new(5),
+    )
+}
+
+fn assert_refused_as_earlier(error: &riffdb_storage_api::StorageError, what: &str) {
+    assert_eq!(
+        error.kind(),
+        riffdb_storage_api::StorageErrorKind::IncompatibleFormat,
+        "{what}: {error}"
+    );
+    assert_eq!(
+        error.remedy().map(|remedy| remedy.as_str()),
+        Some("create_new_database"),
+        "{what}"
+    );
+    let text = error.to_string();
+    assert!(text.contains("RDB-FORMAT-0101"), "{what}: {text}");
+    assert!(text.contains("unsupported_format"), "{what}: {text}");
+}
+
+// req: REC-005
+/// OBL-0420-8: a store, a backup and an archive written by the format before
+/// `COMMAND_LOCATORS` are each refused by format preflight before the engine
+/// opens, and nothing on disk changes.
+#[test]
+fn a_store_without_the_locator_table_is_refused_before_open() {
+    let root = TestDatabasePath::new("locator-format-refusal");
+    let database = root.0.join("source.redb");
+    std::fs::create_dir_all(&root.0).expect("root");
+    prepare_command_database(&database);
+    let earlier = marker_without_locator_table();
+    let build = riffdb_storage_api::BackupBuildMetadataV1::new(
+        "0.4.0",
+        "0123456789abcdef",
+        "rustc",
+        1,
+        vec!["adr-0420".to_owned()],
+    )
+    .expect("build metadata");
+
+    // A backup and an archive's source backup from the earlier format.
+    let backup = root.0.join("earlier.backup");
+    riffdb_storage_redb::create_compatible_backup_fixture(
+        &database,
+        &backup,
+        &build,
+        Some(earlier),
+    )
+    .expect("earlier backup");
+
+    // The store itself, as the earlier release left it.
+    std::fs::write(
+        riffdb_storage_redb::durable_format_marker_path(&database),
+        riffdb_storage_api::encode_durable_format_marker(earlier),
+    )
+    .expect("plant the earlier marker");
+    let store_bytes = std::fs::read(&database).expect("store bytes");
+    match riffdb_storage_redb::preflight_durable_format_path(&database) {
+        Err(error @ RedbDurableFormatPreflightError::Unsupported(_)) => assert_eq!(
+            error.next_command(),
+            riffdb_storage_api::SafeFormatCommand::CreateNewDatabase
+        ),
+        other => panic!("an earlier store must be refused before open, got {other:?}"),
+    }
+    let refused = RedbStore::open(&database).expect_err("an earlier store must not open");
+    assert_refused_as_earlier(&refused, "store");
+    assert_eq!(
+        std::fs::read(&database).expect("store bytes"),
+        store_bytes,
+        "the refusal never opened the engine"
+    );
+
+    let target = root.0.join("restored.redb");
+    use riffdb_storage_api::OfflineRestorePersistencePort as _;
+    let refused = riffdb_storage_redb::RedbOfflineRestore::bind(&backup, &target)
+        .restore_offline_backup(
+            riffdb_storage_api::OfflineRestoreOverwritePolicyV1::ExplicitlyAllowDestructive,
+        )
+        .expect_err("an earlier backup must be refused");
+    assert_refused_as_earlier(&refused, "backup");
+    assert!(!target.exists(), "a refused restore writes no store");
+
+    let archive = root.0.join("archive");
+    std::fs::create_dir(&archive).expect("archive directory");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&archive, std::fs::Permissions::from_mode(0o700))
+            .expect("archive mode");
+    }
+    let refused =
+        riffdb_storage_redb::RedbVerifiedArchiveBackup::open_and_open_archive_cancellable(
+            &backup,
+            &archive,
+            riffdb_storage_api::ArchiveEncryptionPostureV1::Unencrypted,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .err()
+        .expect("an archive of an earlier backup must be refused");
+    match refused {
+        riffdb_storage_redb::RedbArchiveOpenError::UnsupportedFormat(error) => assert_eq!(
+            error.next_command(),
+            riffdb_storage_api::SafeFormatCommand::CreateNewDatabase,
+            "archive"
+        ),
+        other => {
+            panic!("an archive of an earlier backup must be refused as unsupported: {other:?}")
+        }
+    }
+}
+
+// req: REC-005
+/// OBL-0420-5: a reopened store serves locator reads and writes at
+/// readiness with no locator construction, whatever its retained history:
+/// no wait for a builder, no sidecar written at close or read at open.
+#[test]
+fn reopen_reaches_readiness_without_locator_construction() {
+    for groups in [1, LOCATOR_GROUPS * 4] {
+        let path = TestDatabasePath::new("locator-readiness");
+        prepare_command_database(&path.0);
+        let ports = open_operational_completed_fixture(
+            RedbStore::open(&path.0).expect("open locator history"),
+        );
+        let mut fixtures = Vec::new();
+        for group in 0..groups {
+            let batch = (1..=LOCATOR_GROUP)
+                .map(|ordinal| command_fixture_at(group * LOCATOR_GROUP + ordinal))
+                .collect::<Vec<_>>();
+            commit_command_group(&ports, &batch);
+            fixtures.extend(batch);
+        }
+        drop(ports);
+        let sidecar = {
+            let mut name = path.0.file_name().expect("file name").to_os_string();
+            name.push(".locator.riffsnapshot");
+            path.0.with_file_name(name)
+        };
+        for reopen in 0..2 {
+            assert!(
+                !sidecar.exists(),
+                "{groups} groups, reopen {reopen}: no locator sidecar exists"
+            );
+            // Readiness only: no builder completion is awaited.
+            let ports = open_operational(RedbStore::open(&path.0).expect("reopen"));
+            for fixture in [&fixtures[0], fixtures.last().expect("last")] {
+                assert!(
+                    matches!(
+                        ports
+                            .lookup_admission(fixture.candidates.clone())
+                            .expect("a locator read at readiness"),
+                        AdmissionLookupResultV1::Found(_)
+                    ),
+                    "{groups} groups, reopen {reopen}: a retained command answers at readiness"
+                );
+            }
+            let next = u64::try_from(fixtures.len()).expect("count") + 1;
+            let fixture = command_fixture_at(next);
+            commit_command_fixture(&ports, &fixture);
+            fixtures.push(fixture);
+            drop(ports);
+        }
+        assert!(!sidecar.exists(), "a clean close writes no locator sidecar");
+    }
+}
+
+// req: STO-032
+/// OBL-0420-7: a cached locator answers only after the reader resolves the
+/// named segment in its own view and the reciprocal check matches. A row
+/// cached for a later command never answers an older view, a row cached for
+/// a pruned command never answers a newer one, a row naming another
+/// command's place is discarded, and a cache miss is never absence.
+#[test]
+fn cached_locator_never_answers_for_another_view() {
+    let path = TestDatabasePath::new("locator-cache-views");
+    let fixtures = locator_history(&path.0);
+    let ports =
+        open_operational_completed_fixture(RedbStore::open(&path.0).expect("open live store"));
+    let identity = |fixture: &CommandFixture| fixture.records.stored_outcome().identity().clone();
+    let outcome = |fixture: &CommandFixture| Some(fixture.records.stored_outcome().clone());
+    let first_of = |ordinal: u64| CommitSequence::new(ordinal).expect("sequence");
+
+    // A miss is never absence: with nothing cached, every retained command
+    // answers through the view.
+    ports.clear_command_locator_cache_for_test();
+    for fixture in &fixtures {
+        assert_eq!(
+            ports
+                .open_owned_snapshot()
+                .expect("view")
+                .read_stored_outcome(&identity(fixture))
+                .expect("outcome"),
+            outcome(fixture)
+        );
+    }
+
+    // A later command's row, cached, never answers an older view.
+    let older = ports.open_owned_snapshot().expect("older view");
+    let later = command_fixture_at(LOCATOR_GROUP * LOCATOR_GROUPS + 1);
+    commit_command_fixture(&ports, &later);
+    let later_first = first_of(LOCATOR_GROUP * LOCATOR_GROUPS + 1);
+    ports
+        .plant_idempotency_locator_for_test(&identity(&later), later_first, 0)
+        .expect("plant the later row");
+    assert_eq!(
+        older
+            .read_stored_outcome(&identity(&later))
+            .expect("older outcome"),
+        None,
+        "the older view never saw the later command"
+    );
+    assert_eq!(
+        ports
+            .open_owned_snapshot()
+            .expect("newer view")
+            .read_stored_outcome(&identity(&later))
+            .expect("newer outcome"),
+        outcome(&later),
+        "the newer view resolves the same row"
+    );
+    drop(older);
+
+    // A row naming another command's place (a reused or wrong key) fails the
+    // reciprocal check and is discarded, in both directions.
+    let (a, b) = (
+        &fixtures[1],
+        &fixtures[usize::try_from(LOCATOR_GROUP + 2).expect("index")],
+    );
+    ports
+        .plant_idempotency_locator_for_test(&identity(a), first_of(LOCATOR_GROUP + 1), 2)
+        .expect("plant a wrong place");
+    ports
+        .plant_idempotency_locator_for_test(&identity(b), first_of(1), 1)
+        .expect("plant a wrong place");
+    let view = ports.open_owned_snapshot().expect("view");
+    assert_eq!(
+        view.read_stored_outcome(&identity(a)).expect("a"),
+        outcome(a)
+    );
+    assert_eq!(
+        view.read_stored_outcome(&identity(b)).expect("b"),
+        outcome(b)
+    );
+    drop(view);
+
+    // A pruned command's cached row never answers a newer view: its segment
+    // is gone, so the read falls through to the retained outcome view.
+    let pruned = &fixtures[0];
+    ports
+        .plant_idempotency_locator_for_test(&identity(pruned), first_of(1), 0)
+        .expect("plant the pruned row");
+    assert!(matches!(
+        ports
+            .online_retention_step(
+                locator_sequences(LOCATOR_GROUP * (LOCATOR_GROUPS - 1) + 1),
+                locator_sequences(LOCATOR_GROUP),
+            )
+            .expect("online step"),
+        OnlineRetentionStep::Advanced { through, .. } if through == LOCATOR_GROUP
+    ));
+    ports
+        .plant_idempotency_locator_for_test(&identity(pruned), first_of(1), 0)
+        .expect("plant the pruned row again");
+    assert_eq!(
+        ports
+            .open_owned_snapshot()
+            .expect("view after the prune")
+            .read_stored_outcome(&identity(pruned))
+            .expect("pruned outcome"),
+        outcome(pruned),
+        "the retained outcome view answers, not the cached row"
+    );
+    // And an unknown key misses the cache and the view: absence.
+    let unknown = command_fixture_at(LOCATOR_GROUP * LOCATOR_GROUPS + 2);
+    ports
+        .plant_idempotency_locator_for_test(&identity(&unknown), later_first, 0)
+        .expect("plant an unknown key on a real place");
+    assert_eq!(
+        ports
+            .open_owned_snapshot()
+            .expect("view")
+            .read_stored_outcome(&identity(&unknown))
+            .expect("unknown"),
+        None,
+        "a cached row whose command does not own the key never answers"
+    );
+}
+
+/// Commits one segment per entry of `sizes` (commands per segment) and
+/// delivers every event, so online retention may prune any of them.
+fn sized_locator_history(path: &Path, sizes: &[u64]) {
+    prepare_command_database(path);
+    let ports = open_operational_completed_fixture(
+        RedbStore::open(path).expect("open sized locator history"),
+    );
+    let mut next = 1;
+    for size in sizes {
+        let batch = (next..next + size)
+            .map(command_fixture_at)
+            .collect::<Vec<_>>();
+        commit_command_group(&ports, &batch);
+        next += size;
+    }
+    drop(ports);
+    let database = Database::open(path).expect("open delivery fixture");
+    retention_deliver_outbox_status_batch(&database, 1..next);
+}
+
+/// `COMMAND_LOCATORS` rows of each segment of a closed store, by its first
+/// sequence.
+fn locator_rows_per_segment(path: &Path) -> std::collections::BTreeMap<u64, u64> {
+    let mut rows = std::collections::BTreeMap::new();
+    for (_, first) in locator_rows(path) {
+        *rows.entry(first).or_insert(0) += 1;
+    }
+    rows
+}
+
+// req: STO-031
+/// ADR-0420 Amendment 1 item 1: a step stops before a whole segment whose
+/// locator deletes would take it past 1,536, so several small segments are
+/// cut at the cap well inside the 256-sequence bound.
+#[test]
+fn an_online_step_stops_at_the_locator_delete_cap() {
+    let path = TestDatabasePath::new("locator-step-cap");
+    sized_locator_history(&path.0, &[LOCATOR_GROUP; 33]);
+    let per_segment = locator_rows_per_segment(&path.0);
+    let rows = *per_segment.get(&1).expect("first segment rows");
+    assert!(
+        per_segment.values().all(|count| *count == rows),
+        "every segment derives the same rows: {per_segment:?}"
+    );
+    let segments_in_cap = 1_536 / rows;
+    assert!(
+        segments_in_cap * LOCATOR_GROUP < 256 && segments_in_cap < 33,
+        "the fixture reaches the locator cap before the sequence bound ({rows} rows per segment)"
+    );
+    let ports =
+        open_operational_completed_fixture(RedbStore::open(&path.0).expect("open live store"));
+    assert_eq!(
+        ports
+            .online_retention_step(locator_sequences(LOCATOR_GROUP), locator_sequences(256))
+            .expect("capped step"),
+        OnlineRetentionStep::Advanced {
+            through: segments_in_cap * LOCATOR_GROUP,
+            sequences: segments_in_cap * LOCATOR_GROUP,
+        },
+        "the step removes whole segments up to 1,536 locator deletes"
+    );
+    // Materialize the journaled prune before reading redb directly.
+    let _ = ports.complete_graceful_close();
+    drop(ports);
+    let remaining = locator_rows_per_segment(&path.0);
+    assert_eq!(
+        remaining.keys().next().copied(),
+        Some(segments_in_cap * LOCATOR_GROUP + 1),
+        "rows remain only for retained segments"
+    );
+}
+
+// req: STO-031
+/// ADR-0420 Amendment 1 item 1: a first segment with more locator rows than
+/// the step budget is removed alone, never split and never wedging the lane.
+#[test]
+fn an_online_step_removes_a_segment_over_the_locator_cap_alone() {
+    let path = TestDatabasePath::new("locator-step-large");
+    sized_locator_history(&path.0, &[256, LOCATOR_GROUP, LOCATOR_GROUP]);
+    let per_segment = locator_rows_per_segment(&path.0);
+    assert!(
+        per_segment.get(&1).is_some_and(|rows| *rows > 1_536),
+        "the first segment exceeds the step's locator budget: {per_segment:?}"
+    );
+    let ports =
+        open_operational_completed_fixture(RedbStore::open(&path.0).expect("open live store"));
+    assert_eq!(
+        ports
+            .online_retention_step(locator_sequences(LOCATOR_GROUP), locator_sequences(256))
+            .expect("oversized first segment"),
+        OnlineRetentionStep::Advanced {
+            through: 256,
+            sequences: 256,
+        },
+        "the oversized segment is removed alone"
+    );
+    assert_eq!(
+        ports
+            .online_retention_step(locator_sequences(LOCATOR_GROUP), locator_sequences(256))
+            .expect("next step"),
+        OnlineRetentionStep::Advanced {
+            through: 256 + LOCATOR_GROUP,
+            sequences: LOCATOR_GROUP,
+        },
+        "the lane continues after it"
+    );
+    // Materialize the journaled prune before reading redb directly.
+    let _ = ports.complete_graceful_close();
+    drop(ports);
+    assert_eq!(
+        locator_rows_per_segment(&path.0)
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![256 + LOCATOR_GROUP + 1]
+    );
+}
+
+// req: STO-031, STO-032
+/// ADR-0420 Amendment 1 item 5: a pruned event's remaining `OUTBOX_PENDING`
+/// row is deleted with its before-image in the prune step, and rows of
+/// retained events stay.
+#[test]
+fn an_online_step_deletes_remaining_pending_outbox_rows_of_pruned_events() {
+    let path = TestDatabasePath::new("locator-step-pending");
+    sized_locator_history(&path.0, &[LOCATOR_GROUP, LOCATOR_GROUP]);
+    let pending_key = |sequence: u64| {
+        let mut key = vec![1_u8];
+        key.extend_from_slice(&retention_event_key(sequence));
+        key
+    };
+    {
+        // A row that remains for a delivered event of the first segment, and
+        // a genuinely pending event in the retained one.
+        let database = Database::open(&path.0).expect("open raw");
+        let write = database.begin_write().expect("write");
+        {
+            let mut pending = write
+                .open_table(TableDefinition::<&[u8], &[u8]>::new("outbox_pending"))
+                .expect("outbox_pending");
+            pending
+                .insert(pending_key(2).as_slice(), [1_u8].as_slice())
+                .expect("plant a remaining row");
+            pending
+                .insert(pending_key(LOCATOR_GROUP + 2).as_slice(), [1_u8].as_slice())
+                .expect("plant a retained row");
+        }
+        write.commit().expect("commit planted rows");
+    }
+    let ports =
+        open_operational_completed_fixture(RedbStore::open(&path.0).expect("open live store"));
+    assert_eq!(
+        ports
+            .online_retention_step(locator_sequences(LOCATOR_GROUP), locator_sequences(256))
+            .expect("prune the first segment"),
+        OnlineRetentionStep::Advanced {
+            through: LOCATOR_GROUP,
+            sequences: LOCATOR_GROUP,
+        }
+    );
+    // Materialize the journaled prune before reading redb directly.
+    let _ = ports.complete_graceful_close();
+    drop(ports);
+    let database = Database::open(&path.0).expect("open closed store");
+    let read = database.begin_read().expect("read");
+    let pending = read
+        .open_table(TableDefinition::<&[u8], &[u8]>::new("outbox_pending"))
+        .expect("outbox_pending");
+    assert!(
+        pending
+            .get(pending_key(2).as_slice())
+            .expect("get")
+            .is_none(),
+        "the pruned event's row was deleted"
+    );
+    assert!(
+        pending
+            .get(pending_key(LOCATOR_GROUP + 2).as_slice())
+            .expect("get")
+            .is_some(),
+        "the retained event's row stays"
+    );
+}
+
+/// One planted defect in an engine-derived table (ADR-0420 decision 9,
+/// Amendment 1 item 5).
+#[derive(Clone, Copy, Debug)]
+enum DerivedRowDefect {
+    /// A retained segment's provenance row is missing.
+    MissingLocator,
+    /// A locator row names another command ordinal of its segment.
+    WrongLocator,
+    /// A locator row names a segment `COMMITS` lacks.
+    OrphanLocator,
+    /// An undelivered event's pending-outbox row is missing.
+    MissingPending,
+    /// A delivered event keeps a pending-outbox row.
+    DeliveredPending,
+    /// A pending-outbox row names an event that does not exist.
+    OrphanPending,
+}
+
+fn raw_write(path: &Path, table: &str, write: impl FnOnce(&mut redb::Table<&[u8], &[u8]>)) {
+    let database = Database::open(path).expect("open raw");
+    let transaction = database.begin_write().expect("raw write");
+    {
+        let mut table = transaction
+            .open_table(TableDefinition::<&[u8], &[u8]>::new(table))
+            .expect("raw table");
+        write(&mut table);
+    }
+    transaction.commit().expect("commit raw write");
+}
+
+fn first_locator_of_kind(path: &Path, kind: u8) -> (Vec<u8>, Vec<u8>) {
+    let database = Database::open(path).expect("open raw");
+    let read = database.begin_read().expect("raw read");
+    let table = read
+        .open_table(COMMAND_LOCATOR_TABLE)
+        .expect("command_locators");
+    let entry = table
+        .range::<&[u8]>([kind].as_slice()..)
+        .expect("range")
+        .next()
+        .expect("a row of the kind")
+        .expect("row");
+    (entry.0.value().to_vec(), entry.1.value().to_vec())
+}
+
+fn pending_key(sequence: u64) -> Vec<u8> {
+    let mut key = vec![1_u8];
+    key.extend_from_slice(&retention_event_key(sequence));
+    key
+}
+
+fn plant(path: &Path, defect: DerivedRowDefect) {
+    match defect {
+        DerivedRowDefect::MissingLocator => {
+            let (key, _) = first_locator_of_kind(path, PROVENANCE_KIND);
+            raw_write(path, "command_locators", |table| {
+                table
+                    .remove(key.as_slice())
+                    .expect("remove")
+                    .expect("present");
+            });
+        }
+        DerivedRowDefect::WrongLocator => {
+            let (key, mut value) = first_locator_of_kind(path, PROVENANCE_KIND);
+            value[11] ^= 1;
+            raw_write(path, "command_locators", |table| {
+                table
+                    .insert(key.as_slice(), value.as_slice())
+                    .expect("insert");
+            });
+        }
+        DerivedRowDefect::OrphanLocator => {
+            let (mut key, mut value) = first_locator_of_kind(path, PROVENANCE_KIND);
+            key.push(0xff);
+            value[2..10].copy_from_slice(&999_u64.to_be_bytes());
+            raw_write(path, "command_locators", |table| {
+                table
+                    .insert(key.as_slice(), value.as_slice())
+                    .expect("insert");
+            });
+        }
+        DerivedRowDefect::MissingPending => {
+            raw_write(path, "outbox_pending", |table| {
+                table
+                    .remove(pending_key(LOCATOR_GROUP + 1).as_slice())
+                    .expect("remove")
+                    .expect("an undelivered event's row");
+            });
+        }
+        DerivedRowDefect::DeliveredPending => {
+            raw_write(path, "outbox_pending", |table| {
+                table
+                    .insert(pending_key(1).as_slice(), [1_u8].as_slice())
+                    .expect("insert");
+            });
+        }
+        DerivedRowDefect::OrphanPending => {
+            raw_write(path, "outbox_pending", |table| {
+                table
+                    .insert(pending_key(999).as_slice(), [1_u8].as_slice())
+                    .expect("insert");
+            });
+        }
+    }
+}
+
+/// Two segments: the first delivered, the second still pending.
+fn derived_row_history(path: &Path) {
+    prepare_command_database(path);
+    let ports =
+        open_operational_completed_fixture(RedbStore::open(path).expect("open derived history"));
+    for group in 0..2 {
+        let batch = (1..=LOCATOR_GROUP)
+            .map(|ordinal| command_fixture_at(group * LOCATOR_GROUP + ordinal))
+            .collect::<Vec<_>>();
+        commit_command_group(&ports, &batch);
+    }
+    let _ = ports.complete_graceful_close();
+    drop(ports);
+    let database = Database::open(path).expect("open delivery fixture");
+    retention_deliver_outbox_status_batch(&database, 1..=LOCATOR_GROUP);
+}
+
+// req: REC-005
+/// ADR-0420 decision 9 and Amendment 1 item 5: complete validation and the
+/// background scrub verify the derived rows of every retained segment and
+/// event against their sources, refusing a planted bad row with a typed
+/// cross-link finding, never repairing it; an intact store has no finding.
+#[test]
+fn validation_and_scrub_refuse_a_planted_bad_derived_row() {
+    let intact = TestDatabasePath::new("derived-rows-intact");
+    derived_row_history(&intact.0);
+    assert!(
+        collect_structural_findings(RedbStore::open(&intact.0).expect("open intact")).is_empty(),
+        "an intact store has no derived-row finding"
+    );
+    assert!(
+        bounded_dirty_startup::corruption_refusal(&intact.0).is_none(),
+        "startup and the scrub accept an intact store"
+    );
+    for defect in [
+        DerivedRowDefect::MissingLocator,
+        DerivedRowDefect::WrongLocator,
+        DerivedRowDefect::OrphanLocator,
+        DerivedRowDefect::MissingPending,
+        DerivedRowDefect::DeliveredPending,
+        DerivedRowDefect::OrphanPending,
+    ] {
+        let path = TestDatabasePath::new("derived-rows-defect");
+        derived_row_history(&path.0);
+        strip_checkpoint_meta(&path.0);
+        plant(&path.0, defect);
+        let findings = collect_structural_findings(RedbStore::open(&path.0).expect("open planted"));
+        assert!(
+            findings.iter().any(|finding| {
+                finding.scope() == StructuralFindingScope::Authoritative
+                    && matches!(
+                        finding.code(),
+                        StructuralFindingCode::MissingCrossLink
+                            | StructuralFindingCode::CrossLinkMismatch
+                    )
+            }),
+            "{defect:?}: complete validation refuses with a cross-link finding: {findings:?}"
+        );
+        let refusal = bounded_dirty_startup::corruption_refusal(&path.0);
+        assert!(
+            refusal
+                .as_ref()
+                .is_some_and(|refusal| refusal.authoritative()),
+            "{defect:?}: startup or the scrub refuses the planted row: {refusal:?}"
+        );
+    }
 }

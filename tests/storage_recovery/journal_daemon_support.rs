@@ -1146,6 +1146,9 @@ pub(crate) fn bootstrap_request(
                     permission: Some(Permission::InvokeCommand(scoped(2))),
                 },
                 v1::CapabilityPermission {
+                    permission: Some(Permission::ReadProvenance(v1::Unit {})),
+                },
+                v1::CapabilityPermission {
                     permission: Some(Permission::ReadHealth(v1::Unit {})),
                 },
                 v1::CapabilityPermission {

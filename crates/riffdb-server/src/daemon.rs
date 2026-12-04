@@ -841,6 +841,9 @@ fn run_from_process(
     emit_diagnostic(Diagnostic::SourceTurn);
     emit_diagnostic(Diagnostic::SourceReclamation);
     emit_diagnostic(Diagnostic::DurableFlushGroups);
+    emit_diagnostic(Diagnostic::LocatorCache(
+        riffdb_storage_redb::command_locator_cache_census_v1(),
+    ));
     result
 }
 
@@ -5846,6 +5849,9 @@ async fn supervise_ready_process(
         emit_diagnostic(Diagnostic::SourceTurn);
         emit_diagnostic(Diagnostic::SourceReclamation);
         emit_diagnostic(Diagnostic::DurableFlushGroups);
+        emit_diagnostic(Diagnostic::LocatorCache(
+            riffdb_storage_redb::command_locator_cache_census_v1(),
+        ));
         crate::shutdown_census::mark_graph_receipt();
         let read_stages_line = riffdb_observability::format_read_stages_v1_line(&read_stages);
         let _ = writeln!(stdout, "{read_stages_line}");

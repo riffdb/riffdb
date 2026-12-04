@@ -312,6 +312,14 @@ pub fn outbox_frame_census_v1() -> [u64; OUTBOX_FRAME_CENSUS_FIELDS_V1] {
     outbox_frame_census::FRAMES.snapshot()
 }
 
+/// The process-wide positive command-locator cache (ADR-0420 decision 6):
+/// its enforced bound and its charged entry bytes. Counts only.
+#[doc(hidden)]
+#[must_use]
+pub fn command_locator_cache_census_v1() -> [u64; 2] {
+    command_locator_read::locator_cache_census()
+}
+
 #[doc(hidden)]
 #[must_use]
 pub fn writer_checkpoint_census_v1() -> [u64; 15] {

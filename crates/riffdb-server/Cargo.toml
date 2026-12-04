@@ -171,6 +171,16 @@ path = "../../tests/storage_recovery/in_place_checkpoint_crash.rs"
 required-features = ["test-fixtures"]
 
 [[test]]
+name = "command_locator_crash"
+path = "../../tests/storage_recovery/command_locator_crash.rs"
+required-features = ["test-fixtures"]
+
+[[test]]
+name = "command_locator_ceiling"
+path = "../../tests/storage_recovery/command_locator_ceiling.rs"
+required-features = ["test-fixtures"]
+
+[[test]]
 name = "consumer_acknowledgement_prefix"
 path = "../../tests/event_consumers/acknowledgement_prefix.rs"
 required-features = ["test-fixtures"]
