@@ -2637,6 +2637,364 @@ query PublicTotalsForOrg($org_id: Document.org_id) {
     Ok(())
 }
 
+/// A contract whose `Document` rows are readable only by their owner, with a
+/// read-only command and a mutating command that each read one `Document`
+/// and return it in their declared outcome.
+const COMMAND_READ_POLICY_SOURCE: &str = r#"
+contract CommandReadPolicy version 1 {
+  entity Document {
+    key (org_id: uuid, doc_id: uuid)
+    field owner_id: uuid
+    field secret: string<64>
+  }
+  entity Marker {
+    key (org_id: uuid, marker_id: uuid)
+    field seen: bool
+  }
+  aggregate Documents {
+    root Document
+    partition_by org_id
+    conflict_key (org_id, doc_id)
+  }
+  aggregate Markers {
+    root Marker
+    partition_by org_id
+    conflict_key (org_id, marker_id)
+  }
+  row policy Ownership on Document {
+    allow read when owner_id == principal.id
+    allow create when owner_id == principal.id
+  }
+  command CreateDocument {
+    input request_key: string<128>
+    input org_id: uuid
+    input doc_id: uuid
+    input owner_id: uuid
+    input secret: string<64>
+    idempotency_key request_key
+    create Document(org_id, doc_id) as stored else Exists {}
+    set stored.owner_id = owner_id
+    set stored.secret = secret
+    return Created {}
+  }
+  command PeekDocument {
+    input org_id: uuid
+    input doc_id: uuid
+    read Document(org_id, doc_id) as doc else Missing {}
+    return Peeked { document: doc }
+  }
+  command MarkDocumentSeen {
+    input request_key: string<128>
+    input org_id: uuid
+    input doc_id: uuid
+    input marker_id: uuid
+    idempotency_key request_key
+    read Document(org_id, doc_id) as doc else Missing {}
+    create Marker(org_id, marker_id) as marker else MarkerExists {}
+    set marker.seen = true
+    return Marked { document: doc }
+  }
+}
+"#;
+const COMMAND_READ_POLICY_OWNER: &str = "018f0000-0000-7000-8000-000000000201";
+const COMMAND_READ_POLICY_OUTSIDER: &str = "018f0000-0000-7000-8000-000000000202";
+const COMMAND_READ_POLICY_SECRET: &str = "owner-only-secret";
+
+/// Issues one row-policy-bound capability for `principal_id` that may invoke
+/// only `command_name`, with the `Ownership` operations in `operations`.
+async fn command_read_policy_capability(
+    client: &mut RiffDbClient,
+    admin: &CallMetadata,
+    bundle: &riffdb_contract_ir::ContractBundle,
+    principal_id: &str,
+    command_name: &str,
+    operations: Vec<i32>,
+) -> TestResult<CallMetadata> {
+    use v1::capability_permission::Permission;
+
+    let lineage = bundle.lineage().as_str().to_owned();
+    let command = bundle
+        .commands()
+        .iter()
+        .find(|command| command.name() == command_name)
+        .expect("policy fixture command");
+    let role = vec![0x63; 32];
+    let field_visibility = bundle
+        .schema()
+        .entities()
+        .iter()
+        .map(|entity| {
+            let mut field_ids: Vec<u32> = entity
+                .record()
+                .fields()
+                .iter()
+                .map(|field| field.id().get())
+                .collect();
+            field_ids.sort_unstable();
+            v1::EntityFieldVisibility {
+                contract_lineage: lineage.clone(),
+                entity_type_id: entity.id().get(),
+                field_ids,
+                secret_field_ids: vec![],
+            }
+        })
+        .collect();
+    let document = bundle
+        .schema()
+        .entities()
+        .iter()
+        .find(|entity| entity.name() == "Document")
+        .expect("Document entity");
+    let grant = v1::CapabilityGrant {
+        tenant_scope: Some(v1::TenantScope {
+            scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),
+        }),
+        partition_scope: Some(v1::PartitionScope {
+            scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
+        }),
+        permissions: [
+            Permission::InvokeCommand(v1::LineageScopedStableId {
+                contract_lineage: lineage.clone(),
+                stable_id: command.command_id().get(),
+            }),
+            Permission::ApplicationRoleIdentity(role.clone()),
+        ]
+        .into_iter()
+        .map(|permission| v1::CapabilityPermission {
+            permission: Some(permission),
+        })
+        .collect(),
+        field_visibility,
+        max_scan_rows: 100,
+        row_policy: Some(v1::CapabilityRowPolicyGrant {
+            application_role_hash: role,
+            principal_facts: vec![],
+            policies: vec![v1::CapabilityRowPolicyBinding {
+                contract_lineage: lineage,
+                policy_name: "Ownership".to_owned(),
+                entity_type_id: document.id().get(),
+                operations,
+            }],
+        }),
+        ..Default::default()
+    };
+    let created = client
+        .create_capability(
+            v1::CreateCapabilityRequest {
+                request_id: fresh_request_id_bytes()?,
+                mode: v1::CapabilityCreateMode::Normal as i32,
+                capability_id: generate_capability_id()?.as_bytes().to_vec(),
+                principal_id: principal_id.to_owned(),
+                actor_kind: v1::ActorKind::Service as i32,
+                requested_lifetime_seconds: 3600,
+                audiences: vec![AUDIENCE.to_owned()],
+                grant: Some(grant),
+            },
+            admin,
+        )
+        .await?;
+    normal_capability_metadata(created)
+}
+
+/// Boots the policy contract, has `COMMAND_READ_POLICY_OWNER` store one
+/// `Document` it owns, and issues a capability for
+/// `COMMAND_READ_POLICY_OUTSIDER` that may invoke `command_name` under the
+/// `Ownership` row policy with read authority only.
+async fn command_read_policy_fixture(
+    temporary: &TemporaryDirectory,
+    command_name: &str,
+) -> TestResult<(
+    ServerProcess,
+    riffdb_client_rust::StableApplicationClient,
+    CallMetadata,
+)> {
+    use riffdb_client_rust::{
+        ApplicationCommand, ApplicationUuid, ApplicationValue, StableApplicationClient,
+    };
+    use std::collections::BTreeMap;
+
+    let (process, address, mut client, admin) =
+        bootstrap_contract_process(temporary, COMMAND_READ_POLICY_SOURCE).await?;
+    let bundle = compile_contract_source(COMMAND_READ_POLICY_SOURCE)?;
+    let owner = command_read_policy_capability(
+        &mut client,
+        &admin,
+        &bundle,
+        COMMAND_READ_POLICY_OWNER,
+        "CreateDocument",
+        vec![v1::CapabilityRowPolicyOperation::Create as i32],
+    )
+    .await?;
+    let mut stable =
+        StableApplicationClient::connect(Endpoint::from_shared(format!("http://{address}"))?)
+            .await?;
+    let created = stable
+        .execute_command(
+            ApplicationCommand::new(
+                "CreateDocument",
+                Some(1),
+                BTreeMap::from([
+                    (
+                        "request_key".into(),
+                        ApplicationValue::String("owner-document".into()),
+                    ),
+                    (
+                        "org_id".into(),
+                        ApplicationValue::Uuid(ApplicationUuid::from_bytes([0x61; 16])),
+                    ),
+                    (
+                        "doc_id".into(),
+                        ApplicationValue::Uuid(ApplicationUuid::from_bytes([0x62; 16])),
+                    ),
+                    (
+                        "owner_id".into(),
+                        ApplicationValue::Uuid(ApplicationUuid::from_text(
+                            COMMAND_READ_POLICY_OWNER,
+                        )?),
+                    ),
+                    (
+                        "secret".into(),
+                        ApplicationValue::String(COMMAND_READ_POLICY_SECRET.into()),
+                    ),
+                ]),
+            )?,
+            one_attempt(),
+            &owner,
+        )
+        .await?;
+    assert_eq!(created.outcome.as_deref(), Some("Created"));
+    let outsider = command_read_policy_capability(
+        &mut client,
+        &admin,
+        &bundle,
+        COMMAND_READ_POLICY_OUTSIDER,
+        command_name,
+        vec![v1::CapabilityRowPolicyOperation::Read as i32],
+    )
+    .await?;
+    Ok((process, stable, outsider))
+}
+
+/// A hidden row is withheld when the command either answers as if it were
+/// absent (`Missing`) or is refused as unauthorized; any other result,
+/// above all the success outcome carrying the row, releases it.
+fn assert_hidden_row_withheld(
+    result: Result<
+        riffdb_client_rust::ApplicationCommandResult,
+        riffdb_client_rust::ApplicationClientError,
+    >,
+    success_outcome: &str,
+) {
+    match result {
+        Ok(result) => {
+            assert!(
+                !format!("{:?}", result.outcome_value).contains(COMMAND_READ_POLICY_SECRET),
+                "the outsider received another owner's hidden Document through {success_outcome}: \
+                 {:?}",
+                result.outcome_value
+            );
+            assert_eq!(
+                result.outcome.as_deref(),
+                Some("Missing"),
+                "a hidden row must be indistinguishable from absence"
+            );
+        }
+        Err(riffdb_client_rust::ApplicationClientError::Client(
+            riffdb_client_rust::ClientError::Application(error),
+        )) => assert_eq!(
+            error.code(),
+            riffdb_errors::ApplicationErrorCode::AuthorizationDenied,
+            "a refusal of the hidden row must be an authorization denial"
+        ),
+        Err(error) => panic!("unexpected failure instead of a policy decision: {error:?}"),
+    }
+}
+
+/// RAP-007/RAP-011: a principal whose row policy lets it read only its own
+/// `Document` rows must not receive another owner's row through a read-only
+/// command's `read` binding. The command path must apply the same read
+/// policy a query applies, so the hidden row is either indistinguishable
+/// from absence or refused, never returned.
+// req: RAP-007, RAP-011
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "RED: a read-only command read binding returns a row its read policy hides; fix needs guarantee change"]
+async fn a_read_only_command_does_not_return_a_row_its_read_policy_hides() -> TestResult<()> {
+    use riffdb_client_rust::{ApplicationCommand, ApplicationUuid, ApplicationValue};
+    use std::collections::BTreeMap;
+
+    let temporary = TemporaryDirectory::new()?;
+    let (mut process, mut stable, outsider) =
+        command_read_policy_fixture(&temporary, "PeekDocument").await?;
+    let peeked = stable
+        .execute_command(
+            ApplicationCommand::new(
+                "PeekDocument",
+                Some(1),
+                BTreeMap::from([
+                    (
+                        "org_id".into(),
+                        ApplicationValue::Uuid(ApplicationUuid::from_bytes([0x61; 16])),
+                    ),
+                    (
+                        "doc_id".into(),
+                        ApplicationValue::Uuid(ApplicationUuid::from_bytes([0x62; 16])),
+                    ),
+                ]),
+            )?,
+            one_attempt(),
+            &outsider,
+        )
+        .await;
+    process.shutdown_cleanly()?;
+    assert_hidden_row_withheld(peeked, "Peeked");
+    Ok(())
+}
+
+/// RAP-007/RAP-011: the same read policy holds for a `read` binding inside
+/// a mutating command whose only write is to an unprotected entity.
+// req: RAP-007, RAP-011
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "RED: a mutating command read binding returns a row its read policy hides; fix needs guarantee change"]
+async fn a_mutating_command_does_not_return_a_row_its_read_policy_hides() -> TestResult<()> {
+    use riffdb_client_rust::{ApplicationCommand, ApplicationUuid, ApplicationValue};
+    use std::collections::BTreeMap;
+
+    let temporary = TemporaryDirectory::new()?;
+    let (mut process, mut stable, outsider) =
+        command_read_policy_fixture(&temporary, "MarkDocumentSeen").await?;
+    let marked = stable
+        .execute_command(
+            ApplicationCommand::new(
+                "MarkDocumentSeen",
+                Some(1),
+                BTreeMap::from([
+                    (
+                        "request_key".into(),
+                        ApplicationValue::String("outsider-mark".into()),
+                    ),
+                    (
+                        "org_id".into(),
+                        ApplicationValue::Uuid(ApplicationUuid::from_bytes([0x61; 16])),
+                    ),
+                    (
+                        "doc_id".into(),
+                        ApplicationValue::Uuid(ApplicationUuid::from_bytes([0x62; 16])),
+                    ),
+                    (
+                        "marker_id".into(),
+                        ApplicationValue::Uuid(ApplicationUuid::from_bytes([0x64; 16])),
+                    ),
+                ]),
+            )?,
+            one_attempt(),
+            &outsider,
+        )
+        .await;
+    process.shutdown_cleanly()?;
+    assert_hidden_row_withheld(marked, "Marked");
+    Ok(())
+}
+
 // req: SEC-001, EVT-003
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_protected_consumer_isolates_progress_and_retirement_by_principal() -> TestResult<()> {
