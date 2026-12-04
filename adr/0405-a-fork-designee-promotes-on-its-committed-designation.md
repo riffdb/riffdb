@@ -201,3 +201,73 @@ designation is the fence; no record from the old primary is needed.
   RPO 0; `PromoteFollower` on the other survivor is refused with that follower
   intact; killing the designee at each phase leaves exactly one Promotion
   transaction and a valid store.
+
+## Amendments
+
+### Amendment 1: a switchover target promotes on its own `Continue` and keeps the incarnation (proposed)
+
+WP-984 found on 2026-12-04 that ADR-0387 Amendment 2 item 3 cannot be built
+on this record. There, the switchover target X designates itself `Continue`
+at `S_handoff` and promotes "by ADR-0353's switchover promotion at the
+designated epoch". Decision 9 expected such a switchover to keep fence
+evidence from the live primary, but Amendment 2 item 1 has P commit no
+`PrimaryFence`: P's recorded hand-off and the committed designation replace
+it. With designation evidence, decision 1 cannot express a lossless
+switchover, decision 2 always publishes the source incarnation plus one,
+decision 3 requires a `Fork`, and decision 10 refuses field 17 beside field
+18. ADR-0395 decision 3 requires field 17, the minting-fact reference,
+exactly when a promotion keeps the incarnation. The real-daemon proof fails
+at the cutover, where the record encoder refuses field 17 beside 18 as
+corrupt data.
+
+1. **Evidence.** `DesignationFenceEvidenceV1` is unchanged, with every check
+   in decision 1. It may now back a lossless switchover request, built by
+   `for_designation` in lossless mode. Nothing else about the request
+   changes: it names the source lineage with the designation's hold as
+   target, the anchor's sequence as generation, and its own operation id as
+   fence operation id.
+2. **Selection.** A designation selection whose request is lossless
+   publishes the source incarnation at exactly E with application RPO 0. Its
+   item counts and its field-17 minting-fact reference are ADR-0395 decision
+   3's for a promotion that keeps the incarnation. A minting request still
+   publishes the incarnation plus one, and each mode refuses the other's
+   published lineage.
+3. **Verification.** Decision 3's check also accepts a latest applied
+   designation that names this node as a `Continue` at E, accepts no loss,
+   and has an anchor equal to the drained tail and a reports digest equal to
+   the evidence's. ADR-0387 decision 4 admits that `Continue` for a node
+   other than the latest designee only at a head in the latest designation's
+   epoch, which is P's `S_handoff`. The vote check, the frozen reports
+   (decision 4), the flow (decision 5) and crash handling (decision 6) are
+   unchanged. A `Continue` promotes only on a follower graph; a primary's
+   own `Continue` still steps (ADR-0403).
+4. **Format.** In `StoredPromotionAdministrationV2`, field 17 is permitted
+   beside field 18 exactly when the selection keeps the incarnation, and is
+   refused beside it otherwise. The external promotion receipt gains version
+   4: version 3's layout for a designation selection whose request is
+   lossless. Versions 1 to 3 are unchanged. Restart and recovery check field
+   17 against the store's audit rows, as ADR-0395 decision 3 does for every
+   switchover. A fixtures commit adds one revision-2 record vector carrying
+   both fields and one version-4 receipt vector for human review, and
+   regenerates the fixture inventory and durable-format manifest.
+5. **Requirement.** The acceptance commit appends to SPEC `CPC-028`: "A
+   switchover target MUST promote only on its own applied latest `Continue`
+   designation, at exactly that designation's epoch, keeping the history
+   incarnation, from a store whose tail equals the designation's anchor,
+   with the same vote check, frozen reports and recorded reports as a `Fork`
+   designee."
+6. **Design tests.** Interface safety: no operator surface changes; only
+   `cluster switchover` leads to this promotion, and it names a voter alone.
+   It cannot lose a write: the anchor is `S_handoff`, which the target held
+   before P recorded the hand-off, and the published lineage is P's own at a
+   higher epoch. Scale: one more receipt version and no new reads.
+7. **Checks.** Storage: a lossless designation selection publishes the
+   source incarnation at E and refuses the successor lineage, and a minting
+   one refuses the source incarnation. A record with fields 17 and 18 round
+   trips only when the incarnation is kept, and the version-4 receipt round
+   trips. Real daemons: ADR-0387 Amendment 2 item 10's first proof, in which
+   the target keeps the incarnation and every released write.
+
+Review trigger: a designation promotion keeps the incarnation without being
+its node's own applied latest `Continue` at an anchor in the previous
+designation's epoch, or mints one under a `Continue`.
