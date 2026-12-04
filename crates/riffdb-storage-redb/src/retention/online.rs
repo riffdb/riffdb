@@ -1178,6 +1178,7 @@ fn plan_step(
 
     let mut last = current;
     let mut bytes = 0_usize;
+    let mut locator_deletes = 0_u64;
     // A row that crosses the limit leaves the step at a row boundary unless
     // a fence, not the target, is what the row crosses.
     let crossed_limit = if max_permissible < target {
@@ -1218,6 +1219,17 @@ fn plan_step(
         }
         bytes = bytes.saturating_add(resolved.len());
         if bytes > ONLINE_RETENTION_STEP_ROW_BYTES && last > current {
+            break;
+        }
+        // ADR-0420 Amendment 1 item 1: stop before a whole segment whose
+        // locator deletes would take the step past 1,536, unless it is the
+        // step's first, which is removed alone.
+        let segment_locators = segment.as_ref().map_or(0, |segment| {
+            u64::try_from(segment.manifest().entries().len()).unwrap_or(u64::MAX)
+        });
+        locator_deletes = locator_deletes.saturating_add(segment_locators);
+        if locator_deletes > crate::journal::PRUNE_STEP_LOCATOR_DELETE_BUDGET && last > current {
+            stopped = OnlineRetentionHold::RowBoundary;
             break;
         }
         let delivered = match &segment {

@@ -199,21 +199,24 @@ pub(crate) fn remove_events(
     Ok(())
 }
 
-/// A received status row (a follower receipt or bootstrap page): the event
-/// keeps exactly the row the new status names, and only once `transaction`
-/// holds its intent, a segment's pending-outbox locator or a standalone
-/// `OUTBOX` row. The result does not depend on the order in which a page
-/// delivers statuses and segments. A status delete (a prune) derives nothing,
-/// and a status without an intent derives nothing: an event exists only with
-/// its intent, so such a row names no event to enumerate.
+/// A received status row (a follower receipt or bootstrap page). Once
+/// `transaction` holds the event's intent (a segment's pending-outbox locator
+/// or a standalone `OUTBOX` row), the change is the primary's: the row the
+/// prior status names (absence names state 1) must exist and is replaced by
+/// the new state's row. A missing or foreign prior row is typed corruption,
+/// never repaired. Before the intent is held the status derives nothing; the
+/// intent's arrival derives the row from the status then current, so the
+/// result does not depend on the order a page delivers statuses and segments.
+/// A status delete (a prune) derives nothing: the prune removes its rows.
 pub(crate) fn apply_received_status(
     transaction: &WriteTransaction,
     event_key: &[u8],
+    prior: Option<&[u8]>,
     next: Option<&[u8]>,
 ) -> Result<(), StorageError> {
-    let Some(next) = next else {
+    if next.is_none() {
         return Ok(());
-    };
+    }
     let intent = {
         let kind = riffdb_storage_api::CommandDerivedIndexKindV1::PendingOutbox;
         let locators = transaction
@@ -231,13 +234,7 @@ pub(crate) fn apply_received_status(
     if !intent {
         return Ok(());
     }
-    let state = state_of(next)?;
-    remove_events(transaction, &[event_key.to_vec()])?;
-    if let Some(state) = state {
-        let mut table = open(transaction)?;
-        insert(&mut table, &encode_key(state, event_key))?;
-    }
-    Ok(())
+    apply_status_change(transaction, event_key, prior, next)
 }
 
 /// Puts each event's row for the status `transaction` holds for it. A
@@ -288,17 +285,21 @@ pub(crate) fn remove_sequence_range(
     for state in STATES {
         let start = encode_key(state, &lower);
         let end = encode_key(state, &upper);
-        let mut keys = Vec::new();
-        for entry in table
-            .range::<&[u8]>(start.as_slice()..=end.as_slice())
-            .map_err(|_| corrupt())?
-        {
-            let (key, value) = entry.map_err(|_| corrupt())?;
-            decode_key(key.value())?;
-            decode_value(value.value())?;
-            keys.push(key.value().to_vec());
-        }
-        for key in keys {
+        // One row at a time: nothing buffered grows with the pruned range.
+        loop {
+            let key = {
+                let Some(entry) = table
+                    .range::<&[u8]>(start.as_slice()..=end.as_slice())
+                    .map_err(|_| corrupt())?
+                    .next()
+                else {
+                    break;
+                };
+                let (key, value) = entry.map_err(|_| corrupt())?;
+                decode_key(key.value())?;
+                decode_value(value.value())?;
+                key.value().to_vec()
+            };
             remove_expected(&mut table, &key)?;
             removed += 1;
         }

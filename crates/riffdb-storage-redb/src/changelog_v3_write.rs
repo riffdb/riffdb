@@ -1098,9 +1098,15 @@ pub(crate) fn apply_mutation(
             } else if physical.table == crate::layout::OUTBOX.name() {
                 apply_intent_pending(transaction, key, prior.is_some(), physical.value)?;
             } else if physical.table == crate::layout::OUTBOX_STATUS.name() {
-                // ADR-0420 Amendment 1: a received status put leaves its
-                // event the row the new status names, once its intent is held.
-                crate::outbox_pending::apply_received_status(transaction, key, physical.value)?;
+                // ADR-0420 Amendment 1: once its intent is held, a received
+                // status put replaces the row its prior status names, which
+                // must exist (a missing one is corruption, never repaired).
+                crate::outbox_pending::apply_received_status(
+                    transaction,
+                    key,
+                    prior.as_deref(),
+                    physical.value,
+                )?;
             }
         }
     }

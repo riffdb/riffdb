@@ -48,8 +48,18 @@ pub(super) struct RetentionPruneShape {
     tombstone: Option<riffdb_storage_api::StoredHistoryTombstoneV1>,
     command_deletes: std::collections::BTreeSet<u64>,
     event_bounds: Option<(u64, u64)>,
+    /// `COMMAND_LOCATORS` deletes, for ADR-0420 Amendment 1 item 1's bound.
+    locator_deletes: u64,
     invalid: bool,
 }
+
+/// ADR-0420 decision 7 and Amendment 1 item 1: a step that removes more than
+/// one segment deletes at most this many locator rows.
+pub(crate) const PRUNE_STEP_LOCATOR_DELETE_BUDGET: u64 = 1_536;
+/// At most six locator rows per command, plus an event-route and a
+/// pending-outbox row per event (ADR-0420 Amendment 1).
+const LOCATOR_ROWS_PER_COMMAND: u64 = 6;
+const LOCATOR_ROWS_PER_EVENT: u64 = 2;
 
 impl RetentionPruneShape {
     pub(super) fn observe(&mut self, mutation: &JournalMutation) {
@@ -95,6 +105,9 @@ impl RetentionPruneShape {
                 }
                 _ => self.invalid = true,
             },
+            JournalTable::CommandLocators => {
+                self.locator_deletes = self.locator_deletes.saturating_add(1);
+            }
             JournalTable::Events | JournalTable::Outbox | JournalTable::OutboxStatus => {
                 match crate::keys::decode_event_key(mutation.key()) {
                     Ok(event) => {
@@ -164,6 +177,22 @@ impl RetentionPruneShape {
             && watermark.watermark_sequence() == tombstone.last_sequence()
             && watermark.history_incarnation() == tombstone.history_incarnation()
             && tombstone.previous_tombstone_hash().is_some()
+            && self.locator_deletes_are_bounded(tombstone.commits_count(), tombstone.events_count())
+    }
+
+    /// ADR-0420 Amendment 1 item 1: at most six locator deletes per covered
+    /// command plus two per covered event, and at most 1,536 once the step
+    /// removes more than one segment. A segment-owned event has no `EVENTS`
+    /// row to delete, so the covered events are the tombstone's hashed
+    /// `events_count`, which counts segment-owned and standalone events alike
+    /// (provisional reading, ADR-0420 Amendment 2 proposed).
+    fn locator_deletes_are_bounded(&self, commands: u64, events: u64) -> bool {
+        let per_shape = commands
+            .saturating_mul(LOCATOR_ROWS_PER_COMMAND)
+            .saturating_add(events.saturating_mul(LOCATOR_ROWS_PER_EVENT));
+        self.locator_deletes <= per_shape
+            && (self.command_deletes.len() <= 1
+                || self.locator_deletes <= PRUNE_STEP_LOCATOR_DELETE_BUDGET)
     }
 }
 
@@ -208,6 +237,7 @@ impl JournalFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use riffdb_storage_api::CommandDerivedIndexKindV1;
 
     fn frame(mutations: Vec<JournalMutation>) -> Result<JournalFrame, JournalCodecError> {
         JournalFrame::checked(
@@ -363,5 +393,195 @@ mod tests {
             JournalFrame::decode(&downgraded),
             Err(JournalCodecError::UnknownVersion)
         );
+    }
+
+    fn covering_frame(
+        covered: u64,
+        mutations: Vec<JournalMutation>,
+    ) -> Result<JournalFrame, JournalCodecError> {
+        JournalFrame::checked(
+            DatabaseId::from_bytes([7, 7, 7, 7, 7, 7, 0x77, 7, 0x87, 7, 7, 7, 7, 7, 7, 7])
+                .expect("identity"),
+            JournalFrameKind::RetentionPrune,
+            CommitSequence::new(covered),
+            CommitSequence::new(covered),
+            AdministrationSequence::new(24),
+            AdministrationSequence::new(24),
+            1,
+            0,
+            0,
+            [5; HASH_BYTES],
+            mutations,
+        )
+    }
+
+    /// A prune of `[1, last]` removing the segments that start at `segments`,
+    /// `events` event deletes and `locators` checked locator deletes.
+    fn prune_mutations(
+        last: u64,
+        segments: &[u64],
+        events: u32,
+        locators: u64,
+    ) -> Vec<JournalMutation> {
+        let tombstone = riffdb_storage_api::StoredHistoryTombstoneV1::new(
+            1,
+            last,
+            last,
+            u64::from(events),
+            0,
+            0,
+            riffdb_storage_api::HistoryTombstoneContentDigest::from_bytes([3; 32]),
+            Some(riffdb_storage_api::HistoryTombstoneHash::from_bytes(
+                [4; 32],
+            )),
+            1,
+        )
+        .expect("tombstone");
+        let watermark = riffdb_storage_api::StoredRetentionWatermarkV1::new(
+            last,
+            1,
+            Some(riffdb_types::SchemaHash::from_bytes([5; 32])),
+        )
+        .expect("watermark");
+        let mut mutations = segments
+            .iter()
+            .map(|first| {
+                JournalMutation::delete_matching(
+                    JournalTable::Commits,
+                    first.to_be_bytes().as_slice(),
+                    &[9],
+                )
+                .expect("segment delete")
+            })
+            .collect::<Vec<_>>();
+        mutations.push(
+            JournalMutation::put(
+                JournalTable::HistoryTombstones,
+                1_u64.to_be_bytes().as_slice(),
+                riffdb_storage_api::encode_history_tombstone_v1(&tombstone)
+                    .expect("encode")
+                    .as_bytes()
+                    .to_vec(),
+            )
+            .expect("tombstone put"),
+        );
+        mutations.push(
+            JournalMutation::put(
+                JournalTable::Meta,
+                crate::layout::META_RETENTION_WATERMARK.as_bytes(),
+                riffdb_storage_api::encode_retention_watermark_v1(&watermark)
+                    .expect("encode")
+                    .as_bytes()
+                    .to_vec(),
+            )
+            .expect("watermark put"),
+        );
+        for ordinal in 0..events {
+            let event =
+                riffdb_types::EventId::new(CommitSequence::new(1).expect("sequence"), ordinal);
+            mutations.push(
+                JournalMutation::delete_matching(
+                    JournalTable::Events,
+                    crate::keys::encode_event_key(event).as_slice(),
+                    &[9],
+                )
+                .expect("event delete"),
+            );
+        }
+        for ordinal in 0..locators {
+            mutations.push(
+                JournalMutation::delete_matching(
+                    JournalTable::CommandLocators,
+                    crate::command_locators::encode_key(
+                        CommandDerivedIndexKindV1::Provenance,
+                        ordinal.to_be_bytes().as_slice(),
+                    )
+                    .as_slice(),
+                    &[9],
+                )
+                .expect("locator delete"),
+            );
+        }
+        mutations
+    }
+
+    // req: STO-031
+    // ADR-0420 Amendment 1 item 1: a decoded prune frame refuses more locator
+    // deletes than six per covered command plus two per EVENTS delete, and
+    // more than 1,536 once it removes more than one segment.
+    #[test]
+    fn prune_frame_bounds_its_locator_deletes() {
+        // One command: six rows, plus two per event.
+        assert!(covering_frame(1, prune_mutations(1, &[1], 0, 6)).is_ok());
+        assert!(covering_frame(1, prune_mutations(1, &[1], 0, 7)).is_err());
+        assert!(covering_frame(1, prune_mutations(1, &[1], 3, 12)).is_ok());
+        assert!(covering_frame(1, prune_mutations(1, &[1], 3, 13)).is_err());
+        // A single segment larger than the step budget is removed alone.
+        assert!(covering_frame(1, prune_mutations(1, &[1], 4_096, 6 + 8_192)).is_ok());
+        // Two segments: the 1,536 cap applies.
+        assert!(covering_frame(256, prune_mutations(256, &[1, 2], 0, 1_536)).is_ok());
+        assert!(covering_frame(256, prune_mutations(256, &[1, 2], 0, 1_537)).is_err());
+        assert!(covering_frame(256, prune_mutations(256, &[1, 2], 512, 1_537)).is_err());
+    }
+
+    // req: STO-031, STO-032
+    // ADR-0420 decision 10: the frozen prune frame with locator and
+    // pending-outbox deletes.
+    #[test]
+    fn prune_frame_with_locator_deletes_is_frozen() {
+        let event = riffdb_types::EventId::new(CommitSequence::new(1).expect("sequence"), 0);
+        let mut mutations = prune_mutations(1, &[1], 1, 0);
+        for kind in [
+            CommandDerivedIndexKindV1::Idempotency,
+            CommandDerivedIndexKindV1::Provenance,
+            CommandDerivedIndexKindV1::AuditSequence,
+            CommandDerivedIndexKindV1::AuditRequest,
+            CommandDerivedIndexKindV1::EventRoute,
+            CommandDerivedIndexKindV1::PendingOutbox,
+        ] {
+            let exact = [crate::command_locators::kind_tag(kind); 4];
+            let value = [crate::command_locators::kind_tag(kind); 15];
+            mutations.push(
+                JournalMutation::delete_matching(
+                    JournalTable::CommandLocators,
+                    crate::command_locators::encode_key(kind, &exact).as_slice(),
+                    &value,
+                )
+                .expect("locator delete"),
+            );
+        }
+        mutations.push(
+            JournalMutation::delete_matching(
+                JournalTable::OutboxPending,
+                crate::outbox_pending::encode_key(
+                    crate::outbox_pending::STATE_PENDING,
+                    &crate::keys::encode_event_key(event),
+                )
+                .as_slice(),
+                &[1],
+            )
+            .expect("pending delete"),
+        );
+        let frame = covering_frame(1, mutations).expect("prune frame");
+        let encoded = frame.encode().expect("encode");
+        let encoded_hex: String = encoded
+            .as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/compatibility/journal-frame-prune-locator-deletes-v1.hex");
+        if std::env::var_os("RIFFDB_REGENERATE_PRUNE_FRAME_FIXTURE").is_some() {
+            std::fs::write(&fixture_path, encoded_hex + "\n").expect("write fixture");
+            return;
+        }
+        assert_eq!(
+            std::fs::read_to_string(&fixture_path)
+                .expect("frozen prune fixture")
+                .trim(),
+            encoded_hex
+        );
+        let (decoded, _) = JournalFrame::decode(encoded.as_bytes()).expect("decode");
+        assert_eq!(decoded, frame);
     }
 }

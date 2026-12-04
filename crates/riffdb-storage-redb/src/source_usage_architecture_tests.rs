@@ -788,8 +788,11 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // OUTBOX and OUTBOX_STATUS mutations also derive the engine-derived
         // OUTBOX_PENDING rows in the same transaction, and the inventory
         // admits both engine-derived tables. No source-table recipe changed.
+        // Renewed for WP-1015 (ADR-0420 Amendment 1): a received status put
+        // passes its before-image so a missing prior OUTBOX_PENDING row is
+        // refused as corruption. No source-table recipe changed.
         "changelog_v3_write.rs",
-        "6edc23cb7d12632392481dfd16cd62adfcfe4267a53940738024c6c4b293715c",
+        "f184b4830cc959132c650b3e3b314563caf8f04579c5b76fd38b17a6b175f696",
     ),
     (
         // Renewed for WP-998 (ADR-0399): `BYTE_TABLES` is now compiled only

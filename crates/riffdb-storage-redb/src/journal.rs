@@ -1340,6 +1340,7 @@ fn logical_command_audits_in_commit_value(value: &[u8]) -> Result<u16, JournalCo
 
 #[path = "journal/retention_frame.rs"]
 mod retention_frame;
+pub(crate) use retention_frame::PRUNE_STEP_LOCATOR_DELETE_BUDGET;
 
 mod lane_hold;
 #[path = "journal/saga_frame.rs"]

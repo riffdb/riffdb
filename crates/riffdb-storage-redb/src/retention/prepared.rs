@@ -197,6 +197,7 @@ impl PreparedPrune {
         }
         let mut last = current;
         let mut command_bytes = 0_usize;
+        let mut locator_deletes = 0_u64;
         let mut segments = Vec::new();
         let mut commits = Vec::new();
         let mut next_key = first_key.to_vec();
@@ -234,6 +235,17 @@ impl PreparedPrune {
             }
             command_bytes = command_bytes.saturating_add(canonical.len());
             if command_bytes > online::ONLINE_RETENTION_STEP_ROW_BYTES {
+                break;
+            }
+            // ADR-0420 Amendment 1 item 1: stop before a whole segment whose
+            // locator deletes would take the step past 1,536, unless it is
+            // the step's first, which is removed alone.
+            locator_deletes =
+                locator_deletes.saturating_add(segment.as_ref().map_or(0, |segment| {
+                    u64::try_from(segment.manifest().entries().len()).unwrap_or(u64::MAX)
+                }));
+            if locator_deletes > crate::journal::PRUNE_STEP_LOCATOR_DELETE_BUDGET && last > current
+            {
                 break;
             }
             if let Some(segment) = &segment {

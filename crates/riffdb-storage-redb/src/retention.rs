@@ -2122,9 +2122,9 @@ fn rewrite_pruned_command_segments(
     let mut table = write.open_table(COMMITS).map_err(table_error)?;
     let mut deletes = Vec::new();
     let mut replacements = Vec::new();
-    // ADR-0420: locator rows of every removed segment, and of each rewrite.
-    let mut removed_locators = Vec::new();
-    let mut rewritten_locators = Vec::new();
+    // ADR-0420 decision 7: each removed or rewritten segment's locator rows
+    // are deleted (and a rewrite's inserted) as the walk reaches it, so no
+    // buffer grows with the pruned range.
     let mut budget = RetainedPrunePlanBudget::default();
     let mut rewritten_predecessor = None;
     let start_key = match CommitSequence::new(first) {
@@ -2163,7 +2163,10 @@ fn rewrite_pruned_command_segments(
                 if segment.last_commit_sequence().get() <= last {
                     budget.charge(key.value().len())?;
                     deletes.push(key.value().to_vec());
-                    removed_locators.extend(crate::command_locators::segment_rows(&segment)?);
+                    crate::command_locators::delete_segment_rows(
+                        write.command_locator_transaction(),
+                        &crate::command_locators::segment_rows(&segment)?,
+                    )?;
                     continue;
                 }
                 let commands = if segment.first_commit_sequence().get() <= last {
@@ -2214,8 +2217,14 @@ fn rewrite_pruned_command_segments(
                         .ok_or_else(|| storage_error(StorageErrorKind::LimitExceeded))?,
                 )?;
                 deletes.push(key.value().to_vec());
-                removed_locators.extend(crate::command_locators::segment_rows(&segment)?);
-                rewritten_locators.extend(crate::command_locators::segment_rows(&rewritten)?);
+                crate::command_locators::delete_segment_rows(
+                    write.command_locator_transaction(),
+                    &crate::command_locators::segment_rows(&segment)?,
+                )?;
+                crate::command_locators::insert_segment_rows(
+                    write.command_locator_transaction(),
+                    &crate::command_locators::segment_rows(&rewritten)?,
+                )?;
                 replacements.push((
                     encode_application_sequence_key(first_retained).to_vec(),
                     encoded.into_bytes(),
@@ -2251,15 +2260,7 @@ fn rewrite_pruned_command_segments(
             return Err(storage_error(StorageErrorKind::CorruptData));
         }
     }
-    drop(table);
-    crate::command_locators::delete_segment_rows(
-        write.command_locator_transaction(),
-        &removed_locators,
-    )?;
-    crate::command_locators::insert_segment_rows(
-        write.command_locator_transaction(),
-        &rewritten_locators,
-    )
+    Ok(())
 }
 
 /// Exact inclusive bounds over 12-byte event keys `(sequence: u64, index: u32)`
