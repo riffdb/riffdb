@@ -1993,6 +1993,206 @@ fn projection_deadline_during_observation_pacing_answers_wait_timed_out() {
     });
 }
 
+/// A named symbolic query over the budget contract's event projection, waiting
+/// causally for the caller's commit.
+const DAILY_ALLOCATIONS_QUERY: &str = r#"
+query DailyAllocations(
+    $organization_id: Budget.organization_id,
+    $fiscal_year: Budget.fiscal_year,
+) {
+    source projected BudgetUtilizationDaily
+    freshness causal inherit_session_commit true max_wait_ms 5000
+
+    many days from BudgetUtilizationDaily
+        where organization_id == $organization_id
+          && fiscal_year == $fiscal_year
+        order by organization_id asc
+        take 16
+
+    return Found { days: days { organization_id fiscal_year allocated } }
+    outcomes Found
+}
+"#;
+
+/// A harness whose active query module holds [`DAILY_ALLOCATIONS_QUERY`],
+/// with the request that runs it at least through `required`.
+fn daily_allocations_harness(
+    required: riffdb_types::CommitSequence,
+) -> (ServiceHarness, riffdb_service::NamedSymbolicQueryRequest) {
+    use std::sync::Arc;
+
+    use riffdb_query_module::{
+        NamedQuerySource, QueryModuleCandidate, QueryModuleName, QueryModuleVersion,
+    };
+    use riffdb_service::{
+        NamedSymbolicQueryRequest, NoopServiceTelemetry, QueryModuleReadPort, ServiceTelemetry,
+        SubmittedValue, SymbolicContractSelector, SymbolicQueryParameters,
+    };
+    use riffdb_types::{CapabilityPermissionV1, QueryOperationName};
+    use support::{EmptyQueryExecutor, FixedQueryModulePort};
+
+    let seed = ServiceHarness::operations();
+    let validated = seed.active_validated_bundle();
+    let candidate = QueryModuleCandidate::new(
+        QueryModuleName::new("budget_projection_reads").expect("module name"),
+        QueryModuleVersion::new(1).expect("module version"),
+        vec![
+            NamedQuerySource::new("DailyAllocations", DAILY_ALLOCATIONS_QUERY)
+                .expect("query source"),
+        ],
+    )
+    .expect("module candidate");
+    let module = riffdb_catalog::ValidatedQueryModule::compile(candidate, &validated)
+        .expect("event projection query module compiles");
+    let module_hash = module.identity();
+    let permission = CapabilityPermissionV1::ExecuteNamedQuery(
+        validated.lineage().clone(),
+        module_hash,
+        QueryOperationName::new("DailyAllocations").expect("query name"),
+    );
+    let harness = ServiceHarness::operations_with_read_stage_telemetry(
+        Arc::new(NoopServiceTelemetry) as Arc<dyn ServiceTelemetry>,
+        Arc::new(EmptyQueryExecutor),
+        Arc::new(FixedQueryModulePort::new(module)) as Arc<dyn QueryModuleReadPort>,
+        vec![permission],
+    );
+    let request = NamedSymbolicQueryRequest::new(
+        SymbolicContractSelector::active(),
+        "DailyAllocations".to_owned(),
+        Some(module_hash),
+        SymbolicQueryParameters::new(std::collections::BTreeMap::from([
+            (
+                "organization_id".to_owned(),
+                SubmittedValue::Uuid([0x31; 16]),
+            ),
+            ("fiscal_year".to_owned(), SubmittedValue::I64(2026)),
+        ]))
+        .expect("parameters"),
+    )
+    .expect("named request")
+    .with_minimum_application_head(required.get());
+    (harness, request)
+}
+
+fn application_code(failure: &ServiceFailure) -> Option<riffdb_errors::ApplicationErrorCode> {
+    failure
+        .public_error()
+        .and_then(|error| error.application_code_hint())
+}
+
+/// A symbolic query over an event projection that keeps advancing, one commit
+/// per observation, needs more than 64 observations before the projection
+/// reaches the caller's commit. The wait is paced per second, never refused
+/// as unsatisfied while time remains, and answers from the caught-up page.
+#[test]
+fn symbolic_projection_wait_advancing_past_64_observations_answers() {
+    use riffdb_service::SymbolicQueryApplication;
+
+    run_async(async move {
+        const BEHIND_OBSERVATIONS: u64 = 80;
+        let required = sequence(BEHIND_OBSERVATIONS + 1);
+        let (mut harness, request) = daily_allocations_harness(required);
+        let generation = ProjectionGeneration::first();
+        let mut observations = (1..=BEHIND_OBSERVATIONS)
+            .map(|applied| {
+                ProjectionObservation::Pending(harness.projection_fence(
+                    generation,
+                    FrontierPosition::AppliedThrough(sequence(applied)),
+                ))
+            })
+            .collect::<Vec<_>>();
+        observations.push(ProjectionObservation::ReadyEmpty(
+            harness.projection_fence(generation, FrontierPosition::AppliedThrough(required)),
+        ));
+        harness.set_projection_observations(observations);
+        harness.control_projection_pacing();
+        let (context, _cancellation) = harness.context(0x38);
+
+        let result = harness
+            .service
+            .execute_named_symbolic_query(context, request)
+            .await
+            .unwrap_or_else(|failure| {
+                panic!(
+                    "a projection wait that keeps advancing is answered, not refused: {:?}",
+                    application_code(&failure)
+                )
+            });
+
+        assert_eq!(result.outcome(), "Found");
+        let observed = usize::try_from(BEHIND_OBSERVATIONS).expect("small count") + 1;
+        assert_eq!(harness.ports.projection_reservations(), observed);
+        assert_eq!(harness.ports.projection_submissions(), observed);
+        assert_eq!(
+            harness.projection_paced_waits(),
+            1,
+            "the 64 observations of the first window are followed by one pacing wait"
+        );
+        assert!(
+            harness
+                .ports
+                .projection_requests()
+                .iter()
+                .all(|submitted| submitted.required_sequence() == Some(required)),
+            "every observation waits for the caller's commit"
+        );
+        harness.stop_coordinator();
+    });
+}
+
+/// A symbolic query over a projection that makes no progress, whose provider
+/// has not answered by the wait deadline, ends at that deadline with the
+/// documented `FreshnessUnsatisfied`, from one final observation, not with the
+/// request deadline.
+#[test]
+fn stalled_symbolic_projection_wait_is_unsatisfied_at_its_deadline() {
+    use riffdb_service::SymbolicQueryApplication;
+
+    run_async(async move {
+        let required = sequence(5);
+        let (mut harness, request) = daily_allocations_harness(required);
+        harness.set_projection_observations(vec![
+            ProjectionObservation::Stalled,
+            ProjectionObservation::TimedOut(
+                harness
+                    .projection_fence(ProjectionGeneration::first(), FrontierPosition::BeforeFirst),
+            ),
+        ]);
+        harness.control_projection_deadline();
+        let (context, _cancellation) = harness.context(0x39);
+        let outer_deadline = context.control().deadline();
+        let service = harness.service.clone();
+        let invocation =
+            tokio::spawn(
+                async move { service.execute_named_symbolic_query(context, request).await },
+            );
+
+        // Capacity admission stays bounded by the request deadline; only the
+        // stalled observation waits on the projection wait deadline.
+        harness.wait_for_projection_waiters(1).await;
+        assert_eq!(harness.ports.projection_submissions(), 1);
+        harness.elapse_projection_deadline();
+        let failure = invocation
+            .await
+            .expect("service task does not panic")
+            .expect_err("a projection still behind at the deadline is unsatisfied");
+
+        assert_eq!(
+            application_code(&failure),
+            Some(riffdb_errors::ApplicationErrorCode::FreshnessUnsatisfied),
+            "the wait deadline answers the typed freshness refusal, not {failure:?}"
+        );
+        assert_eq!(harness.ports.projection_submissions(), 2);
+        let submitted = harness.ports.projection_requests();
+        assert_eq!(
+            submitted[0], submitted[1],
+            "the final observation resubmits the same request and elapsed wait deadline"
+        );
+        assert!(submitted[0].deadline() < outer_deadline);
+        harness.stop_coordinator();
+    });
+}
+
 #[test]
 fn revocation_at_the_post_capacity_safe_point_denies_without_submission() {
     run_async(async move {

@@ -1,10 +1,7 @@
 //! Authoritative query, projection, and policy-filtered discovery orchestration.
 
 use std::collections::BTreeSet;
-use std::future::{Future, poll_fn};
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::Poll;
 use std::time::Instant;
 
 use riffdb_catalog::{
@@ -38,7 +35,11 @@ use riffdb_types::{
 
 use crate::command_operations::{SubmittedValueMaterializationError, materialize_submitted_value};
 use crate::orchestration::{AuditScope, BegunInvocation, BegunInvocationCompletion};
-use crate::wait::{ControlledWaitError, wait_with_control};
+use crate::wait::{
+    ControlledWaitError, MAX_PROJECTION_WAIT_OBSERVATIONS_PER_WINDOW,
+    PROJECTION_WAIT_OBSERVATION_WINDOW, ProjectionOperationWaitError,
+    wait_for_projection_operation, wait_with_control,
+};
 use crate::{
     AuthoritativeEntityRequest, AuthoritativeEntitySnapshot, AuthoritativeIndexPage,
     AuthoritativeIndexRequest, AuthoritativeReadError, AuthoritativeReadinessFailure,
@@ -65,59 +66,6 @@ use crate::{
     fit_sparse_page_items,
 };
 use crate::{CursorAccessError, CursorContractIdentity};
-
-// Bounds policy reloads and lower-port admissions per unit of time even if a
-// provider emits an adversarial sequence of immediate wake observations within
-// the 30-second wait. A wait that uses its window's observations waits for the
-// next window; the wait deadline alone ends the wait, with the typed timeout.
-const MAX_PROJECTION_WAIT_OBSERVATIONS_PER_WINDOW: usize = 64;
-const PROJECTION_WAIT_OBSERVATION_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ProjectionOperationWaitError {
-    Controlled(ControlledWaitError),
-    ProjectionDeadlineElapsed,
-}
-
-async fn wait_for_projection_operation<F>(
-    control: &crate::RequestControl,
-    deadline_scheduler: &dyn crate::RequestDeadlineScheduler,
-    projection_deadline: Option<Instant>,
-    future: F,
-) -> Result<F::Output, ProjectionOperationWaitError>
-where
-    F: Future,
-{
-    let mut future = Box::pin(future);
-    let mut cancelled = Box::pin(control.cancelled());
-    let mut request_deadline = deadline_scheduler.wait_until(control.deadline());
-    let mut projection_deadline_wait =
-        projection_deadline.map(|deadline| deadline_scheduler.wait_until(deadline));
-
-    poll_fn(|context| {
-        if control.is_cancelled() || Pin::as_mut(&mut cancelled).poll(context).is_ready() {
-            return Poll::Ready(Err(ProjectionOperationWaitError::Controlled(
-                ControlledWaitError::Cancelled,
-            )));
-        }
-        if control.is_deadline_exceeded()
-            || Pin::as_mut(&mut request_deadline).poll(context).is_ready()
-        {
-            return Poll::Ready(Err(ProjectionOperationWaitError::Controlled(
-                ControlledWaitError::DeadlineExceeded,
-            )));
-        }
-        if projection_deadline.is_some_and(|deadline| Instant::now() >= deadline)
-            || projection_deadline_wait
-                .as_mut()
-                .is_some_and(|deadline| Pin::as_mut(deadline).poll(context).is_ready())
-        {
-            return Poll::Ready(Err(ProjectionOperationWaitError::ProjectionDeadlineElapsed));
-        }
-        Pin::as_mut(&mut future).poll(context).map(Ok)
-    })
-    .await
-}
 
 impl QueryApplication for RiffDbService {
     fn get_entity(
@@ -4574,7 +4522,7 @@ fn report_skipped_legacy_query_tools(
 mod tests {
     use std::future::{Future, pending, ready};
     use std::pin::pin;
-    use std::task::{Context, Waker};
+    use std::task::{Context, Poll, Waker};
     use std::time::Duration;
 
     use riffdb_contract_ir::{
