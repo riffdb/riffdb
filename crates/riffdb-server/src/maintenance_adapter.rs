@@ -2761,11 +2761,14 @@ fn admit_start(
         }
         // A name this start can never use is refused before any receipt is
         // written, so the refusal leaves nothing durable behind.
-        if kind == OfflineMaintenanceOperationKind::RestoreBackup
-            && let Some(refusal) = storage
-                .ordinary_ref()
-                .backup_name_refusal(kind, prepared.receipt.backup_name())
-                .map_err(|error| map_start_read_error(controller, operation_id, kind, error))?
+        if matches!(
+            kind,
+            OfflineMaintenanceOperationKind::CreateBackup
+                | OfflineMaintenanceOperationKind::RestoreBackup
+        ) && let Some(refusal) = storage
+            .ordinary_ref()
+            .backup_name_refusal(kind, prepared.receipt.backup_name())
+            .map_err(|error| map_start_read_error(controller, operation_id, kind, error))?
         {
             return Err(backup_name_refused(refusal));
         }

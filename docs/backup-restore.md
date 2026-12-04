@@ -178,7 +178,11 @@ code. Recovery proves the declared lifecycle observation and does not promote an
 In particular, the MLflow and Woodpecker matrix results do not become upstream-
 framework conformance through backup and restore.
 
-An existing named backup is never silently replaced.
+An existing named backup is never silently replaced. A backup name is used
+once: `backup create` of a name that a create receipt, a retirement or a
+published backup directory already holds is refused before any receipt is
+written, as the non-retryable `validation_failed` (`invalid_value`). No retry
+of that name can succeed; choose a new name.
 
 ## Retire a Backup
 

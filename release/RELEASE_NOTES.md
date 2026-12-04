@@ -990,6 +990,12 @@ are not part of the `v0.2.5` artifacts.
   again: a failed-closed restore that resolved no backup manifest binds no
   artifact, so startup no longer requires its backup. See
   `docs/backup-restore.md`.
+- **Creating a backup with a used name is no longer a retryable storage
+  failure.** `riffdb backup create` of a name that an earlier create, a
+  retirement or a published backup already holds answered the retryable
+  `storage_unavailable`, so a retrying client looped forever. It is now
+  refused before any receipt is written as the non-retryable
+  `validation_failed` (`invalid_value`). See `docs/backup-restore.md`.
 
 ## Product Binaries
 

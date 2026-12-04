@@ -909,7 +909,6 @@ async fn ready_restore_of_a_missing_backup_name_keeps_backups_and_restart_workin
 // or a retrying client into a loop that can never succeed.
 // req: REC-001
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "RED: CreateOfflineBackup of an already published name is refused as retryable StorageUnavailable; fix needs guarantee change (typed non-retryable name refusal from maintenance storage)"]
 async fn create_backup_of_a_published_name_is_not_a_retryable_storage_failure() -> TestResult<()> {
     let temporary = TemporaryDirectory::new()?;
     let ReadyFixture {
