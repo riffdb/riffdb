@@ -874,11 +874,12 @@ Operator only: the control plane's membership and replicated policy (ADR-0387 de
 Usage: riffdb cluster [OPTIONS] <COMMAND>
 
 Commands:
-  init     Creates a one-voter cluster of the answering node under a new random cluster id, with a policy that fits one voter (local acknowledgement), and prints it. The node must be configured for a control plane and hold no control store; its control plane starts when the daemon restarts
-  status   Prints the applied membership: the cluster id and every member's node id, endpoint, identity and role
-  policy   Appends a replicated policy, which governs from the next designation. Refused while a membership change is in flight, for a quorum count of 0, and unless the count is in range for the voters
-  member   Changes the membership by one explicit phase sequence
-  promote  Designates a voter as primary when no primary is designated in the current term (ADR-0387 decision 12). Run it on the control-plane leader. The target must be a voter whose frontier ranks highest among the reports of a live majority. When an epoch designated under local acknowledgement could lose an acknowledged write, it is refused unless `--accept-loss` is given, and the designation then records the accepted loss. A leader that is not the target hands leadership to the target and answers `cluster_not_leader`: run the command again on the target
+  init        Creates a one-voter cluster of the answering node under a new random cluster id, with a policy that fits one voter (local acknowledgement), and prints it. The node must be configured for a control plane and hold no control store; its control plane starts when the daemon restarts
+  status      Prints the applied membership: the cluster id and every member's node id, endpoint, identity and role
+  policy      Appends a replicated policy, which governs from the next designation. Refused while a membership change is in flight, for a quorum count of 0, and unless the count is in range for the voters
+  member      Changes the membership by one explicit phase sequence
+  promote     Designates a voter as primary when no primary is designated in the current term (ADR-0387 decision 12). Run it on the control-plane leader. The target must be a voter whose frontier ranks highest among the reports of a live majority. When an epoch designated under local acknowledgement could lose an acknowledged write, it is refused unless `--accept-loss` is given, and the designation then records the accepted loss. A leader that is not the target hands leadership to the target and answers `cluster_not_leader`: run the command again on the target
+  switchover  Hands the primary role to another voter without losing a write (ADR-0387 Amendment 2). Run it on the designated primary. It closes writes and reads, drains in-flight commits, waits at most the lease duration for the target to acknowledge the drained position, records the hand-off and transfers leadership; the target continues the same history and the former primary rejoins as a follower. A target that does not acknowledge in time is refused `cluster_target_behind` with nothing written, and the primary keeps serving
 
 Options:
       --config <PATH>
@@ -4142,6 +4143,28 @@ Options:
 
   -h, --help
           Print help
+```
+
+#### `riffdb cluster switchover`
+
+```text
+Hands the primary role to another voter without losing a write (ADR-0387 Amendment 2). Run it on the designated primary. It closes writes and reads, drains in-flight commits, waits at most the lease duration for the target to acknowledge the drained position, records the hand-off and transfers leadership; the target continues the same history and the former primary rejoins as a follower. A target that does not acknowledge in time is refused `cluster_target_behind` with nothing written, and the primary keeps serving
+
+Usage: riffdb cluster switchover [OPTIONS] --target <NONZERO_U64>
+
+Options:
+      --config <PATH>
+      --target <NONZERO_U64>               The node id of the voter to hand the primary role to
+      --endpoint <HTTP_OR_HTTPS_ENDPOINT>
+      --database <DATABASE>
+      --output <human|json|json-v2>        [possible values: human, json, json-v2]
+      --max-attempts <1..10>
+      --credential-file <PATH>
+      --tls-trust-root <PATH>
+      --tls-server-name <SERVER_NAME>
+      --tls-client-cert <PATH>
+      --tls-client-key <PATH>
+  -h, --help                               Print help
 ```
 
 #### `riffdb server health`

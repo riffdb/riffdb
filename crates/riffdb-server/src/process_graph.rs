@@ -812,6 +812,14 @@ impl ProductionGraphBuilder {
                 .ok()
                 .map(|progress| progress.history().lineage().leadership_epoch()),
         );
+        // A store whose admission row is handed off at its epoch admits
+        // nothing there again (ADR-0387 Amendment 2 item 1).
+        if let Some(admission) = &control_admission
+            && let Ok(row) = riffdb_storage_api::ReplicationPrimaryAdmissionReadPort::read_replication_primary_admission(&storage.shared_read_ports())
+            && let Some(handoff) = row.handoff()
+        {
+            admission.close_for_handoff(handoff.lineage().leadership_epoch());
+        }
         // Bound at the writer before any executor is handed out: every
         // mutation of every caller is admitted there (ADR-0387 decision 5).
         if let Some(admission) = &control_admission {
@@ -1384,6 +1392,7 @@ impl ProductionGraphBuilder {
         // designation's anchor must be the tail its epoch step succeeds,
         // which a publication can trail (ADR-0403 decision 3).
         let control_reads = storage.shared_read_ports();
+        let handoff_reads = storage.shared_read_ports();
         let control_binding = crate::control_plane_host::attach(
             &lifecycle,
             control_policy,
@@ -1396,6 +1405,16 @@ impl ProductionGraphBuilder {
             control_stepper,
             None,
             control_registrar,
+            Some(Arc::new(move || {
+                let history = handoff_reads
+                    .observe_replication_source_progress_v3()
+                    .ok()?
+                    .history();
+                let row = riffdb_storage_api::ReplicationPrimaryAdmissionReadPort::read_replication_primary_admission(&handoff_reads).ok()?;
+                row.handoff()
+                    .filter(|handoff| handoff.lineage() == history.lineage())
+                    .map(|handoff| handoff.handoff())
+            })),
         );
         let lifecycle_for_hosted: Arc<dyn riffdb_api_grpc::GrpcLifecycleRoute> = lifecycle.clone();
         let hosted_service: Arc<dyn ApplicationService> =

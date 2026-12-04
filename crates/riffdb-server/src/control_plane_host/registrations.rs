@@ -54,24 +54,35 @@ pub(super) fn member_holds(
         .collect()
 }
 
-/// Whether `me`'s current run of consecutive designations, the latest last
-/// in `chain`, began with a `Fork`: then this node minted the store's
-/// incarnation, and its anchor is that `Fork`'s promotion anchor. A run that
-/// began with a `Continue` (the seed's first designation or a switchover
-/// target) or that the bounded chain no longer shows from its start is not.
-pub(super) fn tenure_started_by_fork(
+/// The first designation of `me`'s current run of consecutive designations,
+/// the latest last in `chain`, when that run began at an anchor: a `Fork`,
+/// after which this node minted the store's incarnation at its promotion
+/// anchor, or a switchover `Continue` that follows another node's
+/// designation, after which this node continues that node's incarnation
+/// from its switchover anchor at `S_handoff` (ADR-0387 Amendment 2 items 3
+/// and 6). A later `Fork` of the same run starts a new one. `None` for a run
+/// that began with the seed's first designation, or that the bounded chain
+/// no longer shows from its start.
+pub(super) fn tenure_anchor(
     chain: &[ControlDesignationLinkV1],
     me: ControlNodeIdV1,
-) -> bool {
-    for link in chain.iter().rev() {
+) -> Option<ControlDesignationLinkV1> {
+    for (index, link) in chain.iter().enumerate().rev() {
         if link.node_id != me {
-            return false;
+            return None;
         }
         if link.kind == ControlDesignationKindV1::Fork {
-            return true;
+            return Some(*link);
+        }
+        if index
+            .checked_sub(1)
+            .and_then(|previous| chain.get(previous))
+            .is_some_and(|previous| previous.node_id != me)
+        {
+            return Some(*link);
         }
     }
-    false
+    None
 }
 
 /// The running plane's authority over its own registrations.
@@ -95,6 +106,22 @@ impl ControlRegistrationAuthority for PlaneRegistrations {
                 .designation
                 .is_some_and(|designation| designation.node_id == me && designation.epoch == epoch)
                 && member_holds(&applied.membership, me).contains(&hold)
+        })
+    }
+
+    /// ADR-0387 Amendment 2 item 1: under the report lock, the latest
+    /// applied designation names this node at `epoch` and the vote maps to
+    /// `epoch`.
+    fn authorizes_handoff(&self, epoch: LeadershipEpochV1) -> bool {
+        let (Some(plane), Some(vote)) = (super::running(), super::vote_cell()) else {
+            return false;
+        };
+        let me = plane.node_id();
+        vote.under_report_lock(|voted| {
+            voted == Some(epoch)
+                && plane.applied().designation.is_some_and(|designation| {
+                    designation.node_id == me && designation.epoch == epoch
+                })
         })
     }
 
@@ -221,7 +248,7 @@ async fn round(registrar: &Registrar) {
     // before it, which it resumes from there. That includes a `Continue` of
     // the same designee after a restart that ended its `Fork` round early:
     // an epoch step moves no anchor (ADR-0403 decision 10).
-    let placement = if first && tenure_started_by_fork(&applied.designation_chain, me) {
+    let placement = if first && tenure_anchor(&applied.designation_chain, me).is_some() {
         ControlRegistrationPlacementV1::Anchor
     } else {
         ControlRegistrationPlacementV1::Bootstrap
@@ -284,7 +311,7 @@ async fn register(
 
 #[cfg(test)]
 mod tests {
-    use super::tenure_started_by_fork;
+    use super::tenure_anchor;
     use riffdb_storage_api::control_store::{
         ControlAcknowledgementModeV1, ControlDesignationAnchorV1, ControlDesignationKindV1,
         ControlDesignationLinkV1, ControlNodeIdV1, ControlReplicationPolicyV1,
@@ -312,34 +339,41 @@ mod tests {
 
     // A designee restarted after its own `Fork` is continued by `Continue`:
     // its first round still places every member at the anchor, which the
-    // epoch step did not move; a seed's or switchover target's run of
-    // `Continue` does not (ADR-0410 decision 4, ADR-0403 decision 10).
+    // epoch step did not move. A switchover target's run, which began with
+    // its `Continue` after another node's designation, places them at its
+    // switchover anchor too; the seed's run does not (ADR-0410 decision 4,
+    // ADR-0403 decision 10, ADR-0387 Amendment 2 item 6).
     // req: CPC-012
     #[test]
-    fn a_continued_fork_designee_still_places_members_at_its_anchor() {
+    fn a_continued_fork_or_switchover_designee_places_members_at_its_anchor() {
         use ControlDesignationKindV1::{Continue, Fork};
         let me = ControlNodeIdV1::new(2).unwrap();
+        let started = |chain: &[ControlDesignationLinkV1]| {
+            tenure_anchor(chain, me).map(|link| (link.epoch.get(), link.kind))
+        };
         // The seed's first designation, then a `Fork` of this node, then
         // its `Continue` after a restart.
         let chain = [link(1, 2, Continue), link(2, 3, Fork), link(2, 4, Continue)];
-        assert!(tenure_started_by_fork(&chain, me));
-        assert!(tenure_started_by_fork(&chain[..2], me));
-        // The seed itself, and a switchover target continued after another
-        // node's tenure.
-        assert!(!tenure_started_by_fork(&[link(2, 2, Continue)], me));
-        assert!(!tenure_started_by_fork(
-            &[
-                link(1, 2, Continue),
-                link(2, 3, Continue),
-                link(2, 4, Continue)
-            ],
-            me
-        ));
+        assert_eq!(started(&chain), Some((3, Fork)));
+        assert_eq!(started(&chain[..2]), Some((3, Fork)));
+        // A switchover target, continued after another node's tenure and
+        // then after its own restart, runs from its switchover `Continue`.
+        let switchover = [
+            link(1, 2, Continue),
+            link(2, 3, Continue),
+            link(2, 4, Continue),
+        ];
+        assert_eq!(started(&switchover), Some((3, Continue)));
+        // A `Fork` later in the same run starts a new one.
+        assert_eq!(
+            started(&[link(1, 2, Continue), link(2, 3, Continue), link(2, 5, Fork)]),
+            Some((5, Fork))
+        );
+        // The seed itself, alone or continued.
+        assert_eq!(started(&[link(2, 2, Continue)]), None);
+        assert_eq!(started(&[link(2, 2, Continue), link(2, 3, Continue)]), None);
         // Another node's designation is latest: not this node's tenure.
-        assert!(!tenure_started_by_fork(
-            &[link(2, 3, Fork), link(1, 4, Fork)],
-            me
-        ));
-        assert!(!tenure_started_by_fork(&[], me));
+        assert_eq!(started(&[link(2, 3, Fork), link(1, 4, Fork)]), None);
+        assert_eq!(started(&[]), None);
     }
 }

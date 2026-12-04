@@ -936,7 +936,20 @@ impl ReplicationSourcePort for PublishedReplicationSource {
                 // before any hold check. A snapshot that cannot answer yet,
                 // or that a ready designee has not yet published at its
                 // designated epoch, answers `UNAVAILABLE`.
-                (Err(riffdb_errors::ReplicationStreamErrorV3::ForeignLineage), Some(pin)) => {
+                //
+                // A history that starts at a lossless switchover anchor
+                // answers an open of its own incarnation below its epoch the
+                // same way (ADR-0387 Amendment 2 item 6, ADR-0410 decision
+                // 2): the anchor alone exactly at the former primary's
+                // `S_handoff`, behind it below that sequence. Any other
+                // stale-epoch open keeps its refusal.
+                (
+                    Err(
+                        error @ (riffdb_errors::ReplicationStreamErrorV3::ForeignLineage
+                        | riffdb_errors::ReplicationStreamErrorV3::StaleEpoch),
+                    ),
+                    Some(pin),
+                ) => {
                     use riffdb_storage_api::ForkOpenAnswerV3 as Answer;
                     let (published, answer) = bounded_read(Arc::clone(&permit), move || {
                         pin.fork_answer_v3(lineage, after)
@@ -944,6 +957,9 @@ impl ReplicationSourcePort for PublishedReplicationSource {
                     .await
                     .map_err(|_| ReplicationFailure::Unavailable)?
                     .map_err(|_| ReplicationFailure::Unavailable)?;
+                    if matches!(answer, Answer::NotAnchored) {
+                        return Err(ReplicationFailure::Source(error));
+                    }
                     #[cfg(feature = "test-fixtures")]
                     crate::control_plane_host::fixture::observe(&format!(
                         "fork-answer\t{}",
@@ -954,6 +970,7 @@ impl ReplicationSourcePort for PublishedReplicationSource {
                             Answer::Diverged => "diverged",
                             Answer::Foreign => "foreign",
                             Answer::Unreadable => "unreadable",
+                            Answer::NotAnchored => "not-anchored",
                         }
                     ));
                     if ready_at.is_some_and(|epoch| published.leadership_epoch() != epoch) {
@@ -993,6 +1010,7 @@ impl ReplicationSourcePort for PublishedReplicationSource {
                             riffdb_errors::ReplicationStreamErrorV3::ForeignLineage,
                         )),
                         Answer::Unreadable => Err(ReplicationFailure::Unavailable),
+                        Answer::NotAnchored => Err(ReplicationFailure::Source(error)),
                     };
                 }
                 (Err(error), _) => return Err(ReplicationFailure::Source(error)),

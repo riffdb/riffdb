@@ -401,6 +401,16 @@ is freed, and its health component may report degraded.
 | `overlay_ceiling` | `RDB-CAPACITY-0101` | A write waited, until just before its own request deadline (ten seconds for work with no request deadline), for the in-flight checkpoint to drain the journal overlay or to install so a full journal extent can rotate, and it had not; or it was queued, until its own request deadline, behind a write waiting so. The checkpoint is slower than the write rate, usually because the device is saturated. | Transient: writes are admitted again once the checkpoint completes. If it persists, reduce the write rate or move the database to faster storage. |
 | `storage_exhausted` | `RDB-CAPACITY-0102` | The device was full, or a disk quota was used up, when a checkpoint, a commit or a journal write was made, or the command locator memory pool is exhausted. | Free space on the database's device, or retain less history, then restart `riffdbd`. A write that failed for space refuses every later write, administration writes included, until the restart; the write that hit the full device itself may report `RDB-UNCERTAIN-0101`, and recovery replays every acknowledged write. |
 
+## `cluster switchover` is refused `cluster_target_behind`
+
+The target voter had not acknowledged the primary's drained position within
+the lease duration L. Nothing was written: the primary reopened writes and
+reads at its own designation and serves as before. Check that the target
+streams from the primary (`riffdb cluster status`, and the target's
+replication health and `RDB-LOG-0309` lines), and that no write load keeps it
+more than L behind, then retry. See [cluster
+administration](CLUSTER-ADMINISTRATION.md#handing-the-primary-role-to-another-voter).
+
 ## A `replication-conversion-pending-v1` file in the data directory
 
 A deposed primary that converts its store into a follower first writes an

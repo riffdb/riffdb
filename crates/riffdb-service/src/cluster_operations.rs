@@ -143,6 +143,10 @@ pub enum ClusterRefusal {
     /// `cluster promote`: the promotion can lose a write acknowledged under
     /// local acknowledgement, and the request does not accept it.
     LossNotAccepted,
+    /// `cluster switchover`: the target did not acknowledge the hand-off
+    /// point within the lease duration; nothing was written (ADR-0387
+    /// Amendment 2 item 4).
+    TargetBehind,
 }
 
 /// One explicit membership or policy change.
@@ -185,6 +189,10 @@ pub enum ClusterChange {
     /// commits an audited accepted-loss permission for a member answered
     /// `HISTORY_DIVERGED`, which its next open past its fork point consumes.
     RebootstrapMember(NonZeroU64),
+    /// `cluster switchover --target <node>` (ADR-0387 Amendment 2 item 4):
+    /// the designated primary hands leadership to another voter that holds
+    /// its whole history, losslessly, keeping the incarnation.
+    SwitchoverTo(NonZeroU64),
 }
 
 /// A checked `ChangeCluster` request.
@@ -323,8 +331,12 @@ impl RiffDbService {
         let ingress = context.ingress();
         // ADR-0387 Amendment 3 item 6: a follower serves the `promote` arm
         // alone, unaudited; every other arm answers `FollowerMode` there.
-        if matches!(request.change, ClusterChange::Promote { .. })
-            && service.executors.is_follower()
+        // ADR-0387 Amendment 2 item 10: a follower authorizes `switchover`
+        // as it does `promote`, unaudited, and refuses it `NOT_LEADER`.
+        if matches!(
+            request.change,
+            ClusterChange::Promote { .. } | ClusterChange::SwitchoverTo(_)
+        ) && service.executors.is_follower()
         {
             return self.follower_promotion(context, request.change);
         }
@@ -459,7 +471,14 @@ async fn run(
     // `Started` row is already durable (a retry after outcome_unknown or a
     // crash) is replayed under that row; its permission is idempotent by
     // request id, so the replay re-derives the recorded outcome.
-    let replayable = matches!(change, Some(ClusterChange::RebootstrapMember(_)));
+    // ADR-0387 Amendment 2 item 4: a `switchover` is replayed the same way,
+    // so a retry on the target, which holds the request's `Started` row in
+    // the history it continued, answers the switchover done.
+    let replayable = matches!(
+        change,
+        Some(ClusterChange::RebootstrapMember(_) | ClusterChange::SwitchoverTo(_))
+    );
+    let switchover = matches!(change, Some(ClusterChange::SwitchoverTo(_)));
     let begun = if replayable {
         service
             .begin_replayable_invocation(&context, policy.clone(), ServiceAuditTargetsV1::empty())
@@ -485,20 +504,29 @@ async fn run(
         }
         (Err(_), _) => ServiceAuditPhaseV1::Failed,
     };
-    let finished = if begun.replayed() {
-        // Only a found permission settles the replayed request's row; any
-        // other answer leaves it to the request it replays.
-        if matches!(result, Ok(ClusterResult::Status(_))) {
-            begun.finish_replay(&service, &context, phase).await
-        } else {
+    // A switchover that handed off writes nothing more here: from its
+    // hand-off record this primary admits no write at its epoch (Amendment 2
+    // item 1) and, once designated away, writes no history frame (CPC-011).
+    // Its `Started` row is in the history the target continued, and a retry
+    // there, which replays it, settles it below.
+    let finished =
+        if switchover && !begun.replayed() && matches!(result, Ok(ClusterResult::Status(_))) {
             begun.leave_replayed_start_open();
             Ok(())
-        }
-    } else {
-        begun
-            .finish(&service, &context, phase, ServiceAuditLinkV1::None)
-            .await
-    };
+        } else if begun.replayed() {
+            // Only a found permission settles the replayed request's row; any
+            // other answer leaves it to the request it replays.
+            if matches!(result, Ok(ClusterResult::Status(_))) {
+                begun.finish_replay(&service, &context, phase).await
+            } else {
+                begun.leave_replayed_start_open();
+                Ok(())
+            }
+        } else {
+            begun
+                .finish(&service, &context, phase, ServiceAuditLinkV1::None)
+                .await
+        };
     if let Err(audit_failure) = finished {
         service.note_audit_failure_with_cause(begun.operation(), audit_failure.cause());
         return Err(if submitted && mutation {
@@ -546,6 +574,20 @@ async fn attempt(
         return (Err(failure), false);
     }
     let mutation = change.is_some();
+    // A replayed switchover whose target is already designated is done.
+    if begun.replayed()
+        && let Some(ClusterChange::SwitchoverTo(target)) = &change
+        && let Ok(Ok(ClusterResult::Status(status))) = wait_with_control(
+            context.control(),
+            service.providers.deadline_scheduler.as_ref(),
+            port.status(),
+        )
+        .await
+        && status.designated_node_id == Some(*target)
+        && status.node_id == *target
+    {
+        return (Ok(ClusterResult::Status(status)), true);
+    }
     let work = match change {
         None => port.status(),
         Some(change) => port.change(change, ClusterOperator::of(context)),

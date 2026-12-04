@@ -1666,6 +1666,17 @@ impl riffdb_storage_api::ControlRegistrationPort for RedbSharedPorts {
             authorize,
         )
     }
+    fn record_handoff(
+        &self,
+        authorize: &mut dyn FnMut(riffdb_types::LeadershipEpochV1) -> bool,
+        acknowledged: &mut dyn FnMut(riffdb_storage_api::ChangelogHistoryPointV3) -> bool,
+    ) -> Result<riffdb_storage_api::ControlHandoffOutcomeV1, StorageError> {
+        riffdb_storage_api::ControlRegistrationPort::record_handoff(
+            &self.operational(),
+            authorize,
+            acknowledged,
+        )
+    }
 }
 
 impl riffdb_storage_api::EpochStepPort for RedbSharedPorts {

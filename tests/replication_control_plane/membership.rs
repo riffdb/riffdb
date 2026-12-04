@@ -36,7 +36,7 @@ pub(super) async fn change(
     }
 }
 
-async fn answer(
+pub(super) async fn answer(
     voters: &Voters,
     id: u64,
     change: Option<v1::change_cluster_request::Change>,

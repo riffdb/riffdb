@@ -401,6 +401,12 @@ pub struct ControlAdmission {
     /// The epoch every member and learner was last registered at; zero while
     /// none.
     registered_epoch: AtomicU64,
+    /// The epoch whose admission a switchover closed (ADR-0387 Amendment 2
+    /// items 1 and 5); zero while none. Nothing is admitted or released at
+    /// it: the store's own hand-off record keeps it closed for good, and an
+    /// in-memory close before that record reopens only by
+    /// [`Self::reopen_after_handoff`].
+    handed_off_epoch: AtomicU64,
 }
 
 impl std::fmt::Debug for ControlAdmission {
@@ -432,7 +438,27 @@ impl ControlAdmission {
             data_epoch: AtomicU64::new(data_epoch.map_or(0, LeadershipEpochV1::get)),
             registration: None,
             registered_epoch: AtomicU64::new(0),
+            handed_off_epoch: AtomicU64::new(0),
         }
+    }
+
+    /// Closes write and read admission at `epoch` for a switchover: before
+    /// its hand-off record in memory only, and from that record on for good
+    /// (ADR-0387 Amendment 2 items 1, 4 and 5). A later designation moves
+    /// the store to another epoch, which this does not close.
+    pub fn close_for_handoff(&self, epoch: LeadershipEpochV1) {
+        self.handed_off_epoch.store(epoch.get(), Ordering::SeqCst);
+    }
+
+    /// Reopens admission at `epoch` after a switchover refused before its
+    /// hand-off record, with nothing written (Amendment 2 item 5).
+    pub fn reopen_after_handoff(&self, epoch: LeadershipEpochV1) {
+        let _ = self.handed_off_epoch.compare_exchange(
+            epoch.get(),
+            0,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
     }
 
     /// Binds the control plane's registration authority: from then on a
@@ -497,6 +523,9 @@ impl ControlAdmission {
         if self.registration.is_some()
             && self.registered_epoch.load(Ordering::SeqCst) != epoch.get()
         {
+            return Err(AdmissionRefusal::Closed);
+        }
+        if self.handed_off_epoch.load(Ordering::SeqCst) == epoch.get() {
             return Err(AdmissionRefusal::Closed);
         }
         Ok(epoch)

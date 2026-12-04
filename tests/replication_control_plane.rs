@@ -54,6 +54,8 @@ mod rebootstrap;
 #[allow(dead_code)]
 #[path = "replication_follower/support.rs"]
 mod support;
+#[path = "replication_control_plane/switchover.rs"]
+mod switchover;
 #[allow(dead_code)]
 #[path = "replication_follower/workload.rs"]
 mod workload;

@@ -615,6 +615,157 @@ async fn rebootstrap(
     Ok(ClusterResult::Refused(refusal))
 }
 
+/// Releases the cutover hold a switchover took, whatever its outcome.
+struct SwitchoverHold(Option<Arc<crate::cutover_hold_gate::CutoverHoldRoute>>);
+
+impl Drop for SwitchoverHold {
+    fn drop(&mut self) {
+        if let Some(route) = self.0.take() {
+            route.gate().release_hold();
+        }
+    }
+}
+
+/// Bounded pause between two checks of a switchover's waits, when no
+/// acknowledgement arrives sooner.
+const SWITCHOVER_TICK: Duration = Duration::from_millis(20);
+
+/// `cluster switchover --target` on this node (ADR-0387 Amendment 2 item 4):
+/// the designated primary, while it leads, refuses a target that is not
+/// another voter and any switchover during a membership change; closes
+/// write and read admission and drains in-flight commits behind
+/// `CutoverHoldGate`; waits at most L until the target has acknowledged the
+/// drained tail, `S_handoff`, under its epoch; records its hand-off in its
+/// admission row, which writes no frame; transfers leadership to the
+/// target; and answers the status once the target's designation is applied,
+/// or after L as it stands. A target that does not acknowledge `S_handoff`
+/// in time is refused `TARGET_BEHIND`, admission reopens at this epoch and
+/// nothing is written. A retry from the record skips the drain and the
+/// record (item 5).
+async fn switchover(
+    plane: Arc<riffdb_replication::ControlPlane>,
+    barrier: Arc<ReleaseBarrier>,
+    executor: riffdb_commit::ControlPlaneExecutor,
+    target: NonZeroU64,
+) -> Result<ClusterResult, ClusterAdministrationPortError> {
+    let refused = |refusal| Ok(ClusterResult::Refused(refusal));
+    let me = plane.node_id();
+    let applied = plane.applied();
+    let Some(epoch) = applied
+        .designation
+        .filter(|designation| designation.node_id == me)
+        .map(|designation| designation.epoch)
+    else {
+        return refused(ClusterRefusal::NotLeader);
+    };
+    if !plane.is_leader() {
+        return refused(ClusterRefusal::NotLeader);
+    }
+    let configurations = applied.membership.configurations();
+    if configurations.len() > 1 {
+        return refused(ClusterRefusal::InProgress);
+    }
+    let Some(target) = node(target) else {
+        return refused(ClusterRefusal::NotVoter);
+    };
+    let voter = configurations
+        .last()
+        .is_some_and(|voters| voters.contains(&target));
+    let hold = applied
+        .membership
+        .members()
+        .get(&target)
+        .and_then(|member| member.registration_hold)
+        .and_then(riffdb_storage_api::ReplicationSourceHoldIdV1::new);
+    let (true, Some(hold)) = (voter && target != me, hold) else {
+        return refused(ClusterRefusal::NotVoter);
+    };
+    let Some(admission) = control_plane_host::current_admission() else {
+        return Err(ClusterAdministrationPortError::Unavailable);
+    };
+    let lease = plane.lease_duration();
+    // Step 2: admission closes before the drain; the hold parks new callers.
+    admission.close_for_handoff(epoch);
+    let route = control_plane_host::cutover_route();
+    if let Some(route) = &route {
+        route.gate().begin_hold();
+        route.gate().wait_for_in_flight_drain().await;
+    }
+    let _hold = SwitchoverHold(route);
+    // Steps 3 and 4: the record is written only once the target holds the
+    // store's tail, which the writer checks again inside the transaction.
+    let deadline = tokio::time::Instant::now() + lease;
+    let mut acknowledgements = barrier.acknowledgements.clone();
+    let recorded = loop {
+        let acknowledged = barrier
+            .release_progress(&[hold])
+            .and_then(|progress| progress.kth_follower_acknowledged(std::num::NonZeroU32::MIN));
+        #[cfg(feature = "test-fixtures")]
+        if acknowledged.is_some() {
+            control_plane_host::fixture::switchover_edge("before-record");
+        }
+        let intent = riffdb_commit::ControlHandoffIntent::new(Box::new(move |tail| {
+            acknowledged.is_some_and(|point| point.sequence() >= tail.sequence())
+        }));
+        let outcome = match executor.reserve_capacity().await {
+            Ok(capacity) => match capacity.submit_handoff(intent) {
+                Ok(receipt) => receipt.completion().await.ok(),
+                Err(_) => None,
+            },
+            Err(_) => None,
+        };
+        use riffdb_storage_api::ControlHandoffOutcomeV1 as Outcome;
+        match outcome {
+            Some(Outcome::Recorded(_) | Outcome::Found(_)) => break true,
+            Some(Outcome::Refused(_)) => {
+                admission.reopen_after_handoff(epoch);
+                return refused(ClusterRefusal::NotLeader);
+            }
+            Some(Outcome::TargetBehind) | None => {}
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break false;
+        }
+        let pause = SWITCHOVER_TICK.min(deadline - now);
+        match acknowledgements.as_mut() {
+            Some(watch) => {
+                let _ = tokio::time::timeout(pause, watch.changed()).await;
+            }
+            None => tokio::time::sleep(pause).await,
+        }
+    };
+    if !recorded {
+        admission.reopen_after_handoff(epoch);
+        return refused(ClusterRefusal::TargetBehind);
+    }
+    #[cfg(feature = "test-fixtures")]
+    control_plane_host::fixture::switchover_edge("after-record");
+    // Step 5: admission is already closed (annex 4.7). A transfer that fails
+    // leaves this primary handed off; a later leader designates it again or
+    // continues the target (item 5).
+    let transferred = plane.transfer_to(target).await.is_ok();
+    #[cfg(feature = "test-fixtures")]
+    if transferred {
+        control_plane_host::fixture::switchover_edge("after-transfer");
+    }
+    // Step 6: the status once the target's designation is applied, or as it
+    // stands after L.
+    let deadline = tokio::time::Instant::now() + lease;
+    while transferred
+        && plane
+            .applied()
+            .designation
+            .is_none_or(|designation| designation.node_id != target)
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(SWITCHOVER_TICK).await;
+    }
+    status_of(&plane)
+        .map(ClusterResult::Status)
+        .ok_or(ClusterAdministrationPortError::OutcomeUnknown)
+}
+
 /// Runs one change on `plane` to completion.
 async fn change(
     plane: Arc<riffdb_replication::ControlPlane>,
@@ -646,7 +797,7 @@ async fn change(
             accept_loss,
         } => return promote(plane, target, accept_loss, operator).await,
         // Served before a barrier is taken; see `ClusterAdministration::change`.
-        ClusterChange::RebootstrapMember(_) => {
+        ClusterChange::RebootstrapMember(_) | ClusterChange::SwitchoverTo(_) => {
             return Err(ClusterAdministrationPortError::Unavailable);
         }
         ClusterChange::AddLearner {
@@ -748,6 +899,18 @@ impl ClusterAdministrationPort for ClusterAdministration {
         };
         // The change runs to completion on its own task: dropping the
         // caller's wait never leaves a barrier open or a phase half-walked.
+        if let ClusterChange::SwitchoverTo(target) = request {
+            let task = tokio::spawn(switchover(
+                plane,
+                Arc::clone(&self.barrier),
+                self.executor.clone(),
+                target,
+            ));
+            return Box::pin(async move {
+                task.await
+                    .map_err(|_| ClusterAdministrationPortError::OutcomeUnknown)?
+            });
+        }
         if let ClusterChange::RebootstrapMember(node_id) = request {
             let task = tokio::spawn(rebootstrap(plane, self.executor.clone(), node_id, operator));
             return Box::pin(async move {
@@ -780,6 +943,11 @@ impl ClusterAdministrationPort for FollowerClusterAdministration {
         request: ClusterChange,
         operator: ClusterOperator,
     ) -> PortFuture<'_, ClusterResult, ClusterAdministrationPortError> {
+        // ADR-0387 Amendment 2 item 10: the designated primary, the leader,
+        // serves `switchover`; a follower refuses it.
+        if matches!(request, ClusterChange::SwitchoverTo(_)) {
+            return Box::pin(async { Ok(ClusterResult::Refused(ClusterRefusal::NotLeader)) });
+        }
         let ClusterChange::Promote {
             target,
             accept_loss,

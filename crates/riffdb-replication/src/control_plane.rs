@@ -246,11 +246,21 @@ pub trait ControlDesignee: Send + Sync + 'static {
         designation: riffdb_storage_api::control_store::ControlDesignatePrimaryV1,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + '_>>;
 
-    /// Promotes this node on `designation`, its own applied latest `Fork`
-    /// in cluster `cluster_id`, with `reports`, every frontier report the
-    /// designation's ranking used (ADR-0405 decision 5), for `initiator`,
-    /// whom its attempt receipt names, and returns whether the promotion
-    /// committed. False gives the term up.
+    /// Whether this node's store is a follower's, so its own `Continue`, a
+    /// switchover target's (ADR-0387 Amendment 2 item 3), is reached by
+    /// [`Self::promote`], a lossless promotion, rather than by
+    /// [`Self::step`] of a primary store.
+    fn hosts_follower(&self) -> bool {
+        false
+    }
+
+    /// Promotes this node on `designation`, its own applied latest `Fork`,
+    /// or `Continue` while it hosts a follower (a lossless switchover
+    /// promotion keeping the incarnation), in cluster `cluster_id`, with
+    /// `reports`, every frontier report the designation's ranking used
+    /// (ADR-0405 decision 5), for `initiator`, whom its attempt receipt
+    /// names, and returns whether the promotion committed. False gives the
+    /// term up.
     fn promote(
         &self,
         cluster_id: riffdb_storage_api::control_store::ControlClusterIdV1,
@@ -619,6 +629,27 @@ impl ControlPlane {
     #[must_use]
     pub fn applied(&self) -> ControlStateMachineV1 {
         self.binding.applied()
+    }
+
+    /// The lease duration L every bounded control-plane wait uses.
+    #[must_use]
+    pub fn lease_duration(&self) -> std::time::Duration {
+        self.binding.lease_duration
+    }
+
+    /// `cluster switchover --target`'s transfer (ADR-0387 Amendment 2 item
+    /// 4.5): this leader hands leadership to voter `target`, which must
+    /// have reported a frontier in its term, with write and read admission
+    /// closed first (annex 4.7).
+    ///
+    /// # Errors
+    ///
+    /// [`ControlPlaneError::NotLeader`] when this node does not lead,
+    /// [`ControlPlaneError::InvalidMembership`] when `target` is not
+    /// another voter that reported in its term, and
+    /// [`ControlPlaneError::Stopped`] when the library refuses it.
+    pub async fn transfer_to(&self, target: ControlNodeIdV1) -> Result<(), ControlPlaneError> {
+        self.binding.transfer_leadership(target).await
     }
 
     /// Designates this node at the epoch base plus the current term.

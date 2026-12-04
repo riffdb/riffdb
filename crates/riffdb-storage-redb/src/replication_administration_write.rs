@@ -106,6 +106,74 @@ impl riffdb_storage_api::ControlRegistrationPort for RedbOperationalPorts {
         let write = Barrier::acquire(Arc::clone(&self.shared))?.begin()?;
         permit_accepted_loss(write, &request, timestamp, authorize)
     }
+
+    fn record_handoff(
+        &self,
+        authorize: &mut dyn FnMut(riffdb_types::LeadershipEpochV1) -> bool,
+        acknowledged: &mut dyn FnMut(riffdb_storage_api::ChangelogHistoryPointV3) -> bool,
+    ) -> Result<riffdb_storage_api::ControlHandoffOutcomeV1, StorageError> {
+        if self.shared.is_follower_mode() {
+            return Err(storage_error(StorageErrorKind::Unavailable));
+        }
+        let write = Barrier::acquire(Arc::clone(&self.shared))?.begin()?;
+        record_handoff(write, authorize, acknowledged)
+    }
+}
+
+/// ADR-0387 Amendment 2 item 1, stored per Amendment 4 item 1: replaces
+/// `Active` at the store's lineage with `handed_off` at its tail, `S_handoff`,
+/// in `write`, authorized by `authorize` at the store's epoch and only once
+/// `acknowledged` finds the target holds that tail. Like a hold advance it
+/// writes source-only metadata and no history frame, so the tail stays
+/// `S_handoff`. A row already handed off there is found unchanged.
+fn record_handoff(
+    write: ControlWrite,
+    authorize: &mut dyn FnMut(riffdb_types::LeadershipEpochV1) -> bool,
+    acknowledged: &mut dyn FnMut(riffdb_storage_api::ChangelogHistoryPointV3) -> bool,
+) -> Result<riffdb_storage_api::ControlHandoffOutcomeV1, StorageError> {
+    use riffdb_storage_api::{
+        ControlHandoffOutcomeV1 as Outcome, ControlRegistrationRefusalV1 as Refusal,
+    };
+    let history = write.history();
+    let lineage = history.lineage();
+    let tail = history.tail();
+    if !authorize(lineage.leadership_epoch()) {
+        return Ok(Outcome::Refused(Refusal::NotAuthorized));
+    }
+    let before = {
+        let meta = write.transaction()?.open_table(META).map_err(table_error)?;
+        crate::primary_admission_roots::read(&meta)?
+    };
+    let Some(before) = before.filter(|admission| admission.lineage() == lineage) else {
+        return Ok(Outcome::Refused(Refusal::Conflict));
+    };
+    if let Some(found) = before.handoff() {
+        return Ok(if found.handoff() == tail {
+            Outcome::Found(tail)
+        } else {
+            Outcome::Refused(Refusal::Conflict)
+        });
+    }
+    if !before.is_active() {
+        return Ok(Outcome::Refused(Refusal::Conflict));
+    }
+    if !acknowledged(tail) {
+        return Ok(Outcome::TargetBehind);
+    }
+    let handoff =
+        riffdb_storage_api::ControlHandoffV1::new(lineage, tail).map_err(|_| invariant())?;
+    let encoded = riffdb_storage_api::proto_codec::encode_replication_primary_admission(
+        &riffdb_storage_api::ReplicationPrimaryAdmissionV1::handed_off(handoff),
+    )
+    .map_err(crate::error::codec_error)?;
+    {
+        let mut meta = write.transaction()?.open_table(META).map_err(table_error)?;
+        meta.insert(crate::primary_admission_roots::key()?, encoded.as_bytes())
+            .map_err(precommit_storage_error)?;
+    }
+    write.validate()?;
+    write.commit()?;
+    Ok(Outcome::Recorded(tail))
 }
 
 /// The store's admission row, which must be `Active` at `lineage`.

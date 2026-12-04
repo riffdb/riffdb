@@ -302,6 +302,7 @@ fn pending_designated(history: ChangelogHistoryStateV3) -> ReplicationPromotionR
         history_incarnation: lineage.history_incarnation(),
         history_hash: tail.history_hash(),
         prepared_cutover: None,
+        handed_off: false,
     };
     let behind = ControlReportDigestInputV1 {
         transaction_sequence: tail.sequence().get() - 1,

@@ -71,10 +71,7 @@ pub fn change_cluster_request_from_proto(
             accept_loss: promotion.accept_loss,
         },
         Change::RebootstrapMember(node_id) => ClusterChange::RebootstrapMember(node(node_id)?),
-        // ADR-0387 Amendment 2: refused until the service carries the arm.
-        Change::SwitchoverTo(_) => {
-            return Err(invalid_request());
-        }
+        Change::SwitchoverTo(node_id) => ClusterChange::SwitchoverTo(node(node_id)?),
     };
     let request = ChangeClusterRequest::new(change).map_err(|_| invalid_request())?;
     Ok((request_id, request))
@@ -153,6 +150,7 @@ fn refusal_to_proto(refusal: ClusterRefusal) -> i32 {
         ClusterRefusal::NoMajority => Wire::NoMajority,
         ClusterRefusal::TargetNotFrontier => Wire::TargetNotFrontier,
         ClusterRefusal::LossNotAccepted => Wire::LossNotAccepted,
+        ClusterRefusal::TargetBehind => Wire::TargetBehind,
     }) as i32
 }
 

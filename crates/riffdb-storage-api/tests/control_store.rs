@@ -701,6 +701,20 @@ fn a_continue_by_any_node_but_the_latest_designee_is_refused() {
     assert_eq!(state.designation, before.designation);
     assert_eq!(state.designation_chain, before.designation_chain);
     assert_eq!(state.refused_entries, before.refused_entries + 1);
+    // A switchover target continues at a head in the latest designation's
+    // epoch, its `S_handoff` (ADR-0387 decision 4, Amendment 2 item 3).
+    let mut handed = state.clone();
+    let mut target = cont(2, BASE + 4);
+    target.anchor.leadership_epoch = BASE + 3;
+    assert_eq!(
+        handed.apply(&entry(
+            4,
+            4,
+            ControlEntryPayloadV1::DesignatePrimary(target)
+        )),
+        Ok(ControlApplyOutcomeV1::Applied)
+    );
+    assert_eq!(handed.designation, Some(target));
     // The latest designee continues, and any voter may fork.
     assert_eq!(
         state.apply(&entry(

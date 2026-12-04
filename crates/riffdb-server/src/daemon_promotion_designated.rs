@@ -294,7 +294,11 @@ fn admit(
     let Ok(capability) = CapabilityId::from_bytes(capability.into_bytes()) else {
         return Ok(None);
     };
-    let Ok(request) = Request::for_designation(operation, &evidence) else {
+    // The `Continue` a switchover hands this follower keeps the source
+    // incarnation (ADR-0387 Amendment 2 item 3); a `Fork` mints one.
+    let lossless =
+        designation.kind == riffdb_storage_api::control_store::ControlDesignationKindV1::Continue;
+    let Ok(request) = Request::for_designation_with_mode(operation, &evidence, lossless) else {
         return Ok(None);
     };
     let Ok(now) = prepared.clocks.authorization().now() else {

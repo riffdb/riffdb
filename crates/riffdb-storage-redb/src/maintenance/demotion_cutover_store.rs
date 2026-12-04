@@ -42,6 +42,19 @@ impl RedbMaintenanceStorage {
         _hold_id: ReplicationSourceHoldIdV1,
         encoded_promotion_anchor_receipt: &[u8],
     ) -> Result<ChangelogHistoryPointV3, StorageError> {
+        self.demote_across_switchover_anchor(
+            expected_handoff,
+            new_lineage,
+            encoded_promotion_anchor_receipt,
+        )
+    }
+
+    fn demote_across_switchover_anchor(
+        &mut self,
+        expected_handoff: ChangelogHistoryPointV3,
+        new_lineage: ChangelogLineageV3,
+        encoded_promotion_anchor_receipt: &[u8],
+    ) -> Result<ChangelogHistoryPointV3, StorageError> {
         self.verify_path_custody()?;
         let anchor = SwitchoverAnchor::decode(new_lineage, encoded_promotion_anchor_receipt)?;
         let (file, mut marker) = self.pin_admissible_store()?;
@@ -179,6 +192,14 @@ impl RedbMaintenanceStorage {
     /// dropped with the source-only population, the state at T is kept, and
     /// the store lands at the anchor as above. Any other store is refused
     /// unchanged.
+    ///
+    /// A lossless switchover anchor of the store's own incarnation, whose
+    /// predecessor is the former primary's `S_handoff`, is crossed by
+    /// ADR-0353's switchover demotion instead, at the lineage its promotion
+    /// published (ADR-0387 Amendment 2 item 6, ADR-0410 Amendment 9 decision
+    /// 1): the store's tail is `S_handoff`, or past it only by source-only
+    /// frames that the demotion rewinds; a record past it that changed any
+    /// replicated state is refused as corrupt, with the store unchanged.
     pub fn demote_primary_across_fork_anchor(
         &mut self,
         encoded_anchor_receipt: &[u8],
@@ -187,6 +208,19 @@ impl RedbMaintenanceStorage {
         self.verify_path_custody()?;
         let receipt =
             AuthoritativeTransactionV3::decode(encoded_anchor_receipt).map_err(|_| corrupt())?;
+        if receipt.binding().predecessor.is_some() {
+            if range_end.is_some() {
+                return Err(corrupt());
+            }
+            let anchor = SwitchoverAnchor::decode_published(encoded_anchor_receipt)?;
+            let new_lineage = anchor.published_lineage()?;
+            self.demote_across_switchover_anchor(
+                anchor.handoff,
+                new_lineage,
+                encoded_anchor_receipt,
+            )?;
+            return Ok(new_lineage);
+        }
         let anchor = crate::promotion_cutover::fork_anchor(&receipt)?;
         let new_lineage = anchor.successor;
         let (file, mut marker) = self.pin_admissible_store()?;
@@ -588,6 +622,10 @@ impl RedbMaintenanceStorage {
     /// tail. One durable transaction applies the anchor's mutations and
     /// installs the new lineage with the anchor as its tail and resume point.
     /// Any other store is refused and left unchanged. Returns the new lineage.
+    ///
+    /// A lossless switchover anchor of the store's own incarnation crosses
+    /// by [`Self::advance_attached_follower_to_switchover_anchor`] at the
+    /// lineage its promotion published (ADR-0387 Amendment 2 item 6).
     pub fn advance_attached_follower_across_fork_anchor(
         &mut self,
         encoded_anchor_receipt: &[u8],
@@ -595,6 +633,15 @@ impl RedbMaintenanceStorage {
         self.verify_path_custody()?;
         let receipt =
             AuthoritativeTransactionV3::decode(encoded_anchor_receipt).map_err(|_| corrupt())?;
+        if receipt.binding().predecessor.is_some() {
+            let new_lineage =
+                SwitchoverAnchor::decode_published(encoded_anchor_receipt)?.published_lineage()?;
+            self.advance_attached_follower_to_switchover_anchor(
+                new_lineage,
+                encoded_anchor_receipt,
+            )?;
+            return Ok(new_lineage);
+        }
         let anchor = crate::promotion_cutover::fork_anchor(&receipt)?;
         let new_lineage = anchor.successor;
         let (file, mut marker) = self.pin_admissible_store()?;
@@ -763,6 +810,40 @@ struct SwitchoverAnchor {
 }
 
 impl SwitchoverAnchor {
+    /// Decodes and checks `encoded` against the lineage its own promotion
+    /// record published, which every check of [`Self::decode`] then binds.
+    fn decode_published(encoded: &[u8]) -> Result<Self, StorageError> {
+        let receipt = AuthoritativeTransactionV3::decode(encoded).map_err(|_| corrupt())?;
+        let published = receipt
+            .mutations()
+            .iter()
+            .filter(|mutation| mutation.namespace() == N::Audit)
+            .find_map(|mutation| {
+                mutation
+                    .value()
+                    .and_then(|bytes| decode_promotion_administration(bytes).ok())
+                    .and_then(|decoded| {
+                        decoded
+                            .value()
+                            .attempt()
+                            .selection()
+                            .map(|selection| selection.published_lineage())
+                    })
+            })
+            .ok_or_else(corrupt)?;
+        Self::decode(published, encoded)
+    }
+
+    /// The lineage the anchor's promotion published.
+    fn published_lineage(&self) -> Result<ChangelogLineageV3, StorageError> {
+        Ok(self
+            .record
+            .attempt()
+            .selection()
+            .ok_or_else(corrupt)?
+            .published_lineage())
+    }
+
     fn decode(new_lineage: ChangelogLineageV3, encoded: &[u8]) -> Result<Self, StorageError> {
         let catalog = new_lineage.catalog_digest();
         if catalog != AuthoritativeStateCatalogV3.digest() {

@@ -9,7 +9,7 @@ use super::failover::{Voters, await_designee, name, released_on};
 use super::*;
 
 /// The deposed primary's store instance identity, read while it is stopped.
-fn instance(voters: &Voters, id: u64) -> Option<riffdb_types::StoreInstanceId> {
+pub(super) fn instance(voters: &Voters, id: u64) -> Option<riffdb_types::StoreInstanceId> {
     riffdb_storage_redb::probe_store_identity(voters.fixture.database(name(id)))
         .unwrap()
         .unwrap()

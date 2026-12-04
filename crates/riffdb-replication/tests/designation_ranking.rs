@@ -35,6 +35,7 @@ fn at(epoch: u64, sequence: u64, seed: u8) -> ControlFrontierPosition {
         history_incarnation: 1,
         history_hash: hash(seed),
         prepared_cutover: None,
+        handed_off: false,
     }
 }
 
@@ -463,4 +464,59 @@ fn an_operator_fork_loses_acknowledged_writes_only_across_a_local_epoch() {
     assert!(!fork_discards_only_quorum_epochs(&local, &head));
     // A head at the latest epoch discards nothing.
     assert!(fork_discards_only_quorum_epochs(&local, &at(9, 40, 0x40)));
+}
+
+/// ADR-0387 Amendment 2 item 3 (the riffdb-replication ranking test of item
+/// 10): a leader tying the latest designee, whose report states its durable
+/// hand-off, chooses itself; a tie without the hand-off chooses the latest
+/// designee; a report ahead is chosen as before, hand-off or not; and the
+/// latest designee leading itself is chosen as before.
+// req: CPC-013, REP-011
+#[test]
+fn a_tie_with_a_handed_off_latest_designee_chooses_the_leader() {
+    let handed = ControlFrontierPosition {
+        handed_off: true,
+        ..at(5, 40, 0x40)
+    };
+    let tied = reports(&[(1, handed), (2, at(5, 40, 0x40)), (3, at(5, 39, 0x39))]);
+    let ranking = rank_reports(TERM, &voters(&[1, 2, 3]), &tied).unwrap();
+    assert!(ranking.takes_hand_off(id(2), Some(id(1))));
+    assert_eq!(ranking.designee(id(2), Some(id(1))), Some(id(2)));
+    // A leader behind the tie does not take it: the designee is chosen.
+    assert!(!ranking.takes_hand_off(id(3), Some(id(1))));
+    assert_eq!(ranking.designee(id(3), Some(id(1))), Some(id(1)));
+    // The handed-off designee leading itself is chosen as before.
+    assert!(!ranking.takes_hand_off(id(1), Some(id(1))));
+    assert_eq!(ranking.designee(id(1), Some(id(1))), Some(id(1)));
+
+    let bare = reports(&[
+        (1, at(5, 40, 0x40)),
+        (2, at(5, 40, 0x40)),
+        (3, at(5, 39, 0x39)),
+    ]);
+    let ranking = rank_reports(TERM, &voters(&[1, 2, 3]), &bare).unwrap();
+    assert!(!ranking.takes_hand_off(id(2), Some(id(1))));
+    assert_eq!(
+        ranking.designee(id(2), Some(id(1))),
+        Some(id(1)),
+        "a bare tie continues the latest designee"
+    );
+
+    let ahead = reports(&[(1, handed), (2, at(5, 39, 0x39)), (3, at(5, 39, 0x39))]);
+    let ranking = rank_reports(TERM, &voters(&[1, 2, 3]), &ahead).unwrap();
+    assert!(!ranking.takes_hand_off(id(2), Some(id(1))));
+    assert_eq!(ranking.designee(id(2), Some(id(1))), Some(id(1)));
+    let leader_ahead = reports(&[
+        (
+            1,
+            ControlFrontierPosition {
+                handed_off: true,
+                ..at(5, 39, 0x39)
+            },
+        ),
+        (2, at(5, 40, 0x40)),
+        (3, at(5, 39, 0x39)),
+    ]);
+    let ranking = rank_reports(TERM, &voters(&[1, 2, 3]), &leader_ahead).unwrap();
+    assert_eq!(ranking.designee(id(2), Some(id(1))), Some(id(2)));
 }

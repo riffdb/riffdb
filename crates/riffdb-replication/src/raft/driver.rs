@@ -51,6 +51,7 @@ fn digest_input(report: &ControlFrontierReport) -> ControlReportDigestInputV1 {
         prepared_cutover: position
             .prepared_cutover
             .map(|rank| (rank.attempt, rank.cutover_hash)),
+        handed_off: position.handed_off,
     }
 }
 
@@ -110,10 +111,14 @@ impl Binding {
             // Its own `Fork` promotes only with the reports this term ranked,
             // held in memory by the attempt that appended it; a node that no
             // longer holds them gives the term up (ADR-0405 decision 5).
+            // A follower's `Continue`, a switchover target's (ADR-0387
+            // Amendment 2 item 3), promotes with this term's reports, as a
+            // `Fork` does.
             return match state.designation {
                 Some(designation)
                     if designation.node_id == self.me
-                        && designation.kind == ControlDesignationKindV1::Continue =>
+                        && designation.kind == ControlDesignationKindV1::Continue
+                        && !designee.hosts_follower() =>
                 {
                     self.step_continued(designee, term, designation).await
                 }
@@ -140,9 +145,11 @@ impl Binding {
         };
         // Designating the latest designee again continues its lineage under
         // any policy, unless it is a `Fork` designee that never reached its
-        // epoch; designating any other node forks it (ADR-0387 decision 9,
-        // ADR-0405 decision 7).
-        let continuing = continues(chain.last(), chosen, head.leadership_epoch);
+        // epoch; a leader tying a latest designee that handed off continues
+        // it (ADR-0387 Amendment 2 item 3); designating any other node forks
+        // it (ADR-0387 decision 9, ADR-0405 decision 7).
+        let continuing = ranking.takes_hand_off(self.me, latest)
+            || continues(chain.last(), chosen, head.leadership_epoch);
         let automatic =
             continuing || (automatic_failover(&policy) && automatic_fork_permitted(&chain, &head));
         // A strictly better reporter is reached by decision 6(c)'s transfer
@@ -253,8 +260,10 @@ impl Binding {
                 return Attempt::Idle;
             }
             match self.designate_at(term, request).await {
-                Ok(_) if kind == ControlDesignationKindV1::Fork => {
-                    return self.promote_forked(designee, term, used, initiator).await;
+                Ok(_) if kind == ControlDesignationKindV1::Fork || designee.hosts_follower() => {
+                    return self
+                        .promote_designated(designee, term, used, initiator)
+                        .await;
                 }
                 Ok(_) => {
                     let Some(designation) = self.shared.state().designation else {
@@ -336,7 +345,9 @@ impl Binding {
                 Err(_) => Err(ControlPromotionRefusal::Unavailable),
             };
         }
-        let kind = if continues(chain.last(), target, head.leadership_epoch) {
+        let kind = if ranking.takes_hand_off(self.me, latest)
+            || continues(chain.last(), target, head.leadership_epoch)
+        {
             ControlDesignationKindV1::Continue
         } else {
             ControlDesignationKindV1::Fork
@@ -396,12 +407,13 @@ impl Binding {
         Attempt::Failed
     }
 
-    /// Promotes this node on its own applied `Fork` of `term` with the
-    /// reports that term's ranking used (ADR-0405 decision 5), for
-    /// `initiator`, whom its attempt receipt names. A promotion
-    /// that fails before its cutover gives the term up, and a later term
-    /// designates this node again by `Fork` (decision 7).
-    async fn promote_forked(
+    /// Promotes this node on its own applied `Fork` of `term`, or the
+    /// `Continue` a switchover hands a follower (ADR-0387 Amendment 2 item
+    /// 3), with the reports that term's ranking used (ADR-0405 decision 5),
+    /// for `initiator`, whom its attempt receipt names. A promotion that
+    /// fails before its cutover gives the term up, and a later term
+    /// designates this node again (decision 7).
+    async fn promote_designated(
         &self,
         designee: &dyn ControlDesignee,
         term: u64,
@@ -411,7 +423,7 @@ impl Binding {
         let state = self.shared.state();
         let Some(designation) = state.designation.filter(|designation| {
             designation.node_id == self.me
-                && designation.kind == ControlDesignationKindV1::Fork
+                && (designation.kind == ControlDesignationKindV1::Fork || designee.hosts_follower())
                 && state.designation_log_id.is_some_and(|id| id.term == term)
         }) else {
             return Attempt::Failed;

@@ -69,11 +69,10 @@ fn promotion_wire(
             catalog_fencing_require_v3(fenced.fence().lineage())?;
             FenceEvidence::Fence(Box::new(catalog_fencing_v2_to_wire(fenced.fence())))
         }
-        // ADR-0405 decision 10: a designation fence never carries field 17.
+        // ADR-0405 decision 10 and Amendment 1 item 4: a designation fence
+        // carries field 17 exactly when it keeps the incarnation, which the
+        // check above already binds.
         Evidence::Designation(designated) => {
-            if value.incarnation_fact().is_some() {
-                return Err(DurableCodecError::corrupt());
-            }
             FenceEvidence::DesignationFence(designation_to_wire(designated))
         }
     };
@@ -137,6 +136,7 @@ fn designation_to_wire(value: &DesignationFenceEvidenceV1) -> wire_promotion::De
                         cutover_hash: hash.to_vec(),
                     }
                 }),
+                handed_off: report.handed_off,
             })
             .collect(),
     }
@@ -174,6 +174,7 @@ fn designation_from_wire(
                 history_incarnation: report.history_incarnation,
                 history_hash: fixed(report.history_hash)?,
                 prepared_cutover,
+                handed_off: report.handed_off,
             },
         );
     }
@@ -235,17 +236,20 @@ pub fn decode_promotion_administration_v2(
                 (Evidence::PrimaryFence(Box::new(evidence)), request)
             }
             FenceEvidence::DesignationFence(designated) => {
-                // Field 17 is refused beside field 18 (ADR-0405 decision 10).
-                if value.incarnation_fact.is_some() {
-                    return Err(DurableCodecError::corrupt());
-                }
+                // Field 17 beside field 18 only when the incarnation is
+                // kept (ADR-0405 decision 10, Amendment 1 item 4), which the
+                // record's own construction checks below.
                 let epoch = LeadershipEpochV1::new(value.published_epoch)
                     .ok_or_else(DurableCodecError::corrupt)?;
                 let evidence = designation_from_wire(designated, epoch, source_history)?;
                 if evidence.applied() != applied {
                     return Err(DurableCodecError::corrupt());
                 }
-                let request = Request::for_designation(operation_id, &evidence)
+                // A switchover's `Continue` keeps the source incarnation
+                // (ADR-0387 Amendment 2 item 3, ADR-0405 Amendment 1).
+                let lossless = value.published_incarnation
+                    == evidence.source_history().lineage().history_incarnation();
+                let request = Request::for_designation_with_mode(operation_id, &evidence, lossless)
                     .map_err(|_| DurableCodecError::corrupt())?;
                 (Evidence::Designation(Box::new(evidence)), request)
             }

@@ -1175,6 +1175,15 @@ pub(crate) fn fork_answer(
 ) -> Result<(ChangelogLineageV3, riffdb_storage_api::ForkOpenAnswerV3), ChangelogCursorErrorV3> {
     use riffdb_storage_api::ForkOpenAnswerV3 as Answer;
     let history = history(access)?;
+    // An open of this incarnation is answered only by a switchover anchor.
+    if lineage.database_id() == history.lineage().database_id()
+        && lineage.history_incarnation() == history.lineage().history_incarnation()
+    {
+        return Ok((
+            history.lineage(),
+            switchover_answer(access, history, lineage, after)?,
+        ));
+    }
     let row = |sequence: riffdb_types::AdministrationSequence| {
         access
             .read_value(
@@ -1230,6 +1239,88 @@ pub(crate) fn fork_answer(
         Answer::Diverged
     };
     Ok((history.lineage(), answer))
+}
+
+/// The answer of a history that starts at a lossless switchover anchor to an
+/// open of its own incarnation at a lower epoch (ADR-0387 Amendment 2 item
+/// 6, ADR-0410 decision 2). The anchor's predecessor is the former primary's
+/// `S_handoff`, and the open's lineage is that primary's epoch or an earlier
+/// one: the anchor alone exactly at `S_handoff`, behind it below that
+/// sequence, diverged at that sequence with another point. Any other open,
+/// and any history that does not start at such an anchor, is not anchored:
+/// the cursor's own refusal stands. One anchor receipt read.
+fn switchover_answer(
+    access: &RedbReadAccess,
+    history: ChangelogHistoryStateV3,
+    lineage: ChangelogLineageV3,
+    after: ChangelogHistoryPointV3,
+) -> Result<riffdb_storage_api::ForkOpenAnswerV3, ChangelogCursorErrorV3> {
+    use riffdb_storage_api::ForkOpenAnswerV3 as Answer;
+    if lineage.catalog_digest() != history.lineage().catalog_digest()
+        || lineage.leadership_epoch() >= history.lineage().leadership_epoch()
+    {
+        return Ok(Answer::NotAnchored);
+    }
+    let Some((handoff, receipt)) = switchover_anchor(access, history)? else {
+        return Ok(Answer::NotAnchored);
+    };
+    Ok(if after == handoff {
+        Answer::Anchor(receipt)
+    } else if after.sequence() < handoff.sequence() {
+        Answer::BehindAnchor
+    } else if after.sequence() == handoff.sequence() {
+        Answer::Diverged
+    } else {
+        Answer::NotAnchored
+    })
+}
+
+/// This history's lossless switchover anchor and its predecessor point
+/// `S_handoff`, when the history starts at one: its anchor, which is its
+/// minimum resume point, is a `Promotion` receipt whose predecessor is the
+/// sequence just before it. `None` otherwise.
+fn switchover_anchor(
+    access: &RedbReadAccess,
+    history: ChangelogHistoryStateV3,
+) -> Result<Option<(ChangelogHistoryPointV3, AuthoritativeTransactionV3)>, ChangelogCursorErrorV3> {
+    if history.anchor().sequence().get() <= 1 || history.minimum_resume() != history.anchor() {
+        return Ok(None);
+    }
+    let anchor_seq = history.anchor().sequence();
+    let (root, sources) = match access {
+        RedbReadAccess::Current(root) | RedbReadAccess::Durable(root) => {
+            ((root).clone(), Vec::new())
+        }
+        RedbReadAccess::Composite(view) => (
+            view.checkpoint_root_shared(),
+            view.changelog_suffix().sources_from(anchor_seq)?,
+        ),
+    };
+    let probe = ReceiptCursor {
+        root,
+        history,
+        sources,
+        current: history.anchor(),
+        switchover_handoff: None,
+        emit_anchor_first: false,
+        failure: None,
+        _provider_metadata: None,
+    };
+    let receipt = probe.read_receipt(anchor_seq)?;
+    let Some(handoff_seq) = receipt.binding().predecessor else {
+        return Ok(None);
+    };
+    if receipt.attribution() != ChangelogAttributionV3::Promotion
+        || handoff_seq.checked_next() != Some(anchor_seq)
+    {
+        return Ok(None);
+    }
+    let handoff = ChangelogHistoryPointV3::new(
+        handoff_seq,
+        receipt.binding().prior_history_hash,
+        receipt.binding().predecessor_frontier,
+    );
+    Ok(Some((handoff, receipt)))
 }
 
 /// The `Fork` anchor of this snapshot's history for a receiver of the

@@ -18009,6 +18009,7 @@ const fn cluster_identity(command: &ClusterCommand) -> CommandIdentity {
         ClusterCommand::Status { .. } => CommandIdentity::ClusterStatus,
         ClusterCommand::Policy { .. } => CommandIdentity::ClusterPolicy,
         ClusterCommand::Promote { .. } => CommandIdentity::ClusterPromote,
+        ClusterCommand::Switchover { .. } => CommandIdentity::ClusterSwitchover,
         ClusterCommand::Member { command } => match command {
             ClusterMemberCommand::Add { .. } => CommandIdentity::ClusterMemberAdd,
             ClusterMemberCommand::Promote { .. } => CommandIdentity::ClusterMemberPromote,
@@ -18085,6 +18086,7 @@ async fn cluster_command(
             target: target.get(),
             accept_loss,
         })),
+        ClusterCommand::Switchover { target } => Some(Change::SwitchoverTo(target.get())),
         ClusterCommand::Member { command } => Some(match command {
             ClusterMemberCommand::Add {
                 member_endpoint,

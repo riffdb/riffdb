@@ -1160,6 +1160,29 @@ impl ControlPlaneExecutionCapacityPermit {
         Ok(ControlAcceptedLossPermissionReceipt { receiver })
     }
 
+    /// Submits this primary's switchover hand-off (ADR-0387 Amendment 2 item
+    /// 1): the writer records it only as the authority bound to its control
+    /// admission authorizes it at the store's epoch, under that authority's
+    /// report lock, and only once `intent` finds that the target holds the
+    /// store's tail. Once recorded, the bound admission admits nothing at
+    /// that epoch again.
+    #[doc(hidden)]
+    pub fn submit_handoff(
+        self,
+        intent: crate::ControlHandoffIntent,
+    ) -> Result<ControlHandoffReceipt, ControlPlaneExecutionAdmissionError> {
+        let (permit, submission) = self.into_submission()?;
+        let (completion, receiver) = oneshot::channel();
+        let _sender = permit.send(CoordinatorMessage::ControlRegistration {
+            intent: Box::new(crate::control_registration::ControlPlaneIntent::Handoff(
+                intent,
+            )),
+            completion,
+        });
+        drop(submission);
+        Ok(ControlHandoffReceipt { receiver })
+    }
+
     /// Submits one bounded continuation of persisted registration policy.
     pub fn submit_replication_maintenance(
         self,
@@ -1369,7 +1392,8 @@ impl ControlRegistrationReceipt {
         match control_plane_intent_completion(self.receiver).await? {
             crate::control_registration::ControlPlaneOutcome::Registration(outcome) => Ok(outcome),
             crate::control_registration::ControlPlaneOutcome::SuffixDiscard(_)
-            | crate::control_registration::ControlPlaneOutcome::AcceptedLossPermission(_) => {
+            | crate::control_registration::ControlPlaneOutcome::AcceptedLossPermission(_)
+            | crate::control_registration::ControlPlaneOutcome::Handoff(_) => {
                 Err(riffdb_storage_api::StorageError::new(
                     riffdb_storage_api::StorageErrorKind::InvariantViolation,
                     None,
@@ -1393,7 +1417,8 @@ impl ControlSuffixDiscardReceipt {
         match control_plane_intent_completion(self.receiver).await? {
             crate::control_registration::ControlPlaneOutcome::SuffixDiscard(outcome) => Ok(outcome),
             crate::control_registration::ControlPlaneOutcome::Registration(_)
-            | crate::control_registration::ControlPlaneOutcome::AcceptedLossPermission(_) => {
+            | crate::control_registration::ControlPlaneOutcome::AcceptedLossPermission(_)
+            | crate::control_registration::ControlPlaneOutcome::Handoff(_) => {
                 Err(riffdb_storage_api::StorageError::new(
                     riffdb_storage_api::StorageErrorKind::InvariantViolation,
                     None,
@@ -1420,12 +1445,32 @@ impl ControlAcceptedLossPermissionReceipt {
                 Ok(outcome)
             }
             crate::control_registration::ControlPlaneOutcome::Registration(_)
-            | crate::control_registration::ControlPlaneOutcome::SuffixDiscard(_) => {
+            | crate::control_registration::ControlPlaneOutcome::SuffixDiscard(_)
+            | crate::control_registration::ControlPlaneOutcome::Handoff(_) => {
                 Err(riffdb_storage_api::StorageError::new(
                     riffdb_storage_api::StorageErrorKind::InvariantViolation,
                     None,
                 ))
             }
+        }
+    }
+}
+
+/// The receipt of one switchover hand-off. Dropping it does not cancel it.
+#[doc(hidden)]
+pub struct ControlHandoffReceipt {
+    receiver: ControlPlaneIntentReceiver,
+}
+impl ControlHandoffReceipt {
+    pub async fn completion(
+        self,
+    ) -> Result<riffdb_storage_api::ControlHandoffOutcomeV1, riffdb_storage_api::StorageError> {
+        match control_plane_intent_completion(self.receiver).await? {
+            crate::control_registration::ControlPlaneOutcome::Handoff(outcome) => Ok(outcome),
+            _ => Err(riffdb_storage_api::StorageError::new(
+                riffdb_storage_api::StorageErrorKind::InvariantViolation,
+                None,
+            )),
         }
     }
 }
@@ -3091,6 +3136,12 @@ enum PendingCommandPublication {
     AfterPredecessor(Vec<Result<CommandExecutionResult, CommandExecutionError>>),
 }
 
+/// A test double's refusal of a control-plane write it does not model.
+#[cfg(any(test, feature = "simulation"))]
+fn control_unavailable() -> riffdb_storage_api::StorageError {
+    riffdb_storage_api::StorageError::new(riffdb_storage_api::StorageErrorKind::Unavailable, None)
+}
+
 trait CoordinatorActorOperations: Send {
     fn acknowledge_follower(
         &mut self,
@@ -3120,38 +3171,27 @@ trait CoordinatorActorOperations: Send {
 
     fn register_control_member(
         &mut self,
-        _intent: &crate::ControlRegistrationIntent,
-        _authority: Option<Arc<dyn crate::ControlRegistrationAuthority>>,
-    ) -> Result<riffdb_storage_api::ControlRegistrationOutcomeV1, riffdb_storage_api::StorageError>
-    {
-        Err(riffdb_storage_api::StorageError::new(
-            riffdb_storage_api::StorageErrorKind::Unavailable,
-            None,
-        ))
-    }
+        intent: &crate::ControlRegistrationIntent,
+        authority: Option<Arc<dyn crate::ControlRegistrationAuthority>>,
+    ) -> Result<riffdb_storage_api::ControlRegistrationOutcomeV1, riffdb_storage_api::StorageError>;
 
     fn discard_member_suffix(
         &mut self,
-        _intent: &crate::ControlSuffixDiscardIntent,
-        _authority: Option<Arc<dyn crate::ControlRegistrationAuthority>>,
-    ) -> Result<riffdb_storage_api::SuffixDiscardOutcomeV1, riffdb_storage_api::StorageError> {
-        Err(riffdb_storage_api::StorageError::new(
-            riffdb_storage_api::StorageErrorKind::Unavailable,
-            None,
-        ))
-    }
+        intent: &crate::ControlSuffixDiscardIntent,
+        authority: Option<Arc<dyn crate::ControlRegistrationAuthority>>,
+    ) -> Result<riffdb_storage_api::SuffixDiscardOutcomeV1, riffdb_storage_api::StorageError>;
 
     fn permit_accepted_loss(
         &mut self,
-        _intent: &crate::ControlAcceptedLossPermissionIntent,
-        _authority: Option<Arc<dyn crate::ControlRegistrationAuthority>>,
-    ) -> Result<riffdb_storage_api::AcceptedLossPermissionOutcomeV1, riffdb_storage_api::StorageError>
-    {
-        Err(riffdb_storage_api::StorageError::new(
-            riffdb_storage_api::StorageErrorKind::Unavailable,
-            None,
-        ))
-    }
+        intent: &crate::ControlAcceptedLossPermissionIntent,
+        authority: Option<Arc<dyn crate::ControlRegistrationAuthority>>,
+    ) -> Result<riffdb_storage_api::AcceptedLossPermissionOutcomeV1, riffdb_storage_api::StorageError>;
+
+    fn record_handoff(
+        &mut self,
+        intent: &mut crate::ControlHandoffIntent,
+        authority: Option<Arc<dyn crate::ControlRegistrationAuthority>>,
+    ) -> Result<riffdb_storage_api::ControlHandoffOutcomeV1, riffdb_storage_api::StorageError>;
 
     fn maintain_replication(
         &mut self,
@@ -3397,6 +3437,14 @@ where
             timestamp,
             intent,
         )
+    }
+
+    fn record_handoff(
+        &mut self,
+        intent: &mut crate::ControlHandoffIntent,
+        authority: Option<Arc<dyn crate::ControlRegistrationAuthority>>,
+    ) -> Result<riffdb_storage_api::ControlHandoffOutcomeV1, riffdb_storage_api::StorageError> {
+        crate::control_registration::drive_handoff(&self.repository, authority, intent)
     }
 
     fn administer_replication_guarded(
@@ -3735,6 +3783,40 @@ where
     ) -> Result<ReplicationAdministrationExecutionResult, ControlPlaneExecutionError> {
         Err(ControlPlaneExecutionError::coordinator_stopped())
     }
+    fn register_control_member(
+        &mut self,
+        _: &crate::ControlRegistrationIntent,
+        _: Option<Arc<dyn crate::ControlRegistrationAuthority>>,
+    ) -> Result<riffdb_storage_api::ControlRegistrationOutcomeV1, riffdb_storage_api::StorageError>
+    {
+        Err(control_unavailable())
+    }
+
+    fn discard_member_suffix(
+        &mut self,
+        _: &crate::ControlSuffixDiscardIntent,
+        _: Option<Arc<dyn crate::ControlRegistrationAuthority>>,
+    ) -> Result<riffdb_storage_api::SuffixDiscardOutcomeV1, riffdb_storage_api::StorageError> {
+        Err(control_unavailable())
+    }
+
+    fn permit_accepted_loss(
+        &mut self,
+        _: &crate::ControlAcceptedLossPermissionIntent,
+        _: Option<Arc<dyn crate::ControlRegistrationAuthority>>,
+    ) -> Result<riffdb_storage_api::AcceptedLossPermissionOutcomeV1, riffdb_storage_api::StorageError>
+    {
+        Err(control_unavailable())
+    }
+
+    fn record_handoff(
+        &mut self,
+        _: &mut crate::ControlHandoffIntent,
+        _: Option<Arc<dyn crate::ControlRegistrationAuthority>>,
+    ) -> Result<riffdb_storage_api::ControlHandoffOutcomeV1, riffdb_storage_api::StorageError> {
+        Err(control_unavailable())
+    }
+
     fn maintain_replication(
         &mut self,
     ) -> Result<ReplicationRegistrationMaintenanceResultV1, ControlPlaneExecutionError> {
@@ -4963,6 +5045,22 @@ impl CommandWriter {
                         .operations
                         .permit_accepted_loss(&intent, authority)
                         .map(ControlPlaneOutcome::AcceptedLossPermission),
+                    ControlPlaneIntent::Handoff(mut intent) => {
+                        let result = self.operations.record_handoff(&mut intent, authority);
+                        // ADR-0387 Amendment 2 item 1: from the durable
+                        // record on, nothing is admitted or released at this
+                        // epoch.
+                        if let Ok(
+                            riffdb_storage_api::ControlHandoffOutcomeV1::Recorded(_)
+                            | riffdb_storage_api::ControlHandoffOutcomeV1::Found(_),
+                        ) = &result
+                            && let Some(control) = self.control.get()
+                            && let Some(epoch) = control.data_epoch()
+                        {
+                            control.close_for_handoff(epoch);
+                        }
+                        result.map(ControlPlaneOutcome::Handoff)
+                    }
                 };
                 let _receiver_may_be_dropped = completion.send(result);
             }

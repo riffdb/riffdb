@@ -213,8 +213,7 @@ fn frontier_to_wire(report: &ControlFrontierReport) -> wire::ControlFrontierRepo
                 cutover_hash: rank.cutover_hash.to_vec(),
             }
         }),
-        // ADR-0387 Amendment 2 item 2: no store records a hand-off yet.
-        handed_off: false,
+        handed_off: position.handed_off,
     }
 }
 
@@ -235,6 +234,7 @@ fn frontier_from_wire(report: wire::ControlFrontierReportV1) -> Decoded<ControlF
                     })
                 })
                 .transpose()?,
+            handed_off: report.handed_off,
         },
     })
 }

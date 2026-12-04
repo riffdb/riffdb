@@ -147,6 +147,10 @@ pub struct ControlFrontierPosition {
     pub history_hash: [u8; 32],
     /// The optional prepared-cutover rank.
     pub prepared_cutover: Option<ControlPreparedCutoverRank>,
+    /// ADR-0387 Amendment 2 item 2: the member's store holds its durable
+    /// hand-off at its own epoch whose point is exactly this frame, read
+    /// under the same report lock.
+    pub handed_off: bool,
 }
 
 /// A frontier report (decision 6b): the member's persisted vote term and its

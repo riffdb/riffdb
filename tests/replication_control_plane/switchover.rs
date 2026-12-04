@@ -1,0 +1,489 @@
+//! ADR-0387 Amendment 2 over real daemons: `cluster switchover --target`
+//! drains the designated primary to `S_handoff`, waits at most L for the
+//! target to acknowledge it, records the hand-off in the primary's admission
+//! row and transfers leadership; the target designates itself `Continue` and
+//! promotes keeping the incarnation, and the former primary crosses the
+//! target's anchor and attaches at `S_handoff + 1`.
+// req: CPC-013, REP-011
+
+use super::deposed::{attached_in_incarnation_of, instance};
+use super::failover::{Voters, name, primary_lineage, released_on};
+use super::*;
+
+/// `cluster switchover --target` on node `id` under `request_id`.
+async fn switchover(
+    voters: &Voters,
+    id: u64,
+    target: u64,
+    request_id: Vec<u8>,
+) -> Result<Result<v1::ClusterStatus, v1::ClusterRefusal>, riffdb_client_rust::ClientError> {
+    let mut client = voters.fixture.client(name(id)).await;
+    let response = client
+        .change_cluster(
+            v1::ChangeClusterRequest {
+                request_id,
+                change: Some(v1::change_cluster_request::Change::SwitchoverTo(target)),
+            },
+            &voters.admin,
+        )
+        .await?;
+    Ok(match response.result.expect("a result") {
+        v1::change_cluster_response::Result::Changed(status) => Ok(status),
+        v1::change_cluster_response::Result::Refused(code) => {
+            Err(v1::ClusterRefusal::try_from(code).expect("a typed refusal"))
+        }
+    })
+}
+
+/// One write attempt of `probe` on node `id`: its commit sequence once
+/// released, or `None` for any refusal, unknown outcome or unavailability.
+async fn attempt_once(voters: &Voters, id: u64, probe: u8) -> Option<u64> {
+    use riffdb_ticketdesk::*;
+    let connection = tokio::time::timeout(
+        GROUP_TIMEOUT,
+        voters.fixture.application_client_for(name(id)),
+    )
+    .await
+    .ok()?;
+    let mut client = TicketDeskClient::new(
+        connection,
+        voters.application.clone(),
+        riffdb_client_rust::AttemptBudget::new(1).unwrap(),
+    );
+    tokio::time::timeout(
+        GROUP_TIMEOUT,
+        client.create_organization(CreateOrganizationInput {
+            name: "switchover probe".into(),
+            organization_id: riffdb_app_baseline_core::format_uuid([probe; 16]),
+            idempotency_key: format!("switchover-probe-{probe:02x}"),
+        }),
+    )
+    .await
+    .ok()?
+    .ok()?
+    .commit_sequence
+}
+
+/// Node `id`'s cluster status, or `None` while it does not accept a
+/// connection or answers otherwise, as while it restarts.
+async fn status_of(voters: &Voters, id: u64) -> Option<v1::ClusterStatus> {
+    let mut client = voters.fixture.try_client(name(id)).await?;
+    let response = client
+        .get_cluster_status(
+            v1::GetClusterStatusRequest {
+                request_id: fresh_request_id(),
+            },
+            &voters.admin,
+        )
+        .await
+        .ok()?;
+    match response.result? {
+        v1::get_cluster_status_response::Result::Status(status) => Some(status),
+        v1::get_cluster_status_response::Result::Refused(_) => None,
+    }
+}
+
+/// Polls the running nodes `ids` until one answers the cluster status as
+/// the designated primary; returns its id and status.
+async fn primary_among(
+    voters: &Voters,
+    ids: &[u64],
+    deadline: Instant,
+) -> (u64, v1::ClusterStatus) {
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "none of {ids:?} serves as primary"
+        );
+        for &id in ids {
+            if voters.nodes[usize::try_from(id - 1).unwrap()].is_none() {
+                continue;
+            }
+            let answered =
+                tokio::time::timeout(Duration::from_secs(2), status_of(voters, id)).await;
+            if let Ok(Some(status)) = answered
+                && status.node_id == id
+                && status.designated_node_id == id
+            {
+                return (id, status);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The hand-off node `id`'s closed store records, as `S_handoff`.
+fn handoff_of(voters: &Voters, id: u64) -> Option<u64> {
+    use riffdb_storage_api::ReplicationPrimaryAdmissionReadPort as _;
+    open_primary(&voters.fixture.database(name(id)))
+        .read_replication_primary_admission()
+        .unwrap()
+        .handoff()
+        .map(|handoff| handoff.handoff().sequence().get())
+}
+
+/// The service audit records of `request_id` in node `id`'s closed store.
+fn audit_of(
+    voters: &Voters,
+    id: u64,
+    request_id: &[u8],
+) -> Vec<riffdb_storage_api::StoredServiceAuditRecordV1> {
+    use riffdb_storage_api::{
+        AdministrationAuditReader as _, AdministrationAuditScan, AdministrationAuditScanRequest,
+        StorageScanLimit, StoredAdministrationAuditRecordV1,
+    };
+    let request = riffdb_types::RequestId::from_bytes(request_id.try_into().unwrap()).unwrap();
+    let ports = open_primary(&voters.fixture.database(name(id)));
+    let mut after = None;
+    let mut found = Vec::new();
+    // The reopened store answers `Unavailable` until its command locators,
+    // which resolve command audits, are built in the background.
+    let deadline = Instant::now() + GROUP_TIMEOUT;
+    for _ in 0..64 {
+        let scan = loop {
+            match ports.scan_administration_audit(AdministrationAuditScanRequest::new(
+                after,
+                StorageScanLimit::new(256).unwrap(),
+            )) {
+                Err(error)
+                    if error.kind() == riffdb_storage_api::StorageErrorKind::Unavailable
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::yield_now();
+                }
+                scanned => break scanned.unwrap(),
+            }
+        };
+        let (records, next) = match scan {
+            AdministrationAuditScan::Page {
+                records,
+                next_after,
+            } => (records, Some(next_after)),
+            AdministrationAuditScan::ExactEnd { records } => (records, None),
+        };
+        found.extend(records.into_iter().filter_map(|item| match item.value() {
+            StoredAdministrationAuditRecordV1::Service(record)
+                if record.request_id() == request =>
+            {
+                Some(record.clone())
+            }
+            _ => None,
+        }));
+        match next {
+            Some(next) => after = Some(next),
+            None => return found,
+        }
+    }
+    panic!("the administration audit ends within its bound")
+}
+
+/// Item 10's first proof. Three voters run under quorum, and writes are in
+/// flight on the primary while `switchover --target` names a follower. No
+/// write the primary releases lies past its recorded `S_handoff`; the target
+/// is designated, keeps the incarnation and holds every released write; the
+/// former primary converts in place, with no bootstrap, and attaches past
+/// `S_handoff`; the command's audit is recorded and a repeated `request_id`
+/// changes nothing. RED: the arm does not exist.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_switchover_hands_over_without_loss_and_the_former_primary_attaches() {
+    let deadline = Instant::now() + 10 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare_with(0xa1, true).await;
+    voters.form(&[], deadline).await;
+    let written = released_on(&voters, 1, 0xa1, deadline)
+        .await
+        .commit_sequence
+        .unwrap();
+    super::deposed::applied_by_both(&voters, written, deadline).await;
+    let incarnation = {
+        let (_, status) = primary_among(&voters, &[1], deadline).await;
+        status.history_incarnation
+    };
+    let request = fresh_request_id();
+    let finished = std::sync::atomic::AtomicBool::new(false);
+    let commanded = async {
+        let answer = switchover(&voters, 1, 2, request.clone()).await;
+        finished.store(true, std::sync::atomic::Ordering::SeqCst);
+        answer
+    };
+    let writing = async {
+        let mut released = Vec::new();
+        let mut probe = 0xb0_u8;
+        while !finished.load(std::sync::atomic::Ordering::SeqCst) && probe < 0xef {
+            if let Some(sequence) = attempt_once(&voters, 1, probe).await {
+                released.push((probe, sequence));
+            }
+            probe += 1;
+        }
+        released
+    };
+    let (answer, in_flight) = tokio::join!(commanded, writing);
+    let status = answer
+        .expect("the primary answers")
+        .expect("the switchover is served");
+    assert_eq!(status.designated_node_id, 2, "the target is designated");
+    let (target, after) = primary_among(&voters, &[2], deadline).await;
+    assert_eq!(target, 2);
+    assert_eq!(
+        after.history_incarnation, incarnation,
+        "the target continues the incarnation"
+    );
+    // A repeat under the same request id answers as done, changing nothing.
+    let replayed = switchover(&voters, 2, 2, request.clone())
+        .await
+        .expect("the target answers")
+        .expect("the replay is served");
+    assert_eq!(replayed.designated_node_id, 2);
+    assert_eq!(replayed.history_incarnation, incarnation);
+    // Every write released before is readable on the target.
+    assert!(released_on(&voters, 2, 0xa1, deadline).await.replayed);
+    for (probe, _) in &in_flight {
+        assert!(
+            released_on(&voters, 2, *probe, deadline).await.replayed,
+            "released write {probe:02x} survives the switchover"
+        );
+    }
+    let next = released_on(&voters, 2, 0xa2, deadline)
+        .await
+        .commit_sequence
+        .unwrap();
+    super::failover::applied_through(&voters, 1, next, deadline).await;
+    voters.stop(3);
+    voters.stop(2);
+    voters.stop(1);
+    // The former primary crossed the target's switchover anchor in place, so
+    // its store, whose admission row went with the conversion, starts at
+    // that anchor, directly after `S_handoff`.
+    let crossed = super::oracle::follower(&voters.fixture.database(name(1)))
+        .durable_history()
+        .unwrap();
+    assert_eq!(
+        crossed.lineage().history_incarnation(),
+        incarnation,
+        "the former primary keeps the incarnation"
+    );
+    // The anchor changes no application state: its application frontier is
+    // `S_handoff`'s, the last commit the former primary could release.
+    let handoff = crossed
+        .anchor()
+        .frontier()
+        .application()
+        .map_or(0, |head| head.get());
+    for (probe, sequence) in &in_flight {
+        assert!(
+            *sequence <= handoff,
+            "write {probe:02x} released at {sequence}, past S_handoff's commit {handoff}"
+        );
+    }
+    assert!(next > handoff, "the target writes past S_handoff");
+    attached_in_incarnation_of(&voters, 1, 2, next);
+    assert_eq!(
+        primary_lineage(&voters, 2).history_incarnation(),
+        incarnation,
+        "the target's store keeps the incarnation"
+    );
+    assert!(
+        instance(&voters, 1).is_some(),
+        "the store keeps its identity"
+    );
+    assert_eq!(
+        super::bootstrap::bootstrap_holds(&voters, 2),
+        0,
+        "no bootstrap hold"
+    );
+    let audit = audit_of(&voters, 2, &request);
+    assert_eq!(
+        audit
+            .iter()
+            .map(riffdb_storage_api::StoredServiceAuditRecordV1::phase)
+            .collect::<Vec<_>>(),
+        [
+            riffdb_types::ServiceAuditPhaseV1::Started,
+            riffdb_types::ServiceAuditPhaseV1::Succeeded
+        ],
+        "one started record, from the former primary, settled once: {audit:?}"
+    );
+}
+
+/// Item 10's second proof. The target holds the frames it receives
+/// (`RIFFDB_TEST_STREAM_HOLD`) while node 3 acknowledges them, so it stays
+/// behind the drained tail. The switchover is refused `TARGET_BEHIND`, no
+/// hand-off is written, and the primary releases a write afterwards. RED:
+/// the arm does not exist.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_switchover_to_a_lagging_target_is_refused_and_the_primary_keeps_serving() {
+    let deadline = Instant::now() + 8 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare_with(0xa3, true).await;
+    let stream = voters.fixture.root().join("stream.hold");
+    let stream_path = stream.to_str().unwrap().to_owned();
+    let held = [("RIFFDB_TEST_STREAM_HOLD", stream_path.as_str())];
+    voters.form_each(&[], [&held, &[]], deadline).await;
+    let before = released_on(&voters, 1, 0xa3, deadline)
+        .await
+        .commit_sequence
+        .unwrap();
+    super::deposed::applied_by_both(&voters, before, deadline).await;
+    std::fs::write(&stream, b"").unwrap();
+    let behind = released_on(&voters, 1, 0xa4, deadline).await;
+    assert!(!behind.replayed);
+    expect_line(
+        voters.node(2),
+        &format!("{OBSERVED}\tstream-held\t"),
+        deadline,
+    );
+    assert_eq!(
+        switchover(&voters, 1, 2, fresh_request_id())
+            .await
+            .expect("the primary answers"),
+        Err(v1::ClusterRefusal::TargetBehind)
+    );
+    let (primary, _) = primary_among(&voters, &[1], deadline).await;
+    assert_eq!(primary, 1, "the primary is still designated");
+    let after = released_on(&voters, 1, 0xa5, deadline).await;
+    assert!(!after.replayed, "the primary keeps serving");
+    std::fs::remove_file(&stream).unwrap();
+    voters.stop(2);
+    voters.stop(3);
+    voters.stop(1);
+    assert_eq!(handoff_of(&voters, 1), None, "no hand-off is written");
+}
+
+/// Item 10's third proof. Node 1 is killed at each switchover step
+/// (`RIFFDB_SWITCHOVER_CRASH_EDGE`): before the record, after it, and after
+/// the transfer, then restarted. Each time exactly one node serves as
+/// primary, every released write is kept, and node 1 either is designated
+/// again or attaches in the primary's history. RED: the arm does not exist.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_primary_killed_at_each_switchover_step_never_writes_at_its_epoch_again() {
+    for (seed, edge) in [
+        (0xa6_u8, "before-record"),
+        (0xa7, "after-record"),
+        (0xa8, "after-transfer"),
+    ] {
+        let deadline = Instant::now() + 10 * GROUP_TIMEOUT;
+        let mut voters = Voters::prepare_with(seed, true).await;
+        let crash = [("RIFFDB_SWITCHOVER_CRASH_EDGE", edge)];
+        voters.form_each(&crash, [&[], &[]], deadline).await;
+        let written = released_on(&voters, 1, seed, deadline)
+            .await
+            .commit_sequence
+            .unwrap();
+        super::deposed::applied_by_both(&voters, written, deadline).await;
+        let (_, formed) = primary_among(&voters, &[1], deadline).await;
+        let answer = switchover(&voters, 1, 2, fresh_request_id()).await;
+        assert!(
+            !matches!(
+                answer,
+                Ok(Ok(_)) | Ok(Err(v1::ClusterRefusal::TargetBehind))
+            ),
+            "edge {edge}: node 1 dies before it answers, not {answer:?}"
+        );
+        expect_line(
+            voters.node(1),
+            &format!("{OBSERVED}\tswitchover-edge\t{edge}"),
+            deadline,
+        );
+        voters.kill(1);
+        voters.start(1, &[]);
+        let (primary, status) = primary_among(&voters, &[1, 2, 3], deadline).await;
+        assert_eq!(
+            status.history_incarnation, formed.history_incarnation,
+            "edge {edge}: the history continues losslessly"
+        );
+        assert!(
+            released_on(&voters, primary, seed, deadline).await.replayed,
+            "edge {edge}: the released write is kept"
+        );
+        let next = released_on(&voters, primary, seed + 0x10, deadline)
+            .await
+            .commit_sequence
+            .unwrap();
+        // Exactly one primary: every other node refuses status as a
+        // follower, and node 1, unless designated, applies the next write.
+        for id in [1, 2, 3] {
+            if id != primary {
+                assert!(
+                    !matches!(
+                        status_of(&voters, id).await,
+                        Some(status) if status.designated_node_id == id
+                    ),
+                    "edge {edge}: node {id} also serves as primary"
+                );
+            }
+        }
+        if primary != 1 {
+            super::failover::applied_through(&voters, 1, next, deadline).await;
+        }
+        voters.stop(1);
+        voters.stop(2);
+        voters.stop(3);
+        if primary != 1 {
+            attached_in_incarnation_of(&voters, 1, primary, next);
+        }
+    }
+}
+
+/// Item 10's fourth proof. An application principal is refused
+/// `switchover` with nothing written, and a follower refuses it
+/// `NOT_LEADER`. RED: the arm does not exist.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cluster_switchover_is_refused_for_application_roles_and_served_only_by_the_leader() {
+    let deadline = Instant::now() + 4 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare_with(0xa9, false).await;
+    voters.form(&[], deadline).await;
+    for id in [1, 2] {
+        let mut client = voters.fixture.client(name(id)).await;
+        // A follower still opening answers `StorageUnavailable` first.
+        let refused = loop {
+            let refused = client
+                .change_cluster(
+                    v1::ChangeClusterRequest {
+                        request_id: fresh_request_id(),
+                        change: Some(v1::change_cluster_request::Change::SwitchoverTo(3)),
+                    },
+                    &voters.application,
+                )
+                .await
+                .expect_err("an application principal is refused");
+            if Instant::now() < deadline
+                && refused.public_error().map(|error| error.kind())
+                    == Some(riffdb_errors::PublicErrorKind::StorageUnavailable)
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+            break refused;
+        };
+        assert_eq!(
+            refused.public_error().map(|error| error.kind()),
+            Some(riffdb_errors::PublicErrorKind::AuthorizationDenied),
+            "node {id}: {refused:?}"
+        );
+    }
+    assert_eq!(
+        switchover(&voters, 2, 3, fresh_request_id())
+            .await
+            .expect("the follower answers"),
+        Err(v1::ClusterRefusal::NotLeader)
+    );
+    assert_eq!(
+        switchover(&voters, 1, 1, fresh_request_id())
+            .await
+            .expect("the primary answers"),
+        Err(v1::ClusterRefusal::NotVoter),
+        "the target must be another voter"
+    );
+    assert_eq!(
+        switchover(&voters, 1, 99, fresh_request_id())
+            .await
+            .expect("the primary answers"),
+        Err(v1::ClusterRefusal::NotVoter)
+    );
+    let (primary, status) = primary_among(&voters, &[1], deadline).await;
+    assert_eq!((primary, status.designated_node_id), (1, 1));
+    let still = released_on(&voters, 1, 0xa9, deadline).await;
+    assert!(!still.replayed, "nothing was handed off");
+    voters.stop(2);
+    voters.stop(3);
+    voters.stop(1);
+    assert_eq!(handoff_of(&voters, 1), None, "nothing was written");
+}

@@ -35,6 +35,12 @@ fn catalog_bound_fencing_canonical_wire_vectors_preserve_both_framings() {
             "promotion-designation",
             encode_promotion_administration_v2(&designated(false)).unwrap(),
         ),
+        // ADR-0405 Amendment 1 item 4: a switchover's `Continue`, field 17
+        // beside field 18.
+        (
+            "promotion-designation-switchover",
+            encode_promotion_administration_v2(&designated_switchover(false)).unwrap(),
+        ),
         // ADR-0387 Amendment 4 item 3: `Active` with one accepted-loss
         // permission, and the hand-off.
         (
@@ -95,6 +101,10 @@ fn catalog_bound_fencing_canonical_wire_vectors_preserve_both_framings() {
             "promotion-designation" => assert_eq!(
                 decode_promotion_administration(&legacy).unwrap().value(),
                 &designated(false)
+            ),
+            "promotion-designation-switchover" => assert_eq!(
+                decode_promotion_administration(&legacy).unwrap().value(),
+                &designated_switchover(false)
             ),
             _ => unreachable!("closed synthetic case inventory"),
         }

@@ -42,6 +42,7 @@ impl DataPlane {
             history_incarnation: 1,
             history_hash: [seed; 32],
             prepared_cutover: None,
+            handed_off: false,
         });
     }
 
@@ -213,6 +214,7 @@ async fn two_survivors_designate_the_holder_of_every_quorum_acknowledged_commit(
                     history_incarnation: position.history_incarnation,
                     history_hash: position.history_hash,
                     prepared_cutover: None,
+                    handed_off: false,
                 },
             )
         })
@@ -620,6 +622,7 @@ async fn a_designation_is_appended_only_in_the_term_its_reports_were_sealed_for(
                     history_incarnation: 1,
                     history_hash: [3; 32],
                     prepared_cutover: None,
+                    handed_off: false,
                 },
             )
         })

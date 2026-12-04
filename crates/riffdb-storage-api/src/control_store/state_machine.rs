@@ -26,8 +26,10 @@ pub enum ControlRefusalV1 {
     SecondDesignationInTerm,
     /// The designee is not a voter of the applied membership.
     DesigneeNotVoter,
-    /// A `Continue` whose designee is not the latest designee: only the
-    /// latest designee continues its own lineage.
+    /// A `Continue` whose designee is not the latest designee and whose
+    /// anchor is not at the latest designation's epoch: only the latest
+    /// designee continues its own lineage, and only a switchover target
+    /// continues it at the latest designee's `S_handoff`.
     ContinueNotLatestDesignee,
 }
 
@@ -133,10 +135,16 @@ impl ControlStateMachineV1 {
         if self.membership.role(designation.node_id) != Some(ControlMemberRoleV1::Voter) {
             return Some(ControlRefusalV1::DesigneeNotVoter);
         }
+        // ADR-0387 decision 4: `Continue` applies to the latest designee at
+        // its own head, or to a switchover target at `S_handoff`, a head in
+        // the latest designation's epoch; the leader designates the target
+        // only on that designee's `handed_off` report in its term
+        // (Amendment 2 item 3).
         if designation.kind == ControlDesignationKindV1::Continue
-            && self
-                .designation
-                .is_some_and(|latest| latest.node_id != designation.node_id)
+            && self.designation.is_some_and(|latest| {
+                latest.node_id != designation.node_id
+                    && designation.anchor.leadership_epoch != latest.epoch.get()
+            })
         {
             return Some(ControlRefusalV1::ContinueNotLatestDesignee);
         }

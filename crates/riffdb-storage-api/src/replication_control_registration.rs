@@ -125,19 +125,13 @@ pub trait ControlRegistrationPort {
     /// epoch, and only then finds a suffix receipt of the same key (node,
     /// predecessor incarnation and range end) or writes one targeting the
     /// member's live registration of `request`'s hold, with its hold
-    /// unchanged. A backend without the receipt refuses as unavailable.
+    /// unchanged.
     fn discard_member_suffix(
         &self,
         request: SuffixDiscardRequestV1,
         timestamp: Timestamp,
         authorize: &mut dyn FnMut(LeadershipEpochV1) -> bool,
-    ) -> Result<SuffixDiscardOutcomeV1, StorageError> {
-        let _ = (request, timestamp, authorize);
-        Err(StorageError::new(
-            crate::StorageErrorKind::Unavailable,
-            None,
-        ))
-    }
+    ) -> Result<SuffixDiscardOutcomeV1, StorageError>;
 
     /// ADR-0410 Amendment 8 decision 10.1, stored per ADR-0387 Amendment 4
     /// item 2: in one write transaction under the barrier, reads the store's
@@ -147,19 +141,42 @@ pub trait ControlRegistrationPort {
     /// `ACTION_PERMIT_ACCEPTED_LOSS` record targeting the member's live
     /// registration of `request`'s hold, unchanged, and rewrites `Active`
     /// with the entry added, dropping any entry for a node `request` does not
-    /// name as a member. A backend without it refuses as unavailable.
+    /// name as a member.
     fn permit_accepted_loss(
         &self,
         request: AcceptedLossPermissionRequestV1,
         timestamp: Timestamp,
         authorize: &mut dyn FnMut(LeadershipEpochV1) -> bool,
-    ) -> Result<AcceptedLossPermissionOutcomeV1, StorageError> {
-        let _ = (request, timestamp, authorize);
-        Err(StorageError::new(
-            crate::StorageErrorKind::Unavailable,
-            None,
-        ))
-    }
+    ) -> Result<AcceptedLossPermissionOutcomeV1, StorageError>;
+
+    /// ADR-0387 Amendment 2 item 1, stored per Amendment 4 item 1: in one
+    /// write transaction under the barrier, reads the store's lineage and
+    /// tail, asks `authorize` at the store's epoch and `acknowledged` whether
+    /// the switchover target has acknowledged exactly that tail, and only
+    /// then replaces `Active` at that lineage with `handed_off` at the tail.
+    /// It writes no history frame, so the tail stays `S_handoff`. A row
+    /// already handed off at that lineage and tail is found with nothing
+    /// written.
+    fn record_handoff(
+        &self,
+        authorize: &mut dyn FnMut(LeadershipEpochV1) -> bool,
+        acknowledged: &mut dyn FnMut(crate::ChangelogHistoryPointV3) -> bool,
+    ) -> Result<ControlHandoffOutcomeV1, StorageError>;
+}
+
+/// The outcome of [`ControlRegistrationPort::record_handoff`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ControlHandoffOutcomeV1 {
+    /// `handed_off` was written at this point, `S_handoff`.
+    Recorded(crate::ChangelogHistoryPointV3),
+    /// The row was already handed off at this point: nothing was written.
+    Found(crate::ChangelogHistoryPointV3),
+    /// The target has not acknowledged the store's tail: nothing was
+    /// written.
+    TargetBehind,
+    /// Nothing was written: the control plane does not authorize it, or the
+    /// row is not `Active` at the store's lineage.
+    Refused(ControlRegistrationRefusalV1),
 }
 
 /// One `riffdb follower rebootstrap` permission to write; construction grants

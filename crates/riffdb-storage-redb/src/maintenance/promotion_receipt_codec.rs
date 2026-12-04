@@ -26,6 +26,10 @@ const VERSION_LOSSLESS_SWITCHOVER: u32 = 2;
 /// A designation selection (`ADR-0405` decision 10): the committed `Fork`
 /// designation and its reports in place of the old primary's fence record.
 const VERSION_DESIGNATION: u32 = 3;
+/// The `Continue` designation a switchover hands a follower (`ADR-0387`
+/// Amendment 2 item 3): version 3's layout, publishing the source
+/// incarnation.
+const VERSION_DESIGNATION_SWITCHOVER: u32 = 4;
 
 pub(in crate::maintenance) fn encode_promotion_receipt(
     receipt: &Receipt,
@@ -34,7 +38,9 @@ pub(in crate::maintenance) fn encode_promotion_receipt(
     out.bytes(MAGIC)?;
     let request = receipt.request();
     let designated = receipt.selection().is_some_and(Selection::is_designated);
-    out.u32(if designated {
+    out.u32(if designated && request.lossless_switchover() {
+        VERSION_DESIGNATION_SWITCHOVER
+    } else if designated {
         VERSION_DESIGNATION
     } else if request.lossless_switchover() {
         VERSION_LOSSLESS_SWITCHOVER
@@ -132,6 +138,7 @@ pub(in crate::maintenance) fn decode_promotion_receipt(
         VERSION => (false, false),
         VERSION_LOSSLESS_SWITCHOVER => (true, false),
         VERSION_DESIGNATION => (false, true),
+        VERSION_DESIGNATION_SWITCHOVER => (true, true),
         _ => return Err(incompatible()),
     };
     let operation =
@@ -256,10 +263,13 @@ fn encode_designation(
         out.u64(report.transaction_sequence)?;
         out.u64(report.history_incarnation)?;
         out.bytes(&report.history_hash)?;
+        // The tag's bit 1 is the hand-off (ADR-0387 Amendment 2 item 2), so a
+        // report without it encodes as before.
+        let handed_off = if report.handed_off { 2 } else { 0 };
         match report.prepared_cutover {
-            None => out.u8(0)?,
+            None => out.u8(handed_off)?,
             Some((attempt, hash)) => {
-                out.u8(1)?;
+                out.u8(handed_off | 1)?;
                 out.u64(attempt)?;
                 out.bytes(&hash)?;
             }
@@ -293,17 +303,27 @@ fn decode_designated_selection(
     let mut reports = std::collections::BTreeMap::new();
     for _ in 0..count {
         let node = ControlNodeIdV1::new(input.u64()?).ok_or_else(corrupt)?;
+        let vote_term = input.u64()?;
+        let leadership_epoch = input.u64()?;
+        let transaction_sequence = input.u64()?;
+        let history_incarnation = input.u64()?;
+        let history_hash = input.array()?;
+        let tag = input.u8()?;
+        if tag > 3 {
+            return Err(corrupt());
+        }
         let report = ControlReportDigestInputV1 {
-            vote_term: input.u64()?,
-            leadership_epoch: input.u64()?,
-            transaction_sequence: input.u64()?,
-            history_incarnation: input.u64()?,
-            history_hash: input.array()?,
-            prepared_cutover: match input.u8()? {
-                0 => None,
-                1 => Some((input.u64()?, input.array()?)),
-                _ => return Err(corrupt()),
+            vote_term,
+            leadership_epoch,
+            transaction_sequence,
+            history_incarnation,
+            history_hash,
+            prepared_cutover: if tag & 1 == 1 {
+                Some((input.u64()?, input.array()?))
+            } else {
+                None
             },
+            handed_off: tag & 2 == 2,
         };
         if reports.insert(node, report).is_some() {
             return Err(corrupt());

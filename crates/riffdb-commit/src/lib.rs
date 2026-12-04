@@ -55,12 +55,13 @@ pub use audit_executor::{
     CapabilityCreateReceipt, CapabilityRevokeReceipt, CatalogDeploymentReceipt,
     CommandExecutionAdmissionError, CommandExecutionCapacityPermit, CommandExecutionReceipt,
     CommandExecutor, CommandIdempotencyInspector, ControlAcceptedLossPermissionReceipt,
-    ControlPlaneExecutionAdmissionError, ControlPlaneExecutionCapacityPermit, ControlPlaneExecutor,
-    ControlRegistrationReceipt, ControlSuffixDiscardReceipt, CoordinatorCutoverSealHandle,
-    CoordinatorFenceHandle, CoordinatorLifecycleState, CoordinatorShutdownError,
-    CoordinatorStartError, CoordinatorWorkloadCapacity, EpochStepReceipt,
-    FollowerAcknowledgementReceipt, PrimaryFenceReceipt, QueryModuleDeploymentReceipt,
-    ReactiveModulePublicationReceipt, ReadOnlyExecutionReceipt, ReplicationAdministrationReceipt,
+    ControlHandoffReceipt, ControlPlaneExecutionAdmissionError,
+    ControlPlaneExecutionCapacityPermit, ControlPlaneExecutor, ControlRegistrationReceipt,
+    ControlSuffixDiscardReceipt, CoordinatorCutoverSealHandle, CoordinatorFenceHandle,
+    CoordinatorLifecycleState, CoordinatorShutdownError, CoordinatorStartError,
+    CoordinatorWorkloadCapacity, EpochStepReceipt, FollowerAcknowledgementReceipt,
+    PrimaryFenceReceipt, QueryModuleDeploymentReceipt, ReactiveModulePublicationReceipt,
+    ReadOnlyExecutionReceipt, ReplicationAdministrationReceipt,
     ReplicationRegistrationMaintenanceReceipt, RunningCommandCoordinator,
     prepare_write_ahead_audit_intent,
 };
@@ -101,8 +102,8 @@ pub use control_plane::{
     ReplicationAdministrationResultReceipt,
 };
 pub use control_registration::{
-    CONTROL_PLANE_PRINCIPAL, ControlAcceptedLossPermissionIntent, ControlRegistrationAuthority,
-    ControlRegistrationIntent, ControlSuffixDiscardIntent,
+    CONTROL_PLANE_PRINCIPAL, ControlAcceptedLossPermissionIntent, ControlHandoffIntent,
+    ControlRegistrationAuthority, ControlRegistrationIntent, ControlSuffixDiscardIntent,
 };
 pub use control_release_gate::{
     ControlConfirmationRound, ControlReleaseGate, ControlReleaseRefusal,

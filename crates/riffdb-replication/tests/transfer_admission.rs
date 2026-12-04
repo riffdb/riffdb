@@ -34,6 +34,7 @@ const HEAD: ControlFrontierPosition = ControlFrontierPosition {
     history_incarnation: 1,
     history_hash: [3; 32],
     prepared_cutover: None,
+    handed_off: false,
 };
 
 impl ControlFrontierSource for Head {

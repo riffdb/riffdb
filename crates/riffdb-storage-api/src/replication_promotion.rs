@@ -79,6 +79,16 @@ impl ReplicationPromotionRequestV1 {
         operation_id: ReplicationPromotionOperationId,
         evidence: &DesignationFenceEvidenceV1,
     ) -> Result<Self, StorageValueError> {
+        Self::for_designation_with_mode(operation_id, evidence, false)
+    }
+    /// [`Self::for_designation`] of a `Continue` designation a switchover
+    /// hands a follower when `lossless_switchover` (ADR-0387 Amendment 2
+    /// item 3): it publishes the source incarnation at exactly E.
+    pub fn for_designation_with_mode(
+        operation_id: ReplicationPromotionOperationId,
+        evidence: &DesignationFenceEvidenceV1,
+        lossless_switchover: bool,
+    ) -> Result<Self, StorageValueError> {
         let source = evidence.source_history().lineage();
         let target = ReplicationFollowerAuditTargetV1::new(
             source.database_id(),
@@ -89,11 +99,12 @@ impl ReplicationPromotionRequestV1 {
         .ok_or(StorageValueError::InvalidShape)?;
         let fence = ReplicationFenceOperationId::from_bytes(operation_id.into_bytes())
             .map_err(|_| StorageValueError::InvalidShape)?;
-        Ok(Self::new(
+        Ok(Self::new_with_mode(
             operation_id,
             fence,
             target,
             evidence.applied().sequence(),
+            lossless_switchover,
         ))
     }
     /// Whether this is a designation request: its fence operation id is its
@@ -195,7 +206,11 @@ impl ReplicationPromotionSelectionV1 {
         if lineage != evidence.source_history().lineage() || applied != evidence.applied() {
             return Err(StorageValueError::IdentityMismatch);
         }
-        let published = successor_lineage(lineage, evidence.epoch())?;
+        let published = if request.lossless_switchover {
+            switchover_lineage(lineage, evidence.epoch())?
+        } else {
+            successor_lineage(lineage, evidence.epoch())?
+        };
         Self::from_canonical_parts(
             request,
             ReplicationPromotionEvidenceV1::Designation(Box::new(evidence)),
@@ -325,11 +340,12 @@ fn check_fenced(
     Ok(())
 }
 
-/// `ADR-0405` decision 2: never a lossless switchover; the request names the
-/// source lineage with the designation's hold as target, the anchor's
-/// sequence as generation and its own operation id as fence operation id, so
-/// the attempt cannot pair with an operator fence; it publishes the source
-/// incarnation plus one at exactly E with RPO 0.
+/// `ADR-0405` decision 2: the request names the source lineage with the
+/// designation's hold as target, the anchor's sequence as generation and its
+/// own operation id as fence operation id, so the attempt cannot pair with an
+/// operator fence; it publishes the source incarnation plus one at exactly E
+/// with RPO 0, or, for the `Continue` a switchover hands a follower (ADR-0387
+/// Amendment 2 item 3), the source incarnation at exactly E.
 fn check_designated(
     request: ReplicationPromotionRequestV1,
     evidence: &DesignationFenceEvidenceV1,
@@ -344,13 +360,17 @@ fn check_designated(
         evidence.hold_id(),
     )
     .ok_or(StorageValueError::InvalidShape)?;
-    if request.lossless_switchover
-        || request.fence_operation_id.as_bytes() != request.operation_id.as_bytes()
+    let expected = if request.lossless_switchover {
+        switchover_lineage(source, evidence.epoch())?
+    } else {
+        successor_lineage(source, evidence.epoch())?
+    };
+    if request.fence_operation_id.as_bytes() != request.operation_id.as_bytes()
         || request.target != target
         || request.generation != evidence.applied().sequence()
         || application_rpo != 0
         || published_lineage.leadership_epoch() != evidence.epoch()
-        || published_lineage != successor_lineage(source, evidence.epoch())?
+        || published_lineage != expected
     {
         return Err(StorageValueError::IdentityMismatch);
     }

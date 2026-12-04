@@ -46,6 +46,7 @@ fn position(sequence: u64, rank: Option<u64>) -> ControlFrontierPosition {
             attempt,
             cutover_hash: [0xc0; 32],
         }),
+        handed_off: false,
     }
 }
 

@@ -4243,6 +4243,8 @@ pub mod stored_promotion_administration_v2 {
         pub history_hash: ::prost::alloc::vec::Vec<u8>,
         #[prost(message, optional, tag = "7")]
         pub prepared_cutover: ::core::option::Option<PreparedCutover>,
+        #[prost(bool, tag = "8")]
+        pub handed_off: bool,
     }
     #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
     pub struct PreparedCutover {

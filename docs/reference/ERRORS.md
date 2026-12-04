@@ -12,6 +12,12 @@ generated outcome variant; they do not parse an error string.
 The terminal outcome is persisted atomically with the command and returned on
 an exact idempotent replay.
 
+A cluster administration command (`riffdb cluster ...`) that changes nothing
+answers a typed refusal, such as `cluster_not_leader` or
+`cluster_target_behind`, rather than a public error. [Cluster
+administration](../operations/CLUSTER-ADMINISTRATION.md#refusals) lists
+every refusal.
+
 ## Public errors
 
 Public errors use a bounded typed taxonomy for conditions such as invalid

@@ -65,23 +65,46 @@ pub struct ControlRanking {
 }
 
 impl ControlRanking {
-    /// The node to designate: the `latest` designee when it is among the
-    /// top, so a tie continues its incarnation (ADR-0402 decision 1); else
-    /// `me` when it is among the top; else the lowest top node id, so every
-    /// leader of one report set chooses alike.
+    /// The node to designate: `me` when [`Self::takes_hand_off`]; else the
+    /// `latest` designee when it is among the top, so a tie continues its
+    /// incarnation (ADR-0402 decision 1); else `me` when it is among the top;
+    /// else the lowest top node id, so every leader of one report set
+    /// chooses alike.
     #[must_use]
     pub fn designee(
         &self,
         me: ControlNodeIdV1,
         latest: Option<ControlNodeIdV1>,
     ) -> Option<ControlNodeIdV1> {
-        if let Some(latest) = latest.filter(|latest| self.top.contains(latest)) {
+        if self.takes_hand_off(me, latest) {
+            Some(me)
+        } else if let Some(latest) = latest.filter(|latest| self.top.contains(latest)) {
             Some(latest)
         } else if self.top.contains(&me) {
             Some(me)
         } else {
             self.top.first().copied()
         }
+    }
+}
+
+impl ControlRanking {
+    /// ADR-0387 Amendment 2 item 3: whether `me`, the leader, ties the
+    /// `latest` designee, another node, whose report in this term states its
+    /// durable hand-off at that head. The leader then designates itself
+    /// `Continue` there, whichever voter it is. Every other tie, and every
+    /// case where one report is ahead, is unchanged.
+    #[must_use]
+    pub fn takes_hand_off(&self, me: ControlNodeIdV1, latest: Option<ControlNodeIdV1>) -> bool {
+        latest.is_some_and(|latest| {
+            latest != me
+                && self.top.contains(&latest)
+                && self.top.contains(&me)
+                && self
+                    .used
+                    .get(&latest)
+                    .is_some_and(|report| report.position.handed_off)
+        })
     }
 }
 

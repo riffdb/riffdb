@@ -64,7 +64,7 @@ pub(crate) struct Binding {
     transport: Arc<dyn ControlPeerTransport>,
     frontier: FrontierSlot,
     inbound: Arc<Semaphore>,
-    lease_duration: Duration,
+    pub(crate) lease_duration: Duration,
     election_timeout_min: Duration,
     /// Whether the store held any control state at start: a log entry or
     /// an applied membership. Only a store without either is empty.

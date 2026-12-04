@@ -14,7 +14,7 @@ use crate::promotion_admission::PromotionController;
 
 use riffdb_storage_api::ChangelogHistoryStateV3;
 
-use super::{EpochStepper, HistoryReader};
+use super::{EpochStepper, HandoffReader, HistoryReader};
 
 /// One graph's bindings: its history reader, a primary's stepper and a
 /// follower's promotion owner.
@@ -24,6 +24,8 @@ struct Bound {
     history: HistoryReader,
     stepper: Option<EpochStepper>,
     promoter: Option<Arc<PromotionController>>,
+    /// A primary's reader of its durable hand-off (ADR-0387 Amendment 2).
+    handoff: Option<HandoffReader>,
 }
 
 #[derive(Default)]
@@ -51,6 +53,7 @@ impl GraphCell {
         history: HistoryReader,
         stepper: Option<EpochStepper>,
         promoter: Option<Arc<PromotionController>>,
+        handoff: Option<HandoffReader>,
     ) -> u64 {
         let binding = self.bindings.fetch_add(1, Ordering::Relaxed);
         let mut bound = self.bound.lock().unwrap_or_else(PoisonError::into_inner);
@@ -59,6 +62,7 @@ impl GraphCell {
             history,
             stepper,
             promoter,
+            handoff,
         });
         self.tell_plane(true);
         drop(bound);
@@ -110,6 +114,25 @@ impl GraphCell {
             .as_ref()
             .map(|bound| bound.history.clone())?;
         reader()
+    }
+
+    /// The bound primary graph's durable hand-off point, read with its
+    /// history: `Some` only while its admission row is handed off (ADR-0387
+    /// Amendment 2 item 2). The reader runs outside the lock.
+    pub(crate) fn history_and_handoff(
+        &self,
+    ) -> Option<(
+        ChangelogHistoryStateV3,
+        Option<riffdb_storage_api::ChangelogHistoryPointV3>,
+    )> {
+        let (history, handoff) = self
+            .bound
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|bound| (bound.history.clone(), bound.handoff.clone()))?;
+        let read = history()?;
+        Some((read, handoff.and_then(|reader| reader())))
     }
 
     /// The bound graph's stepper; a follower graph has none.
@@ -186,7 +209,7 @@ mod tests {
     fn a_stopped_graphs_release_drops_its_handles_and_keeps_a_later_binding() {
         let graph = GraphCell::default();
         let held = reader(history(4, 3));
-        let first = graph.bind(Arc::clone(&held), None, None);
+        let first = graph.bind(Arc::clone(&held), None, None, None);
         assert_eq!(Arc::strong_count(&held), 2);
         graph.unbind(first);
         assert_eq!(
@@ -196,8 +219,8 @@ mod tests {
         );
         assert!(graph.history().is_none(), "an unbound cell reports nothing");
 
-        let earlier = graph.bind(reader(history(5, 3)), None, None);
-        let later = graph.bind(reader(history(6, 3)), None, None);
+        let earlier = graph.bind(reader(history(5, 3)), None, None, None);
+        let later = graph.bind(reader(history(6, 3)), None, None, None);
         graph.unbind(earlier);
         assert_eq!(graph.history().unwrap().tail().sequence().get(), 6);
         graph.unbind(later);
@@ -221,7 +244,7 @@ mod tests {
             graph: Arc::clone(&graph),
         };
         // The follower graph: no stepper.
-        graph.bind(reader(history(4, 3)), None, None);
+        graph.bind(reader(history(4, 3)), None, None, None);
         assert_eq!(frontier.frontier().unwrap().transaction_sequence, 4);
         let designation = ControlDesignatePrimaryV1 {
             node_id: ControlNodeIdV1::new(1).unwrap(),
@@ -247,7 +270,7 @@ mod tests {
         let stepper: EpochStepper = Arc::new(|request: riffdb_storage_api::EpochStepRequestV1| {
             Box::pin(async move { Some(request.to_epoch) })
         });
-        graph.bind(reader(history(9, 3)), Some(stepper), None);
+        graph.bind(reader(history(9, 3)), Some(stepper), None, None);
         assert_eq!(frontier.frontier().unwrap().transaction_sequence, 9);
         assert!(designee.step(cluster, designation).await);
     }
@@ -261,7 +284,7 @@ mod tests {
     fn a_designation_check_freezes_reports_only_at_its_epoch() {
         // req: CPC-028
         let graph = Arc::new(GraphCell::default());
-        graph.bind(reader(history(4, 3)), None, None);
+        graph.bind(reader(history(4, 3)), None, None, None);
         let vote = Arc::new(riffdb_commit::ControlVoteCell::new());
         let frontier = super::super::HistoryFrontier {
             graph: Arc::clone(&graph),
@@ -297,7 +320,7 @@ mod tests {
         assert!(frontier.frontier().is_some());
         // The freeze is this cell's alone: another plane's cell serves.
         let other = Arc::new(GraphCell::default());
-        other.bind(reader(history(4, 3)), None, None);
+        other.bind(reader(history(4, 3)), None, None, None);
         let _frozen =
             super::super::freeze_reports(&vote, &graph, LeadershipEpochV1::new(6).unwrap())
                 .unwrap();

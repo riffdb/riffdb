@@ -748,14 +748,13 @@ impl FollowerReceiver {
         refuse_reserved_catalog(&bytes).map_err(storage)?;
         // A control-plane designee in another incarnation answers this
         // follower's position with its `Fork` anchor alone (ADR-0410
-        // decision 2): nothing of it is applied here. The stream ends, with
-        // the store kept, and that frame alone starts a crossing: the
-        // generation restarts and crosses the anchor in place before it
-        // reopens (Amendment 5 decision 3).
-        if self.under_control_plane()
-            && ChangelogFrameV3::peek_history_incarnation(&bytes)
-                .is_some_and(|incarnation| incarnation != self.lineage.history_incarnation())
-        {
+        // decision 2), and a switchover target in this incarnation with its
+        // switchover anchor alone at `S_handoff` (ADR-0387 Amendment 2 item
+        // 6): nothing of it is applied here. The stream ends, with the store
+        // kept, and that frame alone starts a crossing: the generation
+        // restarts and crosses the anchor in place before it reopens
+        // (Amendment 5 decision 3).
+        if self.under_control_plane() && offers_anchor(&bytes, self.lineage) {
             self.fork_anchor_offered = true;
             self.owner = Some(owner);
             publication_attempt.complete();
@@ -1412,6 +1411,34 @@ fn transient(error: Failure) -> bool {
 fn busy() -> Failure {
     Failure::Unavailable
 }
+/// Whether `bytes` is a designee's anchor sent alone to a follower on
+/// `lineage`: a frame of another incarnation (a `Fork` anchor), or a frame
+/// above the follower's epoch in its incarnation that holds exactly one
+/// `Promotion` receipt directly after its predecessor (a lossless switchover
+/// anchor; ADR-0387 Amendment 2 item 6). A history continues past such an
+/// anchor only through epoch steps, so no other stream carries one.
+fn offers_anchor(bytes: &[u8], lineage: ChangelogLineageV3) -> bool {
+    if ChangelogFrameV3::peek_history_incarnation(bytes)
+        .is_some_and(|incarnation| incarnation != lineage.history_incarnation())
+    {
+        return true;
+    }
+    if !ChangelogFrameV3::peek_leadership_epoch(bytes)
+        .is_some_and(|epoch| epoch > lineage.leadership_epoch().get())
+    {
+        return false;
+    }
+    ChangelogFrameV3::decode(bytes).is_ok_and(|frame| {
+        matches!(frame.receipts(), [anchor]
+            if anchor.attribution() == riffdb_storage_api::ChangelogAttributionV3::Promotion
+                && anchor
+                    .binding()
+                    .predecessor
+                    .and_then(riffdb_storage_api::ChangelogTransactionSequence::checked_next)
+                    == Some(anchor.binding().sequence))
+    })
+}
+
 /// The receiver's persisted vote maps above its stream's epoch (ADR-0387
 /// decision 6a): nothing more of that epoch is applied or acknowledged.
 fn vote_fenced() -> Failure {

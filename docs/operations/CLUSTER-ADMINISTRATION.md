@@ -351,6 +351,51 @@ Once a primary is designated in the term, a repeat for the same target
 returns the status unchanged, and any other target is refused with
 `cluster_designated`. A refused promotion writes nothing.
 
+## Handing the primary role to another voter
+
+To move the primary role without losing a write, for example before
+maintenance on the primary's machine, run `cluster switchover` on the
+designated primary:
+
+```bash
+riffdb cluster switchover --target 2
+```
+
+The target must be another voter, and no membership change may be in
+progress. The primary then:
+
+1. closes writes and reads and drains its in-flight commits, so its
+   history ends at a hand-off position;
+2. waits at most the lease duration L until the target has acknowledged
+   that position;
+3. records the hand-off in its store, which writes no history;
+4. transfers control-plane leadership to the target, and answers the status
+   once the target's designation is applied, or after L as it stands.
+
+The target, leading with a frontier equal to the primary's recorded
+hand-off, designates itself and promotes in place: it continues the same
+history incarnation, so every write released before the switchover is on it,
+and no write is accepted as lost. The former primary admits no write from
+the moment it closes, applies the target's designation, and rejoins as a
+follower at the next position, converting its store in place with no
+rebuild.
+
+A target that has not acknowledged the hand-off position within L is refused
+with `cluster_target_behind`. Nothing is recorded, and the primary reopens
+writes and reads at once; check the target's replication and retry. Once
+the hand-off is recorded there is no way back to writing at the old
+designation: the primary returns to service only when a leader designates
+it again, as one does if the transfer fails or the target is lost, or when
+you retry the switchover. The command is replayable by its request id; a
+retry once the target is designated returns its status unchanged.
+
+Run it with the same administrative authority as every cluster change.
+Application roles are refused, and a member that is not the designated
+primary answers `cluster_not_leader`. If the primary stops during the
+command, the cluster recovers on its own: a primary that stopped before the
+record is designated again, and one that stopped after it either is
+designated again or rejoins the target as a follower.
+
 ## Changing the policy
 
 ```bash
@@ -384,6 +429,7 @@ The policy cannot change while a membership change is in progress.
 | `cluster_designated` | A primary is already designated in this term. |
 | `cluster_no_majority` | Frontier reports from a majority of every voter configuration could not be collected; nothing was written. |
 | `cluster_target_not_frontier` | Another voter's frontier ranks above the target's; nothing was written. |
+| `cluster_target_behind` | `cluster switchover`'s target did not acknowledge the primary's drained position within the lease duration; nothing was written and the primary serves again. |
 | `cluster_loss_not_accepted` | The promotion could lose writes acknowledged under local acknowledgement; repeat with `--accept-loss`. |
 
 A change that runs out of time or loses its connection has an unknown

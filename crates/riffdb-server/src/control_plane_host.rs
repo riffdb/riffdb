@@ -453,10 +453,45 @@ pub(crate) fn admission(
     let cells = plane_cells()?;
     // Nothing is admitted at an epoch until every member and learner is
     // registered at it (ADR-0410 decision 4, CPC-012).
-    Some(Arc::new(
+    let admission = Arc::new(
         riffdb_commit::ControlAdmission::new(cells.authority, cells.vote, cells.clock, data_epoch)
             .with_registration(Arc::new(registrations::PlaneRegistrations)),
-    ))
+    );
+    *ADMISSION.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(&admission));
+    Some(admission)
+}
+
+/// The latest graph's control admission, which `cluster switchover` closes
+/// for its hand-off (ADR-0387 Amendment 2 item 4).
+static ADMISSION: Mutex<Option<std::sync::Weak<riffdb_commit::ControlAdmission>>> =
+    Mutex::new(None);
+
+/// The latest graph's control admission, while that graph runs.
+pub(crate) fn current_admission() -> Option<Arc<riffdb_commit::ControlAdmission>> {
+    ADMISSION
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .and_then(std::sync::Weak::upgrade)
+}
+
+/// The database's cutover hold route, behind which `cluster switchover`
+/// drains in-flight commits (ADR-0387 Amendment 2 item 4.2, REP-011).
+static CUTOVER: Mutex<Option<std::sync::Weak<crate::cutover_hold_gate::CutoverHoldRoute>>> =
+    Mutex::new(None);
+
+/// Records the database's cutover hold route.
+pub(crate) fn hold_cutover_route(route: &Arc<crate::cutover_hold_gate::CutoverHoldRoute>) {
+    *CUTOVER.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(route));
+}
+
+/// The database's cutover hold route, while it exists.
+pub(crate) fn cutover_route() -> Option<Arc<crate::cutover_hold_gate::CutoverHoldRoute>> {
+    CUTOVER
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .and_then(std::sync::Weak::upgrade)
 }
 
 /// Most draws `sample_registration_hold` takes; an all-zero draw names no
@@ -780,7 +815,8 @@ pub(crate) enum DesignationRefusal {
 
 /// ADR-0405 decision 3: the evidence against this node's applied control
 /// state. The latest applied designation must name this node, be a `Fork`
-/// at the evidence's epoch, accepting no loss unless `cluster promote
+/// (or a switchover's `Continue`, ADR-0387 Amendment 2 item 3) at the
+/// evidence's epoch, accepting no loss unless `cluster promote
 /// --accept-loss` appended it (ADR-0387 Amendment 3 item 5: the entry records
 /// it), with the evidence's anchor and
 /// reports digest; `ClusterInit` must name `database_id` and the cluster id
@@ -801,7 +837,9 @@ pub(crate) fn verify_designation(
     let designated = applied.designation.is_some_and(|designation| {
         designation.node_id == plane.node_id()
             && designation.node_id == evidence.designee()
-            && designation.kind == riffdb_storage_api::control_store::ControlDesignationKindV1::Fork
+            // A `Fork`, or the `Continue` a switchover hands a follower
+            // (ADR-0387 Amendment 2 item 3), whose promotion keeps the
+            // incarnation.
             && designation.epoch == evidence.epoch()
             && designation.anchor == evidence.anchor()
             && designation.reports_digest == evidence.reports_digest()
@@ -1562,34 +1600,33 @@ pub(crate) fn take_deposed_restart() -> bool {
 }
 
 /// What deposed this node: the latest applied designation names another
-/// node, and that designee's own `Fork` precedes it in the chain with only
-/// its `Continue`s after. `epoch` is the latest designation's, `anchor` the
-/// `Fork`'s, the fork point T. A designee that restarts and continues
-/// keeps deposing this node at the same T. `None` when this node is
-/// designated, or no such `Fork` is in the bounded chain.
+/// node, whose current run of designations in the chain began at an anchor
+/// (`registrations::tenure_anchor`): its own `Fork`, or its switchover
+/// `Continue` after another node's designation (ADR-0387 Amendment 2 item
+/// 6, ADR-0410 Amendment 9 decision 1). `epoch` is the latest designation's;
+/// `anchor` is the first designation of that run: a `Fork`'s fork point T,
+/// or a switchover's `S_handoff`. A designee that restarts and continues
+/// keeps deposing this node at the same anchor. `None` when this node is
+/// designated, or no such run is in the bounded chain.
 #[derive(Clone, Copy)]
 struct Deposing {
     epoch: riffdb_types::LeadershipEpochV1,
     anchor: riffdb_storage_api::control_store::ControlDesignationAnchorV1,
+    kind: riffdb_storage_api::control_store::ControlDesignationKindV1,
 }
 
 fn deposing_designation(
     state: &riffdb_storage_api::control_store::ControlStateMachineV1,
     me: ControlNodeIdV1,
 ) -> Option<Deposing> {
-    use riffdb_storage_api::control_store::ControlDesignationKindV1::{Continue, Fork};
     let latest = state
         .designation
         .filter(|designation| designation.node_id != me)?;
-    let fork = state
-        .designation_chain
-        .iter()
-        .rev()
-        .find(|link| !(link.node_id == latest.node_id && link.kind == Continue))
-        .filter(|link| link.node_id == latest.node_id && link.kind == Fork)?;
+    let start = registrations::tenure_anchor(&state.designation_chain, latest.node_id)?;
     Some(Deposing {
         epoch: latest.epoch,
-        anchor: fork.anchor,
+        anchor: start.anchor,
+        kind: start.kind,
     })
 }
 
@@ -1652,7 +1689,10 @@ pub(crate) fn deposed_fork_point() -> Option<(
                 .collect::<Vec<_>>()
         ));
     }
-    let designation = designation?;
+    // A switchover discards nothing: only a `Fork` has a fork point.
+    let designation = designation.filter(|designation| {
+        designation.kind == riffdb_storage_api::control_store::ControlDesignationKindV1::Fork
+    })?;
     Some((
         std::num::NonZeroU64::new(me.get())?,
         riffdb_storage_api::ChangelogTransactionSequence::new(
@@ -1795,7 +1835,7 @@ pub(crate) fn fork_designee_readiness() -> Result<Option<riffdb_types::Leadershi
     if !plane.designation_view_current() {
         return Err(());
     }
-    if !registrations::tenure_started_by_fork(&applied.designation_chain, me) {
+    if registrations::tenure_anchor(&applied.designation_chain, me).is_none() {
         return Ok(None);
     }
     if registrations::registered_at(designation.epoch) {
@@ -2087,6 +2127,11 @@ pub(crate) fn open_store(
 /// Reads the durable history a frontier report describes.
 pub(crate) type HistoryReader = Arc<dyn Fn() -> Option<ChangelogHistoryStateV3> + Send + Sync>;
 
+/// Reads a primary store's durable switchover hand-off point: `Some` only
+/// while its admission row is handed off (ADR-0387 Amendment 2 item 1).
+pub(crate) type HandoffReader =
+    Arc<dyn Fn() -> Option<riffdb_storage_api::ChangelogHistoryPointV3> + Send + Sync>;
+
 /// Writes one epoch step through the coordinator, with admission closed, and
 /// returns the store's lineage epoch when it reached the requested one
 /// (ADR-0403 decision 3). A primary's only; a follower has none.
@@ -2190,6 +2235,7 @@ pub(crate) fn attach(
     stepper: Option<EpochStepper>,
     promoter: Option<Arc<crate::promotion_admission::PromotionController>>,
     registrar: Option<Registrar>,
+    handoff: Option<HandoffReader>,
 ) -> Option<ControlGraphBinding> {
     active()?;
     // A primary graph registers every member and learner before it admits
@@ -2199,7 +2245,7 @@ pub(crate) fn attach(
         Some(runtime.spawn(registrations::run(registrar)).abort_handle())
     });
     let binding = ControlGraphBinding {
-        binding: GRAPH.bind(history, stepper, promoter),
+        binding: GRAPH.bind(history, stepper, promoter, handoff),
         lifecycle: Arc::downgrade(lifecycle),
         registrations,
     };
@@ -2370,11 +2416,11 @@ struct HistoryFrontier {
 
 impl ControlFrontierSource for HistoryFrontier {
     fn frontier(&self) -> Option<ControlFrontierPosition> {
-        let history = self.vote.under_report_lock(|_| {
+        let (history, handoff) = self.vote.under_report_lock(|_| {
             if self.graph.reports_frozen() {
                 return None;
             }
-            self.graph.history()
+            self.graph.history_and_handoff()
         })?;
         let lineage = history.lineage();
         let tail = history.tail();
@@ -2384,6 +2430,9 @@ impl ControlFrontierSource for HistoryFrontier {
             history_incarnation: lineage.history_incarnation(),
             history_hash: tail.history_hash(),
             prepared_cutover: None,
+            // ADR-0387 Amendment 2 item 2: exactly when the store holds its
+            // hand-off at its own epoch whose point is the reported head.
+            handed_off: handoff == Some(tail),
         })
     }
 }
@@ -2435,6 +2484,11 @@ impl riffdb_replication::ControlDesignee for StoreDesignee {
             crate::daemon::promotion_retry::edge("epoch-step-before");
             stepper(request).await == Some(designation.epoch)
         })
+    }
+
+    /// A follower graph is bound: its own `Continue` promotes losslessly.
+    fn hosts_follower(&self) -> bool {
+        self.graph.promoter().is_some()
     }
 
     /// Submits the designation to the bound follower graph's exclusive
@@ -3293,6 +3347,20 @@ pub(crate) mod fixture {
     /// designated primary when a test asks for it
     /// (`RIFFDB_REBOOTSTRAP_CRASH_EDGE`): after the permission commits, or
     /// after the accepted-loss receipt commits and before its answer.
+    /// A crash edge of `cluster switchover` (ADR-0387 Amendment 2 item 7):
+    /// when `RIFFDB_SWITCHOVER_CRASH_EDGE` names `name`, reports
+    /// `switchover-edge` and exits.
+    pub(crate) fn switchover_edge(name: &str) {
+        if std::env::var("RIFFDB_SWITCHOVER_CRASH_EDGE")
+            .ok()
+            .as_deref()
+            == Some(name)
+        {
+            observe(&format!("switchover-edge\t{name}"));
+            std::process::exit(91);
+        }
+    }
+
     pub(crate) fn rebootstrap_edge(name: &str) {
         if std::env::var("RIFFDB_REBOOTSTRAP_CRASH_EDGE")
             .ok()

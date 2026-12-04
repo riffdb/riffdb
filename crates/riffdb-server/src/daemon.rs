@@ -886,6 +886,7 @@ async fn run_server(
     ));
     let cutover_route =
         crate::cutover_hold_gate::CutoverHoldRoute::new_initializing(lifecycle.clone());
+    crate::control_plane_host::hold_cutover_route(&cutover_route);
     let lifecycle_for_grpc: Arc<dyn GrpcLifecycleRoute> = cutover_route.clone();
     let limits = GrpcRequestLimits::new(REQUEST_DURATION_LIMIT)
         .map_err(|_| DaemonError::GrpcConfiguration)?;
@@ -5050,6 +5051,7 @@ async fn start_generation_with_hosted_mcp(
     ));
     let cutover_route =
         crate::cutover_hold_gate::CutoverHoldRoute::new_initializing(lifecycle.clone());
+    crate::control_plane_host::hold_cutover_route(&cutover_route);
     let lifecycle_for_grpc: Arc<dyn GrpcLifecycleRoute> = cutover_route.clone();
     let limits = match GrpcRequestLimits::new(REQUEST_DURATION_LIMIT) {
         Ok(limits) => limits,

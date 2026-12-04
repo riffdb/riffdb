@@ -256,3 +256,56 @@ fn a_designation_record_refuses_both_neither_field_17_and_a_wrong_ingress() {
     // Revision 1 has no designation variant.
     assert!(crate::proto_codec::encode_promotion_administration_v1(&designated(false)).is_err());
 }
+
+/// ADR-0387 Amendment 2 item 3: the `Continue` a switchover hands a follower
+/// is a lossless designation selection, publishing the source incarnation at
+/// exactly E with RPO 0; it refuses the successor incarnation, and a minting
+/// designation refuses the source incarnation.
+// req: CPC-013, REP-011
+#[test]
+fn a_switchover_designation_selection_keeps_the_incarnation() {
+    let (follower, evidence) = designation_evidence(false, 9);
+    let operation =
+        ReplicationPromotionOperationId::from_unix_milliseconds_and_random(1234, [7; 10]).unwrap();
+    let request = Request::for_designation_with_mode(operation, &evidence, true).unwrap();
+    assert!(request.lossless_switchover() && request.is_designation());
+    let selection = Selection::new_designated(request, follower, evidence.clone()).unwrap();
+    let published = selection.published_lineage();
+    let source = evidence.source_history().lineage();
+    assert_eq!(published.leadership_epoch().get(), 9);
+    assert_eq!(
+        published.history_incarnation(),
+        source.history_incarnation()
+    );
+    assert!(selection.is_lossless_switchover() && selection.is_designated());
+    let designated = Evidence::Designation(Box::new(evidence.clone()));
+    assert!(Selection::from_canonical_parts(request, designated.clone(), published, 0).is_ok());
+    let minted = Request::for_designation(operation, &evidence).unwrap();
+    assert!(Selection::from_canonical_parts(minted, designated, published, 0).is_err());
+}
+
+/// ADR-0405 Amendment 1 item 4: a switchover's `Continue` record carries
+/// field 17 beside field 18 and round trips; without field 17 it is refused,
+/// as a minting designation record with it is.
+// req: CPC-013, REP-011
+#[test]
+fn a_switchover_designation_record_carries_field_17_beside_18() {
+    for wide in [false, true] {
+        let value = designated_switchover(wide);
+        assert!(value.inheritance_sequence().is_none());
+        assert!(value.incarnation_fact().is_some());
+        let encoded = encode_promotion_administration_v2(&value).unwrap();
+        let decoded = decode_promotion_administration_v2(encoded.as_bytes()).unwrap();
+        assert_eq!(decoded.value(), &value);
+    }
+    let encoded = encode_promotion_administration_v2(&designated_switchover(false)).unwrap();
+    let outer = readable_record_registry()
+        .decode(encoded.as_bytes())
+        .unwrap();
+    let mut value = wire::StoredPromotionAdministrationV2::decode(outer.payload()).unwrap();
+    value.incarnation_fact = None;
+    assert!(
+        decode_promotion_administration_v2(&raw(PROMOTION_V2, value.encode_to_vec())).is_err(),
+        "a kept incarnation needs field 17"
+    );
+}

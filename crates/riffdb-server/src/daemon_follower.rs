@@ -955,18 +955,22 @@ async fn convert_deposed_primary(
     maintenance_storage: &crate::maintenance_adapter::SharedMaintenanceStorage,
     anchor: Vec<u8>,
     range_end: Option<riffdb_storage_api::ChangelogHistoryPointV3>,
-) -> Option<riffdb_storage_api::ChangelogLineageV3> {
+) -> Result<riffdb_storage_api::ChangelogLineageV3, riffdb_storage_api::StorageErrorKind> {
+    use riffdb_storage_api::StorageErrorKind;
     let maint_write = maintenance_storage.clone();
     tokio::task::spawn_blocking(move || {
-        let mut slot = maint_write.write().ok()?;
-        let mut owner = slot.ordinary_mut().ok()?;
+        let mut slot = maint_write
+            .write()
+            .map_err(|_| StorageErrorKind::Unavailable)?;
+        let mut owner = slot
+            .ordinary_mut()
+            .map_err(|_| StorageErrorKind::Unavailable)?;
         owner
             .demote_primary_across_fork_anchor(&anchor, range_end)
-            .ok()
+            .map_err(|error| error.kind())
     })
     .await
-    .ok()
-    .flatten()
+    .map_err(|_| StorageErrorKind::Unavailable)?
 }
 
 /// A deposed primary's closed store, and what its designee decided for it.
@@ -1368,7 +1372,21 @@ async fn convert(
     .await
     .map_err(|_| ReplicationFailure::Unavailable)?
     .map_err(|_| ReplicationFailure::Unavailable)?;
+    // A switchover anchor's predecessor is `S_handoff`, past which the
+    // former primary admitted nothing (ADR-0387 Amendment 2 item 1): a store
+    // the conversion refuses as corrupt against it holds a write past the
+    // hand-off, which fails closed as corrupt history with the store kept.
+    let switchover = riffdb_storage_api::AuthoritativeTransactionV3::decode(&anchor)
+        .is_ok_and(|receipt| receipt.binding().predecessor.is_some());
     let converted = convert_deposed_primary(maintenance_storage, anchor, range_end).await;
+    if switchover && converted == Err(riffdb_storage_api::StorageErrorKind::CorruptData) {
+        #[cfg(feature = "test-fixtures")]
+        crate::control_plane_host::fixture::observe("deposed-crossing-corrupt");
+        return Err(ReplicationFailure::Source(
+            riffdb_service::ReplicationStreamErrorV3::CorruptHistory,
+        ));
+    }
+    let converted = converted.ok();
     if converted.is_some() {
         let marked = (path.to_path_buf(), alias.clone());
         tokio::task::spawn_blocking(move || {
@@ -1505,27 +1523,67 @@ pub(super) async fn probe_designee(
         Ok(Ok(first)) => first,
     };
     drop(stream);
-    // Anything but one frame of another incarnation decides nothing.
+    match offered_anchor(first, lineage) {
+        AnchorOffer::Anchor(encoded) => DeposedProbe::Cross(encoded),
+        AnchorOffer::Refused => DeposedProbe::Foreign,
+        AnchorOffer::Undecided => DeposedProbe::Retry,
+    }
+}
+
+/// What a designee's first item to a tail or follower open on `lineage`
+/// offers to cross in place.
+pub(super) enum AnchorOffer {
+    /// One anchor receipt, encoded, for the store to check again and cross:
+    /// a `Fork` anchor of another incarnation (ADR-0410 decision 2), or a
+    /// lossless switchover anchor of this incarnation at a higher epoch
+    /// directly after the former primary's `S_handoff` (ADR-0387 Amendment 2
+    /// item 6).
+    Anchor(Vec<u8>),
+    /// One receipt that is neither: an anchor this store cannot cross, which
+    /// fails closed with the store kept.
+    Refused,
+    /// Anything else decides nothing.
+    Undecided,
+}
+
+/// Classifies a designee's first item to a tail or follower open on
+/// `lineage` (ADR-0410 decision 2, ADR-0387 Amendment 2 item 6). The store
+/// checks the anchor itself again before it crosses.
+pub(super) fn offered_anchor(
+    first: Option<riffdb_service::ReplicationItem>,
+    lineage: riffdb_storage_api::ChangelogLineageV3,
+) -> AnchorOffer {
     let Some(riffdb_service::ReplicationItem::Frame(frame_bytes)) = first else {
-        return DeposedProbe::Retry;
+        return AnchorOffer::Undecided;
     };
     let Ok(frame) = ChangelogFrameV3::decode(&frame_bytes) else {
-        return DeposedProbe::Retry;
+        return AnchorOffer::Undecided;
     };
     let [anchor] = frame.receipts() else {
-        return DeposedProbe::Retry;
+        return AnchorOffer::Undecided;
     };
-    if anchor.binding().history_incarnation == lineage.history_incarnation() {
-        return DeposedProbe::Retry;
-    }
-    if anchor.attribution() != riffdb_storage_api::ChangelogAttributionV3::Promotion
-        || anchor.binding().predecessor.is_some()
-    {
-        return DeposedProbe::Foreign;
+    let promotion = anchor.attribution() == riffdb_storage_api::ChangelogAttributionV3::Promotion;
+    let crossable = if anchor.binding().history_incarnation == lineage.history_incarnation() {
+        // Of this incarnation, only a switchover anchor sent above this
+        // store's epoch is an offer; any other frame is the stream's own.
+        if frame.binding().leadership_epoch() <= lineage.leadership_epoch().get() {
+            return AnchorOffer::Undecided;
+        }
+        promotion
+            && anchor
+                .binding()
+                .predecessor
+                .and_then(riffdb_storage_api::ChangelogTransactionSequence::checked_next)
+                == Some(anchor.binding().sequence)
+    } else {
+        promotion && anchor.binding().predecessor.is_none()
+    };
+    if !crossable {
+        return AnchorOffer::Refused;
     }
     match anchor.encode() {
-        Ok(encoded) => DeposedProbe::Cross(encoded),
-        Err(_) => DeposedProbe::Foreign,
+        Ok(encoded) => AnchorOffer::Anchor(encoded),
+        Err(_) => AnchorOffer::Refused,
     }
 }
 
@@ -1582,27 +1640,12 @@ async fn try_cross_fork_anchor(
         Ok(Ok(first)) => first,
     };
     drop(stream);
-    // Anything but one frame of another incarnation decides nothing.
-    let Some(riffdb_service::ReplicationItem::Frame(frame_bytes)) = first else {
-        return CrossingOutcome::Unavailable;
-    };
-    let Ok(frame) = ChangelogFrameV3::decode(&frame_bytes) else {
-        return CrossingOutcome::Unavailable;
-    };
-    let [anchor] = frame.receipts() else {
-        return CrossingOutcome::Unavailable;
-    };
-    if anchor.binding().history_incarnation == lineage.history_incarnation() {
-        return CrossingOutcome::Unavailable;
-    }
-    // An anchor this store cannot cross fails closed, with the store kept.
-    if anchor.attribution() != riffdb_storage_api::ChangelogAttributionV3::Promotion
-        || anchor.binding().predecessor.is_some()
-    {
-        return CrossingOutcome::Foreign;
-    }
-    let Ok(encoded) = anchor.encode() else {
-        return CrossingOutcome::Foreign;
+    // An anchor this store cannot cross fails closed, with the store kept;
+    // anything but one anchor decides nothing.
+    let encoded = match offered_anchor(first, lineage) {
+        AnchorOffer::Anchor(encoded) => encoded,
+        AnchorOffer::Refused => return CrossingOutcome::Foreign,
+        AnchorOffer::Undecided => return CrossingOutcome::Unavailable,
     };
     // A bootstrap attachment still pending names the predecessor lineage,
     // which the crossed store never continues: it is settled here, at the

@@ -116,6 +116,8 @@ fn frontier(rank: bool) -> ControlFrontierReport {
                 attempt: 4,
                 cutover_hash: [0xc4; 32],
             }),
+            // ADR-0387 Amendment 2 item 2: the hand-off travels too.
+            handed_off: rank,
         },
     }
 }

@@ -329,6 +329,12 @@ fn promotion_receipt_v1_exact_compatibility_fixtures() {
 /// A designation attempt (ADR-0405): designee node 2 at its anchor, every
 /// other node behind it, published at exactly epoch 9; `reports` in all.
 fn designated_receipt(reports: usize) -> Receipt {
+    designated_receipt_with(reports, false)
+}
+
+/// As [`designated_receipt`]; when `lossless`, the `Continue` a switchover
+/// hands a follower (ADR-0405 Amendment 1).
+fn designated_receipt_with(reports: usize, lossless: bool) -> Receipt {
     use riffdb_storage_api::control_store::{
         ControlClusterIdV1, ControlNodeIdV1, ControlReportDigestInputV1,
     };
@@ -352,6 +358,7 @@ fn designated_receipt(reports: usize) -> Receipt {
             tail.history_hash()
         },
         prepared_cutover: behind.then_some((1, [0xc0; 32])),
+        handed_off: false,
     };
     let reports = (1..=reports as u64)
         .map(|node| (ControlNodeIdV1::new(node).unwrap(), report(node != 2)))
@@ -365,9 +372,10 @@ fn designated_receipt(reports: usize) -> Receipt {
         History::new_unstepped_for_test(lineage, anchor, tail, anchor).unwrap(),
     )
     .unwrap();
-    let request = Request::for_designation(
+    let request = Request::for_designation_with_mode(
         ReplicationPromotionOperationId::from_unix_milliseconds_and_random(1234, [6; 10]).unwrap(),
         &evidence,
+        lossless,
     )
     .unwrap();
     let follower = Follower::attached(
@@ -448,6 +456,44 @@ fn promotion_receipt_v3_frames_a_designation_selection() {
     assert!(decode_promotion_receipt(&checksum(relabelled)).is_err());
     let mut relabelled = encode_promotion_receipt(&receipt).unwrap();
     relabelled[version].copy_from_slice(&1u32.to_be_bytes());
+    assert!(decode_promotion_receipt(&checksum(relabelled)).is_err());
+}
+
+/// ADR-0405 Amendment 1 item 4: the `Continue` a switchover hands a follower
+/// is framed as version 4, keeps the source incarnation at exactly E and
+/// round trips; relabelled as version 3 it is refused, as a minting
+/// designation relabelled as version 4 is.
+// req: CPC-013, REP-011
+#[test]
+fn promotion_receipt_v4_frames_a_switchover_designation() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/replication");
+    let receipt = designated_receipt_with(2, true);
+    let encoded = encode_promotion_receipt(&receipt).unwrap();
+    let version = MAGIC_LEN..MAGIC_LEN + 4;
+    assert_eq!(&encoded[version.clone()], &4u32.to_be_bytes(), "version 4");
+    let decoded = decode_promotion_receipt(&encoded).unwrap();
+    assert_eq!(decoded, receipt);
+    let selection = decoded.selection().unwrap();
+    assert!(selection.is_designated() && selection.is_lossless_switchover());
+    assert_eq!(
+        selection.published_lineage().history_incarnation(),
+        selection.source_history().lineage().history_incarnation()
+    );
+    let hex = encoded
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>()
+        + "\n";
+    let path = root.join("promotion-receipt-v4-designation-switchover-succeeded.hex");
+    if std::env::var_os("RIFFDB_UPDATE_PROMOTION_RECEIPT_FIXTURES").is_some() {
+        fs::write(&path, &hex).unwrap();
+    }
+    assert_eq!(hex, fs::read_to_string(&path).unwrap());
+    let mut relabelled = encoded.clone();
+    relabelled[version.clone()].copy_from_slice(&3u32.to_be_bytes());
+    assert!(decode_promotion_receipt(&checksum(relabelled)).is_err());
+    let mut relabelled = encode_promotion_receipt(&designated_receipt(2)).unwrap();
+    relabelled[version].copy_from_slice(&4u32.to_be_bytes());
     assert!(decode_promotion_receipt(&checksum(relabelled)).is_err());
 }
 

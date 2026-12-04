@@ -54,6 +54,9 @@ message StoredPromotionAdministrationV2 {
     uint64 history_incarnation = 5;
     bytes history_hash = 6;
     optional PreparedCutover prepared_cutover = 7;
+    // ADR-0387 Amendment 2 item 2: the reporter's durable hand-off at the
+    // reported head. Absent (false) encodes no bytes.
+    bool handed_off = 8;
   }
   message PreparedCutover {
     uint64 attempt = 1;

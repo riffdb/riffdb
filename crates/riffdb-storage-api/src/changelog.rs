@@ -901,6 +901,13 @@ pub trait PublishedDurableSnapshot: Send + Sync {
     /// foreign. A snapshot that cannot read its anchor or minting fact
     /// answers that it cannot answer yet. The receiver checks the anchor's
     /// fact again against its own applied point before it installs it.
+    ///
+    /// An open of this snapshot's own incarnation at an epoch below its own
+    /// is answered the same way when this history starts at a lossless
+    /// switchover anchor, whose predecessor is the former primary's
+    /// `S_handoff` (ADR-0387 Amendment 2 item 6, ADR-0410 decision 2): the
+    /// anchor alone exactly at `S_handoff`, behind it below that sequence,
+    /// diverged at it with another hash, and not anchored otherwise.
     /// Writes nothing. Legacy backends refuse.
     fn fork_answer_v3(
         &self,
@@ -1243,6 +1250,9 @@ pub enum ForkOpenAnswerV3 {
     /// This snapshot cannot read its anchor or minting fact, so it cannot
     /// answer yet; the open is retried.
     Unreadable,
+    /// The open is of this snapshot's own incarnation, and no switchover
+    /// anchor of this history answers it: the open's own refusal stands.
+    NotAnchored,
 }
 
 #[cfg(test)]

@@ -299,6 +299,7 @@ impl RunningFollowerService {
                 None,
                 promotion.clone(),
                 None,
+                None,
             )
         };
         if let Some(controller) = promotion {

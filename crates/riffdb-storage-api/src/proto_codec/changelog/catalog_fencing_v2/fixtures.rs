@@ -182,6 +182,7 @@ pub(super) fn report_at(
         history_incarnation: source.history_incarnation(),
         history_hash: tail.history_hash(),
         prepared_cutover: None,
+        handed_off: false,
     }
 }
 
@@ -245,10 +246,17 @@ pub(super) fn control_plane_principal() -> AuditPrincipalV1 {
 
 /// A designation attempt at `CutoverPending`, publishing epoch 9.
 pub(super) fn designated_pending(wide: bool) -> Receipt {
+    designated_pending_with_mode(wide, false)
+}
+
+/// As [`designated_pending`], for the `Continue` a switchover hands a
+/// follower when `lossless` (ADR-0405 Amendment 1).
+pub(super) fn designated_pending_with_mode(wide: bool, lossless: bool) -> Receipt {
     let (follower, evidence) = designation_evidence(wide, 9);
-    let request = Request::for_designation(
+    let request = Request::for_designation_with_mode(
         ReplicationPromotionOperationId::from_unix_milliseconds_and_random(1234, [6; 10]).unwrap(),
         &evidence,
+        lossless,
     )
     .unwrap();
     let mut receipt = Receipt::attempted(
@@ -274,6 +282,19 @@ pub(super) fn designated(wide: bool) -> Promotion {
         Timestamp::new(1235, 0).unwrap(),
         ServiceIngressKindV1::ControlPlane,
         None,
+    )
+    .unwrap()
+}
+
+/// The revision-2 designation record of a switchover's `Continue`, which
+/// keeps the incarnation and carries field 17 beside field 18 (ADR-0405
+/// Amendment 1 item 4).
+pub(super) fn designated_switchover(wide: bool) -> Promotion {
+    Promotion::new_catalog_bound(
+        designated_pending_with_mode(wide, true),
+        Timestamp::new(1235, 0).unwrap(),
+        ServiceIngressKindV1::ControlPlane,
+        Some(incarnation_fact(wide)),
     )
     .unwrap()
 }

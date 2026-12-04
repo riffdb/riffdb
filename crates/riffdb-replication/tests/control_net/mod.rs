@@ -647,6 +647,7 @@ impl riffdb_replication::rpc::ControlFrontierSource for ServingFrontier {
             history_incarnation: 1,
             history_hash: [1; 32],
             prepared_cutover: None,
+            handed_off: false,
         })
     }
 }

@@ -34,6 +34,14 @@ pub trait ControlRegistrationAuthority: Send + Sync {
     /// Whether the applied membership records `hold` for a current member or
     /// learner, whose registration is never retired (CPC-012).
     fn is_member_hold(&self, hold: ReplicationSourceHoldIdV1) -> bool;
+
+    /// Under the report lock: whether this node's latest applied designation
+    /// names it at `epoch` and its persisted vote maps to `epoch`, so it may
+    /// record its switchover hand-off there (ADR-0387 Amendment 2 item 1).
+    fn authorizes_handoff(&self, epoch: LeadershipEpochV1) -> bool {
+        let _ = epoch;
+        false
+    }
 }
 
 /// One control-plane registration for the coordinator to commit. It carries
@@ -148,6 +156,34 @@ impl ControlAcceptedLossPermissionIntent {
     }
 }
 
+/// A designated primary's switchover hand-off for the coordinator to commit
+/// (ADR-0387 Amendment 2 item 1, Amendment 4 item 1). It carries only the
+/// check of the target's acknowledgement, which the writer asks at the
+/// store's tail inside the write transaction; the coordinator asks its bound
+/// control plane, under the report lock, whether its latest applied
+/// designation names this node at the store's epoch and the vote maps to it.
+pub struct ControlHandoffIntent {
+    acknowledged: Box<dyn FnMut(riffdb_storage_api::ChangelogHistoryPointV3) -> bool + Send>,
+}
+
+impl std::fmt::Debug for ControlHandoffIntent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ControlHandoffIntent")
+            .finish_non_exhaustive()
+    }
+}
+
+impl ControlHandoffIntent {
+    /// Records the hand-off once `acknowledged` finds that the target holds
+    /// the store's tail.
+    #[must_use]
+    pub fn new(
+        acknowledged: Box<dyn FnMut(riffdb_storage_api::ChangelogHistoryPointV3) -> bool + Send>,
+    ) -> Self {
+        Self { acknowledged }
+    }
+}
+
 /// A control-plane intent the coordinator commits under its bound authority.
 #[derive(Debug)]
 pub(crate) enum ControlPlaneIntent {
@@ -157,6 +193,8 @@ pub(crate) enum ControlPlaneIntent {
     SuffixDiscard(ControlSuffixDiscardIntent),
     /// A member's accepted-loss permission (Amendment 8 decision 10.1).
     AcceptedLossPermission(ControlAcceptedLossPermissionIntent),
+    /// The primary's switchover hand-off (ADR-0387 Amendment 2 item 1).
+    Handoff(ControlHandoffIntent),
 }
 
 /// The outcome of a [`ControlPlaneIntent`].
@@ -165,6 +203,25 @@ pub(crate) enum ControlPlaneOutcome {
     Registration(ControlRegistrationOutcomeV1),
     SuffixDiscard(riffdb_storage_api::SuffixDiscardOutcomeV1),
     AcceptedLossPermission(riffdb_storage_api::AcceptedLossPermissionOutcomeV1),
+    Handoff(riffdb_storage_api::ControlHandoffOutcomeV1),
+}
+
+/// Commits `intent` through `repository` under the authority bound to the
+/// coordinator's admission; without one, refuses with nothing written.
+pub(crate) fn drive_handoff<R: riffdb_storage_api::ControlRegistrationPort + ?Sized>(
+    repository: &R,
+    authority: Option<Arc<dyn ControlRegistrationAuthority>>,
+    intent: &mut ControlHandoffIntent,
+) -> Result<riffdb_storage_api::ControlHandoffOutcomeV1, riffdb_storage_api::StorageError> {
+    let Some(authority) = authority else {
+        return Ok(riffdb_storage_api::ControlHandoffOutcomeV1::Refused(
+            ControlRegistrationRefusalV1::NotAuthorized,
+        ));
+    };
+    repository.record_handoff(
+        &mut |epoch| authority.authorizes_handoff(epoch),
+        &mut *intent.acknowledged,
+    )
 }
 
 /// Commits `intent` through `repository` under the authority bound to the
@@ -275,6 +332,37 @@ mod tests {
                 ControlRegistrationOutcomeV1::Refused(ControlRegistrationRefusalV1::NotAuthorized)
             })
         }
+
+        fn discard_member_suffix(
+            &self,
+            _: riffdb_storage_api::SuffixDiscardRequestV1,
+            _: Timestamp,
+            _: &mut dyn FnMut(LeadershipEpochV1) -> bool,
+        ) -> Result<riffdb_storage_api::SuffixDiscardOutcomeV1, StorageError> {
+            Err(unmodelled())
+        }
+
+        fn permit_accepted_loss(
+            &self,
+            _: riffdb_storage_api::AcceptedLossPermissionRequestV1,
+            _: Timestamp,
+            _: &mut dyn FnMut(LeadershipEpochV1) -> bool,
+        ) -> Result<riffdb_storage_api::AcceptedLossPermissionOutcomeV1, StorageError> {
+            Err(unmodelled())
+        }
+
+        fn record_handoff(
+            &self,
+            _: &mut dyn FnMut(LeadershipEpochV1) -> bool,
+            _: &mut dyn FnMut(riffdb_storage_api::ChangelogHistoryPointV3) -> bool,
+        ) -> Result<riffdb_storage_api::ControlHandoffOutcomeV1, StorageError> {
+            Err(unmodelled())
+        }
+    }
+
+    /// The refusal of a write this double does not model.
+    fn unmodelled() -> StorageError {
+        StorageError::new(riffdb_storage_api::StorageErrorKind::Unavailable, None)
     }
 
     struct Only(LeadershipEpochV1, ReplicationSourceHoldIdV1);

@@ -1326,6 +1326,46 @@ fn concurrent_duplicate_idempotent_commands_across_deferred_pipeline_replay_with
             Err(ControlPlaneExecutionError::coordinator_stopped())
         }
 
+        fn register_control_member(
+            &mut self,
+            _: &crate::ControlRegistrationIntent,
+            _: Option<Arc<dyn crate::ControlRegistrationAuthority>>,
+        ) -> Result<
+            riffdb_storage_api::ControlRegistrationOutcomeV1,
+            riffdb_storage_api::StorageError,
+        > {
+            Err(control_unavailable())
+        }
+
+        fn discard_member_suffix(
+            &mut self,
+            _: &crate::ControlSuffixDiscardIntent,
+            _: Option<Arc<dyn crate::ControlRegistrationAuthority>>,
+        ) -> Result<riffdb_storage_api::SuffixDiscardOutcomeV1, riffdb_storage_api::StorageError>
+        {
+            Err(control_unavailable())
+        }
+
+        fn permit_accepted_loss(
+            &mut self,
+            _: &crate::ControlAcceptedLossPermissionIntent,
+            _: Option<Arc<dyn crate::ControlRegistrationAuthority>>,
+        ) -> Result<
+            riffdb_storage_api::AcceptedLossPermissionOutcomeV1,
+            riffdb_storage_api::StorageError,
+        > {
+            Err(control_unavailable())
+        }
+
+        fn record_handoff(
+            &mut self,
+            _: &mut crate::ControlHandoffIntent,
+            _: Option<Arc<dyn crate::ControlRegistrationAuthority>>,
+        ) -> Result<riffdb_storage_api::ControlHandoffOutcomeV1, riffdb_storage_api::StorageError>
+        {
+            Err(control_unavailable())
+        }
+
         fn maintain_replication(
             &mut self,
         ) -> Result<ReplicationRegistrationMaintenanceResultV1, ControlPlaneExecutionError>
