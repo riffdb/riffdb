@@ -45026,9 +45026,21 @@ work_packages:
       restore_from_backup_keeps_exact_locator_and_pending_rows and
       archive_replay_derives_exact_locator_and_pending_rows each RED with its derivation removed
       (CorruptData, MissingCrossLink x3, MissingCrossLink and CrossLinkMismatch). Follower fail-closed
-      ruling - a_received_status_put_without_its_prior_pending_row_is_refused. The riffdb-storage-redb
-      lib ran three consecutive times at --test-threads 4 (see the PR note for counts); clippy -D
-      warnings and fmt clean. The C3D performance gate and the 2,000,000-command run are pending and
+      ruling - a_received_status_put_without_its_prior_pending_row_is_refused.
+      restore_from_online_backup_keeps_exact_locator_and_pending_rows and
+      promotion_cutover_keeps_exact_locator_and_pending_rows are RED by mutation (an online backup
+      skipping the checkpointed locator table, MissingCrossLink x3 and CrossLinkMismatch; a cutover
+      dropping one OUTBOX_PENDING row, refused CorruptData). Consumer acknowledgement - RED on the
+      branch before the member decode, a_full_batch_acknowledged_one_at_a_time_completes_inside_its_lease
+      p50 310.5 ms and sustained_delivery_beside_ordered_writes_never_drains failing "acknowledging
+      event 4790 returned 6"; GREEN after, p50 31.0 ms and p95 37.8 ms (main 24.8 ms, 1.25x), and
+      sustained passes in 121 s. The member decoder is differential-tested against the full decoder
+      (member_decode_agrees_with_the_full_decoder_on_mutated_segments and three siblings, 1,500
+      seeded mutations per vector, 64 KiB bound), each CRC and digest check RED by mutation. The
+      riffdb-storage-redb lib passes 1,600 with 2 ignored at --test-threads 4; clippy -D warnings
+      and fmt clean. in_place_checkpoint_crash
+      a_full_extent_retires_and_a_mid_extent_backup_restores, reported flaky, passed five
+      consecutive runs (61 to 190 s); no failure reproduced, so no cause was found. The C3D performance gate and the 2,000,000-command run are pending and
       owned by the coordinator; this closure becomes complete only once they are recorded.
     decisions_taken:
     - Prune-frame decode bound counts covered events from the tombstone's events_count, since
@@ -45038,8 +45050,9 @@ work_packages:
       always admitting one segment alone (provisional).
     - Hardened and offline retention delete and rewrite locator rows segment by segment and remove
       OUTBOX_PENDING range rows one at a time, never buffering the range (coordinator ruling).
-    - A follower's received status put with a missing prior OUTBOX_PENDING row is CorruptData,
-      never repaired (coordinator ruling).
+    - Review item 6 - a follower's received status put with a missing prior OUTBOX_PENDING row is
+      CorruptData, never repaired, proven by
+      a_received_status_put_without_its_prior_pending_row_is_refused (coordinator ruling).
     - Derived-row length comparison runs only when the structural walk has no checkpoint skip;
       planted-defect tests use corruption_refusal plus complete validation (provisional).
     - The locator cache census is a riffdb-locator-census-v1 diagnostic at graceful shutdown, and
@@ -45057,19 +45070,32 @@ work_packages:
       (c5be1adf8), both coordinator-approved; c5be1adf8 is listed for the maintainer's review.
       assert_readiness_path_rebuild_census keeps its name for OBL-0156-1/2 and OBL-0165-1/2
       (coordinator-approved).
+    - A locator resolves its one command - decode_command_segment_member_v1 checks the envelope,
+      CRC and segment digest, walks the body strictly and decodes only the requested member, with
+      every reciprocal check kept; no durable offset index or format change (coordinator option (b),
+      provisional).
+    - The payload cache evicts in a fixed SplitMix64 order (random replacement, no clock or
+      entropy), not oldest first - an acknowledgement's prefix window spans about 66 segments, one
+      past the 64-entry ceiling, so FIFO, LRU, SLRU and LRU-insertion all hit 0% where random
+      replacement hits about 79% in simulation; decision 5's ceilings are unchanged (provisional).
+    - The payload cache's ownership charge falls from 64 to 16 times wire bytes, an accounting fix -
+      a counting allocator measured decoded segments at 4.3 to 6.3 times wire (38 KB 18-command
+      segments) and 8.7 to 9.2 times (frozen V6 and V7 vectors) (provisional).
+    - Both evidence referees drop the dead transient_index_rebuilds check; the population-walk pin
+      proving the same property stays, and both pass on retained evidence (coordinator ruling).
+    - InitialNativeDependencyPort, with_initial_native_dependency and the pending-initial-dependency
+      suite that alone composed them are deleted; allowed_paths widened for those service tests
+      (minor scope edit, provisional).
     - allowed_paths widened in a separate commit (ea9e8a6eb) for the compatibility and endurance
       docs, migration_delta.rs and the release manifests and notes; the rebase reordered the fixture
       commits for human review to be951d882, 2bfb8e5c7 and b38daeec3.
     hazards:
-    - scripts/check-dirty-recovery-evidence and scripts/wp705-lifecycle-referee still read
-      transient_index_rebuilds from evidence JSON; retained evidence passes, but a new capture from
-      the census lacks the field and is refused. Outside WP-1015's paths; needs a follow-up.
-    - riffdb-service keeps InitialNativeDependencyPort and with_initial_native_dependency; production
-      installs no implementer, so every request is Ready. Delete in a follow-up.
-    - crates/riffdb-storage-redb/tests/architecture.rs still asserts store.rs has no
-      fresh_locator_history_fallback_scans; it passes trivially.
-    - The online-backup restore and the promotion and demotion cutovers have no derived-row test of
-      their own; they share the tested apply_mutation path or copy whole tables.
+    - The demotion cutover has no derived-row test of its own; it needs a storage-level lossless
+      switchover fixture, which does not exist. It inlines history stubs under unchanged keys and
+      its journal replay is the tested Hardened open; the daemon demotion tests open the demoted
+      store through follower validation.
+    - The maintenance spawn keeps an unused request-control parameter for callers outside this
+      package's paths.
     - WP-1016 edits Budget::admit; whichever package merges second reconciles.
 
 - id: WP-1016
