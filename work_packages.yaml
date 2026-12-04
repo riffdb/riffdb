@@ -45039,8 +45039,28 @@ work_packages:
       seeded mutations per vector, 64 KiB bound), each CRC and digest check RED by mutation. The
       riffdb-storage-redb lib passes 1,600 with 2 ignored at --test-threads 4; clippy -D warnings
       and fmt clean. in_place_checkpoint_crash
-      a_full_extent_retires_and_a_mid_extent_backup_restores, reported flaky, passed five
-      consecutive runs (61 to 190 s); no failure reproduced, so no cause was found. The C3D performance gate and the 2,000,000-command run are pending and
+      a_full_extent_retires_and_a_mid_extent_backup_restores failed under full-suite load
+      ("retention never retired one of 2 sealed extents", minimum_resume held at 379, 2,211 of
+      2,251 source-ceiling attempts prior_unusable). Cause, a liveness bug also on main 8bb2c6a47 -
+      the journaled source-reclamation step issued its license from the engine root a background
+      checkpoint had committed but the writer had not yet installed into the composite
+      publication; the cut's later source pin could not bind it, so the cut was refused, the
+      license dropped and the checkpoint's independent evidence spent. Instrumented loaded runs
+      showed the lane woken in that 10 to 20 ms window at 8 of 8 checkpoints on the branch, 2 of 7
+      on main. retained_extents::receipt_reclamation_proceeds_after_a_checkpoint_installs_behind_its_commit
+      holds a committed checkpoint uninstalled with the checkpoint schedule's Materialized pause
+      and is RED on the branch and on main (no receipt reclaimed after the install), GREEN once the
+      step observes the installed checkpoint (9512f0152). Loaded runs after the fix, beside a
+      continuous riffdb-storage-redb lib batch at 6 threads and main's copy of the same test -
+      9 of 10 passed, the tenth failing "the extent filled during the mid-extent round", which
+      had also failed 2 of 2 loaded runs before the fix and 0 of 27 on main. That is a test bug - the
+      test observed rotations through the sealed extent names, which appear only after the
+      checkpoint installs and lag rounds behind under load, so a rotation completed before the
+      mid-extent round was charged to it. It now observes the active extent file's identity, which
+      a rotation replaces at once. Then 10 of 10 loaded runs passed (74 to 106 s), beside 10 of 10
+      of main's copy. The rebase onto WP-1016 (main 8bb2c6a47) keeps its typed capacity
+      refusals on every surviving path; storage-redb lib passes 1,608 with 2 ignored at
+      --test-threads 3 and storage_capacity_refusals passes 7 of 7. The C3D performance gate and the 2,000,000-command run are pending and
       owned by the coordinator; this closure becomes complete only once they are recorded.
     decisions_taken:
     - Prune-frame decode bound counts covered events from the tombstone's events_count, since
@@ -45089,14 +45109,26 @@ work_packages:
     - allowed_paths widened in a separate commit (ea9e8a6eb) for the compatibility and endurance
       docs, migration_delta.rs and the release manifests and notes; the rebase reordered the fixture
       commits for human review to be951d882, 2bfb8e5c7 and b38daeec3.
+    - The journaled source-reclamation step observes the checkpoint installed in the composite
+      publication, not the engine's committed root, so a license is issued only from a checkpoint
+      the cut's source pin can bind (provisional; the alternative, keeping a refused license at
+      admission, leaves the issue step reading an uninstalled root).
+    - Rebase onto WP-1016 - Budget::admit and its StorageExhausted refusal left with the locator
+      pool; every surviving fence keeps WP-1016's capacity cause and the deferred maintenance write
+      keeps its request-deadline wait; the handbook no longer names the pool under RDB-CAPACITY-0102
+      (provisional).
+    - No demotion derived-row test is added here (provisional) - see hazards.
     hazards:
-    - The demotion cutover has no derived-row test of its own; it needs a storage-level lossless
-      switchover fixture, which does not exist. It inlines history stubs under unchanged keys and
-      its journal replay is the tested Hardened open; the daemon demotion tests open the demoted
-      store through follower validation.
+    - The demotion cutover has no derived-row test of its own. A storage-level fixture needs a
+      promoted successor's anchor receipt with its minting fact, which only the daemon switchover
+      produces, and WP-984 is changing that switchover and its replication_follower tests now; the
+      check belongs in WP-984's switchover tests once they settle. Demotion writes no derived row
+      itself - it inlines history stubs under unchanged keys, and its journal replay is the tested
+      Hardened open; the daemon demotion tests open the demoted store through follower validation.
     - The maintenance spawn keeps an unused request-control parameter for callers outside this
       package's paths.
-    - WP-1016 edits Budget::admit; whichever package merges second reconciles.
+    - Main carries the source-reclamation license bug until this package merges; retention there
+      can stall sealed-extent retirement under load (about one checkpoint in four observed).
 
 - id: WP-1016
   name: Storage capacity refusals are typed, logged and never StorageUnavailable
