@@ -25,7 +25,8 @@ use riffdb_storage_api::{
     StructuralEvidenceOpen, StructuralEvidencePage, StructuralEvidenceSession,
 };
 use riffdb_storage_redb::{
-    RedbMaintenanceFailpoint, RedbMaintenanceStorage, RedbMaintenanceTestController, RedbStore,
+    OfflineBackupNameRefusalV1, RedbMaintenanceFailpoint, RedbMaintenanceStorage,
+    RedbMaintenanceTestController, RedbStore,
 };
 use riffdb_types::{
     ActorId, ActorKind, ApprovalId, BackupNameV1, CapabilityId, ContractBundleHash,
@@ -1583,6 +1584,76 @@ fn missing_published_backup_without_terminal_retirement_fails_closed() {
             .expect_err("absence without retirement must fail closed")
             .kind(),
         StorageErrorKind::CorruptData
+    );
+}
+
+// A store an earlier binary left with the failed-closed receipt of a restore
+// that named no backup (an operator typo) must still open, take new backups
+// and refuse the same mistyped name before writing any receipt.
+// req: REC-001
+#[test]
+fn a_failed_restore_of_a_missing_name_binds_no_artifact_and_never_refuses_startup() {
+    let root = TestRoot::new("failed-missing-restore");
+    let database = root.join("database.redb");
+    let backup_root = root.join("backups");
+    initialize(&database);
+    let (mut storage, _) =
+        RedbMaintenanceStorage::open(&database, &backup_root).expect("open maintenance");
+    let mut restore = receipt(0x51, OfflineMaintenanceOperationKind::RestoreBackup);
+    restore
+        .record_source_database_id(database_id())
+        .expect("source identity");
+    storage
+        .create_or_read_receipt(&restore)
+        .expect("an earlier binary admitted the mistyped restore");
+    advance_offline(&mut restore);
+    restore
+        .advance(OfflineMaintenanceReceiptTransitionV1::failed(
+            OfflineMaintenanceReceiptFailureV1::ArtifactUnavailable,
+        ))
+        .expect("fail the restore closed");
+    storage
+        .replace_receipt(&restore)
+        .expect("persist the failed-closed restore");
+    assert!(!backup_root.join(backup_name().as_str()).exists());
+    storage
+        .reconcile()
+        .expect("a restore that resolved no manifest binds no artifact");
+    assert_eq!(
+        storage
+            .backup_name_refusal(
+                OfflineMaintenanceOperationKind::RestoreBackup,
+                &backup_name()
+            )
+            .expect("decide the restore name"),
+        Some(OfflineBackupNameRefusalV1::NotFound),
+        "the same typo is refused before any receipt is written"
+    );
+    drop(storage);
+
+    let (mut reopened, _) = RedbMaintenanceStorage::open(&database, &backup_root)
+        .expect("startup accepts the terminal failed restore");
+    create_completed_named_backup(&mut reopened, 0x52);
+    reopened
+        .reconcile()
+        .expect("a later backup of the same name reconciles");
+    assert_eq!(
+        reopened
+            .backup_name_refusal(
+                OfflineMaintenanceOperationKind::RestoreBackup,
+                &backup_name()
+            )
+            .expect("decide the restore name"),
+        None
+    );
+    assert_eq!(
+        reopened
+            .backup_name_refusal(
+                OfflineMaintenanceOperationKind::CreateBackup,
+                &backup_name()
+            )
+            .expect("decide the create name"),
+        Some(OfflineBackupNameRefusalV1::AlreadyUsed)
     );
 }
 

@@ -222,6 +222,15 @@ riffdb --config "$HOME/.config/riffdb/client.toml" \
 The flag confirms destructive replacement only. It does not authenticate the
 caller, grant authority, satisfy an approval, or prove the backup is safe.
 
+On a ready database, a restore whose name holds no published backup (a
+mistyped name, or one never created) or names a retired backup is refused
+before any receipt is written, as the non-retryable `validation_failed`
+(`invalid_value`). Nothing durable records the refused request, and the
+database keeps serving, taking backups and restarting. Check the name and
+start a new restore. A restore receipt that failed closed before it resolved
+a backup manifest binds no artifact, so startup accepts it whether or not a
+backup of that name exists.
+
 For a healthy current database, RiffDB authenticates and authorizes the caller
 against the live database, then executes all restore staging, archive replay,
 physical and semantic verification, command-locator snapshot pre-building

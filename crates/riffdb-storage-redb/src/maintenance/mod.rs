@@ -81,9 +81,9 @@ pub(crate) use store::PromotionValidationBinding;
 mod retained_publication;
 pub use store::{
     DEFAULT_ONLINE_STAGE_COPY_CHUNK_BYTES, MaintenanceMigrationReadV1,
-    MaintenanceMigrationReceiptV1, MaintenanceReceiptReader, OfflineMaintenanceReceiptReadV1,
-    PrimarySuffixV1, RedbMaintenanceOperationEvidence, RedbMaintenanceReconciliation,
-    RedbMaintenanceStorage, RedbMigrationDiskReservation,
+    MaintenanceMigrationReceiptV1, MaintenanceReceiptReader, OfflineBackupNameRefusalV1,
+    OfflineMaintenanceReceiptReadV1, PrimarySuffixV1, RedbMaintenanceOperationEvidence,
+    RedbMaintenanceReconciliation, RedbMaintenanceStorage, RedbMigrationDiskReservation,
 };
 pub use store::{
     PromotionDiscoveryV1, PromotionReceiptFindingV1, PromotionReceiptLossAcknowledgementFailureV1,

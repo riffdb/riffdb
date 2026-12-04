@@ -151,6 +151,25 @@ impl Drop for RedbMigrationDiskReservation {
     }
 }
 
+/// Why a create, restore or retire start names a backup it can never use.
+///
+/// Each refusal is decided from receipts and the backup root before any
+/// receipt is written, so the refused request leaves nothing durable. It
+/// carries no path or stored value.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OfflineBackupNameRefusalV1 {
+    /// A create receipt, a retirement or a published backup directory already
+    /// holds the name. A backup name is never reused, so no retry of this
+    /// create can succeed.
+    AlreadyUsed,
+    /// No backup with this name can be restored or retired: a restore names
+    /// no published backup directory, and a retirement names no succeeded
+    /// create receipt.
+    NotFound,
+    /// The name was retired. A retired name stays consumed (ADR-0050).
+    Retired,
+}
+
 /// Filesystem evidence for one checked external maintenance receipt.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RedbMaintenanceOperationEvidence {
@@ -1387,6 +1406,66 @@ impl RedbMaintenanceStorage {
         Ok((manifest, identity))
     }
 
+    /// Decides, before any receipt is written, whether a new start of `kind`
+    /// names a backup it can never use (see [`OfflineBackupNameRefusalV1`]).
+    /// `None` admits the name to the existing receipt checks; a storage
+    /// failure is returned unchanged.
+    pub fn backup_name_refusal(
+        &self,
+        kind: OfflineMaintenanceOperationKind,
+        backup_name: &BackupNameV1,
+    ) -> Result<Option<OfflineBackupNameRefusalV1>, StorageError> {
+        self.verify_path_ownership()?;
+        let (v1, v2, _, _, _) = self.read_complete_inventory(false)?;
+        let retired = v2
+            .receipts()
+            .iter()
+            .any(|receipt| receipt.backup_name() == backup_name);
+        let refusal = match kind {
+            OfflineMaintenanceOperationKind::CreateBackup => {
+                let created = v1.receipts().iter().any(|receipt| {
+                    receipt.operation_kind() == OfflineMaintenanceOperationKind::CreateBackup
+                        && receipt.backup_name() == backup_name
+                });
+                (retired || created || self.named_backup_entry_exists(backup_name)?)
+                    .then_some(OfflineBackupNameRefusalV1::AlreadyUsed)
+            }
+            OfflineMaintenanceOperationKind::RestoreBackup => {
+                if retired {
+                    Some(OfflineBackupNameRefusalV1::Retired)
+                } else if self.named_backup_entry_exists(backup_name)? {
+                    None
+                } else {
+                    Some(OfflineBackupNameRefusalV1::NotFound)
+                }
+            }
+            OfflineMaintenanceOperationKind::RetireBackup => {
+                if retired {
+                    Some(OfflineBackupNameRefusalV1::Retired)
+                } else if v1.receipts().iter().any(|receipt| {
+                    receipt.operation_kind() == OfflineMaintenanceOperationKind::CreateBackup
+                        && receipt.backup_name() == backup_name
+                        && receipt.current_phase() == OfflineMaintenanceReceiptPhaseV1::Succeeded
+                }) {
+                    None
+                } else {
+                    Some(OfflineBackupNameRefusalV1::NotFound)
+                }
+            }
+            OfflineMaintenanceOperationKind::StorageScrub => None,
+        };
+        self.verify_path_ownership()?;
+        Ok(refusal)
+    }
+
+    fn named_backup_entry_exists(&self, backup_name: &BackupNameV1) -> Result<bool, StorageError> {
+        match fs::symlink_metadata(self.named_backup_directory(backup_name)) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(io_unavailable(error)),
+        }
+    }
+
     /// Resolves the one succeeded create receipt and exact immutable manifest eligible for retire.
     pub fn prepare_backup_retirement(
         &mut self,
@@ -1998,6 +2077,16 @@ impl RedbMaintenanceStorage {
             )?;
         }
         for receipt in inventory.receipts() {
+            // A restore that failed closed before it resolved any manifest
+            // (a mistyped, missing or retired name, or an unreadable backup)
+            // binds no artifact: no stage, target or backup byte came from it
+            // (ADR-0050: no success is invented, and there is nothing to
+            // reconcile). Neither its absent backup nor an unrelated entry
+            // under that name refuses readiness.
+            let binds_no_artifact = receipt.operation_kind()
+                == OfflineMaintenanceOperationKind::RestoreBackup
+                && receipt.current_phase() == OfflineMaintenanceReceiptPhaseV1::FailedClosed
+                && receipt.manifest_identity().is_none();
             let backup_directory = self.named_backup_directory(receipt.backup_name());
             let named = match fs::symlink_metadata(&backup_directory) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -2020,6 +2109,17 @@ impl RedbMaintenanceStorage {
                             native_publication_target_owned: false,
                         });
                         continue;
+                    }
+                    Err(error)
+                        if binds_no_artifact
+                            && (error.format_refusal().is_some()
+                                || matches!(
+                                    error.kind(),
+                                    StorageErrorKind::CorruptData
+                                        | StorageErrorKind::IncompatibleFormat
+                                )) =>
+                    {
+                        None
                     }
                     Err(error) => return Err(error),
                 },
@@ -2057,6 +2157,7 @@ impl RedbMaintenanceStorage {
             if receipt.operation_kind() == OfflineMaintenanceOperationKind::RestoreBackup
                 && named.is_none()
                 && !matching_retirement
+                && !binds_no_artifact
             {
                 return Err(corrupt());
             }

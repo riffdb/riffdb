@@ -3056,6 +3056,24 @@ pub enum OfflineMaintenanceStartPortError {
     /// The selected backup or archive was written by another release's
     /// format and refused before anything was staged or replaced (ADR-0404).
     UnsupportedFormat(crate::OfflineMaintenanceFormatRefusal),
+    /// The start names a backup it can never use. It was refused before any
+    /// receipt was written, so nothing durable records it and no retry of
+    /// the same input can succeed.
+    BackupNameRefused(OfflineMaintenanceBackupNameRefusal),
+}
+
+/// Why a maintenance start's backup name can never be used. Closed; it
+/// carries no path or stored value.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OfflineMaintenanceBackupNameRefusal {
+    /// A create, a retirement or a published backup already holds the name;
+    /// backup names are never reused.
+    AlreadyUsed,
+    /// No published backup has the name: nothing can be restored or retired
+    /// under it.
+    NotFound,
+    /// The name was retired and stays consumed.
+    Retired,
 }
 
 /// Closed failure while reading one maintenance observation.

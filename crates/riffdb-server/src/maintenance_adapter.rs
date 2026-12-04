@@ -2759,6 +2759,16 @@ fn admit_start(
         if !controller.lifecycle.maintenance_start_available() {
             return Err(OfflineMaintenanceStartPortError::Unavailable);
         }
+        // A name this start can never use is refused before any receipt is
+        // written, so the refusal leaves nothing durable behind.
+        if kind == OfflineMaintenanceOperationKind::RestoreBackup
+            && let Some(refusal) = storage
+                .ordinary_ref()
+                .backup_name_refusal(kind, prepared.receipt.backup_name())
+                .map_err(|error| map_start_read_error(controller, operation_id, kind, error))?
+        {
+            return Err(backup_name_refused(refusal));
+        }
 
         match storage
             .create_or_read_receipt(&prepared.receipt)
@@ -3457,6 +3467,18 @@ fn start_format_refusal(
             OfflineMaintenanceStartPortError::UnsupportedFormat,
         ),
     )
+}
+
+fn backup_name_refused(
+    refusal: riffdb_storage_redb::OfflineBackupNameRefusalV1,
+) -> OfflineMaintenanceStartPortError {
+    use riffdb_service::OfflineMaintenanceBackupNameRefusal as Refusal;
+    use riffdb_storage_redb::OfflineBackupNameRefusalV1 as Storage;
+    OfflineMaintenanceStartPortError::BackupNameRefused(match refusal {
+        Storage::AlreadyUsed => Refusal::AlreadyUsed,
+        Storage::NotFound => Refusal::NotFound,
+        Storage::Retired => Refusal::Retired,
+    })
 }
 
 fn map_start_read_error(

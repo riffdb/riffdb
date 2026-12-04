@@ -935,6 +935,7 @@ fn start_port_failure(
             service.maintenance_internal_failure(MaintenanceInternalDefect::LowerIntegrity)
         }
         OfflineMaintenanceStartPortError::UnsupportedFormat(_) => unsupported_format_failure(),
+        OfflineMaintenanceStartPortError::BackupNameRefused(_) => backup_name_refusal_failure(),
     }
 }
 
@@ -942,6 +943,19 @@ fn start_port_failure(
 /// caller's selection, never an integrity, storage or internal failure. The
 /// identities and remedy are recorded in the operation's terminal receipt.
 fn unsupported_format_failure() -> ServiceFailure {
+    PublicError::validation(riffdb_errors::ValidationIssues::one(
+        riffdb_errors::ValidationIssue::new(
+            riffdb_errors::ValidationCode::InvalidValue,
+            riffdb_errors::ValidationPath::root(),
+        ),
+    ))
+    .into()
+}
+
+/// A start whose backup name can never be used (already used, not found, or
+/// retired) is the caller's input, never a storage failure: no retry of the
+/// same input can succeed, and nothing durable was written for it.
+fn backup_name_refusal_failure() -> ServiceFailure {
     PublicError::validation(riffdb_errors::ValidationIssues::one(
         riffdb_errors::ValidationIssue::new(
             riffdb_errors::ValidationCode::InvalidValue,
@@ -1002,6 +1016,7 @@ fn restore_retry_port_failure(
             restore_retry_internal_failure(service, MaintenanceInternalDefect::LowerIntegrity)
         }
         OfflineMaintenanceStartPortError::UnsupportedFormat(_) => unsupported_format_failure(),
+        OfflineMaintenanceStartPortError::BackupNameRefused(_) => backup_name_refusal_failure(),
     }
 }
 

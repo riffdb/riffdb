@@ -854,7 +854,6 @@ async fn recovery_restore_authorizes_before_staging_and_hides_missing_backup_nam
 // later backups and to restart.
 // req: REC-001
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "RED: a ready restore of a missing backup name fails closed, then every later backup fails closed and riffdbd refuses to restart (receipt_reconciliation CorruptData); fix needs guarantee change in maintenance receipt admission/reconciliation"]
 async fn ready_restore_of_a_missing_backup_name_keeps_backups_and_restart_working() -> TestResult<()>
 {
     let temporary = TemporaryDirectory::new()?;

@@ -978,6 +978,18 @@ are not part of the `v0.2.5` artifacts.
   compiler defect `RDB-QM011`. `RDB-QP001` points at the mistyped literal,
   `riffdb contract explain` reports `path:line:column`, and each bound of
   `list<T, a..b>` has its own span.
+- **A mistyped or retired backup name in a restore no longer breaks backups
+  and restart.** `riffdb backup restore` of a name that holds no published
+  backup, or of a retired name, on a ready database was accepted and ended
+  `failed_closed` / `artifact_unavailable`; every later `backup create` then
+  ended `artifact_invalid` and the next `riffdbd` start refused the database
+  (`RDB-LOG-0004`, `CorruptData`, `receipt_reconciliation`). The restore is now
+  refused before any receipt is written, as the non-retryable
+  `validation_failed` (`invalid_value`), and the database keeps serving. A
+  store that an earlier build left with such a failed restore receipt opens
+  again: a failed-closed restore that resolved no backup manifest binds no
+  artifact, so startup no longer requires its backup. See
+  `docs/backup-restore.md`.
 
 ## Product Binaries
 
