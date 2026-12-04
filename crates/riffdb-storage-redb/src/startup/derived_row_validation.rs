@@ -73,18 +73,41 @@ fn check_event(
     tally: &mut DerivedRowTally,
 ) -> Result<Option<StructuralFindingCode>, StorageError> {
     let statuses = transaction.open_table(OUTBOX_STATUS).map_err(table_error)?;
-    let expected = match statuses.get(event_key).map_err(precommit_storage_error)? {
-        // No status row is pending (SPEC 8.6).
-        None => Some(crate::outbox_pending::STATE_PENDING),
-        // A malformed status is the status phase's finding, not this one's.
-        Some(status) => match crate::outbox_pending::state_of(status.value()) {
-            Ok(state) => state,
-            Err(_) => return Ok(None),
-        },
-    };
     let pending = transaction
         .open_table(OUTBOX_PENDING)
         .map_err(table_error)?;
+    let expected = match statuses.get(event_key).map_err(precommit_storage_error)? {
+        // No status row is pending (SPEC 8.6).
+        None => Some(crate::outbox_pending::STATE_PENDING),
+        // A malformed status is the status phase's finding, in its own
+        // scope, not this one's: the state its row should name is unknown.
+        // The event still has at most one row, and the rows it has are
+        // proved here, so the table-length check does not report the
+        // status defect a second time as a derived-row mismatch.
+        Some(status) => match crate::outbox_pending::state_of(status.value()) {
+            Ok(state) => state,
+            Err(_) => {
+                let mut present = 0_u64;
+                for state in crate::outbox_pending::STATES {
+                    let key = crate::outbox_pending::encode_key(state, event_key);
+                    if let Some(row) = pending
+                        .get(key.as_slice())
+                        .map_err(precommit_storage_error)?
+                    {
+                        if crate::outbox_pending::decode_value(row.value()).is_err() {
+                            return Ok(Some(StructuralFindingCode::CrossLinkMismatch));
+                        }
+                        present = present.saturating_add(1);
+                    }
+                }
+                if present > 1 {
+                    return Ok(Some(StructuralFindingCode::CrossLinkMismatch));
+                }
+                tally.pending_rows = tally.pending_rows.saturating_add(present);
+                return Ok(None);
+            }
+        },
+    };
     for state in crate::outbox_pending::STATES {
         let key = crate::outbox_pending::encode_key(state, event_key);
         let row = pending
