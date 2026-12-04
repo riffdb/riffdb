@@ -88,3 +88,54 @@ fn contract_explain_reports_unknown_index_field_instead_of_aborting() {
     );
     assert!(!stderr.contains("panicked"), "stderr={stderr}");
 }
+
+/// A reference whose source field list is shorter than its target field list
+/// (here `, parent_id` was dropped from the source side) must be refused with
+/// the invalid-relationship diagnostic on the reference name. It used to
+/// panic while comparing partition routes before the arity was checked.
+#[test]
+#[ignore = "RED: reference with fewer source than target fields panics the contract compiler; fix needs surface change"]
+fn reference_arity_mismatch_is_a_diagnostic_not_a_panic() {
+    const SOURCE: &str = r#"contract CrossPartitionReference version 1 {
+  entity Tenant { key (tenant_id: uuid) }
+  entity Parent { key (tenant_id: uuid, parent_id: uuid) }
+  entity Child {
+    key (tenant_id: uuid, child_id: uuid)
+    field parent_id: uuid
+    reference parent (tenant_id) -> Parent(tenant_id, parent_id)
+  }
+  aggregate ParentFamily {
+    root Parent
+    partition_by parent_id
+    conflict_key (tenant_id, parent_id)
+  }
+  aggregate ChildFamily {
+    root Tenant
+    child Child
+    partition_by tenant_id
+    conflict_key (tenant_id)
+  }
+}
+"#;
+    let name = SOURCE.find("parent (tenant_id)").expect("reference name") as u32;
+    let error = std::panic::catch_unwind(|| compile_contract_source(SOURCE))
+        .unwrap_or_else(|_| panic!("compiler panicked on a reference arity mismatch"))
+        .expect_err("arity mismatch is refused");
+    let diagnostics: Vec<_> = error
+        .semantic()
+        .expect("semantic diagnostics")
+        .as_slice()
+        .iter()
+        .map(|diagnostic| {
+            (
+                diagnostic.code(),
+                diagnostic.primary_span().start(),
+                diagnostic.primary_span().end(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        diagnostics,
+        vec![(CompilerDiagnosticCode::InvalidRelationship, name, name + 6)]
+    );
+}
