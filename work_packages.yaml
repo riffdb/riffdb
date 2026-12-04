@@ -45914,6 +45914,7 @@ work_packages:
   - crates/riffdb-query-module/**
   - tests/**
   - docs/**
+  - release/RELEASE_NOTES.md
   deliverables:
   - "Decisions 1 and 2: per-binding observation authority and the masked materialized snapshot in riffdb-commit, with the runtime unchanged."
   - "Decision 3: the pre-read coverage refusal, and role compilation's Read requirement for protected roots read with accessed fields."
