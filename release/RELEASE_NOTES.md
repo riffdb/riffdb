@@ -164,6 +164,42 @@ maintenance, replicated availability, and crash recovery backed by the passing
 The changes in this section are in the source tree after the `v0.2.5` tag and
 are not part of the `v0.2.5` artifacts.
 
+- **Breaking: an event-stream acknowledgement carries a batch of leases
+  (`ADR-0421`, `WP-1017`).** A consumer acknowledges a whole pull in one
+  request: 1 to 64 leases of one consumer, in strictly ascending `EventId`
+  order, each with its own lease token, answered one per lease in request
+  order. An empty, oversized, unordered or duplicated batch is refused as
+  validation with nothing written. There is no cumulative form, and a single
+  acknowledgement is a batch of one. What changes for applications and
+  operators:
+  - gRPC: `AcknowledgeEventStreamRequest` reserves fields 3 and 4
+    (`event_id`, `lease_token`) and carries `repeated EventLeaseEvidence
+    leases = 6`. `AcknowledgeEventStream` now returns
+    `AcknowledgeEventStreamResponse`, one `EventConsumerAcknowledgement`
+    (`event_id`, `result`) per lease, in place of
+    `EventConsumerMutationResponse`.
+  - A new answer, `EVENT_CONSUMER_MUTATION_RESULT_ALREADY_RESOLVED` (`7`;
+    `already_resolved` on MCP, the CLI and the SDKs), reports an event at or
+    behind the checkpoint or already acknowledged, with nothing changed.
+    Resubmitting a batch after `OutcomeUnknown` under a new request id
+    resolves each lease once. An event behind the checkpoint was previously
+    refused as validation.
+  - MCP: `riffdb_event_ack` takes `leases`, an array of `{event_id,
+    lease_token}` (1 to 64 items), and one `history_incarnation`, in place of
+    `event_id` and `lease_token`, and answers `{"acknowledgements":
+    [{"event_id", "result"}]}` in place of `{"result"}`.
+  - CLI: `riffdb event ack` takes a repeated `--lease
+    COMMIT:ORDINAL=TOKEN` in place of `--event-id` and `--lease-token`, and
+    prints one answer per line.
+  - SDKs: the Rust SDK adds `acknowledge_events`; the TypeScript, Python and
+    Go runtimes and the generated bindings gain a batch acknowledgement, and
+    every single acknowledgement sends a batch of one. The generated driver
+    stream `"ack"` action's input takes `leases` (1 to 64) and one
+    `history_incarnation` in place of `event_id` and `lease_token`, and
+    answers `{acknowledgements: [{event_id, result}]}`, so bindings generated
+    before this change are refused as invalid input. Regenerate every
+    application's bindings. Negative acknowledgement and
+    contextual-subscription acknowledgement are unchanged and take one lease.
 - **Outbox and event-consumer transitions commit through the journal
   (`ADR-0418`, `WP-1012`).** Under the `standard` profile every outbox claim,
   renewal, success, retry and dead letter, and every event-consumer lease,
