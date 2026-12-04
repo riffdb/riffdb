@@ -17,14 +17,15 @@
 //! sequence and digest.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use riffdb_storage_api::{
-    CommandDerivedIndexKindV1, CommandDerivedMemberV1, CompositeRow, StorageError,
-    StorageErrorKind, StoredCommandCapsuleV2, StoredCommandSegmentV1, StoredServiceAuditRecordV1,
+    CommandDerivedIndexKindV1, CommandDerivedMemberV1, CommandSegmentMemberLookupV1,
+    CommandSegmentMemberV1, CompositeRow, StorageError, StorageErrorKind, StoredCommandCapsuleV2,
+    StoredCommandSegmentV1, StoredServiceAuditRecordV1,
 };
 use riffdb_types::{AdministrationSequence, CommitSequence, RequestId};
 
@@ -44,9 +45,14 @@ const MAX_PAYLOAD_ENTRIES: usize = 64;
 /// compared with the writer's segment before it is retained.
 pub(crate) const PAYLOAD_SEED_VERIFY_EVERY: u64 = 64;
 // Normalize through the canonical decoder before retention. Charge non-value
-// DTOs, shared scalar/key/string views and allocation headers conservatively at
-// 64 times their wire footprint, plus the complete fixed command layouts.
-const WIRE_OWNERSHIP_MULTIPLIER: usize = 64;
+// DTOs, shared scalar/key/string views and allocation headers at 16 times
+// their wire footprint, plus the complete fixed command layouts and every
+// canonical value. Measured with a counting allocator on 2026-12-04, a decoded
+// segment's whole live heap is 4.3 to 6.3 times its wire bytes for 38 KB
+// 18-command BudgetAllocation segments and 8.7 to 9.2 times for the frozen
+// one- and two-command V6 and V7 vectors, so 16 times wire alone, before the
+// layout and value terms, stays above every measured footprint.
+const WIRE_OWNERSHIP_MULTIPLIER: usize = 16;
 
 #[cfg(test)]
 thread_local! {
@@ -128,6 +134,58 @@ impl LocatorView for crate::store::RedbWriteAccess {
     }
 }
 
+/// One command a locator names, as its reader's view holds it: inside a
+/// decoded segment, or decoded alone with the segment identity binding it.
+#[derive(Clone)]
+pub(crate) struct LocatedCommand(Located);
+
+#[derive(Clone)]
+enum Located {
+    /// A whole decoded segment and a member ordinal proven in range.
+    InSegment(Arc<StoredCommandSegmentV1>, usize),
+    Alone(Arc<CommandSegmentMemberV1>),
+}
+
+impl LocatedCommand {
+    fn in_segment(segment: Arc<StoredCommandSegmentV1>, ordinal: usize) -> Option<Self> {
+        (ordinal < segment.commands().len()).then_some(Self(Located::InSegment(segment, ordinal)))
+    }
+
+    /// The located command.
+    pub(crate) fn command(&self) -> &StoredCommandCapsuleV2 {
+        match &self.0 {
+            // The constructor proved the ordinal in range.
+            Located::InSegment(segment, ordinal) => &segment.commands()[*ordinal],
+            Located::Alone(member) => member.command(),
+        }
+    }
+
+    /// The first command sequence of the segment holding the command.
+    pub(crate) fn segment_first(&self) -> CommitSequence {
+        match &self.0 {
+            Located::InSegment(segment, _) => segment.first_commit_sequence(),
+            Located::Alone(member) => member.identity().first_commit_sequence(),
+        }
+    }
+
+    /// The last command sequence of the segment holding the command.
+    pub(crate) fn segment_last(&self) -> CommitSequence {
+        match &self.0 {
+            Located::InSegment(segment, _) => segment.last_commit_sequence(),
+            Located::Alone(member) => member.identity().last_commit_sequence(),
+        }
+    }
+
+    /// The digest of the segment holding the command.
+    #[cfg(test)]
+    pub(crate) fn segment_digest(&self) -> riffdb_storage_api::CommandSegmentDigestV1 {
+        match &self.0 {
+            Located::InSegment(segment, _) => segment.segment_digest(),
+            Located::Alone(member) => member.identity().segment_digest(),
+        }
+    }
+}
+
 /// Resolves one exact locator in `view` (ADR-0420 decision 4), using the
 /// positive cache of `scope` only as a candidate.
 pub(crate) fn command_member<V: LocatorView>(
@@ -135,13 +193,13 @@ pub(crate) fn command_member<V: LocatorView>(
     scope: Option<u64>,
     kind: CommandDerivedIndexKindV1,
     exact_key: &[u8],
-) -> Result<Option<(Arc<StoredCommandSegmentV1>, CommandDerivedLocator)>, StorageError> {
+) -> Result<Option<(LocatedCommand, CommandDerivedLocator)>, StorageError> {
     let row_key = encode_key(kind, exact_key);
     if let Some(scope) = scope
         && let Some(locator) = locator_cache().get(scope, &row_key)
     {
         match resolve_named(view, Some(scope), kind, exact_key, locator) {
-            Ok(Some(segment)) => return Ok(Some((segment, locator))),
+            Ok(Some(command)) => return Ok(Some((command, locator))),
             // A segment absent from this view, a mismatch or any failure
             // discards the candidate; the point read decides.
             Ok(None) | Err(_) => locator_cache().discard(scope, &row_key),
@@ -153,37 +211,37 @@ pub(crate) fn command_member<V: LocatorView>(
         return Ok(None);
     };
     let locator = decode_value(kind, &value)?;
-    let segment = resolve_named(view, scope, kind, exact_key, locator)?.ok_or_else(corrupt)?;
+    let command = resolve_named(view, scope, kind, exact_key, locator)?.ok_or_else(corrupt)?;
     if let Some(scope) = scope
         && view.durable()
     {
         locator_cache().insert(scope, row_key, locator);
     }
-    Ok(Some((segment, locator)))
+    Ok(Some((command, locator)))
 }
 
-/// The segment a range-read locator row names in `view`. A row naming a
+/// The command a range-read locator row names in `view`. A row naming a
 /// segment the view lacks is corruption, never absence.
-pub(crate) fn named_segment<V: LocatorView>(
+pub(crate) fn named_command<V: LocatorView>(
     view: &V,
     scope: Option<u64>,
     kind: CommandDerivedIndexKindV1,
     exact_key: &[u8],
     locator: CommandDerivedLocator,
-) -> Result<Arc<StoredCommandSegmentV1>, StorageError> {
+) -> Result<LocatedCommand, StorageError> {
     resolve_named(view, scope, kind, exact_key, locator)?.ok_or_else(corrupt)
 }
 
-/// The segment `locator` names in `view`, when it holds the command that
-/// produces `exact_key` at that member. `None` when the view has no row at the
-/// segment's first sequence; a present but different segment is corruption.
+/// The command `locator` names in `view`, when it produces `exact_key` at
+/// that member. `None` when the view has no row at the segment's first
+/// sequence; a present but different segment is corruption.
 fn resolve_named<V: LocatorView>(
     view: &V,
     scope: Option<u64>,
     kind: CommandDerivedIndexKindV1,
     exact_key: &[u8],
     locator: CommandDerivedLocator,
-) -> Result<Option<Arc<StoredCommandSegmentV1>>, StorageError> {
+) -> Result<Option<LocatedCommand>, StorageError> {
     let Some(bytes) = view.point(
         JournalTable::Commits,
         &encode_application_sequence_key(locator.segment_first),
@@ -191,13 +249,17 @@ fn resolve_named<V: LocatorView>(
     else {
         return Ok(None);
     };
-    let segment = resolve_segment(view, scope, locator.segment_first, bytes)?;
-    let command = segment
-        .commands()
-        .get(usize::from(locator.command_ordinal))
-        .ok_or_else(corrupt)?;
+    // A locator names only a member that exists.
+    let command = resolve_member(
+        view,
+        scope,
+        locator.segment_first,
+        bytes,
+        usize::from(locator.command_ordinal),
+    )?
+    .ok_or_else(corrupt)?;
     if crate::transient::expected_manifest_key(
-        command,
+        command.command(),
         kind,
         locator.member,
         locator.member_ordinal,
@@ -207,7 +269,7 @@ fn resolve_named<V: LocatorView>(
     {
         return Err(corrupt());
     }
-    Ok(Some(segment))
+    Ok(Some(command))
 }
 
 /// One command-owned administration audit record by its sequence.
@@ -217,12 +279,12 @@ pub(crate) fn command_audit<V: LocatorView>(
     sequence: AdministrationSequence,
 ) -> Result<Option<StoredServiceAuditRecordV1>, StorageError> {
     let key = crate::keys::encode_audit_key(sequence);
-    let Some((segment, locator)) =
+    let Some((command, locator)) =
         command_member(view, scope, CommandDerivedIndexKindV1::AuditSequence, &key)?
     else {
         return Ok(None);
     };
-    crate::transient::command_audit_from_locator(&segment, locator, sequence)
+    crate::transient::command_audit_from_locator(command.command(), locator, sequence)
         .map(Some)
         .ok_or_else(corrupt)
 }
@@ -288,17 +350,12 @@ pub(crate) fn command_at(
     if !is_segment_row(&bytes)? {
         return Ok(None);
     }
-    let segment = resolve_segment(access, scope, first, bytes.into_vec())?;
-    if sequence > segment.last_commit_sequence() {
-        return Ok(None);
-    }
     let ordinal = usize::try_from(sequence.get() - first.get()).map_err(|_| corrupt())?;
-    segment
-        .commands()
-        .get(ordinal)
-        .cloned()
-        .map(Some)
-        .ok_or_else(corrupt)
+    // A sequence past the greatest segment at or below it is not retained.
+    Ok(
+        resolve_member(access, scope, first, bytes.into_vec(), ordinal)?
+            .map(|command| command.command().clone()),
+    )
 }
 
 fn is_segment_row(bytes: &[u8]) -> Result<bool, StorageError> {
@@ -327,37 +384,151 @@ pub(crate) fn segment_from_row<V: LocatorView>(
     resolve_segment(view, scope, first, bytes).map(Some)
 }
 
-/// Decodes the segment the view stores at `first`, from the payload cache when
-/// its bytes still name the cached segment.
-fn resolve_segment<V: LocatorView>(
-    view: &V,
-    scope: Option<u64>,
+/// The history stub a `COMMITS` row is, checked to name a segment at `first`.
+fn segment_stub(
     first: CommitSequence,
-    bytes: Vec<u8>,
-) -> Result<Arc<StoredCommandSegmentV1>, StorageError> {
-    let stub = crate::history_stub::HistoryStub::decode(&bytes)?;
+    bytes: &[u8],
+) -> Result<Option<crate::history_stub::HistoryStub>, StorageError> {
+    let stub = crate::history_stub::HistoryStub::decode(bytes)?;
     if let Some(stub) = &stub
         && (stub.kind != crate::history_stub::StubKind::Segment
             || stub.summary.first_commit_sequence != Some(first))
     {
         return Err(corrupt());
     }
+    Ok(stub)
+}
+
+/// A stub's summary must name exactly the segment its custody resolved.
+fn check_stub(
+    stub: Option<&crate::history_stub::HistoryStub>,
+    database_id: riffdb_types::DatabaseId,
+    last: CommitSequence,
+    digest: &[u8; 32],
+    count: usize,
+) -> Result<(), StorageError> {
+    if let Some(stub) = stub
+        && (stub.database_id != database_id
+            || stub.summary.last_commit_sequence != Some(last)
+            || stub.summary.segment_digest != *digest
+            || u64::from(stub.summary.command_count)
+                != u64::try_from(count).map_err(|_| corrupt())?)
+    {
+        return Err(corrupt());
+    }
+    Ok(())
+}
+
+/// Command `ordinal` of the segment the view stores at `first`, decoding only
+/// that member on a miss (ADR-0420 decision 4: every reciprocal check is the
+/// caller's and stays); `None` past the segment's last command. A cached
+/// segment or member answers only when the view's bytes still name it.
+fn resolve_member<V: LocatorView>(
+    view: &V,
+    scope: Option<u64>,
+    first: CommitSequence,
+    bytes: Vec<u8>,
+    ordinal: usize,
+) -> Result<Option<LocatedCommand>, StorageError> {
+    let stub = segment_stub(first, &bytes)?;
     let summary = stub.as_ref().map(|stub| stub.summary);
+    let mut canonical = None;
     if let Some(scope) = scope
         && let Some(cached) = payload_cache().candidate(scope, first)
         && cached_payload_matches(
             &cached.stored,
-            cached.decoded.segment_digest().as_bytes(),
+            &cached.digest,
             first,
             &bytes,
             summary.as_ref(),
         )
     {
-        return Ok(cached.decoded);
+        match &cached.body {
+            CachedBody::Segment(segment) => {
+                return Ok(LocatedCommand::in_segment(Arc::clone(segment), ordinal));
+            }
+            CachedBody::Members {
+                canonical: held,
+                members,
+            } => {
+                if let Some(member) = members.get(&ordinal) {
+                    return Ok(Some(LocatedCommand(Located::Alone(Arc::clone(member)))));
+                }
+                canonical = Some(Arc::clone(held));
+            }
+        }
+    }
+    let stored: Arc<[u8]> = Arc::from(bytes);
+    let canonical = match canonical {
+        Some(canonical) => canonical,
+        None => {
+            #[cfg(test)]
+            PAYLOAD_COLD_DECODES.with(|count| count.set(count.get() + 1));
+            match view.resolve_segment(&stored)? {
+                // An inline row is its own canonical segment: one allocation.
+                Cow::Borrowed(_) => Arc::clone(&stored),
+                Cow::Owned(resolved) => Arc::from(resolved),
+            }
+        }
+    };
+    let lookup =
+        crate::command_prefix::decode_segment_member(&canonical, ordinal).map_err(|_| corrupt())?;
+    let identity = lookup.identity();
+    if identity.first_commit_sequence() != first {
+        return Err(corrupt());
+    }
+    check_stub(
+        stub.as_ref(),
+        identity.database_id(),
+        identity.last_commit_sequence(),
+        identity.segment_digest().as_bytes(),
+        identity.command_count(),
+    )?;
+    let CommandSegmentMemberLookupV1::Found(member) = lookup else {
+        return Ok(None);
+    };
+    let member: Arc<CommandSegmentMemberV1> = Arc::from(member);
+    if let Some(scope) = scope {
+        payload_cache().retain_member(scope, first, stored, canonical, Arc::clone(&member));
+    }
+    Ok(Some(LocatedCommand(Located::Alone(member))))
+}
+
+/// Decodes the whole segment the view stores at `first`, from the payload
+/// cache when its bytes still name the cached segment.
+fn resolve_segment<V: LocatorView>(
+    view: &V,
+    scope: Option<u64>,
+    first: CommitSequence,
+    bytes: Vec<u8>,
+) -> Result<Arc<StoredCommandSegmentV1>, StorageError> {
+    let stub = segment_stub(first, &bytes)?;
+    let summary = stub.as_ref().map(|stub| stub.summary);
+    let mut canonical = None;
+    if let Some(scope) = scope
+        && let Some(cached) = payload_cache().candidate(scope, first)
+        && cached_payload_matches(
+            &cached.stored,
+            &cached.digest,
+            first,
+            &bytes,
+            summary.as_ref(),
+        )
+    {
+        match &cached.body {
+            CachedBody::Segment(segment) => return Ok(Arc::clone(segment)),
+            // Verified canonical bytes spare the custody read, not the decode.
+            CachedBody::Members {
+                canonical: held, ..
+            } => canonical = Some(Arc::clone(held)),
+        }
     }
     #[cfg(test)]
     PAYLOAD_COLD_DECODES.with(|count| count.set(count.get() + 1));
-    let resolved = view.resolve_segment(&bytes)?;
+    let resolved = match &canonical {
+        Some(held) => Cow::Borrowed(&held[..]),
+        None => view.resolve_segment(&bytes)?,
+    };
     let wire_bytes = bytes.len().max(resolved.len());
     let segment = Arc::new(
         crate::command_prefix::decode_segment(&resolved)
@@ -369,15 +540,13 @@ fn resolve_segment<V: LocatorView>(
     if segment.first_commit_sequence() != first {
         return Err(corrupt());
     }
-    if let Some(stub) = &stub
-        && (stub.database_id != segment.database_id()
-            || stub.summary.last_commit_sequence != Some(segment.last_commit_sequence())
-            || stub.summary.segment_digest != *segment.segment_digest().as_bytes()
-            || u64::from(stub.summary.command_count)
-                != u64::try_from(segment.commands().len()).map_err(|_| corrupt())?)
-    {
-        return Err(corrupt());
-    }
+    check_stub(
+        stub.as_ref(),
+        segment.database_id(),
+        segment.last_commit_sequence(),
+        segment.segment_digest().as_bytes(),
+        segment.commands().len(),
+    )?;
     if let Some(scope) = scope {
         payload_cache().retain(
             scope,
@@ -599,27 +768,98 @@ pub(crate) fn locator_cache_census() -> [u64; 2] {
 // ---------------------------------------------------------------------------
 // The disposable payload cache.
 
+/// What one payload-cache entry holds for a segment.
+#[derive(Clone)]
+enum CachedBody {
+    /// The whole decoded segment.
+    Segment(Arc<StoredCommandSegmentV1>),
+    /// The segment's verified canonical bytes and the members decoded from
+    /// them so far, by ordinal.
+    Members {
+        canonical: Arc<[u8]>,
+        members: BTreeMap<usize, Arc<CommandSegmentMemberV1>>,
+    },
+}
+
 #[derive(Clone)]
 struct CachedPayload {
+    /// The view's own `COMMITS` bytes: the inline segment or its stub.
     stored: Arc<[u8]>,
-    decoded: Arc<StoredCommandSegmentV1>,
+    digest: [u8; 32],
+    body: CachedBody,
     charge: usize,
 }
 
+/// The retained segments, evicted in a fixed pseudo-random order.
+///
+/// Random replacement, not least recently used: an acknowledgement resolves
+/// every route of its prefix window, one segment each, and the window is wider
+/// than the 64-entry ceiling. Least-recently-used eviction removes each entry
+/// just before the sweep reuses it, so every lookup misses; random replacement
+/// keeps most of the window (about four in five lookups hit at 66 segments).
+/// The order is a fixed sequence, so eviction depends on no clock or entropy.
 #[derive(Default)]
 struct PayloadEntries {
     entries: HashMap<(u64, CommitSequence), CachedPayload>,
-    recency: VecDeque<(u64, CommitSequence)>,
+    /// The keys of `entries`, in no meaningful order.
+    keys: Vec<(u64, CommitSequence)>,
     bytes: usize,
+    evictions: u64,
 }
 
 impl PayloadEntries {
     fn remove(&mut self, key: (u64, CommitSequence)) {
         if let Some(entry) = self.entries.remove(&key) {
-            self.recency.retain(|value| *value != key);
+            if let Some(position) = self.keys.iter().position(|value| *value == key) {
+                self.keys.swap_remove(position);
+            }
             self.bytes = self.bytes.saturating_sub(entry.charge);
         }
     }
+
+    /// Removes the next entry of the fixed eviction sequence.
+    fn evict_one(&mut self) -> bool {
+        let Ok(len) = u64::try_from(self.keys.len()) else {
+            return false;
+        };
+        if len == 0 {
+            return false;
+        }
+        self.evictions = self.evictions.wrapping_add(1);
+        let Ok(index) = usize::try_from(splitmix64(self.evictions) % len) else {
+            return false;
+        };
+        let key = self.keys[index];
+        self.remove(key);
+        true
+    }
+
+    /// Replaces the entry at `key`, evicting until it fits under both
+    /// ceilings.
+    fn insert(&mut self, key: (u64, CommitSequence), entry: CachedPayload) {
+        self.remove(key);
+        if entry.charge > MAX_PAYLOAD_BYTES {
+            return;
+        }
+        while self.entries.len() >= MAX_PAYLOAD_ENTRIES
+            || self.bytes > MAX_PAYLOAD_BYTES - entry.charge
+        {
+            if !self.evict_one() {
+                break;
+            }
+        }
+        self.bytes += entry.charge;
+        self.entries.insert(key, entry);
+        self.keys.push(key);
+    }
+}
+
+/// One step of the SplitMix64 sequence: a fixed, well-mixed index source.
+const fn splitmix64(state: u64) -> u64 {
+    let mut z = state.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
 }
 
 struct PayloadCache {
@@ -647,31 +887,89 @@ impl PayloadCache {
         let Some(charge) = decoded_charge(&decoded, wire_bytes) else {
             return;
         };
-        if charge > MAX_PAYLOAD_BYTES {
+        let Ok(mut state) = self.state.lock() else {
             return;
-        }
+        };
+        state.insert(
+            (scope, first),
+            CachedPayload {
+                stored,
+                digest: *decoded.segment_digest().as_bytes(),
+                body: CachedBody::Segment(decoded),
+                charge,
+            },
+        );
+    }
+
+    /// Adds one decoded member to the entry holding `canonical`, or starts
+    /// one. A whole decoded segment already cached is kept as it is.
+    fn retain_member(
+        &self,
+        scope: u64,
+        first: CommitSequence,
+        stored: Arc<[u8]>,
+        canonical: Arc<[u8]>,
+        member: Arc<CommandSegmentMemberV1>,
+    ) {
+        let Some(member_charge) = member_charge(&member) else {
+            return;
+        };
         let Ok(mut state) = self.state.lock() else {
             return;
         };
         let key = (scope, first);
-        state.remove(key);
-        while state.entries.len() >= MAX_PAYLOAD_ENTRIES || state.bytes > MAX_PAYLOAD_BYTES - charge
-        {
-            let Some(oldest) = state.recency.front().copied() else {
-                break;
-            };
-            state.remove(oldest);
-        }
-        state.entries.insert(
-            key,
-            CachedPayload {
-                stored,
-                decoded,
-                charge,
+        let digest = *member.identity().segment_digest().as_bytes();
+        let ordinal = usize::try_from(member.command().commit_sequence().get() - first.get()).ok();
+        let Some(ordinal) = ordinal else {
+            return;
+        };
+        let mut entry = match state.entries.get(&key) {
+            Some(existing) if existing.digest == digest => match &existing.body {
+                CachedBody::Segment(_) => return,
+                CachedBody::Members {
+                    canonical: held,
+                    members,
+                } if Arc::ptr_eq(held, &canonical) => CachedPayload {
+                    stored: Arc::clone(&existing.stored),
+                    digest,
+                    body: CachedBody::Members {
+                        canonical: Arc::clone(held),
+                        members: members.clone(),
+                    },
+                    charge: existing.charge,
+                },
+                CachedBody::Members { .. } => fresh_members(stored, canonical, digest),
             },
-        );
-        state.recency.push_back(key);
-        state.bytes += charge;
+            _ => fresh_members(stored, canonical, digest),
+        };
+        let CachedBody::Members { members, .. } = &mut entry.body else {
+            return;
+        };
+        if members.insert(ordinal, member).is_none() {
+            entry.charge = entry.charge.saturating_add(member_charge);
+        }
+        state.insert(key, entry);
+    }
+}
+
+/// A members entry holding no member yet, charged its retained bytes.
+fn fresh_members(stored: Arc<[u8]>, canonical: Arc<[u8]>, digest: [u8; 32]) -> CachedPayload {
+    // An inline row and its canonical bytes are one allocation.
+    let stored_bytes = if Arc::ptr_eq(&stored, &canonical) {
+        0
+    } else {
+        stored.len()
+    };
+    CachedPayload {
+        charge: std::mem::size_of::<CachedPayload>()
+            .saturating_add(stored_bytes)
+            .saturating_add(canonical.len()),
+        stored,
+        digest,
+        body: CachedBody::Members {
+            canonical,
+            members: BTreeMap::new(),
+        },
     }
 }
 
@@ -731,15 +1029,30 @@ fn decoded_charge(segment: &StoredCommandSegmentV1, wire_bytes: usize) -> Option
         .commands()
         .iter()
         .try_fold(initial, |bytes, command| {
-            let base = command.base();
-            let bytes = bytes
-                .checked_add(record_charge(base.outcome().declared_outcome().value())?)?
-                .checked_add(record_charge(base.commit().declared_outcome().value())?)?
-                .checked_add(record_charge(base.outcome().service_values())?)?;
-            command.events().iter().try_fold(bytes, |bytes, event| {
-                bytes.checked_add(record_charge(event.payload())?)
-            })
+            bytes.checked_add(command_value_charge(command)?)
         })
+}
+
+/// One member decoded alone, charged as `decoded_charge` charges a member
+/// of a whole segment, from its own wire bytes.
+fn member_charge(member: &CommandSegmentMemberV1) -> Option<usize> {
+    member
+        .encoded_member_bytes()
+        .checked_mul(WIRE_OWNERSHIP_MULTIPLIER)?
+        .checked_add(std::mem::size_of::<CommandSegmentMemberV1>())?
+        .checked_add(allocation_charge::<StoredCommandCapsuleV2>(1)?)?
+        .checked_add(command_value_charge(member.command())?)
+}
+
+/// The canonical values one command owns.
+fn command_value_charge(command: &StoredCommandCapsuleV2) -> Option<usize> {
+    let base = command.base();
+    let bytes = record_charge(base.outcome().declared_outcome().value())?
+        .checked_add(record_charge(base.commit().declared_outcome().value())?)?
+        .checked_add(record_charge(base.outcome().service_values())?)?;
+    command.events().iter().try_fold(bytes, |bytes, event| {
+        bytes.checked_add(record_charge(event.payload())?)
+    })
 }
 
 /// The member a locator row names must be a command member for the two

@@ -44,6 +44,20 @@ pub(super) fn decode_segment_images(
     Ok(decoded)
 }
 
+/// One member of a stored segment, decoded alone, with the same intrinsic
+/// row checks `decode_segment` applies to each member. The cross-member
+/// retained-image pass needs the whole segment and stays with full decodes.
+pub(crate) fn decode_segment_member(
+    bytes: &[u8],
+    ordinal: usize,
+) -> Result<riffdb_storage_api::CommandSegmentMemberLookupV1, DurableCodecError> {
+    let lookup = riffdb_storage_api::decode_command_segment_member_v1(bytes, ordinal)?;
+    if let riffdb_storage_api::CommandSegmentMemberLookupV1::Found(member) = &lookup {
+        validate_rows(member.command()).map_err(nested_error)?;
+    }
+    Ok(lookup)
+}
+
 pub(crate) fn decode_capsule(
     bytes: &[u8],
 ) -> Result<EncodedPageItem<StoredCommandCapsuleV2>, DurableCodecError> {

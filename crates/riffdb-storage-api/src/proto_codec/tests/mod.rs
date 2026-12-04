@@ -11,6 +11,7 @@ mod migration;
 mod relationships;
 mod saga_compensation_capsule;
 mod sample;
+mod segment_member;
 mod source_command_read;
 mod variants;
 

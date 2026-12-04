@@ -258,16 +258,13 @@ impl AuthoritativePointReader for RedbOperationalPorts {
             .storage_key()
             .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
         let encoded_key = encode_idempotency_key(&key);
-        if let Some((segment, locator)) =
+        if let Some((located, locator)) =
             self.command_derived_member(CommandDerivedIndexKindV1::Idempotency, encoded_key)?
         {
             if locator.member != CommandDerivedMemberV1::Command || locator.member_ordinal != 0 {
                 return Err(corrupt());
             }
-            let command = segment
-                .commands()
-                .get(usize::from(locator.command_ordinal))
-                .ok_or_else(corrupt)?;
+            let command = located.command();
             if command.base().outcome().identity() != identity {
                 return Err(corrupt());
             }
@@ -385,17 +382,14 @@ impl RedbOperationalPorts {
         provenance_id: ProvenanceId,
     ) -> Result<Option<StoredProvenanceRecordV1>, StorageError> {
         let encoded_key = encode_provenance_key(provenance_id);
-        if let Some((segment, locator)) = self.command_derived_member(
+        if let Some((located, locator)) = self.command_derived_member(
             CommandDerivedIndexKindV1::Provenance,
             encoded_key.as_slice(),
         )? {
             if locator.member != CommandDerivedMemberV1::Command || locator.member_ordinal != 0 {
                 return Err(corrupt());
             }
-            let command = segment
-                .commands()
-                .get(usize::from(locator.command_ordinal))
-                .ok_or_else(corrupt)?;
+            let command = located.command();
             let record = command.base().provenance();
             if record.provenance_id() != provenance_id {
                 return Err(corrupt());

@@ -2889,21 +2889,18 @@ fn read_admission_from_tables(
 }
 
 fn command_outcome_from_member(
-    segment: &StoredCommandSegmentV1,
+    located: &crate::command_locator_read::LocatedCommand,
     locator: crate::transient::CommandDerivedLocator,
     identity: &IdempotencyIdentity,
 ) -> Result<StoredOutcomeV1, StorageError> {
     if locator.member != CommandDerivedMemberV1::Command || locator.member_ordinal != 0 {
         return Err(storage_error(StorageErrorKind::CorruptData));
     }
-    let command = segment
-        .commands()
-        .get(usize::from(locator.command_ordinal))
-        .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+    let command = located.command();
     let outcome = command.base().outcome();
     if outcome.identity() != identity
-        || command.commit_sequence() < segment.first_commit_sequence()
-        || command.commit_sequence() > segment.last_commit_sequence()
+        || command.commit_sequence() < located.segment_first()
+        || command.commit_sequence() > located.segment_last()
     {
         return Err(storage_error(StorageErrorKind::CorruptData));
     }
@@ -2916,12 +2913,12 @@ fn command_outcome_from_write_indexes(
 ) -> Result<Option<StoredOutcomeV1>, StorageError> {
     let key = identity_key(identity)?;
     let exact_key = encode_idempotency_key(&key);
-    let Some((segment, locator)) =
+    let Some((located, locator)) =
         access.command_derived_member(CommandDerivedIndexKindV1::Idempotency, exact_key)?
     else {
         return Ok(None);
     };
-    command_outcome_from_member(&segment, locator, identity).map(Some)
+    command_outcome_from_member(&located, locator, identity).map(Some)
 }
 
 pub(crate) fn matching_admissions(
@@ -3037,7 +3034,7 @@ fn command_outcome_from_operational_indexes(
     let exact_key = encode_idempotency_key(&key);
     // ADR-0420 decision 4: the caller's own pinned view answers, and absence
     // from it is authoritative.
-    let Some((segment, locator)) = crate::command_locator_read::command_member(
+    let Some((located, locator)) = crate::command_locator_read::command_member(
         access,
         Some(ports.locator_cache_scope()),
         CommandDerivedIndexKindV1::Idempotency,
@@ -3046,7 +3043,7 @@ fn command_outcome_from_operational_indexes(
     else {
         return Ok(None);
     };
-    command_outcome_from_member(&segment, locator, identity).map(Some)
+    command_outcome_from_member(&located, locator, identity).map(Some)
 }
 
 fn admission_result(

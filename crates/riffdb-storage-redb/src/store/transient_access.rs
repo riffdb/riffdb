@@ -2,9 +2,10 @@
 use super::*;
 use crate::command_locator_read;
 use crate::transient::CommandDerivedLocator;
+#[cfg(test)]
+use riffdb_storage_api::StoredCommandSegmentV1;
 use riffdb_storage_api::{
-    CommandDerivedIndexKindV1, StoredCommandCapsuleV2, StoredCommandSegmentV1,
-    StoredServiceAuditRecordV1,
+    CommandDerivedIndexKindV1, StoredCommandCapsuleV2, StoredServiceAuditRecordV1,
 };
 
 impl RedbOperationalPorts {
@@ -31,7 +32,8 @@ impl RedbOperationalPorts {
         &self,
         kind: CommandDerivedIndexKindV1,
         key: &[u8],
-    ) -> Result<Option<(Arc<StoredCommandSegmentV1>, CommandDerivedLocator)>, StorageError> {
+    ) -> Result<Option<(command_locator_read::LocatedCommand, CommandDerivedLocator)>, StorageError>
+    {
         let access = self.begin_composite_read()?;
         command_locator_read::command_member(&access, self.locator_scope(), kind, key)
     }
@@ -68,7 +70,8 @@ impl RedbWriteAccess {
         &self,
         kind: riffdb_storage_api::CommandDerivedIndexKindV1,
         exact_key: &[u8],
-    ) -> Result<Option<(Arc<StoredCommandSegmentV1>, CommandDerivedLocator)>, StorageError> {
+    ) -> Result<Option<(command_locator_read::LocatedCommand, CommandDerivedLocator)>, StorageError>
+    {
         command_locator_read::command_member(
             self,
             Some(self.shared.locator_cache_scope),

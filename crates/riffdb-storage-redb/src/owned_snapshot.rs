@@ -87,7 +87,7 @@ impl RedbOwnedSnapshot {
         key: &[u8],
     ) -> Result<
         Option<(
-            std::sync::Arc<riffdb_storage_api::StoredCommandSegmentV1>,
+            crate::command_locator_read::LocatedCommand,
             crate::transient::CommandDerivedLocator,
         )>,
         StorageError,
@@ -100,13 +100,13 @@ impl RedbOwnedSnapshot {
             .as_ref()
             .and_then(std::sync::Weak::upgrade)
             .map(|shared| shared.locator_cache_scope);
-        let Some((segment, locator)) =
+        let Some((command, locator)) =
             crate::command_locator_read::command_member(&self.access, scope, kind, key)?
         else {
             return Ok(None);
         };
         crate::command_locator_read::require_command_member(&locator)?;
-        Ok(Some((segment, locator)))
+        Ok(Some((command, locator)))
     }
 
     fn verify_snapshot_custody(&self) -> Result<(), StorageError> {
@@ -317,14 +317,11 @@ impl AuthoritativePointReader for RedbOwnedSnapshot {
         self.verify_snapshot_custody()?;
         let key = identity.storage_key().map_err(|_| invariant())?;
         let encoded_key = encode_idempotency_key(&key);
-        if let Some((segment, locator)) = self.snapshot_command_member(
+        if let Some((located, _)) = self.snapshot_command_member(
             riffdb_storage_api::CommandDerivedIndexKindV1::Idempotency,
             encoded_key,
         )? {
-            let command = segment
-                .commands()
-                .get(usize::from(locator.command_ordinal))
-                .ok_or_else(corrupt)?;
+            let command = located.command();
             if command.base().outcome().identity() != identity {
                 return Err(corrupt());
             }
@@ -379,14 +376,11 @@ impl AuthoritativePointReader for RedbOwnedSnapshot {
     ) -> Result<Option<StoredProvenanceRecordV1>, StorageError> {
         self.verify_snapshot_custody()?;
         let encoded_key = encode_provenance_key(provenance_id);
-        if let Some((segment, locator)) = self.snapshot_command_member(
+        if let Some((located, _)) = self.snapshot_command_member(
             riffdb_storage_api::CommandDerivedIndexKindV1::Provenance,
             encoded_key.as_slice(),
         )? {
-            let command = segment
-                .commands()
-                .get(usize::from(locator.command_ordinal))
-                .ok_or_else(corrupt)?;
+            let command = located.command();
             if command.base().provenance().provenance_id() != provenance_id {
                 return Err(corrupt());
             }

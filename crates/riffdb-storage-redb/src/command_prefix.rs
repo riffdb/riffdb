@@ -12,7 +12,7 @@ mod vector_counts;
 #[cfg(test)]
 pub(crate) use catalog::BUNDLE_VALIDATIONS;
 pub(crate) use catalog::{BundleMemo, validate_catalog_images};
-pub(crate) use rows::{decode_capsule, decode_segment};
+pub(crate) use rows::{decode_capsule, decode_segment, decode_segment_member};
 
 use redb::WriteTransaction;
 use riffdb_storage_api::{

@@ -9,7 +9,7 @@
 
 use riffdb_storage_api::{
     CommandDerivedIndexKindV1, CommandDerivedMemberV1, EventRouteUpperFenceV1, StorageError,
-    StorageErrorKind, StoredCommandCapsuleV2, StoredCommandSegmentV1, StoredEventRouteV1,
+    StorageErrorKind, StoredCommandCapsuleV2, StoredEventRouteV1,
 };
 use riffdb_types::{CommitSequence, EventId, PartitionKeyHash};
 
@@ -112,7 +112,7 @@ fn route_at(
         CommandDerivedIndexKindV1::EventRoute,
         key,
     )?
-    .map(|(segment, locator)| event_route_of(&segment, locator))
+    .map(|(command, locator)| event_route_of(command.command(), locator))
     .transpose()?;
     let retained = access
         .read_value(JournalTable::EventRoutes, key)?
@@ -241,8 +241,8 @@ fn locator_route(
     }
     let exact = key.get(1..).ok_or_else(corrupt)?;
     let locator = crate::command_locators::decode_value(kind, value)?;
-    let segment = crate::command_locator_read::named_segment(access, scope, kind, exact, locator)?;
-    let route = event_route_of(&segment, locator)?;
+    let command = crate::command_locator_read::named_command(access, scope, kind, exact, locator)?;
+    let route = event_route_of(command.command(), locator)?;
     let (_, event_id) = crate::keys::decode_event_route_key(exact).map_err(|_| corrupt())?;
     if route.event_id() != event_id {
         return Err(corrupt());
@@ -251,13 +251,12 @@ fn locator_route(
 }
 
 fn event_route_of(
-    segment: &StoredCommandSegmentV1,
+    command: &StoredCommandCapsuleV2,
     locator: CommandDerivedLocator,
 ) -> Result<StoredEventRouteV1, StorageError> {
-    let event = segment
-        .commands()
-        .get(usize::from(locator.command_ordinal))
-        .and_then(|command| command.events().get(usize::from(locator.member_ordinal)))
+    let event = command
+        .events()
+        .get(usize::from(locator.member_ordinal))
         .ok_or_else(corrupt)?;
     Ok(StoredEventRouteV1::new(
         event.event_id(),
@@ -286,13 +285,10 @@ fn agree(
 }
 
 pub(crate) fn command_audit_from_locator(
-    segment: &StoredCommandSegmentV1,
+    command: &StoredCommandCapsuleV2,
     locator: CommandDerivedLocator,
     sequence: riffdb_types::AdministrationSequence,
 ) -> Option<riffdb_storage_api::StoredServiceAuditRecordV1> {
-    let command = segment
-        .commands()
-        .get(usize::from(locator.command_ordinal))?;
     let record = match locator.member {
         CommandDerivedMemberV1::AuditStarted => command.base().started_audit(),
         CommandDerivedMemberV1::AuditTerminal => command.base().terminal_audit(),

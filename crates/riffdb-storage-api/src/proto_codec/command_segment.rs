@@ -35,19 +35,19 @@ const COMMAND_CAPSULE_V7: &str = "riffdb.storage.v1.StoredCommandCapsuleV7";
 const COMMAND_CAPSULE_V8: &str = "riffdb.storage.v1.StoredCommandCapsuleV8";
 const COMMAND_SEGMENT_V1: &str = "riffdb.storage.v1.StoredCommandSegmentV1";
 const COMMAND_SEGMENT_V2: &str = "riffdb.storage.v1.StoredCommandSegmentV2";
-const COMMAND_SEGMENT_V3: &str = "riffdb.storage.v1.StoredCommandSegmentV3";
-const COMMAND_SEGMENT_V4: &str = "riffdb.storage.v1.StoredCommandSegmentV4";
-const COMMAND_SEGMENT_V5: &str = "riffdb.storage.v1.StoredCommandSegmentV5";
-const COMMAND_SEGMENT_V6: &str = "riffdb.storage.v1.StoredCommandSegmentV6";
-const COMMAND_SEGMENT_V7: &str = "riffdb.storage.v1.StoredCommandSegmentV7";
+pub(super) const COMMAND_SEGMENT_V3: &str = "riffdb.storage.v1.StoredCommandSegmentV3";
+pub(super) const COMMAND_SEGMENT_V4: &str = "riffdb.storage.v1.StoredCommandSegmentV4";
+pub(super) const COMMAND_SEGMENT_V5: &str = "riffdb.storage.v1.StoredCommandSegmentV5";
+pub(super) const COMMAND_SEGMENT_V6: &str = "riffdb.storage.v1.StoredCommandSegmentV6";
+pub(super) const COMMAND_SEGMENT_V7: &str = "riffdb.storage.v1.StoredCommandSegmentV7";
 const COMMAND_DERIVED_INDEX_CHECKPOINT_V1: &str =
     "riffdb.storage.v1.StoredCommandDerivedIndexCheckpointV1";
 
 const MANIFEST_DIGEST_LABEL: &[u8] = b"RIFFDB-COMMAND-SEGMENT-MANIFEST-V1\0";
-const SEGMENT_DIGEST_LABEL: &[u8] = b"RIFFDB-COMMAND-SEGMENT-V1\0";
+pub(super) const SEGMENT_DIGEST_LABEL: &[u8] = b"RIFFDB-COMMAND-SEGMENT-V1\0";
 const CHECKPOINT_DIGEST_LABEL: &[u8] = b"RIFFDB-COMMAND-DERIVED-INDEX-CHECKPOINT-V1\0";
 
-fn component_digest(label: &[u8], bytes: &[u8]) -> CommandSegmentDigestV1 {
+pub(super) fn component_digest(label: &[u8], bytes: &[u8]) -> CommandSegmentDigestV1 {
     let mut preimage = Vec::with_capacity(label.len() + bytes.len());
     preimage.extend_from_slice(label);
     preimage.extend_from_slice(bytes);

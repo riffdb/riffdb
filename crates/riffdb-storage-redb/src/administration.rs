@@ -3215,7 +3215,7 @@ fn service_link_is_valid_access(
             provenance_id,
         } => {
             let provenance_key = encode_provenance_key(provenance_id);
-            if let Some((segment, locator)) = access.command_derived_member(
+            if let Some((located, locator)) = access.command_derived_member(
                 riffdb_storage_api::CommandDerivedIndexKindV1::Provenance,
                 provenance_key.as_slice(),
             )? {
@@ -3224,10 +3224,7 @@ fn service_link_is_valid_access(
                 {
                     return Err(corrupt());
                 }
-                let command = segment
-                    .commands()
-                    .get(usize::from(locator.command_ordinal))
-                    .ok_or_else(corrupt)?;
+                let command = located.command();
                 return Ok(command.commit_sequence() == commit_sequence
                     && command.base().provenance().provenance_id() == provenance_id
                     && command.base().provenance().commit_sequence() == commit_sequence);
