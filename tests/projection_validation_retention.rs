@@ -36,6 +36,8 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 /// follow the event-free prefix, because an undelivered outbox event fences
 /// retention at its own sequence.
 const ALLOCATIONS: u64 = 3;
+/// The pause between projection status polls while the worker catches up.
+const STATUS_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 #[derive(Clone, Copy, Debug)]
 enum Profile {
@@ -383,8 +385,34 @@ async fn query(
 
 /// Requires the projection to answer a query at `sequence` with `rows` rows:
 /// it is still published, and it has applied through `sequence`.
+///
+/// The Standard prefix commits about 10,000 commands faster than the worker
+/// applies them, and one bounded query wait refuses as `StorageUnavailable`
+/// once the projection has advanced 64 times without reaching its required
+/// sequence. So this first waits, through the public status, until the
+/// published generation has applied through `sequence`, and only then
+/// queries; the query's own result is asserted exactly as before.
 async fn served_at(client: &mut RiffDbClient, writer: &CallMetadata, sequence: u64, rows: usize) {
     let started = Instant::now();
+    loop {
+        let published = status(client, writer)
+            .await
+            .published
+            .and_then(|published| published.frontier)
+            .and_then(|frontier| frontier.position);
+        if let Some(v1::frontier_position::Position::AppliedThrough(applied)) = published
+            && applied >= sequence
+        {
+            break;
+        }
+        assert!(
+            started.elapsed() < TIMEOUT,
+            "projection never applied through {sequence}: {published:?}"
+        );
+        // Load shaping between status polls, not synchronization: the loop
+        // synchronizes on the published frontier under TIMEOUT.
+        tokio::time::sleep(STATUS_POLL_INTERVAL).await;
+    }
     loop {
         match query(client, writer, sequence).await {
             v1::query_projection_response::Result::Ready(ready) => {
