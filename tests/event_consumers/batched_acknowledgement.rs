@@ -1864,3 +1864,140 @@ async fn riffdb_event_ack_answers_each_lease_over_hosted_and_stdio_mcp() -> Test
     let answers = acknowledge(&fixture, &mut client, &batch[4..], incarnation).await?;
     expect("the remaining leases", &answers, &repeated(APPLIED, 4))
 }
+
+/// Why `response` is not a redacted, non-retryable validation refusal of
+/// the caller's input: a tool error result whose public error names the
+/// `invalid_argument` class and `correct_request`, never the retryable
+/// internal `backend_response` error, and never echoing `submitted`.
+fn validation_refusal_defect(response: &serde_json::Value, submitted: &[String]) -> Option<String> {
+    if response.get("error").is_some() || response["result"]["isError"] != serde_json::json!(true) {
+        return Some(format!("not a tool error result: {response}"));
+    }
+    let Some(text) = response["result"]["content"][0]["text"].as_str() else {
+        return Some(format!("no error text: {response}"));
+    };
+    let Ok(error) = serde_json::from_str::<serde_json::Value>(text) else {
+        return Some(format!("error text is not JSON: {text}"));
+    };
+    if error["class"] != "invalid_argument" || error["recovery_action"] != "correct_request" {
+        return Some(format!("not the validation class: {text}"));
+    }
+    submitted
+        .iter()
+        .find(|value| text.contains(value.as_str()))
+        .map(|value| format!("the refusal echoes {value:?}: {text}"))
+}
+
+// req: CON-008
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fixed_tool_decode_refusals_are_validation_over_hosted_and_stdio_mcp() -> TestResult<()> {
+    let reservation = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let mcp = reservation.local_addr()?;
+    drop(reservation);
+    let fixture = fixture_serving("consumer-mcp-decode", 2, Some(mcp)).await?;
+    let mut client = connect(fixture.address).await?;
+    let (batch, incarnation) = pull(&fixture, &mut client, 2).await?;
+    if batch.len() != 2 {
+        return Err(failure(format!("the pull leased {} events", batch.len())));
+    }
+    // Each input passes its tool's input schema and fails fixed-tool
+    // decoding or the service request's own checks.
+    let zero = {
+        let mut arguments = mcp_ack_arguments(&fixture, &batch[..1], incarnation);
+        arguments["leases"][0]["event_id"] = serde_json::json!("0:0");
+        arguments
+    };
+    let single = |event_id: &str| {
+        let mut arguments = mcp_ack_arguments(&fixture, &batch[..1], incarnation);
+        let lease = arguments["leases"][0].clone();
+        let object = arguments
+            .as_object_mut()
+            .expect("tool arguments are an object");
+        object.remove("leases");
+        object.insert("event_id".to_owned(), serde_json::json!(event_id));
+        object.insert("lease_token".to_owned(), lease["lease_token"].clone());
+        arguments
+    };
+    let seek = {
+        let mut arguments = mcp_ack_arguments(&fixture, &batch[..1], incarnation);
+        let object = arguments
+            .as_object_mut()
+            .expect("tool arguments are an object");
+        object.remove("leases");
+        object.remove("history_incarnation");
+        object.insert("checkpoint".to_owned(), serde_json::json!("0:0"));
+        arguments
+    };
+    // A recognizable submitted value the refusal must not echo.
+    let canary = "Y2FuYXJ5LWtleQ==";
+    let token = lease_argument(&batch[0]);
+    let token = token
+        .split_once('=')
+        .map_or(token.as_str(), |(_, token)| token)
+        .to_owned();
+    let calls = [
+        (
+            "a descending pair",
+            "riffdb_event_ack",
+            mcp_ack_arguments(&fixture, &[batch[1].clone(), batch[0].clone()], incarnation),
+        ),
+        (
+            "a duplicate lease",
+            "riffdb_event_ack",
+            mcp_ack_arguments(&fixture, &[batch[0].clone(), batch[0].clone()], incarnation),
+        ),
+        ("event id 0:0", "riffdb_event_ack", zero),
+        ("a nack of event id 0:0", "riffdb_event_nack", single("0:0")),
+        (
+            "a nack of a malformed event id",
+            "riffdb_event_nack",
+            single("x:y"),
+        ),
+        ("a seek to checkpoint 0:0", "riffdb_event_seek", seek),
+        (
+            "an empty contract lineage",
+            "riffdb_entity_get",
+            serde_json::json!({
+                "contract": {"exact": {"contract_lineage": "", "contract_version": "1"}},
+                "entity_type_id": 1,
+                "entity_key": canary,
+                "fields": [],
+            }),
+        ),
+    ];
+    let submitted = vec!["0:0".to_owned(), "x:y".to_owned(), canary.to_owned(), token];
+    let call = |name: &str, arguments: &serde_json::Value, id: u64| {
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}
+        })
+    };
+
+    let session = mcp_session(mcp, &fixture.consumer_token)?;
+    let mut bridge = StdioBridge::spawn(&fixture, &fixture.consumer_token)?;
+    let mut defects = Vec::new();
+    for (id, (label, name, arguments)) in (2_u64..).zip(&calls) {
+        let message = call(name, arguments, id);
+        let (status, _, hosted) = mcp_post(mcp, &fixture.consumer_token, Some(&session), &message)?;
+        let hosted = hosted.ok_or_else(|| failure(format!("hosted MCP answered HTTP {status}")))?;
+        if let Some(defect) = validation_refusal_defect(&hosted, &submitted) {
+            defects.push(format!("hosted {name} with {label}: {defect}"));
+        }
+        let stdio = bridge.roundtrip(&message)?;
+        if let Some(defect) = validation_refusal_defect(&stdio, &submitted) {
+            defects.push(format!("stdio {name} with {label}: {defect}"));
+        }
+    }
+    drop(bridge);
+    if !defects.is_empty() {
+        return Err(failure(defects.join("\n")));
+    }
+    // Nothing was written: both leases are still live.
+    if checkpoint(&fixture, &mut client).await?.is_some() {
+        return Err(failure("a refused MCP call moved the checkpoint"));
+    }
+    let answers = acknowledge(&fixture, &mut client, &batch, incarnation).await?;
+    expect("the leases", &answers, &repeated(APPLIED, 2))
+}

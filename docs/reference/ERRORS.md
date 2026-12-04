@@ -135,7 +135,11 @@ foreign or obsolete handles, return `RDB-CURSOR-0101` without releasing a page.
 
 MCP invalid arguments return a redacted diagnostic with a JSON Pointer `path`,
 a stable `code`, and an `expected` description. It never echoes the rejected
-value. See [Application Errors](../getting-started/APPLICATION-ERRORS.md) for
+value. Arguments that pass the tool's input schema but that the tool cannot
+decode or convert, such as an unordered `riffdb_event_ack` batch, return a
+tool error result carrying a public validation error (`invalid_argument`,
+`correct_request`), never the retryable `RDB-MCP-BACKEND-RESPONSE` internal
+error, on hosted `/mcp` and `riffdb-mcp` alike. See [Application Errors](../getting-started/APPLICATION-ERRORS.md) for
 language binding behavior.
 
 ## Operator remedies

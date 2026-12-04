@@ -200,6 +200,17 @@ are not part of the `v0.2.5` artifacts.
     before this change are refused as invalid input. Regenerate every
     application's bindings. Negative acknowledgement and
     contextual-subscription acknowledgement are unchanged and take one lease.
+- **Fixed: MCP refuses a tool argument it cannot decode as validation, not
+  as a retryable internal error (`MCP-023`).** A hosted `/mcp` or
+  `riffdb-mcp` tool call whose arguments pass the tool's input schema but that
+  the tool cannot decode or convert (for example a descending or duplicated
+  `riffdb_event_ack` batch, or event id `0:0`) used to fail with JSON-RPC
+  `-32603` and the retryable `RDB-MCP-BACKEND-RESPONSE` internal error, so an
+  agent retried a request that could never succeed. It is now a tool error
+  result whose public error has class `invalid_argument` and recovery action
+  `correct_request`, names no submitted value, and writes nothing. This
+  covers every fixed tool and the input of generated command and named-query
+  tools on both MCP surfaces.
 - **Outbox and event-consumer transitions commit through the journal
   (`ADR-0418`, `WP-1012`).** Under the `standard` profile every outbox claim,
   renewal, success, retry and dead letter, and every event-consumer lease,

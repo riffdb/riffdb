@@ -74,6 +74,14 @@ Invalid tool arguments return one redacted
 classifies the first deterministic violation, and `expected` describes public
 schema shape. The error never echoes the submitted value.
 
+Arguments that pass the input schema but that a tool still cannot accept (for
+example a `riffdb_event_ack` batch that is not in strictly ascending event
+order, or event id `0:0`) return a tool error result (`isError: true`) whose
+public error has `class` `invalid_argument` and `recovery_action`
+`correct_request`. Correct the arguments before calling again: resubmitting
+them cannot succeed. This refusal never echoes the submitted value either,
+and the call writes nothing.
+
 When a tool call fails with JSON-RPC `-32603` (`"MCP request failed"`), RiffDB
 attaches a structured `riffdb.mcp.internal-error/v1` object in `error.data`
 containing a stable `code` (`RDB-MCP-OUTPUT-SCHEMA-MISMATCH`,

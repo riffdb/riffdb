@@ -25,7 +25,7 @@ use riffdb_api_mcp::{
 };
 use riffdb_client_rust::{
     ApplicationContract, ApplicationValue, CallMetadata, ClientError, DetailsFreeStatus,
-    NamedQuery, RiffDbClient, generate_request_id, v1,
+    NamedQuery, ProtocolFailureKind, RiffDbClient, generate_request_id, v1,
 };
 
 use crate::response;
@@ -1069,10 +1069,12 @@ impl PublicGrpcMcpBackend {
         tag: u8,
         request: &McpToolInvocation,
     ) -> Result<McpToolResult, McpBackendError> {
+        // A schema-valid argument that decoding or its gRPC conversion
+        // refuses is the caller's to correct, never a backend defect.
         let request = decode_fixed_tool_request(tag, request.arguments())
-            .map_err(|_| McpBackendError::InvalidResponse)?;
+            .map_err(|_| McpBackendError::invalid_input())?;
         let request = wire::fixed_request_to_proto(request_id, request)
-            .map_err(|_| McpBackendError::InvalidResponse)?;
+            .map_err(|_| McpBackendError::invalid_input())?;
         let mut client = self.clone_client();
         match request {
             FixedGrpcRequest::ValidateContract(request) => response::validate_contract(
@@ -1351,9 +1353,9 @@ impl PublicGrpcMcpBackend {
         expected_command_id: u32,
     ) -> Result<McpToolResult, McpBackendError> {
         let fields = decode_dynamic_command_input(request.arguments(), definition.input_schema())
-            .map_err(|_| McpBackendError::InvalidResponse)?;
+            .map_err(|_| McpBackendError::invalid_input())?;
         let input = wire::submitted_record_to_proto(fields)
-            .map_err(|_| McpBackendError::InvalidResponse)?;
+            .map_err(|_| McpBackendError::invalid_input())?;
         reject_cancelled(invocation)?;
         let request_id = fresh_public_request_id().map_err(|_| McpBackendError::InvalidResponse)?;
         let mut client = self.client.clone();
@@ -1411,7 +1413,7 @@ impl PublicGrpcMcpBackend {
         let mut arguments = request
             .arguments()
             .deserialize::<BTreeMap<String, serde_json::Value>>()
-            .map_err(|_| McpBackendError::InvalidResponse)?;
+            .map_err(|_| McpBackendError::invalid_input())?;
         let cursor = match pagination_parameter.as_deref() {
             None => None,
             Some(parameter) => match arguments.remove(parameter) {
@@ -1425,13 +1427,13 @@ impl PublicGrpcMcpBackend {
                 }
                 Some(serde_json::Value::String(value)) => {
                     let bytes = decode_application_query_cursor(&value)
-                        .map_err(|_| McpBackendError::InvalidResponse)?;
+                        .map_err(|_| McpBackendError::invalid_input())?;
                     if encode_application_query_cursor(bytes) != value {
-                        return Err(McpBackendError::InvalidResponse);
+                        return Err(McpBackendError::invalid_input());
                     }
                     Some(value)
                 }
-                Some(_) => return Err(McpBackendError::InvalidResponse),
+                Some(_) => return Err(McpBackendError::invalid_input()),
             },
         };
         let input_schema_json: serde_json::Value =
@@ -1458,7 +1460,7 @@ impl PublicGrpcMcpBackend {
             parameters,
             cursor,
         )
-        .map_err(|_| McpBackendError::InvalidResponse)?;
+        .map_err(|_| McpBackendError::invalid_input())?;
         reject_cancelled(invocation)?;
         let mut client = self.client.clone();
         let result = client
@@ -1468,8 +1470,10 @@ impl PublicGrpcMcpBackend {
                 riffdb_client_rust::ApplicationClientError::Client(error) => {
                     map_client_error(error)
                 }
-                riffdb_client_rust::ApplicationClientError::InvalidInput
-                | riffdb_client_rust::ApplicationClientError::InvalidResponse
+                riffdb_client_rust::ApplicationClientError::InvalidInput => {
+                    McpBackendError::invalid_input()
+                }
+                riffdb_client_rust::ApplicationClientError::InvalidResponse
                 | riffdb_client_rust::ApplicationClientError::IdentifierUnavailable => {
                     McpBackendError::InvalidResponse
                 }
@@ -1650,6 +1654,13 @@ pub(crate) fn map_client_error(error: ClientError) -> McpBackendError {
             McpBackendError::AuthenticationLost
         }
         ClientError::DetailsFree(DetailsFreeStatus::Cancelled) => McpBackendError::Cancelled,
+        // The SDK refused, before sending, the request the bridge built from
+        // the caller's schema-valid arguments: the caller's to correct.
+        ClientError::Protocol(failure)
+            if failure.kind() == ProtocolFailureKind::InvalidOutboundMessage =>
+        {
+            McpBackendError::invalid_input()
+        }
         ClientError::DetailsFree(_)
         | ClientError::Protocol(_)
         | ClientError::IdentifierGeneration(_)
@@ -2168,7 +2179,7 @@ fn application_query_value(
             .as_u64()
             .map(ApplicationValue::U64)
             .or_else(|| value.as_i64().map(ApplicationValue::I64))
-            .ok_or(McpBackendError::InvalidResponse),
+            .ok_or_else(McpBackendError::invalid_input),
         serde_json::Value::String(value) => Ok(ApplicationValue::String(value)),
         serde_json::Value::Array(values) => {
             let is_vector = schema.is_some_and(json_schema_is_vector)
@@ -2181,17 +2192,17 @@ fn application_query_value(
                 let components = values
                     .into_iter()
                     .map(|item| {
-                        let raw = item.as_f64().ok_or(McpBackendError::InvalidResponse)?;
+                        let raw = item.as_f64().ok_or_else(McpBackendError::invalid_input)?;
                         let component = raw as f32;
                         component
                             .is_finite()
                             .then_some(component)
-                            .ok_or(McpBackendError::InvalidResponse)
+                            .ok_or_else(McpBackendError::invalid_input)
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 return riffdb_client_rust::CanonicalVector::new(components)
                     .map(ApplicationValue::Vector)
-                    .map_err(|_| McpBackendError::InvalidResponse);
+                    .map_err(|_| McpBackendError::invalid_input());
             }
             let item_schema = schema
                 .map(unwrap_optional_json_schema)

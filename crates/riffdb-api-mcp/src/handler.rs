@@ -1211,6 +1211,26 @@ pub enum McpBackendError {
     Cancelled,
 }
 
+impl McpBackendError {
+    /// A tool argument that passed its input schema but that fixed-tool
+    /// decoding, or the service request built from it, refuses.
+    ///
+    /// The caller must correct the request, so this is the public
+    /// validation class (`InvalidValue` at the root, the class a service-side
+    /// refusal of the same input carries), never the retryable
+    /// [`McpBackendError::InvalidResponse`] backend defect. It names no
+    /// submitted value.
+    #[must_use]
+    pub fn invalid_input() -> Self {
+        Self::Public(PublicError::validation(
+            riffdb_errors::ValidationIssues::one(riffdb_errors::ValidationIssue::new(
+                riffdb_errors::ValidationCode::InvalidValue,
+                riffdb_errors::ValidationPath::root(),
+            )),
+        ))
+    }
+}
+
 impl fmt::Debug for McpBackendError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
