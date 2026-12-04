@@ -3439,6 +3439,15 @@ pub(crate) mod fixture {
     }
 
     /// Whether the file named by the environment variable `name` exists.
+    /// Raised once the daemon begins stopping a follower generation.
+    static CROSSING_STOPPED: AtomicBool = AtomicBool::new(false);
+
+    /// Releases a held `Fork` crossing: the daemon is stopping its follower
+    /// generation.
+    pub(crate) fn release_crossing_at_stop() {
+        CROSSING_STOPPED.store(true, Ordering::Release);
+    }
+
     fn held(name: &str) -> bool {
         std::env::var_os(name).is_some_and(|path| PathBuf::from(path).exists())
     }
@@ -3568,8 +3577,10 @@ pub(crate) mod fixture {
     /// `RIFFDB_TEST_CROSSING_HOLD` exists, a follower whose designee refused
     /// its lineage as foreign keeps its generation, serving reads and
     /// acknowledging nothing, before it ends it to cross. Reports `crossing-held` once, then
-    /// `crossing-released` on the file's removal; it gives up after two
-    /// minutes, so a lost release cannot hold a daemon forever.
+    /// `crossing-released` on the file's removal or once the daemon stops its
+    /// follower generation (so a stop races the crossing's own end at a
+    /// fixed point); it gives up after two minutes, so a lost release cannot
+    /// hold a daemon forever.
     pub(crate) async fn hold_fork_crossing() {
         if !held("RIFFDB_TEST_CROSSING_HOLD") {
             return;
@@ -3577,7 +3588,7 @@ pub(crate) mod fixture {
         observe("crossing-held");
         let mut tick = tokio::time::interval(Duration::from_millis(10));
         for _ in 0..12_000 {
-            if !held("RIFFDB_TEST_CROSSING_HOLD") {
+            if !held("RIFFDB_TEST_CROSSING_HOLD") || CROSSING_STOPPED.load(Ordering::Acquire) {
                 break;
             }
             tick.tick().await;

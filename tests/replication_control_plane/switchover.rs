@@ -748,3 +748,57 @@ async fn a_reused_switchover_request_id_with_another_target_is_refused() {
     voters.stop(1);
     voters.stop(2);
 }
+
+/// WP-984 (ADR-0410 decision 2, Amendment 5 decision 3): a follower offered
+/// the target's switchover anchor ends its receiver to cross in place. A
+/// clean stop that reaches the daemon before the crossing restart is a clean
+/// stop, with the store kept for the next start to cross. The crossing is
+/// held, and released by the stop itself, so the stop always wins.
+/// RED: the daemon exited unsuccessfully with `replication_source`
+/// (`ForeignLineage`), the receiver's crossing request.
+// req: CPC-013
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_follower_stopped_before_it_crosses_the_switchover_anchor_stops_cleanly() {
+    let deadline = Instant::now() + 10 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare_with(0xae, true).await;
+    let held = voters.fixture.root().join("crossing.hold");
+    std::fs::write(&held, b"").unwrap();
+    let held_path = held.to_str().unwrap().to_owned();
+    voters
+        .form_each(
+            &[],
+            [&[], &[("RIFFDB_TEST_CROSSING_HOLD", held_path.as_str())]],
+            deadline,
+        )
+        .await;
+    let written = released_on(&voters, 1, 0xae, deadline)
+        .await
+        .commit_sequence
+        .unwrap();
+    super::deposed::applied_by_both(&voters, written, deadline).await;
+    loop {
+        let answer = switchover(&voters, 1, 2, fresh_request_id()).await;
+        if !matches!(answer, Ok(Err(v1::ClusterRefusal::TargetBehind))) {
+            assert_eq!(
+                answer
+                    .expect("the primary answers")
+                    .expect("the switchover is served")
+                    .designated_node_id,
+                2
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "node 2 never caught up");
+    }
+    expect_line(
+        voters.node(3),
+        &format!("{OBSERVED}\tcrossing-held"),
+        deadline,
+    );
+    // The stop releases the hold: the receiver ends to cross while the
+    // daemon is already stopping, and the daemon exits successfully.
+    voters.stop(3);
+    std::fs::remove_file(&held).unwrap();
+    voters.stop(1);
+    voters.stop(2);
+}

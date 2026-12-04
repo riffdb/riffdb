@@ -37,11 +37,22 @@ impl RunningFollowerGeneration {
         self.service.active_generation_routes()
     }
     pub(super) async fn shutdown(self) -> Result<(), DaemonError> {
-        let worker = self
-            .worker
-            .shutdown()
-            .await
-            .map_err(DaemonError::Replication);
+        #[cfg(feature = "test-fixtures")]
+        crate::control_plane_host::fixture::release_crossing_at_stop();
+        let worker = match self.worker.shutdown().await {
+            // A receiver that ended to cross its designee's anchor in place,
+            // or to rebuild under it, kept its store and asked its generation
+            // to restart. A stop that wins over that restart is clean: the
+            // next start opens at the same point and is answered the same
+            // way (ADR-0410 decision 2, Amendment 5 decision 3).
+            Err(
+                ReplicationFailure::Source(
+                    riffdb_service::ReplicationStreamErrorV3::ForeignLineage,
+                )
+                | ReplicationFailure::BehindForkAnchor,
+            ) if crate::control_plane_host::fork_crossing_requested() => Ok(()),
+            ended => ended.map_err(DaemonError::Replication),
+        };
         let service = self
             .service
             .shutdown()
