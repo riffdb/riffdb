@@ -148,8 +148,14 @@ where
             ));
         }
         match attempt.recheck_selected_fault_policy(&awaiting, &current) {
-            Ok(true) => {}
-            Ok(false) => {
+            Ok(crate::command_observation_policy::ObservationRecheck::Unchanged) => {}
+            Ok(crate::command_observation_policy::ObservationRecheck::Changed) => {
+                awaiting.abandon();
+                return ExecutionFailureCurrentDecision::Retry(Box::new(
+                    attempt.recover_pending_after_proven_rollback(),
+                ));
+            }
+            Ok(crate::command_observation_policy::ObservationRecheck::Denied) => {
                 awaiting.abandon();
                 return ExecutionFailureCurrentDecision::PolicyDenied;
             }

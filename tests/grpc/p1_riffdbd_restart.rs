@@ -2824,30 +2824,113 @@ contract CommandReadPolicy version 1 {
     set marker.seen = true
     return Marked { document: doc }
   }
+  command PeekMarker {
+    input org_id: uuid
+    input marker_id: uuid
+    read Marker(org_id, marker_id) as marker else NoMarker {}
+    return MarkerFound {}
+  }
+  entity Item {
+    key (org_id: uuid, item_id: uuid)
+    field owner_id: uuid
+    field available: i64
+    field listed: bool
+    delete_policy no_inbound
+  }
+  aggregate Items {
+    root Item
+    partition_by org_id
+    conflict_key (org_id, item_id)
+  }
+  row policy ItemAccess on Item {
+    allow read when owner_id == principal.id || listed == true
+    allow create when owner_id == principal.id
+    allow update when owner_id == principal.id
+    allow delete when owner_id == principal.id
+  }
+  command CreateItem {
+    input request_key: string<128>
+    input org_id: uuid
+    input item_id: uuid
+    input owner_id: uuid
+    input available: i64
+    input listed: bool
+    idempotency_key request_key
+    create Item(org_id, item_id) as item else ItemExists {}
+    set item.owner_id = owner_id
+    set item.available = available
+    set item.listed = listed
+    return ItemCreated {}
+  }
+  command PeekItem {
+    input org_id: uuid
+    input item_id: uuid
+    read Item(org_id, item_id) as item else NoItem {}
+    return ItemSeen { available: item.available }
+  }
+  command TakeItem {
+    input request_key: string<128>
+    input org_id: uuid
+    input item_id: uuid
+    input quantity: i64
+    idempotency_key request_key
+    mutate Item(org_id, item_id) as item else NoItem {}
+    require in_stock: item.available >= quantity else OutOfStock { available: item.available }
+    set item.available = item.available - quantity
+    return Taken { available: item.available }
+  }
+  command BumpItem {
+    input request_key: string<128>
+    input org_id: uuid
+    input item_id: uuid
+    input quantity: i64
+    idempotency_key request_key
+    mutate Item(org_id, item_id) as item else NoItem {}
+    set item.available = item.available + quantity
+    return Taken { available: item.available }
+  }
+  command DropItem {
+    input request_key: string<128>
+    input org_id: uuid
+    input item_id: uuid
+    idempotency_key request_key
+    delete Item(org_id, item_id) as item else NoItem {}
+    return Dropped {}
+  }
+  command EnsureItem {
+    input request_key: string<128>
+    input org_id: uuid
+    input item_id: uuid
+    input owner_id: uuid
+    idempotency_key request_key
+    init_or_mutate Item(org_id, item_id) as item initialize {
+      owner_id: owner_id,
+      available: 0,
+      listed: false,
+    }
+    return Ensured {}
+  }
 }
 "#;
 const COMMAND_READ_POLICY_OWNER: &str = "018f0000-0000-7000-8000-000000000201";
 const COMMAND_READ_POLICY_OUTSIDER: &str = "018f0000-0000-7000-8000-000000000202";
 const COMMAND_READ_POLICY_SECRET: &str = "owner-only-secret";
 
-/// Issues one row-policy-bound capability for `principal_id` that may invoke
-/// only `command_name`, with the `Ownership` operations in `operations`.
-async fn command_read_policy_capability(
+/// Issues one capability for `principal_id` that may invoke `commands`, with
+/// one row-policy binding per `(entity, policy, operations)`, or no
+/// row-policy grant at all when `policies` is `None`. Returns its metadata
+/// and capability id.
+async fn row_policy_capability(
     client: &mut RiffDbClient,
     admin: &CallMetadata,
     bundle: &riffdb_contract_ir::ContractBundle,
     principal_id: &str,
-    command_name: &str,
-    operations: Vec<i32>,
-) -> TestResult<CallMetadata> {
+    commands: &[&str],
+    policies: Option<Vec<(&str, &str, Vec<i32>)>>,
+) -> TestResult<(CallMetadata, Vec<u8>)> {
     use v1::capability_permission::Permission;
 
     let lineage = bundle.lineage().as_str().to_owned();
-    let command = bundle
-        .commands()
-        .iter()
-        .find(|command| command.name() == command_name)
-        .expect("policy fixture command");
     let role = vec![0x63; 32];
     let field_visibility = bundle
         .schema()
@@ -2869,12 +2952,60 @@ async fn command_read_policy_capability(
             }
         })
         .collect();
-    let document = bundle
-        .schema()
-        .entities()
+    // The wire grant is canonical: command permissions by stable id, then
+    // the role identity.
+    let mut command_ids = commands
         .iter()
-        .find(|entity| entity.name() == "Document")
-        .expect("Document entity");
+        .map(|name| {
+            bundle
+                .commands()
+                .iter()
+                .find(|command| command.name() == *name)
+                .expect("policy fixture command")
+                .command_id()
+                .get()
+        })
+        .collect::<Vec<_>>();
+    command_ids.sort_unstable();
+    let mut permissions = command_ids
+        .into_iter()
+        .map(|stable_id| {
+            Permission::InvokeCommand(v1::LineageScopedStableId {
+                contract_lineage: lineage.clone(),
+                stable_id,
+            })
+        })
+        .collect::<Vec<_>>();
+    if policies.is_some() {
+        permissions.push(Permission::ApplicationRoleIdentity(role.clone()));
+    }
+    let row_policy = policies.map(|policies| v1::CapabilityRowPolicyGrant {
+        application_role_hash: role,
+        principal_facts: vec![],
+        policies: {
+            let mut bindings: Vec<v1::CapabilityRowPolicyBinding> = policies
+                .into_iter()
+                .map(
+                    |(entity, policy, operations)| v1::CapabilityRowPolicyBinding {
+                        contract_lineage: lineage.clone(),
+                        policy_name: policy.to_owned(),
+                        entity_type_id: bundle
+                            .schema()
+                            .entities()
+                            .iter()
+                            .find(|candidate| candidate.name() == entity)
+                            .expect("policy fixture entity")
+                            .id()
+                            .get(),
+                        operations,
+                    },
+                )
+                .collect();
+            // The wire grant is canonical: ordered by entity type id.
+            bindings.sort_by_key(|binding| binding.entity_type_id);
+            bindings
+        },
+    });
     let grant = v1::CapabilityGrant {
         tenant_scope: Some(v1::TenantScope {
             scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),
@@ -2882,38 +3013,24 @@ async fn command_read_policy_capability(
         partition_scope: Some(v1::PartitionScope {
             scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
         }),
-        permissions: [
-            Permission::InvokeCommand(v1::LineageScopedStableId {
-                contract_lineage: lineage.clone(),
-                stable_id: command.command_id().get(),
-            }),
-            Permission::ApplicationRoleIdentity(role.clone()),
-        ]
-        .into_iter()
-        .map(|permission| v1::CapabilityPermission {
-            permission: Some(permission),
-        })
-        .collect(),
+        permissions: permissions
+            .into_iter()
+            .map(|permission| v1::CapabilityPermission {
+                permission: Some(permission),
+            })
+            .collect(),
         field_visibility,
         max_scan_rows: 100,
-        row_policy: Some(v1::CapabilityRowPolicyGrant {
-            application_role_hash: role,
-            principal_facts: vec![],
-            policies: vec![v1::CapabilityRowPolicyBinding {
-                contract_lineage: lineage,
-                policy_name: "Ownership".to_owned(),
-                entity_type_id: document.id().get(),
-                operations,
-            }],
-        }),
+        row_policy,
         ..Default::default()
     };
+    let capability_id = generate_capability_id()?.as_bytes().to_vec();
     let created = client
         .create_capability(
             v1::CreateCapabilityRequest {
                 request_id: fresh_request_id_bytes()?,
                 mode: v1::CapabilityCreateMode::Normal as i32,
-                capability_id: generate_capability_id()?.as_bytes().to_vec(),
+                capability_id: capability_id.clone(),
                 principal_id: principal_id.to_owned(),
                 actor_kind: v1::ActorKind::Service as i32,
                 requested_lifetime_seconds: 3600,
@@ -2923,205 +3040,637 @@ async fn command_read_policy_capability(
             admin,
         )
         .await?;
-    normal_capability_metadata(created)
+    Ok((normal_capability_metadata(created)?, capability_id))
 }
 
-/// Boots the policy contract, has `COMMAND_READ_POLICY_OWNER` store one
-/// `Document` it owns, and issues a capability for
-/// `COMMAND_READ_POLICY_OUTSIDER` that may invoke `command_name` under the
-/// `Ownership` row policy with read authority only.
-async fn command_read_policy_fixture(
-    temporary: &TemporaryDirectory,
-    command_name: &str,
-) -> TestResult<(
-    ServerProcess,
-    riffdb_client_rust::StableApplicationClient,
-    CallMetadata,
-)> {
-    use riffdb_client_rust::{
-        ApplicationCommand, ApplicationUuid, ApplicationValue, StableApplicationClient,
-    };
-    use std::collections::BTreeMap;
+/// One booted command-row-policy contract (ADR-0424): `COMMAND_READ_POLICY_OWNER`
+/// stores one `Document` it owns and the `Item` rows `HIDDEN_ITEM` (unlisted)
+/// and `LISTED_ITEM` (listed, so anyone may read it but only its owner may
+/// change it); `MISSING_ITEM` is never written.
+struct CommandPolicyFixture {
+    process: ServerProcess,
+    client: RiffDbClient,
+    admin: CallMetadata,
+    bundle: riffdb_contract_ir::ContractBundle,
+    stable: riffdb_client_rust::StableApplicationClient,
+    owner: CallMetadata,
+}
 
-    let (process, address, mut client, admin) =
-        bootstrap_contract_process(temporary, COMMAND_READ_POLICY_SOURCE).await?;
-    let bundle = compile_contract_source(COMMAND_READ_POLICY_SOURCE)?;
-    let owner = command_read_policy_capability(
-        &mut client,
-        &admin,
-        &bundle,
-        COMMAND_READ_POLICY_OWNER,
-        "CreateDocument",
-        vec![v1::CapabilityRowPolicyOperation::Create as i32],
-    )
-    .await?;
-    let mut stable =
-        StableApplicationClient::connect(Endpoint::from_shared(format!("http://{address}"))?)
-            .await?;
-    let created = stable
+const POLICY_ORG: u8 = 0x61;
+const HIDDEN_ITEM: u8 = 0x71;
+const LISTED_ITEM: u8 = 0x72;
+const MISSING_ITEM: u8 = 0x7f;
+const ITEM_COMMANDS: [&str; 5] = ["PeekItem", "TakeItem", "BumpItem", "DropItem", "EnsureItem"];
+
+fn policy_uuid(byte: u8) -> riffdb_client_rust::ApplicationValue {
+    riffdb_client_rust::ApplicationValue::Uuid(riffdb_client_rust::ApplicationUuid::from_bytes(
+        [byte; 16],
+    ))
+}
+
+fn policy_text(value: &str) -> riffdb_client_rust::ApplicationValue {
+    riffdb_client_rust::ApplicationValue::String(value.to_owned())
+}
+
+fn all_item_operations() -> Vec<i32> {
+    vec![
+        v1::CapabilityRowPolicyOperation::Read as i32,
+        v1::CapabilityRowPolicyOperation::Create as i32,
+        v1::CapabilityRowPolicyOperation::Update as i32,
+        v1::CapabilityRowPolicyOperation::Delete as i32,
+    ]
+}
+
+/// Executes one command through the stable application client (the SDK
+/// driver over real gRPC).
+async fn invoke_policy_command(
+    stable: &mut riffdb_client_rust::StableApplicationClient,
+    capability: &CallMetadata,
+    name: &str,
+    inputs: Vec<(&str, riffdb_client_rust::ApplicationValue)>,
+) -> TestResult<
+    Result<
+        riffdb_client_rust::ApplicationCommandResult,
+        riffdb_client_rust::ApplicationClientError,
+    >,
+> {
+    use riffdb_client_rust::ApplicationCommand;
+    Ok(stable
         .execute_command(
             ApplicationCommand::new(
-                "CreateDocument",
+                name,
                 Some(1),
-                BTreeMap::from([
-                    (
-                        "request_key".into(),
-                        ApplicationValue::String("owner-document".into()),
-                    ),
-                    (
-                        "org_id".into(),
-                        ApplicationValue::Uuid(ApplicationUuid::from_bytes([0x61; 16])),
-                    ),
-                    (
-                        "doc_id".into(),
-                        ApplicationValue::Uuid(ApplicationUuid::from_bytes([0x62; 16])),
-                    ),
-                    (
-                        "owner_id".into(),
-                        ApplicationValue::Uuid(ApplicationUuid::from_text(
-                            COMMAND_READ_POLICY_OWNER,
-                        )?),
-                    ),
-                    (
-                        "secret".into(),
-                        ApplicationValue::String(COMMAND_READ_POLICY_SECRET.into()),
-                    ),
-                ]),
+                inputs
+                    .into_iter()
+                    .map(|(field, value)| (field.to_owned(), value))
+                    .collect(),
             )?,
             one_attempt(),
-            &owner,
+            capability,
         )
-        .await?;
-    assert_eq!(created.outcome.as_deref(), Some("Created"));
-    let outsider = command_read_policy_capability(
-        &mut client,
-        &admin,
-        &bundle,
-        COMMAND_READ_POLICY_OUTSIDER,
-        command_name,
-        vec![v1::CapabilityRowPolicyOperation::Read as i32],
-    )
-    .await?;
-    Ok((process, stable, outsider))
+        .await)
 }
 
-/// A hidden row is withheld when the command either answers as if it were
-/// absent (`Missing`) or is refused as unauthorized; any other result,
-/// above all the success outcome carrying the row, releases it.
-fn assert_hidden_row_withheld(
+impl CommandPolicyFixture {
+    async fn boot(temporary: &TemporaryDirectory) -> TestResult<Self> {
+        use riffdb_client_rust::{ApplicationUuid, ApplicationValue, StableApplicationClient};
+
+        let (process, address, mut client, admin) =
+            bootstrap_contract_process(temporary, COMMAND_READ_POLICY_SOURCE).await?;
+        let bundle = compile_contract_source(COMMAND_READ_POLICY_SOURCE)?;
+        let (owner, _) = row_policy_capability(
+            &mut client,
+            &admin,
+            &bundle,
+            COMMAND_READ_POLICY_OWNER,
+            &[
+                "CreateDocument",
+                "PeekMarker",
+                "CreateItem",
+                "PeekItem",
+                "TakeItem",
+                "BumpItem",
+                "DropItem",
+                "EnsureItem",
+            ],
+            Some(vec![
+                (
+                    "Document",
+                    "Ownership",
+                    vec![
+                        v1::CapabilityRowPolicyOperation::Read as i32,
+                        v1::CapabilityRowPolicyOperation::Create as i32,
+                    ],
+                ),
+                ("Item", "ItemAccess", all_item_operations()),
+            ]),
+        )
+        .await?;
+        let mut stable =
+            StableApplicationClient::connect(Endpoint::from_shared(format!("http://{address}"))?)
+                .await?;
+        let owner_id =
+            ApplicationValue::Uuid(ApplicationUuid::from_text(COMMAND_READ_POLICY_OWNER)?);
+        let created = invoke_policy_command(
+            &mut stable,
+            &owner,
+            "CreateDocument",
+            vec![
+                ("request_key", policy_text("owner-document")),
+                ("org_id", policy_uuid(POLICY_ORG)),
+                ("doc_id", policy_uuid(0x62)),
+                ("owner_id", owner_id.clone()),
+                ("secret", policy_text(COMMAND_READ_POLICY_SECRET)),
+            ],
+        )
+        .await??;
+        assert_eq!(created.outcome.as_deref(), Some("Created"));
+        for (item, listed) in [(HIDDEN_ITEM, false), (LISTED_ITEM, true)] {
+            let created = invoke_policy_command(
+                &mut stable,
+                &owner,
+                "CreateItem",
+                vec![
+                    ("request_key", policy_text(&format!("owner-item-{item}"))),
+                    ("org_id", policy_uuid(POLICY_ORG)),
+                    ("item_id", policy_uuid(item)),
+                    ("owner_id", owner_id.clone()),
+                    ("available", ApplicationValue::I64(5)),
+                    ("listed", ApplicationValue::Bool(listed)),
+                ],
+            )
+            .await??;
+            assert_eq!(created.outcome.as_deref(), Some("ItemCreated"));
+        }
+        Ok(Self {
+            process,
+            client,
+            admin,
+            bundle,
+            stable,
+            owner,
+        })
+    }
+
+    /// A capability for the outsider that may invoke `commands` with every
+    /// `ItemAccess` operation and Read over `Document`.
+    async fn outsider(&mut self, commands: &[&str]) -> TestResult<CallMetadata> {
+        row_policy_capability(
+            &mut self.client,
+            &self.admin,
+            &self.bundle,
+            COMMAND_READ_POLICY_OUTSIDER,
+            commands,
+            Some(vec![
+                (
+                    "Document",
+                    "Ownership",
+                    vec![v1::CapabilityRowPolicyOperation::Read as i32],
+                ),
+                ("Item", "ItemAccess", all_item_operations()),
+            ]),
+        )
+        .await
+        .map(|(metadata, _)| metadata)
+    }
+
+    async fn run(
+        &mut self,
+        capability: &CallMetadata,
+        name: &str,
+        inputs: Vec<(&str, riffdb_client_rust::ApplicationValue)>,
+    ) -> TestResult<
+        Result<
+            riffdb_client_rust::ApplicationCommandResult,
+            riffdb_client_rust::ApplicationClientError,
+        >,
+    > {
+        invoke_policy_command(&mut self.stable, capability, name, inputs).await
+    }
+
+    /// The owner's view of one item's `available`, or `None` when absent.
+    async fn owner_available(&mut self, item: u8) -> TestResult<Option<i64>> {
+        let owner = self.owner.clone();
+        let seen = self
+            .run(
+                &owner,
+                "PeekItem",
+                vec![
+                    ("org_id", policy_uuid(POLICY_ORG)),
+                    ("item_id", policy_uuid(item)),
+                ],
+            )
+            .await??;
+        Ok(match seen.outcome.as_deref() {
+            Some("NoItem") => None,
+            Some("ItemSeen") => Some(item_available(&seen)?),
+            other => return Err(format!("unexpected owner peek outcome {other:?}").into()),
+        })
+    }
+
+    async fn stored_outcome(
+        &mut self,
+        capability: &CallMetadata,
+        command_name: &str,
+        key: &str,
+    ) -> TestResult<Option<v1::ExecuteCommandResponse>> {
+        let response = self
+            .client
+            .get_outcome(
+                v1::GetOutcomeRequest {
+                    request_id: fresh_request_id_bytes()?,
+                    contract_lineage: self.bundle.lineage().as_str().to_owned(),
+                    command_name: command_name.to_owned(),
+                    idempotency_key: key.to_owned(),
+                    outcome_uri: None,
+                },
+                capability,
+            )
+            .await?;
+        Ok(match response.result {
+            Some(v1::get_outcome_response::Result::Found(found)) => Some(found),
+            Some(v1::get_outcome_response::Result::NotFound(_)) | None => None,
+        })
+    }
+}
+
+fn item_available(result: &riffdb_client_rust::ApplicationCommandResult) -> TestResult<i64> {
+    let Some(riffdb_client_rust::ApplicationValue::Record(fields)) = &result.outcome_value else {
+        return Err(format!("outcome carries no record: {:?}", result.outcome_value).into());
+    };
+    match fields.get("available") {
+        Some(riffdb_client_rust::ApplicationValue::I64(value)) => Ok(*value),
+        other => Err(format!("outcome carries no available field: {other:?}").into()),
+    }
+}
+
+/// The outcome name, its value and whether it replayed: everything a caller
+/// can observe of one answered command.
+fn observed_answer(
+    result: &riffdb_client_rust::ApplicationCommandResult,
+) -> (Option<String>, String, bool) {
+    (
+        result.outcome.clone(),
+        format!("{:?}", result.outcome_value),
+        result.replayed,
+    )
+}
+
+fn assert_authorization_denied(
     result: Result<
         riffdb_client_rust::ApplicationCommandResult,
         riffdb_client_rust::ApplicationClientError,
     >,
-    success_outcome: &str,
+    context: &str,
 ) {
     match result {
-        Ok(result) => {
-            assert!(
-                !format!("{:?}", result.outcome_value).contains(COMMAND_READ_POLICY_SECRET),
-                "the outsider received another owner's hidden Document through {success_outcome}: \
-                 {:?}",
-                result.outcome_value
-            );
-            assert_eq!(
-                result.outcome.as_deref(),
-                Some("Missing"),
-                "a hidden row must be indistinguishable from absence"
-            );
-        }
         Err(riffdb_client_rust::ApplicationClientError::Client(
             riffdb_client_rust::ClientError::Application(error),
         )) => assert_eq!(
             error.code(),
             riffdb_errors::ApplicationErrorCode::AuthorizationDenied,
-            "a refusal of the hidden row must be an authorization denial"
+            "{context}"
         ),
-        Err(error) => panic!("unexpected failure instead of a policy decision: {error:?}"),
+        other => panic!("{context}: expected AuthorizationDenied, got {other:?}"),
     }
 }
 
-/// RAP-007/RAP-011: a principal whose row policy lets it read only its own
-/// `Document` rows must not receive another owner's row through a read-only
-/// command's `read` binding. The command path must apply the same read
-/// policy a query applies, so the hidden row is either indistinguishable
-/// from absence or refused, never returned.
-// req: RAP-007, RAP-011
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "RED: a read-only command read binding returns a row its read policy hides; fix needs guarantee change"]
-async fn a_read_only_command_does_not_return_a_row_its_read_policy_hides() -> TestResult<()> {
-    use riffdb_client_rust::{ApplicationCommand, ApplicationUuid, ApplicationValue};
-    use std::collections::BTreeMap;
+/// A hidden row must be indistinguishable from absence: the command answers
+/// `Missing`, and no field of the owner's row reaches the outsider.
+fn assert_answered_missing(result: &riffdb_client_rust::ApplicationCommandResult, context: &str) {
+    assert!(
+        !format!("{:?}", result.outcome_value).contains(COMMAND_READ_POLICY_SECRET),
+        "{context}: the outsider received the owner's hidden Document: {:?}",
+        result.outcome_value
+    );
+    assert_eq!(
+        result.outcome.as_deref(),
+        Some("Missing"),
+        "{context}: a hidden row must be indistinguishable from absence"
+    );
+}
 
+/// RAP-007/RAP-011, OBL-0424-1: a principal whose row policy lets it read
+/// only its own `Document` rows must not receive another owner's row
+/// through a read-only command's `read` binding. Through a real riffdbd the
+/// command takes the binding's absence outcome, exactly as for a missing key.
+// req: RAP-007, RAP-008, RAP-011
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_only_command_does_not_return_a_row_its_read_policy_hides() -> TestResult<()> {
     let temporary = TemporaryDirectory::new()?;
-    let (mut process, mut stable, outsider) =
-        command_read_policy_fixture(&temporary, "PeekDocument").await?;
-    let peeked = stable
-        .execute_command(
-            ApplicationCommand::new(
-                "PeekDocument",
-                Some(1),
-                BTreeMap::from([
-                    (
-                        "org_id".into(),
-                        ApplicationValue::Uuid(ApplicationUuid::from_bytes([0x61; 16])),
-                    ),
-                    (
-                        "doc_id".into(),
-                        ApplicationValue::Uuid(ApplicationUuid::from_bytes([0x62; 16])),
-                    ),
-                ]),
-            )?,
-            one_attempt(),
-            &outsider,
-        )
-        .await;
-    process.shutdown_cleanly()?;
-    assert_hidden_row_withheld(peeked, "Peeked");
+    let mut fixture = CommandPolicyFixture::boot(&temporary).await?;
+    let outsider = fixture.outsider(&["PeekDocument"]).await?;
+    let peek = |doc| {
+        vec![
+            ("org_id", policy_uuid(POLICY_ORG)),
+            ("doc_id", policy_uuid(doc)),
+        ]
+    };
+    let hidden = fixture.run(&outsider, "PeekDocument", peek(0x62)).await??;
+    let missing = fixture.run(&outsider, "PeekDocument", peek(0x6f)).await??;
+    fixture.process.shutdown_cleanly()?;
+    assert_answered_missing(&hidden, "read-only read binding");
+    assert_eq!(observed_answer(&hidden), observed_answer(&missing));
     Ok(())
 }
 
-/// RAP-007/RAP-011: the same read policy holds for a `read` binding inside
-/// a mutating command whose only write is to an unprotected entity.
+/// RAP-007/RAP-011, OBL-0424-2: the same read policy holds for a `read`
+/// binding inside a mutating command whose only write is to an unprotected
+/// entity: `Missing` is returned and persisted, no `Marker` is written, and
+/// a retry under the same key replays `Missing`.
 // req: RAP-007, RAP-011
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "RED: a mutating command read binding returns a row its read policy hides; fix needs guarantee change"]
 async fn a_mutating_command_does_not_return_a_row_its_read_policy_hides() -> TestResult<()> {
-    use riffdb_client_rust::{ApplicationCommand, ApplicationUuid, ApplicationValue};
-    use std::collections::BTreeMap;
+    let temporary = TemporaryDirectory::new()?;
+    let mut fixture = CommandPolicyFixture::boot(&temporary).await?;
+    let outsider = fixture.outsider(&["MarkDocumentSeen"]).await?;
+    let mark = vec![
+        ("request_key", policy_text("outsider-mark")),
+        ("org_id", policy_uuid(POLICY_ORG)),
+        ("doc_id", policy_uuid(0x62)),
+        ("marker_id", policy_uuid(0x64)),
+    ];
+    let marked = fixture
+        .run(&outsider, "MarkDocumentSeen", mark.clone())
+        .await??;
+    let replayed = fixture.run(&outsider, "MarkDocumentSeen", mark).await??;
+    let stored = fixture
+        .stored_outcome(&outsider, "MarkDocumentSeen", "outsider-mark")
+        .await?;
+    let owner = fixture.owner.clone();
+    let marker = fixture
+        .run(
+            &owner,
+            "PeekMarker",
+            vec![
+                ("org_id", policy_uuid(POLICY_ORG)),
+                ("marker_id", policy_uuid(0x64)),
+            ],
+        )
+        .await??;
+    fixture.process.shutdown_cleanly()?;
+    assert_answered_missing(&marked, "mutating command read binding");
+    assert!(!marked.replayed);
+    assert_answered_missing(&replayed, "replayed mutating command");
+    assert!(replayed.replayed, "a retry under the same key replays");
+    assert_eq!(marked.outcome_value, replayed.outcome_value);
+    let stored = stored.expect("the masked outcome is persisted like any outcome");
+    assert!(!format!("{stored:?}").contains(COMMAND_READ_POLICY_SECRET));
+    assert_eq!(
+        marker.outcome.as_deref(),
+        Some("NoMarker"),
+        "the absence outcome wrote no Marker"
+    );
+    Ok(())
+}
+
+/// RAP-007/RAP-011, OBL-0424-3: a `require ... else` that rejects after a
+/// `mutate` binding of a hidden row, with the row's field in its outcome
+/// (`OutOfStock { available: item.available }`), answers with the binding's
+/// absence outcome instead; the owner gets the rejection with its value.
+// req: RAP-007, RAP-011
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rejection_after_a_hidden_mutate_row_answers_as_absence() -> TestResult<()> {
+    let temporary = TemporaryDirectory::new()?;
+    let mut fixture = CommandPolicyFixture::boot(&temporary).await?;
+    let outsider = fixture.outsider(&ITEM_COMMANDS).await?;
+    let take = |key: &str, item| {
+        vec![
+            ("request_key", policy_text(key)),
+            ("org_id", policy_uuid(POLICY_ORG)),
+            ("item_id", policy_uuid(item)),
+            ("quantity", riffdb_client_rust::ApplicationValue::I64(50)),
+        ]
+    };
+    let hidden = fixture
+        .run(&outsider, "TakeItem", take("outsider-take", HIDDEN_ITEM))
+        .await??;
+    let owner = fixture.owner.clone();
+    let owned = fixture
+        .run(&owner, "TakeItem", take("owner-take", HIDDEN_ITEM))
+        .await??;
+    let available = fixture.owner_available(HIDDEN_ITEM).await?;
+    fixture.process.shutdown_cleanly()?;
+    assert_eq!(hidden.outcome.as_deref(), Some("NoItem"));
+    assert!(!format!("{:?}", hidden.outcome_value).contains('5'));
+    assert_eq!(owned.outcome.as_deref(), Some("OutOfStock"));
+    assert_eq!(item_available(&owned)?, 5);
+    assert_eq!(available, Some(5), "neither rejection changed the row");
+    Ok(())
+}
+
+/// RAP-007/RAP-011, OBL-0424-4: for read, mutate and delete bindings, and an
+/// arithmetic fault after the binding, a hidden key and a missing key give
+/// identical outcomes and replays; a readable row the principal may not
+/// update is refused `AuthorizationDenied`; an `init_or_mutate` binding of a
+/// hidden key is refused `AuthorizationDenied` with nothing persisted.
+// req: RAP-007, RAP-011
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hidden_row_and_an_absent_row_answer_identically() -> TestResult<()> {
+    use riffdb_client_rust::ApplicationValue;
 
     let temporary = TemporaryDirectory::new()?;
-    let (mut process, mut stable, outsider) =
-        command_read_policy_fixture(&temporary, "MarkDocumentSeen").await?;
-    let marked = stable
-        .execute_command(
-            ApplicationCommand::new(
-                "MarkDocumentSeen",
-                Some(1),
-                BTreeMap::from([
-                    (
-                        "request_key".into(),
-                        ApplicationValue::String("outsider-mark".into()),
-                    ),
-                    (
-                        "org_id".into(),
-                        ApplicationValue::Uuid(ApplicationUuid::from_bytes([0x61; 16])),
-                    ),
-                    (
-                        "doc_id".into(),
-                        ApplicationValue::Uuid(ApplicationUuid::from_bytes([0x62; 16])),
-                    ),
-                    (
-                        "marker_id".into(),
-                        ApplicationValue::Uuid(ApplicationUuid::from_bytes([0x64; 16])),
-                    ),
-                ]),
-            )?,
-            one_attempt(),
+    let mut fixture = CommandPolicyFixture::boot(&temporary).await?;
+    let outsider = fixture.outsider(&ITEM_COMMANDS).await?;
+    let keyed = |key: String, item: u8, extra: Vec<(&'static str, ApplicationValue)>| {
+        let mut inputs = vec![
+            ("request_key", policy_text(&key)),
+            ("org_id", policy_uuid(POLICY_ORG)),
+            ("item_id", policy_uuid(item)),
+        ];
+        inputs.extend(extra);
+        inputs
+    };
+    let cases: [(&str, Vec<(&'static str, ApplicationValue)>); 3] = [
+        ("TakeItem", vec![("quantity", ApplicationValue::I64(1))]),
+        // i64::MAX overflows a present row's `available`: an arithmetic fault.
+        (
+            "BumpItem",
+            vec![("quantity", ApplicationValue::I64(i64::MAX))],
+        ),
+        ("DropItem", vec![]),
+    ];
+    let mut answers = Vec::new();
+    for (name, extra) in cases {
+        let mut pair = Vec::new();
+        for item in [HIDDEN_ITEM, MISSING_ITEM] {
+            let key = format!("outsider-{name}-{item}");
+            let first = fixture
+                .run(&outsider, name, keyed(key.clone(), item, extra.clone()))
+                .await??;
+            let replay = fixture
+                .run(&outsider, name, keyed(key, item, extra.clone()))
+                .await??;
+            pair.push((observed_answer(&first), observed_answer(&replay)));
+        }
+        answers.push((name, pair));
+    }
+    let peek = |item| {
+        vec![
+            ("org_id", policy_uuid(POLICY_ORG)),
+            ("item_id", policy_uuid(item)),
+        ]
+    };
+    let peek_hidden = fixture
+        .run(&outsider, "PeekItem", peek(HIDDEN_ITEM))
+        .await??;
+    let peek_missing = fixture
+        .run(&outsider, "PeekItem", peek(MISSING_ITEM))
+        .await??;
+    let readable = fixture
+        .run(
             &outsider,
+            "TakeItem",
+            keyed(
+                "outsider-take-listed".to_owned(),
+                LISTED_ITEM,
+                vec![("quantity", ApplicationValue::I64(1))],
+            ),
         )
-        .await;
-    process.shutdown_cleanly()?;
-    assert_hidden_row_withheld(marked, "Marked");
+        .await?;
+    let ensure_inputs = keyed(
+        "outsider-ensure".to_owned(),
+        HIDDEN_ITEM,
+        vec![(
+            "owner_id",
+            ApplicationValue::Uuid(riffdb_client_rust::ApplicationUuid::from_text(
+                COMMAND_READ_POLICY_OUTSIDER,
+            )?),
+        )],
+    );
+    let ensured = fixture.run(&outsider, "EnsureItem", ensure_inputs).await?;
+    let ensure_stored = fixture
+        .stored_outcome(&outsider, "EnsureItem", "outsider-ensure")
+        .await?;
+    let hidden_after = fixture.owner_available(HIDDEN_ITEM).await?;
+    let listed_after = fixture.owner_available(LISTED_ITEM).await?;
+    fixture.process.shutdown_cleanly()?;
+
+    for (name, pair) in answers {
+        let ((hidden_first, hidden_replay), (missing_first, missing_replay)) = (&pair[0], &pair[1]);
+        assert_eq!(hidden_first.0.as_deref(), Some("NoItem"), "{name}");
+        assert_eq!(hidden_first, missing_first, "{name}: first answers differ");
+        assert_eq!(hidden_replay, missing_replay, "{name}: replays differ");
+        assert!(hidden_replay.2, "{name}: the absence outcome replays");
+    }
+    assert_eq!(
+        observed_answer(&peek_hidden),
+        observed_answer(&peek_missing)
+    );
+    assert_eq!(peek_hidden.outcome.as_deref(), Some("NoItem"));
+    assert_authorization_denied(readable, "a readable row the principal may not update");
+    assert_authorization_denied(ensured, "init_or_mutate over a hidden row");
+    assert!(ensure_stored.is_none(), "the refusal persisted nothing");
+    assert_eq!(hidden_after, Some(5), "the hidden row is unchanged");
+    assert_eq!(listed_after, Some(5), "the refused update changed nothing");
+    Ok(())
+}
+
+/// RAP-007/RAP-011, OBL-0424-7: the owner commits an outcome carrying its
+/// row; the outsider's outcome lookup under the same idempotency key finds
+/// nothing, and the outsider reusing the key executes fresh under its own
+/// policy and gets the absence outcome. The owner's own retry replays.
+// req: RAP-007, RAP-011
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_principal_cannot_obtain_a_stored_outcome_holding_a_protected_row() -> TestResult<()>
+{
+    let temporary = TemporaryDirectory::new()?;
+    let mut fixture = CommandPolicyFixture::boot(&temporary).await?;
+    let outsider = fixture.outsider(&ITEM_COMMANDS).await?;
+    let take = vec![
+        ("request_key", policy_text("shared-key")),
+        ("org_id", policy_uuid(POLICY_ORG)),
+        ("item_id", policy_uuid(HIDDEN_ITEM)),
+        ("quantity", riffdb_client_rust::ApplicationValue::I64(2)),
+    ];
+    let owner = fixture.owner.clone();
+    let owned = fixture.run(&owner, "TakeItem", take.clone()).await??;
+    let looked_up = fixture
+        .stored_outcome(&outsider, "TakeItem", "shared-key")
+        .await?;
+    let outsider_first = fixture.run(&outsider, "TakeItem", take.clone()).await??;
+    let owner_replay = fixture.run(&owner, "TakeItem", take).await??;
+    fixture.process.shutdown_cleanly()?;
+    assert_eq!(owned.outcome.as_deref(), Some("Taken"));
+    assert_eq!(item_available(&owned)?, 3);
+    assert!(
+        looked_up.is_none(),
+        "another principal's lookup finds nothing"
+    );
+    assert_eq!(outsider_first.outcome.as_deref(), Some("NoItem"));
+    assert!(!outsider_first.replayed, "another principal executes fresh");
+    assert!(owner_replay.replayed);
+    assert_eq!(owner_replay.outcome_value, owned.outcome_value);
+    Ok(())
+}
+
+/// RAP-011, OBL-0424-8: a capability whose row-policy grant lacks an
+/// operation a binding needs, or that has no row-policy grant, is refused
+/// `AuthorizationDenied` whether the row is present, hidden or missing, and a
+/// revoked capability is refused the same way.
+// req: RAP-007, RAP-011
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_capability_without_the_binding_operation_is_refused_before_any_read() -> TestResult<()> {
+    let temporary = TemporaryDirectory::new()?;
+    let mut fixture = CommandPolicyFixture::boot(&temporary).await?;
+    let (read_only, _) = row_policy_capability(
+        &mut fixture.client,
+        &fixture.admin,
+        &fixture.bundle,
+        COMMAND_READ_POLICY_OWNER,
+        &["TakeItem", "PeekItem"],
+        Some(vec![(
+            "Item",
+            "ItemAccess",
+            vec![v1::CapabilityRowPolicyOperation::Read as i32],
+        )]),
+    )
+    .await?;
+    let (no_grant, _) = row_policy_capability(
+        &mut fixture.client,
+        &fixture.admin,
+        &fixture.bundle,
+        COMMAND_READ_POLICY_OWNER,
+        &["TakeItem", "PeekItem"],
+        None,
+    )
+    .await?;
+    let (revoked, revoked_id) = row_policy_capability(
+        &mut fixture.client,
+        &fixture.admin,
+        &fixture.bundle,
+        COMMAND_READ_POLICY_OWNER,
+        &["TakeItem", "PeekItem"],
+        Some(vec![("Item", "ItemAccess", all_item_operations())]),
+    )
+    .await?;
+    let admin = fixture.admin.clone();
+    fixture
+        .client
+        .revoke_capability(
+            v1::RevokeCapabilityRequest {
+                request_id: fresh_request_id_bytes()?,
+                capability_id: revoked_id,
+                reason: v1::RevocationReason::PolicyChange as i32,
+            },
+            &admin,
+        )
+        .await?;
+    let mut refusals = Vec::new();
+    for item in [LISTED_ITEM, HIDDEN_ITEM, MISSING_ITEM] {
+        let take = vec![
+            ("request_key", policy_text(&format!("uncovered-{item}"))),
+            ("org_id", policy_uuid(POLICY_ORG)),
+            ("item_id", policy_uuid(item)),
+            ("quantity", riffdb_client_rust::ApplicationValue::I64(1)),
+        ];
+        let peek = vec![
+            ("org_id", policy_uuid(POLICY_ORG)),
+            ("item_id", policy_uuid(item)),
+        ];
+        refusals.push((
+            format!("Update missing from the grant, item {item}"),
+            fixture.run(&read_only, "TakeItem", take.clone()).await?,
+        ));
+        refusals.push((
+            format!("no row-policy grant, mutate, item {item}"),
+            fixture.run(&no_grant, "TakeItem", take.clone()).await?,
+        ));
+        refusals.push((
+            format!("no row-policy grant, read-only, item {item}"),
+            fixture.run(&no_grant, "PeekItem", peek.clone()).await?,
+        ));
+        refusals.push((
+            format!("revoked capability, item {item}"),
+            fixture.run(&revoked, "TakeItem", take).await?,
+        ));
+    }
+    let available = fixture.owner_available(LISTED_ITEM).await?;
+    fixture.process.shutdown_cleanly()?;
+    for (context, result) in refusals {
+        assert_authorization_denied(result, &context);
+    }
+    assert_eq!(available, Some(5), "no refused command changed the row");
     Ok(())
 }
 

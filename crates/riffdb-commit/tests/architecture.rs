@@ -1102,7 +1102,7 @@ fn command_attempt_owns_sealed_authority_around_synchronous_recheck_snapshot_and
         ".lookup_admission(acquired.lookup_candidates().clone())",
         ".read_snapshot(state.snapshot_request.clone())",
         "if !snapshot_matches_request(&state.snapshot_request, &raw_snapshot)",
-        ".materialize_command_snapshot_for_input(&state.normalized_input, raw_snapshot)",
+        ".materialize_command_snapshot_for_input_hiding(",
         "state.completed_attempts >= MAX_COMMAND_EVALUATION_ATTEMPTS_V1",
         "state.completed_attempts = state",
         "let execution = catch_unwind(AssertUnwindSafe(|| {",
@@ -1167,8 +1167,14 @@ fn command_attempt_owns_sealed_authority_around_synchronous_recheck_snapshot_and
         .find("if !snapshot_matches_request(&state.snapshot_request, &raw_snapshot)")
         .expect("exact adapter target check");
     let materialization = production_source
-        .find(".materialize_command_snapshot_for_input(&state.normalized_input, raw_snapshot)")
+        .find(".materialize_command_snapshot_for_input_hiding(")
         .expect("catalog materialization");
+    // ADR-0424: observation authority decides the hidden rows after the
+    // attempt slot is consumed and before the snapshot is materialized.
+    let observation = production_source
+        .find("let hidden = observation_authority(&mut state, &raw_snapshot, policy)?;")
+        .expect("observation authority before materialization");
+    assert!(observation < materialization);
     let attempt_counter = production_source
         .find("state.completed_attempts = state")
         .expect("accepted attempt-slot consumption");
@@ -2167,7 +2173,9 @@ fn prepared_command_workers_carry_no_commit_or_storage_authority() {
     assert!(
         execution.contains("Published(Vec<(AcquiredCommandAttempt, AdmissionLookupResultV1)>)")
     );
-    assert!(execution.contains("WriterPrivate(Vec<(AcquiredCommandAttempt, ReadSnapshot)>)"));
+    assert!(
+        execution.contains("WriterPrivate(Vec<(AcquiredCommandAttempt, WriterPrivateCapture)>)")
+    );
     assert!(task.contains("input: CommandEvaluationTaskInput"));
     assert!(task.contains("preparations: Vec<DetachedRecordPreparation>"));
     assert!(task.contains("Vec<Result<PreparedDetachedRecordGraph, ()>>"));

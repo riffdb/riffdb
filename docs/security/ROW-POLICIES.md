@@ -71,6 +71,51 @@ transaction-current row. Any stale capability, missing relationship evidence,
 or denied transition rolls back without mutation and returns only the ordinary
 authorization-denied class.
 
+### What a command may observe
+
+A command also cannot read a protected row its policy hides, whether or not it
+writes that row. Before evaluation, every existing protected row a command
+binds is checked by its binding's operation: a `read` binding by `read`;
+`mutate`, `init_or_mutate`, and `observe_or_initialize` by `update`; `delete`
+by `delete`; and a root read that the plan uses by `read`. The answer for a row
+that fails the check is:
+
+- `read`, `mutate`, or `delete` binding: the row is treated as absent. The
+  command takes the binding's `else` outcome exactly as for a missing key, so no
+  later requirement, expression, event, execution failure, or outcome sees the
+  row. A `require ... else OutOfStock { available: item.available }` after a
+  hidden `mutate` returns the binding's `else` outcome, not `OutOfStock`.
+- `mutate` or `delete` of a row the principal may still `read`: the command is
+  refused with `AuthorizationDenied`, since the row's existence is already
+  visible to that principal.
+- `init_or_mutate`, `observe_or_initialize`, or a root read: the command is
+  refused with `AuthorizationDenied`, and nothing is persisted. These bindings
+  have no `else` outcome to take.
+
+The absence outcome is persisted and replayed like any other outcome. A retry
+by the same principal under the same idempotency key replays it. Another
+principal reusing the key runs the command fresh under its own policy and never
+receives the first principal's outcome.
+
+A command whose plan binds a protected entity is refused with
+`AuthorizationDenied` before any row is read unless the capability's row-policy
+grant names that entity's policy with every operation the bindings need. This
+includes a capability with no row-policy grant at all. A present, hidden, or
+missing row therefore gets the same refusal.
+
+Inside the write transaction the verifier rechecks every decision against the
+current capability record and relationship rows. If a decision has changed
+since evaluation, for example because a relationship row granting access was
+written in between, the command rolls back and runs again under the ordinary
+bounded retry. The answer always matches visibility at commit. Read-only
+commands read the rows, the stored capability record, and the relationship rows
+in one read view and apply the same rules before they return.
+
+Commands may still learn that a key is occupied: from a `create` binding's
+duplicate outcome, an initialized binding's refusal, a unique conflict, a
+delete-restrict outcome, or a cascade refusal. No command returns a hidden
+row's field values, version, or a count of hidden rows.
+
 Live named queries execute their initial snapshot and every subsequent
 re-evaluation through the same policy-aware RiffQL path. Protected watches
 conservatively re-evaluate after any commit in the routed partition, including

@@ -24,6 +24,13 @@ order. Cancellation releases these in-memory capabilities. The runtime reads an
 authoritative snapshot, tracks every influential entity, index epoch, and
 predicate dependency, and evaluates the executable plan deterministically.
 
+When the command binds an entity that has a row policy, the coordinator checks
+each row the snapshot holds against the binding's policy operation before
+evaluation. The runtime sees a row the policy hides as absent, so the binding
+takes its `else` outcome. A capability whose row-policy grant does not cover
+the bindings is refused before any read. See
+[What a command may observe](../security/ROW-POLICIES.md#what-a-command-may-observe).
+
 The runtime produces an internal `CommitIntent`; it does not mutate storage or
 assign a commit sequence.
 
@@ -31,7 +38,9 @@ assign a commit sequence.
 
 The commit coordinator opens the authoritative write transaction, revalidates
 read dependencies against transaction-current state, reevaluates bounded commit
-checks, verifies capacity, and then assigns the next sequence.
+checks, rechecks every row-policy decision, verifies capacity, and then assigns
+the next sequence. A changed dependency or policy decision rolls the command
+back and evaluates it again.
 
 The encoded reservation includes command-prefix evidence: intermediate entity
 and index values needed when a later command in the same physical group

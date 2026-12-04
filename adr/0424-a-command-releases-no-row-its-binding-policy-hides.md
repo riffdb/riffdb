@@ -12,16 +12,39 @@ amends:
 supersedes: []
 requirements: [RAP-007, RAP-008, RAP-011]
 packages: [WP-1022]
-obligations: []
-# Each obligation below is declared by WP-1022 when its proof lands, as ADR-0419 does; the accepted text is unchanged.
-# OBL-0424-1 (owner WP-1022, proof a_read_only_command_does_not_return_a_row_its_read_policy_hides): The RED test at 7beb51d4e, un-ignored and narrowed to the decision 2 answer: a real riffdbd returns Missing with no field of the hidden row.
-# OBL-0424-2 (owner WP-1022, proof a_mutating_command_does_not_return_a_row_its_read_policy_hides): The second RED test, un-ignored and narrowed: Missing is returned and persisted, no Marker row exists, and a retry under the same key replays Missing.
-# OBL-0424-3 (owner WP-1022, proof a_rejection_after_a_hidden_mutate_row_answers_as_absence): A require clause that rejects after a mutate binding of a hidden row, with the row's field in its outcome, answers with the binding's absence outcome instead, and an owner gets the rejection.
-# OBL-0424-4 (owner WP-1022, proof a_hidden_row_and_an_absent_row_answer_identically): For read, mutate and delete bindings, and an arithmetic fault after the binding, a hidden key and a missing key give byte-identical outcomes and replays, a readable row the principal may not update is refused AuthorizationDenied; an init_or_mutate binding of a hidden key is refused AuthorizationDenied with nothing persisted.
-# OBL-0424-5 (owner WP-1022, proof a_visibility_change_before_commit_reevaluates_the_command): With a test-fixtures hook held between evaluation and commit, a relationship row that makes a hidden row visible (and the reverse) causes one rollback and reevaluation, and the answer matches the commit-time visibility.
-# OBL-0424-6 (owner WP-1022, proof command_row_policy_agrees_across_grpc_mcp_cli_and_driver): In tests/public_guarantees, the OBL-0424-1 to 3 fixtures give the same answer through gRPC, the MCP command tool, the CLI and the SDK driver.
-# OBL-0424-7 (owner WP-1022, proof another_principal_cannot_obtain_a_stored_outcome_holding_a_protected_row): The owner commits an outcome carrying its row; the outsider reusing the same idempotency key executes fresh and gets Missing, and its outcome lookup with the owner's key material finds nothing.
-# OBL-0424-8 (owner WP-1022, proof a_capability_without_the_binding_operation_is_refused_before_any_read): A capability whose row-policy grant lacks an operation a binding needs, or has no grant, is refused AuthorizationDenied whether the row is present, hidden or missing, and a revoked capability is refused the same way.
+obligations:
+  - id: OBL-0424-1
+    package: WP-1022
+    proof: a_read_only_command_does_not_return_a_row_its_read_policy_hides
+    says: 'The RED test at 7beb51d4e, un-ignored and narrowed to the decision 2 answer: a real riffdbd returns Missing with no field of the hidden row.'
+  - id: OBL-0424-2
+    package: WP-1022
+    proof: a_mutating_command_does_not_return_a_row_its_read_policy_hides
+    says: 'The second RED test, un-ignored and narrowed: Missing is returned and persisted, no Marker row exists, and a retry under the same key replays Missing.'
+  - id: OBL-0424-3
+    package: WP-1022
+    proof: a_rejection_after_a_hidden_mutate_row_answers_as_absence
+    says: 'A require clause that rejects after a mutate binding of a hidden row, with the row''s field in its outcome, answers with the binding''s absence outcome instead, and an owner gets the rejection.'
+  - id: OBL-0424-4
+    package: WP-1022
+    proof: a_hidden_row_and_an_absent_row_answer_identically
+    says: 'For read, mutate and delete bindings, and an arithmetic fault after the binding, a hidden key and a missing key give byte-identical outcomes and replays, a readable row the principal may not update is refused AuthorizationDenied; an init_or_mutate binding of a hidden key is refused AuthorizationDenied with nothing persisted.'
+  - id: OBL-0424-5
+    package: WP-1022
+    proof: a_visibility_change_before_commit_reevaluates_the_command
+    says: 'With a test-fixtures hook held between evaluation and commit, a relationship row that makes a hidden row visible (and the reverse) causes one rollback and reevaluation, and the answer matches the commit-time visibility.'
+  - id: OBL-0424-6
+    package: WP-1022
+    proof: command_row_policy_agrees_across_grpc_mcp_cli_and_driver
+    says: 'In tests/public_guarantees, the OBL-0424-1 to 3 fixtures give the same answer through gRPC, the MCP command tool, the CLI and the SDK driver.'
+  - id: OBL-0424-7
+    package: WP-1022
+    proof: another_principal_cannot_obtain_a_stored_outcome_holding_a_protected_row
+    says: 'The owner commits an outcome carrying its row; the outsider reusing the same idempotency key executes fresh and gets Missing, and its outcome lookup with the owner''s key material finds nothing.'
+  - id: OBL-0424-8
+    package: WP-1022
+    proof: a_capability_without_the_binding_operation_is_refused_before_any_read
+    says: 'A capability whose row-policy grant lacks an operation a binding needs, or has no grant, is refused AuthorizationDenied whether the row is present, hidden or missing, and a revoked capability is refused the same way.'
 review_triggers:
   - A runtime evaluation, outcome, event, execution failure or diagnostic of a command can depend on a protected row before decision 1 has authorized its observation.
   - A hidden row is answered other than by its binding's declared absence outcome, or, for an initialized binding or a root-validation read, other than by AuthorizationDenied with nothing persisted.

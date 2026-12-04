@@ -88,6 +88,34 @@ impl SnapshotReader for RedbOperationalPorts {
             })
             .collect()
     }
+
+    fn read_snapshot_with_policy(
+        &self,
+        request: SnapshotRequest,
+        policy: &mut dyn riffdb_storage_api::SnapshotPolicyRequest,
+    ) -> Result<
+        (
+            ReadSnapshot,
+            riffdb_storage_api::TransactionCurrentPolicyStateV1,
+        ),
+        StorageError,
+    > {
+        let transaction = self.begin_composite_read()?;
+        let observed_through = transaction.application_frontier()?;
+        let snapshot = read_snapshot_from_access(request, observed_through, &transaction)?;
+        let policy_request = policy.policy_request(&snapshot)?;
+        let state =
+            crate::application::policy_state_from_read_access(&transaction, &policy_request)?;
+        Ok((snapshot, state))
+    }
+
+    fn read_policy_evidence(
+        &self,
+        request: &riffdb_storage_api::TransactionCurrentPolicyRequestV1,
+    ) -> Result<riffdb_storage_api::TransactionCurrentPolicyStateV1, StorageError> {
+        let transaction = self.begin_composite_read()?;
+        crate::application::policy_state_from_read_access(&transaction, request)
+    }
 }
 
 pub(crate) fn read_snapshot_from_access(

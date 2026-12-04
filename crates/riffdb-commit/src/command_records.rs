@@ -779,6 +779,13 @@ where
     ) -> Result<riffdb_storage_api::ReadSnapshot, StorageError> {
         self.staged.read_transaction_local_snapshot(request)
     }
+
+    fn read_transaction_local_policy(
+        &self,
+        request: &riffdb_storage_api::TransactionCurrentPolicyRequestV1,
+    ) -> Result<riffdb_storage_api::TransactionCurrentPolicyStateV1, StorageError> {
+        self.staged.read_transaction_local_policy(request)
+    }
 }
 
 fn finish_checked_commit(

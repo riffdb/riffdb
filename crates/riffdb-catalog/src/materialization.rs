@@ -139,6 +139,7 @@ pub struct MaterializedCommandSnapshot {
     snapshot: ReadSnapshot,
     masks: SnapshotMasks,
     positions: SnapshotPositionMap,
+    hidden_bindings: Box<[usize]>,
 }
 
 impl MaterializedCommandSnapshot {
@@ -162,6 +163,9 @@ impl MaterializedCommandSnapshot {
         if compare_current_dependencies(&self.snapshot, &raw)? {
             return Ok(TransactionCurrentMaterialization::DependencyChanged);
         }
+        // Unchanged dependencies prove every hidden row is still the exact
+        // version the snapshot hid, so the same row-policy mask applies.
+        let raw = raw.mask_bindings_absent(&self.hidden_bindings)?;
         verify_current_against_normalized(
             &self.resolved_plan,
             &self.positions,
@@ -233,6 +237,7 @@ pub struct CommandSnapshotResourceLimitEvidence {
     resolved_plan: ResolvedExecutablePlan,
     raw_snapshot: ReadSnapshot,
     positions: SnapshotPositionMap,
+    hidden_bindings: Box<[usize]>,
 }
 
 impl CommandSnapshotResourceLimitEvidence {
@@ -258,7 +263,11 @@ impl CommandSnapshotResourceLimitEvidence {
         }
         verify_current_against_raw(&self.raw_snapshot, &raw)?;
         validate_snapshot_shape(&self.resolved_plan, &self.positions, &self.raw_snapshot)?;
-        match analyze_snapshot(&self.resolved_plan, &self.positions, &self.raw_snapshot)? {
+        let masked = self
+            .raw_snapshot
+            .clone()
+            .mask_bindings_absent(&self.hidden_bindings)?;
+        match analyze_snapshot(&self.resolved_plan, &self.positions, &masked)? {
             SnapshotAnalysis::Ready(_) => Err(CommandSnapshotMaterializationError::integrity()),
             SnapshotAnalysis::ResourceLimit => Ok(ResourceLimitRecheck::Confirmed),
         }
@@ -286,8 +295,58 @@ impl ResolvedExecutablePlan {
         self,
         raw: ReadSnapshot,
     ) -> Result<CommandSnapshotMaterialization, CommandSnapshotMaterializationError> {
+        self.materialize_command_snapshot_hiding(raw, &[])
+    }
+
+    /// Validates and normalizes one read-only snapshot after answering the
+    /// listed binding positions as absent (ADR-0424 decision 2).
+    pub fn materialize_command_snapshot_hiding(
+        self,
+        raw: ReadSnapshot,
+        hidden_bindings: &[usize],
+    ) -> Result<CommandSnapshotMaterialization, CommandSnapshotMaterializationError> {
         let positions = SnapshotPositionMap::ordinary(&self);
-        self.materialize_command_snapshot_with_positions(positions, raw)
+        self.materialize_command_snapshot_with_positions(positions, raw, hidden_bindings)
+    }
+
+    /// Lists every present source-binding and root-validation observation of
+    /// a read-only snapshot with its lineage-normalized fields, for row-policy
+    /// observation authority before materialization (ADR-0424 decision 1).
+    ///
+    /// Each record is normalized on its own and is not charged against the
+    /// snapshot materialization limits, so a row a policy later hides cannot
+    /// make the command's answer depend on its size.
+    pub fn command_policy_observations(
+        &self,
+        raw: &ReadSnapshot,
+    ) -> Result<Vec<CommandPolicyObservationV1>, CommandSnapshotMaterializationError> {
+        let positions = SnapshotPositionMap::ordinary(self);
+        policy_observations(self, &positions, raw)
+    }
+
+    /// Lists the policy observations of a mutation snapshot using its exact
+    /// input-derived binding positions; see [`Self::command_policy_observations`].
+    pub fn command_policy_observations_for_input(
+        &self,
+        input: &CanonicalRecord,
+        raw: &ReadSnapshot,
+    ) -> Result<Vec<CommandPolicyObservationV1>, CommandSnapshotMaterializationError> {
+        let positions = SnapshotPositionMap::from_input(self, input, raw)?;
+        policy_observations(self, &positions, raw)
+    }
+
+    /// Validates and normalizes a mutation snapshot after answering the
+    /// listed binding positions as absent (ADR-0424 decision 2). The hidden
+    /// rows' read dependencies are retained, and transaction-current
+    /// materialization reapplies the same mask after proving them unchanged.
+    pub fn materialize_command_snapshot_for_input_hiding(
+        self,
+        input: &CanonicalRecord,
+        raw: ReadSnapshot,
+        hidden_bindings: &[usize],
+    ) -> Result<CommandSnapshotMaterialization, CommandSnapshotMaterializationError> {
+        let positions = SnapshotPositionMap::from_input(&self, input, &raw)?;
+        self.materialize_command_snapshot_with_positions(positions, raw, hidden_bindings)
     }
 
     /// Validates and normalizes a mutation snapshot using its exact input-derived
@@ -303,25 +362,36 @@ impl ResolvedExecutablePlan {
         raw: ReadSnapshot,
     ) -> Result<CommandSnapshotMaterialization, CommandSnapshotMaterializationError> {
         let positions = SnapshotPositionMap::from_input(&self, input, &raw)?;
-        self.materialize_command_snapshot_with_positions(positions, raw)
+        self.materialize_command_snapshot_with_positions(positions, raw, &[])
     }
 
     fn materialize_command_snapshot_with_positions(
         self,
         mut positions: SnapshotPositionMap,
         raw: ReadSnapshot,
+        hidden_bindings: &[usize],
     ) -> Result<CommandSnapshotMaterialization, CommandSnapshotMaterializationError> {
+        let hidden_bindings: Box<[usize]> = hidden_bindings.into();
         positions.retain_cascade_positions(&raw)?;
         validate_snapshot_shape(&self, &positions, &raw)?;
-        match analyze_snapshot(&self, &positions, &raw)? {
+        // The structural proof covers the rows as read; the row-policy mask is
+        // applied afterwards, so a hidden row is never charged or normalized.
+        let masked = if hidden_bindings.is_empty() {
+            None
+        } else {
+            Some(raw.clone().mask_bindings_absent(&hidden_bindings)?)
+        };
+        match analyze_snapshot(&self, &positions, masked.as_ref().unwrap_or(&raw))? {
             SnapshotAnalysis::Ready(masks) => {
-                let snapshot = normalize_snapshot(&self, &positions, &masks, raw)?;
+                let evaluated = masked.unwrap_or(raw);
+                let snapshot = normalize_snapshot(&self, &positions, &masks, evaluated)?;
                 Ok(CommandSnapshotMaterialization::Ready(
                     MaterializedCommandSnapshot {
                         resolved_plan: self,
                         snapshot,
                         masks,
                         positions,
+                        hidden_bindings,
                     },
                 ))
             }
@@ -330,10 +400,105 @@ impl ResolvedExecutablePlan {
                     resolved_plan: self,
                     raw_snapshot: raw,
                     positions,
+                    hidden_bindings,
                 },
             )),
         }
     }
+}
+
+/// One present observation offered to row-policy observation authority.
+///
+/// The fields are the lineage-normalized record the runtime would see. The
+/// value is redacted from `Debug` and carries no storage structure.
+pub struct CommandPolicyObservationV1 {
+    position: EntityObservationPosition,
+    plan_index: usize,
+    entity_type: riffdb_types::EntityTypeId,
+    fields: CanonicalRecord,
+}
+
+impl CommandPolicyObservationV1 {
+    /// Snapshot position of the observation.
+    #[must_use]
+    pub const fn position(&self) -> EntityObservationPosition {
+        self.position
+    }
+
+    /// Plan index of its binding or root-validation read.
+    #[must_use]
+    pub const fn plan_index(&self) -> usize {
+        self.plan_index
+    }
+
+    /// Observed entity type.
+    #[must_use]
+    pub const fn entity_type(&self) -> riffdb_types::EntityTypeId {
+        self.entity_type
+    }
+
+    /// Lineage-normalized record fields.
+    #[must_use]
+    pub const fn fields(&self) -> &CanonicalRecord {
+        &self.fields
+    }
+}
+
+impl fmt::Debug for CommandPolicyObservationV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CommandPolicyObservationV1")
+            .field("position", &self.position)
+            .field("entity_type", &self.entity_type)
+            .field("fields", &"[REDACTED]")
+            .finish()
+    }
+}
+
+fn policy_observations(
+    resolved: &ResolvedExecutablePlan,
+    positions: &SnapshotPositionMap,
+    raw: &ReadSnapshot,
+) -> Result<Vec<CommandPolicyObservationV1>, CommandSnapshotMaterializationError> {
+    let bindings = raw
+        .bindings()
+        .iter()
+        .enumerate()
+        .map(|(index, observation)| (EntityObservationPosition::Binding(index), observation));
+    let roots = raw
+        .root_validations()
+        .iter()
+        .enumerate()
+        .map(|(index, observation)| {
+            (
+                EntityObservationPosition::RootValidation(index),
+                observation,
+            )
+        });
+    let mut observations = Vec::new();
+    for (position, observation) in bindings.chain(roots) {
+        let EntityObservation::Present(record) = observation else {
+            continue;
+        };
+        let entity = entity_at_position(resolved, positions, position)?;
+        let analysis = analyze_record(resolved, positions, position, entity, record)?;
+        let mut fields = record.fields().fields().to_vec();
+        if let Some(mask) = analysis.mask.as_ref() {
+            for (field_position, field) in entity.record().fields().iter().enumerate() {
+                if mask.contains(field_position) {
+                    fields.push((field.id(), CanonicalValue::Null));
+                }
+            }
+        }
+        observations.push(CommandPolicyObservationV1 {
+            position,
+            plan_index: positions.plan_index(position)?,
+            entity_type: entity.id(),
+            fields: CanonicalRecord::new(fields)
+                .map_err(|_| CommandSnapshotMaterializationError::integrity())?,
+        });
+    }
+    Ok(observations)
 }
 
 struct InsertedNullMask {

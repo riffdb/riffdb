@@ -12,6 +12,7 @@ use riffdb_catalog::{
 };
 use riffdb_conflict::CancellationToken;
 use riffdb_invariant::InputDerivedCommandFacts;
+use riffdb_policy::resolve_authorized_command_row_policy_context;
 use riffdb_runtime::{ExecutionFault, ExecutionResult, TransactionContext, execute_command};
 use riffdb_storage_api::{
     DeclaredOutcome, EntityTarget, EvaluationBudget, ExecutablePlanRef, ReadSnapshot,
@@ -85,6 +86,8 @@ pub(crate) enum ReadOnlyExecutionCoreErrorKind {
     },
     StorageUnavailable,
     InternalDefect,
+    /// Observation authority refused the read (ADR-0424 decisions 2, 3, 5).
+    AuthorizationDenied,
 }
 
 impl ReadOnlyExecutionCoreErrorKind {
@@ -95,6 +98,7 @@ impl ReadOnlyExecutionCoreErrorKind {
             Self::ContractMismatch { .. } => "read-only execution requires refreshing the contract",
             Self::StorageUnavailable => "read-only storage is unavailable",
             Self::InternalDefect => "read-only execution encountered an internal defect",
+            Self::AuthorizationDenied => "read-only execution was not authorized",
         }
     }
 }
@@ -225,15 +229,56 @@ where
     check_request_control(deadline, &cancellation)?;
 
     let snapshot_request = derive_snapshot_request(&resolved_plan, &input_facts)?;
+    // ADR-0424 decision 5: the read-only lane resolves the same row-policy
+    // context as the mutating preparation and refuses an uncovered grant
+    // before any snapshot read (decision 3).
+    let row_policy = resolve_authorized_command_row_policy_context(
+        &authorization,
+        resolved_plan.bundle().bundle(),
+    )
+    .map_err(|_| {
+        ReadOnlyExecutionCoreError::without_detail(
+            ReadOnlyExecutionCoreErrorKind::AuthorizationDenied,
+        )
+    })?;
+    if !crate::command_observation_policy::grant_covers_plan(&resolved_plan, row_policy.as_ref()) {
+        return Err(ReadOnlyExecutionCoreError::without_detail(
+            ReadOnlyExecutionCoreErrorKind::AuthorizationDenied,
+        ));
+    }
+    let protected = crate::command_observation_policy::plan_binds_protected(&resolved_plan);
     check_request_control(deadline, &cancellation)?;
-    let raw_snapshot = match snapshots.read_snapshot(snapshot_request.clone()) {
-        Ok(snapshot) => snapshot,
-        Err(error) if error.kind() == StorageErrorKind::LimitExceeded => {
+    let read = if protected {
+        read_protected_snapshot(
+            snapshots,
+            &resolved_plan,
+            row_policy.as_ref(),
+            snapshot_request.clone(),
+        )
+    } else {
+        snapshots
+            .read_snapshot(snapshot_request.clone())
+            .map(|snapshot| (snapshot, Vec::new()))
+            .map_err(ProtectedReadError::Storage)
+    };
+    let (raw_snapshot, hidden) = match read {
+        Ok(read) => read,
+        Err(ProtectedReadError::Storage(error))
+            if error.kind() == StorageErrorKind::LimitExceeded =>
+        {
             return Ok(ReadOnlyExecutionResult::ExecutionFailed(
                 ExecutionFailureCode::ResourceLimit,
             ));
         }
-        Err(error) => return Err(ReadOnlyExecutionCoreError::storage(error)),
+        Err(ProtectedReadError::Storage(error)) => {
+            return Err(ReadOnlyExecutionCoreError::storage(error));
+        }
+        Err(ProtectedReadError::Refused) => {
+            return Err(ReadOnlyExecutionCoreError::without_detail(
+                ReadOnlyExecutionCoreErrorKind::AuthorizationDenied,
+            ));
+        }
+        Err(ProtectedReadError::Integrity) => return Err(ReadOnlyExecutionCoreError::integrity()),
     };
     check_request_control(deadline, &cancellation)?;
     if !snapshot_matches_request(&snapshot_request, &raw_snapshot) {
@@ -248,7 +293,7 @@ where
         input_facts.partition_key().clone(),
     );
     let materialized = resolved_plan
-        .materialize_command_snapshot(raw_snapshot)
+        .materialize_command_snapshot_hiding(raw_snapshot, &hidden)
         .map_err(|error| match error.kind() {
             CommandSnapshotMaterializationErrorKind::ContractMismatch {
                 active_contract_version,
@@ -284,6 +329,73 @@ where
     check_request_control(deadline, &cancellation)?;
 
     finish_runtime_execution(snapshot.resolved_plan().reference().clone(), execution)
+}
+
+enum ProtectedReadError {
+    Storage(StorageError),
+    Refused,
+    Integrity,
+}
+
+/// Builds the observation-authority evidence request inside the snapshot's
+/// read view and keeps the pending decision for after the view closes.
+struct ObservationRequestDerivation<'a> {
+    resolved_plan: &'a ResolvedExecutablePlan,
+    row_policy: Option<&'a riffdb_policy::AuthorizedCommandRowPolicyContextV1>,
+    pending: Option<crate::command_observation_policy::PendingObservationAuthority>,
+}
+
+impl riffdb_storage_api::SnapshotPolicyRequest for ObservationRequestDerivation<'_> {
+    fn policy_request(
+        &mut self,
+        snapshot: &ReadSnapshot,
+    ) -> Result<riffdb_storage_api::TransactionCurrentPolicyRequestV1, StorageError> {
+        let invariant = || StorageError::new(StorageErrorKind::InvariantViolation, None);
+        let observations = self
+            .resolved_plan
+            .command_policy_observations(snapshot)
+            .map_err(|_| invariant())?;
+        let authority = crate::command_observation_policy::PendingObservationAuthority::new(
+            self.resolved_plan,
+            self.row_policy,
+            observations,
+        )
+        .map_err(|_| invariant())?;
+        let request = authority.request().cloned().ok_or_else(invariant)?;
+        self.pending = Some(authority);
+        Ok(request)
+    }
+}
+
+/// Reads the rows, the stored capability record and the policy's
+/// relationship evidence in one read view, and decides observation authority
+/// over that view (ADR-0424 decisions 1, 2 and 5). The one view is the proof.
+fn read_protected_snapshot<R>(
+    snapshots: &R,
+    resolved_plan: &ResolvedExecutablePlan,
+    row_policy: Option<&riffdb_policy::AuthorizedCommandRowPolicyContextV1>,
+    request: SnapshotRequest,
+) -> Result<(ReadSnapshot, Vec<usize>), ProtectedReadError>
+where
+    R: SnapshotReader + ?Sized,
+{
+    use crate::command_observation_policy::ObservationVerdict;
+    let mut derive = ObservationRequestDerivation {
+        resolved_plan,
+        row_policy,
+        pending: None,
+    };
+    let (snapshot, state) = snapshots
+        .read_snapshot_with_policy(request, &mut derive)
+        .map_err(ProtectedReadError::Storage)?;
+    let authority = derive.pending.ok_or(ProtectedReadError::Integrity)?;
+    match authority
+        .decide(row_policy, Some(&state), true)
+        .map_err(|_| ProtectedReadError::Integrity)?
+    {
+        ObservationVerdict::Refused => Err(ProtectedReadError::Refused),
+        ObservationVerdict::Proceed(decisions) => Ok((snapshot, decisions.hidden_bindings())),
+    }
 }
 
 fn finish_runtime_execution(

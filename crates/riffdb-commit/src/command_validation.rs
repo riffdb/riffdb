@@ -340,7 +340,9 @@ pub(super) enum CheckedCandidateDecision<C> {
 pub(super) enum CheckedRowPolicyDecision<C> {
     /// Every protected mutation was authorized by current capability and evidence.
     Authorized(CheckedValidatedCommand<C>),
-    /// Policy denied without distinguishing its capability, row, or relationship cause.
+    /// Policy denied without distinguishing its capability, row, or relationship
+    /// cause, or (with a dependency-change reason) an observation decision
+    /// changed since evaluation and the attempt must reevaluate (ADR-0424).
     Denied(CheckedCandidateRejection<C>),
     /// The write transaction could not load the complete policy evidence.
     StorageFailure(StorageError),
@@ -430,6 +432,25 @@ where
 {
     /// Rechecks every protected mutation inside the authoritative write transaction.
     pub(super) fn recheck_row_policy(self) -> CheckedRowPolicyDecision<C> {
+        use crate::command_observation_policy::{ObservationRecheck, recheck_observations};
+        // ADR-0424 decision 4: re-prove every observation decision taken
+        // before evaluation. A changed decision is a dependency change.
+        match recheck_observations(
+            self.attempt.row_policy(),
+            self.attempt.observation_decisions(),
+            |request| self.candidate.read_transaction_current_policy(request),
+        ) {
+            Ok(ObservationRecheck::Unchanged) => {}
+            Ok(ObservationRecheck::Changed) => {
+                return CheckedRowPolicyDecision::Denied(
+                    self.reject_with(CandidateValidationRejection::DependencyChanged),
+                );
+            }
+            Ok(ObservationRecheck::Denied) => {
+                return CheckedRowPolicyDecision::Denied(self.reject_row_policy());
+            }
+            Err(error) => return CheckedRowPolicyDecision::StorageFailure(error),
+        }
         let transitions = match command_policy_transitions(&self) {
             Ok(transitions) => transitions,
             Err(()) => return CheckedRowPolicyDecision::Integrity,
@@ -517,6 +538,10 @@ where
     }
 
     fn reject_row_policy(self) -> CheckedCandidateRejection<C> {
+        self.reject_with(CandidateValidationRejection::RowPolicyDenied)
+    }
+
+    fn reject_with(self, reason: CandidateValidationRejection) -> CheckedCandidateRejection<C> {
         let Self {
             seal: _,
             candidate,
@@ -527,7 +552,7 @@ where
         drop(current);
         CheckedCandidateRejection {
             candidate,
-            reason: CandidateValidationRejection::RowPolicyDenied,
+            reason,
             attempt,
         }
     }

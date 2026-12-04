@@ -670,6 +670,13 @@ impl TransactionLocalCommandBatch for RedbEmptyBatch {
     ) -> Result<ReadSnapshot, StorageError> {
         read_transaction_local_snapshot(&self.core, request)
     }
+
+    fn read_transaction_local_policy(
+        &self,
+        request: &TransactionCurrentPolicyRequestV1,
+    ) -> Result<TransactionCurrentPolicyStateV1, StorageError> {
+        transaction_current_policy_state(&self.core, request)
+    }
 }
 
 impl NonEmptyCommandBatch for RedbNonEmptyBatch {
@@ -1008,6 +1015,13 @@ impl TransactionLocalCommandBatch for RedbNonEmptyBatch {
         request: SnapshotRequest,
     ) -> Result<ReadSnapshot, StorageError> {
         read_transaction_local_snapshot(&self.core, request)
+    }
+
+    fn read_transaction_local_policy(
+        &self,
+        request: &TransactionCurrentPolicyRequestV1,
+    ) -> Result<TransactionCurrentPolicyStateV1, StorageError> {
+        transaction_current_policy_state(&self.core, request)
     }
 }
 
@@ -3268,6 +3282,62 @@ fn transaction_current_policy_state_from_access(
         if rows.len() > MAX_INDEX_SCAN_INSPECTED_ENTRIES {
             return Err(storage_error(StorageErrorKind::LimitExceeded));
         }
+        for (key, value) in rows {
+            let physical = decode_index_entry_key(&key)
+                .map_err(|_| storage_error(StorageErrorKind::CorruptData))?;
+            let record = decoded_value(decode_index_entry_v2(&value)?);
+            if record.key() != &physical {
+                return Err(storage_error(StorageErrorKind::CorruptData));
+            }
+            if record.key().index_id() == lookup.index_id()
+                && record.partition_key() == lookup.partition()
+            {
+                exists = true;
+                break;
+            }
+        }
+        relationship_exists.push(exists);
+    }
+    TransactionCurrentPolicyStateV1::new(request, capability, relationship_exists)
+        .map_err(materialization_value)
+}
+
+/// Reads one row-policy request from a committed read view (ADR-0424).
+///
+/// Capability rows are not journal tables, so the read view's root carries
+/// them; relationship evidence uses the overlay-aware index range read.
+pub(crate) fn policy_state_from_read_access(
+    access: &crate::store::RedbReadAccess,
+    request: &TransactionCurrentPolicyRequestV1,
+) -> Result<TransactionCurrentPolicyStateV1, StorageError> {
+    let key = crate::keys::encode_capability_key(request.capability_id());
+    let capability = access
+        .open_table(crate::layout::CAPABILITIES)
+        .map_err(crate::error::table_error)?
+        .get(key.as_slice())
+        .map_err(crate::error::precommit_storage_error)?
+        .map(|value| {
+            let record = decoded_value(decode_capability_record_v1(value.value())?);
+            if record.capability_id() != request.capability_id() {
+                return Err(storage_error(StorageErrorKind::CorruptData));
+            }
+            Ok(record)
+        })
+        .transpose()?;
+    let mut relationship_exists = Vec::with_capacity(request.lookups().len());
+    for lookup in request.lookups() {
+        let upper = exclusive_prefix_end(lookup.index_prefix())
+            .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
+        let rows = access.read_range(
+            JournalTable::SecondaryIndexes,
+            lookup.index_prefix(),
+            &upper,
+            MAX_INDEX_SCAN_INSPECTED_ENTRIES.saturating_add(1),
+        )?;
+        if rows.len() > MAX_INDEX_SCAN_INSPECTED_ENTRIES {
+            return Err(storage_error(StorageErrorKind::LimitExceeded));
+        }
+        let mut exists = false;
         for (key, value) in rows {
             let physical = decode_index_entry_key(&key)
                 .map_err(|_| storage_error(StorageErrorKind::CorruptData))?;

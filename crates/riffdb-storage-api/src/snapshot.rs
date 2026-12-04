@@ -1680,6 +1680,46 @@ impl ReadSnapshot {
         })
     }
 
+    /// Answers the listed present binding observations as absent.
+    ///
+    /// This is the row-policy mask of ADR-0424 decision 2: the runtime sees a
+    /// hidden row exactly as a missing key, while the original read
+    /// dependencies (the hidden row's version) are retained verbatim so a later
+    /// change to the row still revalidates. Positions must be ascending and
+    /// unique and must name present binding observations.
+    pub fn mask_bindings_absent(self, positions: &[usize]) -> Result<Self, StorageValueError> {
+        let Self {
+            plan,
+            observed_through,
+            mut bindings,
+            root_validations,
+            cascade_predecessors,
+            ranges,
+            read_dependencies,
+            semantic_bytes: _,
+        } = self;
+        mask_observations_absent(&mut bindings, positions)?;
+        let semantic_bytes = read_snapshot_semantic_bytes(
+            &plan,
+            observed_through,
+            &bindings,
+            &root_validations,
+            &cascade_predecessors,
+            &ranges,
+            &read_dependencies,
+        )?;
+        Ok(Self {
+            plan,
+            observed_through,
+            bindings,
+            root_validations,
+            cascade_predecessors,
+            ranges,
+            read_dependencies,
+            semantic_bytes,
+        })
+    }
+
     /// Constructs the transaction-current read request for this exact snapshot.
     #[must_use]
     pub fn validation_request(&self) -> ValidationReadRequest {
@@ -2313,6 +2353,33 @@ impl TransactionCurrentState {
         self.semantic_bytes
     }
 
+    /// Answers the listed present binding observations as absent, mirroring
+    /// [`ReadSnapshot::mask_bindings_absent`] for the transaction-current
+    /// state of a command whose snapshot hid those rows (ADR-0424).
+    pub fn mask_bindings_absent(self, positions: &[usize]) -> Result<Self, StorageValueError> {
+        let Self {
+            mut bindings,
+            root_validations,
+            cascade_predecessors,
+            ranges,
+            semantic_bytes: _,
+        } = self;
+        mask_observations_absent(&mut bindings, positions)?;
+        let semantic_bytes = transaction_current_semantic_bytes(
+            &bindings,
+            &root_validations,
+            &cascade_predecessors,
+            &ranges,
+        )?;
+        Ok(Self {
+            bindings,
+            root_validations,
+            cascade_predecessors,
+            ranges,
+            semantic_bytes,
+        })
+    }
+
     /// Transforms present current records while preserving validation structure.
     ///
     /// Present bindings are visited in dense binding order, followed by present
@@ -2365,6 +2432,25 @@ impl TransactionCurrentState {
             semantic_bytes,
         })
     }
+}
+
+fn mask_observations_absent(
+    observations: &mut [EntityObservation],
+    positions: &[usize],
+) -> Result<(), StorageValueError> {
+    if positions.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err(StorageValueError::IdentityMismatch);
+    }
+    for position in positions {
+        let observation = observations
+            .get_mut(*position)
+            .ok_or(StorageValueError::IdentityMismatch)?;
+        let EntityObservation::Present(record) = observation else {
+            return Err(StorageValueError::IdentityMismatch);
+        };
+        *observation = EntityObservation::Absent(record.target().clone());
+    }
+    Ok(())
 }
 
 fn try_map_present_observations<E, F>(
@@ -2454,6 +2540,60 @@ pub trait SnapshotReader {
             .map(|request| self.read_snapshot(request))
             .collect()
     }
+
+    /// Materializes one snapshot and, in the same engine read view, the
+    /// stored capability record and the row-policy relationship evidence the
+    /// caller derives from that snapshot's rows (ADR-0424 decision 5).
+    ///
+    /// `policy` sees the complete snapshot before the read view closes and
+    /// returns the closed [`crate::TransactionCurrentPolicyRequestV1`] for it
+    /// (see [`SnapshotPolicyRequest`]).
+    /// A backend that cannot prove one read view refuses; the default refuses.
+    fn read_snapshot_with_policy(
+        &self,
+        request: SnapshotRequest,
+        policy: &mut dyn SnapshotPolicyRequest,
+    ) -> Result<(ReadSnapshot, crate::TransactionCurrentPolicyStateV1), StorageError> {
+        let _ = (request, policy);
+        Err(StorageError::new(
+            StorageErrorKind::InvariantViolation,
+            None,
+        ))
+    }
+
+    /// Reads the stored capability record and exact row-policy relationship
+    /// evidence from the latest committed read view.
+    ///
+    /// The command lane uses this only to mask a snapshot before evaluation;
+    /// the transaction-current verifier re-proves every decision inside the
+    /// write transaction (ADR-0424 decision 4). The default refuses.
+    fn read_policy_evidence(
+        &self,
+        request: &crate::TransactionCurrentPolicyRequestV1,
+    ) -> Result<crate::TransactionCurrentPolicyStateV1, StorageError> {
+        let _ = request;
+        Err(StorageError::new(
+            StorageErrorKind::InvariantViolation,
+            None,
+        ))
+    }
+}
+
+/// Derives the closed row-policy evidence request for one materialized
+/// snapshot, inside the read view that produced it (ADR-0424 decision 5).
+///
+/// It receives only the snapshot and returns only the closed request: it can
+/// neither read nor write storage, so it is not a transaction callback.
+pub trait SnapshotPolicyRequest {
+    /// Returns the request for `snapshot`'s rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the snapshot does not match the caller's plan.
+    fn policy_request(
+        &mut self,
+        snapshot: &ReadSnapshot,
+    ) -> Result<crate::TransactionCurrentPolicyRequestV1, StorageError>;
 }
 
 fn validate_entity_positions(

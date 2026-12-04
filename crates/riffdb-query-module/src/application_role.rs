@@ -885,6 +885,24 @@ fn compile_application_role_inner(
                     .iter()
                     .any(|policy| policy.entity() == binding.entity_type());
             }
+            // ADR-0424 decision 1: a root-validation read that lists accessed
+            // fields is authorized by Read over the protected root.
+            for read in command.root_validation_reads() {
+                if read.accessed_fields().is_empty() {
+                    continue;
+                }
+                require_policy_operation(
+                    contract,
+                    &selected_policies,
+                    read.entity_type(),
+                    RowPolicyOperationV1::Read,
+                )?;
+                requires_row_policy |= contract
+                    .row_policies()
+                    .policies()
+                    .iter()
+                    .any(|policy| policy.entity() == read.entity_type());
+            }
             let permission =
                 CapabilityPermissionV1::InvokeCommand(lineage.clone(), command.command_id());
             if !bound_permissions.contains(&permission) {
@@ -935,6 +953,22 @@ fn compile_application_role_inner(
                         .policies()
                         .iter()
                         .any(|policy| policy.entity() == binding.entity_type());
+                }
+                for read in step_cmd.root_validation_reads() {
+                    if read.accessed_fields().is_empty() {
+                        continue;
+                    }
+                    require_policy_operation(
+                        contract,
+                        &selected_policies,
+                        read.entity_type(),
+                        RowPolicyOperationV1::Read,
+                    )?;
+                    requires_row_policy |= contract
+                        .row_policies()
+                        .policies()
+                        .iter()
+                        .any(|policy| policy.entity() == read.entity_type());
                 }
             }
             let saga_name = riffdb_types::SagaName::new(saga_plan.name()).map_err(|_| {

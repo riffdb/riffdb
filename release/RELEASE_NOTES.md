@@ -164,6 +164,39 @@ maintenance, replicated availability, and crash recovery backed by the passing
 The changes in this section are in the source tree after the `v0.2.5` tag and
 are not part of the `v0.2.5` artifacts.
 
+- **Security: a command no longer returns or acts on a protected row its row
+  policy hides (`ADR-0424`, `WP-1022`).** Before this change, a command could
+  read a row its capability's row policy hid: a `read` binding returned the
+  row, a `require ... else` after a `mutate` could put the row's fields in its
+  outcome, and a capability with no row-policy grant read protected rows
+  unchecked. Each existing protected row a command binds is now checked against
+  its binding's operation (`read` for `read`, `update` for `mutate` and
+  `init_or_mutate`, `delete` for `delete`), on every path: mutating, read-only,
+  saga step, reaction and reimport. What changes for applications:
+  - A row the policy hides is treated as absent: the binding takes its `else`
+    outcome. This is a behaviour change for a `mutate` or `delete` of a row
+    the principal can neither change nor read, which previously returned
+    `AuthorizationDenied` and now returns and persists the binding's `else`
+    outcome. A row the principal can read but not change is still refused
+    with `AuthorizationDenied`.
+  - An `init_or_mutate` or `observe_or_initialize` binding of a hidden row,
+    and a hidden root read, refuse the command with `AuthorizationDenied`
+    and persist nothing.
+  - A command that binds a protected entity is refused with
+    `AuthorizationDenied` before any read unless the capability's row-policy
+    grant names that entity's policy with every operation its bindings need.
+    A capability with no row-policy grant can no longer run such a command.
+    Saga, reaction, scheduled and reimport work runs under the starting or
+    consuming capability and needs the same grant. Compiled application roles
+    now also grant `read` on a protected root that a command reads.
+  - A grant or revocation committed between a command's evaluation and its
+    commit rolls the command back and runs it again, so the answer matches
+    visibility at commit.
+  - Outcomes stored before this change replay unchanged to the principal that
+    received them. No request field, CLI flag, MCP argument or SDK option is
+    added. See "What a command may observe" in
+    `docs/security/ROW-POLICIES.md`.
+
 - **Breaking: an event-stream acknowledgement carries a batch of leases
   (`ADR-0421`, `WP-1017`).** A consumer acknowledges a whole pull in one
   request: 1 to 64 leases of one consumer, in strictly ascending `EventId`

@@ -25,7 +25,8 @@ use riffdb_storage_api::{
     CommandCandidateAwaitingValidation, CommitIntent, EvaluatedCommand, EvaluationBudget,
     ExecutionFailureTransitionRequestV1, IdempotencyLookupCandidatesV1, PreEvaluationCommitContext,
     ReadSnapshot, SnapshotReader, SnapshotRequest, StorageError, StoredAdmissionStateV1,
-    StoredExecutionFailedV1, StoredOutcomeV1, TransactionCurrentState,
+    StoredExecutionFailedV1, StoredOutcomeV1, TransactionCurrentPolicyRequestV1,
+    TransactionCurrentState,
 };
 use riffdb_types::{
     CanonicalRecord, ConflictKey, ContractVersion, ExecutionFailureCode, ProvenanceId, RequestId,
@@ -70,6 +71,9 @@ pub(crate) struct PendingCommandCore {
     terminal_admission: bool,
     post_evaluation_authorizer: Option<Box<dyn PostEvaluationCommandAuthorizer>>,
     row_policy: Option<AuthorizedCommandRowPolicyContextV1>,
+    /// Observation authority decisions of the current attempt (ADR-0424),
+    /// retained for the transaction-current verifier.
+    observation_decisions: crate::command_observation_policy::ObservationDecisions,
     completed_attempts: usize,
     last_rejection: Option<CandidateValidationRejection>,
 }
@@ -156,6 +160,14 @@ impl PendingCommandAttempts {
                     .ok_or(CommandAttemptError::Integrity)
             })
             .collect::<Result<Vec<_>, _>>()?;
+        // ADR-0424 decision 3: refuse before any snapshot read unless the
+        // grant covers every operation observation authority needs.
+        if !crate::command_observation_policy::grant_covers_plan(
+            &resolved_plan,
+            row_policy.as_ref(),
+        ) {
+            return Err(CommandAttemptError::PolicyDenied);
+        }
         Ok(Self {
             core: Box::new(PendingCommandCore {
                 resolved_plan,
@@ -174,6 +186,7 @@ impl PendingCommandAttempts {
                 terminal_admission,
                 post_evaluation_authorizer,
                 row_policy,
+                observation_decisions: Default::default(),
                 completed_attempts: 0,
                 last_rejection: None,
             }),
@@ -647,6 +660,12 @@ impl ProvenanceBoundCommandAttempt {
         self.attempt.audited_lifecycle()
     }
 
+    pub(super) fn observation_decisions(
+        &self,
+    ) -> &crate::command_observation_policy::ObservationDecisions {
+        &self.attempt.state.core.observation_decisions
+    }
+
     pub(super) const fn row_policy(&self) -> Option<&AuthorizedCommandRowPolicyContextV1> {
         self.attempt.state.core.row_policy.as_ref()
     }
@@ -920,10 +939,21 @@ impl ExecutionFaultAttempt {
         &self,
         awaiting: &A,
         current: &TransactionCurrentState,
-    ) -> Result<bool, StorageError> {
+    ) -> Result<crate::command_observation_policy::ObservationRecheck, StorageError> {
+        use crate::command_observation_policy::{ObservationRecheck, recheck_observations};
+        // ADR-0424 decision 4: every observation decision is re-proven before
+        // an execution failure is persisted; a changed decision reevaluates.
         let state = self.state();
+        let observed = recheck_observations(
+            state.row_policy.as_ref(),
+            &state.observation_decisions,
+            |request| awaiting.read_transaction_current_policy(request),
+        )?;
+        if observed != ObservationRecheck::Unchanged {
+            return Ok(observed);
+        }
         if !state.has_indexed_selection() {
-            return Ok(true);
+            return Ok(ObservationRecheck::Unchanged);
         }
         // Policies consume the same lineage-normalized values as successful
         // outcomes. Keep raw evidence for the independent catalog recheck.
@@ -955,6 +985,13 @@ impl ExecutionFaultAttempt {
                 .as_ref()
                 .map_or(current, |normalized| normalized.state()),
         )
+        .map(|allowed| {
+            if allowed {
+                ObservationRecheck::Unchanged
+            } else {
+                ObservationRecheck::Denied
+            }
+        })
     }
 
     /// Rechecks advisory request control at the final pre-transition safe point.
@@ -1190,6 +1227,9 @@ pub(crate) enum CommandAttemptError {
     EvaluationPanicked,
     /// Independently checked semantic state was inconsistent.
     Integrity,
+    /// Observation authority refused the command before evaluation
+    /// (ADR-0424 decisions 2 and 3); nothing was persisted.
+    PolicyDenied,
 }
 
 impl fmt::Debug for CommandAttemptError {
@@ -1216,7 +1256,8 @@ impl Error for CommandAttemptError {
             | Self::DuplicateTarget
             | Self::ContractMismatch { .. }
             | Self::EvaluationPanicked
-            | Self::Integrity => None,
+            | Self::Integrity
+            | Self::PolicyDenied => None,
         }
     }
 }
@@ -1298,6 +1339,16 @@ impl AcquiredCommandAttempt {
     /// through the closed transaction-local batch protocol.
     pub(crate) fn transaction_local_snapshot_request(&self) -> SnapshotRequest {
         self.state.snapshot_request.clone()
+    }
+
+    /// The row-policy evidence request ADR-0424 observation authority needs
+    /// for `raw_snapshot`, so the writer can read it in the same private
+    /// transaction as the rows; `None` when no evidence is needed.
+    pub(crate) fn transaction_local_policy_request(
+        &self,
+        raw_snapshot: &ReadSnapshot,
+    ) -> Result<Option<TransactionCurrentPolicyRequestV1>, CommandAttemptError> {
+        observation_evidence_request(&self.state, raw_snapshot)
     }
 
     /// Completes compiler-owned cascade discovery through the same private
@@ -1437,8 +1488,10 @@ fn finish_acquired_discovery(
     if !snapshot_matches_request(&state.snapshot_request, &discovery) {
         return Err(CommandAttemptError::Integrity);
     }
+    let policy =
+        |request: &TransactionCurrentPolicyRequestV1| snapshots.read_policy_evidence(request);
     if state.resolved_plan.plan().indexed_selection().is_some() {
-        return finish_acquired_evaluation(state, lease, discovery);
+        return finish_acquired_evaluation(state, lease, discovery, &policy);
     }
     match crate::command_index::lower_cascade_discovery(
         &state.resolved_plan,
@@ -1448,7 +1501,7 @@ fn finish_acquired_discovery(
     .map_err(|_| CommandAttemptError::Integrity)?
     {
         crate::command_index::CascadeDiscoveryDecision::Complete => {
-            finish_acquired_evaluation(state, lease, discovery)
+            finish_acquired_evaluation(state, lease, discovery, &policy)
         }
         crate::command_index::CascadeDiscoveryDecision::ReadPredecessors(request) => {
             let request = *request;
@@ -1457,7 +1510,7 @@ fn finish_acquired_discovery(
                 .read_snapshot(request.clone())
                 .map_err(CommandAttemptError::SnapshotRead)?;
             state.snapshot_request = request;
-            finish_acquired_evaluation(state, lease, snapshot)
+            finish_acquired_evaluation(state, lease, snapshot, &policy)
         }
     }
 }
@@ -1526,18 +1579,104 @@ fn lower_acquired_admission(
 pub(crate) fn evaluate_transaction_local_acquired_command_attempt(
     acquired: AcquiredCommandAttempt,
     raw_snapshot: ReadSnapshot,
+    policy: &PolicyEvidenceReader<'_>,
 ) -> Result<CommandAttemptResolution, CommandAttemptError> {
     let AcquiredCommandAttempt { state, lease } = acquired;
     if !state.terminal_admission && !state.has_audited_lifecycle() {
         return Err(CommandAttemptError::Integrity);
     }
-    finish_acquired_evaluation(state, lease, raw_snapshot)
+    finish_acquired_evaluation(state, lease, raw_snapshot, policy)
+}
+
+/// Reads row-policy evidence for masking a snapshot before evaluation. The
+/// transaction-current verifier re-proves every decision (ADR-0424).
+pub(crate) type PolicyEvidenceReader<'a> = dyn Fn(
+        &TransactionCurrentPolicyRequestV1,
+    ) -> Result<riffdb_storage_api::TransactionCurrentPolicyStateV1, StorageError>
+    + 'a;
+
+fn pending_observation_authority(
+    state: &PendingCommandAttempts,
+    raw_snapshot: &ReadSnapshot,
+) -> Result<
+    Option<crate::command_observation_policy::PendingObservationAuthority>,
+    CommandAttemptError,
+> {
+    use crate::command_observation_policy::{
+        ObservationAuthorityError, PendingObservationAuthority,
+    };
+    if !crate::command_observation_policy::plan_binds_protected(&state.resolved_plan) {
+        return Ok(None);
+    }
+    let observations = state
+        .resolved_plan
+        .command_policy_observations_for_input(&state.normalized_input, raw_snapshot)
+        .map_err(|_| CommandAttemptError::Integrity)?;
+    PendingObservationAuthority::new(
+        &state.resolved_plan,
+        state.row_policy.as_ref(),
+        observations,
+    )
+    .map(Some)
+    .map_err(|error| match error {
+        ObservationAuthorityError::Integrity => CommandAttemptError::Integrity,
+    })
+}
+
+fn observation_evidence_request(
+    state: &PendingCommandAttempts,
+    raw_snapshot: &ReadSnapshot,
+) -> Result<Option<TransactionCurrentPolicyRequestV1>, CommandAttemptError> {
+    Ok(
+        pending_observation_authority(state, raw_snapshot)?.and_then(|pending| {
+            if pending.needs_evidence() {
+                pending.request().cloned()
+            } else {
+                None
+            }
+        }),
+    )
+}
+
+/// ADR-0424 decisions 1 and 2 for one raw mutation snapshot: the hidden
+/// binding positions to mask, or a refusal.
+fn observation_authority(
+    state: &mut PendingCommandAttempts,
+    raw_snapshot: &ReadSnapshot,
+    policy: &PolicyEvidenceReader<'_>,
+) -> Result<Vec<usize>, CommandAttemptError> {
+    use crate::command_observation_policy::{ObservationAuthorityError, ObservationVerdict};
+    state.observation_decisions = Default::default();
+    let Some(pending) = pending_observation_authority(state, raw_snapshot)? else {
+        return Ok(Vec::new());
+    };
+    let map = |error| match error {
+        ObservationAuthorityError::Integrity => CommandAttemptError::Integrity,
+    };
+    let evidence = match pending.request() {
+        Some(request) if pending.needs_evidence() => {
+            Some(policy(request).map_err(CommandAttemptError::SnapshotRead)?)
+        }
+        _ => None,
+    };
+    match pending
+        .decide(state.row_policy.as_ref(), evidence.as_ref(), false)
+        .map_err(map)?
+    {
+        ObservationVerdict::Refused => Err(CommandAttemptError::PolicyDenied),
+        ObservationVerdict::Proceed(decisions) => {
+            let hidden = decisions.hidden_bindings();
+            state.observation_decisions = decisions;
+            Ok(hidden)
+        }
+    }
 }
 
 fn finish_acquired_evaluation(
     mut state: PendingCommandAttempts,
     lease: CommandMutationAuthority,
     raw_snapshot: ReadSnapshot,
+    policy: &PolicyEvidenceReader<'_>,
 ) -> Result<CommandAttemptResolution, CommandAttemptError> {
     check_request_control(state.deadline, &state.cancellation)?;
     if !snapshot_matches_request(&state.snapshot_request, &raw_snapshot) {
@@ -1566,10 +1705,15 @@ fn finish_acquired_evaluation(
         .completed_attempts
         .checked_add(1)
         .ok_or(CommandAttemptError::Integrity)?;
+    let hidden = observation_authority(&mut state, &raw_snapshot, policy)?;
     let materialization = state
         .resolved_plan
         .clone()
-        .materialize_command_snapshot_for_input(&state.normalized_input, raw_snapshot)
+        .materialize_command_snapshot_for_input_hiding(
+            &state.normalized_input,
+            raw_snapshot,
+            &hidden,
+        )
         .map_err(|error| match error.kind() {
             CommandSnapshotMaterializationErrorKind::ContractMismatch {
                 active_contract_version,
@@ -1882,7 +2026,9 @@ async fn evaluate_mutate_any_command_attempt(
                 .first()
                 .is_some_and(|range| range.entries().is_empty())
             {
-                return finish_acquired_evaluation(state, lease, empty_check);
+                return finish_acquired_evaluation(state, lease, empty_check, &|request| {
+                    snapshots.read_policy_evidence(request)
+                });
             }
             drop(lease);
             state.last_rejection = None;
@@ -1941,7 +2087,9 @@ async fn evaluate_mutate_any_command_attempt(
                 .first()
                 .is_some_and(|range| range.entries().first() == Some(entry))
             {
-                return finish_acquired_evaluation(state, lease, pinned_snapshot);
+                return finish_acquired_evaluation(state, lease, pinned_snapshot, &|request| {
+                    snapshots.read_policy_evidence(request)
+                });
             }
             drop(lease);
         }
@@ -2488,6 +2636,7 @@ contract AttemptMaterialization version {version} {{
                 normalized_input,
                 input_facts: facts,
                 selected_facts: None,
+                observation_decisions: Default::default(),
                 commit_context,
                 raw_conflict_keys,
                 snapshot_request,
@@ -2650,6 +2799,7 @@ contract AttemptMaterialization version {version} {{
                     normalized_input,
                     input_facts: facts,
                     selected_facts: None,
+                    observation_decisions: Default::default(),
                     commit_context,
                     raw_conflict_keys,
                     snapshot_request,

@@ -440,6 +440,34 @@ impl SnapshotReader for RedbOwnedSnapshot {
         let observed = self.access.application_frontier()?;
         read_snapshot_from_access(request, observed, &self.access)
     }
+
+    fn read_snapshot_with_policy(
+        &self,
+        request: SnapshotRequest,
+        policy: &mut dyn riffdb_storage_api::SnapshotPolicyRequest,
+    ) -> Result<
+        (
+            ReadSnapshot,
+            riffdb_storage_api::TransactionCurrentPolicyStateV1,
+        ),
+        StorageError,
+    > {
+        self.verify_snapshot_custody()?;
+        let observed = self.access.application_frontier()?;
+        let snapshot = read_snapshot_from_access(request, observed, &self.access)?;
+        let policy_request = policy.policy_request(&snapshot)?;
+        let state =
+            crate::application::policy_state_from_read_access(&self.access, &policy_request)?;
+        Ok((snapshot, state))
+    }
+
+    fn read_policy_evidence(
+        &self,
+        request: &riffdb_storage_api::TransactionCurrentPolicyRequestV1,
+    ) -> Result<riffdb_storage_api::TransactionCurrentPolicyStateV1, StorageError> {
+        self.verify_snapshot_custody()?;
+        crate::application::policy_state_from_read_access(&self.access, request)
+    }
 }
 
 impl AuthoritativeScanReader for RedbOwnedSnapshot {

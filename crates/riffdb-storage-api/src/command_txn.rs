@@ -338,6 +338,21 @@ pub trait TransactionLocalCommandBatch {
         &self,
         request: SnapshotRequest,
     ) -> Result<ReadSnapshot, StorageError>;
+
+    /// Reads the stored capability and exact row-policy relationship evidence
+    /// from this batch's private transaction state, for masking a
+    /// transaction-local snapshot before evaluation (ADR-0424). The default
+    /// refuses.
+    fn read_transaction_local_policy(
+        &self,
+        request: &TransactionCurrentPolicyRequestV1,
+    ) -> Result<TransactionCurrentPolicyStateV1, StorageError> {
+        let _ = request;
+        Err(StorageError::new(
+            crate::StorageErrorKind::InvariantViolation,
+            None,
+        ))
+    }
 }
 
 /// Empty batch state; the trait deliberately exposes no `commit` method.

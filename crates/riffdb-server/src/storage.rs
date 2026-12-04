@@ -1180,6 +1180,27 @@ impl SnapshotReader for SharedRedbOperationalPorts {
     ) -> Result<Vec<ReadSnapshot>, StorageError> {
         SnapshotReader::read_snapshot_group(&self.shared, requests)
     }
+
+    fn read_snapshot_with_policy(
+        &self,
+        request: SnapshotRequest,
+        policy: &mut dyn riffdb_storage_api::SnapshotPolicyRequest,
+    ) -> Result<
+        (
+            ReadSnapshot,
+            riffdb_storage_api::TransactionCurrentPolicyStateV1,
+        ),
+        StorageError,
+    > {
+        SnapshotReader::read_snapshot_with_policy(&self.shared, request, policy)
+    }
+
+    fn read_policy_evidence(
+        &self,
+        request: &riffdb_storage_api::TransactionCurrentPolicyRequestV1,
+    ) -> Result<riffdb_storage_api::TransactionCurrentPolicyStateV1, StorageError> {
+        SnapshotReader::read_policy_evidence(&self.shared, request)
+    }
 }
 
 impl ApplicationCommandTransactionPort for SharedRedbOperationalPorts {
