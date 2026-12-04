@@ -623,3 +623,61 @@ Each CPC requirement is tagged on a public-boundary test or CI-wired script:
 library probes; confinement check; control-store crash matrix; explored model
 of decisions 5 to 10 with truncation; real-daemon partition, pause, frozen
 clock, kill, membership and restore tests at N = 3 plus a learner; profile A.
+
+## Amendments
+
+### Amendment 5: a hand-off whose transfer does not complete is reverted while its primary still leads its term (proposed)
+
+WP-984's final review found on 2026-12-04 that Amendment 2 item 5 leaves a
+primary stranded. When `transfer_to` fails, or the target never campaigns,
+P stays the Raft leader in its term with its admission row `handed_off`. No
+later leader exists to designate P again, and P's service, whose admission is
+closed, refuses the operator's retry and `cluster status` before they reach
+the control plane, so neither recovery item 5 names is reachable. etcd's
+leader transfer times out and the old leader resumes; Raft's own transfer
+does the same (the leader aborts it after an election timeout). Reopening at
+P's epoch after the record is safe exactly while no other node can have
+continued from `S_handoff`, and Amendment 2 item 3 makes that condition
+checkable: a `Continue` from `S_handoff` by another node needs P's
+`handed_off` report sealed in a later term.
+
+1. **Revert.** If the transfer fails, or after L P still leads the same term
+   and has applied no later designation, P reverts its hand-off in one
+   transaction: the admission row returns from `handed_off` to `Active` at
+   P's epoch, with the accepted-loss entries it held before (Amendment 4 item
+   2), re-derived from the permission and receipt records at that epoch. Only
+   then does P reopen admission in memory. The transaction is authorized
+   under the report lock only while P's persisted vote term and the vote cell
+   both still map to P's epoch, P leads that term, and P's applied latest
+   designation is still P at that epoch. A report P seals in a later term
+   reads its vote term first and its frontier under the same lock, so it
+   either precedes the revert, whose check then refuses, or states no
+   hand-off. Once a later designation is applied or a later term is observed,
+   nothing is reverted.
+2. **Every reopening is durable.** Amendment 2 item 4's release before the
+   record (`TARGET_BEHIND`) also passes through item 1's transaction, which
+   writes nothing when the row is `Active`. A hand-off write whose outcome is
+   unknown can therefore never be followed by an in-memory reopening alone.
+3. **The answer.** A reverted switchover answers retryable `UNAVAILABLE`
+   (`storage_unavailable`): nothing changed, and the operator retries,
+   replaying the same `request_id`. No refusal code is added.
+4. **Reachable recovery.** While admission is closed for a hand-off (in memory
+   or by the record), the service serves `GetClusterStatus` and the
+   `switchover` arm of `ChangeCluster` authenticated and authorized exactly
+   as on an open primary but with no service audit, as a follower serves
+   `promote` (Amendment 3 item 6): P must write nothing at its epoch, and an
+   audit row is a frame. The switchover's own `Started` row, written before
+   the hold, stays in the history (Amendment 2 item 4); a retry from the
+   record skips steps 2 and 4 and writes nothing. Every other audited
+   operation is refused as Amendment 1 item 3 states.
+5. **Item 5 reads** "After step 4 there is no path back at P's epoch, except
+   Amendment 5's revert while P still leads its term."
+6. **Design tests.** Interface safety: no surface, field or refusal is added;
+   no caller can request a revert, and none happens once another node could
+   continue. Scale: one row rewrite of at most `MAX_CLUSTER_MEMBERS` entries,
+   one bounded scan of the epoch's administration records.
+7. **Proof**, a real-daemon test in `tests/replication_control_plane/`, RED
+   first, tagged `CPC-013` and `REP-011`:
+   `a_switchover_whose_transfer_fails_reverts_and_the_primary_resumes` (a
+   test-fixtures hook fails the transfer; P answers `UNAVAILABLE`, releases a
+   write, loses none, and a retry hands over).
