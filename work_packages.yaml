@@ -45412,3 +45412,46 @@ work_packages:
     interface_safety: No surface changes; the sweep is CI-only.
     scale: Fixed seed and time budgets per run; the corpus only grows by failing seeds.
   human_review_triggers: *id001
+- id: WP-1022
+  name: Commands authorize every protected row they observe and answer a hidden row as absent
+  tier: guarantee
+  depends_on: []
+  objective: After exact acceptance of ADR-0424, authorize every present protected observation by
+    its binding's operation before evaluation, mask a hidden row as absent (decisions 1 and 2),
+    refuse uncovered capabilities before reading (decision 3), re-prove each decision in the
+    transaction-current verifier and on the execution-failure path (decision 4), give the read-only
+    lane the same check in one read view (decision 5), and land the decision 9 SPEC text.
+  requirements: [RAP-007, RAP-008, RAP-011]
+  required_adrs: [ADR-0424, ADR-0111, ADR-0153, ADR-0003, ADR-0005, ADR-0026, ADR-0059]
+  allowed_paths:
+  - SPEC.md
+  - work_packages.yaml
+  - adr/0424-a-command-releases-no-row-its-binding-policy-hides.md
+  - crates/riffdb-commit/**
+  - crates/riffdb-policy/**
+  - crates/riffdb-catalog/**
+  - crates/riffdb-storage-api/**
+  - crates/riffdb-storage-redb/**
+  - crates/riffdb-service/**
+  - crates/riffdb-server/**
+  - crates/riffdb-query-module/**
+  - tests/**
+  - docs/**
+  deliverables:
+  - "Decisions 1 and 2: per-binding observation authority and the masked materialized snapshot in riffdb-commit, with the runtime unchanged."
+  - "Decision 3: the pre-read coverage refusal, and role compilation's Read requirement for protected roots read with accessed fields."
+  - "Decision 4: recheck_row_policy and the generalized execution-failure check re-proving every observation decision, with rollback and reevaluation on a changed decision."
+  - "Decision 5: the read-only preparation's row-policy context and the same-view capability and relationship-evidence read in the snapshot port."
+  - "Decision 9: the RAP-007 and RAP-011 SPEC text, and the row-policy pages of the contract handbook updated for command bindings."
+  - "Proofs OBL-0424-1 to 8, each RED on main first, declared in ADR-0424's front matter at closure."
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1022
+  - ./scripts/ci-all
+  exit_gate: Through a real riffdbd under production durability, on gRPC, MCP, CLI and the SDK
+    driver, a principal whose row policy hides a row gets for every read, mutate and delete binding
+    of it exactly the answer a missing key gets, and an init_or_mutate binding of it is refused with
+    nothing persisted, while the row's owner gets the row.
+  standing_design_tests:
+    interface_safety: No request field, flag, tool argument, option or contract construct can skip, narrow or choose the answer of observation authority.
+    scale: One bounded policy evaluation and at most one indexed probe per protected observation, at evaluation and at commit; no scan.
+  human_review_triggers: *id001

@@ -1,0 +1,186 @@
+---
+adr: "0424"
+title: A Command Releases No Row Its Binding Policy Hides
+status: proposed
+tier: guarantee
+date: 2026-12-04
+accepted: null
+acceptance: null
+requires: [ADR-0111, ADR-0153, ADR-0003, ADR-0005, ADR-0026, ADR-0059]
+amends:
+  - ADR-0111 "Writes prove current-row and successor-row authority", by making the transaction-current verifier also prove the authority under which each present protected row was observed, and by answering a row that authority hides with its binding's declared absence outcome (decisions 1 to 4).
+supersedes: []
+requirements: [RAP-007, RAP-008, RAP-011]
+packages: [WP-1022]
+obligations: []
+# Each obligation below is declared by WP-1022 when its proof lands, as ADR-0419 does; the accepted text is unchanged.
+# OBL-0424-1 (owner WP-1022, proof a_read_only_command_does_not_return_a_row_its_read_policy_hides): The RED test at 7beb51d4e, un-ignored and narrowed to the decision 2 answer: a real riffdbd returns Missing with no field of the hidden row.
+# OBL-0424-2 (owner WP-1022, proof a_mutating_command_does_not_return_a_row_its_read_policy_hides): The second RED test, un-ignored and narrowed: Missing is returned and persisted, no Marker row exists, and a retry under the same key replays Missing.
+# OBL-0424-3 (owner WP-1022, proof a_rejection_after_a_hidden_mutate_row_answers_as_absence): A require clause that rejects after a mutate binding of a hidden row, with the row's field in its outcome, answers with the binding's absence outcome instead, and an owner gets the rejection.
+# OBL-0424-4 (owner WP-1022, proof a_hidden_row_and_an_absent_row_answer_identically): For read, mutate and delete bindings, and an arithmetic fault after the binding, a hidden key and a missing key give byte-identical outcomes and replays, a readable row the principal may not update is refused AuthorizationDenied; an init_or_mutate binding of a hidden key is refused AuthorizationDenied with nothing persisted.
+# OBL-0424-5 (owner WP-1022, proof a_visibility_change_before_commit_reevaluates_the_command): With a test-fixtures hook held between evaluation and commit, a relationship row that makes a hidden row visible (and the reverse) causes one rollback and reevaluation, and the answer matches the commit-time visibility.
+# OBL-0424-6 (owner WP-1022, proof command_row_policy_agrees_across_grpc_mcp_cli_and_driver): In tests/public_guarantees, the OBL-0424-1 to 3 fixtures give the same answer through gRPC, the MCP command tool, the CLI and the SDK driver.
+# OBL-0424-7 (owner WP-1022, proof another_principal_cannot_obtain_a_stored_outcome_holding_a_protected_row): The owner commits an outcome carrying its row; the outsider reusing the same idempotency key executes fresh and gets Missing, and its outcome lookup with the owner's key material finds nothing.
+# OBL-0424-8 (owner WP-1022, proof a_capability_without_the_binding_operation_is_refused_before_any_read): A capability whose row-policy grant lacks an operation a binding needs, or has no grant, is refused AuthorizationDenied whether the row is present, hidden or missing, and a revoked capability is refused the same way.
+review_triggers:
+  - A runtime evaluation, outcome, event, execution failure or diagnostic of a command can depend on a protected row before decision 1 has authorized its observation.
+  - A hidden row is answered other than by its binding's declared absence outcome, or, for an initialized binding or a root-validation read, other than by AuthorizationDenied with nothing persisted.
+  - A changed visibility decision at commit is answered other than by rollback and reevaluation, or observation authority acquires a conflict capability, adds a read-set entry, or changes commit order.
+  - The read-only lane releases an outcome without the same-view capability match and decision 1 evaluation.
+  - A replay, outcome lookup or provenance read can return a stored outcome, or name a hidden row, to a principal other than the command's owner.
+  - Any request field, CLI flag, MCP argument, SDK option or contract construct can skip, narrow, defer or choose the answer of observation authority.
+---
+# ADR-0424: A Command Releases No Row Its Binding Policy Hides
+
+## Context
+
+The RED tests at 7beb51d4e (`tests/grpc/p1_riffdbd_restart.rs`) give `Document` the row policy
+`allow read when owner_id == principal.id`. An outsider whose capability holds that grant with
+Read and the command permission invokes `PeekDocument` (`read Document(...) as doc else Missing {}`,
+read-only) or `MarkDocumentSeen` (the same read, then `create Marker`). Through a real riffdbd both
+succeed and return the owner's whole row, `secret` included. RAP-007 requires that "Unauthorized
+rows MUST have indistinguishable absence and MUST NOT affect released count, rank, page identity,
+cursor, aggregate, output, diagnostic, or observable work class"; RAP-011 requires every command
+to "use the same policy proof and transaction-current verifier"; ADR-0153 decision 4 says a
+denial "releases no outcome, predecessor value, existence bit, index statistic, or partial
+mutation"; ADR-0111 says "Unauthorized rows have indistinguishable absence" and "Commands declare
+whether their row policy protects `create`, `read-current`, `update`, `delete`".
+
+`command_policy_transitions` (`riffdb-commit/src/command_validation.rs`) builds transitions only
+from mutations, the indexed-selection row (Update over current), IR v18 `observe_or_initialize`
+no-effect paths and cascade failures. It never evaluates `RowPolicyOperationV1::Read`, and it
+evaluates nothing for a present row that produces no mutation. The read-only lane
+(`ReadOnlyExecutionPreparation`, `read_only_execution.rs`) carries no row-policy context at all.
+Role compilation (`riffdb-query-module/src/application_role.rs`) requires each binding mode's
+operations, but nothing enforces them per row. Reading the code confirms the suspected zero-mutation
+case: a `require ... else` rejection after a `mutate`, `delete` or `init_or_mutate` binding of a
+protected row runs no policy, and its outcome may carry the row's fields (fixtures such as
+`OutOfStock { available: inv.available }` do) while differing from the binding's absence outcome.
+An arithmetic fault after such a binding is persisted the same way, and a capability with no
+row-policy grant (`row_policy() == None`) reads protected rows unchecked.
+
+## Decision
+
+1. **Observation authority.** Before the runtime evaluates a command, every present observation
+   of a protected entity is authorized by its binding's operation class, the operations role
+   compilation already derives: a `read` binding by Read over the current row; `mutate`,
+   `init_or_mutate` and `observe_or_initialize` by Update with the current row as both current and
+   successor, the shape indexed selection and the no-effect path already use; `delete` by Delete
+   over the current row. This covers unary, collection element-local, decision-arm and dependent
+   bindings in every command: mutating, read-only, bulk, saga step, reimport and contextual
+   reaction. A root-validation read whose plan lists accessed fields is authorized by Read over the
+   root, and role compilation adds Read for such a protected root. A mutate binding is not gated by
+   Read: policies may grant update more widely than read (the row-policy-conformance fixture's
+   `DocumentAccess` lets an owner update a private document it cannot read), and ADR-0111's
+   verifier proves update authority over the current row.
+2. **A hidden row is absent.** A `read`, `mutate` or `delete` observation whose authority denies is
+   given to the runtime as absent: the binding's declared `else` outcome is taken exactly as for a
+   missing key, and no later binding, requirement, expression, event, execution failure or outcome
+   can see the row. This is RAP-007's indistinguishable absence, the answer queries already give.
+   A `mutate` or `delete` row denied by its operation but allowed by the principal's Read over the
+   same row is not hidden: the command is refused with `AuthorizationDenied`, as today.
+   `riffdb-commit` applies the mask to the materialized snapshot; the runtime stays policy-free, and
+   every evaluation of the attempt, including `sealed_decision_evaluation_is_exact`, uses the same
+   masked snapshot. A binding with no `else`: the grammar gives every read, mutate, create and
+   delete binding one, and `BindingPlan::failure` is `None` exactly for `init_or_mutate` and
+   `observe_or_initialize`. Their absent path would create over an occupied key, so a hidden
+   present row refuses the whole command with `AuthorizationDenied`, persisting nothing, as
+   ADR-0153 decision 4 says of a denial. A denied root-validation read is refused the same way; a
+   child's presence already implies its root, so the refusal adds no existence bit.
+3. **Coverage before reading.** A command whose plan binds a protected entity is refused with
+   `AuthorizationDenied`, before any snapshot read, unless its capability's row-policy grant names
+   that entity's policy with every operation decision 1 needs. Absent, hidden and present rows
+   therefore never diverge on a missing grant.
+4. **The verifier re-proves each decision.** Inside the authoritative write transaction,
+   `recheck_row_policy` re-evaluates every decision 1 and 2 decision over the transaction-current
+   row and relationship evidence, beside the existing mutation, selection, no-effect and cascade
+   transitions. A decision that differs from the snapshot's is a dependency change: the candidate
+   rolls back and the command reevaluates under the existing bounded retry (ADR-0003); it is never a
+   denial and never a release. The current capability record is read and matched whenever the plan
+   binds a protected entity, whether its rows are present, absent or hidden. The execution-failure
+   path runs the same check, generalizing `check_fault` beyond indexed selection, before an
+   arithmetic, resource-limit or unique-conflict failure is persisted.
+5. **Read-only lane.** `ReadOnlyExecutionPreparation` resolves
+   `resolve_authorized_command_row_policy_context` from its authorization and bundle, as the
+   mutating preparation does, and applies decision 3. Its snapshot port reads the stored capability
+   record and the policy's relationship evidence (the existing `TransactionCurrentPolicyRequestV1`
+   shape) in the same read view as the rows, as protected queries do (ADR-0111 Amendment 1).
+   Decisions 1 and 2 apply to that snapshot before execution, and a capability that does not match
+   refuses with `AuthorizationDenied`. Nothing is released before both pass (RAP-008). The one
+   view is the proof; the lane keeps no read set and no retry.
+6. **Ordering, conflicts and determinism.** A policy decision is a deterministic function of the
+   row, the principal facts bound to the capability revision and relationship evidence (RAP-002,
+   RAP-005). Conflict keys stay derived from inputs before any read (DSL-003), no capability is
+   added or acquired, and commit order and conflict ownership do not change. The read set does not
+   grow: a masked observation keeps the real dependency the snapshot saw (version or absence), so a
+   later change to the row revalidates as today. Relationship evidence stays outside the read set
+   and is re-read in the write transaction, as for mutation transitions today. Decision 4's retry
+   is the only change to read validation; the human review of this record is the review AGENTS.md
+   requires for it. The runtime result stays a function of input, masked snapshot and context.
+7. **What a command may still infer.** The accepted bounded inference for commands under RAP-007
+   is occupancy only: a create binding's duplicate outcome, decision 2's refusal of an initialized
+   binding, a unique conflict, a delete-restrict outcome and a cascade refusal can show that a key,
+   unique value or reference exists. None releases a field value, version or count of hidden rows.
+   Indexed selection keeps its Update transition over the selected row; filtering candidates before
+   selection (RAP-006) is outside this record.
+8. **Replay, provenance and audit.** Idempotency identity includes the principal (ADR-0005;
+   `matches_scope` compares `principal_id`), and outcome recovery looks up only the caller's
+   identity and releases a stored outcome only to its stored owner (ADR-0026). Another principal
+   reusing a key therefore executes fresh under its own policy and can never replay the first
+   principal's outcome. A replay to the same principal
+   returns the persisted outcome after current command authorization without re-reading rows
+   (ADR-0153 decision 3): it is that principal's own outcome, authorized at its commit. A masked
+   outcome is persisted and replayed like any business outcome. Provenance lists only mutated
+   entities, so a masked row never appears; audit records the released outcome and gains no field.
+9. **SPEC.** WP-1022 appends to `RAP-007`: "A command binding whose operation policy hides the row
+   it names MUST take the binding's declared absence outcome exactly as for a missing row; a binding
+   with no absence outcome MUST refuse the command with nothing persisted. Occupancy disclosed by
+   create, initialize, unique, delete-restrict, and cascade checks is the accepted bounded
+   inference for commands, and no command discloses a hidden row's field values, version, or count."
+   It appends to `RAP-011`: "Every present protected row a command observes, on success, rejection,
+   execution-failure, and read-only paths alike, MUST be authorized by its binding's operation
+   policy before evaluation and re-proven by the transaction-current verifier before an outcome is
+   persisted or released."
+
+## Options considered
+
+1. **Refuse the whole command on any hidden row:** no masking and no retry, but `AuthorizationDenied`
+   versus `Missing` is the existence bit RAP-007 and ADR-0153 decision 4 forbid. Rejected.
+2. **Gate every observation, mutate rows included, by Read:** hides an owner's private row from its
+   own update wherever update is granted more widely than read, and contradicts the per-mode
+   operations role compilation derives. Rejected (decision 1).
+3. **Decide only at commit, without masking:** the runtime has already evaluated the hidden row, so
+   the `else` outcome could only come from a second evaluation in the writer. Rejected.
+4. **Evaluate policy inside the runtime:** gives the deterministic runtime relationship reads and
+   principal facts (AGENTS.md boundary 4). Rejected.
+
+## Consequences
+
+- A `mutate` or `delete` of a row the principal can neither change nor read now returns and
+  persists the binding's absence outcome instead of `AuthorizationDenied`; a readable row keeps
+  today's refusal.
+- Saga, scheduler, reaction and reimport principals that bind protected entities need grants
+  covering decision 1, or decision 3 refuses them.
+- The writer gains one policy evaluation per protected present observation at evaluation and again
+  at commit, at most one relationship probe each (RAP-002), and a capability read for every command
+  that binds a protected entity. Unprotected commands pay nothing.
+- Outcomes persisted before this change replay unchanged to the principal that already received them.
+- Deferred: policy before indexed selection (RAP-006); timing inference beyond ADR-0111's boundary.
+
+## Standing design tests
+
+- **Interface safety:** no request field, CLI flag, MCP argument, SDK option, configuration or
+  contract construct is added. No caller or author can skip, narrow or defer observation authority,
+  choose denial over absence, or name a principal; the read-only lane loses its unchecked path.
+- **Scale:** per observation, one compiler-bounded policy evaluation (RAP-004) and at most one
+  indexed probe, over observations already capped by the plan and the 4,096-target snapshot bound.
+  No scan, no state outside the command's partition, no principal-specific cache (RAP-014).
+
+## Checks
+
+WP-1022 writes each proof first and runs it RED on main, under production durability
+(`CoordinatorDurability::Group`). OBL-0424-1 and 2 are the existing gRPC tests; OBL-0424-3, 4, 7
+and 8 run through a real riffdbd in `tests/grpc/`; OBL-0424-5 at the commit crate's public boundary
+with a test-fixtures hook, no sleeps; OBL-0424-6 in `tests/public_guarantees/`. Each test asserts
+the outcome name, the absence of every hidden field in the response and in a replay, and, for a
+mutating command, that idempotency and provenance record exactly the released outcome.
