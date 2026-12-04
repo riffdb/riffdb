@@ -51,7 +51,6 @@ async fn production_statistics_report_committed_events_without_delivery_or_popul
         )
         .expect("reopen native publication source"),
     );
-    let fixture_source = ports.shared_ports();
     let shared = SharedRedbOperationalPorts::new(ports, None).expect("shared native source");
     let driver = BlockingPortDriver::new(runtime.clone()).expect("read workers");
     let projection = ProjectionWorkerStatus::new();
@@ -79,16 +78,11 @@ async fn production_statistics_report_committed_events_without_delivery_or_popul
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(cold.pending_outbox_deliveries(), None);
-    assert_eq!(
-        shared.pending_outbox_delivery_count().unwrap_err().kind(),
-        riffdb_storage_api::StorageErrorKind::Unavailable
-    );
-    // The outbox membership is built lazily off readiness; request and join
-    // that build after the cold assertions.
-    fixture_source
-        .wait_for_exact_locator_fixture_completion()
-        .expect("finish the lazy outbox membership build after the cold assertions");
+    // ADR-0420 Amendment 1 item 4: the undelivered count is a bounded count
+    // of `OUTBOX_PENDING` ranges in the reader's composite view, so it is
+    // exact at readiness; no lazy membership build exists to wait for.
+    assert_eq!(cold.pending_outbox_deliveries(), Some(2));
+    assert_eq!(shared.pending_outbox_delivery_count().unwrap(), 2);
     // This is the existing production graph/worker recovery observation, not
     // part of a statistics request. It validates the disposable membership.
     outbox.refresh(&shared);
