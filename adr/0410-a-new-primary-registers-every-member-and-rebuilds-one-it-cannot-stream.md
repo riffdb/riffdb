@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-11-29
 accepted: 2026-11-30
-acceptance: 'maintainer, in session, 2026-11-30: exact text, with its annex text, accepted as it stands at 0281d6d80; Amendment 1 accepted in session, 2026-11-30, exact text as it stands at f5dd582c8; Amendment 2 accepted in session, 2026-11-30, exact text as it stands at c4c8ed9af; Amendment 3 accepted in session, 2026-12-02, exact text as it stands at 8e67050c6; Amendment 4 accepted in session, 2026-12-02, exact text as it stands at 8c420c50a; Amendment 5 accepted in session, 2026-12-02, exact text as it stands at b7a328a95; Amendment 5 item 9 accepted in session, 2026-12-02, exact text as it stands at 9bd0e0067; Amendment 6 accepted in session, 2026-12-02, exact text as it stands at ed060ec15; Amendment 7 accepted in session, 2026-12-03, exact text as it stands at 5026fa0f5; Amendment 8 accepted in session, 2026-12-03, exact text as it stands at ef2f408f4 on the WP-984 branch; Amendment 9 accepted in session, 2026-12-03, exact text as it stands at 958234a9d; Amendment 10 accepted in session, 2026-12-03, exact text as it stands at 4b14cce58; Amendment 11 accepted in session, 2026-12-03, exact text as it stands at 1ada58ba4; Amendment 12 accepted in session, 2026-12-04, exact text as it stands at bdbd2ff19'
+acceptance: 'maintainer, in session, 2026-11-30: exact text, with its annex text, accepted as it stands at 0281d6d80; Amendment 1 accepted in session, 2026-11-30, exact text as it stands at f5dd582c8; Amendment 2 accepted in session, 2026-11-30, exact text as it stands at c4c8ed9af; Amendment 3 accepted in session, 2026-12-02, exact text as it stands at 8e67050c6; Amendment 4 accepted in session, 2026-12-02, exact text as it stands at 8c420c50a; Amendment 5 accepted in session, 2026-12-02, exact text as it stands at b7a328a95; Amendment 5 item 9 accepted in session, 2026-12-02, exact text as it stands at 9bd0e0067; Amendment 6 accepted in session, 2026-12-02, exact text as it stands at ed060ec15; Amendment 7 accepted in session, 2026-12-03, exact text as it stands at 5026fa0f5; Amendment 8 accepted in session, 2026-12-03, exact text as it stands at ef2f408f4 on the WP-984 branch; Amendment 9 accepted in session, 2026-12-03, exact text as it stands at 958234a9d; Amendment 10 accepted in session, 2026-12-03, exact text as it stands at 4b14cce58; Amendment 11 accepted in session, 2026-12-03, exact text as it stands at 1ada58ba4; Amendment 12 accepted in session, 2026-12-04, exact text as it stands at bdbd2ff19; Amendment 13 accepted in session, 2026-12-04, exact text as it stands at 87dc3a2ba'
 requires: [ADR-0387, ADR-0326, ADR-0403, ADR-0405, ADR-0408]
 amends:
   - ADR-0387 decision 8, by meeting its registration rule with fresh audited registrations at the new primary's lineage; decision 10, by replacing premise U6 with decisions 1 to 3 here; decision 11 and annex 4.5, by admitting decision 3's rebuild beside truncation; and annex 4.6 and section 6, by the annex text decision 5 names.
@@ -1380,42 +1380,7 @@ operator's call.
    `MAX_CLUSTER_MEMBERS` entries, already bounded by the row's limit.
 4. **Package.** WP-984 implements this amendment within its allowed paths.
 
-## Options considered
-
-1. **Rebuild every member, even one at the predecessor tail:** simpler, but a
-   three-voter quorum cluster with a voter dead would release no write after a
-   quiet failover until a full bootstrap ended. Rejected.
-2. **Stream from the deposed primary:** usually dead, possibly diverged, below
-   every member's vote. Rejected.
-3. **Followers keep a bounded window of received history:** cheapest catch-up,
-   but history stops being source-only and every follower apply writes more;
-   a separate record if decision 3's cost bites.
-
-## Standing design tests
-
-- **Interface safety:** no application surface changes; no command requests or
-  skips a rebuild, it discards nothing, and `follower rebootstrap` stays the
-  only path that records accepted loss.
-- **Scale:** one bounded bootstrap per node at a time under existing limits; a
-  member strictly behind an anchor pays a full bootstrap, and under quorum
-  with a voter dead releases wait for it.
-
-## Checks
-
-Real daemons, three voters and a learner, quorum and `auto_failover`, each RED
-on the unpatched build first: after the primary dies a learner held behind is
-rebuilt and reads every quorum-acknowledged commit, a voter at the predecessor
-tail crosses with no bootstrap, every member has an audited registration
-before the first write, and a local-acknowledgement suffix is refused with
-data intact. A kill after each rebuild step (intent, transfer, validation,
-rename, directory fsync, old-store removal, intent removal) recovers serving
-nothing before re-attachment; a vote moved before the swap discards the
-sibling. The explored model checks one chain per incarnation and that no
-rebuild removes a quorum-acknowledged commit.
-
-## Amendments
-
-### Amendment 13: a switchover lapses the former primary's permissions, and a replay re-permits (proposed)
+### Amendment 13: a switchover lapses the former primary's permissions, and a replay re-permits (accepted 2026-12-04)
 
 WP-984's final review found on 2026-12-04 that Amendment 12 item 1 cannot be
 met across a switchover. It keeps outstanding permissions on every
@@ -1452,3 +1417,36 @@ exist.
 5. **Proof**, a real-daemon test in `tests/replication_control_plane/`, RED
    first, tagged `CPC-029`:
    `a_permission_lapses_at_a_switchover_and_its_replay_re_permits_on_the_target`.
+
+## Options considered
+
+1. **Rebuild every member, even one at the predecessor tail:** simpler, but a
+   three-voter quorum cluster with a voter dead would release no write after a
+   quiet failover until a full bootstrap ended. Rejected.
+2. **Stream from the deposed primary:** usually dead, possibly diverged, below
+   every member's vote. Rejected.
+3. **Followers keep a bounded window of received history:** cheapest catch-up,
+   but history stops being source-only and every follower apply writes more;
+   a separate record if decision 3's cost bites.
+
+## Standing design tests
+
+- **Interface safety:** no application surface changes; no command requests or
+  skips a rebuild, it discards nothing, and `follower rebootstrap` stays the
+  only path that records accepted loss.
+- **Scale:** one bounded bootstrap per node at a time under existing limits; a
+  member strictly behind an anchor pays a full bootstrap, and under quorum
+  with a voter dead releases wait for it.
+
+## Checks
+
+Real daemons, three voters and a learner, quorum and `auto_failover`, each RED
+on the unpatched build first: after the primary dies a learner held behind is
+rebuilt and reads every quorum-acknowledged commit, a voter at the predecessor
+tail crosses with no bootstrap, every member has an audited registration
+before the first write, and a local-acknowledgement suffix is refused with
+data intact. A kill after each rebuild step (intent, transfer, validation,
+rename, directory fsync, old-store removal, intent removal) recovers serving
+nothing before re-attachment; a vote moved before the swap discards the
+sibling. The explored model checks one chain per incarnation and that no
+rebuild removes a quorum-acknowledged commit.
