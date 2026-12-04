@@ -258,3 +258,60 @@ fn string_literal_control_escapes_survive_canonical_formatting() {
         );
     }
 }
+
+/// A RiffQL predicate comparing a contract field with a literal of the wrong
+/// type is refused with `RDB-QP001`, but the diagnostic used a hard-coded
+/// `0..0` span, so the CLI located it at line 1, column 1 and an editor drew it
+/// on the first character of the file. It must point at the offending literal.
+#[test]
+#[ignore = "RED: literal type-mismatch planner diagnostic has a hard-coded 0..0 span; fix needs surface change"]
+fn literal_type_mismatch_points_at_the_literal() {
+    for (comparison, literal, field) in [
+        ("state == 7", "7", "state"),
+        ("state == true", "true", "state"),
+    ] {
+        let query = format!(
+            r#"query UsersInState($organization_id: User.organization_id) {{
+  many users from User
+    where organization_id == $organization_id && {comparison}
+    order by user_id asc
+    take 10
+  return Found {{ users: users {{ user_id state }} }}
+  outcomes Found
+}}
+"#
+        );
+        let comparison_start = query.find(comparison).expect("comparison");
+        let literal_start = (comparison_start + comparison.len() - literal.len()) as u32;
+        let error = compile_directory_query(&query)
+            .err()
+            .unwrap_or_else(|| panic!("`{comparison}` is refused"));
+        let Some(riffdb_query_module::QueryCompilationDiagnostics::Planner(diagnostics)) =
+            error.diagnostics()
+        else {
+            panic!("`{comparison}` yields planner diagnostics: {error:?}");
+        };
+        let observed: Vec<_> = diagnostics
+            .as_slice()
+            .iter()
+            .map(|diagnostic| {
+                (
+                    diagnostic.code().as_str(),
+                    diagnostic.symbol_path().to_vec(),
+                    diagnostic.primary().start,
+                    diagnostic.primary().end,
+                )
+            })
+            .collect();
+        assert_eq!(
+            observed,
+            vec![(
+                "RDB-QP001",
+                vec!["User".to_owned(), field.to_owned()],
+                literal_start,
+                literal_start + literal.len() as u32,
+            )],
+            "`{comparison}`"
+        );
+    }
+}
