@@ -361,6 +361,32 @@ pub fn withdraw_completed_validation_fixture(path: &Path) -> Result<(), StorageE
     Ok(())
 }
 
+/// Replaces a stopped primary store's admission row with `admission` and
+/// returns the row it held, so a test can simulate a protocol violation
+/// that no product path writes (a former primary's frame at its epoch past
+/// `S_handoff`, WP-984 review I4) and then restore the row.
+///
+/// Absent from default builds; call only after the owning process stopped.
+pub fn replace_primary_admission_fixture(
+    path: &Path,
+    admission: &riffdb_storage_api::ReplicationPrimaryAdmissionV1,
+) -> Result<riffdb_storage_api::ReplicationPrimaryAdmissionV1, StorageError> {
+    let encoded = riffdb_storage_api::proto_codec::encode_replication_primary_admission(admission)
+        .map_err(codec_error)?;
+    let database = Database::create(path).map_err(database_error)?;
+    let transaction = database.begin_write().map_err(transaction_error)?;
+    let before = {
+        let mut meta = transaction.open_table(META).map_err(table_error)?;
+        let before = crate::primary_admission_roots::read(&meta)?
+            .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+        meta.insert(crate::primary_admission_roots::key()?, encoded.as_bytes())
+            .map_err(precommit_storage_error)?;
+        before
+    };
+    transaction.commit().map_err(commit_error)?;
+    Ok(before)
+}
+
 /// Replaces a stopped store's active durability journal with a legacy
 /// (pre-extent) journal, empty or with a frame suffix (`ADR-0407` decision 4).
 ///

@@ -772,9 +772,10 @@ async fn a_reused_switchover_request_id_with_another_target_is_refused() {
 /// the target's switchover anchor ends its receiver to cross in place. A
 /// clean stop that reaches the daemon before the crossing restart is a clean
 /// stop, with the store kept for the next start to cross. The crossing is
-/// held, and released by the stop itself, so the stop always wins.
-/// RED: the daemon exited unsuccessfully with `replication_source`
-/// (`ForeignLineage`), the receiver's crossing request.
+/// held, and released by the stop itself, so the stop always wins. The
+/// next start is offered the same anchor and crosses it, and node 3 then
+/// applies the target's writes. RED: the daemon exited unsuccessfully with
+/// `replication_source` (`ForeignLineage`), the receiver's crossing request.
 // req: CPC-013
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_follower_stopped_before_it_crosses_the_switchover_anchor_stops_cleanly() {
@@ -795,20 +796,14 @@ async fn a_follower_stopped_before_it_crosses_the_switchover_anchor_stops_cleanl
         .commit_sequence
         .unwrap();
     super::deposed::applied_by_both(&voters, written, deadline).await;
-    loop {
-        let answer = switchover(&voters, 1, 2, fresh_request_id()).await;
-        if !matches!(answer, Ok(Err(v1::ClusterRefusal::TargetBehind))) {
-            assert_eq!(
-                answer
-                    .expect("the primary answers")
-                    .expect("the switchover is served")
-                    .designated_node_id,
-                2
-            );
-            break;
-        }
-        assert!(Instant::now() < deadline, "node 2 never caught up");
-    }
+    assert_eq!(
+        switchover_past_target_behind(&voters, deadline)
+            .await
+            .expect("the primary answers")
+            .expect("the switchover is served")
+            .designated_node_id,
+        2
+    );
     expect_line(
         voters.node(3),
         &format!("{OBSERVED}\tcrossing-held"),
@@ -818,6 +813,202 @@ async fn a_follower_stopped_before_it_crosses_the_switchover_anchor_stops_cleanl
     // daemon is already stopping, and the daemon exits successfully.
     voters.stop(3);
     std::fs::remove_file(&held).unwrap();
+    // The kept store's next start is offered the same anchor alone, and
+    // the crossing then completes: node 3 applies the target's next write.
+    voters.start(3, &[]);
+    expect_line(voters.node(3), &format!("{OBSERVED}\tfork-crossed"), deadline);
+    let next = released_on(&voters, 2, 0xaf, deadline)
+        .await
+        .commit_sequence
+        .unwrap();
+    super::failover::applied_through(&voters, 3, next, deadline).await;
+    voters.stop(3);
     voters.stop(1);
+    voters.stop(2);
+    attached_in_incarnation_of(&voters, 3, 2, next);
+}
+
+/// Retries a switchover from node 1 to node 2 answered `TARGET_BEHIND`,
+/// which writes nothing, at a bounded backoff; returns the first other
+/// answer.
+async fn switchover_past_target_behind(
+    voters: &Voters,
+    deadline: Instant,
+) -> Result<Result<v1::ClusterStatus, v1::ClusterRefusal>, riffdb_client_rust::ClientError> {
+    let mut backoff = PollBackoff::new();
+    loop {
+        let answer = switchover(voters, 1, 2, fresh_request_id()).await;
+        if !matches!(answer, Ok(Err(v1::ClusterRefusal::TargetBehind))) {
+            return answer;
+        }
+        assert!(Instant::now() < deadline, "node 2 never caught up");
+        backoff.pause_async().await;
+    }
+}
+
+/// Forms three voters with node 1 exiting at the switchover crash edge after
+/// its hand-off record, stops node 3 so node 2 alone can designate nothing,
+/// and switches over to node 2: node 1 records its hand-off and exits.
+/// Returns the hand-off point node 1's closed store records.
+async fn handed_off_and_exited(
+    voters: &mut Voters,
+    seed: u8,
+    deadline: Instant,
+) -> riffdb_storage_api::ChangelogHistoryPointV3 {
+    let crash = [("RIFFDB_SWITCHOVER_CRASH_EDGE", "after-record")];
+    voters.form_each(&crash, [&[], &[]], deadline).await;
+    let written = released_on(voters, 1, seed, deadline)
+        .await
+        .commit_sequence
+        .unwrap();
+    super::deposed::applied_by_both(voters, written, deadline).await;
+    voters.stop(3);
+    let answer = switchover_past_target_behind(voters, deadline).await;
+    assert!(
+        !matches!(answer, Ok(Ok(_))),
+        "node 1 dies before it answers, not {answer:?}"
+    );
+    expect_line(
+        voters.node(1),
+        &format!("{OBSERVED}\tswitchover-edge\tafter-record"),
+        deadline,
+    );
+    let exit = voters.nodes[0]
+        .take()
+        .expect("node 1 running")
+        .wait_for_exit(GROUP_TIMEOUT)
+        .unwrap();
+    assert_eq!(exit.status.code(), Some(91), "node 1 exited after the record");
+    let (recorded, killed) = closed_primary(voters, 1);
+    let (_, handoff) = recorded.expect("node 1 recorded its hand-off");
+    assert_eq!(
+        killed.tail(),
+        handoff,
+        "no frame past S_handoff at the exit (tail {:?}, hand-off {:?})",
+        killed.tail().sequence(),
+        handoff.sequence()
+    );
+    handoff
+}
+
+/// WP-984 review I3 (ADR-0387 Amendment 2 item 1, Amendment 4 item 1): a
+/// former primary's store writes no frame at its epoch past `S_handoff`.
+/// Node 1 records its hand-off and exits; nothing is designated, and node 1
+/// restarts alone over its dirty store, opens it, and stops. Its history still ends
+/// at `S_handoff`: the dirty activation and the clean close defer their
+/// lifecycle receipts, and storage refuses every receipt on the handed-off
+/// row. RED (with 1f5e9a1a7's storage change reverted): the open appended a
+/// `DirtyActivation` receipt at the epoch, one past `S_handoff`.
+// req: CPC-013
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handed_off_primary_restarted_writes_no_frame_past_its_hand_off() {
+    let deadline = Instant::now() + 8 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare_with(0xaf, true).await;
+    let handoff = handed_off_and_exited(&mut voters, 0xaf, deadline).await;
+    voters.stop(2);
+    voters.start(1, &[]);
+    // A registration attempt is answered by its coordinator, so the store
+    // is open: the dirty activation has run.
+    expect_line(
+        voters.node(1),
+        &format!("{OBSERVED}\tregistration\t"),
+        deadline,
+    );
+    voters.stop(1);
+    let (recorded, history) = closed_primary(&voters, 1);
+    assert_eq!(
+        recorded.map(|(_, point)| point),
+        Some(handoff),
+        "the row is still handed off at S_handoff"
+    );
+    assert_eq!(
+        history.tail(),
+        handoff,
+        "no frame past S_handoff after a restart (tail {:?}, hand-off {:?})",
+        history.tail().sequence(),
+        handoff.sequence()
+    );
+}
+
+/// WP-984 review I4 (ADR-0387 Amendment 2 item 6, ADR-0410 decision 2): a
+/// store of the switchover's own incarnation past `S_handoff` holds history
+/// the continued one does not, and its open is answered `HISTORY_DIVERGED`.
+/// Node 1 records its hand-off and exits; restarted with its elections held,
+/// it reports the hand-off and node 2 designates itself `Continue`. Node 1,
+/// deposed, crosses toward the anchor and is cut before its demotion
+/// commits, so its store still ends at `S_handoff`. A test fixture then
+/// writes the frame no product path writes: with the row put back to
+/// `Active` for one open, the dirty activation appends a receipt at the
+/// epoch past `S_handoff`, and the hand-off row is restored. Restarted,
+/// node 1 is deposed at start and its probe is answered `HISTORY_DIVERGED`,
+/// the documented rebootstrap path. RED (with 946e52f82's cursor change
+/// reverted): the open was not anchored and kept its stale-epoch refusal,
+/// so node 1 probed again forever with no answer.
+// req: CPC-013
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_past_s_handoff_is_answered_history_diverged() {
+    let deadline = Instant::now() + 10 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare_with(0xb0, true).await;
+    let handoff = handed_off_and_exited(&mut voters, 0xb0, deadline).await;
+    let elections = voters.fixture.root().join("election.hold");
+    std::fs::write(&elections, b"").unwrap();
+    let elections_path = elections.to_str().unwrap().to_owned();
+    voters.start(
+        1,
+        &[
+            ("RIFFDB_TEST_ELECTION_HOLD", elections_path.as_str()),
+            ("RIFFDB_DEMOTION_CUTOVER_CRASH_EDGE", "before-commit"),
+        ],
+    );
+    let (target, _) = primary_among(&voters, &[2], deadline).await;
+    assert_eq!(target, 2, "node 2 took the hand-off");
+    // Node 1, deposed at runtime, is cut before its conversion commits.
+    let cut = voters.nodes[0]
+        .take()
+        .expect("node 1 running")
+        .wait_for_exit(GROUP_TIMEOUT)
+        .unwrap();
+    assert!(!cut.status.success(), "node 1 was cut: {:?}", cut.status);
+    std::fs::remove_file(&elections).unwrap();
+    let (recorded, cut_history) = closed_primary(&voters, 1);
+    assert_eq!(recorded.map(|(_, point)| point), Some(handoff));
+    assert_eq!(cut_history.tail(), handoff, "the conversion did not commit");
+    // The fixture's protocol violation: one frame at E past `S_handoff`.
+    let database = voters.fixture.database(name(1));
+    let handed = riffdb_storage_redb::replace_primary_admission_fixture(
+        &database,
+        &riffdb_storage_api::ReplicationPrimaryAdmissionV1::active_catalog_bound(
+            cut_history.lineage(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    drop(open_primary(&database));
+    let active = riffdb_storage_redb::replace_primary_admission_fixture(&database, &handed).unwrap();
+    assert!(active.is_active());
+    let (_, past) = closed_primary(&voters, 1);
+    assert_eq!(past.lineage(), cut_history.lineage());
+    assert!(
+        past.tail().sequence() > handoff.sequence(),
+        "the fixture wrote past S_handoff"
+    );
+    voters.start(1, &[]);
+    super::deposed::observe_until(
+        &voters,
+        "deposed-answer\tdiverged",
+        &[
+            "deposed-answer\tanchor",
+            "deposed-answer\tbehind",
+            "deposed-answer\ttruncate",
+            "suffix-intent",
+            "rebuil",
+        ],
+        deadline,
+    );
+    voters.kill(1);
+    voters.start(3, &[]);
+    let (still, _) = primary_among(&voters, &[2], deadline).await;
+    assert_eq!(still, 2, "the designee keeps serving");
+    voters.stop(3);
     voters.stop(2);
 }
