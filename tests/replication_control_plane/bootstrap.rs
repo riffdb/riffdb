@@ -265,6 +265,11 @@ async fn a_bootstrap_from_an_anchor_registration_completes_after_a_kill_at_each_
     voters.kill(other);
     std::fs::remove_file(&attach).unwrap();
     voters.start(1, &environment);
+    // The deposed primary attaches first, in place or rebuilt from the
+    // source under its own bootstrap hold, and its acknowledgement releases
+    // the held write. Only then are the source's attachment steps held, so
+    // they hold the member's attachment and never the deposed primary's.
+    released_on(&voters, designee, 0x73, deadline).await;
 
     // 4. The source, before and then after the attachment's commit.
     std::fs::write(&step, "attach-before").unwrap();

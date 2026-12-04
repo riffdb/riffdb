@@ -282,8 +282,14 @@ async fn a_deposed_primary_retries_an_unavailable_designee_without_failing_its_g
         refused("follower-restarted\tErr(\"replication_unavailable\")") >= 12,
         "each undecided restart is retried, not failed: {seen:?}"
     );
+    // Answered, it converts in place at the fork point or, holding a
+    // source-only frame past it that the designee never received (the
+    // primary died at T, not before its next frame), is answered
+    // TRUNCATE_SUFFIX and rejoins under that receipt (Amendment 8).
     assert!(
-        seen.iter().any(|line| line.ends_with("deposed-crossed")),
+        seen.iter().any(|line| {
+            line.ends_with("deposed-crossed") || line.ends_with("suffix-intent-removed")
+        }),
         "the node converts once answered: {seen:?}"
     );
     voters.stop(other);
