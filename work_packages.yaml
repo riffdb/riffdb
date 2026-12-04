@@ -45183,6 +45183,54 @@ work_packages:
     interface_safety: No surface acknowledges another client's lease, more than 64 leases, or leases of two consumers; nothing acknowledges cumulatively.
     scale: One request carries at most 64 leases, one prefix read and one transition.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-04'
+    requirements_satisfied: [CON-002, CON-003, CON-004, CON-005, CON-007, CON-008]
+    evidence: >-
+      Through a real daemon under production durability (tests/event_consumers/batched_acknowledgement.rs):
+      a_pulled_batch_is_acknowledged_in_one_request_with_one_answer_per_lease,
+      every_batched_acknowledgement_answer_is_decided_per_lease,
+      a_batch_retried_after_an_unknown_outcome_resolves_each_lease_once,
+      acknowledgement_batch_bounds_are_refused_on_grpc_mcp_and_cli and
+      client_acknowledges_a_pulled_batch_in_one_call (OBL-0421-1 to 5) pass;
+      acknowledgement_prefix.rs is restated as batches of one, an event behind the checkpoint
+      now answering ALREADY_RESOLVED where the single-lease shape answered a Validation refusal.
+      Every SDK acknowledges a pull in one call: the TypeScript CLI and driver runtime tests,
+      the Python runtime test, the Go examples/ticketdesk/goacceptance test of the generated
+      iterator's AckBatch, and the driver host's leases-input bound test. Generated bindings
+      for every feature-matrix application build in Rust, Go, TypeScript and Python
+      (check-generated-binding-matrix); check-python-runtime, check-generated and
+      downstream-adapter-check pass.
+    decisions_taken:
+    - (provisional, c1) `riffdb event ack` takes the batch as repeated `--lease COMMIT:ORDINAL=TOKEN`
+      with a hex token and one `--history-incarnation`; the MCP tool riffdb_event_ack takes
+      `leases` of {event_id, lease_token} plus one history_incarnation; both answer
+      {acknowledgements:[{event_id, result}]}.
+    - (provisional, c1) The Rust SDK adds acknowledge_event_leases beside acknowledge_events, and
+      refuses an empty, oversized, unordered or mixed-incarnation batch before sending; the service
+      checks the same bounds again.
+    - (provisional, c1) A row-policy-protected consumer revalidates every entry above the
+      checkpoint; an entry at or behind the checkpoint answers AlreadyResolved without revalidation.
+    - (provisional) The generated stream "ack" driver action carries a `leases` array (minItems 1,
+      maxItems 64) under one history_incarnation instead of a new action, and answers
+      {acknowledgements:[{event_id, result}]}; contextual ack and every nack keep one lease.
+    - (provisional) Batch names - runtimes TypeScript acknowledgeEvents and Python
+      _acknowledge_events (native acknowledge_events), after the Rust SDK's acknowledge_events;
+      generated bindings Rust ack_<stream>_batch, TypeScript ack<Stream>Batch, Python
+      ack_<stream>_batch, Go AckBatch. Every single acknowledgement sends a batch of one.
+    - (provisional) The Go proof lives in examples/ticketdesk/goacceptance (the only Go module
+      holding a generated reactive client) and runs in scripts/driver-conformance.
+    - (provisional) Python's native mutate_event_consumer now serves nack only; a stream ack goes
+      through acknowledge_events.
+    hazards:
+    - The generated stream "ack" action's input schema changed, so bindings generated before this
+      package send event_id and are refused as invalid input by a new driver host; applications
+      must regenerate (pre-1.0 break, stated by ADR-0421's consequences). No downstream adapter
+      repository under ~/dev uses stream acknowledgement.
+    - Decisions 5 and 6 (the fused audit frame, receipts and replication) and OBL-0421-6 to 9
+      belong to WP-1018; until it lands an acknowledgement still makes three group syncs.
+    - Contextual-subscription and negative acknowledgement stay single-lease (ADR-0421 deferred).
 
 - id: WP-1018
   name: An acknowledgement commits its audit pair in its consumer transition frame and keeps up
