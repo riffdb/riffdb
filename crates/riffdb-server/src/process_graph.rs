@@ -814,11 +814,11 @@ impl ProductionGraphBuilder {
         );
         // A store whose admission row is handed off at its epoch admits
         // nothing there again (ADR-0387 Amendment 2 item 1).
-        if let Some(admission) = &control_admission
-            && let Ok(row) = riffdb_storage_api::ReplicationPrimaryAdmissionReadPort::read_replication_primary_admission(&storage.shared_read_ports())
-            && let Some(handoff) = row.handoff()
-        {
-            admission.close_for_handoff(handoff.lineage().leadership_epoch());
+        if let Some(admission) = &control_admission {
+            close_handed_off_admission(
+                admission,
+                riffdb_storage_api::ReplicationPrimaryAdmissionReadPort::read_replication_primary_admission(&storage.shared_read_ports()),
+            );
         }
         // Bound at the writer before any executor is handed out: every
         // mutation of every caller is admitted there (ADR-0387 decision 5).
@@ -2991,6 +2991,36 @@ impl fmt::Display for ProductionGraphShutdownError {
 
 impl Error for ProductionGraphShutdownError {}
 
+/// Closes `admission` at the epoch a store's admission row hands off, read
+/// as `row` (ADR-0387 Amendment 2 item 1). A row that cannot be read fails
+/// closed: admission stays closed at the store's own epoch, since the row
+/// might hold a hand-off there, and the failure is reported.
+fn close_handed_off_admission(
+    admission: &riffdb_commit::ControlAdmission,
+    row: Result<
+        riffdb_storage_api::ReplicationPrimaryAdmissionV1,
+        riffdb_storage_api::StorageError,
+    >,
+) {
+    match row {
+        Ok(row) => {
+            if let Some(handoff) = row.handoff() {
+                admission.close_for_handoff(handoff.lineage().leadership_epoch());
+            }
+        }
+        Err(error) => {
+            if let Some(epoch) = admission.data_epoch() {
+                admission.close_for_handoff(epoch);
+            }
+            tracing::error!(
+                error_kind = ?error.kind(),
+                "the primary admission row could not be read; write and read admission \
+                 stay closed at the store's epoch until a later designation moves it"
+            );
+        }
+    }
+}
+
 // The architecture tests read production source up to the first test
 // attribute, so test-only re-exports stay below it.
 #[cfg(test)]
@@ -3015,6 +3045,42 @@ mod tests {
             .split_once("#[cfg(test)]")
             .expect("process graph has an architecture-test boundary")
             .0
+    }
+
+    /// WP-984 review N1: an admission row that cannot be read keeps
+    /// admission closed at the store's epoch, rather than opening it.
+    #[test]
+    fn an_unreadable_admission_row_keeps_admission_closed() {
+        use riffdb_commit::{
+            AdmissionAuthorityCell, AdmissionRefusal, AuthorityInstant, ControlAdmission,
+            ControlVoteCell, MonotonicLeaseClock,
+        };
+        use std::sync::Arc;
+        let epoch = riffdb_types::LeadershipEpochV1::new(4).unwrap();
+        let cell = Arc::new(AdmissionAuthorityCell::closed());
+        let writer = cell.try_claim_writer().unwrap();
+        let vote = Arc::new(ControlVoteCell::new());
+        vote.publish(epoch);
+        writer.open(epoch, AuthorityInstant::UNBOUNDED);
+        let admission = ControlAdmission::new(
+            cell,
+            vote,
+            Arc::new(MonotonicLeaseClock::new()),
+            Some(epoch),
+        );
+        assert!(admission.admit().is_ok(), "the fixture admits while open");
+        super::close_handed_off_admission(
+            &admission,
+            Err(riffdb_storage_api::StorageError::new(
+                riffdb_storage_api::StorageErrorKind::CorruptData,
+                None,
+            )),
+        );
+        assert_eq!(
+            admission.admit().map(|_| ()),
+            Err(AdmissionRefusal::Closed),
+            "a read error fails closed"
+        );
     }
 
     #[test]

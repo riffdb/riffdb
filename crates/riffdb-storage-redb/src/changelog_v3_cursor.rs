@@ -1246,9 +1246,12 @@ pub(crate) fn fork_answer(
 /// 6, ADR-0410 decision 2). The anchor's predecessor is the former primary's
 /// `S_handoff`, and the open's lineage is that primary's epoch or an earlier
 /// one: the anchor alone exactly at `S_handoff`, behind it below that
-/// sequence, diverged at that sequence with another point. Any other open,
-/// and any history that does not start at such an anchor, is not anchored:
-/// the cursor's own refusal stands. One anchor receipt read.
+/// sequence, and diverged at that sequence with another point or past it
+/// (WP-984 review I4: a store of this incarnation past `S_handoff` holds
+/// frames the continued history does not, so it takes the documented
+/// rebootstrap path rather than retrying a stale epoch forever). Any other
+/// open, and any history that does not start at such an anchor, is not
+/// anchored: the cursor's own refusal stands. One anchor receipt read.
 fn switchover_answer(
     access: &RedbReadAccess,
     history: ChangelogHistoryStateV3,
@@ -1264,15 +1267,37 @@ fn switchover_answer(
     let Some((handoff, receipt)) = switchover_anchor(access, history)? else {
         return Ok(Answer::NotAnchored);
     };
-    Ok(if after == handoff {
-        Answer::Anchor(receipt)
-    } else if after.sequence() < handoff.sequence() {
-        Answer::BehindAnchor
-    } else if after.sequence() == handoff.sequence() {
-        Answer::Diverged
-    } else {
-        Answer::NotAnchored
+    Ok(match switchover_open(after, handoff) {
+        SwitchoverOpen::Anchor => Answer::Anchor(receipt),
+        SwitchoverOpen::Behind => Answer::BehindAnchor,
+        SwitchoverOpen::Diverged => Answer::Diverged,
     })
+}
+
+/// Where an open of a switchover anchor's own incarnation stands against
+/// its predecessor `S_handoff`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SwitchoverOpen {
+    /// Exactly at `S_handoff`: the anchor alone crosses it in place.
+    Anchor,
+    /// Below `S_handoff`'s sequence: a prefix that rebuilds.
+    Behind,
+    /// At `S_handoff`'s sequence with another point, or past it: the store
+    /// holds history the continued one does not (`HISTORY_DIVERGED`).
+    Diverged,
+}
+
+fn switchover_open(
+    after: ChangelogHistoryPointV3,
+    handoff: ChangelogHistoryPointV3,
+) -> SwitchoverOpen {
+    if after == handoff {
+        SwitchoverOpen::Anchor
+    } else if after.sequence() < handoff.sequence() {
+        SwitchoverOpen::Behind
+    } else {
+        SwitchoverOpen::Diverged
+    }
 }
 
 /// This history's lossless switchover anchor and its predecessor point

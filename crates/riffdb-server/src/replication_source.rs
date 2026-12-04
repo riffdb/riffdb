@@ -941,8 +941,10 @@ impl ReplicationSourcePort for PublishedReplicationSource {
                 // answers an open of its own incarnation below its epoch the
                 // same way (ADR-0387 Amendment 2 item 6, ADR-0410 decision
                 // 2): the anchor alone exactly at the former primary's
-                // `S_handoff`, behind it below that sequence. Any other
-                // stale-epoch open keeps its refusal.
+                // `S_handoff`, behind it below that sequence, and diverged
+                // past it, since the former primary admits no frame at its
+                // epoch after the hand-off. Any other stale-epoch open keeps
+                // its refusal.
                 (
                     Err(
                         error @ (riffdb_errors::ReplicationStreamErrorV3::ForeignLineage

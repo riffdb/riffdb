@@ -1226,3 +1226,31 @@ fn checkpoint_source_rebase_uses_maintenance_metadata_when_ordinary_is_full() {
     assert!(old.next_receipt().unwrap().is_none());
     drop(held);
 }
+
+/// WP-984 review I4: an open of a switchover anchor's own incarnation past
+/// `S_handoff` is diverged, never left to its stale-epoch refusal, which a
+/// member retries forever.
+#[test]
+fn a_same_incarnation_open_past_s_handoff_is_diverged() {
+    let point = |sequence: u64, hash: u8| {
+        ChangelogHistoryPointV3::new(
+            ChangelogTransactionSequence::new(sequence).unwrap(),
+            [hash; 32],
+            DualFrontier::new(None, None),
+        )
+    };
+    let handoff = point(10, 1);
+    assert_eq!(switchover_open(handoff, handoff), SwitchoverOpen::Anchor);
+    assert_eq!(
+        switchover_open(point(9, 2), handoff),
+        SwitchoverOpen::Behind
+    );
+    assert_eq!(
+        switchover_open(point(10, 2), handoff),
+        SwitchoverOpen::Diverged
+    );
+    assert_eq!(
+        switchover_open(point(11, 3), handoff),
+        SwitchoverOpen::Diverged
+    );
+}
