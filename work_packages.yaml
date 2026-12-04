@@ -45060,7 +45060,9 @@ work_packages:
       a rotation replaces at once. Then 10 of 10 loaded runs passed (74 to 106 s), beside 10 of 10
       of main's copy. The rebase onto WP-1016 (main 8bb2c6a47) keeps its typed capacity
       refusals on every surviving path; storage-redb lib passes 1,608 with 2 ignored at
-      --test-threads 3 and storage_capacity_refusals passes 7 of 7. The C3D performance gate and the 2,000,000-command run are pending and
+      --test-threads 3 and storage_capacity_refusals passes 7 of 7. ./scripts/acceptance --wp WP-1015
+      --range ead40dde4..HEAD at ae9556a61 passed 23 of 23 checks in one run (nextest 6,989 of 6,989,
+      28 skipped), and check-container-startup and check-generated pass directly. The C3D performance gate and the 2,000,000-command run are pending and
       owned by the coordinator; this closure becomes complete only once they are recorded.
     decisions_taken:
     - Prune-frame decode bound counts covered events from the tombstone's events_count, since
@@ -45129,6 +45131,11 @@ work_packages:
       package's paths.
     - Main carries the source-reclamation license bug until this package merges; retention there
       can stall sealed-extent retirement under load (about one checkpoint in four observed).
+    - An earlier acceptance run failed riffdb-server::replication_follower
+      follower_makes_a_held_backlog_durable_in_at_most_three_transactions once, released
+      transactions [1, 32, 64, 65], the first leaving the frontier at the pre-hold write. The test
+      and the follower receive path are WP-1006's and unchanged here; it passed 15 of 15 alone and
+      in the green run. Its cause is not established and belongs to the replication owners.
 
 - id: WP-1016
   name: Storage capacity refusals are typed, logged and never StorageUnavailable
