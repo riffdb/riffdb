@@ -259,7 +259,12 @@ export interface ReactiveConsumerStatus {
     readonly retries: number;
     readonly deadLetters: number;
 }
-export type ReactiveEventMutationResult = "applied" | "state_changed" | "not_found" | "outstanding_lease" | "stale_lease" | "lease_expired";
+export type ReactiveEventMutationResult = "applied" | "already_resolved" | "state_changed" | "not_found" | "outstanding_lease" | "stale_lease" | "lease_expired";
+/** The answer for one lease of a batched acknowledgement (ADR-0421). */
+export interface ReactiveEventAcknowledgement {
+    readonly eventId: string;
+    readonly result: ReactiveEventMutationResult;
+}
 export type LiveQueryPatchOperation = {
     readonly type: "insert";
     readonly index: number;
@@ -316,7 +321,14 @@ export declare class CliApplicationTransport {
     executeCommand<I, R>(request: CommandRequest<I, R>, attemptBudget: number): Promise<TypedCommandResult<R>>;
     executeVectorInspection<P, R>(request: VectorInspectionRequest<P, R>, options?: VectorInspectionOptions): Promise<TypedVectorInspectionResult<R>>;
     consumeEventStream<P, E>(request: ReactiveConsumerRequest<P>, options?: ReactiveConsumerOptions): AsyncIterable<ReactiveConsumerBatch<E>>;
+    /** Acknowledges one delivery: a batch of one (ADR-0421). */
     acknowledgeEvent<P>(request: ReactiveConsumerRequest<P>, delivery: ReactiveEventDelivery<unknown>): Promise<ReactiveEventMutationResult>;
+    /**
+     * Acknowledges 1 to 64 deliveries of this consumer in one request, in
+     * strictly ascending event order as a pull returns them (ADR-0421).
+     * Returns one answer per delivery, in order.
+     */
+    acknowledgeEvents<P>(request: ReactiveConsumerRequest<P>, deliveries: ReadonlyArray<ReactiveEventDelivery<unknown>>): Promise<ReadonlyArray<ReactiveEventAcknowledgement>>;
     negativeAcknowledgeEvent<P>(request: ReactiveConsumerRequest<P>, delivery: ReactiveEventDelivery<unknown>, retryDelayMs?: number): Promise<ReactiveEventMutationResult>;
     seekEventConsumer<P>(request: ReactiveConsumerRequest<P>, checkpoint: string): Promise<ReactiveEventMutationResult>;
     eventConsumerStatus<P>(request: ReactiveConsumerRequest<P>): Promise<ReactiveConsumerStatus | undefined>;
@@ -369,7 +381,14 @@ export declare class DriverGeneratedApplicationTransport {
         readonly checkpoint: number;
     }>;
     consumeEventStream<P, E>(request: ReactiveConsumerRequest<P>, options?: ReactiveConsumerOptions): AsyncIterable<ReactiveConsumerBatch<E>>;
+    /** Acknowledges one delivery: a batch of one (ADR-0421). */
     acknowledgeEvent<P>(request: ReactiveConsumerRequest<P>, delivery: ReactiveEventDelivery<unknown>): Promise<ReactiveEventMutationResult>;
+    /**
+     * Acknowledges 1 to 64 deliveries of this consumer in one request, in
+     * strictly ascending event order as a pull returns them (ADR-0421).
+     * Returns one answer per delivery, in order.
+     */
+    acknowledgeEvents<P>(request: ReactiveConsumerRequest<P>, deliveries: ReadonlyArray<ReactiveEventDelivery<unknown>>): Promise<ReadonlyArray<ReactiveEventAcknowledgement>>;
     negativeAcknowledgeEvent<P>(request: ReactiveConsumerRequest<P>, delivery: ReactiveEventDelivery<unknown>, retryDelayMs?: number): Promise<ReactiveEventMutationResult>;
     seekEventConsumer<P>(request: ReactiveConsumerRequest<P>, checkpoint: string): Promise<ReactiveEventMutationResult>;
     eventConsumerStatus<P>(request: ReactiveConsumerRequest<P>): Promise<ReactiveConsumerStatus | undefined>;
@@ -404,6 +423,7 @@ declare module "./driver.js" {
         }>;
         consumeEventStream<P, E>(request: ReactiveConsumerRequest<P>, options?: ReactiveConsumerOptions): AsyncIterable<ReactiveConsumerBatch<E>>;
         acknowledgeEvent<P>(request: ReactiveConsumerRequest<P>, delivery: ReactiveEventDelivery<unknown>): Promise<ReactiveEventMutationResult>;
+        acknowledgeEvents<P>(request: ReactiveConsumerRequest<P>, deliveries: ReadonlyArray<ReactiveEventDelivery<unknown>>): Promise<ReadonlyArray<ReactiveEventAcknowledgement>>;
         negativeAcknowledgeEvent<P>(request: ReactiveConsumerRequest<P>, delivery: ReactiveEventDelivery<unknown>, retryDelayMs?: number): Promise<ReactiveEventMutationResult>;
         seekEventConsumer<P>(request: ReactiveConsumerRequest<P>, checkpoint: string): Promise<ReactiveEventMutationResult>;
         eventConsumerStatus<P>(request: ReactiveConsumerRequest<P>): Promise<ReactiveConsumerStatus | undefined>;

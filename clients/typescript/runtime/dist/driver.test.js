@@ -477,8 +477,10 @@ test("application uuid values are any 128 bits in lowercase 8-4-4-4-12 text", as
         await fixture.close();
     }
 });
+// req: CON-005, CON-008
 test("generated reactive facade retains cursors and lease evidence on one session", async () => {
     let watchCalls = 0;
+    const acknowledgementRequests = [];
     const fixture = await DriverFixture.start((request) => {
         if (request.type !== "invoke")
             return undefined;
@@ -502,6 +504,18 @@ test("generated reactive facade retains cursors and lease evidence on one sessio
                                         attempt: { type: "u64", value: "1" },
                                         lease_token: { type: "string", value: "bGVhc2U=" },
                                         expires_at: { type: "timestamp", value: { seconds: "99", nanos: 4 } },
+                                    } }, { type: "record", value: {
+                                        event_id: { type: "string", value: "12:1" },
+                                        event_name: { type: "enum", value: "TicketCreated" },
+                                        writer_contract_version: { type: "u64", value: "5" },
+                                        command_name: { type: "string", value: "CreateTicket" },
+                                        actor_kind: { type: "enum", value: "application" },
+                                        provenance_uri: { type: "string", value: "riffdb://provenance/12" },
+                                        history_incarnation: { type: "u64", value: "2" },
+                                        fields: { type: "record", value: { title: { type: "string", value: "Cannot sign out" } } },
+                                        attempt: { type: "u64", value: "1" },
+                                        lease_token: { type: "string", value: "bGVhc2Ux" },
+                                        expires_at: { type: "timestamp", value: { seconds: "99", nanos: 4 } },
                                     } }] },
                         status: driverStatus(), wait_timed_out: { type: "bool", value: false },
                     } },
@@ -509,10 +523,23 @@ test("generated reactive facade retains cursors and lease evidence on one sessio
             };
         }
         if (request.operation === "ticket_events_ack") {
+            // ADR-0421: a stream acknowledgement carries the batch as `leases`.
             const input = request.input;
-            assert.deepEqual(input.event_id, { type: "string", value: "12:0" });
+            assert.equal(input.event_id, undefined);
             assert.deepEqual(input.history_incarnation, { type: "u64", value: "2" });
-            return { type: "result", request_id: request.request_id, value: { type: "enum", value: "applied" }, application_head: null, cursor: null, replayed: false };
+            const leases = input.leases;
+            assert.equal(leases.type, "list");
+            acknowledgementRequests.push(leases.value.map((lease) => `${lease.value.event_id.value}=${lease.value.lease_token.value}`));
+            return {
+                type: "result", request_id: request.request_id,
+                value: { type: "record", value: { acknowledgements: { type: "list", value: leases.value.map((lease, index) => ({
+                                type: "record", value: {
+                                    event_id: { type: "string", value: lease.value.event_id.value },
+                                    result: { type: "enum", value: index === 0 ? "applied" : "already_resolved" },
+                                },
+                            })) } } },
+                application_head: null, cursor: null, replayed: false,
+            };
         }
         if (request.operation === "ticket_events_nack") {
             const input = request.input;
@@ -564,6 +591,11 @@ test("generated reactive facade retains cursors and lease evidence on one sessio
         const delivery = first.value?.events[0];
         assert.ok(delivery !== undefined);
         assert.equal(await transport.acknowledgeEvent(request, delivery), "applied");
+        assert.deepEqual(await transport.acknowledgeEvents(request, first.value?.events ?? []), [
+            { eventId: "12:0", result: "applied" },
+            { eventId: "12:1", result: "already_resolved" },
+        ]);
+        assert.deepEqual(acknowledgementRequests, [["12:0=bGVhc2U="], ["12:0=bGVhc2U=", "12:1=bGVhc2Ux"]]);
         assert.equal(await transport.negativeAcknowledgeEvent(request, delivery, 25), "applied");
         controller.abort();
         assert.equal((await iterator.next()).done, true);

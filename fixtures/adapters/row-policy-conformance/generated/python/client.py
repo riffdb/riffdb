@@ -1334,6 +1334,7 @@ class AsyncAdapterRowPolicyConformanceClient:
 
 from collections.abc import AsyncIterator
 from typing import Any, cast
+from riffdb_application import EventAcknowledgement, InvalidInput as _InvalidAcknowledgement
 from riffdb_application._binding import decode_record, encode_reactive_record
 
 DOCUMENT_ACTIVITY_REACTIVE_MODULE_HASH: Final[str] = "87778f6549f3f6377029e28edefa5dd2c52b5500ab8ee418226db470f729b2da"

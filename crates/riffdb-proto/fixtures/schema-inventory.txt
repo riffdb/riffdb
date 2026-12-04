@@ -2267,12 +2267,13 @@ messages
     3 event_id optional .riffdb.v1.EventId
     4 lease_token optional bytes
     5 history_incarnation optional uint64
-  riffdb.v1.AcknowledgeEventStreamRequest fields=5
+  riffdb.v1.AcknowledgeEventStreamRequest fields=4
     1 request_id optional bytes
     2 selection optional .riffdb.v1.EventConsumerSelection
-    3 event_id optional .riffdb.v1.EventId
-    4 lease_token optional bytes
     5 history_incarnation optional uint64
+    6 leases repeated .riffdb.v1.EventLeaseEvidence
+  riffdb.v1.AcknowledgeEventStreamResponse fields=1
+    1 acknowledgements repeated .riffdb.v1.EventConsumerAcknowledgement
   riffdb.v1.AcknowledgePromotionReceiptLossRequest fields=1
     1 request_id optional bytes
   riffdb.v1.AcknowledgePromotionReceiptLossResponse fields=1
@@ -2918,6 +2919,9 @@ messages
     1 type_id optional uint32
     2 variant_id optional uint32
     3 name optional string
+  riffdb.v1.EventConsumerAcknowledgement fields=2
+    1 event_id optional .riffdb.v1.EventId
+    2 result optional .riffdb.v1.EventConsumerMutationResult
   riffdb.v1.EventConsumerCheckpoint fields=2
     1 before_first optional .riffdb.v1.Unit oneof=position
     2 after_event_id optional .riffdb.v1.EventId oneof=position
@@ -2952,6 +2956,9 @@ messages
   riffdb.v1.EventId fields=2
     1 commit_sequence optional uint64
     2 event_ordinal optional uint32
+  riffdb.v1.EventLeaseEvidence fields=2
+    1 event_id optional .riffdb.v1.EventId
+    2 lease_token optional bytes
   riffdb.v1.EventPage fields=5
     1 items repeated .riffdb.v1.SymbolicEvent
     2 next_cursor optional bytes
@@ -4497,7 +4504,7 @@ enums
     0 DISCOVERY_REPRESENTATION_UNSPECIFIED
     1 DISCOVERY_REPRESENTATION_FULL
     2 DISCOVERY_REPRESENTATION_COMPACT_OBSERVATION
-  riffdb.v1.EventConsumerMutationResult values=7
+  riffdb.v1.EventConsumerMutationResult values=8
     0 EVENT_CONSUMER_MUTATION_RESULT_UNSPECIFIED
     1 EVENT_CONSUMER_MUTATION_RESULT_APPLIED
     2 EVENT_CONSUMER_MUTATION_RESULT_STATE_CHANGED
@@ -4505,6 +4512,7 @@ enums
     4 EVENT_CONSUMER_MUTATION_RESULT_OUTSTANDING_LEASE
     5 EVENT_CONSUMER_MUTATION_RESULT_STALE_LEASE
     6 EVENT_CONSUMER_MUTATION_RESULT_LEASE_EXPIRED
+    7 EVENT_CONSUMER_MUTATION_RESULT_ALREADY_RESOLVED
   riffdb.v1.EventConsumerPullDisposition values=4
     0 EVENT_CONSUMER_PULL_DISPOSITION_UNSPECIFIED
     1 EVENT_CONSUMER_PULL_DISPOSITION_READY
@@ -4860,7 +4868,7 @@ services
     TailEvents .riffdb.v1.TailEventsRequest -> .riffdb.v1.TailEventsResponse (unary)
     ConsumeEventStream .riffdb.v1.ConsumeEventStreamRequest -> .riffdb.v1.ConsumeEventStreamResponse (unary)
     StreamEventConsumer .riffdb.v1.ConsumeEventStreamRequest -> .riffdb.v1.ConsumeEventStreamResponse (server-streaming)
-    AcknowledgeEventStream .riffdb.v1.AcknowledgeEventStreamRequest -> .riffdb.v1.EventConsumerMutationResponse (unary)
+    AcknowledgeEventStream .riffdb.v1.AcknowledgeEventStreamRequest -> .riffdb.v1.AcknowledgeEventStreamResponse (unary)
     NegativeAcknowledgeEventStream .riffdb.v1.NegativeAcknowledgeEventStreamRequest -> .riffdb.v1.EventConsumerMutationResponse (unary)
     SeekEventStreamConsumer .riffdb.v1.SeekEventStreamConsumerRequest -> .riffdb.v1.EventConsumerMutationResponse (unary)
     RetireEventStreamConsumer .riffdb.v1.RetireEventStreamConsumerRequest -> .riffdb.v1.EventConsumerMutationResponse (unary)

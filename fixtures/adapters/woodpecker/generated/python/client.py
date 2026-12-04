@@ -762,6 +762,7 @@ class AsyncWoodpeckerSchedulerClient:
 
 from collections.abc import AsyncIterator
 from typing import Any, cast
+from riffdb_application import EventAcknowledgement, InvalidInput as _InvalidAcknowledgement
 from riffdb_application._binding import decode_record, encode_reactive_record
 
 PIPELINE_ACTIVITY_REACTIVE_MODULE_HASH: Final[str] = "bd6af02c5571fd6b49dfdfc736452b1c42d29a5a7082ef2cb8bc839af75071bb"
@@ -825,6 +826,12 @@ class AsyncWoodpeckerSchedulerReactiveClient(AsyncWoodpeckerSchedulerClient):
     async def ack_pipeline_transitions(self, parameters: PipelineTransitionsParams, consumer_name: str, delivery: PipelineTransitionsDelivery) -> str:
         encoded = encode_reactive_record(parameters, PipelineTransitions_PARAMETER_SCHEMA)
         return await self._transport._acknowledge_event(reactive_module_hash=PIPELINE_ACTIVITY_REACTIVE_MODULE_HASH, operation_name="PipelineTransitions", parameters=encoded, consumer_name=consumer_name, event_id=delivery.event_id, lease_token=delivery.lease_token, history_incarnation=delivery.history_incarnation)
+
+    async def ack_pipeline_transitions_batch(self, parameters: PipelineTransitionsParams, consumer_name: str, deliveries: Sequence[PipelineTransitionsDelivery]) -> tuple[EventAcknowledgement, ...]:
+        """Acknowledges 1 to 64 deliveries in one request, in strictly ascending event order as a pull returns them, answered per delivery in order (ADR-0421)."""
+        if not deliveries or any(delivery.history_incarnation != deliveries[0].history_incarnation for delivery in deliveries): raise _InvalidAcknowledgement("an acknowledgement carries 1 to 64 deliveries of one history incarnation")
+        encoded = encode_reactive_record(parameters, PipelineTransitions_PARAMETER_SCHEMA)
+        return await self._transport._acknowledge_events(reactive_module_hash=PIPELINE_ACTIVITY_REACTIVE_MODULE_HASH, operation_name="PipelineTransitions", parameters=encoded, consumer_name=consumer_name, leases=[{"event_id": delivery.event_id, "lease_token": delivery.lease_token} for delivery in deliveries], history_incarnation=deliveries[0].history_incarnation)
 
     async def nack_pipeline_transitions(self, parameters: PipelineTransitionsParams, consumer_name: str, delivery: PipelineTransitionsDelivery, retry_delay_nanos: int = 0) -> str:
         encoded = encode_reactive_record(parameters, PipelineTransitions_PARAMETER_SCHEMA)

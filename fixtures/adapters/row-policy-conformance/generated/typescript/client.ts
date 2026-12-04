@@ -1029,7 +1029,8 @@ export interface ContextualHydration { readonly name: string; readonly outcome: 
 export interface ContextualReaction { readonly name: string; readonly commandName: string; readonly commandId: number; readonly causationToken: string; }
 export interface ContextualWorkItem<E> { readonly delivery: ReactiveEventDelivery<E>; readonly contextHead: bigint; readonly hydrations: ReadonlyArray<ContextualHydration>; readonly availableReactions: ReadonlyArray<ContextualReaction>; }
 export interface ContextualBatch<E> { readonly items: ReadonlyArray<ContextualWorkItem<E>>; readonly waitTimedOut: boolean; readonly status: ReactiveConsumerStatus; }
-export type ReactiveEventMutationResult = "applied" | "state_changed" | "not_found" | "outstanding_lease" | "stale_lease" | "lease_expired";
+export type ReactiveEventMutationResult = "applied" | "already_resolved" | "state_changed" | "not_found" | "outstanding_lease" | "stale_lease" | "lease_expired";
+export interface ReactiveEventAcknowledgement { readonly eventId: string; readonly result: ReactiveEventMutationResult }
 export type LiveQueryPatchOperation =
   | { readonly type: "insert"; readonly index: number; readonly record: Readonly<Record<string, unknown>> }
   | { readonly type: "remove"; readonly index: number; readonly key: Readonly<Record<string, unknown>> }
@@ -1044,6 +1045,7 @@ export type LiveQueryUpdate<T> =
 export interface ReactiveApplicationTransport {
   consumeEventStream<P, E>(request: ReactiveConsumerRequest<P>, options?: ReactiveConsumerOptions): AsyncIterable<ReactiveConsumerBatch<E>>;
   acknowledgeEvent<P>(request: ReactiveConsumerRequest<P>, delivery: ReactiveEventDelivery<unknown>): Promise<ReactiveEventMutationResult>;
+  acknowledgeEvents<P>(request: ReactiveConsumerRequest<P>, deliveries: ReadonlyArray<ReactiveEventDelivery<unknown>>): Promise<ReadonlyArray<ReactiveEventAcknowledgement>>;
   negativeAcknowledgeEvent<P>(request: ReactiveConsumerRequest<P>, delivery: ReactiveEventDelivery<unknown>, retryDelayMs?: number): Promise<ReactiveEventMutationResult>;
   seekEventConsumer<P>(request: ReactiveConsumerRequest<P>, checkpoint: string): Promise<ReactiveEventMutationResult>;
   eventConsumerStatus<P>(request: ReactiveConsumerRequest<P>): Promise<ReactiveConsumerStatus | undefined>;

@@ -1796,15 +1796,30 @@
             "pattern": "^[A-Za-z][A-Za-z0-9_-]{0,63}$",
             "type": "string"
           },
-          "event_id": {
-            "type": "string"
-          },
           "history_incarnation": {
             "pattern": "^[1-9][0-9]*$",
             "type": "string"
           },
-          "lease_token": {
-            "type": "string"
+          "leases": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "event_id": {
+                  "type": "string"
+                },
+                "lease_token": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "event_id",
+                "lease_token"
+              ],
+              "type": "object"
+            },
+            "maxItems": 64,
+            "minItems": 1,
+            "type": "array"
           },
           "parameters": {
             "additionalProperties": false,
@@ -1835,8 +1850,7 @@
         },
         "required": [
           "parameters",
-          "event_id",
-          "lease_token",
+          "leases",
           "history_incarnation",
           "consumer_name"
         ],

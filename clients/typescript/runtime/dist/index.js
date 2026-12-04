@@ -438,8 +438,30 @@ export class CliApplicationTransport {
             yield { events, waitTimedOut: result.wait_timed_out === true, status };
         }
     }
+    /** Acknowledges one delivery: a batch of one (ADR-0421). */
     async acknowledgeEvent(request, delivery) {
-        return this.mutateEventLease("ack", request, delivery);
+        return singleAcknowledgement(await this.acknowledgeEvents(request, [delivery]));
+    }
+    /**
+     * Acknowledges 1 to 64 deliveries of this consumer in one request, in
+     * strictly ascending event order as a pull returns them (ADR-0421).
+     * Returns one answer per delivery, in order.
+     */
+    async acknowledgeEvents(request, deliveries) {
+        validateReactiveRequest(request);
+        const batch = acknowledgementBatch(deliveries);
+        const args = this.reactiveArguments(request);
+        args.push("event", "ack", "--module-hash", request.reactiveModuleHash, "--operation", request.operationName, "--consumer-name", request.consumerName);
+        for (const lease of batch.leases) {
+            args.push("--lease", `${lease.eventId}=${expectHash(lease.leaseToken)}`);
+        }
+        args.push("--history-incarnation", batch.historyIncarnation.toString());
+        addReactiveParameters(args, request.parameters, request.parameterSchema);
+        const result = exactObject((await this.invokeArguments(args, true)).result);
+        return decodeAcknowledgements(expectArray(result.acknowledgements).map((value) => {
+            const answer = exactObject(value);
+            return { eventId: answer.event_id, result: decodeEventMutationResult(answer) };
+        }), batch.leases);
     }
     async negativeAcknowledgeEvent(request, delivery, retryDelayMs = 0) {
         return this.mutateEventLease("nack", request, delivery, retryDelayMs);
@@ -549,9 +571,7 @@ export class CliApplicationTransport {
         validateReactiveRequest(request);
         const delay = boundedInteger(retryDelayMs, 0, 3_600_000);
         const args = this.reactiveArguments(request);
-        args.push("event", action, "--module-hash", request.reactiveModuleHash, "--operation", request.operationName, "--consumer-name", request.consumerName, "--event-id", expectBoundedString(delivery.eventId, 64), "--lease-token", expectHash(delivery.leaseToken), "--history-incarnation", delivery.historyIncarnation.toString());
-        if (action === "nack")
-            args.push("--retry-delay-nanos", String(delay * 1_000_000));
+        args.push("event", action, "--module-hash", request.reactiveModuleHash, "--operation", request.operationName, "--consumer-name", request.consumerName, "--event-id", expectBoundedString(delivery.eventId, 64), "--lease-token", expectHash(delivery.leaseToken), "--history-incarnation", delivery.historyIncarnation.toString(), "--retry-delay-nanos", String(delay * 1_000_000));
         addReactiveParameters(args, request.parameters, request.parameterSchema);
         return decodeEventMutationResult((await this.invokeArguments(args, true)).result);
     }
@@ -829,8 +849,43 @@ export class DriverGeneratedApplicationTransport {
             yield decodeDriverEventBatch(requireDriverValue(result));
         }
     }
+    /** Acknowledges one delivery: a batch of one (ADR-0421). */
     async acknowledgeEvent(request, delivery) {
-        return this.mutateDriverLease("ack", request, delivery);
+        return singleAcknowledgement(await this.acknowledgeEvents(request, [delivery]));
+    }
+    /**
+     * Acknowledges 1 to 64 deliveries of this consumer in one request, in
+     * strictly ascending event order as a pull returns them (ADR-0421).
+     * Returns one answer per delivery, in order.
+     */
+    async acknowledgeEvents(request, deliveries) {
+        const batch = acknowledgementBatch(deliveries);
+        const input = reactiveDriverInput(request);
+        input.leases = {
+            type: "list",
+            value: batch.leases.map((lease) => ({
+                type: "record",
+                value: {
+                    event_id: { type: "string", value: lease.eventId },
+                    lease_token: { type: "string", value: expectBoundedString(lease.leaseToken, 16_384) },
+                },
+            })),
+        };
+        input.history_incarnation = driverU64(batch.historyIncarnation);
+        const result = await this.driver.invoke(requireReactiveDriverOperation(request, "ack"), input);
+        const answers = driverRecord(requireDriverValue(result));
+        const list = requiredDriverField(answers, "acknowledgements");
+        if (list.type !== "list" || Object.keys(answers).length !== 1) {
+            throw new Error("invalid RiffDB driver mutation result");
+        }
+        return decodeAcknowledgements(list.value.map((value) => {
+            const answer = driverRecord(value);
+            const eventId = requiredDriverField(answer, "event_id");
+            return {
+                eventId: eventId.type === "string" ? eventId.value : undefined,
+                result: decodeDriverMutationResult(requiredDriverField(answer, "result")),
+            };
+        }), batch.leases);
     }
     async negativeAcknowledgeEvent(request, delivery, retryDelayMs = 0) {
         const delay = boundedInteger(retryDelayMs, 0, 300_000);
@@ -889,6 +944,8 @@ export class DriverGeneratedApplicationTransport {
             cursor = update.cursor;
         }
     }
+    // Stream `ack` carries a batch (`acknowledgeEvents`); contextual `ack`
+    // and every `nack` carry one lease.
     async mutateDriverLease(action, request, delivery, retryDelayNanos) {
         const input = reactiveDriverInput(request);
         input.event_id = { type: "string", value: expectBoundedString(delivery.eventId, 256) };
@@ -907,6 +964,7 @@ for (const methodName of [
     "executeCommandBatch",
     "consumeEventStream",
     "acknowledgeEvent",
+    "acknowledgeEvents",
     "negativeAcknowledgeEvent",
     "seekEventConsumer",
     "eventConsumerStatus",
@@ -968,7 +1026,8 @@ function driverU64(value) {
 }
 function decodeDriverMutationResult(value) {
     if (value.type !== "enum" || ![
-        "applied", "state_changed", "not_found", "outstanding_lease", "stale_lease", "lease_expired",
+        "applied", "already_resolved", "state_changed", "not_found", "outstanding_lease",
+        "stale_lease", "lease_expired",
     ].includes(value.value)) {
         throw new Error("invalid RiffDB driver mutation result");
     }
@@ -2344,10 +2403,56 @@ function decodeReactiveConsumerStatus(value) {
         deadLetters: nonnegativeNumber(status.dead_letters),
     };
 }
+// The most leases one acknowledgement carries: one pull's bound (ADR-0421).
+const MAX_ACKNOWLEDGEMENT_LEASES = 64;
+/**
+ * Checks a batched acknowledgement before it is sent: 1 to 64 deliveries of
+ * one history incarnation in strictly ascending event order (ADR-0421). The
+ * service checks the same bounds again.
+ */
+function acknowledgementBatch(deliveries) {
+    if (!Array.isArray(deliveries) || deliveries.length < 1
+        || deliveries.length > MAX_ACKNOWLEDGEMENT_LEASES) {
+        throw new Error("an acknowledgement carries 1 to 64 deliveries");
+    }
+    const historyIncarnation = deliveries[0].historyIncarnation;
+    let previous;
+    const leases = deliveries.map((delivery) => {
+        if (delivery.historyIncarnation !== historyIncarnation) {
+            throw new Error("an acknowledgement carries deliveries of one history incarnation");
+        }
+        const eventId = expectBoundedString(delivery.eventId, 64);
+        const match = /^([1-9][0-9]{0,19}):(0|[1-9][0-9]{0,9})$/.exec(eventId);
+        if (match === null)
+            throw new Error("invalid RiffDB event id");
+        const key = [BigInt(match[1]), BigInt(match[2])];
+        if (previous !== undefined
+            && (key[0] < previous[0] || (key[0] === previous[0] && key[1] <= previous[1]))) {
+            throw new Error("an acknowledgement carries deliveries in strictly ascending event order");
+        }
+        previous = key;
+        return { eventId, leaseToken: delivery.leaseToken };
+    });
+    return { leases, historyIncarnation };
+}
+/** Checks that the answers name the request's leases, in order. */
+function decodeAcknowledgements(answers, leases) {
+    if (answers.length !== leases.length
+        || answers.some((answer, index) => answer.eventId !== leases[index].eventId)) {
+        throw new Error("invalid RiffDB consumer mutation result");
+    }
+    return answers.map((answer) => ({ eventId: answer.eventId, result: answer.result }));
+}
+function singleAcknowledgement(answers) {
+    if (answers.length !== 1)
+        throw new Error("invalid RiffDB consumer mutation result");
+    return answers[0].result;
+}
 function decodeEventMutationResult(value) {
     const result = expectSymbol(exactObject(value).result);
     if (result === "applied" || result === "state_changed" || result === "not_found"
-        || result === "outstanding_lease" || result === "stale_lease" || result === "lease_expired") {
+        || result === "outstanding_lease" || result === "stale_lease" || result === "lease_expired"
+        || result === "already_resolved") {
         return result;
     }
     throw new Error("invalid RiffDB consumer mutation result");

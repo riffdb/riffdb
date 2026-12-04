@@ -2700,7 +2700,7 @@ fn wire_canonical_value_encoded_len(value: &v1::Value) -> Result<usize, Generate
 #[allow(unused_imports, reason = "generated reactive prelude; a module may declare only streams or only live queries")]
 use riffdb_client_rust::generated::{GeneratedEventConsumer, GeneratedLiveQuery};
 #[allow(unused_imports, reason = "generated reactive prelude; a module may declare only streams or only live queries")]
-use riffdb_client_rust::{ApplicationEvent, ApplicationEventCheckpoint, ApplicationEventConsumer, ApplicationEventConsumerPublicStatus, ApplicationEventMutationResult, ApplicationEventProgressCursor, ApplicationLiveQueryUpdate, ApplicationReactiveOperation, EventConsumerOptions, LiveQueryCheckpoint, LiveQueryCursor, TypedContextualBatch, TypedContextualWorkItem, TypedEventBatch, TypedLiveQueryReset, TypedLiveQuerySnapshot, TypedLiveQueryStream};
+use riffdb_client_rust::{ApplicationEvent, ApplicationEventAcknowledgement, ApplicationEventCheckpoint, ApplicationEventConsumer, ApplicationEventConsumerPublicStatus, ApplicationEventMutationResult, ApplicationEventProgressCursor, ApplicationLiveQueryUpdate, ApplicationReactiveOperation, EventConsumerOptions, LiveQueryCheckpoint, LiveQueryCursor, TypedContextualBatch, TypedContextualWorkItem, TypedEventBatch, TypedLiveQueryReset, TypedLiveQuerySnapshot, TypedLiveQueryStream};
 
 pub const DOCUMENT_ACTIVITY_REACTIVE_MODULE_HASH: [u8; 32] = [135, 119, 143, 101, 73, 243, 246, 55, 112, 41, 226, 142, 222, 250, 93, 210, 197, 43, 85, 0, 171, 142, 228, 24, 34, 109, 180, 112, 247, 41, 178, 218];
 #[derive(Clone, Debug, Eq, PartialEq)]

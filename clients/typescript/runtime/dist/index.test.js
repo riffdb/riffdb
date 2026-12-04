@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -384,6 +384,7 @@ process.stdout.write(JSON.stringify({
         await rm(directory, { recursive: true, force: true });
     }
 });
+// req: CON-005, CON-008
 test("reactive consumers preserve typed parameters, delivery values, status, and lease outcomes", async () => {
     const directory = await mkdtemp(join(tmpdir(), "riffdb-typescript-reactive-"));
     const executable = join(directory, "riffdb-fake.cjs");
@@ -396,15 +397,32 @@ const expected = [
 ];
 if (JSON.stringify(parameters) !== JSON.stringify(expected)) process.exit(9);
 const mutation = args.includes("ack");
+const leases = args.flatMap((value, index) => value === "--lease" ? [args[index + 1]] : []);
+if (mutation) {
+  require("node:fs").appendFileSync(${JSON.stringify(join(directory, "acks"))}, JSON.stringify(leases) + "\\n");
+  if (args.includes("--event-id") || args.includes("--lease-token")) process.exit(8);
+  const at = args.indexOf("--history-incarnation");
+  if (at < 0 || args[at + 1] !== "3") process.exit(7);
+}
 process.stdout.write(JSON.stringify({
   schema: "riffdb.cli.output/v1",
   ok: true,
-  result: mutation ? { result: "stale_lease" } : {
+  result: mutation ? {
+    acknowledgements: leases.map((lease, index) => ({
+      event_id: lease.split("=")[0],
+      result: leases.length === 1 ? "stale_lease" : index === 0 ? "applied" : "already_resolved",
+    })),
+  } : {
     events: [{
       event_id: "7:0", event_name: "RowChanged", attempt: 1,
       lease_token: "${"a".repeat(64)}", history_incarnation: "3",
       expires_at: { seconds: "12", nanos: 4 },
       fields: [{ name: "value", value: { type: "i64", value: "42" } }],
+    }, {
+      event_id: "7:1", event_name: "RowChanged", attempt: 1,
+      lease_token: "${"b".repeat(64)}", history_incarnation: "3",
+      expires_at: { seconds: "12", nanos: 4 },
+      fields: [{ name: "value", value: { type: "i64", value: "43" } }],
     }],
     wait_timed_out: false,
     status: { revision: "2", checkpoint: "before-first", history_incarnation: "3", live_leases: 1, retries: 0, dead_letters: 0 },
@@ -442,6 +460,16 @@ process.stdout.write(JSON.stringify({
         const delivery = batch.value?.events[0];
         assert.ok(delivery);
         assert.equal(await transport.acknowledgeEvent(request, delivery), "stale_lease");
+        // ADR-0421: the whole pull is acknowledged in one call, answered per lease.
+        const events = batch.value?.events ?? [];
+        assert.deepEqual(await transport.acknowledgeEvents(request, events), [
+            { eventId: "7:0", result: "applied" },
+            { eventId: "7:1", result: "already_resolved" },
+        ]);
+        assert.deepEqual((await readFile(join(directory, "acks"), "utf8")).trim().split("\n").map((line) => JSON.parse(line)), [[`7:0=${"a".repeat(64)}`], [`7:0=${"a".repeat(64)}`, `7:1=${"b".repeat(64)}`]]);
+        await assert.rejects(transport.acknowledgeEvents(request, []), /1 to 64/);
+        await assert.rejects(transport.acknowledgeEvents(request, [...events].reverse()), /ascending/);
+        await assert.rejects(transport.acknowledgeEvents(request, Array.from({ length: 65 }, () => delivery)), /1 to 64/);
         await iterator.return?.();
     }
     finally {

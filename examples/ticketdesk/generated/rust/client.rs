@@ -4622,7 +4622,7 @@ fn wire_canonical_value_encoded_len(value: &v1::Value) -> Result<usize, Generate
 #[allow(unused_imports, reason = "generated reactive prelude; a module may declare only streams or only live queries")]
 use riffdb_client_rust::generated::{GeneratedEventConsumer, GeneratedLiveQuery};
 #[allow(unused_imports, reason = "generated reactive prelude; a module may declare only streams or only live queries")]
-use riffdb_client_rust::{ApplicationEvent, ApplicationEventCheckpoint, ApplicationEventConsumer, ApplicationEventConsumerPublicStatus, ApplicationEventMutationResult, ApplicationEventProgressCursor, ApplicationLiveQueryUpdate, ApplicationReactiveOperation, EventConsumerOptions, LiveQueryCheckpoint, LiveQueryCursor, TypedContextualBatch, TypedContextualWorkItem, TypedEventBatch, TypedLiveQueryReset, TypedLiveQuerySnapshot, TypedLiveQueryStream};
+use riffdb_client_rust::{ApplicationEvent, ApplicationEventAcknowledgement, ApplicationEventCheckpoint, ApplicationEventConsumer, ApplicationEventConsumerPublicStatus, ApplicationEventMutationResult, ApplicationEventProgressCursor, ApplicationLiveQueryUpdate, ApplicationReactiveOperation, EventConsumerOptions, LiveQueryCheckpoint, LiveQueryCursor, TypedContextualBatch, TypedContextualWorkItem, TypedEventBatch, TypedLiveQueryReset, TypedLiveQuerySnapshot, TypedLiveQueryStream};
 
 pub const TICKET_ACTIVITY_REACTIVE_MODULE_HASH: [u8; 32] = [166, 238, 30, 93, 245, 157, 194, 250, 243, 249, 240, 205, 73, 241, 86, 228, 114, 206, 59, 43, 36, 43, 166, 250, 72, 251, 6, 133, 41, 216, 135, 173];
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -4683,6 +4683,12 @@ impl TicketDeskClient {
     pub async fn ack_ticket_events(&mut self, consumer: &TicketEventsConsumer, delivery: &TicketEventsDelivery) -> Result<ApplicationEventMutationResult, ApplicationClientError> {
         let identity = consumer.clone().event_consumer()?;
         self.client.acknowledge_event(&identity, delivery.evidence(), &self.metadata).await
+    }
+    /// Acknowledges 1 to 64 deliveries in one request, in strictly ascending event order as a pull returns them, answered per delivery in order (ADR-0421).
+    pub async fn ack_ticket_events_batch(&mut self, consumer: &TicketEventsConsumer, deliveries: &[TicketEventsDelivery]) -> Result<Vec<ApplicationEventAcknowledgement>, ApplicationClientError> {
+        let identity = consumer.clone().event_consumer()?;
+        let evidence = deliveries.iter().map(|delivery| delivery.evidence().lease_evidence()).collect::<Vec<_>>();
+        self.client.acknowledge_event_leases(&identity, &evidence, &self.metadata).await
     }
     pub async fn nack_ticket_events(&mut self, consumer: &TicketEventsConsumer, delivery: &TicketEventsDelivery, retry_delay_nanos: u64) -> Result<ApplicationEventMutationResult, ApplicationClientError> {
         let identity = consumer.clone().event_consumer()?;

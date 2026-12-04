@@ -1869,6 +1869,7 @@ class AsyncTicketDeskLifecycleClient:
 
 from collections.abc import AsyncIterator
 from typing import Any, cast
+from riffdb_application import EventAcknowledgement, InvalidInput as _InvalidAcknowledgement
 from riffdb_application._binding import decode_record, encode_reactive_record
 
 TICKET_ACTIVITY_REACTIVE_MODULE_HASH: Final[str] = "b9835e4a24ff13fac483e728bae1ed0a291abe9ee54f0023d25e294fcf65ff1c"
@@ -1990,6 +1991,12 @@ class AsyncTicketDeskLifecycleReactiveClient(AsyncTicketDeskLifecycleClient):
     async def ack_ticket_events(self, parameters: TicketEventsParams, consumer_name: str, delivery: TicketEventsDelivery) -> str:
         encoded = encode_reactive_record(parameters, TicketEvents_PARAMETER_SCHEMA)
         return await self._transport._acknowledge_event(reactive_module_hash=TICKET_ACTIVITY_REACTIVE_MODULE_HASH, operation_name="TicketEvents", parameters=encoded, consumer_name=consumer_name, event_id=delivery.event_id, lease_token=delivery.lease_token, history_incarnation=delivery.history_incarnation)
+
+    async def ack_ticket_events_batch(self, parameters: TicketEventsParams, consumer_name: str, deliveries: Sequence[TicketEventsDelivery]) -> tuple[EventAcknowledgement, ...]:
+        """Acknowledges 1 to 64 deliveries in one request, in strictly ascending event order as a pull returns them, answered per delivery in order (ADR-0421)."""
+        if not deliveries or any(delivery.history_incarnation != deliveries[0].history_incarnation for delivery in deliveries): raise _InvalidAcknowledgement("an acknowledgement carries 1 to 64 deliveries of one history incarnation")
+        encoded = encode_reactive_record(parameters, TicketEvents_PARAMETER_SCHEMA)
+        return await self._transport._acknowledge_events(reactive_module_hash=TICKET_ACTIVITY_REACTIVE_MODULE_HASH, operation_name="TicketEvents", parameters=encoded, consumer_name=consumer_name, leases=[{"event_id": delivery.event_id, "lease_token": delivery.lease_token} for delivery in deliveries], history_incarnation=deliveries[0].history_incarnation)
 
     async def nack_ticket_events(self, parameters: TicketEventsParams, consumer_name: str, delivery: TicketEventsDelivery, retry_delay_nanos: int = 0) -> str:
         encoded = encode_reactive_record(parameters, TicketEvents_PARAMETER_SCHEMA)

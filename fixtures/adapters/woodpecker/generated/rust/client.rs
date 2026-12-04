@@ -1006,7 +1006,7 @@ fn wire_canonical_value_encoded_len(value: &v1::Value) -> Result<usize, Generate
 #[allow(unused_imports, reason = "generated reactive prelude; a module may declare only streams or only live queries")]
 use riffdb_client_rust::generated::{GeneratedEventConsumer, GeneratedLiveQuery};
 #[allow(unused_imports, reason = "generated reactive prelude; a module may declare only streams or only live queries")]
-use riffdb_client_rust::{ApplicationEvent, ApplicationEventCheckpoint, ApplicationEventConsumer, ApplicationEventConsumerPublicStatus, ApplicationEventMutationResult, ApplicationEventProgressCursor, ApplicationLiveQueryUpdate, ApplicationReactiveOperation, EventConsumerOptions, LiveQueryCheckpoint, LiveQueryCursor, TypedContextualBatch, TypedContextualWorkItem, TypedEventBatch, TypedLiveQueryReset, TypedLiveQuerySnapshot, TypedLiveQueryStream};
+use riffdb_client_rust::{ApplicationEvent, ApplicationEventAcknowledgement, ApplicationEventCheckpoint, ApplicationEventConsumer, ApplicationEventConsumerPublicStatus, ApplicationEventMutationResult, ApplicationEventProgressCursor, ApplicationLiveQueryUpdate, ApplicationReactiveOperation, EventConsumerOptions, LiveQueryCheckpoint, LiveQueryCursor, TypedContextualBatch, TypedContextualWorkItem, TypedEventBatch, TypedLiveQueryReset, TypedLiveQuerySnapshot, TypedLiveQueryStream};
 
 pub const PIPELINE_ACTIVITY_REACTIVE_MODULE_HASH: [u8; 32] = [189, 106, 240, 44, 85, 113, 253, 107, 73, 223, 223, 199, 54, 69, 43, 28, 66, 210, 154, 90, 112, 130, 239, 44, 184, 188, 131, 154, 247, 80, 113, 187];
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1059,6 +1059,12 @@ impl WoodpeckerSchedulerClient {
     pub async fn ack_pipeline_transitions(&mut self, consumer: &PipelineTransitionsConsumer, delivery: &PipelineTransitionsDelivery) -> Result<ApplicationEventMutationResult, ApplicationClientError> {
         let identity = consumer.clone().event_consumer()?;
         self.client.acknowledge_event(&identity, delivery.evidence(), &self.metadata).await
+    }
+    /// Acknowledges 1 to 64 deliveries in one request, in strictly ascending event order as a pull returns them, answered per delivery in order (ADR-0421).
+    pub async fn ack_pipeline_transitions_batch(&mut self, consumer: &PipelineTransitionsConsumer, deliveries: &[PipelineTransitionsDelivery]) -> Result<Vec<ApplicationEventAcknowledgement>, ApplicationClientError> {
+        let identity = consumer.clone().event_consumer()?;
+        let evidence = deliveries.iter().map(|delivery| delivery.evidence().lease_evidence()).collect::<Vec<_>>();
+        self.client.acknowledge_event_leases(&identity, &evidence, &self.metadata).await
     }
     pub async fn nack_pipeline_transitions(&mut self, consumer: &PipelineTransitionsConsumer, delivery: &PipelineTransitionsDelivery, retry_delay_nanos: u64) -> Result<ApplicationEventMutationResult, ApplicationClientError> {
         let identity = consumer.clone().event_consumer()?;
