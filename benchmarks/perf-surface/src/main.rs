@@ -83,7 +83,11 @@ fn main() -> std::process::ExitCode {
                 return std::process::ExitCode::FAILURE;
             }
         }
-        let _ = std::fs::remove_dir_all(&run_dir);
+        // `PERF_SURFACE_KEEP_RUN=1` keeps the closed store, so a sustained
+        // run can be reopened afterwards to time readiness against history.
+        if std::env::var("PERF_SURFACE_KEEP_RUN").as_deref() != Ok("1") {
+            let _ = std::fs::remove_dir_all(&run_dir);
+        }
     }
 
     report_deltas(&measurements);
