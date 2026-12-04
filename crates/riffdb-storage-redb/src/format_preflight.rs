@@ -654,7 +654,14 @@ mod tests {
         let marker_path = durable_format_marker_path(&database);
         let fence_path = durable_format_fence_marker_path(&database);
         let reader = |value| DurableFormatReaderVersion::new(value).unwrap();
-        for (epoch, min_reader, writer) in [(2, 1, 1), (2, 1, 2), (2, 2, 3), (2, 5, 4), (3, 4, 4)] {
+        for (epoch, min_reader, writer) in [
+            (2, 1, 1),
+            (2, 1, 2),
+            (2, 2, 3),
+            (2, 5, 4),
+            (2, 5, 5),
+            (3, 4, 4),
+        ] {
             let other = DurableFormatMarker::new(
                 AlphaFormatEpoch::new(epoch).unwrap(),
                 REDB_LAYOUT_VERSION,

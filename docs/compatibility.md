@@ -102,12 +102,15 @@ table, fixture digest, export posture, downgrade posture, or known limitations
 are absent or stale.
 
 The current durable format identity is the v2 marker at epoch `2`, layout `1`,
-minimum reader `5`, writer `5`, beside the v1 fence marker at epoch `2`,
-writer `5`. Writer 5 (`ADR-0418`) adds journal frame version 7, whose closed
-kinds `OutboxTransition` and `EventConsumerTransition` carry outbox status and
-event-consumer transitions through the group-commit journal, and the journal
-table tags for event consumers and their deliveries; every writer-4 store,
-backup and archive, including those development builds wrote, is refused with
+minimum reader `6`, writer `6`, beside the v1 fence marker at epoch `2`,
+writer `6`. Writer 6 (`ADR-0420`) adds the `command_locators` table, whose
+rows locate each retained command's idempotency, provenance, audit and event
+members and commit with their command, and the journal table tag that lets a
+retention prune frame delete them with before-images. Writer 5 (`ADR-0418`)
+added journal frame version 7, whose closed kinds `OutboxTransition` and
+`EventConsumerTransition` carry outbox status and event-consumer transitions
+through the group-commit journal. Every writer-4 or writer-5 store, backup and
+archive, including those development builds wrote, is refused with
 `RDB-FORMAT-0101 unsupported_format` and the action `create_new_database`. Downgrade is unsupported. A format marker from another epoch or
 writer is not evidence that its bytes are readable merely because a decoder
 accepts some records.

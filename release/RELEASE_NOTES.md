@@ -447,12 +447,13 @@ are not part of the `v0.2.5` artifacts.
   binary to read old data, and create a new database for 0.3.0. Until 1.0.0,
   any release that changes the durable format does the same. Every new store
   is catalog V3 and carries the marker pair (the `.riffdb-format-v1` fence at
-  epoch 2, writer 5, written first, and the `.riffdb-format-v2` marker at
-  epoch 2, layout 1, minimum reader 5, writer 5); no marker is advanced at
-  open. Writer 5 (ADR-0418) journals outbox status and event-consumer
-  transitions in journal frame version 7, so a store written by a writer-4
-  development build of this line is refused the same way: create a new
-  database. `StreamChangelog` no longer negotiates a catalog version: the
+  epoch 2, writer 6, written first, and the `.riffdb-format-v2` marker at
+  epoch 2, layout 1, minimum reader 6, writer 6); no marker is advanced at
+  open. Writer 6 (ADR-0420) stores command locators as durable rows written
+  with their command, and writer 5 (ADR-0418) journals outbox status and
+  event-consumer transitions in journal frame version 7, so a store written
+  by a writer-4 or writer-5 development build of this line is refused the
+  same way: create a new database. `StreamChangelog` no longer negotiates a catalog version: the
   `max_catalog_version` (14) and `negotiated_catalog_version` (7) fields are
   reserved, and a peer offering any catalog other than V3 receives
   `UNSUPPORTED_CATALOG`. `riffdb storage upgrade` (with and without
