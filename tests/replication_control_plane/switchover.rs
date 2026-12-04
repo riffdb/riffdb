@@ -432,7 +432,14 @@ async fn a_primary_killed_at_each_switchover_step_never_writes_at_its_epoch_agai
             &format!("{OBSERVED}\tswitchover-edge\t{edge}"),
             deadline,
         );
-        voters.kill(1);
+        // The edge exits the process itself; its reaper may already have
+        // ended, so the exit is awaited rather than a kill sent.
+        let exit = voters.nodes[0]
+            .take()
+            .expect("node 1 running")
+            .wait_for_exit(GROUP_TIMEOUT)
+            .unwrap();
+        assert_eq!(exit.status.code(), Some(91), "node 1 exited at {edge}");
         // At the kill, node 1's history at its epoch E ends at the hand-off
         // it recorded, `S_handoff`, if it recorded one.
         let (recorded, killed) = closed_primary(&voters, 1);
