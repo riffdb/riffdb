@@ -75,8 +75,8 @@ pub enum MigrationDeltaStepOutcome {
         /// Structured non-blocking saturation warning (`ADR-0352` Decision 1.3).
         catch_up_lagging: bool,
     },
-    /// `live_seq - stage_seq <= CUTOVER_MAX_LAG_COMMITS` (`32`); projections and
-    /// `<stage>.locator.riffsnapshot` are refreshed and ready for `CuttingOver`.
+    /// `live_seq - stage_seq <= CUTOVER_MAX_LAG_COMMITS` (`32`); projections are
+    /// refreshed and ready for `CuttingOver`.
     Converged {
         /// Stage V3 tail after this slice.
         stage_point: ChangelogHistoryPointV3,

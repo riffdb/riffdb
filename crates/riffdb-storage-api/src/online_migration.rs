@@ -31,8 +31,15 @@ pub use delta::*;
 mod cutover;
 pub use cutover::*;
 
+#[cfg(test)]
+#[path = "online_migration_journal_tests.rs"]
+mod journal_tests;
+
 const JOURNAL_V2_MAGIC: [u8; 8] = *b"RDBMGJV2";
-const JOURNAL_V2_FORMAT_VERSION: u16 = 1;
+/// Format 2 dropped the retired locator-snapshot digest slot (ADR-0420:
+/// command locators are redb rows, so no sidecar exists). Format 1 journals
+/// are refused, never read leniently: there is no upgrade path before 1.0.
+const JOURNAL_V2_FORMAT_VERSION: u16 = 2;
 const MAX_JOURNAL_V2_BYTES: usize = 512 * 1_024;
 
 const ONLINE_RECEIPT_V1_MAGIC: [u8; 8] = *b"RDBOMRV1";
@@ -168,7 +175,6 @@ pub struct IncrementalMigrationWitnessV1 {
     secondary_index_count: u64,
     retired_entity_count: u64,
     mutation_accumulator_hash: [u8; 32],
-    locator_snapshot_sha256: Option<[u8; 32]>,
 }
 
 impl IncrementalMigrationWitnessV1 {
@@ -200,7 +206,6 @@ impl IncrementalMigrationWitnessV1 {
             secondary_index_count,
             retired_entity_count,
             mutation_accumulator_hash: digest.finalize().into(),
-            locator_snapshot_sha256: None,
         }
     }
 
@@ -213,7 +218,6 @@ impl IncrementalMigrationWitnessV1 {
         secondary_index_count: u64,
         retired_entity_count: u64,
         mutation_accumulator_hash: [u8; 32],
-        locator_snapshot_sha256: Option<[u8; 32]>,
     ) -> Self {
         Self {
             anchor_v3_point,
@@ -222,7 +226,6 @@ impl IncrementalMigrationWitnessV1 {
             secondary_index_count,
             retired_entity_count,
             mutation_accumulator_hash,
-            locator_snapshot_sha256,
         }
     }
 
@@ -249,7 +252,6 @@ impl IncrementalMigrationWitnessV1 {
             secondary_index_count,
             retired_entity_count,
             mutation_accumulator_hash: digest.finalize().into(),
-            locator_snapshot_sha256: None,
         }
     }
 
@@ -257,14 +259,6 @@ impl IncrementalMigrationWitnessV1 {
     #[must_use]
     pub const fn with_stage_v3_point(mut self, point: ChangelogHistoryPointV3) -> Self {
         self.stage_v3_point = Some(point);
-        self
-    }
-
-    /// Returns a copy with the retired locator-snapshot digest slot set. Since
-    /// ADR-0420 no sidecar exists and writers record `None`.
-    #[must_use]
-    pub const fn with_locator_snapshot_sha256(mut self, sha256: Option<[u8; 32]>) -> Self {
-        self.locator_snapshot_sha256 = sha256;
         self
     }
 
@@ -302,13 +296,6 @@ impl IncrementalMigrationWitnessV1 {
     #[must_use]
     pub const fn mutation_accumulator_hash(self) -> [u8; 32] {
         self.mutation_accumulator_hash
-    }
-
-    /// Returns the retired locator-snapshot digest slot, `None` since ADR-0420
-    /// removed the sidecar; the field remains in the versioned encoding.
-    #[must_use]
-    pub const fn locator_snapshot_sha256(self) -> Option<[u8; 32]> {
-        self.locator_snapshot_sha256
     }
 }
 
@@ -514,7 +501,6 @@ impl StoredContractMigrationJournalV2 {
         let secondary_index_count = reader.read_u64()?;
         let retired_entity_count = reader.read_u64()?;
         let mutation_accumulator_hash = reader.read_fixed::<32>()?;
-        let locator_snapshot_sha256 = reader.read_opt_hash32()?;
         let witness = IncrementalMigrationWitnessV1::from_stored_parts(
             anchor_v3_point,
             stage_v3_point,
@@ -522,7 +508,6 @@ impl StoredContractMigrationJournalV2 {
             secondary_index_count,
             retired_entity_count,
             mutation_accumulator_hash,
-            locator_snapshot_sha256,
         );
         let previous_hash = reader
             .read_opt_hash32()?
@@ -603,7 +588,6 @@ impl StoredContractMigrationJournalV2 {
         out.extend_from_slice(&self.witness.secondary_index_count.to_be_bytes());
         out.extend_from_slice(&self.witness.retired_entity_count.to_be_bytes());
         out.extend_from_slice(&self.witness.mutation_accumulator_hash);
-        write_opt_hash32(out, self.witness.locator_snapshot_sha256);
         write_opt_hash32(out, self.previous_hash.map(|hash| *hash.as_bytes()));
         Ok(())
     }

@@ -21,12 +21,14 @@ const CHILD_ACTION: &str = "RIFFDB_FOLLOWER_CUTOVER_CHILD_ACTION";
 const FAILPOINT: &str = "RIFFDB_FOLLOWER_CUTOVER_CRASH";
 const SIGABRT: i32 = 6;
 
+/// Index in [`STEPS`] of the format marker rename.
+const MARKER_RENAMED: usize = 3;
+
 /// Cutover boundaries in execution order; the base rename is the commit point.
-const STEPS: [&str; 6] = [
+const STEPS: [&str; 5] = [
     "intent-durable",
     "base-renamed",
     "derived-settled",
-    "locator-settled",
     "marker-renamed",
     "intent-removed",
 ];
@@ -225,7 +227,7 @@ fn cut(template: &Template, publish_cut: usize, resume_cut: Option<usize>) -> Cu
         let status = run_child(&path, "reopen", STEPS[resume_cut]);
         // Once the marker is renamed only the sentinel is left and the reopen
         // has no boundary to be killed at.
-        if publish_cut >= 4 {
+        if publish_cut >= MARKER_RENAMED {
             assert!(status.success(), "{label}: {status:?}");
         } else {
             assert_eq!(

@@ -1575,12 +1575,7 @@ impl MigrationStagePort for RedbContractMigrationStage {
                 prior.witness().retired_entity_count(),
                 prior.witness().stage_v3_point(),
             )?;
-            let next_witness = if step == ContractMigrationJournalStepV1::ReadyForCutover {
-                // Command locators are redb rows (ADR-0420): no sidecar exists.
-                prior.witness().with_locator_snapshot_sha256(None)
-            } else {
-                prior.witness()
-            };
+            let next_witness = prior.witness();
             let next_phase = if step == ContractMigrationJournalStepV1::ReadyForCutover {
                 OnlineMigrationPhaseV1::CatchingUp
             } else {

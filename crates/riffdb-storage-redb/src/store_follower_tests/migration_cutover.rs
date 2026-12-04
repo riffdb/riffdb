@@ -11,11 +11,10 @@ use crate::migration_stage::delta_stage::{
 };
 use riffdb_types::ContractMigrationOperationId;
 
-const STEPS: [Step; 6] = [
+const STEPS: [Step; 5] = [
     Step::IntentDurable,
     Step::BaseRenamed,
     Step::DerivedSettled,
-    Step::LocatorSettled,
     Step::MarkerRenamed,
     Step::IntentRemoved,
 ];

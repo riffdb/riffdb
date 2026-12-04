@@ -751,7 +751,6 @@ impl OnlineMigrationDeltaStagePort for RedbContractMigrationStage {
             indexes_count,
             retired_count,
             batch_digest,
-            None,
         );
         verify_raw_write_table_counts(
             transaction,
@@ -1078,7 +1077,6 @@ const FOLLOWER_CUTOVER_INTENT_SUFFIX: &str = ".cutover-intent";
 /// Magic and format version of the follower cutover intent sentinel.
 const FOLLOWER_CUTOVER_INTENT_MAGIC_V1: &[u8; 8] = b"RFCUTIN\x01";
 const FOLLOWER_CUTOVER_INTENT_DERIVED: u8 = 0b01;
-const FOLLOWER_CUTOVER_INTENT_LOCATOR: u8 = 0b10;
 
 /// Which rebuildable sidecars the published stage carried when its base file
 /// was renamed over the follower database.
@@ -1095,22 +1093,17 @@ const FOLLOWER_CUTOVER_INTENT_LOCATOR: u8 = 0b10;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct FollowerCutoverIntentV1 {
     derived: bool,
-    locator: bool,
 }
 
 impl FollowerCutoverIntentV1 {
     fn encode(self) -> [u8; 9] {
         let mut bytes = [0_u8; 9];
         bytes[..8].copy_from_slice(FOLLOWER_CUTOVER_INTENT_MAGIC_V1);
-        bytes[8] = (if self.derived {
+        bytes[8] = if self.derived {
             FOLLOWER_CUTOVER_INTENT_DERIVED
         } else {
             0
-        }) | (if self.locator {
-            FOLLOWER_CUTOVER_INTENT_LOCATOR
-        } else {
-            0
-        });
+        };
         bytes
     }
 
@@ -1119,13 +1112,12 @@ impl FollowerCutoverIntentV1 {
             return Err(storage_error(StorageErrorKind::CorruptData));
         };
         if magic != FOLLOWER_CUTOVER_INTENT_MAGIC_V1
-            || flags & !(FOLLOWER_CUTOVER_INTENT_DERIVED | FOLLOWER_CUTOVER_INTENT_LOCATOR) != 0
+            || flags & !FOLLOWER_CUTOVER_INTENT_DERIVED != 0
         {
             return Err(storage_error(StorageErrorKind::CorruptData));
         }
         Ok(Self {
             derived: flags & FOLLOWER_CUTOVER_INTENT_DERIVED != 0,
-            locator: flags & FOLLOWER_CUTOVER_INTENT_LOCATOR != 0,
         })
     }
 }
@@ -1199,8 +1191,6 @@ pub(crate) enum FollowerCutoverStep {
     BaseRenamed,
     /// The derived sidecar was promoted, or the predecessor's discarded.
     DerivedSettled,
-    /// Retained step point; no locator sidecar exists since ADR-0420.
-    LocatorSettled,
     /// The stage format marker replaced the follower's.
     MarkerRenamed,
     /// The intent sentinel was removed; nothing of the stage remains.
@@ -1214,8 +1204,8 @@ type FollowerCutoverObserver<'a> =
 ///
 /// It does nothing unless the crate is built with `test-fixtures`, where a
 /// crash-test child names one boundary in `RIFFDB_FOLLOWER_CUTOVER_CRASH`
-/// (`intent-durable`, `base-renamed`, `derived-settled`, `locator-settled`,
-/// `marker-renamed`, `intent-removed`) and the process is killed, without
+/// (`intent-durable`, `base-renamed`, `derived-settled`, `marker-renamed`,
+/// `intent-removed`) and the process is killed, without
 /// unwinding, right after that boundary's effect.
 fn follower_cutover_boundary(_step: FollowerCutoverStep) -> Result<(), StorageError> {
     #[cfg(feature = "test-fixtures")]
@@ -1224,7 +1214,6 @@ fn follower_cutover_boundary(_step: FollowerCutoverStep) -> Result<(), StorageEr
             FollowerCutoverStep::IntentDurable => "intent-durable",
             FollowerCutoverStep::BaseRenamed => "base-renamed",
             FollowerCutoverStep::DerivedSettled => "derived-settled",
-            FollowerCutoverStep::LocatorSettled => "locator-settled",
             FollowerCutoverStep::MarkerRenamed => "marker-renamed",
             FollowerCutoverStep::IntentRemoved => "intent-removed",
         };
@@ -1284,8 +1273,6 @@ pub(crate) fn publish_follower_online_migration_stage_observed(
         &stage_path,
         FollowerCutoverIntentV1 {
             derived: path_exists(&crate::store::derived_store_path(&stage_path))?,
-            // Command locators are redb rows (ADR-0420): no locator sidecar.
-            locator: false,
         },
     )?;
     crate::backup::sync_parent(follower_db_path)?;
@@ -1325,7 +1312,6 @@ fn finalize_published_follower_online_migration_sidecars(
         remove_file_if_present(&target_derived)?;
     }
     observe(FollowerCutoverStep::DerivedSettled)?;
-    observe(FollowerCutoverStep::LocatorSettled)?;
     // F-65: sync parent directory before renaming the format marker so the
     // marker cannot become durable ahead of derived-sidecar replacement.
     crate::backup::sync_parent(follower_db_path)?;
@@ -1871,14 +1857,11 @@ mod sweep_tests {
     #[test]
     fn follower_cutover_intent_encoding_is_versioned_and_fails_closed() {
         // Compatibility fixture: the v1 sentinel is the 8-byte magic (whose
-        // last byte is the format version) followed by one flag byte.
-        for (derived, locator, flags) in [
-            (false, false, 0_u8),
-            (true, false, 1),
-            (false, true, 2),
-            (true, true, 3),
-        ] {
-            let intent = FollowerCutoverIntentV1 { derived, locator };
+        // last byte is the format version) followed by one flag byte. Only
+        // the derived bit exists: command locators are redb rows (ADR-0420),
+        // so the retired locator bit is an unknown flag and refuses.
+        for (derived, flags) in [(false, 0_u8), (true, 1)] {
+            let intent = FollowerCutoverIntentV1 { derived };
             let mut golden = b"RFCUTIN\x01".to_vec();
             golden.push(flags);
             assert_eq!(intent.encode().as_slice(), golden.as_slice());
@@ -1888,6 +1871,8 @@ mod sweep_tests {
             b"".as_slice(),
             b"RFCUTIN\x01",
             b"RFCUTIN\x02\x01",
+            b"RFCUTIN\x01\x02",
+            b"RFCUTIN\x01\x03",
             b"RFCUTIN\x01\x04",
             b"RFCUTIN\x01\x01\x00",
         ] {
@@ -1906,6 +1891,7 @@ mod sweep_tests {
             (0x71_u8, b"RFCUTIN\x09\x01".as_slice()),
             (0x73, b"RFCUTIN\x02"),
             (0x74, b"RFCUTIN\x01\x04"),
+            (0x79, b"RFCUTIN\x01\x02"),
         ] {
             let dir = crate::test_path::ScopedDirectory::new("follower-cutover-intent-unknown");
             let follower_db = dir.join("follower.redb");
@@ -1976,14 +1962,8 @@ mod sweep_tests {
         std::fs::write(&follower_db, b"v2-db").unwrap();
         std::fs::write(&target_derived, b"v2-derived").unwrap();
         std::fs::write(crate::durable_format_marker_path(&stage_path), b"v2-marker").unwrap();
-        write_follower_cutover_intent(
-            &stage_path,
-            FollowerCutoverIntentV1 {
-                derived: true,
-                locator: true,
-            },
-        )
-        .unwrap();
+        write_follower_cutover_intent(&stage_path, FollowerCutoverIntentV1 { derived: true })
+            .unwrap();
         assert!(
             complete_interrupted_follower_online_migration_cutover_if_needed(&follower_db).unwrap()
         );
@@ -1997,14 +1977,8 @@ mod sweep_tests {
         // Cut after the marker rename and before the sentinel removal: the
         // cutover is finished, the leftover sentinel is removed, and nothing
         // else is touched.
-        write_follower_cutover_intent(
-            &stage_path,
-            FollowerCutoverIntentV1 {
-                derived: false,
-                locator: false,
-            },
-        )
-        .unwrap();
+        write_follower_cutover_intent(&stage_path, FollowerCutoverIntentV1 { derived: false })
+            .unwrap();
         assert!(
             !complete_interrupted_follower_online_migration_cutover_if_needed(&follower_db)
                 .unwrap()
