@@ -80,6 +80,9 @@ async fn cluster_promote_designates_the_frontier_and_records_accepted_loss() {
     let acknowledged = released_on(&voters, 1, 0x91, deadline).await;
     let written = acknowledged.commit_sequence.unwrap();
     super::deposed::applied_by_both(&voters, written, deadline).await;
+    // Both survivors hold the primary's whole head, its source-only frames
+    // after the write included, so their frontiers tie.
+    super::fences::followers_hold_primary_tail(&voters, deadline).await;
     voters.stop(1);
 
     let leader = await_operator(&voters, deadline);

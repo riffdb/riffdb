@@ -287,6 +287,10 @@ async fn a_bootstrap_from_an_anchor_registration_completes_after_a_kill_at_each_
     assert!(retried.replayed, "the retry answers the original commit");
     let fresh = released_on(&voters, designee, 0x74, deadline).await;
     assert!(!fresh.replayed);
+    // The release needs one acknowledgement, which the converted deposed
+    // primary may give: the member is read once it applied the write.
+    super::failover::applied_through(&voters, other, fresh.commit_sequence.unwrap(), deadline)
+        .await;
     voters.stop(other);
     voters.stop(designee);
     assert!(!custody(&voters), "no bootstrap hold remains");

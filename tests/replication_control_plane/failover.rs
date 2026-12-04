@@ -2368,7 +2368,7 @@ async fn a_joiner_restarted_after_tailing_across_a_step_with_its_attachment_pend
 
 /// Waits until node `id` serves a read that has applied `written`; its
 /// listener answers `StorageUnavailable` while its generation still starts.
-async fn applied_through(voters: &Voters, id: u64, written: u64, deadline: Instant) {
+pub(super) async fn applied_through(voters: &Voters, id: u64, written: u64, deadline: Instant) {
     loop {
         assert!(
             Instant::now() < deadline,
