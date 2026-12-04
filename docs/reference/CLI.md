@@ -677,7 +677,7 @@ Commands:
   replay    Replays one exact event partition
   tail      Waits for events after one exact partition position
   consume   Leases one bounded batch from a named reactive event stream
-  ack       Acknowledges one exact live event lease
+  ack       Acknowledges 1 to 64 ascending live leases in one request
   nack      Negatively acknowledges one exact live event lease
   seek      Moves a consumer checkpoint after exact seek authorization
   retire    Retires one consumer and releases its retention fence
@@ -2563,9 +2563,9 @@ Options:
 #### `riffdb event ack`
 
 ```text
-Acknowledges one exact live event lease
+Acknowledges 1 to 64 ascending live leases in one request
 
-Usage: riffdb event ack [OPTIONS] --module-hash <64_HEX_CHARS> --operation <OPERATION> --consumer-name <CONSUMER> --event-id <COMMIT:ORDINAL> --lease-token <64_HEX_CHARS> --history-incarnation <INCARNATION>
+Usage: riffdb event ack [OPTIONS] --module-hash <64_HEX_CHARS> --operation <OPERATION> --consumer-name <CONSUMER> --lease <COMMIT:ORDINAL=64_HEX_CHARS> --history-incarnation <INCARNATION>
 
 Options:
       --config <PATH>
@@ -2575,17 +2575,16 @@ Options:
       --database <DATABASE>
       --parameter <NAME=JSON_VALUE>
       --consumer-name <CONSUMER>
-      --output <human|json|json-v2>        [possible values: human, json, json-v2]
-      --event-id <COMMIT:ORDINAL>
+      --output <human|json|json-v2>          [possible values: human, json, json-v2]
+      --lease <COMMIT:ORDINAL=64_HEX_CHARS>
       --max-attempts <1..10>
       --credential-file <PATH>
-      --lease-token <64_HEX_CHARS>
       --history-incarnation <INCARNATION>
       --tls-trust-root <PATH>
       --tls-server-name <SERVER_NAME>
       --tls-client-cert <PATH>
       --tls-client-key <PATH>
-  -h, --help                               Print help
+  -h, --help                                 Print help
 ```
 
 #### `riffdb event nack`
