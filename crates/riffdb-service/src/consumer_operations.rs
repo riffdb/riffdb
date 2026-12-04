@@ -602,15 +602,6 @@ impl AcknowledgeEventStreamRequest {
             history_incarnation,
         })
     }
-    /// Joins one exact lease as a batch of one.
-    #[must_use]
-    pub fn single(lease: EventConsumerLeaseSelection) -> Self {
-        Self {
-            leases: vec![EventLeaseEvidence::new(lease.event_id, lease.token)],
-            selection: lease.selection,
-            history_incarnation: lease.history_incarnation,
-        }
-    }
     /// Exact consumer selection.
     #[must_use]
     pub const fn selection(&self) -> &EventConsumerSelection {

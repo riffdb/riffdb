@@ -1643,16 +1643,14 @@ impl HostedServiceMcpBackend {
                         Ok(EventLeaseEvidence::new(
                             service_event_id(event_id)?,
                             EventLeaseToken::from_bytes(
-                                lease_token
-                                    .try_into()
-                                    .map_err(|_| McpBackendError::InvalidResponse)?,
+                                lease_token.try_into().map_err(invalid_input)?,
                             ),
                         ))
                     })
                     .collect::<Result<Vec<_>, McpBackendError>>()?;
                 let request =
                     AcknowledgeEventStreamRequest::new(selection, leases, history_incarnation)
-                        .map_err(invalid_response)?;
+                        .map_err(invalid_input)?;
                 let mut call = self.prepare_call(
                     invocation,
                     McpRateTarget::Service(ServiceOperationV1::AcknowledgeEventStream),
@@ -6049,6 +6047,17 @@ fn presented_timestamp(value: Timestamp) -> McpPresentedTimestamp {
 
 fn invalid_response<T>(_: T) -> McpBackendError {
     McpBackendError::InvalidResponse
+}
+
+/// A caller's argument the service request refuses: the validation class a
+/// service-side refusal of the same input carries, never a backend defect.
+fn invalid_input<T>(_: T) -> McpBackendError {
+    McpBackendError::Public(riffdb_errors::PublicError::validation(
+        riffdb_errors::ValidationIssues::one(riffdb_errors::ValidationIssue::new(
+            riffdb_errors::ValidationCode::InvalidValue,
+            riffdb_errors::ValidationPath::root(),
+        )),
+    ))
 }
 
 fn observer_retry<T>(_: T) -> McpObserverBackendError {

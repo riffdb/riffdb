@@ -68,6 +68,9 @@ clients/typescript/runtime/node_modules/.bin/tsc \
 echo "==> Go runtime and operator unit suites"
 go -C clients/go/runtime test -count=1 ./...
 go -C clients/go/operator test -count=1 ./...
+# The generated TicketDesk Go client acknowledges a pulled batch in one call
+# against a scripted driver socket (ADR-0421, OBL-0421-5's Go runtime proof).
+go -C examples/ticketdesk test -count=1 ./goacceptance/
 go -C fixtures/driver/conformance-app/runner/go build -o "$work_tmp/go-conformance-runner" .
 
 echo "==> Rust client unit and integration suite"

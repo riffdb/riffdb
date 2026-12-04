@@ -32,17 +32,18 @@ use riffdb_storage_api::{
     ChangelogV2RotationReceipt, CommandCandidateAdmission, CommandCandidateAffectedEpochRead,
     CommandCandidateAwaitingCapacity, CommandCandidateAwaitingValidation,
     CommandCandidateCapacityReserved, CommandCandidateSequenceAssigned, CommandCandidateStateRead,
-    CommandWriteSetPlanV1, CoordinateConsumerAcknowledgementV1, CurrentIndexGenerationObservation,
-    DatabaseIdentityProbe, DatabaseIdentityProbePort, DeclaredOutcome, DeferredCommandEpoch,
-    DeferredCommandEpochPort, DeferredCommandFence, DeferredNonEmptyCommandBatch,
-    DeleteAwareEntityFollowerV2, DurabilityMode, DurableKeySchemaBindingV1, EmptyCommandBatch,
-    EncodedChangelogFrameV1, EncodedChangelogFrameV2, EncodedWriteSetUpperBoundResultV1,
-    EntityMutation, EntityObservation, EntityPostImage, EntityReplicaBootstrapManifestV2,
-    EntityTarget, EntityTransitionFingerprint, EvaluationBudget, EventConsumerIdentityV1,
-    EventConsumerTransitionResultV1, EventIntent, EventPolicyAdmissionFenceV1,
-    EventPolicyAdmissionObservationV1, EventRoutePageLimit, EventRouteScanRequestV1,
-    EventRouteScanV1, EventRouteUpperFenceV1, EvidencePageLimit, ExecutablePlanRef,
-    ExecutionFailureAdmissionRechecked, ExecutionFailureAdmissionResult,
+    CommandWriteSetPlanV1, ConsumerAcknowledgementLeaseV1, ConsumerCheckpointV1,
+    CoordinateConsumerAcknowledgementBatchV1, CoordinateConsumerAcknowledgementV1,
+    CurrentIndexGenerationObservation, DatabaseIdentityProbe, DatabaseIdentityProbePort,
+    DeclaredOutcome, DeferredCommandEpoch, DeferredCommandEpochPort, DeferredCommandFence,
+    DeferredNonEmptyCommandBatch, DeleteAwareEntityFollowerV2, DurabilityMode,
+    DurableKeySchemaBindingV1, EmptyCommandBatch, EncodedChangelogFrameV1, EncodedChangelogFrameV2,
+    EncodedWriteSetUpperBoundResultV1, EntityMutation, EntityObservation, EntityPostImage,
+    EntityReplicaBootstrapManifestV2, EntityTarget, EntityTransitionFingerprint, EvaluationBudget,
+    EventConsumerIdentityV1, EventConsumerTransitionResultV1, EventIntent,
+    EventPolicyAdmissionFenceV1, EventPolicyAdmissionObservationV1, EventRoutePageLimit,
+    EventRouteScanRequestV1, EventRouteScanV1, EventRouteUpperFenceV1, EvidencePageLimit,
+    ExecutablePlanRef, ExecutionFailureAdmissionRechecked, ExecutionFailureAdmissionResult,
     ExecutionFailureAwaitingDecision, ExecutionFailureTransitionPort,
     ExecutionFailureTransitionRequestV1, ExpectedEntityState, IdempotencyIdentity,
     IdempotencyKeyDigest, IdempotencyLookupCandidatesV1, IndexEntryMutationV1, IndexEpochAdvanceV1,
@@ -65,9 +66,9 @@ use riffdb_storage_api::{
     encode_index_entry_v1_fixture, encode_index_entry_v2, encode_service_audit_record_v2,
 };
 use riffdb_storage_redb::{
-    ProtectedEventConsumerLeaseV1, ProtectedEventConsumerResolutionV1, RedbCommitProfile,
-    RedbDormantPorts, RedbDurabilityEpoch, RedbOperationalPorts, RedbStore, RedbTestController,
-    RedbTestOperation,
+    EventConsumerAcknowledgementBatchV1, ProtectedEventConsumerLeaseV1,
+    ProtectedEventConsumerResolutionV1, RedbCommitProfile, RedbDormantPorts, RedbDurabilityEpoch,
+    RedbOperationalPorts, RedbStore, RedbTestController, RedbTestOperation,
 };
 use riffdb_types::{
     ActorId, ActorKind, AdministrationSequence, AggregateTypeId, Audience, CanonicalInputHash,
@@ -2766,7 +2767,7 @@ fn protected_event_admission(
     .expect("protected event admission")
 }
 
-// req: OUT-001, OUT-002, TXN-042, REC-004, PERF-019
+// req: OUT-001, OUT-002, TXN-042, REC-004, PERF-019, CON-007
 #[test]
 fn every_protected_consumer_mutation_path_preserves_armed_public_and_private_coverage() {
     let path = TestDatabasePath::new("fresh-locator-protected-consumer-lanes");
@@ -2847,6 +2848,87 @@ fn every_protected_consumer_mutation_path_preserves_armed_public_and_private_cov
             })
             .expect("run protected resolution path"),
         EventConsumerTransitionResultV1::Applied
+    );
+
+    // The batched acknowledgement path (ADR-0421) revalidates the protected
+    // admission inside its own writer fence: a stale admission answers every
+    // entry StateChanged and writes nothing, an admitted batch applies, and an
+    // entry behind the checkpoint answers AlreadyResolved with no admission.
+    let batch_identity = protected_consumer_identity(0x86);
+    let batch_token = EventLeaseToken::from_bytes([0x87; 32]);
+    let batch_selected_at = Timestamp::new(1_700_000_014, 0).expect("batch selection time");
+    let batch_selected = ports
+        .coordinate_protected_event_consumer_lease(ProtectedEventConsumerLeaseV1 {
+            identity: batch_identity.clone(),
+            partition_hash,
+            history_incarnation: 1,
+            observed_at: batch_selected_at,
+            expires_at: Timestamp::new(1_700_000_040, 0).expect("batch lease expiry"),
+            selected_events: vec![event_id],
+            scanned_upper: None,
+            tokens: vec![batch_token],
+            batch_limit: 1,
+            in_flight_limit: 1,
+            admission: protected_event_admission(
+                capability.clone(),
+                event.clone(),
+                current.clone(),
+                batch_selected_at,
+            ),
+        })
+        .expect("seed one protected lease for the batch path");
+    assert_eq!(batch_selected.leases.len(), 1);
+    let batch = |observed_at: Timestamp, admission: Option<EventPolicyAdmissionFenceV1>| {
+        EventConsumerAcknowledgementBatchV1 {
+            acknowledgement: CoordinateConsumerAcknowledgementBatchV1 {
+                identity: batch_identity.clone(),
+                leases: vec![ConsumerAcknowledgementLeaseV1 {
+                    event_id,
+                    token: batch_token,
+                }],
+                history_incarnation: 1,
+                observed_at,
+                prefix_after: ConsumerCheckpointV1::BeforeFirst,
+                selected_prefix: vec![event_id],
+            },
+            admission,
+        }
+    };
+    let batch_at = Timestamp::new(1_700_000_015, 0).expect("batch resolution time");
+    let stale = protected_event_admission(
+        capability.clone(),
+        event.clone(),
+        current.clone(),
+        batch_selected_at,
+    );
+    assert_eq!(
+        ports
+            .coordinate_event_consumer_acknowledgement_batch(batch(batch_at, Some(stale)))
+            .expect("run the batched path under a stale admission"),
+        vec![EventConsumerTransitionResultV1::StateChanged]
+    );
+    let admitted =
+        protected_event_admission(capability.clone(), event.clone(), current.clone(), batch_at);
+    assert_eq!(
+        ports
+            .coordinate_event_consumer_acknowledgement_batch(batch(batch_at, Some(admitted)))
+            .expect("run the protected batched path"),
+        vec![EventConsumerTransitionResultV1::Applied]
+    );
+    let behind_at = Timestamp::new(1_700_000_016, 0).expect("batch retry time");
+    let behind = EventConsumerAcknowledgementBatchV1 {
+        acknowledgement: CoordinateConsumerAcknowledgementBatchV1 {
+            prefix_after: ConsumerCheckpointV1::After(event_id),
+            selected_prefix: Vec::new(),
+            ..batch(behind_at, None).acknowledgement
+        },
+        admission: None,
+    };
+    assert_eq!(
+        ports
+            .coordinate_event_consumer_acknowledgement_batch(behind)
+            .expect("run the batched path behind the checkpoint"),
+        vec![EventConsumerTransitionResultV1::AlreadyResolved]
     );
 
     let recovery_identity = protected_consumer_identity(0x83);

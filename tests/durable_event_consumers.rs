@@ -11,10 +11,11 @@ use riffdb_catalog::{ValidatedContractBundle, ValidatedReactiveModule, validate_
 use riffdb_contract_compiler::compile_contract_source;
 use riffdb_storage_api::{
     AuditPrincipalV1, CatalogActivationIntentV1, CatalogAdministrationRepository,
-    ConsumerCheckpointV1, ConsumerDeliveryStateV1, CoordinateConsumerAcknowledgementV1,
+    ConsumerAcknowledgementLeaseV1, ConsumerCheckpointV1, ConsumerDeliveryStateV1,
+    CoordinateConsumerAcknowledgementBatchV1, CoordinateConsumerAcknowledgementV1,
     CoordinateConsumerLeaseV1, CoordinateConsumerNegativeAcknowledgementV1,
-    DatabaseInitializationResult, EventConsumerRepository, EvidencePageLimit,
-    ReactiveModuleAdministrationRepository, ReactiveModulePublicationIntentV1,
+    DatabaseInitializationResult, EventConsumerRepository, EventConsumerTransitionResultV1,
+    EvidencePageLimit, ReactiveModuleAdministrationRepository, ReactiveModulePublicationIntentV1,
     ReadableCapabilityDigestInventory, ReadableDigestKey, ReadableIdempotencyDigestInventory,
     StartupValidationInputs, StorageErrorKind, StructuralEvidenceCursor, StructuralEvidenceOpen,
     StructuralEvidencePage, StructuralEvidenceSession, coordinate_consumer_acknowledgement,
@@ -23,7 +24,8 @@ use riffdb_storage_api::{
     recover_event_consumers,
 };
 use riffdb_storage_redb::{
-    RedbDormantPorts, RedbOperationalPorts, RedbStore, RedbTestController, RedbTestOperation,
+    EventConsumerAcknowledgementBatchV1, RedbDormantPorts, RedbOperationalPorts, RedbStore,
+    RedbTestController, RedbTestOperation,
 };
 use riffdb_types::{
     ActorId, ActorKind, CapabilityId, CommitSequence, DatabaseId, DigestKeyId, EventConsumerName,
@@ -349,6 +351,121 @@ fn restart_restore_and_sibling_identity_recovery_are_exact() {
                 && !matches!(delivery.state(), ConsumerDeliveryStateV1::Leased { .. })
         }));
     }
+}
+
+/// One batched acknowledgement (`ADR-0421`) at an injected instant: the
+/// public coordinator answers an expired lease, an unleased event and a live
+/// lease each by its own state, applies only the live one, and a retry of
+/// that one answers already resolved.
+// req: CON-003, CON-005
+#[test]
+fn a_batch_answers_expired_and_unleased_leases_beside_live_ones() {
+    let database = ConsumerDatabase::create("batched-expiry");
+    let identity = identity("worker-a", database.module_hash);
+    let prefix = vec![event(1), event(2), event(3), event(4)];
+    let mut ports = database.open();
+    // Events 1 and 2 lease until 5; event 3 leases later, until 20; event 4
+    // is never leased.
+    coordinate_consumer_lease(
+        &mut ports,
+        lease_request(
+            identity.clone(),
+            prefix[..2].to_vec(),
+            vec![token(1), token(2)],
+            1,
+            5,
+        ),
+    )
+    .expect("lease the first two events");
+    let mut later = lease_request(
+        identity.clone(),
+        prefix[..3].to_vec(),
+        vec![token(3)],
+        2,
+        20,
+    );
+    later.in_flight_limit = 4;
+    let leased = coordinate_consumer_lease(&mut ports, later).expect("lease the third event");
+    assert_eq!(leased.leases.len(), 1);
+    assert_eq!(leased.leases[0].event_id, event(3));
+
+    let batch = |leases: Vec<(EventId, EventLeaseToken)>, observed_at: i64| {
+        EventConsumerAcknowledgementBatchV1 {
+            acknowledgement: CoordinateConsumerAcknowledgementBatchV1 {
+                identity: identity.clone(),
+                leases: leases
+                    .into_iter()
+                    .map(|(event_id, token)| ConsumerAcknowledgementLeaseV1 { event_id, token })
+                    .collect(),
+                history_incarnation: 1,
+                observed_at: time(observed_at),
+                prefix_after: ConsumerCheckpointV1::BeforeFirst,
+                selected_prefix: prefix.clone(),
+            },
+            admission: None,
+        }
+    };
+    // At 5 the first two leases have expired (expiry is inclusive).
+    let answers = ports
+        .coordinate_event_consumer_acknowledgement_batch(batch(
+            vec![
+                (event(1), token(1)),
+                (event(3), token(3)),
+                (event(4), token(4)),
+            ],
+            5,
+        ))
+        .expect("one batched acknowledgement");
+    assert_eq!(
+        answers,
+        vec![
+            EventConsumerTransitionResultV1::LeaseExpired,
+            EventConsumerTransitionResultV1::Applied,
+            EventConsumerTransitionResultV1::StaleLease,
+        ]
+    );
+    drop(ports);
+
+    // Only the live lease applied, durably: event 3 is a sparse resolution
+    // and the checkpoint holds before the expired event 1.
+    let mut ports = database.open();
+    let snapshot = ports
+        .inspect_event_consumer(identity.identity_hash())
+        .expect("inspect")
+        .expect("consumer exists");
+    assert_eq!(
+        snapshot.consumer().checkpoint(),
+        ConsumerCheckpointV1::BeforeFirst
+    );
+    let resolved = snapshot
+        .consumer()
+        .sparse_resolutions()
+        .iter()
+        .map(|resolution| resolution.event_id())
+        .collect::<Vec<_>>();
+    assert_eq!(resolved, vec![event(3)]);
+    let leased = snapshot
+        .deliveries()
+        .iter()
+        .filter(|delivery| matches!(delivery.state(), ConsumerDeliveryStateV1::Leased { .. }))
+        .map(|delivery| delivery.event_id())
+        .collect::<Vec<_>>();
+    assert_eq!(leased, vec![event(1), event(2)]);
+    // A retry answers the applied lease as already resolved and the expired
+    // one as expired, changing nothing.
+    let answers = ports
+        .coordinate_event_consumer_acknowledgement_batch(batch(
+            vec![(event(2), token(2)), (event(3), token(3))],
+            6,
+        ))
+        .expect("retried batch");
+    assert_eq!(
+        answers,
+        vec![
+            EventConsumerTransitionResultV1::LeaseExpired,
+            EventConsumerTransitionResultV1::AlreadyResolved,
+        ]
+    );
 }
 
 #[test]
