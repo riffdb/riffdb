@@ -107,12 +107,9 @@ def check_dirty_restart(lifecycle: dict[str, Any], label: str) -> None:
         refuse(f"{label} omitted a startup stage")
     for index, value in enumerate(stages):
         integer(value, f"{label} startup stage {STARTUP_STAGES[index]}")
-    # The pinned zero population-walk count: the bounded dirty path rebuilds
-    # no transient population index and walks no population table.
-    if integer(
-        startup.get("transient_index_rebuilds"), f"{label} transient index rebuilds"
-    ) != 0:
-        refuse(f"{label} dirty restart rebuilt a population index before readiness")
+    # The pinned zero population-walk count: the bounded dirty path walks no
+    # population table. ADR-0420 removed the transient locator index, so the
+    # census no longer carries a rebuild count to pin.
     if startup.get("population_table_walk") != "none":
         refuse(f"{label} dirty restart enumerated a population table")
     # PERF-014: the genuine writer kill is evidenced by the atomic outcome and

@@ -143,8 +143,6 @@ def report_lifecycle(path: Path, checkpoint: str) -> tuple[dict[str, Any], int]:
         integer(value, f"startup stage {STARTUP_STAGES[index]}")
     if startup.get("population_table_walk") != "none":
         refuse(f"{path.name} observed a restart population walk")
-    if startup.get("transient_index_rebuilds") != 0:
-        refuse(f"{path.name} rebuilt a transient population index")
     integer(startup.get("columnar_cold_sources"), "clean startup columnar cold sources")
     if integer(startup.get("columnar_activations"), "clean startup columnar activations") != 0:
         refuse(f"{path.name} activated a columnar source without demand")
@@ -207,7 +205,6 @@ def _synthetic_report(checkpoint: str, envelope_bytes: int) -> dict[str, Any]:
                 "stage_names": list(STARTUP_STAGES),
                 "stages_us": [100] * len(STARTUP_STAGES),
                 "population_table_walk": "none",
-                "transient_index_rebuilds": 0,
                 "columnar_cold_sources": 2,
                 "columnar_activations": 0,
                 "columnar_population_passes": 0,
