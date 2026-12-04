@@ -44967,6 +44967,15 @@ work_packages:
   - docs/configuration.md
   - docs/compatibility.md
   - docs/performance/alpha-endurance.md
+  - scripts/check-dirty-recovery-evidence
+  - scripts/wp705-lifecycle-referee
+  - crates/riffdb-service/src/initial_native_dependency.rs
+  - crates/riffdb-service/src/service.rs
+  - crates/riffdb-service/src/lib.rs
+  - tests/service/pending_initial_dependency.rs
+  - tests/service/support/pending_initial_dependency.rs
+  - tests/service/support/mod.rs
+  - tests/service/service_audit_orchestration.rs
   deliverables:
   - "Decisions 1 and 2: COMMAND_LOCATORS with the 15-byte versioned value, written in every transaction that writes a COMMITS row or stub (Standard checkpoint, Hardened and direct-lane commit, follower materialization, restore)."
   - "Decision 3: overlay locator puts from the staged manifest under the existing overlay ceilings; frames carry no locator put."
