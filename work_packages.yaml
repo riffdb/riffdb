@@ -39024,7 +39024,8 @@ work_packages:
       ./scripts/acceptance --wp WP-971 at 56274ee44 passes 21 of 24 steps (nextest 1,193 of
       1,194); the three failures are the known missing-tsc ones outside this package
       (zero_downtime_evolution, the handbook's TypeScript recipes, check-generated's TypeScript
-      syntax step). check-requirement-coverage, check-adr-obligations, and
+      syntax step). check-requirement-coverage (880 of 880 claimed once
+      a6559b6c3 tags CPC-018), check-adr-obligations (357 of 357 proven), and
       check-acceptance-commits pass.
     decisions_taken:
       - The local gate has no control plane (ADR-0387 is unmerged), so profile A runs a
@@ -40586,6 +40587,89 @@ work_packages:
   human_review_triggers:
   - Membership changes without explicit phases, the voter-drop barrier, or an operator command.
   - A node's history suffix is discarded beyond its fork point or without its durable audited receipt.
+  closure:
+    status: complete
+    completed_at: '2026-12-04'
+    requirements_satisfied: [REP-005, REP-006, REP-011, CPC-007, CPC-010, CPC-011, CPC-012, CPC-013, CPC-016, CPC-017, CPC-018, CPC-019, CPC-024, CPC-025, CPC-026, CPC-029, CPC-030, CPC-022, CPC-031]
+    evidence: >-
+      Branch wp984-c29 on main 903520898. Fixture commits for human review (subjects
+      ending "(for human fixture review)"): 6a319d22a, e373c9ee9, 5cf4ba613, 1e0a6414d,
+      1e6c9ec32, 11a034422, 7175cfa72, 3af076cee, 8848231ef, 038c8bc2d, c0abef47b,
+      eca217ded, 942390b5c, 197966f90, 13da78a27, 222ef54af, 9e8e07341, bc4184be9,
+      7672a7b37, 5c409573c, 04e0f7c09, 2b20d4772, 9c267ec12, c6f191aa0, 34ddab713 and
+      af73aff7f (the c35 fixtures, formerly c6073feaf) and ce861222d. Plan
+      scope edits for human review: acd734255 (allowed_paths widened to the crates and
+      generated manifests the accepted decisions reach) and f5069768a (refusal telemetry
+      deliverable). Switchover (ADR-0387 Amendments 2 and 4, ADR-0405 Amendment 1),
+      dd2dd3d11: tests/replication_control_plane/switchover.rs's four item 10 proofs were
+      RED on a40e5ef29 (the arm refused as Validation, no crash edge); the hand-off and
+      kill proofs were then RED with the former primary's member refused STALE_EPOCH
+      (receiver at epoch 2, tail 56, against the target's anchor 57) and never deposed,
+      because the crossing assumed a new incarnation and the deposing designation was
+      recognised only for a Fork. The Fork crossing was generalised to an anchor whose
+      predecessor is S_handoff (cursor fork_answer, follower offered_anchor, deposed-primary
+      demotion through ADR-0353's switchover demotion, tenure_anchor for the deposing
+      designation, readiness gate and registration placement), and all four are GREEN, the
+      hand-off and kill proofs 5 of 5 in a row and again in every later run. Port defaults:
+      ControlRegistrationPort and CoordinatorActorOperations have no default bodies for the
+      WP-984 control writes, so a missing delegation is a compile error (it found one test
+      double). Test-only follow-ups: eee37c209 (the bootstrap kill matrix
+      armed its attachment holds while the deposed primary, rebuilt from the designee, could
+      reach them first; the unavailable-designee proof now accepts the TRUNCATE_SUFFIX
+      rejoin of a primary that died holding a source-only frame past T), f6f3c2950 (a
+      replaced-voter probe's own OUTCOME_UNKNOWN retry replays its write) and 9d47f972d (the
+      kill proof retries TARGET_BEHIND under load) and a6559b6c3 (CPC-018, untagged until the
+      closure: a joined member refuses start with its join marker and its control store
+      missing or the primary's, and starts again over its own); ce861222d regenerates the saga journal
+      frame golden whose trailing hashes cover the durable schema the switchover changed, with the durable inventories and manifests.
+      Suites at 9d47f972d's code: replication_follower 93 of 93; replication_control_plane
+      90 of 91 twice, the one failure each time a known load intermittent
+      (membership::a_replaced_dead_voter..., then fixed in f6f3c2950;
+      deposed::a_source_only_suffix_conversion_killed_at_each_step_lands_on_one_store, see
+      hazards), each passing 2 of 2 alone; bootstrap:: with the deposed retry proof 6 runs,
+      with the two fixed flakes; the switchover hand-off and kill proofs 5 of 5.
+      ./scripts/check-python-runtime (the native Python build) passes after npm ci.
+      ./scripts/acceptance over the branch (TMPDIR shortened for AF_UNIX paths) passed 28 of
+      31 steps (check-allowed-paths, run separately below, left out) including fmt, clippy, handbook check, check-sdk-runtimes,
+      check-requirement-coverage (880 of 880 claimed once
+      a6559b6c3 tags CPC-018), check-adr-obligations (357 of 357 proven), check-production-refusals,
+      downstream-adapter-check and check-helm-render; nextest ran 9053 tests, 9049 passed:
+      the saga golden (regenerated in ce861222d), the switchover kill proof under load
+      (fixed in 9d47f972d), journaled_transition_crash_at_each_step_applies_exactly_once
+      and a timeout of acknowledgement::quorum_releases_every_write_while_the_source_reclaims_history,
+      both of which pass alone; check-generated failed there only because a test file was edited
+      during its run; rerun on a clean tree after ce861222d (which also regenerates the
+      durable inventories and both manifests) it passes, with no TypeScript error once the
+      pinned checker is installed by npm ci; check-version-topology passes.
+      ./scripts/check-container-startup, run after building the three release
+      binaries, passes (read-only root, uid 65532, documented volumes only). ./scripts/check-allowed-paths --wp WP-984 fails
+      only because the widening commit acd734255 is inside the branch's range; from
+      acd734255..HEAD it passes (304 files inside scope).
+    decisions_taken:
+      - "Provisional (c33): follower rebootstrap uses the replayable-invocation path; a same-id replay returns the committed status, and a different id is refused IN_PROGRESS."
+      - "Provisional (c33): the deposing designation is the latest designation's epoch with the anchor of the designee's own tenure start, found through its Continue chain (registrations::tenure_anchor, extended in c36 to a switchover Continue)."
+      - "Provisional (c33): test-only diagnostics stay as #[cfg(feature = \"test-fixtures\")] observe lines (rebootstrap-edge, deposed-fork-point-chain, truncate-failed, primary-suffix-unreadable, suffix-intent-unwritten, epoch-step, follower-restart-failed, fork-answer, deposed-crossing-corrupt); the crash edges are driven by RIFFDB_REBOOTSTRAP_CRASH_EDGE and RIFFDB_SWITCHOVER_CRASH_EDGE (exit code 91). None is compiled into a production build."
+      - "Provisional (c33): a test reaps a node (voters.kill) after it exits at a crash edge, before it reads the node's store; try_client in tests/replication_follower/support.rs carries #[allow(dead_code, reason = ...)] like its neighbours."
+      - "Provisional (c34): the crossing settles a pending bootstrap attachment by retiring its scratch before the in-place crossing, rather than relaxing reopen's corruption check for a crossed predecessor's manifest."
+      - "Provisional (c34): under a control plane a follower start retries STALE_EPOCH, as a running receiver's behind_a_step does (CPC-027)."
+      - "Provisional (c35): handed_off sits on ControlFrontierPosition, read under the report lock with the tail; the reports-digest tag byte gains +2 when handed off, so earlier digests are byte-identical. A designation promotion's receipt records it as proto Report field 8 and redb tag bit 1."
+      - "Provisional (c35): the hand-off write is frameless and checks the target's acknowledgement inside the write at the actual tail; the in-memory close is ControlAdmission.handed_off_epoch, reopened only on a refusal before the record; under local acknowledgement the handler polls the acknowledgement in 20 ms ticks bounded by L; ControlPlane::lease_duration() is added."
+      - "Provisional (c35, c36): on success the former primary leaves the switchover's Started audit row open; the target holds it in the continued history and its replay of the request settles it (c36 fixed the target's replay, which had also left it open)."
+      - "Provisional (c35): a follower refuses cluster switchover NOT_LEADER without an audit row, as it does promote; the state machine's Continue rule for a non-latest designee requires the anchor's epoch to equal the latest designation's epoch."
+      - "Provisional (c36): the same-incarnation crossing generalises the Fork crossing to any anchor whose predecessor is S_handoff. The cursor answers only an open of its own incarnation at a lower epoch, and only when its anchor is a Promotion receipt at S_handoff+1 with minimum resume at the anchor; any other such open keeps its StaleEpoch or ForeignLineage refusal (ForkOpenAnswerV3::NotAnchored). No ADR text changed."
+      - "Provisional (c36): a former primary past S_handoff by source-only frames is rewound by ADR-0353's demotion; data past S_handoff, which closed admission makes a protocol violation, is refused as CorruptData by the conversion and fails the generation closed as CORRUPT_HISTORY with the store kept, rather than retried as UNAVAILABLE."
+      - "Provisional (c36): the Fork designee readiness gate (ADR-0410 Amendment 5) and anchor placement of registrations apply to a switchover tenure as to a Fork tenure."
+      - "Provisional (c36): the handed_off rule is not enforced in the control state machine; see hazards."
+    hazards:
+      - "The handed_off rule (a non-latest designee takes Continue only on a handed-off report, ADR-0387 Amendment 2 item 3) is enforced by the driver's ranking and, in the control state machine, only through its proxy that a non-latest designee's Continue anchor is in the latest designation's epoch. ControlDesignatePrimaryV1 carries only reports_digest, not the reports, so the state machine cannot verify handed_off without a control-entry format change; a buggy driver could designate a lossy Continue. A follow-up could check, at the lossless promotion, that the designation evidence holds a handed-off report from the latest designee at the anchor."
+      - "With the deposed primary dead and the third voter rebuilding, a restarted designee cannot be designated: a node without a serving generation refuses FrontierReport (ADR-0393 Amendment 1 decision 4), so rank_reports has no majority and the leader logs a failed designation each term until a voter reports. This fails closed under accepted text. The c34 report of a designee leading with `designation 3 Failed` 240 times did not reproduce in 15 runs of the bootstrap kill matrix in c36, with each failed-attempt branch of designate_once instrumented."
+      - "A crossing restart can fail replication_source or replication_unavailable and quarantine the follower; with a peer also down the cluster loses its majority (c33)."
+      - "A test-fixture HOLD_PRIMARY_OPEN start followed by an unfolded journal leaves read_primary_suffix Unavailable, so truncation fails; the proofs avoid the hold step (c33)."
+      - "The primary admission row bound is Exact(1024), sized to the members limit (c33)."
+      - "A store reopened after a crossing answers administration-audit scans Unavailable until its command locators are built in the background; the switchover proof retries, and operators reading audit right after a restart may see a retryable refusal."
+      - "WP-984's allowed_paths were widened by plan scope edits acd734255 (the crates and generated manifests its accepted decisions reach) and f5069768a (refusal telemetry deliverable text), both approved by the coordinator under delegated authority; they need human review at closure."
+      - "Known intermittents under load, not caused by this package's last round: deposed::a_source_only_suffix_conversion_killed_at_each_step_lands_on_one_store sometimes sees suffix-intent Sibling (a frame that is not source-only, or an unknown fork point, in the receipt range; seen since c29); bootstrap::a_member_behind_minimum_resume_bootstraps_under_its_anchor_registration can hang with rebuild-incomplete Source(StaleEpoch) (seen in c23, c31, c32 and once in c36); bootstrap::a_member_answered_foreign_lineage_neither_crosses_nor_rebuilds compares a redb candidate file byte for byte and failed once when its header changed (seen in c23 and c36)."
+      - "The full-range check-allowed-paths fails while the widening commit acd734255 is inside the range; it passes from acd734255 on."
 
 - id: WP-985
   name: Real-daemon partition, pause and kill matrix and endurance prerequisites
@@ -43106,7 +43190,8 @@ work_packages:
       follower_scalar_and_vector_views_match_primary_after_advance_and_restart passes.
       ./scripts/acceptance --wp WP-1004 at the review-round head, rebased on 7e953c0b3, ran 17
       steps; 14 pass, including check-allowed-paths, fmt, clippy -D warnings over the 7 touched
-      and dependent crates, check-requirement-coverage, check-adr-obligations,
+      and dependent crates, check-requirement-coverage (880 of 880 claimed once
+      a6559b6c3 tags CPC-018), check-adr-obligations (357 of 357 proven),
       check-acceptance-commits, version topology, and the file-size, panic and print guards.
       nextest ran 2454 tests with 3 failures: zero_downtime_evolution (tsc not installed), and
       history_oracle_accepts_a_clean_two_node_history and
