@@ -3,6 +3,8 @@
 // req: REP-003, REC-001, STO-012, PERF-007
 #[path = "v3_archive_sink_crash.rs"]
 mod archive_sink_crash;
+#[path = "derived_row_paths.rs"]
+mod derived_row_paths;
 #[path = "v3_prefix_predecessors.rs"]
 mod prefix_predecessors;
 #[path = "v3_private_archive_prefix.rs"]
