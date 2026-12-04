@@ -15,8 +15,8 @@ packages: [WP-980, WP-981, WP-982, WP-983, WP-984, WP-985, WP-987]
 # pending requirement CPC-001..CPC-020 owned by one package, worded in
 # docs/architecture/CONTROL-PLANE-CONSENSUS-PENDING-REQUIREMENTS.md and added
 # to SPEC.md, this record and the packages by the acceptance commit.
-# Amendment 1's, 2's, 5's and 6's proofs, listed in their items 9, 10, 7 and
-# 6, are declared below.
+# Amendment 1's, 2's, 5's, 6's and 7's proofs, listed in their items 9, 10,
+# 7, 6 and 6, are declared below.
 obligations:
   - id: closed-admission-refuses-audited-requests
     package: WP-984
@@ -59,6 +59,10 @@ obligations:
     package: WP-984
     proof: a_reused_rebootstrap_request_id_for_another_member_is_refused
     says: Amendment 6. A follower rebootstrap request_id reused for another member is refused IDEMPOTENCY_KEY_REUSE and grants nothing.
+  - id: handed-off-row-keeps-permissions
+    package: WP-984
+    proof: a_permission_survives_its_primary_designated_again_after_its_own_hand_off
+    says: Amendment 7. The handed_off row records the accepted-loss entries of the Active row it replaced, and a Continue of the same primary after its own hand-off carries them, so a new rebootstrap request is refused IN_PROGRESS and the original replays.
 review_triggers:
   - An OpenRaft type, error or feature flag is named outside the private modules of riffdb-replication, or the pin, feature set or leader-id mode changes beyond a 0.10.x patch.
   - An application command, outcome, event, changelog frame, registration or hold is written to the Raft log, or a Raft write joins the commit hot path.
