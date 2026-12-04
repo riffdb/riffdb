@@ -456,7 +456,7 @@ record with no front matter.
 | [0421](0421-event-consumers-acknowledge-a-batch-in-one-frame.md) | Event Consumers Acknowledge A Batch In One Frame | Accepted | guarantee |
 | [0422](0422-followers-acknowledge-a-frame-once-it-is-durable-in-their-own-journal.md) | Followers Acknowledge A Frame Once It Is Durable In Their Own Journal | Accepted | guarantee |
 | [0423](0423-deterministic-simulation-of-the-control-plane-and-data-plane-seam.md) | Deterministic Simulation Of The Control Plane And Data Plane Seam | Proposed | guarantee |
-| [0424](0424-a-command-releases-no-row-its-binding-policy-hides.md) | A Command Releases No Row Its Binding Policy Hides | Proposed | guarantee |
+| [0424](0424-a-command-releases-no-row-its-binding-policy-hides.md) | A Command Releases No Row Its Binding Policy Hides | Accepted | guarantee |
 <!-- adr-index:end -->
 
 The human architecture review on 2026-07-12 approved the direction represented

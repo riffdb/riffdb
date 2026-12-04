@@ -1,11 +1,11 @@
 ---
 adr: "0424"
 title: A Command Releases No Row Its Binding Policy Hides
-status: proposed
+status: accepted
 tier: guarantee
 date: 2026-12-04
-accepted: null
-acceptance: null
+accepted: "2026-12-04"
+acceptance: 'maintainer, in session, 2026-12-04: exact text accepted as it stands at ae6bb8f48, with occupancy accepted as the bounded inference for commands (decision 7)'
 requires: [ADR-0111, ADR-0153, ADR-0003, ADR-0005, ADR-0026, ADR-0059]
 amends:
   - ADR-0111 "Writes prove current-row and successor-row authority", by making the transaction-current verifier also prove the authority under which each present protected row was observed, and by answering a row that authority hides with its binding's declared absence outcome (decisions 1 to 4).
@@ -29,6 +29,8 @@ review_triggers:
   - The read-only lane releases an outcome without the same-view capability match and decision 1 evaluation.
   - A replay, outcome lookup or provenance read can return a stored outcome, or name a hidden row, to a principal other than the command's owner.
   - Any request field, CLI flag, MCP argument, SDK option or contract construct can skip, narrow, defer or choose the answer of observation authority.
+struck_obligations:
+  359d7bce346cb4b67e89834d35c7634dcb89111279226010fb07b386af6ea7e6: "Applied to SPEC RAP-007 and RAP-011 in the acceptance commit, so no package work remains."
 ---
 # ADR-0424: A Command Releases No Row Its Binding Policy Hides
 

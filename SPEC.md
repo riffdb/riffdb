@@ -11044,7 +11044,13 @@ behavior:
 - `RAP-007`: Unauthorized rows MUST have indistinguishable absence and MUST NOT
   affect released count, rank, page identity, cursor, aggregate, output,
   diagnostic, or observable work class beyond an explicitly accepted bounded-
-  filtering inference contract.
+  filtering inference contract. A command binding whose operation policy hides
+  the row it names MUST take the binding's declared absence outcome exactly as
+  for a missing row; a binding with no absence outcome MUST refuse the command
+  with nothing persisted. Occupancy disclosed by create, initialize, unique,
+  delete-restrict, and cascade checks is the accepted bounded inference for
+  commands, and no command discloses a hidden row's field values, version, or
+  count (ADR-0424).
 - `RAP-008`: Protected output MUST revalidate current policy/capability revision
   before release. Revocation/narrowing MUST remove no-longer-visible live values
   and close or reset streams before further delivery.
@@ -11057,7 +11063,11 @@ behavior:
   current and successor authority.
 - `RAP-011`: Bulk, workflow, scheduler, import, MCP, and agent commands MUST use
   the same policy proof and transaction-current verifier and expose no skip,
-  administrator-mode, caller mask, or partial-policy option.
+  administrator-mode, caller mask, or partial-policy option. Every present
+  protected row a command observes, on success, rejection, execution-failure,
+  and read-only paths alike, MUST be authorized by its binding's operation
+  policy before evaluation and re-proven by the transaction-current verifier
+  before an outcome is persisted or released (ADR-0424).
 - `RAP-012`: Role compilation MUST derive exact policy plans, principal-fact
   schema, visible fields, indexes/relationships, and maximum work. Generated
   application calls carry ordinary typed values only, never policy bytecode.
