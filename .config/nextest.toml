@@ -174,6 +174,14 @@ filter = 'binary_id(=riffdb-server::in_place_checkpoint_crash)'
 slow-timeout = { period = "30s", terminate-after = 20, grace-period = "10s" }
 
 [[profile.ci.overrides]]
+# ADR-0420's OBL-0420-1 proof. A real daemon takes 20,000 commands from 32
+# clients past the former locator ceiling, then retries every one and traces
+# every provenance, 450 to 500 s in a debug build. Keep every write, retry,
+# trace and the census assertion within 900 s (30 periods of 30 s).
+filter = 'binary_id(=riffdb-server::command_locator_ceiling)'
+slow-timeout = { period = "30s", terminate-after = 30, grace-period = "10s" }
+
+[[profile.ci.overrides]]
 # ADR-0418's real-daemon cases. The sustained case loads 32 clients for 60 s
 # beside the outbox and a consumer, then drains and verifies the archive; the
 # crash case kills seven transition kinds at six steps each, every kill
