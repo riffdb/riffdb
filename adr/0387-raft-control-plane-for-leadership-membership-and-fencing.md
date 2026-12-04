@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-11-21
 accepted: 2026-11-22
-acceptance: 'maintainer, in session, 2026-11-22: exact text accepted as it stands at fdc486840; the Consequences bullet on unaudited control RPCs accepted in session, 2026-12-02, exact text as it stands at 3be8176f8; Amendment 1 accepted in session, 2026-12-02, exact text as it stands at 5db490ea4; Amendment 2 accepted in session, 2026-12-03, exact text as it stands at 1cdcbaadd on the WP-984 branch; Amendment 3 accepted in session, 2026-12-03, exact text as it stands at 0ef3e4a16; Amendment 4 accepted in session, 2026-12-03, exact text as it stands at 722d792c3; Amendments 5 and 6 accepted in session, 2026-12-04, exact text as it stands at 15321ed63 and 77585f6ef'
+acceptance: 'maintainer, in session, 2026-11-22: exact text accepted as it stands at fdc486840; the Consequences bullet on unaudited control RPCs accepted in session, 2026-12-02, exact text as it stands at 3be8176f8; Amendment 1 accepted in session, 2026-12-02, exact text as it stands at 5db490ea4; Amendment 2 accepted in session, 2026-12-03, exact text as it stands at 1cdcbaadd on the WP-984 branch; Amendment 3 accepted in session, 2026-12-03, exact text as it stands at 0ef3e4a16; Amendment 4 accepted in session, 2026-12-03, exact text as it stands at 722d792c3; Amendments 5 and 6 accepted in session, 2026-12-04, exact text as it stands at 15321ed63 and 77585f6ef; Amendment 7 accepted in session, 2026-12-04, exact text as it stands at 683d69dd0 on the WP-984 branch'
 requires: [ADR-0072, ADR-0093, ADR-0178, ADR-0337, ADR-0353, ADR-0358, ADR-0366, ADR-0374, ADR-0375, ADR-0376, ADR-0384]
 amends: [ADR-0093, ADR-0178, ADR-0337, ADR-0353, ADR-0374, ADR-0375, ADR-0376]
 supersedes: [ADR-0358, ADR-0366]
@@ -680,6 +680,45 @@ idempotent surface refuses a reused key with another payload as
    first, tagged `CPC-013`:
    `a_reused_switchover_request_id_with_another_target_is_refused` and
    `a_reused_rebootstrap_request_id_for_another_member_is_refused`.
+
+### Amendment 7: a hand-off keeps the accepted-loss entries it closed (accepted 2026-12-04)
+
+WP-984's final review found on 2026-12-04 that Amendment 4 item 1's
+`handed_off` state holds no accepted-loss entries. If P hands off, X never
+campaigns, and a later leader designates P again by a `Continue`, ADR-0410
+Amendment 12 item 1 carries "every outstanding entry" from P's row, which now
+holds none. P's permissions are lost although no other node was designated,
+contrary to ADR-0410 Amendment 13 item 1 and the handbook. Amendment 5 item
+1's revert re-derives the entries "from the permission and receipt records at
+that epoch", but a `Continue` carries entries forward from earlier epochs,
+whose permission records are not at that epoch; the implementation kept them
+in the writer's memory instead, which a restart loses.
+
+1. **The row.** `ControlHandoffV1` gains `repeated
+   StoredReplicationAdministrationV1.AcceptedLossPermission
+   accepted_loss_permissions = 6`, under Amendment 4 item 2's rules: unique
+   and ascending by node id, at most `MAX_CLUSTER_MEMBERS`, each at the
+   row's epoch. The hand-off transaction writes `handed_off` with exactly
+   the entries of the `Active` row it replaces. No entry is added or removed
+   while the row is `handed_off`: every permission and receipt is refused on
+   it (Amendment 2 item 1).
+2. **Continue.** A `Continue` of the same primary carries the outstanding
+   entries of its row, `Active` or `handed_off`, as ADR-0410 Amendment 12
+   item 1 states. Amendment 13 item 1's lapse at a `Continue` of another
+   node and at a `Fork` is unchanged.
+3. **Revert.** Amendment 5 item 1's "re-derived from the permission and
+   receipt records at that epoch" reads: taken from the `handed_off` row,
+   which is the permission record at that epoch. Nothing is kept in memory.
+4. **Encoding.** An empty repeated field encodes no bytes, so the existing
+   `handed_off` vector is unchanged; a vector with one entry is added. No
+   catalog, namespace, table or key changes.
+5. **Design tests.** Interface safety: no surface changes; an operator's
+   committed permission no longer disappears silently when its primary is
+   designated again after a hand-off. Scale: one row of at most
+   `MAX_CLUSTER_MEMBERS` entries, already bounded.
+6. **Proof**, a real-daemon test in `tests/replication_control_plane/`, RED
+   first, tagged `CPC-029`:
+   `a_permission_survives_its_primary_designated_again_after_its_own_hand_off`.
 
 ## Options considered
 
