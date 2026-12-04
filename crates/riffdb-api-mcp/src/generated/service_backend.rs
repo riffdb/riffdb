@@ -1042,9 +1042,9 @@ impl HostedServiceMcpBackend {
         match request {
             McpFixedToolRequest::ValidateContract { source } => {
                 let request = ValidateContractRequest::new(
-                    ContractSource::new(source).map_err(invalid_response)?,
+                    ContractSource::new(source).map_err(invalid_input)?,
                 )
-                .map_err(invalid_response)?;
+                .map_err(invalid_input)?;
                 let mut call = self.prepare_call(
                     invocation,
                     McpRateTarget::Service(ServiceOperationV1::ValidateContract),
@@ -1076,7 +1076,7 @@ impl HostedServiceMcpBackend {
             } => {
                 let request = ExplainCommandRequest::new(
                     service_contract_selection(contract)?,
-                    SourceName::new(command_name).map_err(invalid_response)?,
+                    SourceName::new(command_name).map_err(invalid_input)?,
                 );
                 let mut call = self.prepare_call(
                     invocation,
@@ -1095,10 +1095,10 @@ impl HostedServiceMcpBackend {
                 expected_active_version,
             } => {
                 let request = DeployContractRequest::new(
-                    ContractSource::new(source).map_err(invalid_response)?,
+                    ContractSource::new(source).map_err(invalid_input)?,
                     optional_contract_version(expected_active_version)?,
                 )
-                .map_err(invalid_response)?;
+                .map_err(invalid_input)?;
                 let mut call = self.prepare_call(
                     invocation,
                     McpRateTarget::Service(ServiceOperationV1::DeployContract),
@@ -1133,9 +1133,9 @@ impl HostedServiceMcpBackend {
                 idempotency_key,
             } => {
                 let request = ResolveCommandOutcomeRequest::new(
-                    ContractLineage::new(contract_lineage).map_err(invalid_response)?,
-                    SourceName::new(command_name).map_err(invalid_response)?,
-                    IdempotencyKey::new(idempotency_key).map_err(invalid_response)?,
+                    ContractLineage::new(contract_lineage).map_err(invalid_input)?,
+                    SourceName::new(command_name).map_err(invalid_input)?,
+                    IdempotencyKey::new(idempotency_key).map_err(invalid_input)?,
                 );
                 let mut call = self.prepare_call(
                     invocation,
@@ -1152,7 +1152,7 @@ impl HostedServiceMcpBackend {
             McpFixedToolRequest::GetOutcomeLocator { outcome_uri } => {
                 let request = ResolveCommandOutcomeRequest::locator(
                     riffdb_service::OutcomeResourceLocator::parse(outcome_uri)
-                        .map_err(invalid_response)?,
+                        .map_err(invalid_input)?,
                 );
                 let mut call = self.prepare_call(
                     invocation,
@@ -1174,11 +1174,11 @@ impl HostedServiceMcpBackend {
             } => {
                 let request = GetEntityRequest::new(
                     service_contract_selection(contract)?,
-                    EntityTypeId::try_from(entity_type_id).map_err(invalid_response)?,
-                    EntityKey::from_bytes(entity_key).map_err(invalid_response)?,
+                    EntityTypeId::try_from(entity_type_id).map_err(invalid_input)?,
+                    EntityKey::from_bytes(entity_key).map_err(invalid_input)?,
                     field_selection(fields)?,
                 )
-                .map_err(invalid_response)?;
+                .map_err(invalid_input)?;
                 let mut call = self.prepare_call(
                     invocation,
                     McpRateTarget::Service(ServiceOperationV1::GetEntity),
@@ -1200,7 +1200,7 @@ impl HostedServiceMcpBackend {
             } => {
                 let request = ScanIndexRequest::new(
                     service_contract_selection(contract)?,
-                    IndexId::try_from(index_id).map_err(invalid_response)?,
+                    IndexId::try_from(index_id).map_err(invalid_input)?,
                     leading_components
                         .into_iter()
                         .map(submitted_value_from_mcp)
@@ -1208,7 +1208,7 @@ impl HostedServiceMcpBackend {
                     field_selection(fields)?,
                     service_page_request(page)?,
                 )
-                .map_err(invalid_response)?;
+                .map_err(invalid_input)?;
                 let mut call = self.prepare_call(
                     invocation,
                     McpRateTarget::Service(ServiceOperationV1::ScanIndex),
@@ -1225,8 +1225,8 @@ impl HostedServiceMcpBackend {
                 commit_sequence,
                 observed_history_incarnation,
             } => {
-                let sequence =
-                    CommitSequence::new(commit_sequence).ok_or(McpBackendError::InvalidResponse)?;
+                let sequence = CommitSequence::new(commit_sequence)
+                    .ok_or_else(McpBackendError::invalid_input)?;
                 let mut call = self.prepare_call(
                     invocation,
                     McpRateTarget::Service(ServiceOperationV1::GetCommit),
@@ -1266,10 +1266,10 @@ impl HostedServiceMcpBackend {
             McpFixedToolRequest::TraceProvenance { selector } => {
                 let selector = match selector {
                     McpProvenanceSelector::CommitSequence(sequence) => ProvenanceSelection::Commit(
-                        CommitSequence::new(sequence).ok_or(McpBackendError::InvalidResponse)?,
+                        CommitSequence::new(sequence).ok_or_else(McpBackendError::invalid_input)?,
                     ),
                     McpProvenanceSelector::ProvenanceId(id) => ProvenanceSelection::Provenance(
-                        ProvenanceId::from_bytes(id).map_err(invalid_response)?,
+                        ProvenanceId::from_bytes(id).map_err(invalid_input)?,
                     ),
                 };
                 let mut call = self.prepare_call(
@@ -1294,20 +1294,20 @@ impl HostedServiceMcpBackend {
             } => {
                 let request = QueryProjectionRequest::new(
                     service_contract_selection(contract)?,
-                    ProjectionId::try_from(projection_id).map_err(invalid_response)?,
+                    ProjectionId::try_from(projection_id).map_err(invalid_input)?,
                     leading_components
                         .into_iter()
                         .map(submitted_value_from_mcp)
                         .collect::<Result<Vec<_>, _>>()?,
                     required_sequence
                         .map(|sequence| {
-                            CommitSequence::new(sequence).ok_or(McpBackendError::InvalidResponse)
+                            CommitSequence::new(sequence).ok_or_else(McpBackendError::invalid_input)
                         })
                         .transpose()?,
                     Duration::from_nanos(wait_nanos),
                     service_page_request(page)?,
                 )
-                .map_err(invalid_response)?;
+                .map_err(invalid_input)?;
                 let mut call = self.prepare_call(
                     invocation,
                     McpRateTarget::Service(ServiceOperationV1::QueryProjection),
@@ -1326,7 +1326,7 @@ impl HostedServiceMcpBackend {
             } => {
                 let request = GetProjectionStatusRequest::new(
                     service_contract_selection(contract)?,
-                    ProjectionId::try_from(projection_id).map_err(invalid_response)?,
+                    ProjectionId::try_from(projection_id).map_err(invalid_input)?,
                 );
                 let mut call = self.prepare_call(
                     invocation,
@@ -1379,10 +1379,10 @@ impl HostedServiceMcpBackend {
             } => {
                 let request = ApplicationCatalogRequest::new(
                     symbolic_contract_selector(contract)?,
-                    NonZeroU16::new(limit).ok_or(McpBackendError::InvalidResponse)?,
+                    NonZeroU16::new(limit).ok_or_else(McpBackendError::invalid_input)?,
                     cursor.map(CursorToken::from_bytes),
                 )
-                .map_err(invalid_response)?;
+                .map_err(invalid_input)?;
                 let mut call = self.prepare_call(
                     invocation,
                     McpRateTarget::Service(ServiceOperationV1::DescribeContract),
@@ -1413,8 +1413,8 @@ impl HostedServiceMcpBackend {
                 };
                 let request = InspectVectorStateRequest::new(
                     selector,
-                    SourceName::new(entity).map_err(invalid_response)?,
-                    SourceName::new(field).map_err(invalid_response)?,
+                    SourceName::new(entity).map_err(invalid_input)?,
+                    SourceName::new(field).map_err(invalid_input)?,
                     submitted_value_from_mcp(partition)?,
                     operation,
                     service_page_request(page)?,
@@ -1436,7 +1436,7 @@ impl HostedServiceMcpBackend {
             McpFixedToolRequest::CheckQuery { contract, source } => {
                 let request = CompileSymbolicQueryRequest::new(
                     symbolic_contract_selector(contract)?,
-                    SymbolicQuerySource::new(source).map_err(invalid_response)?,
+                    SymbolicQuerySource::new(source).map_err(invalid_input)?,
                 );
                 let mut call = self.prepare_call(
                     invocation,
@@ -1454,7 +1454,7 @@ impl HostedServiceMcpBackend {
             McpFixedToolRequest::ExplainQuery { contract, source } => {
                 let request = CompileSymbolicQueryRequest::new(
                     symbolic_contract_selector(contract)?,
-                    SymbolicQuerySource::new(source).map_err(invalid_response)?,
+                    SymbolicQuerySource::new(source).map_err(invalid_input)?,
                 );
                 let mut call = self.prepare_call(
                     invocation,
@@ -1482,12 +1482,12 @@ impl HostedServiceMcpBackend {
                     .collect::<Result<BTreeMap<_, _>, McpBackendError>>()?;
                 let mut request = ExecuteSymbolicQueryRequest::new(
                     symbolic_contract_selector(contract)?,
-                    SymbolicQuerySource::new(source).map_err(invalid_response)?,
-                    SymbolicQueryParameters::new(parameters).map_err(invalid_response)?,
+                    SymbolicQuerySource::new(source).map_err(invalid_input)?,
+                    SymbolicQueryParameters::new(parameters).map_err(invalid_input)?,
                 );
                 if let Some(cursor) = cursor {
                     request = request.with_cursor(CursorToken::from_bytes(
-                        decode_mcp_cursor(&cursor).map_err(invalid_response)?,
+                        decode_mcp_cursor(&cursor).map_err(invalid_input)?,
                     ));
                 }
                 if admission_head {
@@ -1517,20 +1517,20 @@ impl HostedServiceMcpBackend {
                     .map(|(name, value)| {
                         Ok(SubmittedField::new(
                             SubmittedFieldIdentity::Name(
-                                SourceName::new(name).map_err(invalid_response)?,
+                                SourceName::new(name).map_err(invalid_input)?,
                             ),
                             natural_parameter(value)?,
                         ))
                     })
                     .collect::<Result<Vec<_>, McpBackendError>>()?;
                 let request = ExecuteCommandRequest::new(
-                    SourceName::new(command_name).map_err(invalid_response)?,
+                    SourceName::new(command_name).map_err(invalid_input)?,
                     expected_contract_version
                         .map(contract_version_from_u64)
                         .transpose()?,
-                    SubmittedRecord::new_command_input(fields).map_err(invalid_response)?,
+                    SubmittedRecord::new_command_input(fields).map_err(invalid_input)?,
                 )
-                .map_err(invalid_response)?;
+                .map_err(invalid_input)?;
                 let mut call = self.prepare_call(
                     invocation,
                     McpRateTarget::Service(ServiceOperationV1::ExecuteCommand),
@@ -1563,12 +1563,12 @@ impl HostedServiceMcpBackend {
                         parameters,
                         consumer_name,
                     )?,
-                    u8::try_from(batch_limit).map_err(invalid_response)?,
-                    u8::try_from(in_flight_limit).map_err(invalid_response)?,
+                    u8::try_from(batch_limit).map_err(invalid_input)?,
+                    u8::try_from(in_flight_limit).map_err(invalid_input)?,
                     Duration::from_secs(lease_seconds),
                     Duration::from_nanos(maximum_wait_nanos),
                 )
-                .map_err(invalid_response)?;
+                .map_err(invalid_input)?;
                 let mut call = self.prepare_call(
                     invocation,
                     McpRateTarget::Service(ServiceOperationV1::ConsumeEventStream),
@@ -1616,7 +1616,7 @@ impl HostedServiceMcpBackend {
                             lease,
                             Duration::from_nanos(retry_delay_nanos),
                         )
-                        .map_err(invalid_response)?,
+                        .map_err(invalid_input)?,
                     )
                     .await
                     .map_err(map_service_failure)?;
@@ -1690,7 +1690,7 @@ impl HostedServiceMcpBackend {
                             service_event_id(id).map(EventConsumerCheckpoint::After)
                         })?,
                     ),
-                    Some(_) => return Err(invalid_response(())),
+                    Some(_) => return Err(invalid_input(())),
                 };
                 let mut call = self.prepare_call(
                     invocation,
@@ -1744,7 +1744,7 @@ impl HostedServiceMcpBackend {
                     )?,
                     Duration::from_nanos(maximum_wait_nanos),
                 )
-                .map_err(invalid_response)?;
+                .map_err(invalid_input)?;
                 let mut call = self.prepare_call(
                     invocation,
                     McpRateTarget::Service(ServiceOperationV1::ConsumeContextualSubscription),
@@ -1846,27 +1846,27 @@ impl HostedServiceMcpBackend {
                     .map(|(name, value)| {
                         Ok(SubmittedField::new(
                             SubmittedFieldIdentity::Name(
-                                SourceName::new(name).map_err(invalid_response)?,
+                                SourceName::new(name).map_err(invalid_input)?,
                             ),
                             natural_parameter(value)?,
                         ))
                     })
                     .collect::<Result<Vec<_>, McpBackendError>>()?;
                 let command = ExecuteCommandRequest::new(
-                    SourceName::new(command_name).map_err(invalid_response)?,
+                    SourceName::new(command_name).map_err(invalid_input)?,
                     expected_contract_version
                         .map(contract_version_from_u64)
                         .transpose()?,
-                    SubmittedRecord::new_command_input(fields).map_err(invalid_response)?,
+                    SubmittedRecord::new_command_input(fields).map_err(invalid_input)?,
                 )
-                .map_err(invalid_response)?;
+                .map_err(invalid_input)?;
                 let request = ExecuteContextualReactionRequest::new(
                     selection,
-                    ContextualCausationToken::checked(causation_token).map_err(invalid_response)?,
+                    ContextualCausationToken::checked(causation_token).map_err(invalid_input)?,
                     reaction_name,
                     command,
                 )
-                .map_err(invalid_response)?;
+                .map_err(invalid_input)?;
                 let mut call = self.prepare_call(
                     invocation,
                     McpRateTarget::Service(ServiceOperationV1::ExecuteContextualReaction),
@@ -1887,13 +1887,13 @@ impl HostedServiceMcpBackend {
             } => {
                 let selection = LiveNamedQuerySelection::new(
                     ReactiveModuleHash::from_bytes(module_hash),
-                    ReactiveOperationName::new(operation_name).map_err(invalid_response)?,
+                    ReactiveOperationName::new(operation_name).map_err(invalid_input)?,
                     canonical_parameters(parameters)?,
                 );
                 let mut request = WatchLiveNamedQueryRequest::new(selection);
                 if let Some(cursor) = cursor {
-                    request = request
-                        .with_cursor(LiveQueryCursor::new(cursor).map_err(invalid_response)?);
+                    request =
+                        request.with_cursor(LiveQueryCursor::new(cursor).map_err(invalid_input)?);
                 }
                 let mut call = self.prepare_call(
                     invocation,
@@ -1962,14 +1962,14 @@ impl HostedServiceMcpBackend {
         )
         .map_err(invalid_response)?;
         let input = decode_dynamic_command_input(request.arguments(), definition.input_schema())
-            .map_err(invalid_response)?;
+            .map_err(invalid_input)?;
         let input = submitted_record_from_mcp(McpSubmittedValue::Record(input))?;
         let request = ExecuteCommandRequest::new(
             descriptor.source_command().clone(),
             Some(descriptor.version()),
             input,
         )
-        .map_err(invalid_response)?;
+        .map_err(invalid_input)?;
         let target =
             McpRateTarget::command_tool(exact_name.to_owned()).map_err(invalid_response)?;
         let mut call = self.prepare_call(invocation, target)?;
@@ -2005,7 +2005,7 @@ impl HostedServiceMcpBackend {
         let mut arguments = request
             .arguments()
             .deserialize::<BTreeMap<String, serde_json::Value>>()
-            .map_err(invalid_response)?;
+            .map_err(invalid_input)?;
         let cursor = match pagination.as_ref() {
             None => None,
             Some(profile) => match arguments.remove(profile.parameter()) {
@@ -2013,9 +2013,9 @@ impl HostedServiceMcpBackend {
                 Some(serde_json::Value::Null) if profile.accepts_null() => None,
                 Some(serde_json::Value::String(value)) => Some(CursorToken::from_bytes(
                     crate::cursor::decode_application_query_cursor(&value)
-                        .map_err(invalid_response)?,
+                        .map_err(invalid_input)?,
                 )),
-                Some(_) => return Err(McpBackendError::InvalidResponse),
+                Some(_) => return Err(McpBackendError::invalid_input()),
             },
         };
         let properties = input_schema_json
@@ -2035,9 +2035,9 @@ impl HostedServiceMcpBackend {
             }),
             descriptor.source_query().as_str().to_owned(),
             Some(descriptor.module_hash()),
-            SymbolicQueryParameters::new(values).map_err(invalid_response)?,
+            SymbolicQueryParameters::new(values).map_err(invalid_input)?,
         )
-        .map_err(invalid_response)?;
+        .map_err(invalid_input)?;
         if let Some(cursor) = cursor {
             named = named.with_cursor(cursor);
         }
@@ -2452,7 +2452,7 @@ impl McpBackend for HostedServiceMcpBackend {
             match request.target() {
                 McpInvocationTarget::Fixed { tag, .. } => {
                     let decoded = decode_fixed_tool_request(*tag, request.arguments())
-                        .map_err(invalid_response)?;
+                        .map_err(invalid_input)?;
                     self.invoke_fixed(invocation, *tag, decoded).await
                 }
                 McpInvocationTarget::Dynamic(name) => {
@@ -3065,7 +3065,7 @@ fn service_contract_selection(
             contract_lineage,
             contract_version,
         } => Ok(ContractSelection::Exact {
-            lineage: ContractLineage::new(contract_lineage).map_err(invalid_response)?,
+            lineage: ContractLineage::new(contract_lineage).map_err(invalid_input)?,
             version: contract_version_from_u64(contract_version)?,
         }),
     }
@@ -3121,10 +3121,10 @@ fn natural_query_parameter(
                 value
                     .as_i64()
                     .map(SubmittedValue::I64)
-                    .ok_or(McpBackendError::InvalidResponse)
+                    .ok_or_else(McpBackendError::invalid_input)
             }
         }
-        serde_json::Value::String(value) => SubmittedValue::string(value).map_err(invalid_response),
+        serde_json::Value::String(value) => SubmittedValue::string(value).map_err(invalid_input),
         serde_json::Value::Array(values) => {
             let is_vector = schema.is_some_and(json_schema_is_vector)
                 || (!values.is_empty()
@@ -3136,17 +3136,17 @@ fn natural_query_parameter(
                 let components = values
                     .into_iter()
                     .map(|item| {
-                        let raw = item.as_f64().ok_or(McpBackendError::InvalidResponse)?;
+                        let raw = item.as_f64().ok_or_else(McpBackendError::invalid_input)?;
                         let component = raw as f32;
                         component
                             .is_finite()
                             .then_some(component)
-                            .ok_or(McpBackendError::InvalidResponse)
+                            .ok_or_else(McpBackendError::invalid_input)
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 return riffdb_types::CanonicalVector::new(components)
                     .map(SubmittedValue::Vector)
-                    .map_err(invalid_response);
+                    .map_err(invalid_input);
             }
             let item_schema = schema
                 .map(unwrap_optional_json_schema)
@@ -3157,9 +3157,9 @@ fn natural_query_parameter(
                     .map(|item| natural_query_parameter(item, item_schema))
                     .collect::<Result<Vec<_>, _>>()?,
             )
-            .map_err(invalid_response)
+            .map_err(invalid_input)
         }
-        serde_json::Value::Object(_) => Err(McpBackendError::InvalidResponse),
+        serde_json::Value::Object(_) => Err(McpBackendError::invalid_input()),
     }
 }
 
@@ -3169,17 +3169,17 @@ fn canonical_tagged_parameter(
     let kind = value
         .remove("type")
         .and_then(|value| value.as_str().map(str::to_owned))
-        .ok_or(McpBackendError::InvalidResponse)?;
+        .ok_or_else(McpBackendError::invalid_input)?;
     match kind.as_str() {
         "bool" if value.len() == 1 => value
             .remove("value")
             .and_then(|value| value.as_bool())
             .map(CanonicalValue::Bool)
-            .ok_or(McpBackendError::InvalidResponse),
+            .ok_or_else(McpBackendError::invalid_input),
         "i64" if value.len() == 1 => Ok(CanonicalValue::I64(tagged_i64(value.remove("value"))?)),
         "u64" if value.len() == 1 => Ok(CanonicalValue::U64(tagged_u64(value.remove("value"))?)),
         "string" if value.len() == 1 => {
-            CanonicalValue::string(tagged_text(value.remove("value"))?).map_err(invalid_response)
+            CanonicalValue::string(tagged_text(value.remove("value"))?).map_err(invalid_input)
         }
         "uuid" if value.len() == 1 => {
             parse_tagged_uuid(&tagged_text(value.remove("value"))?).map(CanonicalValue::Uuid)
@@ -3187,15 +3187,15 @@ fn canonical_tagged_parameter(
         "bytes" if value.len() == 1 => CanonicalValue::bytes(
             base64::engine::general_purpose::STANDARD
                 .decode(tagged_text(value.remove("value"))?)
-                .map_err(invalid_response)?,
+                .map_err(invalid_input)?,
         )
-        .map_err(invalid_response),
+        .map_err(invalid_input),
         "date" if value.len() == 1 => Ok(CanonicalValue::Date(Date::new(
             value
                 .remove("days_since_unix_epoch")
                 .and_then(|value| value.as_i64())
                 .and_then(|value| i32::try_from(value).ok())
-                .ok_or(McpBackendError::InvalidResponse)?,
+                .ok_or_else(McpBackendError::invalid_input)?,
         ))),
         "timestamp" if value.len() == 2 => Timestamp::new(
             tagged_i64(value.remove("seconds"))?,
@@ -3203,20 +3203,20 @@ fn canonical_tagged_parameter(
                 .remove("nanos")
                 .and_then(|value| value.as_u64())
                 .and_then(|value| u32::try_from(value).ok())
-                .ok_or(McpBackendError::InvalidResponse)?,
+                .ok_or_else(McpBackendError::invalid_input)?,
         )
         .map(CanonicalValue::Timestamp)
-        .map_err(invalid_response),
+        .map_err(invalid_input),
         "decimal" if value.len() == 3 => {
             canonical_tagged_decimal(value).map(CanonicalValue::Decimal)
         }
         "money" if value.len() == 2 => {
             let currency = CurrencyCode::new(tagged_text(value.remove("currency"))?.as_bytes())
-                .map_err(invalid_response)?;
+                .map_err(invalid_input)?;
             let amount = value
                 .remove("amount")
                 .and_then(|value| value.as_object().cloned())
-                .ok_or(McpBackendError::InvalidResponse)?;
+                .ok_or_else(McpBackendError::invalid_input)?;
             Ok(CanonicalValue::Money(Money::new(
                 currency,
                 canonical_tagged_decimal(amount)?,
@@ -3224,11 +3224,11 @@ fn canonical_tagged_parameter(
         }
         "enum" if matches!(value.len(), 2 | 3) => Ok(CanonicalValue::Enum {
             type_id: EnumTypeId::new(tagged_u32(value.remove("type_id"))?)
-                .ok_or(McpBackendError::InvalidResponse)?,
+                .ok_or_else(McpBackendError::invalid_input)?,
             variant_id: EnumVariantId::new(tagged_u32(value.remove("variant_id"))?)
-                .ok_or(McpBackendError::InvalidResponse)?,
+                .ok_or_else(McpBackendError::invalid_input)?,
         }),
-        _ => Err(McpBackendError::InvalidResponse),
+        _ => Err(McpBackendError::invalid_input()),
     }
 }
 
@@ -3236,28 +3236,28 @@ fn canonical_tagged_decimal(
     mut value: serde_json::Map<String, serde_json::Value>,
 ) -> Result<Decimal, McpBackendError> {
     if value.len() != 3 {
-        return Err(McpBackendError::InvalidResponse);
+        return Err(McpBackendError::invalid_input());
     }
     let coefficient = base64::engine::general_purpose::STANDARD
         .decode(tagged_text(value.remove("coefficient_twos_complement"))?)
-        .map_err(invalid_response)?;
+        .map_err(invalid_input)?;
     let coefficient = decode_minimal_i128(&coefficient)?;
     let spec = DecimalSpec::new(
-        u8::try_from(tagged_u32(value.remove("precision"))?).map_err(invalid_response)?,
-        u8::try_from(tagged_u32(value.remove("scale"))?).map_err(invalid_response)?,
+        u8::try_from(tagged_u32(value.remove("precision"))?).map_err(invalid_input)?,
+        u8::try_from(tagged_u32(value.remove("scale"))?).map_err(invalid_input)?,
     )
-    .map_err(invalid_response)?;
-    Decimal::new(spec, coefficient).map_err(invalid_response)
+    .map_err(invalid_input)?;
+    Decimal::new(spec, coefficient).map_err(invalid_input)
 }
 
 fn decode_minimal_i128(value: &[u8]) -> Result<i128, McpBackendError> {
     if value.is_empty() || value.len() > 16 {
-        return Err(McpBackendError::InvalidResponse);
+        return Err(McpBackendError::invalid_input());
     }
     if value.len() > 1
         && ((value[0] == 0 && value[1] & 0x80 == 0) || (value[0] == 0xff && value[1] & 0x80 != 0))
     {
-        return Err(McpBackendError::InvalidResponse);
+        return Err(McpBackendError::invalid_input());
     }
     let fill = if value[0] & 0x80 == 0 { 0 } else { 0xff };
     let mut bytes = [fill; 16];
@@ -3268,23 +3268,23 @@ fn decode_minimal_i128(value: &[u8]) -> Result<i128, McpBackendError> {
 fn tagged_text(value: Option<serde_json::Value>) -> Result<String, McpBackendError> {
     value
         .and_then(|value| value.as_str().map(str::to_owned))
-        .ok_or(McpBackendError::InvalidResponse)
+        .ok_or_else(McpBackendError::invalid_input)
 }
 
 fn tagged_i64(value: Option<serde_json::Value>) -> Result<i64, McpBackendError> {
     let value = tagged_text(value)?;
     if !canonical_signed_text(&value) {
-        return Err(McpBackendError::InvalidResponse);
+        return Err(McpBackendError::invalid_input());
     }
-    value.parse().map_err(|_| McpBackendError::InvalidResponse)
+    value.parse().map_err(invalid_input)
 }
 
 fn tagged_u64(value: Option<serde_json::Value>) -> Result<u64, McpBackendError> {
     let value = tagged_text(value)?;
     if !canonical_unsigned_text(&value) {
-        return Err(McpBackendError::InvalidResponse);
+        return Err(McpBackendError::invalid_input());
     }
-    value.parse().map_err(|_| McpBackendError::InvalidResponse)
+    value.parse().map_err(invalid_input)
 }
 
 fn canonical_signed_text(value: &str) -> bool {
@@ -3311,7 +3311,7 @@ fn tagged_u32(value: Option<serde_json::Value>) -> Result<u32, McpBackendError> 
     value
         .and_then(|value| value.as_u64())
         .and_then(|value| u32::try_from(value).ok())
-        .ok_or(McpBackendError::InvalidResponse)
+        .ok_or_else(McpBackendError::invalid_input)
 }
 
 fn parse_tagged_uuid(value: &str) -> Result<[u8; 16], McpBackendError> {
@@ -3324,20 +3324,19 @@ fn parse_tagged_uuid(value: &str) -> Result<[u8; 16], McpBackendError> {
             }
         })
     {
-        return Err(McpBackendError::InvalidResponse);
+        return Err(McpBackendError::invalid_input());
     }
     let compact = value
         .bytes()
         .filter(|byte| *byte != b'-')
         .collect::<Vec<_>>();
     if compact.len() != 32 {
-        return Err(McpBackendError::InvalidResponse);
+        return Err(McpBackendError::invalid_input());
     }
     let mut output = [0_u8; 16];
     for (index, pair) in compact.chunks_exact(2).enumerate() {
-        output[index] =
-            u8::from_str_radix(std::str::from_utf8(pair).map_err(invalid_response)?, 16)
-                .map_err(invalid_response)?;
+        output[index] = u8::from_str_radix(std::str::from_utf8(pair).map_err(invalid_input)?, 16)
+            .map_err(invalid_input)?;
     }
     Ok(output)
 }
@@ -3349,7 +3348,7 @@ fn canonical_parameters(
         .into_iter()
         .map(|(name, value)| Ok((name, canonical_natural_parameter(value)?)))
         .collect::<Result<BTreeMap<_, _>, McpBackendError>>()?;
-    QueryParameters::checked(values).ok_or(McpBackendError::InvalidResponse)
+    QueryParameters::checked(values).ok_or_else(McpBackendError::invalid_input)
 }
 
 fn canonical_natural_parameter(
@@ -3365,17 +3364,17 @@ fn canonical_natural_parameter(
                 value
                     .as_i64()
                     .map(CanonicalValue::I64)
-                    .ok_or(McpBackendError::InvalidResponse)
+                    .ok_or_else(McpBackendError::invalid_input)
             }
         }
-        serde_json::Value::String(value) => CanonicalValue::string(value).map_err(invalid_response),
+        serde_json::Value::String(value) => CanonicalValue::string(value).map_err(invalid_input),
         serde_json::Value::Array(values) => CanonicalValue::list(
             values
                 .into_iter()
                 .map(canonical_natural_parameter)
                 .collect::<Result<Vec<_>, _>>()?,
         )
-        .map_err(invalid_response),
+        .map_err(invalid_input),
         serde_json::Value::Object(value) => canonical_tagged_parameter(value),
     }
 }
@@ -3388,15 +3387,15 @@ fn service_event_selection(
 ) -> Result<EventConsumerSelection, McpBackendError> {
     Ok(EventConsumerSelection::new(
         ReactiveModuleHash::from_bytes(module_hash),
-        ReactiveOperationName::new(operation_name).map_err(invalid_response)?,
+        ReactiveOperationName::new(operation_name).map_err(invalid_input)?,
         canonical_parameters(parameters)?,
-        EventConsumerName::new(consumer_name).map_err(invalid_response)?,
+        EventConsumerName::new(consumer_name).map_err(invalid_input)?,
     ))
 }
 
 fn service_event_id(value: (u64, u32)) -> Result<EventId, McpBackendError> {
     Ok(EventId::new(
-        CommitSequence::new(value.0).ok_or(McpBackendError::InvalidResponse)?,
+        CommitSequence::new(value.0).ok_or_else(McpBackendError::invalid_input)?,
         value.1,
     ))
 }
@@ -3414,18 +3413,14 @@ fn service_event_lease(
     EventConsumerLeaseSelection::new(
         service_event_selection(module_hash, operation_name, parameters, consumer_name)?,
         service_event_id(event_id)?,
-        EventLeaseToken::from_bytes(
-            lease_token
-                .try_into()
-                .map_err(|_| McpBackendError::InvalidResponse)?,
-        ),
+        EventLeaseToken::from_bytes(lease_token.try_into().map_err(invalid_input)?),
         history_incarnation,
     )
-    .map_err(invalid_response)
+    .map_err(invalid_input)
 }
 
 fn contract_version_from_u64(value: u64) -> Result<ContractVersion, McpBackendError> {
-    ContractVersion::new(value).ok_or(McpBackendError::InvalidResponse)
+    ContractVersion::new(value).ok_or_else(McpBackendError::invalid_input)
 }
 
 fn optional_contract_version(
@@ -3435,32 +3430,32 @@ fn optional_contract_version(
 }
 
 fn service_page_request(page: McpPageRequest) -> Result<PageRequest, McpBackendError> {
-    page_request_parts(page.cursor(), page.limit())
+    page_request_parts(page.cursor(), page.limit()).map_err(invalid_input)
 }
 
 fn field_selection(fields: Vec<u32>) -> Result<FieldSelection, McpBackendError> {
     FieldSelection::new(
         fields
             .into_iter()
-            .map(|field| FieldId::try_from(field).map_err(invalid_response))
+            .map(|field| FieldId::try_from(field).map_err(invalid_input))
             .collect::<Result<Vec<_>, _>>()?,
     )
-    .map_err(invalid_response)
+    .map_err(invalid_input)
 }
 
 fn submitted_record_from_mcp(value: McpSubmittedValue) -> Result<SubmittedRecord, McpBackendError> {
     let McpSubmittedValue::Record(fields) = value else {
-        return Err(McpBackendError::InvalidResponse);
+        return Err(McpBackendError::invalid_input());
     };
     let fields = fields
         .into_iter()
         .map(|field| {
             let identity = match field.identity {
                 McpSubmittedFieldIdentity::Id(id) => {
-                    SubmittedFieldIdentity::Id(FieldId::try_from(id).map_err(invalid_response)?)
+                    SubmittedFieldIdentity::Id(FieldId::try_from(id).map_err(invalid_input)?)
                 }
                 McpSubmittedFieldIdentity::Name(name) => {
-                    SubmittedFieldIdentity::Name(SourceName::new(name).map_err(invalid_response)?)
+                    SubmittedFieldIdentity::Name(SourceName::new(name).map_err(invalid_input)?)
                 }
             };
             Ok(SubmittedField::new(
@@ -3469,7 +3464,7 @@ fn submitted_record_from_mcp(value: McpSubmittedValue) -> Result<SubmittedRecord
             ))
         })
         .collect::<Result<Vec<_>, McpBackendError>>()?;
-    SubmittedRecord::new_command_input(fields).map_err(invalid_response)
+    SubmittedRecord::new_command_input(fields).map_err(invalid_input)
 }
 
 fn submitted_value_from_mcp(value: McpSubmittedValue) -> Result<SubmittedValue, McpBackendError> {
@@ -3484,37 +3479,35 @@ fn submitted_value_from_mcp(value: McpSubmittedValue) -> Result<SubmittedValue, 
             scale,
         } => SubmittedDecimal::with_precision(coefficient, scale, Some(precision))
             .map(SubmittedValue::Decimal)
-            .map_err(invalid_response),
+            .map_err(invalid_input),
         McpSubmittedValue::Money {
             currency,
             coefficient,
             precision,
             scale,
         } => {
-            let currency = CurrencyCode::new(&currency).map_err(invalid_response)?;
+            let currency = CurrencyCode::new(&currency).map_err(invalid_input)?;
             let amount = SubmittedDecimal::with_precision(coefficient, scale, Some(precision))
-                .map_err(invalid_response)?;
+                .map_err(invalid_input)?;
             Ok(SubmittedValue::Money(SubmittedMoney::new(currency, amount)))
         }
-        McpSubmittedValue::String(value) => SubmittedValue::string(value).map_err(invalid_response),
-        McpSubmittedValue::Bytes(value) => SubmittedValue::bytes(value).map_err(invalid_response),
+        McpSubmittedValue::String(value) => SubmittedValue::string(value).map_err(invalid_input),
+        McpSubmittedValue::Bytes(value) => SubmittedValue::bytes(value).map_err(invalid_input),
         McpSubmittedValue::Timestamp { seconds, nanos } => Timestamp::new(seconds, nanos)
             .map(SubmittedValue::Timestamp)
-            .map_err(invalid_response),
+            .map_err(invalid_input),
         McpSubmittedValue::Date(value) => Ok(SubmittedValue::Date(Date::new(value))),
         McpSubmittedValue::Uuid(value) => Ok(SubmittedValue::Uuid(value)),
         McpSubmittedValue::EnumIdentity {
             type_id,
             variant_id,
         } => Ok(SubmittedValue::Enum(riffdb_service::SubmittedEnum::new(
-            EnumTypeId::try_from(type_id).map_err(invalid_response)?,
-            EnumVariantId::try_from(variant_id).map_err(invalid_response)?,
+            EnumTypeId::try_from(type_id).map_err(invalid_input)?,
+            EnumVariantId::try_from(variant_id).map_err(invalid_input)?,
             None,
         ))),
         McpSubmittedValue::EnumName(name) => Ok(SubmittedValue::Enum(
-            riffdb_service::SubmittedEnum::name_only(
-                SourceName::new(name).map_err(invalid_response)?,
-            ),
+            riffdb_service::SubmittedEnum::name_only(SourceName::new(name).map_err(invalid_input)?),
         )),
         McpSubmittedValue::Vector(vector) => Ok(SubmittedValue::Vector(vector)),
         McpSubmittedValue::List(values) => SubmittedList::new(
@@ -3524,17 +3517,17 @@ fn submitted_value_from_mcp(value: McpSubmittedValue) -> Result<SubmittedValue, 
                 .collect::<Result<Vec<_>, _>>()?,
         )
         .map(SubmittedValue::List)
-        .map_err(invalid_response),
+        .map_err(invalid_input),
         McpSubmittedValue::Record(fields) => {
             let fields = fields
                 .into_iter()
                 .map(|field| {
                     let identity = match field.identity {
                         McpSubmittedFieldIdentity::Id(id) => SubmittedFieldIdentity::Id(
-                            FieldId::try_from(id).map_err(invalid_response)?,
+                            FieldId::try_from(id).map_err(invalid_input)?,
                         ),
                         McpSubmittedFieldIdentity::Name(name) => SubmittedFieldIdentity::Name(
-                            SourceName::new(name).map_err(invalid_response)?,
+                            SourceName::new(name).map_err(invalid_input)?,
                         ),
                     };
                     Ok(SubmittedField::new(
@@ -3545,7 +3538,7 @@ fn submitted_value_from_mcp(value: McpSubmittedValue) -> Result<SubmittedValue, 
                 .collect::<Result<Vec<_>, McpBackendError>>()?;
             SubmittedRecord::new(fields)
                 .map(SubmittedValue::Record)
-                .map_err(invalid_response)
+                .map_err(invalid_input)
         }
     }
 }
@@ -6049,15 +6042,11 @@ fn invalid_response<T>(_: T) -> McpBackendError {
     McpBackendError::InvalidResponse
 }
 
-/// A caller's argument the service request refuses: the validation class a
+/// A caller's schema-valid argument that fixed-tool or dynamic-tool decoding,
+/// or the service request built from it, refuses: the validation class a
 /// service-side refusal of the same input carries, never a backend defect.
 fn invalid_input<T>(_: T) -> McpBackendError {
-    McpBackendError::Public(riffdb_errors::PublicError::validation(
-        riffdb_errors::ValidationIssues::one(riffdb_errors::ValidationIssue::new(
-            riffdb_errors::ValidationCode::InvalidValue,
-            riffdb_errors::ValidationPath::root(),
-        )),
-    ))
+    McpBackendError::invalid_input()
 }
 
 fn observer_retry<T>(_: T) -> McpObserverBackendError {
