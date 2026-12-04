@@ -5491,7 +5491,7 @@ mod tests {
                 "ticketdesk",
                 riffdb_query_module::APPLICATION_LOCK_SCHEMA_V6,
                 GENERATED_OPERATIONS_V5,
-                "ef0f07ae6b2022b3a7e25406c1cba4cf3d0ddb5e54ee46b948f7e44ac623e420",
+                "00c88d1edcfff0c8ef7f44e2211015691220767f904fc4eb31f43b27b21de7ce",
             ),
         ] {
             let root = repository.join("examples").join(application);
