@@ -1,0 +1,1054 @@
+#![forbid(unsafe_code)]
+#![cfg(feature = "test-fixtures")]
+// req: RAP-007, RAP-011
+
+//! ADR-0424 decision 4 at the commit crate's public boundary: the
+//! transaction-current verifier re-proves every observation decision a
+//! command took before evaluation. Relationship evidence is outside the read
+//! set, so a grant or revocation staged ahead of the command in the same
+//! writer group leaves its read set valid; only the recheck sees the changed
+//! decision, rolls the candidate back and reevaluates it.
+//!
+//! The production coordinator runs with its evaluation pool under group
+//! durability. A storage pause at the epoch open holds the writer on an
+//! unrelated command while the relationship write and the protected read are
+//! queued, so both are evaluated against the same predecessor state and
+//! applied in FIFO order: the relationship write first.
+
+use std::collections::BTreeMap;
+use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use riffdb_catalog::{
+    ResolvedExecutablePlan, ValidatedContractBundle, resolve_executable_plan,
+    validate_catalog_history,
+};
+use riffdb_commit::{
+    AdministrationAuditInputView, AdministrationClock, AdministrationClockError, AdmissionClock,
+    AdmissionClockError, ApplicationCommitNotificationError, ApplicationCommitNotificationSink,
+    CommandExecutionError, CommandExecutionPreparation, CommandExecutionResult, CommandExecutor,
+    CommandIdempotencyInspectionRequest, CommandIdempotencyInspector, CommandRequestControl,
+    CommittedOutcomeDisposition, CoordinatorWorkloadCapacity, PostEvaluationAuthorizationError,
+    PostEvaluationCommandAuthorizer, ProvenanceIdSource, ProvenanceIdSourceError,
+    RunningCommandCoordinator, ServiceUuidV7Source, ServiceUuidV7SourceError,
+    changed_observation_rechecks_for_test,
+};
+use riffdb_conflict::{ConflictManagerConfig, ShardedConflictManager};
+use riffdb_contract_compiler::compile_contract_source;
+use riffdb_contract_ir::RecordSchema;
+use riffdb_idempotency::{
+    IdempotencyDigestCandidatesV1, IdempotencyDigestError, IdempotencyDigestProvider,
+};
+use riffdb_invariant::derive_input_command_facts;
+use riffdb_policy::{
+    AgentSessionAdmissionPolicy, AuthorizationClock, AuthorizationClockError,
+    AuthorizedCommandExecution, CommandExecutionClass, CurrentAuthorizer, Decision,
+    NoopAuthorizationTelemetry, OperationRequest, UntrustedInvocationClaims,
+};
+use riffdb_storage_api::{
+    ActiveCatalogPointerV1, AuditPrincipalV1, BootstrapDigestCandidatesV1,
+    BootstrapServiceAuditStartV1, CapabilityBootstrapAdministrationRepository,
+    CapabilityBootstrapIntentV1, CapabilityBootstrapResult, CapabilityRequestedRecordV1,
+    CatalogActivationIntentV1, CatalogActivationResult, CatalogAdministrationRepository,
+    EvidencePageLimit, ExecutablePlanRef, IdempotencyKeyDigest, ReadableCapabilityDigestInventory,
+    ReadableDigestKey, ReadableIdempotencyDigestInventory, StartupValidationInputs,
+    StructuralEvidenceCursor, StructuralEvidenceOpen, StructuralEvidencePage,
+    StructuralEvidenceSession,
+};
+use riffdb_storage_redb::{
+    RedbCheckpointTestPoint as Point, RedbDormantPorts, RedbOperationalPorts, RedbStore,
+    RedbTestController,
+};
+use riffdb_testkit::authorization::{
+    AuthorizationFixture, AuthorizationFixtureConfig, AuthorizationFixtureTimes,
+};
+use riffdb_testkit::scratch::ScratchDir;
+use riffdb_types::{
+    ActorId, ActorKind, ApplicationRoleHash, ApprovalId, Audience, CanonicalRecord, CanonicalValue,
+    CapabilityGrantV1, CapabilityId, CapabilityPermissionKindV1, CapabilityPermissionV1,
+    CapabilityPermissionsV1, CapabilityPrincipalFactsV1, CapabilityRowPolicyBindingV1,
+    CapabilityRowPolicyGrantV1, CapabilityRowPolicyOperationV1, CapabilityTokenDigest,
+    CommitSequence, DatabaseId, DigestKeyId, Environment, IdempotencyKey, PartitionScopeV1,
+    ProvenanceId, RequestId, RowPolicyName, ServiceAuditLinkV1, ServiceAuditPhaseV1,
+    ServiceAuditTargetV1, ServiceAuditTargetsV1, ServiceIngressKindV1, ServiceOperationV1,
+    TenantScope, Timestamp,
+};
+
+const ENVIRONMENT: &str = "observation-recheck-test";
+/// The test principal. `principal.id` is a uuid in the row policy.
+const PRINCIPAL: &str = "018f0000-0000-7000-8000-000000000202";
+const PRINCIPAL_UUID: [u8; 16] = [
+    0x01, 0x8f, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0x02, 0x02,
+];
+const AUDIENCE: &str = "riffdb-observation-recheck";
+const ORG: [u8; 16] = [0x41; 16];
+const SECRET: &str = "visible-only-with-a-grant";
+
+/// `Document` rows are unpublished, so the principal reads one only while a
+/// `DocumentGrant` names it. `MarkDocumentSeen` reads the row and returns its
+/// secret; the grant row is evidence of the policy, never part of the read
+/// set.
+const SOURCE: &str = r#"
+contract ObservationRecheck version 1 {
+  entity Document {
+    key (org_id: uuid, doc_id: uuid)
+    field published: bool
+    field secret: string<64>
+  }
+  entity DocumentGrant {
+    key (org_id: uuid, doc_id: uuid, subject_id: uuid)
+    index by_document_subject (org_id, doc_id, subject_id)
+    delete_policy no_inbound
+  }
+  entity Marker {
+    key (org_id: uuid, marker_id: uuid)
+    field seen: bool
+  }
+  aggregate Documents {
+    root Document
+    child DocumentGrant
+    partition_by org_id
+    conflict_key (org_id, doc_id)
+  }
+  aggregate Markers {
+    root Marker
+    partition_by org_id
+    conflict_key (org_id, marker_id)
+  }
+  row policy DocumentAccess on Document {
+    allow read when published == true
+      || exists DocumentGrant.by_document_subject(org_id, doc_id, principal.id)
+    allow create when published == false
+  }
+  command CreateDocument {
+    input request_key: string<128>
+    input org_id: uuid
+    input doc_id: uuid
+    input secret: string<64>
+    idempotency_key request_key
+    create Document(org_id, doc_id) as stored else DocumentExists {}
+    set stored.published = false
+    set stored.secret = secret
+    return Created {}
+  }
+  command GrantDocument {
+    input request_key: string<128>
+    input org_id: uuid
+    input doc_id: uuid
+    input subject_id: uuid
+    idempotency_key request_key
+    create DocumentGrant(org_id, doc_id, subject_id) as grant else GrantExists {}
+    return Granted {}
+  }
+  command RevokeDocument {
+    input request_key: string<128>
+    input org_id: uuid
+    input doc_id: uuid
+    input subject_id: uuid
+    idempotency_key request_key
+    delete DocumentGrant(org_id, doc_id, subject_id) as grant else NoGrant {}
+    return Revoked {}
+  }
+  command MarkDocumentSeen {
+    input request_key: string<128>
+    input org_id: uuid
+    input doc_id: uuid
+    input marker_id: uuid
+    idempotency_key request_key
+    read Document(org_id, doc_id) as doc else Missing {}
+    create Marker(org_id, marker_id) as marker else MarkerExists {}
+    set marker.seen = true
+    return Marked { secret: doc.secret }
+  }
+}
+"#;
+
+const COMMANDS: [&str; 4] = [
+    "CreateDocument",
+    "GrantDocument",
+    "RevokeDocument",
+    "MarkDocumentSeen",
+];
+
+struct RecheckDatabase {
+    path: PathBuf,
+    checked_bundle: ValidatedContractBundle,
+    plans: BTreeMap<&'static str, ResolvedExecutablePlan>,
+    request_counter: AtomicU64,
+    _scratch: ScratchDir,
+}
+
+impl RecheckDatabase {
+    fn create(label: &str) -> Self {
+        let scratch = ScratchDir::new(&format!("observation-recheck-{label}")).expect("scratch");
+        let path = scratch.join("recheck.redb");
+        let checked_bundle = ValidatedContractBundle::from_compiler_bundle(
+            compile_contract_source(SOURCE).expect("compile ObservationRecheck"),
+        )
+        .expect("validate bundle");
+
+        let mut store = RedbStore::open(&path).expect("create redb store");
+        store
+            .initialize_database(database_id())
+            .expect("initialize database");
+        let mut ports = open_operational(store);
+        // The verifier matches the stored capability record, so the
+        // principal's capability is persisted exactly as it authenticates.
+        let bootstrap = CapabilityBootstrapIntentV1::new(
+            authorization_fixture(&checked_bundle)
+                .authenticated_principal()
+                .capability_id(),
+            CapabilityRequestedRecordV1::new(
+                database_id(),
+                environment(),
+                ActorId::new(PRINCIPAL).expect("principal"),
+                ActorKind::Human,
+                NonZeroU32::new(200).expect("lifetime"),
+                vec![Audience::new(AUDIENCE).expect("audience")],
+                principal_grant(&checked_bundle),
+            )
+            .expect("requested capability record"),
+            BootstrapDigestCandidatesV1::new(vec![token_digest(0x5a)], token_digest(0x5a))
+                .expect("bootstrap digests"),
+            timestamp(100),
+            timestamp(300),
+            BootstrapServiceAuditStartV1::new(
+                request_id_from_counter(2),
+                timestamp(100),
+                ServiceIngressKindV1::Grpc,
+                ServiceAuditTargetsV1::new([ServiceAuditTargetV1::Capability(
+                    authorization_fixture(&checked_bundle)
+                        .authenticated_principal()
+                        .capability_id(),
+                )])
+                .expect("bootstrap target"),
+                None,
+            )
+            .expect("bootstrap audit start"),
+        )
+        .expect("bootstrap intent");
+        assert!(matches!(
+            ports
+                .bootstrap_capability(&bootstrap)
+                .expect("persist the principal's capability"),
+            CapabilityBootstrapResult::BootstrapCreated { .. }
+        ));
+        let stored_bundle = checked_bundle.to_stored().expect("encode stored bundle");
+        let activation = ports
+            .activate_catalog(&CatalogActivationIntentV1::new(
+                None,
+                stored_bundle.clone(),
+                request_id_from_counter(1),
+                catalog_principal(),
+                timestamp(1_700_000_000),
+                None,
+            ))
+            .expect("activate ObservationRecheck bundle");
+        assert!(matches!(
+            activation,
+            CatalogActivationResult::Activated { active, .. }
+                if active == ActiveCatalogPointerV1::from_bundle(&stored_bundle)
+        ));
+        let plans = COMMANDS
+            .into_iter()
+            .map(|name| {
+                let plan = checked_bundle
+                    .bundle()
+                    .commands()
+                    .iter()
+                    .find(|plan| plan.name() == name)
+                    .expect("fixture command");
+                let reference = ExecutablePlanRef::new(
+                    checked_bundle.lineage().clone(),
+                    checked_bundle.contract_version(),
+                    checked_bundle.bundle_hash(),
+                    plan.command_id(),
+                    plan.plan_hash(),
+                );
+                (
+                    name,
+                    resolve_executable_plan(&ports, &reference).expect("resolve plan"),
+                )
+            })
+            .collect();
+        drop(ports);
+        Self {
+            path,
+            checked_bundle,
+            plans,
+            request_counter: AtomicU64::new(10),
+            _scratch: scratch,
+        }
+    }
+
+    fn open_with_controller(&self, controller: RedbTestController) -> RedbOperationalPorts {
+        open_operational(
+            RedbStore::open_with_test_controller(&self.path, controller)
+                .expect("open database with a storage schedule"),
+        )
+    }
+
+    fn outcome_name(&self, command: &str, outcome: &CommandExecutionResult) -> String {
+        let CommandExecutionResult::Committed(committed) = outcome else {
+            panic!("{command} must commit a business outcome, got {outcome:?}");
+        };
+        let outcome_id = committed.stored_outcome().declared_outcome().outcome_id();
+        self.checked_bundle
+            .bundle()
+            .commands()
+            .iter()
+            .find(|plan| plan.name() == command)
+            .expect("fixture command")
+            .outcomes()
+            .iter()
+            .find(|candidate| candidate.id() == outcome_id)
+            .expect("declared outcome")
+            .name()
+            .to_owned()
+    }
+
+    async fn prepare(
+        &self,
+        inspector: &CommandIdempotencyInspector,
+        command: &'static str,
+        key_text: String,
+        fields: Vec<(&'static str, CanonicalValue)>,
+    ) -> CommandExecutionPreparation {
+        let resolved = &self.plans[command];
+        let plan = resolved.plan();
+        let reference = resolved.reference();
+        let mut fields = fields;
+        fields.push((
+            "request_key",
+            CanonicalValue::string(&key_text).expect("request key"),
+        ));
+        let input = input_record(plan.input().record(), fields);
+        let facts = derive_input_command_facts(plan, input.clone()).expect("input facts");
+        let caller_key = IdempotencyKey::new(&key_text).expect("caller key");
+        let inspected = inspector
+            .inspect(CommandIdempotencyInspectionRequest::new(
+                database_id(),
+                environment(),
+                TenantScope::Global,
+                ActorId::new(PRINCIPAL).expect("principal"),
+                reference.contract_lineage().clone(),
+                reference.command_id(),
+                caller_key,
+            ))
+            .await
+            .expect("inspect idempotency");
+        let idempotency = inspected
+            .confirm_selected_plan(
+                &input,
+                plan.idempotency_input().expect("idempotency input"),
+                reference.clone(),
+            )
+            .expect("confirm selected plan");
+        let request_id =
+            request_id_from_counter(self.request_counter.fetch_add(1, Ordering::Relaxed));
+        let authorize = CommandAuthorizer {
+            bundle: self.checked_bundle.clone(),
+            command,
+            partition: facts.partition_key().clone(),
+        };
+        let (control, _cancellation) = CommandRequestControl::new(
+            Instant::now()
+                .checked_add(Duration::from_secs(30))
+                .expect("deadline"),
+        );
+        CommandExecutionPreparation::new(
+            database_id(),
+            &environment(),
+            resolved.clone(),
+            input,
+            idempotency,
+            facts,
+            authorize.authorize().expect("authorize command"),
+            request_id,
+            ServiceIngressKindV1::Grpc,
+            control,
+        )
+        .expect("command preparation")
+        .with_audited_lifecycle(Box::new(StartedCommandAuditInput::new(
+            request_id,
+            authorization_fixture(&self.checked_bundle)
+                .authenticated_principal()
+                .capability_id(),
+        )))
+        .expect("audited lifecycle")
+        .with_post_evaluation_authorizer(Box::new(authorize))
+        .expect("post-evaluation authorizer")
+    }
+}
+
+/// One coordinator over the production evaluation pool, group durability,
+/// and a storage schedule that can hold the writer at an epoch open.
+struct Harness {
+    database: RecheckDatabase,
+    coordinator: Option<RunningCommandCoordinator>,
+    executor: CommandExecutor,
+    inspector: CommandIdempotencyInspector,
+    runtime: tokio::runtime::Runtime,
+    // Dropped after the coordinator fields above are released, so a failed
+    // assertion never leaves a storage worker paused at shutdown.
+    pauses: riffdb_storage_redb::RedbCheckpointTestSchedule,
+}
+
+impl Harness {
+    fn new(label: &str) -> Self {
+        let database = RecheckDatabase::create(label);
+        let (controller, pauses) = RedbTestController::checkpoint_schedule();
+        let ports = database.open_with_controller(controller);
+        let reads = ports.shared_ports();
+        let coordinator = RunningCommandCoordinator::start_with_parallel_evaluation_fixture(
+            CoordinatorWorkloadCapacity::new(16).expect("capacity"),
+            ports,
+            reads,
+            Arc::new(
+                ShardedConflictManager::new(ConflictManagerConfig::default())
+                    .expect("conflict manager"),
+            ),
+            Arc::new(FixedClock(timestamp(1_700_000_010))),
+            Arc::new(SequentialUuidV7Source::new(0x200)),
+            Arc::new(FixedClock(timestamp(1_700_000_010))),
+            Arc::new(FixedClock(timestamp(200))),
+            Arc::new(SequentialUuidV7Source::new(0x800)),
+            Arc::new(NoopCommitNotifications),
+        )
+        .expect("start coordinator");
+        let executor = coordinator.command_executor();
+        let inspector =
+            coordinator.command_idempotency_inspector(Arc::new(DeterministicKeyDigests));
+        Self {
+            database,
+            coordinator: Some(coordinator),
+            executor,
+            inspector,
+            runtime: tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("runtime"),
+            pauses,
+        }
+    }
+
+    fn prepare(
+        &self,
+        command: &'static str,
+        fields: Vec<(&'static str, CanonicalValue)>,
+    ) -> CommandExecutionPreparation {
+        let key = format!(
+            "{command}-{}",
+            self.database.request_counter.load(Ordering::Relaxed)
+        );
+        self.prepare_with_key(command, key, fields)
+    }
+
+    fn prepare_with_key(
+        &self,
+        command: &'static str,
+        key: String,
+        fields: Vec<(&'static str, CanonicalValue)>,
+    ) -> CommandExecutionPreparation {
+        self.runtime
+            .block_on(self.database.prepare(&self.inspector, command, key, fields))
+    }
+
+    fn execute(
+        &self,
+        preparation: CommandExecutionPreparation,
+    ) -> Result<CommandExecutionResult, CommandExecutionError> {
+        self.runtime.block_on(async {
+            self.executor
+                .reserve_capacity()
+                .await
+                .expect("capacity")
+                .submit(preparation)
+                .expect("submit")
+                .completion()
+                .await
+        })
+    }
+
+    /// Holds the writer at the epoch open of an unrelated command, queues a
+    /// duplicate of it, then `first` and `second`, and releases the writer.
+    /// The dispatcher forms one group of the three queued commands. The
+    /// duplicate shares the held command's idempotency identity, so the
+    /// writer first drains the held unit's publication and evaluates the
+    /// group against the published state (the duplicate replays). `first`
+    /// and `second` are then evaluated in parallel against the same state
+    /// and staged in FIFO order: `first`'s write precedes `second`'s
+    /// verifier in the same write transaction.
+    fn execute_queued_behind_held_writer(
+        &self,
+        (holder, duplicate): (CommandExecutionPreparation, CommandExecutionPreparation),
+        first: CommandExecutionPreparation,
+        second: CommandExecutionPreparation,
+    ) -> [CommandExecutionResult; 4] {
+        self.pauses.arm(Point::BeforeCommandApply);
+        let submit = |preparation| {
+            self.runtime
+                .block_on(self.executor.reserve_capacity())
+                .expect("capacity")
+                .submit(preparation)
+                .expect("submit")
+        };
+        let held = submit(holder);
+        self.pauses.wait(Point::BeforeCommandApply);
+        let duplicate = submit(duplicate);
+        let first = submit(first);
+        let second = submit(second);
+        self.pauses.release(Point::BeforeCommandApply);
+        [held, duplicate, first, second].map(|receipt| {
+            self.runtime
+                .block_on(receipt.completion())
+                .expect("command completes")
+        })
+    }
+
+    fn create_document(&self, doc: u8) {
+        let created = self
+            .execute(self.prepare(
+                "CreateDocument",
+                vec![
+                    ("org_id", CanonicalValue::Uuid(ORG)),
+                    ("doc_id", CanonicalValue::Uuid([doc; 16])),
+                    ("secret", CanonicalValue::string(SECRET).expect("secret")),
+                ],
+            ))
+            .expect("CreateDocument completes");
+        assert_eq!(
+            self.database.outcome_name("CreateDocument", &created),
+            "Created"
+        );
+    }
+
+    fn grant(&self, command: &'static str, doc: u8) -> CommandExecutionPreparation {
+        self.prepare(
+            command,
+            vec![
+                ("org_id", CanonicalValue::Uuid(ORG)),
+                ("doc_id", CanonicalValue::Uuid([doc; 16])),
+                ("subject_id", CanonicalValue::Uuid(PRINCIPAL_UUID)),
+            ],
+        )
+    }
+
+    fn mark_seen(&self, doc: u8, marker: u8) -> CommandExecutionPreparation {
+        self.prepare(
+            "MarkDocumentSeen",
+            vec![
+                ("org_id", CanonicalValue::Uuid(ORG)),
+                ("doc_id", CanonicalValue::Uuid([doc; 16])),
+                ("marker_id", CanonicalValue::Uuid([marker; 16])),
+            ],
+        )
+    }
+
+    /// An unrelated command and an exact duplicate of it.
+    fn holder(&self, doc: u8) -> (CommandExecutionPreparation, CommandExecutionPreparation) {
+        let key = format!("holder-{doc}");
+        let fields = || {
+            vec![
+                ("org_id", CanonicalValue::Uuid(ORG)),
+                ("doc_id", CanonicalValue::Uuid([doc; 16])),
+                ("secret", CanonicalValue::string("holder").expect("secret")),
+            ]
+        };
+        (
+            self.prepare_with_key("CreateDocument", key.clone(), fields()),
+            self.prepare_with_key("CreateDocument", key, fields()),
+        )
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        // Release every pause before the coordinator joins its writer.
+        self.pauses.release(Point::BeforeCommandApply);
+        if let Some(coordinator) = self.coordinator.take()
+            && !std::thread::panicking()
+        {
+            coordinator.shutdown().expect("coordinator drains");
+        }
+    }
+}
+
+fn assert_holder_and_replay(
+    harness: &Harness,
+    held: &CommandExecutionResult,
+    replayed: &CommandExecutionResult,
+) {
+    assert_eq!(
+        harness.database.outcome_name("CreateDocument", held),
+        "Created"
+    );
+    let CommandExecutionResult::Committed(replay) = replayed else {
+        panic!("the duplicate replays the held command, got {replayed:?}");
+    };
+    assert_eq!(replay.disposition(), CommittedOutcomeDisposition::Replay);
+    assert_eq!(committed_sequence(held), committed_sequence(replayed));
+}
+
+fn committed_sequence(result: &CommandExecutionResult) -> CommitSequence {
+    let CommandExecutionResult::Committed(committed) = result else {
+        panic!("expected a committed outcome, got {result:?}");
+    };
+    committed.stored_outcome().commit_sequence()
+}
+
+fn returned_secret(result: &CommandExecutionResult) -> Option<String> {
+    let CommandExecutionResult::Committed(committed) = result else {
+        panic!("expected a committed outcome, got {result:?}");
+    };
+    committed
+        .stored_outcome()
+        .declared_outcome()
+        .value()
+        .fields()
+        .iter()
+        .find_map(|(_, value)| match value {
+            CanonicalValue::String(text) => Some(text.as_str().to_owned()),
+            _ => None,
+        })
+}
+
+// req: RAP-007, RAP-011
+#[test]
+fn a_visibility_change_before_commit_reevaluates_the_command() {
+    const DOCUMENT: u8 = 0x11;
+    let harness = Harness::new("visibility-change");
+    harness.create_document(DOCUMENT);
+
+    // Without a grant the unpublished row is hidden: MarkDocumentSeen
+    // answers Missing, exactly as for a missing key.
+    let hidden = harness
+        .execute(harness.mark_seen(DOCUMENT, 0x21))
+        .expect("MarkDocumentSeen completes");
+    assert_eq!(
+        harness.database.outcome_name("MarkDocumentSeen", &hidden),
+        "Missing"
+    );
+
+    // A grant staged ahead of the read in the same writer group. The read
+    // was evaluated while the row was hidden; its read set (the Document
+    // version and the Marker's absence) is unchanged by the grant, so only
+    // the recheck can see that the row became visible before commit.
+    let rechecks = changed_observation_rechecks_for_test();
+    let [held, replayed, granted, seen] = harness.execute_queued_behind_held_writer(
+        harness.holder(0x12),
+        harness.grant("GrantDocument", DOCUMENT),
+        harness.mark_seen(DOCUMENT, 0x22),
+    );
+    assert_holder_and_replay(&harness, &held, &replayed);
+    assert_eq!(
+        harness.database.outcome_name("GrantDocument", &granted),
+        "Granted"
+    );
+    assert!(committed_sequence(&granted) < committed_sequence(&seen));
+    assert_eq!(
+        harness.database.outcome_name("MarkDocumentSeen", &seen),
+        "Marked",
+        "a command committed after the grant must be reevaluated and see the row"
+    );
+    assert_eq!(returned_secret(&seen).as_deref(), Some(SECRET));
+    assert_eq!(
+        changed_observation_rechecks_for_test(),
+        rechecks + 1,
+        "the verifier found the changed decision once and the command reevaluated"
+    );
+
+    // The reverse: a revocation staged ahead of a read that was evaluated
+    // while the row was visible. Releasing the secret would disclose a row
+    // the principal could no longer read when the command committed.
+    let rechecks = changed_observation_rechecks_for_test();
+    let [held, replayed, revoked, after] = harness.execute_queued_behind_held_writer(
+        harness.holder(0x13),
+        harness.grant("RevokeDocument", DOCUMENT),
+        harness.mark_seen(DOCUMENT, 0x23),
+    );
+    assert_holder_and_replay(&harness, &held, &replayed);
+    assert_eq!(
+        harness.database.outcome_name("RevokeDocument", &revoked),
+        "Revoked"
+    );
+    assert!(committed_sequence(&revoked) < committed_sequence(&after));
+    assert_eq!(
+        harness.database.outcome_name("MarkDocumentSeen", &after),
+        "Missing",
+        "a command committed after the revocation must be reevaluated and not see the row"
+    );
+    assert_eq!(returned_secret(&after), None);
+    assert_eq!(
+        changed_observation_rechecks_for_test(),
+        rechecks + 1,
+        "the verifier found the changed decision once and the command reevaluated"
+    );
+}
+
+fn principal_grant(bundle: &ValidatedContractBundle) -> CapabilityGrantV1 {
+    let lineage = bundle.lineage().clone();
+    let role = ApplicationRoleHash::from_bytes([0x63; 32]);
+    let mut permissions = bundle
+        .bundle()
+        .commands()
+        .iter()
+        .map(|plan| CapabilityPermissionV1::InvokeCommand(lineage.clone(), plan.command_id()))
+        .collect::<Vec<_>>();
+    permissions.push(CapabilityPermissionV1::ApplicationRoleIdentity(role));
+    permissions.push(
+        CapabilityPermissionV1::unparameterized(CapabilityPermissionKindV1::AdministerCapabilities)
+            .expect("administer permission"),
+    );
+    let document = bundle
+        .bundle()
+        .schema()
+        .entities()
+        .iter()
+        .find(|entity| entity.name() == "Document")
+        .expect("Document entity")
+        .id();
+    CapabilityGrantV1::new(
+        TenantScope::Global,
+        PartitionScopeV1::All,
+        CapabilityPermissionsV1::new(permissions).expect("permissions"),
+        Vec::new(),
+        NonZeroU16::new(64).expect("row bound"),
+        Vec::new(),
+    )
+    .expect("base grant")
+    .with_row_policy(
+        CapabilityRowPolicyGrantV1::new(
+            role,
+            CapabilityPrincipalFactsV1::empty(),
+            vec![
+                CapabilityRowPolicyBindingV1::new(
+                    lineage,
+                    RowPolicyName::new("DocumentAccess").expect("policy"),
+                    document,
+                    vec![
+                        CapabilityRowPolicyOperationV1::Read,
+                        CapabilityRowPolicyOperationV1::Create,
+                    ],
+                )
+                .expect("row policy binding"),
+            ],
+        )
+        .expect("row policy grant"),
+    )
+    .expect("row policy capability grant")
+}
+
+fn authorization_fixture(bundle: &ValidatedContractBundle) -> AuthorizationFixture {
+    AuthorizationFixture::new(AuthorizationFixtureConfig::new(
+        database_id(),
+        environment(),
+        ActorId::new(PRINCIPAL).expect("principal"),
+        ActorKind::Human,
+        Audience::new(AUDIENCE).expect("audience"),
+        AuthorizationFixtureTimes::new(timestamp(100), timestamp(300), timestamp(150)),
+        principal_grant(bundle),
+    ))
+    .expect("authorization fixture")
+}
+
+struct CommandAuthorizer {
+    bundle: ValidatedContractBundle,
+    command: &'static str,
+    partition: riffdb_types::PartitionKey,
+}
+
+impl PostEvaluationCommandAuthorizer for CommandAuthorizer {
+    fn authorize(&self) -> Result<AuthorizedCommandExecution, PostEvaluationAuthorizationError> {
+        let plan = self
+            .bundle
+            .bundle()
+            .commands()
+            .iter()
+            .find(|plan| plan.name() == self.command)
+            .expect("fixture command");
+        let fixture = authorization_fixture(&self.bundle);
+        let resolver = fixture.current_capability_resolver();
+        let decision = CurrentAuthorizer::new(
+            &resolver,
+            &FixedClock(timestamp(200)),
+            &NoopAuthorizationTelemetry,
+            database_id(),
+            environment(),
+        )
+        .authorize(
+            fixture.authenticated_principal(),
+            OperationRequest::execute_command(
+                self.bundle.lineage().clone(),
+                plan.contract_version(),
+                plan.command_id(),
+                CommandExecutionClass::Mutation,
+                self.partition.clone(),
+            ),
+        )
+        .expect("authorize command");
+        let Decision::Allow(proof) = decision else {
+            panic!("the principal's capability allows the command");
+        };
+        Ok(proof
+            .into_command_execution(
+                UntrustedInvocationClaims::new(None, None, None, None, None),
+                AgentSessionAdmissionPolicy::Discard,
+            )
+            .expect("authorized command execution"))
+    }
+}
+
+fn open_operational(store: RedbStore) -> RedbOperationalPorts {
+    let digest_key = DigestKeyId::new(1).expect("digest key ID");
+    let inputs = StartupValidationInputs::new(
+        timestamp(1_700_000_000),
+        ReadableCapabilityDigestInventory::new(vec![ReadableDigestKey::v1(digest_key)])
+            .expect("capability digest inventory"),
+        ReadableIdempotencyDigestInventory::new(vec![ReadableDigestKey::v1(digest_key)])
+            .expect("idempotency digest inventory"),
+    );
+    let mut session = store
+        .begin_structural_evidence(inputs)
+        .expect("begin structural validation");
+    let limit = EvidencePageLimit::new(64).expect("evidence page limit");
+    let mut cursor =
+        StructuralEvidenceCursor::start(session.database_id(), session.open_session_id());
+    let structural_end = loop {
+        match session
+            .read_structural_evidence(cursor, limit)
+            .expect("read structural evidence")
+        {
+            StructuralEvidencePage::Page { findings, next, .. } => {
+                assert!(findings.is_empty(), "unexpected findings: {findings:?}");
+                cursor = next;
+            }
+            StructuralEvidencePage::ExactEnd(end) => break end,
+        }
+    };
+    let (history, historical_end) = validate_catalog_history(&mut session)
+        .expect("validate catalog history")
+        .into_parts();
+    let opened = session
+        .finish(structural_end, historical_end)
+        .expect("finish structural validation");
+    assert!(history.matches(opened.database_id(), opened.open_session_id()));
+    let (_, _, _, dormant): (_, _, _, RedbDormantPorts) = opened.into_parts();
+    dormant
+        .into_operational_after_catalog_validation()
+        .expect("activate operational ports")
+}
+
+fn input_record(schema: &RecordSchema, fields: Vec<(&str, CanonicalValue)>) -> CanonicalRecord {
+    let by_name = fields.into_iter().collect::<BTreeMap<_, _>>();
+    CanonicalRecord::new(
+        schema
+            .fields()
+            .iter()
+            .map(|field| {
+                (
+                    field.id(),
+                    by_name
+                        .get(field.name())
+                        .unwrap_or_else(|| panic!("missing field {}", field.name()))
+                        .clone(),
+                )
+            })
+            .collect(),
+    )
+    .expect("canonical input record")
+}
+
+struct DeterministicKeyDigests;
+
+impl IdempotencyDigestProvider for DeterministicKeyDigests {
+    fn digest_candidates(
+        &self,
+        key: &IdempotencyKey,
+    ) -> Result<IdempotencyDigestCandidatesV1, IdempotencyDigestError> {
+        let mut bytes = [0_u8; 32];
+        for lane in 0_u64..4 {
+            let mut acc = 0xcbf2_9ce4_8422_2325_u64 ^ lane.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            for &b in key.expose_secret().as_bytes() {
+                acc ^= u64::from(b);
+                acc = acc.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            let start = usize::try_from(lane).expect("lane") * 8;
+            bytes[start..start + 8].copy_from_slice(&acc.to_le_bytes());
+        }
+        IdempotencyDigestCandidatesV1::new(vec![IdempotencyKeyDigest::from_hmac_bytes(
+            DigestKeyId::new(1).expect("digest key ID"),
+            bytes,
+        )])
+    }
+}
+
+struct FixedClock(Timestamp);
+
+impl AdmissionClock for FixedClock {
+    fn now(&self) -> Result<Timestamp, AdmissionClockError> {
+        Ok(self.0)
+    }
+}
+
+impl AdministrationClock for FixedClock {
+    fn now(&self) -> Result<Timestamp, AdministrationClockError> {
+        Ok(self.0)
+    }
+}
+
+impl AuthorizationClock for FixedClock {
+    fn now(&self) -> Result<Timestamp, AuthorizationClockError> {
+        Ok(self.0)
+    }
+}
+
+struct SequentialUuidV7Source {
+    counter: AtomicU64,
+}
+
+impl SequentialUuidV7Source {
+    const fn new(start: u64) -> Self {
+        Self {
+            counter: AtomicU64::new(start),
+        }
+    }
+}
+
+impl ServiceUuidV7Source for SequentialUuidV7Source {
+    fn next_uuid_v7(&self) -> Result<[u8; 16], ServiceUuidV7SourceError> {
+        Ok(uuid_v7_from_counter(
+            self.counter.fetch_add(1, Ordering::Relaxed),
+        ))
+    }
+}
+
+impl ProvenanceIdSource for SequentialUuidV7Source {
+    fn next_provenance_id(&self) -> Result<ProvenanceId, ProvenanceIdSourceError> {
+        ProvenanceId::from_bytes(uuid_v7_from_counter(
+            self.counter.fetch_add(1, Ordering::Relaxed),
+        ))
+        .map_err(|_| ProvenanceIdSourceError)
+    }
+}
+
+struct NoopCommitNotifications;
+
+impl ApplicationCommitNotificationSink for NoopCommitNotifications {
+    fn publish_first_commit(
+        &self,
+        _: CommitSequence,
+    ) -> Result<(), ApplicationCommitNotificationError> {
+        Ok(())
+    }
+}
+
+struct StartedCommandAuditInput {
+    request_id: RequestId,
+    principal_id: ActorId,
+    capability_id: CapabilityId,
+    capability_revision: NonZeroU64,
+    targets: ServiceAuditTargetsV1,
+}
+
+impl StartedCommandAuditInput {
+    fn new(request_id: RequestId, capability_id: CapabilityId) -> Self {
+        Self {
+            request_id,
+            principal_id: ActorId::new(PRINCIPAL).expect("principal"),
+            capability_id,
+            capability_revision: NonZeroU64::MIN,
+            targets: ServiceAuditTargetsV1::empty(),
+        }
+    }
+}
+
+impl AdministrationAuditInputView for StartedCommandAuditInput {
+    fn request_id(&self) -> &RequestId {
+        &self.request_id
+    }
+
+    fn operation(&self) -> &ServiceOperationV1 {
+        &ServiceOperationV1::ExecuteCommand
+    }
+
+    fn phase(&self) -> &ServiceAuditPhaseV1 {
+        &ServiceAuditPhaseV1::Started
+    }
+
+    fn principal_id(&self) -> &ActorId {
+        &self.principal_id
+    }
+
+    fn actor_kind(&self) -> &ActorKind {
+        &ActorKind::Human
+    }
+
+    fn capability_id(&self) -> &CapabilityId {
+        &self.capability_id
+    }
+
+    fn capability_revision(&self) -> &NonZeroU64 {
+        &self.capability_revision
+    }
+
+    fn ingress(&self) -> &ServiceIngressKindV1 {
+        &ServiceIngressKindV1::Grpc
+    }
+
+    fn targets(&self) -> &ServiceAuditTargetsV1 {
+        &self.targets
+    }
+
+    fn approval_id(&self) -> Option<&ApprovalId> {
+        None
+    }
+
+    fn link(&self) -> &ServiceAuditLinkV1 {
+        &ServiceAuditLinkV1::None
+    }
+}
+
+fn catalog_principal() -> AuditPrincipalV1 {
+    AuditPrincipalV1::new(
+        ActorId::new("observation-recheck-maintainer").expect("catalog principal"),
+        ActorKind::Human,
+        CapabilityId::from_bytes(uuid_v7_from_counter(1)).expect("catalog capability UUIDv7"),
+        NonZeroU64::MIN,
+    )
+}
+
+fn token_digest(fill: u8) -> CapabilityTokenDigest {
+    CapabilityTokenDigest::from_hmac_bytes(DigestKeyId::new(1).expect("digest key"), [fill; 32])
+}
+
+fn database_id() -> DatabaseId {
+    DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x74; 10])
+        .expect("database UUIDv7")
+}
+
+fn environment() -> Environment {
+    Environment::new(ENVIRONMENT).expect("environment")
+}
+
+fn request_id_from_counter(counter: u64) -> RequestId {
+    RequestId::from_bytes(uuid_v7_from_counter(counter)).expect("request UUIDv7")
+}
+
+fn timestamp(seconds: i64) -> Timestamp {
+    Timestamp::new(seconds, 0).expect("timestamp")
+}
+
+fn uuid_v7_from_counter(counter: u64) -> [u8; 16] {
+    let millis = 1_700_000_000_000_u64.wrapping_add(counter);
+    let mut bytes = [0_u8; 16];
+    bytes[0..6].copy_from_slice(&millis.to_be_bytes()[2..8]);
+    bytes[6] = 0x70 | (u8::try_from((counter >> 8) & 0x0f).expect("nibble"));
+    bytes[7] = u8::try_from(counter & 0xff).expect("byte");
+    bytes[8] = 0x80 | u8::try_from((counter >> 16) & 0x3f).expect("bits");
+    bytes[9..16].copy_from_slice(&counter.to_be_bytes()[1..8]);
+    bytes
+}

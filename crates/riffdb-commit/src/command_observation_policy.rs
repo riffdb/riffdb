@@ -12,7 +12,7 @@
 //! here, and the transaction-current verifier re-proves every decision.
 
 use riffdb_catalog::{CommandPolicyObservationV1, ResolvedExecutablePlan};
-use riffdb_contract_ir::{BindingMode, RowPolicyOperationV1};
+use riffdb_contract_ir::{BindingMode, RowPolicyExpressionNodeV1, RowPolicyOperationV1};
 use riffdb_policy::AuthorizedCommandRowPolicyContextV1;
 use riffdb_storage_api::{
     EntityObservationPosition, StorageError, TransactionCurrentPolicyLookupV1,
@@ -144,6 +144,32 @@ pub(crate) fn plan_binds_protected(resolved: &ResolvedExecutablePlan) -> bool {
             !read.accessed_fields().is_empty()
                 && entity_is_policy_protected(resolved, read.entity_type())
         })
+}
+
+/// Whether any row policy over an entity the plan binds or validates reads
+/// relationship rows (an indexed `exists`). Those rows are policy evidence,
+/// outside the read set, so binding keys cannot prove such a command
+/// independent of the commands staged before it in one writer group.
+pub(crate) fn plan_reads_relationship_evidence(resolved: &ResolvedExecutablePlan) -> bool {
+    let plan = resolved.plan();
+    let policies = resolved.bundle().bundle().row_policies().policies();
+    let reads_relationship = |entity: EntityTypeId| {
+        policies.iter().any(|policy| {
+            policy.entity() == entity
+                && policy.rules().iter().any(|rule| {
+                    rule.nodes()
+                        .iter()
+                        .any(|node| matches!(node, RowPolicyExpressionNodeV1::IndexedExists { .. }))
+                })
+        })
+    };
+    plan.bindings()
+        .iter()
+        .any(|binding| reads_relationship(binding.entity_type()))
+        || plan
+            .root_validation_reads()
+            .iter()
+            .any(|read| reads_relationship(read.entity_type()))
 }
 
 /// Decision 3: the capability's row-policy grant must name every protected
@@ -496,7 +522,22 @@ pub(crate) fn recheck_observations(
         .zip(outcomes)
         .any(|(entry, outcome)| entry.outcome != outcome)
     {
+        #[cfg(feature = "test-fixtures")]
+        CHANGED_RECHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return Ok(ObservationRecheck::Changed);
     }
     Ok(ObservationRecheck::Unchanged)
+}
+
+#[cfg(feature = "test-fixtures")]
+static CHANGED_RECHECKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Process-wide count of observation rechecks that found a changed decision
+/// and sent the command back to reevaluate. Fixture-only evidence that the
+/// verifier, not a later evaluation, produced an answer.
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+#[must_use]
+pub fn changed_observation_rechecks_for_test() -> u64 {
+    CHANGED_RECHECKS.load(std::sync::atomic::Ordering::Relaxed)
 }

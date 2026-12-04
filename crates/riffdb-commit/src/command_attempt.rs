@@ -245,12 +245,18 @@ impl PendingCommandAttempts {
     pub(crate) fn can_stage_detached(&self) -> bool {
         let plan = self.resolved_plan.plan();
         let schema = self.resolved_plan.bundle().bundle().schema();
-        // Entity keys alone cannot prove independence for unique occupancy or
-        // inbound delete ranges. Stage these commands against the preceding
-        // mutations in the writer's transaction.
+        // Entity keys alone cannot prove independence for unique occupancy,
+        // inbound delete ranges, or the relationship rows a row policy reads
+        // (ADR-0424 decision 4: a detached member's verifier would read them
+        // from the group's predecessor, not after the members ordered before
+        // it). Stage these commands against the preceding mutations in the
+        // writer's transaction.
         self.has_audited_lifecycle()
             && !self.has_indexed_selection()
             && plan.delete_checks().is_empty()
+            && !crate::command_observation_policy::plan_reads_relationship_evidence(
+                &self.resolved_plan,
+            )
             && !schema.unique_keys().iter().any(|unique| {
                 plan.bindings().iter().any(|binding| {
                     binding.mode() != BindingMode::Read

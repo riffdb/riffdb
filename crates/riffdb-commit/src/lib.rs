@@ -147,5 +147,8 @@ pub use writer_census::{
     writer_batch_stage_census_v1,
 };
 
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+pub use command_observation_policy::changed_observation_rechecks_for_test;
 #[doc(hidden)]
 pub mod source_checkpoint;
