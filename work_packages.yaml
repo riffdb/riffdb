@@ -45196,9 +45196,23 @@ work_packages:
       client_acknowledges_a_pulled_batch_in_one_call (OBL-0421-1 to 5) pass;
       acknowledgement_prefix.rs is restated as batches of one, an event behind the checkpoint
       now answering ALREADY_RESOLVED where the single-lease shape answered a Validation refusal.
+      The per-lease proof now also answers an unleased stream event STALE_LEASE, and
+      tests/durable_event_consumers.rs a_batch_answers_expired_and_unleased_leases_beside_live_ones
+      drives the public storage coordinator at an injected instant with expired, unleased and
+      live leases in one batch. a_protected_batch_revalidates_current_row_policy_per_request
+      runs a row-policy consumer on the daemon: a permitted batch applies per lease, a batch
+      whose current row policy now denies one entry answers STATE_CHANGED for every entry and
+      writes nothing, and entries behind the checkpoint answer ALREADY_RESOLVED without
+      revalidation; a mutation that ignores the per-event admission decision fails it. The
+      storage-recovery protected-coverage matrix adds the batch path (stale admission, admitted
+      batch, entry behind the checkpoint). riffdb_event_ack_answers_each_lease_over_hosted_and_stdio_mcp
+      executes the hosted backend's EventAck arm and the stdio bridge's conversion and
+      response, compares the structured result with the declared shape, and refuses a
+      principal without consume authority on both surfaces with nothing written.
       Every SDK acknowledges a pull in one call: the TypeScript CLI and driver runtime tests,
       the Python runtime test, the Go examples/ticketdesk/goacceptance test of the generated
-      iterator's AckBatch, and the driver host's leases-input bound test. Generated bindings
+      iterator's AckBatch (CI-wired through check-sdk-runtimes), and the driver host's
+      leases-input bound test. Generated bindings
       for every feature-matrix application build in Rust, Go, TypeScript and Python
       (check-generated-binding-matrix); check-python-runtime, check-generated and
       downstream-adapter-check pass.
@@ -45220,14 +45234,36 @@ work_packages:
       generated bindings Rust ack_<stream>_batch, TypeScript ack<Stream>Batch, Python
       ack_<stream>_batch, Go AckBatch. Every single acknowledgement sends a batch of one.
     - (provisional) The Go proof lives in examples/ticketdesk/goacceptance (the only Go module
-      holding a generated reactive client) and runs in scripts/driver-conformance.
+      holding a generated reactive client) and runs in scripts/check-sdk-runtimes (CI-wired)
+      as well as scripts/driver-conformance.
     - (provisional) Python's native mutate_event_consumer now serves nack only; a stream ack goes
       through acknowledge_events.
+    - (provisional, review fixes) The daemon has no controllable clock outside riffdb-server's
+      cfg(test) settable clock, so lease expiry is proven at the public storage coordinator
+      (tests/durable_event_consumers.rs) with an injected observed_at, and the unleased entry
+      joins the daemon proof; OBL-0421-2 keeps its daemon proof name.
+    - (provisional, review fixes) Hosted MCP refuses a wrong-length lease token or an
+      AcknowledgeEventStreamRequest the service DTO rejects as a public Validation error
+      (InvalidValue at the root), the class the service's own refusal of the same input
+      carries, not as a backend response defect; negative acknowledgement is unchanged.
+    - (provisional, review fixes) The MCP proof serves hosted MCP from the same journal daemon
+      harness through RIFFDB_MCP_LISTEN, gives the consumer capability both audiences, and runs
+      the riffdb-mcp bridge from this build beside riffdbd, as the CLI proof runs riffdb.
+    - (provisional, review fixes) release/RELEASE_NOTES.md joined allowed_paths in its own
+      commit, a plan scope edit approved by the coordinator under delegated authority.
+    - (provisional, review fixes) AcknowledgeEventStreamRequest::single had no callers and is
+      deleted.
     hazards:
     - The generated stream "ack" action's input schema changed, so bindings generated before this
       package send event_id and are refused as invalid input by a new driver host; applications
-      must regenerate (pre-1.0 break, stated by ADR-0421's consequences). No downstream adapter
+      must regenerate (pre-1.0 break, stated in release/RELEASE_NOTES.md). No downstream adapter
       repository under ~/dev uses stream acknowledgement.
+    - A riffdb_event_ack call that passes the input schema but not fixed-tool decoding (a
+      descending or duplicate pair, event id 0:0) is refused on hosted and stdio MCP as the
+      retryable internal backend_response error, as every fixed tool's decode refusal is
+      (pre-existing, cross-cutting); it writes nothing, but it is not reported as validation.
+      OBL-0421-4's MCP check covers the generated schema bounds. Follow-up: map fixed-tool
+      decode refusals to the validation class for every tool.
     - Decisions 5 and 6 (the fused audit frame, receipts and replication) and OBL-0421-6 to 9
       belong to WP-1018; until it lands an acknowledgement still makes three group syncs.
     - Contextual-subscription and negative acknowledgement stay single-lease (ADR-0421 deferred).
