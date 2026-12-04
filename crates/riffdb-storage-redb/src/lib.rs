@@ -83,6 +83,7 @@ mod clean_close;
 mod codec;
 mod columnar_projection_control;
 mod command_authority;
+mod command_locator_read;
 mod command_locators;
 
 /// The last command segment one bounded request decoded, reused only for

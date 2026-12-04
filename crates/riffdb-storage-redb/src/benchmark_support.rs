@@ -3445,7 +3445,7 @@ mod tests {
         );
         assert_eq!(
             sample.mutation_census().last().map(|entry| entry.table()),
-            Some("event_consumer_deliveries")
+            Some("command_locators")
         );
         let observed_mutations = sample
             .mutation_census()

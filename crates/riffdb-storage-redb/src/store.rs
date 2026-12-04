@@ -162,9 +162,9 @@ use redb::{
     ReadableTable, ReadableTableMetadata, TableDefinition, TableHandle, WriteTransaction,
 };
 use riffdb_storage_api::{
-    CommandSegmentDigestV1, DatabaseIdentityProbe, DatabaseIdentityProbePort,
-    DatabaseInitializationPort, DatabaseInitializationResult, DeferredCommandFence,
-    StorageCapacityRefusal, StorageError, StorageErrorKind, StorageFormatVersion,
+    DatabaseIdentityProbe, DatabaseIdentityProbePort, DatabaseInitializationPort,
+    DatabaseInitializationResult, DeferredCommandFence, StorageCapacityRefusal, StorageError,
+    StorageErrorKind, StorageFormatVersion,
     proto_codec::{
         decode_administration_sequence_allocator_v1, decode_application_sequence_allocator_v1,
         decode_database_identity_v1, decode_history_incarnation_v1, decode_record_registry_digest,
@@ -647,6 +647,9 @@ pub(crate) struct SharedRedb {
     snapshot_history_resolver: std::sync::OnceLock<crate::history_stub::SnapshotHistoryResolverRef>,
     command_segment_preparation: crate::command_segment_preparation::CommandSegmentPreparationPool,
     test_controller: Option<RedbTestController>,
+    /// This open's process-unique scope in the ADR-0420 locator and payload
+    /// caches.
+    pub(crate) locator_cache_scope: u64,
     transient_indexes: RwLock<TransientIndexState>,
     /// True only after this handle's startup validation session finished with
     /// ZERO structural findings of any scope. Gates every validated-prefix
@@ -3584,8 +3587,9 @@ impl RedbOperationalPorts {
         self.shared.application_commit_profile == RedbCommitProfile::Standard
     }
 
-    pub(crate) fn note_fresh_locator_history_fallback_scan(&self, rows: u64) {
-        self.shared.note_fresh_locator_history_fallback_scan(rows);
+    /// This open's scope in the ADR-0420 locator and payload caches.
+    pub(crate) fn locator_cache_scope(&self) -> u64 {
+        self.shared.locator_cache_scope
     }
 
     pub(crate) fn command_derived_frontier(&self) -> Result<Option<CommitSequence>, StorageError> {
@@ -4606,27 +4610,9 @@ impl RedbWriteAccess {
         Ok(capability.require_complete()?.clone())
     }
 
-    pub(crate) fn command_segment_tail(
-        &self,
-    ) -> Result<Option<Option<(CommitSequence, CommandSegmentDigestV1)>>, StorageError> {
-        let earlier = self.command_locator_generation()?.tail();
-        let epoch = self
-            .ownership
-            .as_ref()
-            .and_then(|ownership| match ownership {
-                RedbWriteOwnership::Epoch(epoch) => epoch
-                    .transient_deltas
-                    .last()
-                    .and_then(TransientIndexDelta::command_segment)
-                    .map(|segment| (segment.first_commit_sequence(), segment.segment_digest())),
-                RedbWriteOwnership::Direct { .. } | RedbWriteOwnership::ServiceAudit { .. } => None,
-            });
-        if let (Some(earlier), Some(epoch)) = (earlier, epoch)
-            && epoch.0 <= earlier.0
-        {
-            return Err(storage_error(StorageErrorKind::CorruptData));
-        }
-        Ok(Some(epoch.or(earlier)))
+    /// This open's scope in the ADR-0420 locator and payload caches.
+    pub(crate) fn locator_cache_scope(&self) -> u64 {
+        self.shared.locator_cache_scope
     }
 
     pub(crate) fn command_derived_key_exists(
@@ -7534,17 +7520,10 @@ impl RedbWriteAccess {
             }
             sequences.insert(request_id, found);
         }
-        let derived = self
-            .command_locator_generation()?
-            .command_audit_sequences_for(request_ids)?;
+        // ADR-0420 decision 1: one kind and request prefix range of this
+        // writer's own view, its staged commands included.
+        let derived = crate::command_locator_read::audit_request_sequences(self, request_ids)?;
         merge_audit_sequences(&mut sequences, derived)?;
-        if let Some(RedbWriteOwnership::Epoch(epoch)) = self.ownership.as_ref() {
-            let mut derived = std::collections::BTreeMap::new();
-            for delta in &epoch.transient_deltas {
-                delta.command_audit_sequences_for(request_ids, &mut derived)?;
-            }
-            merge_audit_sequences(&mut sequences, derived)?;
-        }
         Ok(sequences)
     }
 

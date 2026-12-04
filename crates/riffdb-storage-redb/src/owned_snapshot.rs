@@ -98,36 +98,21 @@ impl RedbOwnedSnapshot {
         )>,
         StorageError,
     > {
-        self.request_locator_construction()?;
-        let directory = self.access.locator_capability().require_complete()?;
-        let Some((payload, locator)) = directory.capture_command_member(kind, key)? else {
+        // ADR-0420 decision 4: the snapshot's own pinned view answers,
+        // including absence; no directory construction is requested.
+        self.verify_snapshot_custody()?;
+        let scope = self
+            .shared
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .map(|shared| shared.locator_cache_scope);
+        let Some((segment, locator)) =
+            crate::command_locator_read::command_member(&self.access, scope, kind, key)?
+        else {
             return Ok(None);
         };
-        if locator.member != riffdb_storage_api::CommandDerivedMemberV1::Command
-            || locator.member_ordinal != 0
-        {
-            return Err(corrupt());
-        }
-        // Captured metadata validates original canonical segment membership;
-        // resolution understands both inline segments and retained history stubs.
-        let resolved = payload.resolve_at_access(&self.access)?;
-        let command = resolved
-            .segment
-            .commands()
-            .get(usize::from(locator.command_ordinal))
-            .ok_or_else(corrupt)?;
-        if crate::transient::expected_manifest_key(
-            command,
-            kind,
-            locator.member,
-            locator.member_ordinal,
-        )?
-        .as_slice()
-            != key
-        {
-            return Err(corrupt());
-        }
-        Ok(Some((resolved.segment, locator)))
+        crate::command_locator_read::require_command_member(&locator)?;
+        Ok(Some((segment, locator)))
     }
 
     /// Admission is bounded; population work remains on the background worker.

@@ -694,9 +694,11 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
     ),
     (
         "store/transient_access.rs",
-        "assert_payload_keeps_captured_authority",
+        // Renewed for WP-1015 (ADR-0420): the fixture plants a corrupt
+        // successor row under the pinned locator read.
+        "assert_cached_payload_never_hides_successor_corruption",
         1,
-        &["32db120662d5cd3a21bb4d1c8086ec399ab316615f41e35169c4b12205dc2c95"],
+        &["96e6112adacb168ddb2de7a114ea0e9774a1e404d6cd1c91dcf0c960e4d4447f"],
     ),
     (
         // Renewed for WP-978 (ADR-0399): only the removed verified-CLEAN
@@ -893,9 +895,10 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // `IncompatibleFormat` with the new-database remedy and its own
         // cause; no table recipe changed.
         // Renewed for WP-1015 (ADR-0420): COMMAND_LOCATORS rows are derived
-        // beside their COMMITS row or stub; no source-table recipe changed.
+        // beside their COMMITS row or stub, and each open gains its locator
+        // cache scope; no source-table recipe changed.
         "store.rs",
-        "3e55b4b997aa21826c7fc65787f61933b80437e4d14abd151c8b73aece4d323a",
+        "81323311725efaff4d4c37ef73f4ceefd142b74b3c4253ddc274b8b7c64612e0",
     ),
     (
         // Renewed for WP-978 (ADR-0399): `SourceCreation::LegacyFixture`,

@@ -650,6 +650,7 @@ impl RedbStore {
         let store = Self {
             shared: Arc::new(SharedRedb {
                 extent_roots,
+                locator_cache_scope: crate::command_locator_read::next_cache_scope(),
                 extent_scrubs: std::sync::atomic::AtomicUsize::new(0),
                 extent_cursor: Mutex::new(crate::store::extent_reclamation::Cursor::default()),
                 derived_source_pins: Arc::default(),

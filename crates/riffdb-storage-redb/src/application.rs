@@ -260,22 +260,17 @@ fn capsulate_command_rows(
     Ok((segment, terminals, canonical))
 }
 
-/// Newest command segment's digest, read durably through a bounded window.
-///
-/// `command_segment_tail` answers `None` when the transient index is dormant,
-/// which a bounded clean-close start leaves it. The previous fallback opened
-/// `COMMITS` through `access.transaction()`, but this path is also reached
-/// after the transaction has been taken, so it failed with an invariant
-/// violation that surfaced as `storage is temporarily unavailable` on the first
-/// command.
+/// Newest command segment's first sequence and digest in the writer's own
+/// view (ADR-0420 decision 4), through the payload cache its own seeded
+/// segment hits.
 ///
 /// The newest segment's physical key is its first commit sequence, and a segment
 /// holds at most `MAX_STAGED_COMMANDS` commands, so it lies within a bounded
 /// window ending at the application frontier. That keeps this a window read
 /// rather than the full-table scan bounded startup exists to remove.
-fn last_command_segment_digest(
+pub(crate) fn last_command_segment(
     access: &RedbWriteAccess,
-) -> Result<Option<riffdb_storage_api::CommandSegmentDigestV1>, StorageError> {
+) -> Result<Option<(CommitSequence, riffdb_storage_api::CommandSegmentDigestV1)>, StorageError> {
     let allocator = read_application_allocator(access)?;
     let last = match allocator {
         ApplicationSequenceAllocator::Next(next) => {
@@ -300,18 +295,16 @@ fn last_command_segment_digest(
         &end,
         riffdb_storage_api::MAX_STAGED_COMMANDS.saturating_add(1),
     )?;
-    let Some((_, value)) = rows.last() else {
+    let Some((key, value)) = rows.into_iter().next_back() else {
         return Ok(None);
     };
-    match crate::history_stub::decode_segment_value(&value[..]) {
-        Ok(segment) => Ok(Some(segment.value().segment_digest())),
-        Err(error)
-            if error.kind() == riffdb_storage_api::DurableCodecErrorKind::UnexpectedRecordType =>
-        {
-            Ok(None)
-        }
-        Err(error) => Err(codec_error(error)),
-    }
+    Ok(crate::command_locator_read::segment_from_row(
+        access,
+        Some(access.locator_cache_scope()),
+        &key,
+        value.into_vec(),
+    )?
+    .map(|segment| (segment.first_commit_sequence(), segment.segment_digest())))
 }
 
 fn build_command_segment(
@@ -331,11 +324,7 @@ fn build_command_segment(
         .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
     let history_incarnation = *decode_history_incarnation_v1(&history_incarnation_row)?.value();
 
-    let predecessor = if let Some(tail) = access.command_segment_tail()? {
-        tail.map(|(_, digest)| digest)
-    } else {
-        last_command_segment_digest(access)?
-    };
+    let predecessor = last_command_segment(access)?.map(|(_, digest)| digest);
     let manifest = build_command_segment_manifest(&capsules, first)?;
     StoredCommandSegmentV1::new(
         database_id,
@@ -782,8 +771,16 @@ impl NonEmptyCommandBatch for RedbNonEmptyBatch {
             .map_err(invariant_value)?;
         // Request and outbox membership are derived from the canonical segment
         // manifest. Publish their transient accelerators only after durability.
+        let segment = Arc::new(segment);
+        // The writer's own segment seeds the payload cache, so its next tail
+        // lookup compares bytes instead of decoding (ADR-0420 decision 4).
+        crate::command_locator_read::seed_payload(
+            self.core.access.locator_cache_scope(),
+            Arc::clone(&segment),
+            Arc::clone(&canonical),
+        )?;
         let delta = Some(TransientIndexDelta::CommandSegmentPublished(
-            Arc::new(segment),
+            segment,
             Some(canonical),
         ));
         flush_index_generation_post_images(&mut self.core)?;
@@ -981,8 +978,16 @@ impl DeferredNonEmptyCommandBatch for RedbNonEmptyBatch {
         let segment_digest = segment.segment_digest();
         let unpublished =
             UnpublishedAuditedBatchV1::new(outcomes, terminals).map_err(invariant_value)?;
+        let segment = Arc::new(segment);
+        // The writer's own segment seeds the payload cache, so its next tail
+        // lookup compares bytes instead of decoding (ADR-0420 decision 4).
+        crate::command_locator_read::seed_payload(
+            self.core.access.locator_cache_scope(),
+            Arc::clone(&segment),
+            Arc::clone(&canonical),
+        )?;
         let delta = Some(TransientIndexDelta::CommandSegmentPublished(
-            Arc::new(segment),
+            segment,
             Some(canonical),
         ));
         flush_index_generation_post_images(&mut self.core)?;
@@ -2558,7 +2563,7 @@ fn lookup_committed_selection_resume_key(
     epoch: IndexEpochPosition,
     prefix: &[u8],
 ) -> Option<Vec<u8>> {
-    let (_, segment_digest) = access.command_segment_tail().ok()???;
+    let (_, segment_digest) = last_command_segment(access).ok()??;
     let guard = COMMITTED_SELECTION_RESUME_KEYS.lock().ok()?;
     guard
         .iter()
@@ -3028,78 +3033,18 @@ fn command_outcome_from_operational_indexes(
 ) -> Result<Option<StoredOutcomeV1>, StorageError> {
     let key = identity_key(identity)?;
     let exact_key = encode_idempotency_key(&key);
-    let Some(frontier) = access.application_frontier()? else {
+    // ADR-0420 decision 4: the caller's own pinned view answers, and absence
+    // from it is authoritative.
+    let Some((segment, locator)) = crate::command_locator_read::command_member(
+        access,
+        Some(ports.locator_cache_scope()),
+        CommandDerivedIndexKindV1::Idempotency,
+        exact_key,
+    )?
+    else {
         return Ok(None);
     };
-    if let Some((segment, locator)) =
-        ports.command_derived_member(CommandDerivedIndexKindV1::Idempotency, exact_key)?
-        && locator.segment_first <= frontier
-    {
-        return command_outcome_from_member(&segment, locator, identity).map(Some);
-    }
-    if command_derived_index_covers(
-        access.checkpoint_application_frontier(),
-        ports.command_derived_frontier()?,
-        frontier,
-    ) {
-        return Ok(None);
-    }
-    let first = access
-        .checkpoint_application_frontier()
-        .and_then(CommitSequence::checked_next)
-        .unwrap_or(CommitSequence::first());
-    if first > frontier {
-        return Ok(None);
-    }
-    ports.note_fresh_locator_history_fallback_scan(
-        frontier.get().saturating_sub(first.get()).saturating_add(1),
-    );
-    let start = encode_application_sequence_key(first);
-    let mut end = encode_application_sequence_key(frontier).to_vec();
-    end.push(0);
-    let rows = access.read_range(
-        JournalTable::Commits,
-        &start,
-        &end,
-        riffdb_storage_api::MAX_COMPOSITE_OVERLAY_TRANSITIONS,
-    )?;
-    let mut found = None;
-    for (_, encoded) in rows {
-        let segment = match crate::history_stub::decode_segment_value(&encoded) {
-            Ok(segment) => segment.into_parts().0,
-            Err(error)
-                if error.kind()
-                    == riffdb_storage_api::DurableCodecErrorKind::UnexpectedRecordType =>
-            {
-                continue;
-            }
-            Err(error) => return Err(codec_error(error)),
-        };
-        let Some(entry) = segment.manifest().entries().iter().find(|entry| {
-            entry.kind() == CommandDerivedIndexKindV1::Idempotency && entry.exact_key() == exact_key
-        }) else {
-            continue;
-        };
-        let locator = crate::transient::CommandDerivedLocator {
-            segment_first: entry.segment_first_commit_sequence(),
-            command_ordinal: entry.command_ordinal(),
-            member_ordinal: entry.member_ordinal(),
-            member: entry.member(),
-        };
-        let outcome = command_outcome_from_member(&segment, locator, identity)?;
-        if found.replace(outcome).is_some() {
-            return Err(storage_error(StorageErrorKind::CorruptData));
-        }
-    }
-    Ok(found)
-}
-
-fn command_derived_index_covers(
-    checkpoint: Option<CommitSequence>,
-    derived: Option<CommitSequence>,
-    captured: CommitSequence,
-) -> bool {
-    checkpoint == Some(captured) || derived.is_some_and(|frontier| frontier >= captured)
+    command_outcome_from_member(&segment, locator, identity).map(Some)
 }
 
 fn admission_result(
@@ -4054,23 +3999,5 @@ mod tests {
             .expect_err("advanced group requires retained base");
 
         assert_eq!(error.kind(), StorageErrorKind::InvariantViolation);
-    }
-
-    #[test]
-    fn derived_command_coverage_proves_absence_only_through_the_captured_frontier() {
-        let captured = CommitSequence::new(8).expect("captured frontier");
-
-        assert!(command_derived_index_covers(Some(captured), None, captured));
-        assert!(command_derived_index_covers(
-            CommitSequence::new(3),
-            CommitSequence::new(9),
-            captured
-        ));
-        assert!(!command_derived_index_covers(
-            CommitSequence::new(3),
-            CommitSequence::new(7),
-            captured
-        ));
-        assert!(!command_derived_index_covers(None, None, captured));
     }
 }

@@ -385,6 +385,12 @@ mod tests {
                 bytes.as_bytes(),
             )
             .unwrap();
+        // ADR-0420: the segment's locator rows commit with its COMMITS row.
+        crate::command_locators::insert_segment_rows(
+            &write,
+            &crate::command_locators::segment_rows(&segment).unwrap(),
+        )
+        .unwrap();
         write.commit().unwrap();
         let generation = LocatorGeneration::rebuild_from_segments(
             [Ok(Arc::new(segment))],
