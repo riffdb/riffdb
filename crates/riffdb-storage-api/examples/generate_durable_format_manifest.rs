@@ -239,6 +239,10 @@ fn render_fixture_inventory(
         // outbox frames.
         "fixtures/compatibility/journal-frame-v7-outbox-transition-64.hex",
         "fixtures/compatibility/journal-frame-v7-outbox-success-and-claim.hex",
+        // `ADR-0420` decision 10 and Amendment 1: the pending-outbox index rows
+        // and the prune frame with locator and pending-outbox deletes.
+        "fixtures/compatibility/outbox-pending-v1.hex",
+        "fixtures/compatibility/journal-frame-prune-locator-deletes-v1.hex",
         "fixtures/storage/writer-3-native-commands-and-backup.sparsehex",
         // `ADR-0381` decision 11: the frozen V2 saga rows and the V1 row kept
         // as conversion input.
