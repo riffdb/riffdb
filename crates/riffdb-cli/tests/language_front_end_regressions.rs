@@ -6,6 +6,8 @@
 use std::process::Command;
 
 use riffdb_contract_compiler::{CompilerDiagnosticCode, compile_contract_source};
+use riffdb_query_module::{NamedQuerySource, QueryModule, QueryModuleCandidate};
+use riffdb_types::{QueryModuleName, QueryModuleVersion};
 
 fn index_option_after_unknown_field(option: &str) -> String {
     format!(
@@ -196,4 +198,63 @@ fn expression_at_the_parser_nesting_limit_is_not_an_internal_invariant() {
             Some((33, 32)),
         )]
     );
+}
+
+const DIRECTORY_CONTRACT: &str = r#"
+contract Directory version 1 {
+  entity User {
+    key (organization_id: uuid, user_id: uuid)
+    field state: string<32>
+    index by_state (organization_id, state, user_id)
+  }
+  aggregate Users {
+    root User
+    partition_by organization_id
+    conflict_key (organization_id, user_id)
+  }
+}
+"#;
+
+fn compile_directory_query(
+    query: &str,
+) -> Result<QueryModule, riffdb_query_module::QueryModuleError> {
+    let contract = compile_contract_source(DIRECTORY_CONTRACT).expect("contract");
+    let candidate = QueryModuleCandidate::new(
+        QueryModuleName::new("directory").expect("module name"),
+        QueryModuleVersion::new(1).expect("version"),
+        vec![NamedQuerySource::new("UsersInState", query).expect("source")],
+    )
+    .expect("candidate");
+    QueryModule::compile(candidate, &contract)
+}
+
+/// RiffQL string literals accept the `\b` and `\f` escapes, but the canonical
+/// formatter re-spells those characters as `\u0008`/`\u000c`, which the lexer
+/// refuses. Module compilation reparses the canonical source, so a valid query
+/// was refused with a syntax diagnostic that points into text the author never
+/// wrote.
+#[test]
+#[ignore = "RED: canonical RiffQL formatter emits \\u escapes the lexer refuses; fix needs surface change"]
+fn string_literal_control_escapes_survive_canonical_formatting() {
+    for escape in [r"\b", r"\f"] {
+        let query = format!(
+            r#"query UsersInState($organization_id: User.organization_id) {{
+  many users from User
+    where organization_id == $organization_id && state == "a{escape}b"
+    order by user_id asc
+    take 10
+  return Found {{ users: users {{ user_id state }} }}
+  outcomes Found
+}}
+"#
+        );
+        compile_directory_query(&query)
+            .unwrap_or_else(|error| panic!("module with `{escape}` is refused: {error:?}"));
+        let document = riffdb_riffql_syntax::parse_query(&query).expect("source parses");
+        let canonical = riffdb_riffql_syntax::format_query(&document);
+        assert!(
+            riffdb_riffql_syntax::parse_query(&canonical).is_ok(),
+            "canonical spelling of `{escape}` does not reparse:\n{canonical}"
+        );
+    }
 }
