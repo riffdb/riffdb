@@ -1198,9 +1198,10 @@ mod tests {
     #[test]
     fn the_cache_stays_small_enough_to_allocate_per_read_access() {
         let size = std::mem::size_of::<CheckpointRoot>();
-        // ADR-0418 decision 2 adds two journal tables, each with a slot.
+        // ADR-0418 decision 2 adds two journal tables, each with a slot, and
+        // ADR-0420 Amendment 1 one more (`OUTBOX_PENDING`), about 334 bytes.
         assert!(
-            size <= 9 * 1024,
+            size <= 10 * 1024,
             "CheckpointRoot grew to {size} bytes and is built once per read access"
         );
     }

@@ -241,6 +241,7 @@ impl RedbCompositeMutationStage {
         mutation: &crate::journal::JournalMutation,
     ) -> Result<(), StorageError> {
         let composite = mutation.composite().map_err(corrupt_value)?;
+        let prior_status = self.prior_status(mutation)?;
         self.stage
             .apply(composite, &RedbCheckpointBase { root: &self.root })
             .map_err(corrupt_value)?;
@@ -252,11 +253,24 @@ impl RedbCompositeMutationStage {
         {
             self.stage_locator_rows(&rows)?;
         }
-        Ok(())
+        self.stage_outbox_derivation(mutation, prior_status.as_deref())
+    }
+
+    /// The current status row a staged `OUTBOX_STATUS` mutation replaces,
+    /// read before it is applied; `None` for any other table.
+    fn prior_status(
+        &self,
+        mutation: &crate::journal::JournalMutation,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        if mutation.table() != crate::journal::JournalTable::OutboxStatus {
+            return Ok(None);
+        }
+        self.resolve_point(CompositeTableV1::OutboxStatus, mutation.key())
     }
 
     /// Stages one segment's derived locator rows as overlay puts the sealed
-    /// frame never carries (ADR-0420 decision 3).
+    /// frame never carries (ADR-0420 decision 3), and the state-1
+    /// pending-outbox row of each of its events (Amendment 1 decision 3).
     pub(crate) fn stage_locator_rows(
         &mut self,
         rows: &[crate::command_locators::LocatorRow],
@@ -270,7 +284,62 @@ impl RedbCompositeMutationStage {
             .map_err(corrupt_value)?;
             self.stage.stage_derived(put).map_err(corrupt_value)?;
         }
+        for event_key in crate::outbox_pending::segment_event_keys(rows) {
+            self.stage_pending_put(crate::outbox_pending::STATE_PENDING, &event_key)?;
+        }
         Ok(())
+    }
+
+    /// Stages the pending-outbox rows a just-applied intent or status
+    /// mutation implies, exactly as materialization derives them (ADR-0420
+    /// Amendment 1 decision 3): a fresh standalone intent puts state 1, and a
+    /// status put moves its event's row from the state `prior_status` names
+    /// to the new one. Status deletes (prunes) imply nothing.
+    fn stage_outbox_derivation(
+        &mut self,
+        mutation: &crate::journal::JournalMutation,
+        prior_status: Option<&[u8]>,
+    ) -> Result<(), StorageError> {
+        match (mutation.table(), mutation.value(), mutation.expected_hash()) {
+            (crate::journal::JournalTable::Outbox, Some(_), None) => {
+                self.stage_pending_put(crate::outbox_pending::STATE_PENDING, mutation.key())
+            }
+            (crate::journal::JournalTable::OutboxStatus, Some(value), _) => {
+                let (delete, put) =
+                    crate::outbox_pending::status_change(prior_status, Some(value))?;
+                if let Some(state) = delete {
+                    let key = crate::outbox_pending::encode_key(state, mutation.key());
+                    let current = self
+                        .resolve_point(CompositeTableV1::OutboxPending, &key)?
+                        .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+                    crate::outbox_pending::decode_value(&current)?;
+                    let delete = riffdb_storage_api::CompositeMutationV1::delete_matching(
+                        CompositeTableV1::OutboxPending,
+                        key,
+                        &current,
+                    )
+                    .map_err(corrupt_value)?;
+                    self.stage
+                        .stage_derived_delete(delete, &current)
+                        .map_err(corrupt_value)?;
+                }
+                if let Some(state) = put {
+                    self.stage_pending_put(state, mutation.key())?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn stage_pending_put(&mut self, state: u8, event_key: &[u8]) -> Result<(), StorageError> {
+        let put = riffdb_storage_api::CompositeMutationV1::put(
+            CompositeTableV1::OutboxPending,
+            crate::outbox_pending::encode_key(state, event_key),
+            crate::outbox_pending::VALUE.to_vec(),
+        )
+        .map_err(corrupt_value)?;
+        self.stage.stage_derived(put).map_err(corrupt_value)
     }
 
     /// Validates a prune against the actual pinned view, resolving command
@@ -295,14 +364,15 @@ impl RedbCompositeMutationStage {
         mutation: &crate::journal::JournalMutation,
         observed_current: Option<&[u8]>,
     ) -> Result<(), StorageError> {
-        let mutation = mutation.composite().map_err(corrupt_value)?;
+        let composite = mutation.composite().map_err(corrupt_value)?;
         self.stage
             .apply_with_observed_current(
-                mutation,
+                composite,
                 observed_current,
                 &RedbCheckpointBase { root: &self.root },
             )
-            .map_err(corrupt_value)
+            .map_err(corrupt_value)?;
+        self.stage_outbox_derivation(mutation, observed_current)
     }
 
     /// Consumes canonical record bytes and exact current bytes already proven
@@ -312,10 +382,11 @@ impl RedbCompositeMutationStage {
         mutation: &crate::journal::JournalMutation,
         proven_current: Option<&[u8]>,
     ) -> Result<(), StorageError> {
-        let mutation = mutation.composite().map_err(corrupt_value)?;
+        let composite = mutation.composite().map_err(corrupt_value)?;
         self.stage
-            .apply_with_proven_current(mutation, proven_current)
-            .map_err(corrupt_value)
+            .apply_with_proven_current(composite, proven_current)
+            .map_err(corrupt_value)?;
+        self.stage_outbox_derivation(mutation, proven_current)
     }
 
     pub(crate) fn resolve_point(
@@ -1107,6 +1178,14 @@ fn validate_canonical_entry(
                 crate::command_locators::decode_value(kind, value).map_err(invalid_shape)?;
             }
         }
+        // ADR-0420 Amendment 1 rows: a closed state byte and exact event key,
+        // and the one versioned value.
+        CompositeTableV1::OutboxPending => {
+            crate::outbox_pending::decode_key(key).map_err(invalid_shape)?;
+            if let Some(value) = value {
+                crate::outbox_pending::decode_value(value).map_err(invalid_shape)?;
+            }
+        }
         CompositeTableV1::IdempotencyLocators => {
             crate::keys::decode_idempotency_key(key).map_err(invalid_shape)?;
             if let Some(value) = value {
@@ -1302,6 +1381,7 @@ const fn journal_table(table: CompositeTableV1) -> crate::journal::JournalTable 
             crate::journal::JournalTable::EventConsumerDeliveries
         }
         CompositeTableV1::CommandLocators => crate::journal::JournalTable::CommandLocators,
+        CompositeTableV1::OutboxPending => crate::journal::JournalTable::OutboxPending,
         CompositeTableV1::ApplicationInstallationCampaigns => {
             crate::journal::JournalTable::ApplicationInstallationCampaigns
         }
@@ -1509,6 +1589,7 @@ mod tests {
                 Some("vector_evidence_index"),
             ),
             (CompositeTableV1::CommandLocators, Some("command_locators")),
+            (CompositeTableV1::OutboxPending, Some("outbox_pending")),
         ] {
             let resolved = crate::journal::byte_table_definition(journal_table(table))
                 .map(|definition| definition.name().to_owned());
@@ -1521,7 +1602,7 @@ mod tests {
 
         // Every variant is pinned above, so no table can silently acquire a
         // mapping without also acquiring a pin.
-        assert_eq!(CompositeTableV1::ALL.len(), 26);
+        assert_eq!(CompositeTableV1::ALL.len(), 27);
     }
 
     /// The cached frontier belongs to one published view, so a successor that

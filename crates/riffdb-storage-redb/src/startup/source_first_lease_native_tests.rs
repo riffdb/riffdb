@@ -25,20 +25,17 @@ fn original_first_entry_uses_native_admission_without_shared_table_cache_growth_
     drop(old);
     assert!(old_shared.upgrade().is_none());
     let ports = complete_reopen(&root);
-    // Normal startup may legitimately publish an ordinary cached Current.
+    // Normal startup may legitimately publish an ordinary cached Current, or,
+    // since open does no outbox work (ADR-0420 Amendment 1), none at all.
     // Owning observations open no table and alter none of that actual baseline.
     let initial_publications = ports.shared.source_read_publications_for_test().unwrap();
     let initial_current = ports
         .shared
         .source_current_required_journal_cache_for_test()
-        .unwrap()
-        .expect("this actual normal-reopen fixture publishes an ordinary Current baseline");
-    eprintln!(
-        "actual_startup_required_journal_cache commits={} events={}",
-        initial_current.2, initial_current.3
-    );
+        .unwrap();
+    eprintln!("actual_startup_required_journal_cache {initial_current:?}");
     assert!(
-        !initial_current.2 || !initial_current.3,
+        initial_current.is_none_or(|current| !current.2 || !current.3),
         "genuine fixture must leave at least one cursor-required table uncached before Source"
     );
     let budget = ports.shared.database.source_working_budget().clone();
@@ -58,7 +55,7 @@ fn original_first_entry_uses_native_admission_without_shared_table_cache_growth_
             .shared
             .source_current_required_journal_cache_for_test()
             .unwrap(),
-        Some(initial_current)
+        initial_current
     );
     eprintln!("actual_source_first_capture_preserved_real_startup_current");
     {
@@ -74,11 +71,9 @@ fn original_first_entry_uses_native_admission_without_shared_table_cache_growth_
     let after_cursor = ports
         .shared
         .source_current_required_journal_cache_for_test()
-        .unwrap()
-        .expect("Source must retain the genuine existing Current baseline");
+        .unwrap();
     eprintln!(
-        "actual_source_cursor_required_cache_observation before_commits={} after_commits={} before_events={} after_events={}",
-        initial_current.2, after_cursor.2, initial_current.3, after_cursor.3
+        "actual_source_cursor_required_cache_observation before={initial_current:?} after={after_cursor:?}"
     );
     assert_eq!(
         after_cursor, initial_current,

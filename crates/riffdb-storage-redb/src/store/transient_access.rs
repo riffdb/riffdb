@@ -2,8 +2,6 @@
 use super::*;
 use crate::command_locator_read;
 use crate::transient::CommandDerivedLocator;
-#[cfg(test)]
-use crate::transient::TransientIndexes;
 use riffdb_storage_api::{
     CommandDerivedIndexKindV1, StoredCommandCapsuleV2, StoredCommandSegmentV1,
     StoredServiceAuditRecordV1,
@@ -14,19 +12,13 @@ impl RedbOperationalPorts {
         &self.shared.path
     }
 
+    /// The number of undelivered events (pending, delivering or dead
+    /// letter) in a freshly pinned composite view: a count of its
+    /// `OUTBOX_PENDING` ranges, proportional to the backlog (ADR-0420
+    /// Amendment 1 decision 4).
     pub(crate) fn pending_outbox_delivery_count(&self) -> Result<u64, StorageError> {
         let _lease = self.acquire_indexed_read_lease()?;
-        let indexes = self
-            .shared
-            .transient_indexes
-            .read()
-            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
-        match &*indexes {
-            TransientIndexState::Ready(indexes) => indexes
-                .undelivered_outbox_count()
-                .ok_or_else(|| storage_error(StorageErrorKind::Unavailable)),
-            _ => Err(storage_error(StorageErrorKind::Unavailable)),
-        }
+        crate::outbox_pending::undelivered_count(&self.begin_composite_read()?)
     }
 
     fn locator_scope(&self) -> Option<u64> {
@@ -110,9 +102,12 @@ impl RedbOperationalPorts {
             .unwrap()
             .insert(key.as_slice(), encoded)
             .unwrap();
-        crate::command_locators::insert_segment_rows(
+        let rows = crate::command_locators::segment_rows(segment).unwrap();
+        crate::command_locators::insert_segment_rows(write.command_locator_transaction(), &rows)
+            .unwrap();
+        crate::outbox_pending::insert_pending(
             write.command_locator_transaction(),
-            &crate::command_locators::segment_rows(segment).unwrap(),
+            &crate::outbox_pending::segment_event_keys(&rows),
         )
         .unwrap();
         let allocator = crate::codec::encode_application_sequence_allocator_v1(
@@ -301,26 +296,21 @@ mod tests {
 
     // req: END-007, END-008
     #[test]
-    fn delivery_cardinality_never_rebuilds_or_turns_an_unknown_index_into_zero() {
+    fn delivery_cardinality_reads_durable_rows_without_any_build() {
         let directory = crate::test_path::ScopedDirectory::new("outbox-count-only");
-        let store = RedbStore::open(directory.join("db.redb")).unwrap();
-        let ports = RedbOperationalPorts {
+        let mut store = RedbStore::open(directory.join("db.redb")).unwrap();
+        store
+            .initialize_database(
+                riffdb_types::DatabaseId::from_unix_milliseconds_and_random(1, [7; 10]).unwrap(),
+            )
+            .unwrap();
+        let ports = RedbDormantPorts {
             shared: store.shared,
-        };
-        assert_eq!(
-            ports
-                .shared_ports()
-                .pending_outbox_delivery_count()
-                .unwrap_err()
-                .kind(),
-            StorageErrorKind::Unavailable
-        );
-        assert!(matches!(
-            *ports.shared.transient_indexes.read().unwrap(),
-            TransientIndexState::Dormant
-        ));
-        *ports.shared.transient_indexes.write().unwrap() =
-            TransientIndexState::Ready(TransientIndexes::default());
+        }
+        .into_operational_after_catalog_validation()
+        .unwrap();
+        // ADR-0420 Amendment 1: the count is a range count of the view's
+        // OUTBOX_PENDING rows, answered at once with nothing to build.
         assert_eq!(
             ports
                 .shared_ports()
@@ -328,18 +318,5 @@ mod tests {
                 .unwrap(),
             0
         );
-        *ports.shared.transient_indexes.write().unwrap() = TransientIndexState::Invalid;
-        assert_eq!(
-            ports
-                .shared_ports()
-                .pending_outbox_delivery_count()
-                .unwrap_err()
-                .kind(),
-            StorageErrorKind::Unavailable
-        );
-        assert!(matches!(
-            *ports.shared.transient_indexes.read().unwrap(),
-            TransientIndexState::Invalid
-        ));
     }
 }

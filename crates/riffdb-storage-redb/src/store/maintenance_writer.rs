@@ -139,7 +139,7 @@ impl RedbWriteAccess {
         results: Vec<riffdb_storage_api::ServiceAuditAppendResult>,
         prune: Option<RetentionPrunePublication>,
         source_cut: Option<crate::journal::SourceReclamationProof>,
-        mut transition: Option<JournaledTransition>,
+        transition: Option<JournaledTransition>,
     ) -> Result<RedbSubmittedServiceAuditFence, StorageError> {
         let began = std::time::Instant::now();
         let sealed_at;
@@ -149,9 +149,6 @@ impl RedbWriteAccess {
             Some(JournaledTransition::Outbox { .. } | JournaledTransition::EventConsumer(_))
             | None => None,
         };
-        let transient_delta = transition
-            .as_mut()
-            .and_then(JournaledTransition::take_delta);
         let ownership = self
             .ownership
             .take()
@@ -647,7 +644,6 @@ impl RedbWriteAccess {
                 audit_count,
                 prune,
                 source_reclamation: source_cut.is_some(),
-                transient_delta,
                 encoded_bytes,
                 predecessor_sequence,
                 covered_sequence,
@@ -695,11 +691,11 @@ impl RedbWriteAccess {
 pub(crate) enum JournaledTransition {
     /// `count` saga row transitions (`ADR-0354`).
     Saga(usize),
-    /// `count` outbox status transitions and their pending-outbox index delta
-    /// (`ADR-0418`).
+    /// `count` outbox status transitions (`ADR-0418`); their pending-outbox
+    /// rows are derived overlay entries of the same frame (ADR-0420
+    /// Amendment 1).
     Outbox {
         count: usize,
-        delta: Option<TransientIndexDelta>,
         label: TransitionLabel,
     },
     /// One event-consumer transition (`ADR-0418`).
@@ -718,13 +714,6 @@ impl JournaledTransition {
         match self {
             Self::Saga(_) => None,
             Self::Outbox { label, .. } | Self::EventConsumer(label) => Some(*label),
-        }
-    }
-
-    fn take_delta(&mut self) -> Option<TransientIndexDelta> {
-        match self {
-            Self::Outbox { delta, .. } => delta.take(),
-            Self::Saga(_) | Self::EventConsumer(_) => None,
         }
     }
 

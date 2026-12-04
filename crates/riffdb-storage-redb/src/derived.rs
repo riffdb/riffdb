@@ -62,7 +62,6 @@ use crate::layout::{
     PROJECTION_STATE,
 };
 use crate::store::{RedbOperationalPorts, RedbReadAccess};
-use crate::transient::TransientIndexDelta;
 
 impl OutboxRepository for RedbOperationalPorts {
     fn supports_outbox_succeed_groups(&self) -> bool {
@@ -106,9 +105,8 @@ impl OutboxRepository for RedbOperationalPorts {
     }
 
     fn has_undelivered_outbox(&self) -> Result<bool, StorageError> {
-        self.shared.ensure_transient_indexes_ready()?;
         let _lease = self.acquire_indexed_read_lease()?;
-        self.undelivered_outbox_page(None, 1)
+        crate::outbox_pending::undelivered_page(&self.begin_composite_read()?, None, 1)
             .map(|(event_ids, _)| !event_ids.is_empty())
     }
 
@@ -137,13 +135,13 @@ impl OutboxRepository for RedbOperationalPorts {
         &self,
         request: UndeliveredOutboxStatusScanRequestV1,
     ) -> Result<UndeliveredOutboxStatusScanV1, StorageError> {
-        self.shared.ensure_transient_indexes_ready()?;
         let _lease = self.acquire_indexed_read_lease()?;
-        // The transient index gates derived-component availability only. The
-        // recovery page itself is always read and proven from durable tables.
-        let _ = self.undelivered_outbox_page(None, 0)?;
+        // The page, its fence and every item come from one composite view
+        // (ADR-0420 Amendment 1 decision 4).
         let transaction = self.begin_composite_read()?;
-        let inclusive_upper = request.inclusive_upper().or(self.outbox_intent_last()?);
+        let inclusive_upper = request
+            .inclusive_upper()
+            .or(crate::outbox_pending::intent_last(&transaction)?);
         let Some(inclusive_upper) = inclusive_upper else {
             if !transaction
                 .read_range_to(JournalTable::OutboxStatus, &[], None, 1)?
@@ -163,8 +161,11 @@ impl OutboxRepository for RedbOperationalPorts {
         }
 
         let wanted = usize::from(request.limit().get().get());
-        let (source, indexed_has_more) =
-            self.undelivered_outbox_page(request.after(), wanted.saturating_add(1))?;
+        let (source, indexed_has_more) = crate::outbox_pending::undelivered_page(
+            &transaction,
+            request.after(),
+            wanted.saturating_add(1),
+        )?;
         let mut items = Vec::with_capacity(wanted);
         let mut encoded_bytes = 0usize;
         let mut has_more = indexed_has_more;
@@ -285,11 +286,13 @@ impl RedbOperationalPorts {
         limit: OutboxPageLimit,
         segments: &SegmentMemo,
     ) -> Result<PendingOutboxScanV1, StorageError> {
-        self.shared.ensure_transient_indexes_ready()?;
         let _lease = self.acquire_indexed_read_lease()?;
         let wanted = usize::from(limit.get().get());
-        let (event_ids, mut has_more) = self.pending_outbox_page(after, wanted)?;
+        // The page and every item come from one composite view (ADR-0420
+        // Amendment 1 decision 4).
         let transaction = self.begin_composite_read()?;
+        let (event_ids, mut has_more) =
+            crate::outbox_pending::pending_page(&transaction, after, wanted)?;
         let mut items = Vec::with_capacity(wanted);
         let mut encoded_bytes = 0usize;
 
@@ -380,19 +383,7 @@ impl RedbOperationalPorts {
             return Ok(OutboxTransitionResultV1::StateChanged(observed));
         }
         write.put(expected, updated)?;
-        write.commit(
-            TransientIndexDelta::PendingOutboxMembership {
-                event_id,
-                was_pending: expected.is_pending(),
-                pending: updated.state().is_pending(),
-                was_undelivered: status_is_undelivered(expected),
-                undelivered: !matches!(
-                    updated.state(),
-                    riffdb_storage_api::OutboxDeliveryStateV1::Delivered { .. }
-                ),
-            },
-            label,
-        )?;
+        write.commit(label, None)?;
         Ok(OutboxTransitionResultV1::Applied(updated.clone()))
     }
 }
@@ -2603,13 +2594,17 @@ contract Recovery version 1 {
                 );
             }
         }
+        // ADR-0420 Amendment 1: each planted intent enters state 1.
+        crate::outbox_pending::insert_pending(
+            transaction.command_locator_transaction(),
+            &events
+                .iter()
+                .map(|event| encode_event_key(event.event_id()).to_vec())
+                .collect::<Vec<_>>(),
+        )
+        .expect("seed pending-outbox rows");
         access
-            .commit_for_with_delta(
-                RedbTestOperation::CommandBatch,
-                Some(TransientIndexDelta::PendingOutboxInserted(
-                    events.iter().map(StoredDurableEventV1::event_id).collect(),
-                )),
-            )
+            .commit_for(RedbTestOperation::CommandBatch)
             .expect("commit seed transaction");
     }
 
@@ -2864,8 +2859,6 @@ contract Recovery version 1 {
         let reopened = dormant
             .into_operational_after_catalog_validation()
             .expect("rebuild transient indexes");
-        // Outbox membership is built lazily off readiness; join that build.
-        reopened.shared.await_outbox_indexes_for_test().unwrap();
         let limit = OutboxPageLimit::new(NonZeroU16::new(5).expect("nonzero")).expect("limit");
         let PendingOutboxScanV1::ExactEnd { items } = reopened
             .scan_pending_outbox(None, limit)
@@ -2905,7 +2898,7 @@ contract Recovery version 1 {
 
     // req: END-007, END-008
     #[test]
-    fn malformed_delivery_status_degrades_outbox_without_blocking_core_activation() {
+    fn malformed_delivery_status_is_typed_corruption_without_blocking_core_activation() {
         let (path, ports) = operational("outbox-index-degraded");
         let event_id = seed_command(&ports, CommitSequence::first(), 1)[0].event_id();
         let access = ports.begin_write().expect("begin corruption transaction");
@@ -2937,30 +2930,32 @@ contract Recovery version 1 {
         drop(commits);
         drop(transaction);
 
+        // ADR-0420 Amendment 1: no in-memory index exists to degrade. The
+        // durable pending row still names the event, and reading its
+        // malformed status is typed corruption, never absence.
         let limit = OutboxPageLimit::new(NonZeroU16::MIN).expect("limit");
         assert_eq!(
             reopened
                 .scan_pending_outbox(None, limit)
-                .expect_err("degraded outbox index is unavailable")
+                .expect_err("a malformed status is corrupt")
                 .kind(),
-            StorageErrorKind::Unavailable
+            StorageErrorKind::CorruptData
         );
         assert_eq!(
             reopened
                 .shared_ports()
                 .pending_outbox_delivery_count()
-                .unwrap_err()
-                .kind(),
-            StorageErrorKind::Unavailable
+                .expect("the count reads only pending-outbox rows"),
+            1
         );
         assert_eq!(
             reopened
                 .scan_undelivered_outbox_statuses(UndeliveredOutboxStatusScanRequestV1::initial(
                     None, limit
                 ),)
-                .expect_err("degraded undelivered index is unavailable")
+                .expect_err("a malformed undelivered status is corrupt")
                 .kind(),
-            StorageErrorKind::Unavailable
+            StorageErrorKind::CorruptData
         );
     }
 

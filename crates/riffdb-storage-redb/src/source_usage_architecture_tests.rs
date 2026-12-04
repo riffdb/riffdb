@@ -784,8 +784,12 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // Renewed for WP-1015 (ADR-0420 decision 5): the locator capability
         // and pending-metadata commit paths left; every receipt commits
         // through the source-usage footprint. No table recipe changed.
+        // Renewed for WP-1015 (ADR-0420 Amendment 1): a receipt's COMMITS,
+        // OUTBOX and OUTBOX_STATUS mutations also derive the engine-derived
+        // OUTBOX_PENDING rows in the same transaction, and the inventory
+        // admits both engine-derived tables. No source-table recipe changed.
         "changelog_v3_write.rs",
-        "7f6e35fa4ea4cae80619ab5ab4b47a66521f94bf488fec1b2bf6e01e5957fcc3",
+        "6edc23cb7d12632392481dfd16cd62adfcfe4267a53940738024c6c4b293715c",
     ),
     (
         // Renewed for WP-998 (ADR-0399): `BYTE_TABLES` is now compiled only
@@ -794,8 +798,12 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // Renewed for WP-1015 (ADR-0420 decision 1): a fresh store creates
         // the engine-derived COMMAND_LOCATORS table; no source-table recipe
         // changed.
+        // Renewed for WP-1015 (ADR-0420 Amendment 1): a fresh store also
+        // creates the engine-derived OUTBOX_PENDING table, named with
+        // COMMAND_LOCATORS in ENGINE_DERIVED_TABLES; no source-table recipe
+        // changed.
         "layout.rs",
-        "1bc7c70378b6c2d572074c46671c79f3d2892df4de67fcc73ba96df76e28ff0d",
+        "0b81ea9193e3d9d2d9001057fbcfc1eb078fd64221a9388f213e2c6d0c9b00fe",
     ),
     (
         // Renewed for WP-998 (ADR-0399): the `cut` module declaration is
@@ -902,8 +910,11 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // cache scope; no source-table recipe changed.
         // Renewed for WP-1015 (ADR-0420 decision 5): locator generation,
         // capability, builder and sidecar code left; no table recipe changed.
+        // Renewed for WP-1015 (ADR-0420 Amendment 1): the transient outbox
+        // index, its deltas and lazy builder left; outbox reads are durable
+        // OUTBOX_PENDING ranges. No table recipe changed.
         "store.rs",
-        "46aae379fa2a468af247cb1fa71b8bfb8d8951e87fe18f75cf5716bb7862ec0d",
+        "3db43bb26831198d932300c616c2fd7323f65560dd3cf1cf596166805cb58c15",
     ),
     (
         // Renewed for WP-978 (ADR-0399): `SourceCreation::LegacyFixture`,

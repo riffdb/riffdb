@@ -43,7 +43,6 @@ impl<'a> OutboxWrite<'a> {
             )?;
             (access, None)
         };
-        access.ensure_outbox_indexes_available()?;
         let segments = page.map_or_else(|| Segments::Own(SegmentMemo::default()), Segments::Page);
         Ok(Self {
             ports,
@@ -106,11 +105,17 @@ impl<'a> OutboxWrite<'a> {
             let mut statuses = transaction.open_table(OUTBOX_STATUS).map_err(table_error)?;
             let previous = statuses
                 .insert(key.as_slice(), encoded.as_bytes())
-                .map_err(precommit_storage_error)?;
-            require_prior(
-                expected,
-                previous.as_ref().map(|previous| previous.value()),
-                event_id,
+                .map_err(precommit_storage_error)?
+                .map(|previous| previous.value().to_vec());
+            drop(statuses);
+            require_prior(expected, previous.as_deref(), event_id)?;
+            // ADR-0420 Amendment 1: the direct transition moves the event's
+            // pending-outbox row in this same transaction, outside capture.
+            crate::outbox_pending::apply_status_change(
+                transaction.command_locator_transaction(),
+                &key,
+                previous.as_deref(),
+                Some(encoded.as_bytes()),
             )?;
         }
         self.staged += 1;
@@ -122,14 +127,15 @@ impl<'a> OutboxWrite<'a> {
         self.access.abort()
     }
 
-    /// Commits every staged status as one transition each and applies
-    /// `delta` to the pending-outbox index: at publication for a journaled
-    /// frame, at commit for the direct transaction. Returns only once the
-    /// write is durable and visible.
+    /// Commits every staged status as one transition each; each status put
+    /// moves its event's `OUTBOX_PENDING` row in the same frame's derived
+    /// overlay entries, or in the direct transaction (ADR-0420 Amendment 1).
+    /// `combined` names a combined frame's success and claim counts, for its
+    /// census. Returns only once the write is durable and visible.
     pub(super) fn commit(
         self,
-        delta: TransientIndexDelta,
         label: TransitionLabel,
+        combined: Option<(usize, usize)>,
     ) -> Result<(), StorageError> {
         if self.staged == 0 {
             return Err(storage_error(StorageErrorKind::InvariantViolation));
@@ -142,12 +148,6 @@ impl<'a> OutboxWrite<'a> {
                 std::time::Instant::now(),
             );
             let staged = self.staged;
-            let combined = match &delta {
-                TransientIndexDelta::OutboxSucceededAndClaimed { succeeded, claimed } => {
-                    Some((succeeded.len(), claimed.len()))
-                }
-                _ => None,
-            };
             census.observe_decodes(
                 self.segments
                     .memo()
@@ -157,7 +157,6 @@ impl<'a> OutboxWrite<'a> {
             self.access
                 .submit_journaled_transition(JournaledTransition::Outbox {
                     count: staged,
-                    delta: Some(delta),
                     label,
                 })?;
             match combined {
@@ -166,8 +165,7 @@ impl<'a> OutboxWrite<'a> {
             }
             Ok(())
         } else {
-            self.access
-                .commit_for_with_delta(RedbTestOperation::OutboxTransition, Some(delta))
+            self.access.commit_for(RedbTestOperation::OutboxTransition)
         }
     }
 }

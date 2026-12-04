@@ -30,6 +30,13 @@ pub(super) fn retention_prune_mutation_is_closed(mutation: &JournalMutation) -> 
                 && mutation.expected_hash().is_some()
                 && crate::command_locators::decode_key_kind(mutation.key()).is_ok()
         }
+        // ADR-0420 Amendment 1 decision 5: a checked delete of a pruned
+        // event's remaining pending-outbox row.
+        JournalTable::OutboxPending => {
+            mutation.value().is_none()
+                && mutation.expected_hash().is_some()
+                && crate::outbox_pending::decode_key(mutation.key()).is_ok()
+        }
         _ => false,
     }
 }
@@ -91,6 +98,20 @@ impl RetentionPruneShape {
             JournalTable::Events | JournalTable::Outbox | JournalTable::OutboxStatus => {
                 match crate::keys::decode_event_key(mutation.key()) {
                     Ok(event) => {
+                        let sequence = event.commit_sequence().get();
+                        self.event_bounds = Some(
+                            self.event_bounds
+                                .map_or((sequence, sequence), |(low, high)| {
+                                    (low.min(sequence), high.max(sequence))
+                                }),
+                        );
+                    }
+                    Err(_) => self.invalid = true,
+                }
+            }
+            JournalTable::OutboxPending => {
+                match crate::outbox_pending::decode_key(mutation.key()) {
+                    Ok((_, event)) => {
                         let sequence = event.commit_sequence().get();
                         self.event_bounds = Some(
                             self.event_bounds

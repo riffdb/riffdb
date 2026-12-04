@@ -417,6 +417,18 @@ impl PreparedPrune {
                 &key,
             )?;
         }
+        // ADR-0420 Amendment 1 decision 5: any pending-outbox row that remains
+        // for a pruned event, in any state, is an explicit delete with its
+        // before-image. Each row read must be well formed.
+        for state in crate::outbox_pending::STATES {
+            let start = crate::outbox_pending::encode_key(state, &lower);
+            let end = crate::outbox_pending::encode_key(state, &exclusive);
+            for (key, value) in bounded_rows(&read, JournalTable::OutboxPending, &start, &end)? {
+                crate::outbox_pending::decode_key(&key)?;
+                crate::outbox_pending::decode_value(&value)?;
+                views.remove(JournalTable::OutboxPending, &key)?;
+            }
+        }
         views.remove(
             JournalTable::Meta,
             META_VALIDATED_PREFIX_CHECKPOINT.as_bytes(),

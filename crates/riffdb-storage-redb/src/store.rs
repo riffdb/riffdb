@@ -204,7 +204,6 @@ use crate::layout::{
 };
 use crate::locator_memory::LocatorAllocationClass;
 use crate::media::{DynStorageBackend, JournalMedia, RealJournalMedia, RedbStorageMedia};
-use crate::transient::{TransientIndexDelta, TransientIndexState, TransientIndexes};
 
 /// Fixed redb page-cache budget for the derived sidecar.
 ///
@@ -644,8 +643,6 @@ pub(crate) struct SharedRedb {
     /// This open's process-unique scope in the ADR-0420 locator and payload
     /// caches.
     pub(crate) locator_cache_scope: u64,
-    transient_indexes: RwLock<TransientIndexState>,
-    outbox_index_builder: Mutex<outbox_index_builder::OutboxIndexBuilder>,
     /// True only after this handle's startup validation session finished with
     /// ZERO structural findings of any scope. Gates every validated-prefix
     /// checkpoint write (ADR-0019 A1: a finding of any severity vetoes the
@@ -1252,9 +1249,8 @@ impl SharedRedb {
     /// `Delivering` is written only by a delivery worker holding a lease, and an
     /// event with no `OUTBOX_STATUS` row canonically means never-attempted
     /// `Pending` (SPEC 8.6). So `Delivering` is a subset of `OUTBOX_STATUS`
-    /// rows, and this probe never consults `COMMITS`, the undelivered set, or
-    /// the transient population indexes — it cannot reach
-    /// `ensure_transient_indexes_ready` and therefore cannot trigger a rebuild.
+    /// rows, and this probe never consults `COMMITS` or the pending-outbox
+    /// rows.
     ///
     /// Bounded three ways, in cost order: redb reports the row count from table
     /// metadata (no walk); an empty table proves absence outright; and a
@@ -1620,14 +1616,6 @@ impl SharedRedb {
         self.republish_test_root()?;
         // A raw root, not a published composite view, so no view outlives
         // this fixture step.
-        let access = RedbReadAccess::Current(self.capture_checkpoint_root()?);
-        let indexes = TransientIndexes::build_from_view(&access, &|| false)?;
-        drop(access);
-        *self
-            .transient_indexes
-            .write()
-            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))? =
-            TransientIndexState::Ready(indexes);
         Ok(())
     }
 
@@ -1859,7 +1847,6 @@ pub struct RedbDurabilityEpoch {
     shared: Arc<SharedRedb>,
     lease: Option<ExclusiveLease>,
     applied: Vec<riffdb_storage_api::UnpublishedAuditedBatchV1>,
-    transient_deltas: Vec<TransientIndexDelta>,
     command_count: usize,
     last_sequence: Option<riffdb_types::CommitSequence>,
     semantic_bytes: usize,
@@ -1978,7 +1965,6 @@ enum PendingPublicationPayload {
 
 struct CommandPublication {
     successor: CheckpointRootOwner,
-    transient_deltas: Vec<TransientIndexDelta>,
     command_count: usize,
     encoded_bytes: usize,
     first_sequence: CommitSequence,
@@ -1999,9 +1985,6 @@ struct ServiceAuditPublication {
     audit_count: usize,
     prune: Option<RetentionPrunePublication>,
     source_reclamation: bool,
-    /// The pending-outbox index delta of a journaled outbox transition,
-    /// applied at publication in frame order (`ADR-0418` decision 4).
-    transient_delta: Option<TransientIndexDelta>,
     successor: CheckpointRootOwner,
     transition_count: usize,
     encoded_bytes: usize,
@@ -2169,7 +2152,6 @@ pub struct RedbSubmittedCommandFence {
     receipt: Option<crate::journal::JournalFenceReceipt>,
     successor: CheckpointRootOwner,
     applied: Vec<riffdb_storage_api::UnpublishedAuditedBatchV1>,
-    transient_deltas: Vec<TransientIndexDelta>,
     command_count: usize,
     last_sequence: CommitSequence,
     predecessor_administration_sequence: Option<AdministrationSequence>,
@@ -3067,7 +3049,6 @@ impl RedbStore {
                 0,
             ]);
         }
-        self.shared.stop_outbox_index_builder();
         let drain_us = saturating_elapsed_microseconds(started);
         let Ok(_lease) = self.acquire_mutation_lease() else {
             self.shared.note_clean_close_write_failure();
@@ -3276,21 +3257,9 @@ fn activate_operational_ports(
             crate::primary_admission_roots::read_source_admission(&read)?;
         }
     }
-    // Command locators are durable rows read through each reader's own view
-    // (ADR-0420 decision 9): activation performs no locator or population
-    // work. Three one-row probes prove empty outbox membership; otherwise it
-    // is built lazily on its first use.
-    let access = shared.begin_composite_operational_read()?;
-    if let Some(indexes) = TransientIndexes::empty_in_view(&access)? {
-        let mut state = shared
-            .transient_indexes
-            .write()
-            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
-        if matches!(*state, TransientIndexState::Dormant) {
-            *state = TransientIndexState::Ready(indexes);
-        }
-    }
-    drop(access);
+    // Command locators and pending-outbox rows are durable rows read through
+    // each reader's own view (ADR-0420 decision 9, Amendment 1 decision 5):
+    // activation performs no locator, outbox or population work.
     Ok(RedbOperationalPorts { shared })
 }
 
@@ -3419,8 +3388,8 @@ impl RedbOperationalPorts {
     /// Synchronous population-index rebuilds performed on startup/read paths.
     ///
     /// Always zero: activation and request paths never scan population
-    /// authority synchronously (ADR-0420 decision 9). Outbox membership is
-    /// built only by its lazily started background owner, not counted here.
+    /// authority (ADR-0420 decision 9), and outbox enumeration reads durable
+    /// `OUTBOX_PENDING` ranges, so nothing is ever rebuilt (Amendment 1).
     #[doc(hidden)]
     #[must_use]
     pub fn transient_index_rebuilds(&self) -> u64 {
@@ -3919,7 +3888,6 @@ impl RedbOperationalPorts {
             shared: Arc::clone(&self.shared),
             lease: Some(lease),
             applied: Vec::new(),
-            transient_deltas: Vec::new(),
             command_count: 0,
             last_sequence: None,
             semantic_bytes: 0,
@@ -4071,37 +4039,6 @@ impl RedbOperationalPorts {
             .mutation_gate
             .acquire()
             .map(|lease| RedbIndexedReadLease::Direct { _lease: lease })
-    }
-
-    pub(crate) fn pending_outbox_page(
-        &self,
-        after: Option<riffdb_types::EventId>,
-        limit: usize,
-    ) -> Result<(Vec<riffdb_types::EventId>, bool), StorageError> {
-        self.shared.pending_outbox_page(after, limit)
-    }
-
-    pub(crate) fn undelivered_outbox_page(
-        &self,
-        after: Option<riffdb_types::EventId>,
-        limit: usize,
-    ) -> Result<(Vec<riffdb_types::EventId>, bool), StorageError> {
-        self.shared.undelivered_outbox_page(after, limit)
-    }
-
-    pub(crate) fn outbox_intent_last(&self) -> Result<Option<riffdb_types::EventId>, StorageError> {
-        self.shared.ensure_transient_indexes_ready()?;
-        let state = self
-            .shared
-            .transient_indexes
-            .read()
-            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
-        match &*state {
-            TransientIndexState::Ready(indexes) => indexes
-                .outbox_intent_last()
-                .ok_or_else(|| storage_error(StorageErrorKind::Unavailable)),
-            _ => Err(storage_error(StorageErrorKind::Unavailable)),
-        }
     }
 
     pub(crate) fn partition_event_route_page(
@@ -4544,7 +4481,7 @@ impl RedbWriteAccess {
     }
 
     pub(crate) fn commit_for(self, operation: RedbTestOperation) -> Result<(), StorageError> {
-        self.commit_with_observations(operation, None, 0)
+        self.commit_with_observations(operation, 0)
     }
 
     /// Commits one execution-failure terminalization, counting the terminal
@@ -4557,15 +4494,7 @@ impl RedbWriteAccess {
     /// `idempotency_count` one too high. Because this is the only lane that
     /// writes such a row, this is the only counting site.
     pub(crate) fn commit_execution_failure(self) -> Result<(), StorageError> {
-        self.commit_with_observations(RedbTestOperation::ExecutionFailure, None, 1)
-    }
-
-    pub(crate) fn commit_for_with_delta(
-        self,
-        operation: RedbTestOperation,
-        delta: Option<TransientIndexDelta>,
-    ) -> Result<(), StorageError> {
-        self.commit_with_observations(operation, delta, 0)
+        self.commit_with_observations(RedbTestOperation::ExecutionFailure, 1)
     }
 
     /// The redb-`Immediate` control-plane commit lane.
@@ -4577,7 +4506,6 @@ impl RedbWriteAccess {
     fn commit_with_observations(
         mut self,
         operation: RedbTestOperation,
-        delta: Option<TransientIndexDelta>,
         execution_failure_rows: u64,
     ) -> Result<(), StorageError> {
         let _commit_span = self.shared.outbox_stage_census.measure(
@@ -4601,18 +4529,14 @@ impl RedbWriteAccess {
             .take()
             .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
         let prepared = transaction.finish().inspect_err(|_| {
-            // Receipt refusal drops/aborts this transaction before any commit.
-            // No transient delta has been applied; keep the valid published
-            // indexes and let Drop restore the original journal source.
+            // Receipt refusal drops/aborts this transaction before any commit;
+            // Drop restores the original journal source.
         })?;
-        if let Err(error) = prepared.commit(&self.shared) {
-            self.invalidate_transient_indexes();
-            // `commit_durable` fences writes on any commit error, and a fenced
-            // handle can no longer pass `ensure_writable`, so no checkpoint is
-            // ever built from the census after a commit whose rows may or may
-            // not have landed.
-            return Err(error);
-        }
+        // `commit_durable` fences writes on any commit error, and a fenced
+        // handle can no longer pass `ensure_writable`, so no checkpoint is
+        // ever built from the census after a commit whose rows may or may not
+        // have landed.
+        prepared.commit(&self.shared)?;
         // The engine committed the carried hold advances: they are recorded
         // now, before any post-commit step that can fail, so the offers'
         // persisted bytes match the store even when a later step fences
@@ -4622,28 +4546,17 @@ impl RedbWriteAccess {
         }
         if let Err(error) = self.shared.refresh_durable_read_frontier() {
             self.shared.fence_writes(error.capacity_refusal());
-            self.invalidate_transient_indexes();
             return Err(error);
         }
         if let Some(runtime) = self.journal_checkpoint.take()
             && let Err(error) = self.shared.finish_journal_checkpoint(runtime)
         {
             self.shared.fence_writes(error.capacity_refusal());
-            self.invalidate_transient_indexes();
             return Err(error);
         }
         for _ in 0..execution_failure_rows {
             self.shared.note_terminal_execution_failure_row();
         }
-        let mut state = self
-            .shared
-            .transient_indexes
-            .write()
-            .map_err(|_| storage_error(StorageErrorKind::CommitStatusUnknown))?;
-        if let Some(delta) = delta {
-            state.publish(delta);
-        }
-        drop(state);
         if let Some(controller) = &self.shared.test_controller
             && let Err(error) = controller.after_commit(operation)
         {
@@ -4658,7 +4571,6 @@ impl RedbWriteAccess {
         mut self,
         applied: riffdb_storage_api::UnpublishedAuditedBatchV1,
         metrics: riffdb_storage_api::StagedBatchMetrics,
-        delta: Option<TransientIndexDelta>,
     ) -> Result<RedbDurabilityEpoch, StorageError> {
         let Some(RedbWriteOwnership::Epoch(epoch)) = self.ownership.take() else {
             return Err(storage_error(StorageErrorKind::InvariantViolation));
@@ -4719,16 +4631,7 @@ impl RedbWriteAccess {
             .checked_add(1)
             .ok_or_else(|| storage_error(StorageErrorKind::LimitExceeded))?;
         epoch.applied.push(applied);
-        if let Some(delta) = delta {
-            epoch.transient_deltas.push(delta);
-        }
         Ok(epoch)
-    }
-
-    fn invalidate_transient_indexes(&self) {
-        if let Ok(mut state) = self.shared.transient_indexes.write() {
-            *state = TransientIndexState::Invalid;
-        }
     }
 
     pub(crate) fn abort(mut self) -> Result<(), StorageError> {
@@ -4845,7 +4748,6 @@ impl RedbDurabilityEpoch {
 
     fn has_unpublished_state(&self) -> bool {
         !self.applied.is_empty()
-            || !self.transient_deltas.is_empty()
             || self.command_count != 0
             || self.last_sequence.is_some()
             || self.semantic_bytes != 0
@@ -5183,7 +5085,6 @@ impl RedbDurabilityEpoch {
                 .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
             let payload = PendingPublicationPayload::Command(CommandPublication {
                 successor: (successor).clone(),
-                transient_deltas: std::mem::take(&mut self.transient_deltas),
                 command_count: self.command_count,
                 encoded_bytes,
                 first_sequence,
@@ -5229,7 +5130,6 @@ impl RedbDurabilityEpoch {
             receipt,
             successor,
             applied: std::mem::take(&mut self.applied),
-            transient_deltas: std::mem::take(&mut self.transient_deltas),
             command_count: self.command_count,
             last_sequence,
             predecessor_administration_sequence,
@@ -5569,7 +5469,7 @@ impl SharedRedb {
 
     fn publish_pending_command(
         &self,
-        mut publication: CommandPublication,
+        publication: CommandPublication,
         fence: crate::journal::JournalFence,
     ) -> Result<(), StorageError> {
         if fence.covered_sequence != Some(publication.last_sequence)
@@ -5585,18 +5485,10 @@ impl SharedRedb {
         }
         self.after_test_commit(RedbTestOperation::CommandEpochTail)?;
         let published_snapshot = (publication.composite_successor).clone();
-        let mut transient = self
-            .transient_indexes
-            .write()
-            .map_err(|_| storage_error(StorageErrorKind::CommitStatusUnknown))?;
-        for delta in publication.transient_deltas.drain(..) {
-            transient.publish(delta);
-        }
         if let Err(error) = self.publish_composite_successor(
             &publication.composite_predecessor,
             publication.composite_successor,
         ) {
-            *transient = TransientIndexState::Invalid;
             self.fence_writes(error.capacity_refusal());
             return Err(error);
         }
@@ -5604,19 +5496,16 @@ impl SharedRedb {
             Ok(frontier) => frontier,
             Err(poisoned) => {
                 drop(poisoned.into_inner());
-                *transient = TransientIndexState::Invalid;
                 self.fence_writes(None);
                 return Err(storage_error(StorageErrorKind::CommitStatusUnknown));
             }
         };
         if frontier.is_none() {
-            *transient = TransientIndexState::Invalid;
             self.fence_writes(None);
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
         *frontier = Some((publication.successor).clone());
         drop(frontier);
-        drop(transient);
 
         let predecessor_application;
         {
@@ -5683,21 +5572,8 @@ impl SharedRedb {
             return Err(storage_error(StorageErrorKind::CommitStatusUnknown));
         }
         self.after_test_commit(publication.operation)?;
-        // Deltas and the composite view they describe publish under one
-        // transient guard, so an outbox build's captured view and its buffered
-        // deltas never overlap or leave a gap.
-        let mut transient = self
-            .transient_indexes
-            .write()
-            .map_err(|_| storage_error(StorageErrorKind::CommitStatusUnknown))?;
-        if let Some(delta) = publication.transient_delta {
-            transient.publish(delta);
-        }
         if let Some(prune) = publication.prune {
             self.publish_retention_watermark(prune.through.get());
-            transient.publish(TransientIndexDelta::HistoryPruned {
-                through: prune.through,
-            });
         }
         if publication.source_reclamation {
             changelog_source_control::crash_edge("reclamation-before-publication");
@@ -5707,11 +5583,9 @@ impl SharedRedb {
             &publication.composite_predecessor,
             publication.composite_successor,
         ) {
-            drop(transient);
             self.fence_writes(error.capacity_refusal());
             return Err(error);
         }
-        drop(transient);
         let mut frontier = match self.durable_read_frontier.write() {
             Ok(frontier) => frontier,
             Err(poisoned) => {
@@ -6790,11 +6664,6 @@ impl RedbSubmittedCommandFence {
             self.shared
                 .after_test_commit(RedbTestOperation::CommandEpochTail)?;
         }
-        let mut transient = self
-            .shared
-            .transient_indexes
-            .write()
-            .map_err(|_| storage_error(StorageErrorKind::CommitStatusUnknown))?;
         let mut frontier = self
             .shared
             .durable_read_frontier
@@ -6806,9 +6675,6 @@ impl RedbSubmittedCommandFence {
         }
         *frontier = Some((self.successor).clone());
         drop(frontier);
-        for delta in self.transient_deltas.drain(..) {
-            transient.publish(delta);
-        }
         Ok(())
     }
 
@@ -6838,9 +6704,6 @@ impl Drop for RedbSubmittedCommandFence {
     fn drop(&mut self) {
         if !self.completed {
             self.shared.fence_writes(None);
-            if let Ok(mut state) = self.shared.transient_indexes.write() {
-                *state = TransientIndexState::Invalid;
-            }
         }
     }
 }
@@ -6934,9 +6797,6 @@ impl Drop for RedbDurabilityEpoch {
     fn drop(&mut self) {
         if !self.completed && self.has_unpublished_state() {
             self.shared.fence_writes(None);
-            if let Ok(mut state) = self.shared.transient_indexes.write() {
-                *state = TransientIndexState::Invalid;
-            }
         }
     }
 }
@@ -7016,11 +6876,6 @@ impl RedbWriteAccess {
         merge_audit_sequences(&mut sequences, derived)?;
         Ok(sequences)
     }
-
-    pub(crate) fn ensure_outbox_indexes_available(&self) -> Result<(), StorageError> {
-        self.shared.pending_outbox_page(None, 0)?;
-        self.shared.undelivered_outbox_page(None, 0).map(|_| ())
-    }
 }
 
 fn merge_audit_sequences(
@@ -7053,48 +6908,6 @@ impl SharedRedb {
     fn note_audit_sequence_begin_read(&self) {
         if let Some(controller) = &self.test_controller {
             controller.observe_audit_sequence_begin_read();
-        }
-    }
-
-    fn pending_outbox_page(
-        self: &Arc<Self>,
-        after: Option<riffdb_types::EventId>,
-        limit: usize,
-    ) -> Result<(Vec<riffdb_types::EventId>, bool), StorageError> {
-        if limit == 0 {
-            return Ok((Vec::new(), false));
-        }
-        self.ensure_transient_indexes_ready()?;
-        let state = self
-            .transient_indexes
-            .read()
-            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
-        match &*state {
-            TransientIndexState::Ready(indexes) => indexes
-                .pending_outbox_page(after, limit)
-                .ok_or_else(|| storage_error(StorageErrorKind::Unavailable)),
-            _ => Err(storage_error(StorageErrorKind::Unavailable)),
-        }
-    }
-
-    fn undelivered_outbox_page(
-        self: &Arc<Self>,
-        after: Option<riffdb_types::EventId>,
-        limit: usize,
-    ) -> Result<(Vec<riffdb_types::EventId>, bool), StorageError> {
-        if limit == 0 {
-            return Ok((Vec::new(), false));
-        }
-        self.ensure_transient_indexes_ready()?;
-        let state = self
-            .transient_indexes
-            .read()
-            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
-        match &*state {
-            TransientIndexState::Ready(indexes) => indexes
-                .undelivered_outbox_page(after, limit)
-                .ok_or_else(|| storage_error(StorageErrorKind::Unavailable)),
-            _ => Err(storage_error(StorageErrorKind::Unavailable)),
         }
     }
 }
@@ -7198,6 +7011,7 @@ fn classify_table_names(
         "provenance_locators",
         "audit_by_request_locators",
         "command_locators",
+        "outbox_pending",
     ] {
         tables.remove(retired);
     }
@@ -7324,7 +7138,6 @@ fn frame_changelog_binding(
 
 impl Drop for SharedRedb {
     fn drop(&mut self) {
-        self.stop_outbox_index_builder();
         drop(
             self.idle_journal_lane
                 .get_mut()
@@ -7352,8 +7165,6 @@ use configured_source_open::{
 #[path = "store/source_usage_commit.rs"]
 mod source_usage_commit;
 
-#[path = "store/outbox_index_builder.rs"]
-mod outbox_index_builder;
 #[path = "source_usage_domain.rs"]
 pub(crate) mod source_usage_domain;
 #[path = "store/stage_local_write.rs"]

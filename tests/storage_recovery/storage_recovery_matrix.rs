@@ -91,6 +91,8 @@ mod changelog_compatibility;
 mod checkpoint_hold_advance;
 #[cfg(feature = "test-fixtures")]
 mod checkpoint_pipeline;
+#[path = "command_locators.rs"]
+mod command_locators;
 #[path = "covering_index_recovery.rs"]
 mod covering_index_recovery;
 #[cfg(feature = "test-fixtures")]
@@ -5621,6 +5623,19 @@ fn retention_deliver_outbox_status_batch(
             statuses
                 .insert(retention_event_key(sequence).as_slice(), encoded.as_bytes())
                 .expect("insert delivered status");
+            // A raw delivery also derives what materialization derives: a
+            // delivered event keeps no OUTBOX_PENDING row (ADR-0420
+            // Amendment 1), in any state.
+            let mut pending = write
+                .open_table(TableDefinition::<&[u8], &[u8]>::new("outbox_pending"))
+                .expect("outbox_pending");
+            for state in 1_u8..=3 {
+                let mut key = vec![state];
+                key.extend_from_slice(&retention_event_key(sequence));
+                pending
+                    .remove(key.as_slice())
+                    .expect("remove pending-outbox row");
+            }
         }
     }
     write.commit().expect("commit delivered status");

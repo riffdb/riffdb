@@ -42,14 +42,6 @@ pub(super) fn claim<'a>(
         let claim = &group.claims()[index];
         write.put(claim.expected(), claim.updated())?;
     }
-    write.commit(
-        TransientIndexDelta::OutboxClaimed(
-            matched
-                .iter()
-                .map(|&index| group.claims()[index].event_id())
-                .collect(),
-        ),
-        TransitionLabel::Claim,
-    )?;
+    write.commit(TransitionLabel::Claim, None)?;
     Ok(OutboxClaimGroupResultV1::Complete(completion))
 }

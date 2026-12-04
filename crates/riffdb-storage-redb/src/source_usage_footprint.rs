@@ -112,6 +112,7 @@ impl SourceUsageFootprint {
                 | T::EventConsumers
                 | T::EventConsumerDeliveries
                 | T::CommandLocators
+                | T::OutboxPending
                 | T::ApplicationInstallationCampaigns => {}
             }
         }

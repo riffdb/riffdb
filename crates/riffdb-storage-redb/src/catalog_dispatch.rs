@@ -130,6 +130,7 @@ pub(crate) fn exact_physical_tables(
                     | "provenance_locators"
                     | "audit_by_request_locators"
                     | "command_locators"
+                    | "outbox_pending"
             )
         })
         .collect();

@@ -103,10 +103,11 @@ fn replication_inventory_classifies_every_storage_namespace() {
         .list_tables()
         .unwrap()
         .map(|t| t.name().to_owned())
-        .filter(|name| name != "command_locators")
+        .filter(|name| !crate::layout::is_engine_derived_table(name))
         .collect();
-    // ADR-0420: COMMAND_LOCATORS is engine-derived, outside the catalog; every
-    // receiver derives its own rows from the segments it applies.
+    // ADR-0420: COMMAND_LOCATORS and OUTBOX_PENDING are engine-derived,
+    // outside the catalog; every receiver derives its own rows from the
+    // segments, intents and statuses it applies.
     assert_eq!(
         tables,
         catalog()

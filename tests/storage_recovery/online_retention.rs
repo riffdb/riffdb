@@ -65,8 +65,7 @@ fn assert_pruned(ports: &RedbOperationalPorts, sequence: u64) {
 /// ADR-0182 section 6 end to end on one live store: bounded whole-segment
 /// steps through the ordered writer advance the watermark toward the
 /// retained-sequence target, append a contiguous tombstone chain, delete the
-/// validated-prefix checkpoint, trim the warm transient indexes without a
-/// rebuild, keep every retained view, and leave a database that reopens
+/// validated-prefix checkpoint, rebuild nothing, keep every retained view, and leave a database that reopens
 /// clean and keeps accepting commands.
 #[test]
 fn online_retention_prunes_whole_segments_through_the_ordered_writer() {
@@ -83,12 +82,12 @@ fn online_retention_prunes_whole_segments_through_the_ordered_writer() {
 
     let ports =
         open_operational_completed_fixture(RedbStore::open(&path.0).expect("open live store"));
-    // Warm the transient indexes so the step's delta trims live state.
+    // Every event was delivered: no durable pending-outbox row remains.
     use riffdb_storage_api::OutboxRepository;
     assert!(
         !ports
             .has_undelivered_outbox()
-            .expect("warm the transient indexes")
+            .expect("read the pending-outbox rows")
     );
     let rebuilds = ports.transient_index_rebuilds();
     let retain = sequences(2 * GROUP);
@@ -157,7 +156,7 @@ fn online_retention_prunes_whole_segments_through_the_ordered_writer() {
     assert_eq!(
         ports.transient_index_rebuilds(),
         rebuilds,
-        "the step trimmed the warm indexes instead of invalidating them"
+        "the step rebuilds no index"
     );
     // The writer keeps serving: a new command commits above the watermark.
     commit_command_fixture(&ports, &command_fixture_at(GROUP * GROUPS + 1));

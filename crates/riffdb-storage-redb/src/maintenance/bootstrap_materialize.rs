@@ -201,11 +201,11 @@ impl RedbBootstrapMaterializer {
             .catalog_digest();
         let namespace_bound = crate::catalog_dispatch::namespaces(catalog)?.count();
         for (count, table) in read.list_tables().map_err(invalid)?.enumerate() {
-            if count > namespace_bound + 1 {
+            if count > namespace_bound + crate::layout::ENGINE_DERIVED_TABLES.len() {
                 return Err(corrupt());
             }
             if table.name() != PROGRESS.name()
-                && table.name() != crate::layout::COMMAND_LOCATORS.name()
+                && !crate::layout::is_engine_derived_table(table.name())
                 && !crate::catalog_dispatch::namespaces(catalog)?
                     .filter(|namespace| {
                         crate::catalog_dispatch::primary_physical_namespace(*namespace)

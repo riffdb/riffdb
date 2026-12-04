@@ -20,7 +20,6 @@ fn native_prune_then_outbox_drain_preserves_source_validation_qualification() {
     let opened = session.finish(structural, historical).unwrap();
     let (_, _, _, dormant) = opened.into_parts();
     let mut ports = dormant.into_operational_after_catalog_validation().unwrap();
-    ports.shared.await_outbox_indexes_for_test().unwrap();
     let outcomes_text = std::fs::read_to_string(directory.join("expected-outcomes.hex")).unwrap();
     assert!(outcomes_text.len() <= 64 * 1024);
     let frozen: Vec<_> = outcomes_text
@@ -240,7 +239,6 @@ fn eligible_native_extent_retries_after_global_barrier_release_without_scanning_
         let opened = session.finish(structural, historical).unwrap();
         let (_, _, _, dormant) = opened.into_parts();
         let mut ports = dormant.into_operational_after_catalog_validation().unwrap();
-        ports.shared.await_outbox_indexes_for_test().unwrap();
         let PendingOutboxScanV1::ExactEnd { items } = ports
             .scan_pending_outbox(
                 None,

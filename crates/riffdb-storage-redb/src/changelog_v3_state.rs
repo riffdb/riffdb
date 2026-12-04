@@ -70,6 +70,7 @@ fn validate_inventory(root: &CheckpointRoot, catalog: [u8; 32]) -> Result<(), St
                 | "provenance_locators"
                 | "audit_by_request_locators"
                 | "command_locators"
+                | "outbox_pending"
         ) {
             continue;
         }

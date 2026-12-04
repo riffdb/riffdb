@@ -343,12 +343,19 @@ pub fn mark_all_outbox_events_delivered_v1(
             );
             let encoded = riffdb_storage_api::proto_codec::encode_outbox_status_v1(&status)
                 .map_err(crate::error::codec_error)?;
-            statuses
-                .insert(
-                    crate::keys::encode_event_key(event_id).as_slice(),
-                    encoded.as_bytes(),
-                )
-                .map_err(precommit_storage_error)?;
+            let key = crate::keys::encode_event_key(event_id);
+            let prior = statuses
+                .insert(key.as_slice(), encoded.as_bytes())
+                .map_err(precommit_storage_error)?
+                .map(|prior| prior.value().to_vec());
+            // ADR-0420 Amendment 1: the event's pending-outbox row follows
+            // its status in this same transaction.
+            crate::outbox_pending::apply_status_change(
+                &write,
+                key.as_slice(),
+                prior.as_deref(),
+                Some(encoded.as_bytes()),
+            )?;
             written += 1;
         }
     }
@@ -3445,7 +3452,7 @@ mod tests {
         );
         assert_eq!(
             sample.mutation_census().last().map(|entry| entry.table()),
-            Some("command_locators")
+            Some("outbox_pending")
         );
         let observed_mutations = sample
             .mutation_census()

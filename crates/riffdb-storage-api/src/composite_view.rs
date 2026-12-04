@@ -37,7 +37,7 @@ const OVERLAY_ENTRY_OVERHEAD: usize = OVERLAY_NODE_CONTROL_BYTES
     + 2 * OVERLAY_BYTE_CONTROL_BYTES
     + OVERLAY_FAMILY_CONTROL_BYTES
     + 128;
-const TABLE_COUNT: usize = 26;
+const TABLE_COUNT: usize = 27;
 
 /// Closed authoritative table catalog shared by journal overlays.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -96,6 +96,10 @@ pub enum CompositeTableV1 {
     /// Exact command locators derived from retained command segments
     /// (ADR-0420). Command frames never carry a put to this table.
     CommandLocators = 26,
+    /// Undelivered events by delivery state, derived from command segments,
+    /// outbox intents and their status rows (ADR-0420 Amendment 1). Frames
+    /// never carry a put to this table; only a prune frame carries a delete.
+    OutboxPending = 27,
 }
 
 impl CompositeTableV1 {
@@ -127,6 +131,7 @@ impl CompositeTableV1 {
         Self::EventConsumers,
         Self::EventConsumerDeliveries,
         Self::CommandLocators,
+        Self::OutboxPending,
     ];
 
     const fn index(self) -> usize {
@@ -137,7 +142,15 @@ impl CompositeTableV1 {
     /// command frames imply their puts rather than carrying them.
     #[must_use]
     pub const fn is_derived(self) -> bool {
-        matches!(self, Self::CommandLocators)
+        matches!(self, Self::CommandLocators | Self::OutboxPending)
+    }
+
+    /// Whether a derived row of this table may also be removed by the rows
+    /// that imply it (ADR-0420 Amendment 1: a status transition moves an
+    /// event's pending-outbox row between states).
+    #[must_use]
+    pub const fn admits_derived_delete(self) -> bool {
+        matches!(self, Self::OutboxPending)
     }
 }
 
@@ -476,7 +489,10 @@ impl CompositeFrameV1 {
         mut self,
         derived: Vec<CompositeMutationV1>,
     ) -> Result<Self, StorageValueError> {
-        if derived.iter().any(|mutation| !is_derived_put(mutation)) {
+        if derived
+            .iter()
+            .any(|mutation| !is_derived_mutation(mutation))
+        {
             return Err(StorageValueError::InvalidShape);
         }
         self.derived = derived;
@@ -756,6 +772,22 @@ impl CompositeMutationStage {
             return Err(StorageValueError::IdentityMismatch);
         }
         self.apply_after_current_validation(mutation, None, true)
+    }
+
+    /// Stages one derived delete the staged mutations imply (ADR-0420
+    /// Amendment 1): the removal of a derived row whose exact current bytes,
+    /// `current`, the caller resolved from this stage. Like a derived put it
+    /// is charged to the overlay and tracked in lineage, never part of the
+    /// frame. Only a table that admits derived deletes accepts one.
+    pub fn stage_derived_delete(
+        &mut self,
+        mutation: CompositeMutationV1,
+        current: &[u8],
+    ) -> Result<(), StorageValueError> {
+        if !is_derived_mutation(&mutation) || mutation.value().is_some() {
+            return Err(StorageValueError::InvalidShape);
+        }
+        self.apply_after_current_validation(mutation, Some(current), true)
     }
 
     /// The derived puts staged so far, in order.
@@ -2399,6 +2431,14 @@ fn is_derived_put(mutation: &CompositeMutationV1) -> bool {
     mutation.table().is_derived()
         && mutation.value().is_some()
         && mutation.expected_hash().is_none()
+}
+
+/// A derived put, or a checked delete of a table that admits derived deletes.
+fn is_derived_mutation(mutation: &CompositeMutationV1) -> bool {
+    is_derived_put(mutation)
+        || (mutation.table().admits_derived_delete()
+            && mutation.value().is_none()
+            && mutation.expected_hash().is_some())
 }
 
 fn validate_before_image(

@@ -41,8 +41,9 @@ pub(crate) fn has_recovery_roots(transaction: &ReadTransaction) -> Result<bool, 
         .map_err(precommit_storage_error)?
         .enumerate()
     {
-        // ADR-0420: COMMAND_LOCATORS is the one table beside the namespaces.
-        if count > N::ALL.len() {
+        // ADR-0420: the engine-derived tables are the only ones beside the
+        // namespaces.
+        if count >= N::ALL.len() + crate::layout::ENGINE_DERIVED_TABLES.len() {
             return Err(storage_error(StorageErrorKind::LimitExceeded));
         }
         if N::ALL.into_iter().any(|n| {

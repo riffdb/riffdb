@@ -47,14 +47,6 @@ pub(super) fn complete<'a>(
             transition.updated(),
         )?;
     }
-    write.commit(
-        TransientIndexDelta::OutboxSucceeded(
-            matched
-                .iter()
-                .map(|&index| group.transitions()[index].event_id())
-                .collect(),
-        ),
-        TransitionLabel::Success,
-    )?;
+    write.commit(TransitionLabel::Success, None)?;
     Ok(OutboxSucceedGroupResultV1::Complete(completion))
 }

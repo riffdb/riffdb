@@ -16,18 +16,14 @@ fn event() -> StoredDurableEventV1 {
     StoredDurableEventV1::new(id, EventTypeId::first(), payload, hash).unwrap()
 }
 
+/// ADR-0420 Amendment 1: the follower's pending-outbox rows are derived in
+/// each apply transaction; opening builds nothing.
 fn indexed_applier(path: &Path) -> RedbFollowerApplier {
     let follower = RedbFollowerStore::open(path).unwrap();
-    let applier = isolated_applier(follower);
-    applier.shared.build_test_outbox_indexes().unwrap();
-    applier
+    isolated_applier(follower)
 }
 
 fn assert_membership(applier: &RedbFollowerApplier, pending: bool, undelivered: bool, route: bool) {
-    let state = applier.shared.transient_indexes.read().unwrap();
-    let TransientIndexState::Ready(indexes) = &*state else {
-        panic!("cache unavailable after successful apply")
-    };
     let expected = |present| {
         if present {
             vec![event().event_id()]
@@ -35,16 +31,15 @@ fn assert_membership(applier: &RedbFollowerApplier, pending: bool, undelivered: 
             vec![]
         }
     };
-    assert_eq!(
-        indexes.pending_outbox_page(None, 8),
-        Some((expected(pending), false))
-    );
-    assert_eq!(
-        indexes.undelivered_outbox_page(None, 8),
-        Some((expected(undelivered), false))
-    );
-    drop(state);
     let access = applier.shared.begin_composite_operational_read().unwrap();
+    assert_eq!(
+        crate::outbox_pending::pending_page(&access, None, 8).unwrap(),
+        (expected(pending), false)
+    );
+    assert_eq!(
+        crate::outbox_pending::undelivered_page(&access, None, 8).unwrap(),
+        (expected(undelivered), false)
+    );
     let (_, rows, more) = crate::transient::partition_event_route_page(
         &access,
         None,
@@ -142,7 +137,6 @@ fn follower_index_publication_releases_its_lock_across_durability() {
             applier
         });
         schedule.wait_until_commit_is_visible();
-        let unlocked = shared.transient_indexes.try_read().is_ok();
         let remains_old = old
             .open_table(OUTBOX)
             .unwrap()
@@ -154,10 +148,6 @@ fn follower_index_publication_releases_its_lock_across_durability() {
         schedule.release_after_reader_retries();
         let new_root = reader.join().unwrap();
         let applier = writer.join().unwrap();
-        assert!(
-            unlocked,
-            "no index lock or partial cache may span the flush"
-        );
         assert!(
             remains_old,
             "pinned authoritative readers retain their exact snapshot"
@@ -272,7 +262,7 @@ fn follower_index_process_child() {
 
 #[test]
 fn follower_index_crashes_rebuild_only_the_durable_prefix_before_retry() {
-    for edge in ["receipt", "roots", "committed", "indexes-published"] {
+    for edge in ["receipt", "roots", "committed"] {
         let scope = crate::test_path::ScopedDirectory::new("follower-index-crash");
         let path = scope.join("db.redb");
         let history = fixture(&path);
@@ -289,7 +279,7 @@ fn follower_index_crashes_rebuild_only_the_durable_prefix_before_retry() {
             .unwrap();
         assert_eq!(status.code(), Some(93));
         let mut applier = indexed_applier(&path);
-        let committed = matches!(edge, "committed" | "indexes-published");
+        let committed = edge == "committed";
         assert_membership(&applier, committed, committed, false);
         applier.apply_frame(&bytes).unwrap();
         assert_membership(&applier, true, true, false);
@@ -301,19 +291,13 @@ fn follower_index_crashes_rebuild_only_the_durable_prefix_before_retry() {
     }
 }
 
-/// A batch that changes an index reaches every crash edge, including the
-/// index publication after its one commit, and reopens at the pre-batch
-/// point or with the whole batch durable (ADR-0415).
+/// A batch that changes an index reaches every crash edge and reopens at the
+/// pre-batch point or with the whole batch durable (ADR-0415); its derived
+/// pending-outbox rows commit with it (ADR-0420 Amendment 1).
 // req: REP-002, REC-001
 #[test]
 fn follower_index_batch_crashes_reopen_before_or_after_the_whole_batch() {
-    for edge in [
-        "receipt",
-        "frame",
-        "roots",
-        "committed",
-        "indexes-published",
-    ] {
+    for edge in ["receipt", "frame", "roots", "committed"] {
         let scope = crate::test_path::ScopedDirectory::new("follower-index-batch-crash");
         let path = scope.join("db.redb");
         let history = fixture(&path);
@@ -331,7 +315,7 @@ fn follower_index_batch_crashes_reopen_before_or_after_the_whole_batch() {
             .unwrap();
         assert_eq!(status.code(), Some(93), "edge {edge}");
         let mut applier = indexed_applier(&path);
-        let committed = matches!(edge, "committed" | "indexes-published");
+        let committed = edge == "committed";
         assert_membership(&applier, committed, committed, false);
         if committed {
             assert_eq!(

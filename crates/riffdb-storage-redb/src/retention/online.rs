@@ -15,7 +15,6 @@ use riffdb_storage_api::StoredCommandSegmentV1;
 
 use super::*;
 use crate::store::{RedbOperationalPorts, RetentionWriteBegin, WriteBeginTiming, elapsed_us};
-use crate::transient::TransientIndexDelta;
 
 #[path = "online/prefix_refresh.rs"]
 mod prefix_refresh;
@@ -994,6 +993,13 @@ impl RedbOperationalPorts {
             delete_event_keyed_range(write, EVENTS, plan.first, plan.last)?;
             delete_event_keyed_range(write, OUTBOX, plan.first, plan.last)?;
             delete_event_keyed_range(write, OUTBOX_STATUS, plan.first, plan.last)?;
+            // ADR-0420 Amendment 1 decision 5: any pending-outbox row that
+            // remains for a pruned event goes in this same transaction.
+            crate::outbox_pending::remove_sequence_range(
+                write.command_locator_transaction(),
+                plan.first,
+                plan.last,
+            )?;
             let tombstone = StoredHistoryTombstoneV1::new(
                 plan.first,
                 plan.last,
@@ -1044,8 +1050,6 @@ impl RedbOperationalPorts {
         phases.digest_us = elapsed_us(digesting, materializing);
         phases.materialize_us = elapsed_us(materializing, deleting);
         phases.delete_us = elapsed_us(deleting, committing);
-        let through = CommitSequence::new(plan.last)
-            .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
         // Publish the new watermark to live readers BEFORE the deletion can
         // become visible: a reader that captures a post-commit snapshot then
         // loads this value, so an absent pruned row always reads as
@@ -1053,10 +1057,7 @@ impl RedbOperationalPorts {
         // the gate), so restoring on failure is exact.
         source_prune.submission_started();
         let previous = self.shared.publish_retention_watermark(plan.last);
-        if let Err(error) = access.commit_for_with_delta(
-            RedbTestOperation::OnlineRetentionStep,
-            Some(TransientIndexDelta::HistoryPruned { through }),
-        ) {
+        if let Err(error) = access.commit_for(RedbTestOperation::OnlineRetentionStep) {
             self.shared.restore_retention_watermark(previous);
             return Err(error);
         }

@@ -620,6 +620,13 @@ impl RedbOfflineRetention {
                 delete_event_keyed_range(&write, EVENTS, first, last)?;
                 delete_event_keyed_range(&write, OUTBOX, first, last)?;
                 delete_event_keyed_range(&write, OUTBOX_STATUS, first, last)?;
+                // ADR-0420 Amendment 1 decision 5: any pending-outbox row
+                // that remains for a pruned event, in this transaction.
+                crate::outbox_pending::remove_sequence_range(
+                    write.command_locator_transaction(),
+                    first,
+                    last,
+                )?;
 
                 let prev = match previous_hash {
                     Some(hash) => Some(hash),

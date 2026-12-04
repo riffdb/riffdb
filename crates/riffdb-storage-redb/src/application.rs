@@ -44,7 +44,7 @@ use riffdb_storage_api::{
     VectorEvidenceReadRequestV1, VectorHealthObservationV1, VectorObservationRepository,
     VectorObservationTargetV1, encode_capsule_command_record_set_v1,
 };
-use riffdb_types::{CommitSequence, EventId, IndexEntryKey, ProvenanceId};
+use riffdb_types::{CommitSequence, IndexEntryKey, ProvenanceId};
 
 use crate::administration::{
     StagedCommandAuditRecordsV1, stage_command_service_audit_group_in_write,
@@ -79,7 +79,6 @@ use crate::layout::{
     PROVENANCE,
 };
 use crate::store::{RedbDurabilityEpoch, RedbOperationalPorts, RedbReadAccess, RedbWriteAccess};
-use crate::transient::TransientIndexDelta;
 
 type SelectionResumeMap = BTreeMap<Vec<u8>, (PartitionIndexTarget, Vec<u8>)>;
 
@@ -724,18 +723,16 @@ impl NonEmptyCommandBatch for RedbNonEmptyBatch {
         {
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
-        let (outcomes, pending_events) = materialize_uncapsulated_command_rows(
+        let outcomes = materialize_uncapsulated_command_rows(
             &self.core.access,
             std::mem::take(&mut self.core.staged),
         )?;
         let committed = CommittedBatchV1::new(outcomes, durability).map_err(invariant_value)?;
-        let delta = (!pending_events.is_empty())
-            .then_some(TransientIndexDelta::PendingOutboxInserted(pending_events));
         flush_index_generation_post_images(&mut self.core)?;
         stage_application_allocator(&self.core.access, self.core.allocator)?;
         self.core
             .access
-            .commit_for_with_delta(RedbTestOperation::CommandBatch, delta)?;
+            .commit_for(RedbTestOperation::CommandBatch)?;
         crate::journal::record_commands_per_durable_flush(committed.outcomes().len());
         Ok(committed)
     }
@@ -769,8 +766,6 @@ impl NonEmptyCommandBatch for RedbNonEmptyBatch {
         let segment_digest = segment.segment_digest();
         let audited = AuditedCommittedBatchV1::new(committed, terminal_records.clone())
             .map_err(invariant_value)?;
-        // Request and outbox membership are derived from the canonical segment
-        // manifest. Publish their transient accelerators only after durability.
         let segment = Arc::new(segment);
         // The writer's own segment seeds the payload cache, so its next tail
         // lookup compares bytes instead of decoding (ADR-0420 decision 4).
@@ -779,14 +774,13 @@ impl NonEmptyCommandBatch for RedbNonEmptyBatch {
             Arc::clone(&segment),
             canonical,
         )?;
-        let delta = Some(TransientIndexDelta::CommandSegmentPublished(segment));
         flush_index_generation_post_images(&mut self.core)?;
         stage_application_allocator(&self.core.access, self.core.allocator)?;
         let selection_resume_keys = self.core.selection_resume_keys.take();
         let index_generations = std::mem::take(&mut self.core.index_generations);
         self.core
             .access
-            .commit_for_with_delta(RedbTestOperation::CommandBatch, delta)?;
+            .commit_for(RedbTestOperation::CommandBatch)?;
         record_committed_selection_resume_keys(
             segment_digest,
             &index_generations,
@@ -806,7 +800,7 @@ impl NonEmptyCommandBatch for RedbNonEmptyBatch {
 fn materialize_uncapsulated_command_rows(
     access: &RedbWriteAccess,
     staged: Vec<StagedCommandEvidenceV1>,
-) -> Result<(Vec<StoredOutcomeV1>, Vec<EventId>), StorageError> {
+) -> Result<Vec<StoredOutcomeV1>, StorageError> {
     let transaction = access.transaction()?;
     let mut outcomes = Vec::with_capacity(staged.len());
     let event_count = staged
@@ -937,10 +931,28 @@ fn materialize_uncapsulated_command_rows(
         event_ids.extend(provenance.event_ids());
         outcomes.push(outcome);
     }
+    drop((
+        idempotency,
+        provenances,
+        commits,
+        events,
+        event_routes,
+        outbox,
+    ));
+    // ADR-0420 Amendment 1: each fresh standalone intent enters state 1 in
+    // this transaction, outside capture; a journal stage derives its own.
+    let pending_keys = event_ids
+        .iter()
+        .map(|event_id| encode_event_key(*event_id).to_vec())
+        .collect::<Vec<_>>();
+    crate::outbox_pending::insert_pending(
+        transaction.command_locator_transaction(),
+        &pending_keys,
+    )?;
     if let Some(journal) = journal {
         access.record_journal_mutations(journal)?;
     }
-    Ok((outcomes, event_ids))
+    Ok(outcomes)
 }
 
 impl DeferredNonEmptyCommandBatch for RedbNonEmptyBatch {
@@ -983,15 +995,11 @@ impl DeferredNonEmptyCommandBatch for RedbNonEmptyBatch {
             Arc::clone(&segment),
             canonical,
         )?;
-        let delta = Some(TransientIndexDelta::CommandSegmentPublished(segment));
         flush_index_generation_post_images(&mut self.core)?;
         stage_application_allocator(&self.core.access, self.core.allocator)?;
         let selection_resume_keys = self.core.selection_resume_keys.take();
         let index_generations = std::mem::take(&mut self.core.index_generations);
-        let epoch = self
-            .core
-            .access
-            .apply_unpublished(unpublished, metrics, delta)?;
+        let epoch = self.core.access.apply_unpublished(unpublished, metrics)?;
         record_committed_selection_resume_keys(
             segment_digest,
             &index_generations,

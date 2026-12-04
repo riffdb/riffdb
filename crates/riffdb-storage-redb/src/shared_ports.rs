@@ -86,10 +86,10 @@ impl RedbSharedPorts {
     }
 
     /// Current count of every undelivered intent, including claims, scheduled
-    /// retries and dead letters. Delivered intents are excluded. This reads
-    /// only the existing commit-coupled index; it never rebuilds, scans, drains,
-    /// changes a hold or supplies deletion authority. Unknown index state is
-    /// unavailable, never a zero observation.
+    /// retries and dead letters. Delivered intents are excluded. This counts
+    /// the durable `OUTBOX_PENDING` ranges of one composite view (ADR-0420
+    /// Amendment 1), proportional to the backlog; it never scans history,
+    /// drains, changes a hold or supplies deletion authority.
     #[doc(hidden)]
     pub fn pending_outbox_delivery_count(&self) -> Result<u64, StorageError> {
         self.operational().pending_outbox_delivery_count()

@@ -85,11 +85,7 @@ fn open_existing_at(
         .into_parts();
     let opened = session.finish(structural, historical).unwrap();
     let (_, _, _, dormant) = opened.into_parts();
-    let ports = dormant.into_operational_after_catalog_validation().unwrap();
-    // These source-reclamation fixtures inspect outbox membership
-    // immediately, so build the lazy outbox sets before handing them over.
-    ports.shared.build_test_outbox_indexes().unwrap();
-    ports
+    dormant.into_operational_after_catalog_validation().unwrap()
 }
 
 // req: STO-030, STO-031, STO-032, END-008, REC-001, LOG-001

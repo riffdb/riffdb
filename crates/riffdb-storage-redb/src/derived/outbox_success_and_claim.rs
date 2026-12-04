@@ -98,26 +98,15 @@ pub(super) fn complete_and_claim<'a>(
     for claim in &claimed {
         write.put(claim.expected(), claim.updated())?;
     }
-    let succeeded = succeeded.into_keys().collect::<Vec<_>>();
-    let claimed = claimed
-        .iter()
-        .map(|claim| claim.event_id())
-        .collect::<Vec<_>>();
-    let (delta, label) = match (succeeded.is_empty(), claimed.is_empty()) {
-        (false, true) => (
-            TransientIndexDelta::OutboxSucceeded(succeeded),
-            TransitionLabel::Success,
-        ),
-        (true, false) => (
-            TransientIndexDelta::OutboxClaimed(claimed),
-            TransitionLabel::Claim,
-        ),
+    let (label, combined) = match (succeeded.is_empty(), claimed.is_empty()) {
+        (false, true) => (TransitionLabel::Success, None),
+        (true, false) => (TransitionLabel::Claim, None),
         (false, false) => (
-            TransientIndexDelta::OutboxSucceededAndClaimed { succeeded, claimed },
             TransitionLabel::SuccessAndClaim,
+            Some((succeeded.len(), claimed.len())),
         ),
         (true, true) => return Err(storage_error(StorageErrorKind::InvariantViolation)),
     };
-    write.commit(delta, label)?;
+    write.commit(label, combined)?;
     Ok((success_result, claim_result))
 }

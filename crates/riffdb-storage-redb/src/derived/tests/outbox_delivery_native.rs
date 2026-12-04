@@ -45,14 +45,11 @@ fn open_ports(
         None => RedbStore::open(path),
     }
     .unwrap();
-    let ports = crate::store::RedbDormantPorts {
+    crate::store::RedbDormantPorts {
         shared: store.shared,
     }
     .into_operational_after_catalog_validation()
-    .unwrap();
-    // Outbox membership is built lazily off readiness; join that build.
-    ports.shared.await_outbox_indexes_for_test().unwrap();
-    ports
+    .unwrap()
 }
 
 fn archive(path: &std::path::Path) -> DurableLocalArchive {

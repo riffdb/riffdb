@@ -597,7 +597,6 @@ impl RedbFollowerApplier {
         // Outbox membership is tracked only while it is built or building.
         // This sole applier holds the mutation gate, so no build captures a
         // view between this check and the publication below.
-        let mut outbox_events = self.tracks_outbox_indexes()?.then(BTreeSet::new);
         let mut successor = history;
         let mut prior_frame_hash = self.prior_frame_hash;
         let mut source_usage =
@@ -647,13 +646,6 @@ impl RedbFollowerApplier {
                     }
                     check_predecessor(&write, mutation)?;
                 }
-                if let Some(events) = &mut outbox_events {
-                    crate::outbox_follower::note_receipt_outbox_events(
-                        &write,
-                        receipt.mutations(),
-                        events,
-                    )?;
-                }
                 for mutation in receipt.mutations() {
                     apply_mutation(&write, mutation)?;
                 }
@@ -693,9 +685,6 @@ impl RedbFollowerApplier {
             return Err(corrupt());
         }
         crash_edge("roots");
-        let outbox_delta = outbox_events
-            .map(|events| crate::outbox_follower::observe_outbox_events(&write, &events))
-            .transpose()?;
         source_usage.combine(
             crate::source_usage_footprint::SourceUsageFootprint::lineage_transition(
                 history, successor,
@@ -708,31 +697,9 @@ impl RedbFollowerApplier {
         )?;
         crash_edge("committed");
         note_durable_transaction(covered);
-        if let Some(observed) = outbox_delta {
-            let mut state = self
-                .shared
-                .transient_indexes
-                .write()
-                .map_err(|_| storage_error(StorageErrorKind::CommitStatusUnknown))?;
-            state.publish(TransientIndexDelta::OutboxObserved(observed));
-            drop(state);
-            crash_edge("indexes-published");
-        }
         self.prior_frame_hash = prior_frame_hash;
         self.last_frame_hash = Some(prior_frame_hash);
         Ok(covered)
-    }
-
-    fn tracks_outbox_indexes(&self) -> Result<bool, StorageError> {
-        let state = self
-            .shared
-            .transient_indexes
-            .read()
-            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
-        Ok(matches!(
-            *state,
-            TransientIndexState::Ready(_) | TransientIndexState::Building { .. }
-        ))
     }
 
     /// The acknowledged point the follower state records, read without

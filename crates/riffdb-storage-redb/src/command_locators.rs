@@ -8,7 +8,7 @@
 //! segment's COMMITS row or stub, and deleted with explicit before-images when
 //! retention removes the command.
 
-use redb::{ReadableTable, Table};
+use redb::Table;
 use riffdb_storage_api::{
     CommandDerivedIndexKindV1, CommandDerivedMemberV1, StorageError, StorageErrorKind,
     StoredCommandSegmentV1,
@@ -291,20 +291,6 @@ pub(crate) fn delete_segment_rows(
         .open_table(crate::layout::COMMAND_LOCATORS)
         .map_err(|_| corrupt())?;
     delete_rows(&mut table, rows)
-}
-
-/// Reads one exact row from a table handle.
-pub(crate) fn read_row(
-    table: &impl ReadableTable<&'static [u8], &'static [u8]>,
-    kind: CommandDerivedIndexKindV1,
-    exact_key: &[u8],
-) -> Result<Option<CommandDerivedLocator>, StorageError> {
-    let key = encode_key(kind, exact_key);
-    table
-        .get(key.as_slice())
-        .map_err(|_| corrupt())?
-        .map(|value| decode_value(kind, value.value()))
-        .transpose()
 }
 
 /// A canonical one-command segment for test frames whose COMMITS value is

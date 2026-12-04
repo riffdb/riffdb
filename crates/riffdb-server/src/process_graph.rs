@@ -559,40 +559,15 @@ impl ProductionGraphBuilder {
         // recovery has no transition to perform, and this path already discards
         // its return value in favour of `Degraded`.
         //
-        // Skipping matters because the scan cannot be reached without
-        // `ensure_transient_indexes_ready`, whose rebuild walks every command
-        // segment -- 96% of a bounded start's wall clock at 115,690 retained
-        // commands. It is only SAFE because ADR-0165's durable locators now let
-        // cold-cache point reads answer correctly instead of reporting absence;
-        // before them this same skip made a real riffdbd restart report
-        // "durable command outcome was not found".
+        // The scan reads durable `OUTBOX_PENDING` ranges in one composite view
+        // (ADR-0420 Amendment 1): it is proportional to the backlog, never to
+        // command history, and no in-memory index has to be warmed first. The
+        // skip saves only that backlog-proportional scan.
         //
         // An inconclusive probe is not proof: it leaves the flag false and the
         // normalization runs. A positively observed `Delivering` entry never
         // reaches here -- it declines the certificate in the storage gate and
         // this start takes the complete path.
-        //
-        //
-        // NOT YET ENABLED. The ninth path (the command-owned audit tail) is
-        // fixed, and with the skip on a bounded start reaches readiness without
-        // walking a single command segment -- measured `outbox_recovery=0`,
-        // `transient_index_rebuilds=0`. Every earlier failure is gone: the
-        // outcome lookup, the checkpoint-coverage short-circuit, the bootstrap
-        // replay.
-        //
-        // A TENTH consumer then surfaces. `subscribe_commits` fails with
-        // `Unavailable`, and the shape is now familiar: the outbox index pages
-        // (`pending_outbox_page` / `undelivered_outbox_page`) return
-        // `Unavailable` outright for a dormant index rather than resolving
-        // durably, and `ensure_outbox_indexes_available` reaches them from a
-        // write access where warming would take the mutation gate reentrantly.
-        //
-        // The pattern is the finding: the bounded path has a long tail of
-        // consumers that silently depended on a warm index, and each one is
-        // only discovered when the one before it is fixed. Enabling the skip
-        // before that tail is enumerated ships a readiness win that breaks a
-        // different operation each time. Held until the tail is bounded rather
-        // than fixed one failure at a time.
         let outbox_normalization_proven_unnecessary =
             bounded_startup && storage.outbox_delivering_proven_absent();
         let outbox_recovery_started = std::time::Instant::now();

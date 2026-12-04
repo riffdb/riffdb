@@ -212,12 +212,15 @@ fn seed_segment(ports: &RedbOperationalPorts, count: u64) -> Vec<EventId> {
         meta.insert(META_APPLICATION_SEQUENCE, allocator.as_bytes())
             .unwrap();
     }
-    access
-        .commit_for_with_delta(
-            RedbTestOperation::CommandBatch,
-            Some(TransientIndexDelta::PendingOutboxInserted(ids.clone())),
-        )
-        .unwrap();
+    // ADR-0420 Amendment 1: the planted segment's events enter state 1.
+    crate::outbox_pending::insert_pending(
+        transaction.command_locator_transaction(),
+        &ids.iter()
+            .map(|id| crate::keys::encode_event_key(*id).to_vec())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    access.commit_for(RedbTestOperation::CommandBatch).unwrap();
     ids
 }
 

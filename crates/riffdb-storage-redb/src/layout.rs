@@ -47,6 +47,19 @@ pub(crate) const AUDIT_BY_REQUEST_LOCATORS: TableDefinition<&[u8], &[u8]> =
 /// their command's COMMITS row or stub. Key: kind byte and exact manifest key.
 pub(crate) const COMMAND_LOCATORS: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new("command_locators");
+/// ADR-0420 Amendment 1: one row per undelivered event, keyed by its delivery
+/// state byte and exact `OUTBOX` key, written in every transaction that
+/// materializes its segment, intent or status. Derived; enumeration only.
+pub(crate) const OUTBOX_PENDING: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("outbox_pending");
+/// Engine-derived tables outside the authoritative catalog (ADR-0420): no
+/// receipt carries their rows, and every engine derives its own.
+pub(crate) const ENGINE_DERIVED_TABLES: [&str; 2] = ["command_locators", "outbox_pending"];
+
+/// Whether `name` is one of [`ENGINE_DERIVED_TABLES`].
+pub(crate) fn is_engine_derived_table(name: &str) -> bool {
+    ENGINE_DERIVED_TABLES.contains(&name)
+}
 pub(crate) const PROJECTION_STATE: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new("projection_state");
 pub(crate) const PROJECTION_FRONTIER: TableDefinition<&[u8], &[u8]> =
@@ -244,6 +257,7 @@ pub(crate) fn create_all_tables(tx: &WriteTransaction) -> Result<(), TableError>
     drop(tx.open_table(IDEMPOTENCY_PENDING)?);
     drop(tx.open_table(COMMITS)?);
     drop(tx.open_table(COMMAND_LOCATORS)?);
+    drop(tx.open_table(OUTBOX_PENDING)?);
     drop(tx.open_table(PROVENANCE)?);
     drop(tx.open_table(EVENTS)?);
     drop(tx.open_table(EVENT_ROUTES)?);

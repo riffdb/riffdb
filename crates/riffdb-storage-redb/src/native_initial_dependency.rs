@@ -49,13 +49,13 @@ impl RedbOperationalPorts {
         Ok(None)
     }
 
-    /// Test-fixture synchronization. The locator directory is the redb table,
-    /// complete with every commit; this only requests and joins the lazy
-    /// background build of the outbox membership sets.
+    /// Test-fixture synchronization, kept for fixtures that call it: command
+    /// locators and pending-outbox rows are redb tables complete with every
+    /// commit (ADR-0420 and its Amendment 1), so nothing is ever awaited.
     #[cfg(feature = "test-fixtures")]
     #[doc(hidden)]
     pub fn wait_for_exact_locator_fixture_completion(&self) -> Result<(), StorageError> {
-        self.shared.await_outbox_indexes_for_test()
+        Ok(())
     }
 }
 

@@ -623,15 +623,19 @@ fn journaled_transition_admits(
 
 type MutationSource<'a> = (JournalTable, &'a [u8], Option<[u8; 32]>, Option<&'a [u8]>);
 
-/// ADR-0420: locator rows are engine-derived and never replicated; a receiver
-/// derives a prune's deletes from the COMMITS before-images. Only a prune
-/// frame carries them, and only as deletes (decision 3).
+/// ADR-0420: locator and pending-outbox rows are engine-derived and never
+/// replicated; a receiver derives a prune's deletes from the COMMITS and
+/// OUTBOX before-images. Only a prune frame carries them, and only as deletes
+/// (decision 3, Amendment 1 decision 3).
 fn derived_locator_mutation(
     source: ChangelogAttributionV3,
     table: JournalTable,
     value: Option<&[u8]>,
 ) -> Result<bool, ChangelogV3Error> {
-    if table != JournalTable::CommandLocators {
+    if !matches!(
+        table,
+        JournalTable::CommandLocators | JournalTable::OutboxPending
+    ) {
         return Ok(false);
     }
     if source != ChangelogAttributionV3::RetentionPrune || value.is_some() {

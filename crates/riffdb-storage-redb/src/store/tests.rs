@@ -1,111 +1,11 @@
 use std::num::NonZeroU16;
 
-use riffdb_types::{CommitSequence, EventId};
-
 use super::*;
 
 include!("async_checkpoint_retry_tests.rs");
 
 // These legacy migration fixtures stop at dormant open. Their terminal registry
 // is PRE_V3_REGISTRY; only a separate complete startup/catalog join activates V3.
-
-/// Admitted background construction completes while its caller retains the
-/// original live read. Pending refuses immediately; an explicit completion
-/// predicate then proves the ancillary handoff does not wait on that reader.
-// req: TXN-042, STO-032
-#[test]
-fn background_locator_construction_completes_under_the_callers_live_read_transaction() {
-    let (sender, receiver) = std::sync::mpsc::channel();
-    let worker = std::thread::spawn(move || {
-        let scope = crate::test_path::ScopedDirectory::new("warm-under-live-read");
-        let path = scope.join("db.redb");
-        let mut store = RedbStore::open(&path).expect("open");
-        let database_id = DatabaseId::from_bytes({
-            let mut bytes = [0x33; 16];
-            bytes[6] = 0x71;
-            bytes[8] = 0xa1;
-            bytes
-        })
-        .expect("database");
-        store.initialize_database(database_id).expect("initialize");
-        {
-            let mut frontier = store
-                .shared
-                .durable_read_frontier
-                .write()
-                .expect("durable read frontier lock");
-            *frontier = Some(
-                store
-                    .shared
-                    .capture_checkpoint_root()
-                    .expect("actual engine-owned durable frontier"),
-            );
-        }
-        drop(
-            store
-                .shared
-                .journal_runtime()
-                .expect("initialise the journal runtime"),
-        );
-        assert!(
-            store
-                .shared
-                .journal_runtime
-                .lock()
-                .expect("journal runtime lock")
-                .is_some(),
-            "a live journal runtime is what makes the barrier take begin_write; \
-                 without it this arm degrades to the no-write path"
-        );
-        assert!(
-            matches!(
-                *store
-                    .shared
-                    .transient_indexes
-                    .read()
-                    .expect("transient index lock"),
-                TransientIndexState::Dormant
-            ),
-            "the arm must start from a cold index or it warms nothing"
-        );
-
-        // The caller's read transaction, held across the whole warm.
-        let read = store
-            .shared
-            .begin_composite_operational_read()
-            .expect("caller read access");
-        let pending = store
-            .shared
-            .ensure_transient_indexes_ready()
-            .expect_err("pending construction refuses without a synchronous population walk");
-        assert_eq!(pending.kind(), StorageErrorKind::Unavailable);
-        store.shared.join_outbox_index_build_for_test();
-        store
-            .shared
-            .ensure_transient_indexes_ready()
-            .expect("complete ancillary handoff");
-        assert!(
-            matches!(
-                *store
-                    .shared
-                    .transient_indexes
-                    .read()
-                    .expect("transient index lock"),
-                TransientIndexState::Ready(_)
-            ),
-            "the warm must publish a populated index"
-        );
-        drop(read);
-        sender.send(()).expect("report completion");
-    });
-    receiver
-        .recv_timeout(std::time::Duration::from_secs(60))
-        .expect(
-            "warming must not block on the caller's live read transaction; \
-                 a timeout here is a deadlock, not a slow machine",
-        );
-    worker.join().expect("worker thread");
-}
 
 #[test]
 fn async_checkpoint_starts_half_full_and_reserves_one_maximum_physical_frame() {
@@ -228,11 +128,14 @@ fn dropping_pristine_durability_epoch_is_a_proven_safe_cancellation() {
         .abort()
         .expect("abort probe write");
     assert!(
-        ports
-            .pending_outbox_page(None, 1)
-            .expect("pristine cancellation keeps transient indexes usable")
-            .0
-            .is_empty()
+        crate::outbox_pending::pending_page(
+            &ports.begin_composite_read().expect("composite read"),
+            None,
+            1
+        )
+        .expect("pristine cancellation leaves outbox reads usable")
+        .0
+        .is_empty()
     );
 }
 
@@ -259,13 +162,6 @@ fn dropping_nonempty_durability_epoch_remains_fail_closed() {
         Err(error) => error,
     };
     assert_eq!(error.kind(), StorageErrorKind::Unavailable);
-    assert_eq!(
-        ports
-            .pending_outbox_page(None, 1)
-            .expect_err("nonempty dropped epoch invalidates transient indexes")
-            .kind(),
-        StorageErrorKind::Unavailable
-    );
 }
 
 /// Whole-directory scope: the database and every side file it grows
@@ -470,45 +366,6 @@ fn precommit_failure_is_proven_absent_and_postcommit_unknown_fences_writes() {
         reopened.probe_database_identity().expect("reopen identity"),
         DatabaseIdentityProbe::Existing(database_id(0x55))
     );
-}
-
-#[test]
-fn postcommit_accelerator_failure_preserves_known_success_and_does_not_fence_core_writes() {
-    let path = TestDatabasePath::new("postcommit-accelerator");
-    let mut store = RedbStore::open(&path.0).expect("open store");
-    store
-        .initialize_database(database_id(0x77))
-        .expect("initialize store");
-    let dormant = RedbDormantPorts {
-        shared: store.shared,
-    };
-    let ports = dormant
-        .into_operational_after_catalog_validation()
-        .expect("activate ports");
-    let event_id = EventId::new(CommitSequence::first(), 0);
-
-    for _ in 0..2 {
-        ports
-            .begin_write()
-            .expect("begin known-success transaction")
-            .commit_for_with_delta(
-                RedbTestOperation::CommandBatch,
-                Some(TransientIndexDelta::PendingOutboxInserted(vec![event_id])),
-            )
-            .expect("confirmed engine commit remains known success");
-    }
-    assert_eq!(
-        ports
-            .pending_outbox_page(None, 1)
-            .expect_err("duplicate delta degrades only the outbox accelerator")
-            .kind(),
-        StorageErrorKind::Unavailable
-    );
-    ports
-        .begin_write()
-        .expect("core writes remain unfenced")
-        .abort()
-        .expect("abort proof transaction");
 }
 
 fn empty_armed_ports(

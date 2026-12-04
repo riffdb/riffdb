@@ -660,12 +660,13 @@ pub(crate) fn read_checkpoint_roots_for_write(
         .map_err(precommit_storage_error)?
         .enumerate()
     {
-        // ADR-0420: COMMAND_LOCATORS is the one engine-derived table beside
-        // the catalog's namespaces.
+        // ADR-0420: the engine-derived tables are the only ones beside the
+        // catalog's namespaces.
         if count
-            > riffdb_storage_api::AuthoritativeStateCatalogV3
+            >= riffdb_storage_api::AuthoritativeStateCatalogV3
                 .namespaces()
                 .count()
+                + crate::layout::ENGINE_DERIVED_TABLES.len()
         {
             return Err(storage_error(StorageErrorKind::LimitExceeded));
         }

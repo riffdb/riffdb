@@ -163,6 +163,7 @@ const fn journal_table(table: CompositeTableV1) -> crate::journal::JournalTable 
             crate::journal::JournalTable::EventConsumerDeliveries
         }
         CompositeTableV1::CommandLocators => crate::journal::JournalTable::CommandLocators,
+        CompositeTableV1::OutboxPending => crate::journal::JournalTable::OutboxPending,
         CompositeTableV1::Meta => crate::journal::JournalTable::Meta,
         CompositeTableV1::Entities => crate::journal::JournalTable::Entities,
         CompositeTableV1::SecondaryIndexes => crate::journal::JournalTable::SecondaryIndexes,

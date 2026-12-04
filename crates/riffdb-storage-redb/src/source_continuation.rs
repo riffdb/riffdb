@@ -115,7 +115,7 @@ impl SourceContinuationFootprint {
                             })
                     }
                     // ADR-0420 derived locator rows hold no Source state.
-                    T::CommandLocators => true,
+                    T::CommandLocators | T::OutboxPending => true,
                     table => composite_table_namespace(table).is_some_and(|namespace| {
                         unchanged_source_or_append(
                             namespace.into(),
@@ -415,7 +415,7 @@ const fn composite_table_namespace(table: T) -> Option<N> {
         T::EventConsumers => N::EventConsumers,
         T::EventConsumerDeliveries => N::EventConsumerDeliveries,
         T::ApplicationInstallationCampaigns => N::ApplicationInstallationCampaigns,
-        T::CommandLocators => return None,
+        T::CommandLocators | T::OutboxPending => return None,
     })
 }
 

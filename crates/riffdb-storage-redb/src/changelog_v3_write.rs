@@ -237,8 +237,9 @@ impl CapturedImmediateWrite {
         })
     }
 
-    /// ADR-0420 locator rows are engine-derived and never captured into a
-    /// receipt, so their writes bypass capture on this same transaction.
+    /// ADR-0420 locator and pending-outbox rows are engine-derived and never
+    /// captured into a receipt, so their writes bypass capture on this same
+    /// transaction.
     pub(crate) fn command_locator_transaction(&self) -> &WriteTransaction {
         &self.transaction
     }
@@ -899,13 +900,18 @@ pub(crate) fn table_inventory(
         .namespaces()
         .count();
     transaction.visit_table_names(&mut |count, name| {
-        // ADR-0420: COMMAND_LOCATORS is the one table beside the namespaces.
-        if count > maximum {
+        // ADR-0420: the engine-derived tables are the only ones beside the
+        // namespaces.
+        if count >= maximum + crate::layout::ENGINE_DERIVED_TABLES.len() {
             return Err(storage_error(StorageErrorKind::LimitExceeded));
         }
-        // ADR-0420 locator rows are engine-derived, outside the catalog.
-        if name == crate::layout::COMMAND_LOCATORS.name() {
-            tables.insert(crate::layout::COMMAND_LOCATORS.name());
+        // ADR-0420 locator and pending-outbox rows are engine-derived,
+        // outside the catalog.
+        if let Some(derived) = crate::layout::ENGINE_DERIVED_TABLES
+            .into_iter()
+            .find(|derived| *derived == name)
+        {
+            tables.insert(derived);
             return Ok(());
         }
         let namespace = riffdb_storage_api::AuthoritativeStateCatalogV3
@@ -933,7 +939,7 @@ pub(crate) fn table_inventory(
     // Every store this release opens declares catalog V3 (ADR-0399).
     let selected = declared.ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
     for table in &tables {
-        if *table == crate::layout::COMMAND_LOCATORS.name() {
+        if crate::layout::is_engine_derived_table(table) {
             continue;
         }
         if !crate::catalog_dispatch::namespaces(selected)?
@@ -1089,6 +1095,12 @@ pub(crate) fn apply_mutation(
             drop(table);
             if physical.table == crate::layout::COMMITS.name() {
                 apply_commits_locators(transaction, prior.as_deref(), physical.value)?;
+            } else if physical.table == crate::layout::OUTBOX.name() {
+                apply_intent_pending(transaction, key, prior.is_some(), physical.value)?;
+            } else if physical.table == crate::layout::OUTBOX_STATUS.name() {
+                // ADR-0420 Amendment 1: a received status put leaves its
+                // event the row the new status names, once its intent is held.
+                crate::outbox_pending::apply_received_status(transaction, key, physical.value)?;
             }
         }
     }
@@ -1116,11 +1128,39 @@ fn apply_commits_locators(
     if before == after {
         return Ok(());
     }
+    // ADR-0420 Amendment 1: a removed segment's events lose whatever
+    // pending-outbox row remains (a received prune), and an inserted
+    // segment's events take the row their current status names, since a
+    // received segment replacement can follow its events' statuses.
     if let Some(rows) = before {
         crate::command_locators::delete_segment_rows(transaction, &rows)?;
+        crate::outbox_pending::remove_events(
+            transaction,
+            &crate::outbox_pending::segment_event_keys(&rows),
+        )?;
     }
     if let Some(rows) = after {
         crate::command_locators::insert_segment_rows(transaction, &rows)?;
+        crate::outbox_pending::insert_from_status(
+            transaction,
+            &crate::outbox_pending::segment_event_keys(&rows),
+        )?;
     }
     Ok(())
+}
+
+/// A received standalone `OUTBOX` intent keeps its event's pending-outbox row
+/// as a received segment does (ADR-0420 Amendment 1): an insert into an
+/// absent row derives it from the event's status, a delete removes it.
+fn apply_intent_pending(
+    transaction: &WriteTransaction,
+    key: &[u8],
+    prior_present: bool,
+    value: Option<&[u8]>,
+) -> Result<(), StorageError> {
+    match (prior_present, value) {
+        (false, Some(_)) => crate::outbox_pending::insert_from_status(transaction, &[key.to_vec()]),
+        (true, None) => crate::outbox_pending::remove_events(transaction, &[key.to_vec()]),
+        _ => Ok(()),
+    }
 }
