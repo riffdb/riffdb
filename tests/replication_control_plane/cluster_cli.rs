@@ -726,7 +726,11 @@ async fn a_joiner_refuses_a_primary_store_a_join_file_without_it_and_an_unreadab
 /// ready. A primary awaiting deployment used to refuse every replication
 /// stream as unavailable, so the joiner retried forever and never printed
 /// readiness.
-// req: CPC-030
+///
+/// CPC-018: once joined, the member refuses to start while its join marker
+/// exists and its control store is missing, or is another node's (the
+/// primary's), and starts again over its own.
+// req: CPC-030, CPC-018
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_joiner_bootstraps_from_a_primary_awaiting_its_first_deployment() {
     let deadline = Instant::now() + 2 * GROUP_TIMEOUT;
@@ -766,6 +770,33 @@ async fn a_joiner_bootstraps_from_a_primary_awaiting_its_first_deployment() {
     let mut joiner = production(&fixture, "follower", Some("follower"));
     expect_line(&joiner, "riffdbd-ready-v1\t", deadline);
     assert!(join_marker(&fixture, "follower").exists());
+    stop(&mut joiner);
+    stop(&mut node);
+    let refused = |reason: &str| {
+        let process = fixture.spawn("follower", Some("follower"));
+        assert_eq!(
+            expect_refused_start(&process, deadline),
+            format!("riffdbd-test-failure-v1\tkind=config reason={reason}")
+        );
+    };
+    let own = riffdb_storage_redb::control_store_path(&fixture.database("follower"));
+    let kept = fixture.root().join("follower-control-store.kept");
+    std::fs::rename(&own, &kept).unwrap();
+    refused("control_plane_join_marker_without_store");
+    std::fs::copy(
+        riffdb_storage_redb::control_store_path(&fixture.database("primary")),
+        &own,
+    )
+    .unwrap();
+    refused("control_plane_join_of_another_identity");
+    std::fs::rename(&kept, &own).unwrap();
+    assert!(
+        join_marker(&fixture, "follower").exists(),
+        "a refused start keeps the marker"
+    );
+    let mut node = production_node(&fixture);
+    let mut joiner = production(&fixture, "follower", Some("follower"));
+    expect_line(&joiner, "riffdbd-ready-v1\t", deadline);
     stop(&mut joiner);
     stop(&mut node);
     let lineage = open_primary(&fixture.database("primary"))
