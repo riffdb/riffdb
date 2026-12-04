@@ -44281,40 +44281,50 @@ work_packages:
       Succeeded row, synced) 3.1 to 5.1 ms, prepare and inspect 0.2 ms; round trip p50 6.2 to 6.5
       ms, p99 29 to 53 ms. In debug begin 10.6 to 18.8 ms, prefix 13.5 to 13.9 ms, submit 6.1 to 8.9
       ms, finish 9.0 to 15.5 ms, round trip p50 26.6 ms.
-      Second adversarial review (c9). I-A and N2/N3 (87104c1ee) - the webhook connector drops a
+      Second adversarial review (c9). I-A and N2/N3 (21155f40f) - the webhook connector drops a
       pooled connection 60 s after its handshake or when the CA file's identity changes, resends
       once on a fresh connection when a reused one fails before any response byte, and retires a TLS
       connection holding buffered plaintext or close_notify; RED on the unpatched connector -
       past-age reuse 1 connection against 3, CA rotation Accepted against Retryable, buffered
       plaintext 1 connection against 2, the stale-connection resend Retryable against Accepted - and
-      all eleven connector tests GREEN, the TLS cases over a real rustls server. N1 (a8864acb7) -
+      all eleven connector tests GREEN, the TLS cases over a real rustls server. N1 (5610b9676) -
       claims applied beside a changed success are kept as the lookahead;
       claims_applied_beside_a_changed_success_are_delivered_by_the_next_dispatch was RED with 0 of 4
-      delivered and is GREEN. I-B (9ca8781ac) - the memo holds two pages (128 segments, still
+      delivered and is GREEN. I-B (df776e087) - the memo holds two pages (128 segments, still
       charged within 4 MiB) and spans a page's claim and its success in the next dispatch,
       end_outbox_page keeping only the next page's segments;
       a_backlog_of_single_command_segments_decodes_each_at_most_once (one serial emitter, 140
       events, combined frames) was RED at 280 decodes and is GREEN at 0, the serial-emitter test
-      GREEN at 0 for 464 events. I-C (d31f9de18) - a probe of the follower parity test with the
+      GREEN at 0 for 464 events. I-C (e36b2426b) - a probe of the follower parity test with the
       yields file armed never wrote it under Standard, so no boundary path reaches submission;
       every_transition_frame_kind_keeps_the_qualification_epoch covers a claim group, a combined
       frame, a success group alone and a consumer transition, and ADR-0418 Amendment 3 (accepted 2026-12-03,
-      87195d799) gives OBL-0418-4 a boundary_exempt_reason. I-E (70b3f39b5) -
+      87195d799) gives OBL-0418-4 a boundary_exempt_reason. I-E (189dcc847) -
       a_command_is_never_held_and_a_transition_group_is_held_at_most_the_bound drives the lane's
       group loop over an explicit schedule with a virtual clock; holding every gathered group or
       letting a command keep a hold waiting both turn it RED ('a command waited behind a hold'). The
       daemon ratio is reported and asserted only against an in-run baseline with the hold disabled
       (RIFFDB_TEST_DISABLE_TRANSITION_HOLD, test-fixtures) - at a load average of 18 to 22 without
-      the hold 42, 48 and 52 per thousand, with it 83, 68 and 69. I-F and N6 (ded80d6d4) -
+      the hold 42, 48 and 52 per thousand, with it 83, 68 and 69. I-F and N6 (217d4e382) -
       offline_retention_status_past_its_view_bound_refuses_as_a_limit lowers the view bound over a
       killed store in 4 KiB steps; RED as Unavailable at every bound from 4 to 100 KiB, GREEN as
       LimitExceeded with no file changed.
       offline_retention_status_holds_a_stopped_or_killed_store_against_a_daemon was RED - a daemon
-      opened the killed store while status held its view - and is GREEN for both. N4 (63744c6f7) -
+      opened the killed store while status held its view - and is GREEN for both. N4 (0d1cff24b) -
       the combined crash check asserts exactly 64 Delivered and 64 Delivering, or 64 Delivering
-      alone; GREEN. N5 (b36b87098) - eleven refused outbox shapes are frozen in
+      alone; GREEN. N5 (873503a65) - eleven refused outbox shapes are frozen in
       journal-frame-v7-outbox-refusals.hex and the decoder refuses each; with its outbox shape check
       removed the test fails.
+      Acceptance (c9, rebased onto main with Amendment 3 accepted, base 7eb3d7669, the rebased
+      b0d13332e) - every step passed; nextest ran 7,056 tests and 7,055 passed, public_guarantees
+      failing only for the unbuilt Python native client and passing once it was built. The first run
+      found two crash-test defects, fixed - an armed daemon reaching retry:after_return during
+      start-up (SIGABRT before readiness, 2 of 4 runs) and a combined frame surviving a kill after
+      its lane append; five of five runs GREEN after. B1 in release on this workstation - 5,045
+      writes per second at 32 unpaced clients, lag p99 40 ms, max 129 ms, backlog empty 24 ms after
+      the load, 1,437 combined frames, 0 decodes, drains, ceiling waits, on-demand checkpoints and
+      rotation waits, 2 sink connections for 302,754 deliveries (the 60 s maximum age), and the
+      consumer acknowledged 9,463 (p50 6.2 ms, p99 28 ms).
     decisions_taken:
     - The segment memo reuses only identical row bytes, one memo per request or page; a
       cross-request cache was rejected because it changes refusal timing for reclaimed stubs.
@@ -44432,6 +44442,10 @@ work_packages:
       stop the daemon once so it checkpoints, then retry) stated in RedbOfflineRetention::status's
       documentation. Status over an unrepaired engine holds a shared whole-file range lock through
       redb's FileBackend; the caller holds either lock until status returns.
+    - Provisional (c9) - at the crash test's after_lane_append step a combined frame may survive the
+      process kill, since the kernel keeps its written bytes, so either whole outcome is accepted
+      there and nothing in between; an armed daemon that reaches its kill point during start-up is
+      checked by its exit and kill marker like any other.
     - Fixtures approved by the maintainer 2026-12-03, including WP-1012's frozen vectors.
     - Provisional (c9) - refusal vectors are encoded past the encoder's shape check through a
       unit-test-only JournalMutationBuffer switch; the decoder's check is unchanged.
