@@ -407,10 +407,6 @@ pub struct ControlAdmission {
     /// in-memory close before that record reopens only by
     /// [`Self::reopen_after_handoff`].
     handed_off_epoch: AtomicU64,
-    /// The accepted-loss entries the hand-off record replaced, which a
-    /// revert restores (ADR-0387 Amendment 5 item 1); bounded by the
-    /// members limit.
-    handoff_permissions: std::sync::Mutex<Vec<riffdb_storage_api::AcceptedLossPermissionV1>>,
 }
 
 impl std::fmt::Debug for ControlAdmission {
@@ -443,7 +439,6 @@ impl ControlAdmission {
             registration: None,
             registered_epoch: AtomicU64::new(0),
             handed_off_epoch: AtomicU64::new(0),
-            handoff_permissions: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -472,26 +467,6 @@ impl ControlAdmission {
     pub fn closed_for_handoff(&self) -> bool {
         let closed = self.handed_off_epoch.load(Ordering::SeqCst);
         closed != 0 && closed == self.data_epoch.load(Ordering::SeqCst)
-    }
-
-    /// Keeps the accepted-loss entries a hand-off record replaced.
-    pub fn keep_handoff_permissions(
-        &self,
-        permissions: Vec<riffdb_storage_api::AcceptedLossPermissionV1>,
-    ) {
-        *self
-            .handoff_permissions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = permissions;
-    }
-
-    /// The accepted-loss entries the last hand-off record replaced.
-    #[must_use]
-    pub fn handoff_permissions(&self) -> Vec<riffdb_storage_api::AcceptedLossPermissionV1> {
-        self.handoff_permissions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
     }
 
     /// Binds the control plane's registration authority: from then on a

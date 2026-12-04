@@ -141,31 +141,63 @@ pub fn encode_replication_primary_admission_v2(
             catalog_digest: lineage.catalog_digest().to_vec(),
             designation_epoch: lineage.leadership_epoch().get(),
             handoff: Some(encode_position(handoff.handoff())),
+            accepted_loss_permissions: encode_permissions(handoff.accepted_loss_permissions()),
         }),
         (None, None) => State::Active(Active {
             database_id: lineage.database_id().as_bytes().to_vec(),
             history_incarnation: lineage.history_incarnation(),
             leadership_epoch: lineage.leadership_epoch().get(),
             catalog_digest: lineage.catalog_digest().to_vec(),
-            accepted_loss_permissions: value
-                .accepted_loss_permissions()
-                .iter()
-                .map(|permission| {
-                    wire::stored_replication_administration_v1::AcceptedLossPermission {
-                        node_id: permission.node_id().get(),
-                        predecessor_incarnation: permission
-                            .predecessor_incarnation()
-                            .map(std::num::NonZeroU64::get),
-                        primary_epoch: permission.primary_epoch().get(),
-                    }
-                })
-                .collect(),
+            accepted_loss_permissions: encode_permissions(value.accepted_loss_permissions()),
         }),
     };
     encode_message(
         ADMISSION_V2,
         &wire::ReplicationPrimaryAdmissionV2 { state: Some(state) },
     )
+}
+fn encode_permissions(
+    permissions: &[crate::AcceptedLossPermissionV1],
+) -> Vec<wire::stored_replication_administration_v1::AcceptedLossPermission> {
+    permissions
+        .iter()
+        .map(
+            |permission| wire::stored_replication_administration_v1::AcceptedLossPermission {
+                node_id: permission.node_id().get(),
+                predecessor_incarnation: permission
+                    .predecessor_incarnation()
+                    .map(std::num::NonZeroU64::get),
+                primary_epoch: permission.primary_epoch().get(),
+            },
+        )
+        .collect()
+}
+/// Decodes a row's entries; the row's constructor checks their order, epoch
+/// and bound.
+fn decode_permissions(
+    permissions: Vec<wire::stored_replication_administration_v1::AcceptedLossPermission>,
+) -> Result<Vec<crate::AcceptedLossPermissionV1>, DurableCodecError> {
+    if permissions.len() > crate::MAX_ACCEPTED_LOSS_PERMISSIONS_V1 {
+        return Err(DurableCodecError::corrupt());
+    }
+    permissions
+        .into_iter()
+        .map(|permission| {
+            Ok(crate::AcceptedLossPermissionV1::new(
+                std::num::NonZeroU64::new(permission.node_id)
+                    .ok_or_else(DurableCodecError::corrupt)?,
+                permission
+                    .predecessor_incarnation
+                    .map(|incarnation| {
+                        std::num::NonZeroU64::new(incarnation)
+                            .ok_or_else(DurableCodecError::corrupt)
+                    })
+                    .transpose()?,
+                LeadershipEpochV1::new(permission.primary_epoch)
+                    .ok_or_else(DurableCodecError::corrupt)?,
+            ))
+        })
+        .collect()
 }
 fn admission_lineage(
     database_id: Vec<u8>,
@@ -184,7 +216,8 @@ fn admission_lineage(
 }
 /// Refuses missing/foreign catalog, mixed versions and contradictory
 /// identities, and permissions out of node-id order, duplicated, at another
-/// epoch or over the bound (ADR-0387 Amendment 4 item 3).
+/// epoch or over the bound, in `Active` or `handed_off` (ADR-0387 Amendment
+/// 4 item 3, Amendment 7 item 1).
 pub fn decode_replication_primary_admission_v2(
     encoded: &[u8],
 ) -> Result<EncodedPageItem<Admission>, DurableCodecError> {
@@ -198,28 +231,7 @@ pub fn decode_replication_primary_admission_v2(
                     value.leadership_epoch,
                     value.catalog_digest,
                 )?;
-                if value.accepted_loss_permissions.len() > crate::MAX_ACCEPTED_LOSS_PERMISSIONS_V1 {
-                    return Err(DurableCodecError::corrupt());
-                }
-                let permissions = value
-                    .accepted_loss_permissions
-                    .into_iter()
-                    .map(|permission| {
-                        Ok(crate::AcceptedLossPermissionV1::new(
-                            std::num::NonZeroU64::new(permission.node_id)
-                                .ok_or_else(DurableCodecError::corrupt)?,
-                            permission
-                                .predecessor_incarnation
-                                .map(|incarnation| {
-                                    std::num::NonZeroU64::new(incarnation)
-                                        .ok_or_else(DurableCodecError::corrupt)
-                                })
-                                .transpose()?,
-                            LeadershipEpochV1::new(permission.primary_epoch)
-                                .ok_or_else(DurableCodecError::corrupt)?,
-                        ))
-                    })
-                    .collect::<Result<Vec<_>, DurableCodecError>>()?;
+                let permissions = decode_permissions(value.accepted_loss_permissions)?;
                 Admission::active_with_permissions(lineage, permissions)
                     .map_err(|_| DurableCodecError::corrupt())
             }
@@ -232,8 +244,9 @@ pub fn decode_replication_primary_admission_v2(
                     value.catalog_digest,
                 )?;
                 let handoff = decode_position(require(value.handoff)?)?;
+                let permissions = decode_permissions(value.accepted_loss_permissions)?;
                 Ok(Admission::handed_off(
-                    crate::ControlHandoffV1::new(lineage, handoff)
+                    crate::ControlHandoffV1::new(lineage, handoff, permissions)
                         .map_err(|_| DurableCodecError::corrupt())?,
                 ))
             }

@@ -170,12 +170,11 @@ pub trait ControlRegistrationPort {
     /// ADR-0387 Amendment 5 item 1: in one write transaction under the
     /// barrier, reads the store's lineage, asks `authorize` at the store's
     /// epoch, and only then replaces `handed_off` at that lineage with
-    /// `Active` holding `permissions`, re-stamped to that epoch. A row
-    /// already `Active` at that lineage is left unchanged.
+    /// `Active` holding the entries the `handed_off` row records (Amendment
+    /// 7 item 3). A row already `Active` at that lineage is left unchanged.
     fn revert_handoff(
         &self,
         authorize: &mut dyn FnMut(LeadershipEpochV1) -> bool,
-        permissions: Vec<crate::AcceptedLossPermissionV1>,
     ) -> Result<ControlHandoffOutcomeV1, StorageError>;
 }
 
@@ -183,12 +182,9 @@ pub trait ControlRegistrationPort {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ControlHandoffOutcomeV1 {
     /// `handed_off` was written at this point, `S_handoff`, replacing
-    /// `Active` and these accepted-loss entries, which a revert restores
-    /// (ADR-0387 Amendment 5 item 1).
-    Recorded(
-        crate::ChangelogHistoryPointV3,
-        Vec<crate::AcceptedLossPermissionV1>,
-    ),
+    /// `Active` and recording its accepted-loss entries, which a revert
+    /// restores (ADR-0387 Amendment 5 item 1, Amendment 7 item 1).
+    Recorded(crate::ChangelogHistoryPointV3),
     /// The row was already handed off at this point: nothing was written.
     Found(crate::ChangelogHistoryPointV3),
     /// The target has not acknowledged the store's tail: nothing was

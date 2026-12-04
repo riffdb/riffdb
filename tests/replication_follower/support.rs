@@ -725,6 +725,14 @@ impl PollBackoff {
         std::thread::sleep(self.0);
         self.0 = (self.0 * 2).min(std::time::Duration::from_millis(64));
     }
+
+    /// Yields to the runtime for one pause, then lengthens the next pause:
+    /// the async form of [`Self::pause`], which keeps a worker free.
+    #[allow(dead_code, reason = "used by the control-plane fixture only")]
+    pub(super) async fn pause_async(&mut self) {
+        tokio::time::sleep(self.0).await;
+        self.0 = (self.0 * 2).min(std::time::Duration::from_millis(64));
+    }
 }
 
 pub(super) fn open_primary(path: &Path) -> RedbOperationalPorts {

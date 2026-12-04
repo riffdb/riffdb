@@ -597,3 +597,89 @@ async fn a_permission_lapses_at_a_switchover_and_its_replay_re_permits_on_the_ta
         "the target holds the permission the replay reports"
     );
 }
+
+/// WP-984 review I-1 (ADR-0410 Amendment 12 item 1, ADR-0387 Amendment 7):
+/// a permission lapses only when another node is designated. Node 1 holds a
+/// permission for node 3 and records its hand-off to node 2, then dies at
+/// the crash edge after the record, before any transfer. Node 3 was stopped
+/// before the switchover, so it is behind `S_handoff` and node 2 alone can
+/// designate nothing; node 2 is stopped too. Restarted with node 3, node 1
+/// alone holds the highest frontier and is designated again by a `Continue`.
+/// Its permission survives: a new request is refused `IN_PROGRESS`, the
+/// original request replays as done, and the row still holds the entry.
+/// RED: the `handed_off` row held no entry, so the `Continue` wrote `Active`
+/// with none and a new request committed a second permission.
+// req: CPC-029
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_permission_survives_its_primary_designated_again_after_its_own_hand_off() {
+    let deadline = Instant::now() + 10 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare_with(0x88, true).await;
+    let crash = [("RIFFDB_SWITCHOVER_CRASH_EDGE", "after-record")];
+    voters.form_each(&crash, [&[], &[]], deadline).await;
+    let written = released_on(&voters, 1, 0x88, deadline)
+        .await
+        .commit_sequence
+        .unwrap();
+    super::deposed::applied_by_both(&voters, written, deadline).await;
+    let request = fresh_request_id();
+    rebootstrap(&voters, 1, 3, request.clone())
+        .await
+        .expect("the designated primary permits node 3");
+    voters.stop(3);
+    let mut backoff = PollBackoff::new();
+    let answer = loop {
+        let answer = super::switchover::switchover(&voters, 1, 2, fresh_request_id()).await;
+        if !matches!(answer, Ok(Err(v1::ClusterRefusal::TargetBehind))) {
+            break answer;
+        }
+        assert!(Instant::now() < deadline, "node 2 never caught up");
+        backoff.pause_async().await;
+    };
+    assert!(
+        !matches!(answer, Ok(_)),
+        "node 1 dies before it answers, not {answer:?}"
+    );
+    expect_line(
+        voters.node(1),
+        &format!("{OBSERVED}\tswitchover-edge\tafter-record"),
+        deadline,
+    );
+    let exit = voters.nodes[0]
+        .take()
+        .expect("node 1 running")
+        .wait_for_exit(GROUP_TIMEOUT)
+        .unwrap();
+    assert_eq!(exit.status.code(), Some(91), "node 1 exited after the record");
+    voters.stop(2);
+    {
+        use riffdb_storage_api::ReplicationPrimaryAdmissionReadPort as _;
+        let admission = super::support::open_primary(&voters.fixture.database(name(1)))
+            .read_replication_primary_admission()
+            .unwrap();
+        assert!(admission.handoff().is_some(), "node 1 recorded its hand-off");
+    }
+    voters.start(1, &[]);
+    voters.start(3, &[]);
+    let refused = rebootstrap_when_served(&voters, 1, 3, &fresh_request_id(), deadline).await;
+    assert_eq!(
+        refused,
+        Err(v1::ClusterRefusal::InProgress),
+        "the permission survived its primary's designation after its own hand-off"
+    );
+    let replayed = rebootstrap_when_served(&voters, 1, 3, &request, deadline)
+        .await
+        .expect("the original request replays as done");
+    assert_eq!(replayed.designated_node_id, 1);
+    voters.stop(3);
+    voters.stop(1);
+    assert_eq!(
+        outstanding_permissions(&voters, 1),
+        vec![3],
+        "the row still holds the permission"
+    );
+    assert_eq!(
+        administration_records(&voters, 1, Action::PermitAcceptedLoss).len(),
+        1,
+        "exactly one permission record"
+    );
+}

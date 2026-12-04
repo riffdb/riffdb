@@ -3212,7 +3212,6 @@ trait CoordinatorActorOperations: Send {
         &mut self,
         intent: &mut crate::ControlHandoffIntent,
         authority: Option<Arc<dyn crate::ControlRegistrationAuthority>>,
-        permissions: Vec<riffdb_storage_api::AcceptedLossPermissionV1>,
     ) -> Result<riffdb_storage_api::ControlHandoffOutcomeV1, riffdb_storage_api::StorageError>;
 
     fn maintain_replication(
@@ -3465,9 +3464,8 @@ where
         &mut self,
         intent: &mut crate::ControlHandoffIntent,
         authority: Option<Arc<dyn crate::ControlRegistrationAuthority>>,
-        permissions: Vec<riffdb_storage_api::AcceptedLossPermissionV1>,
     ) -> Result<riffdb_storage_api::ControlHandoffOutcomeV1, riffdb_storage_api::StorageError> {
-        crate::control_registration::drive_handoff(&self.repository, authority, intent, permissions)
+        crate::control_registration::drive_handoff(&self.repository, authority, intent)
     }
 
     fn administer_replication_guarded(
@@ -3836,7 +3834,6 @@ where
         &mut self,
         _: &mut crate::ControlHandoffIntent,
         _: Option<Arc<dyn crate::ControlRegistrationAuthority>>,
-        _: Vec<riffdb_storage_api::AcceptedLossPermissionV1>,
     ) -> Result<riffdb_storage_api::ControlHandoffOutcomeV1, riffdb_storage_api::StorageError> {
         Err(control_unavailable())
     }
@@ -5087,25 +5084,18 @@ impl CommandWriter {
                     ControlPlaneIntent::Handoff(mut intent) => {
                         use riffdb_storage_api::ControlHandoffOutcomeV1 as Handoff;
                         let control = self.control.get();
-                        let permissions = control
-                            .map(|control| control.handoff_permissions())
-                            .unwrap_or_default();
-                        let result =
-                            self.operations
-                                .record_handoff(&mut intent, authority, permissions);
+                        let result = self.operations.record_handoff(&mut intent, authority);
                         if let Some(control) = control
                             && let Some(epoch) = control.data_epoch()
                         {
                             match &result {
                                 // ADR-0387 Amendment 2 item 1: from the
                                 // durable record on, nothing is admitted or
-                                // released at this epoch; the entries it
-                                // replaced are kept for a revert.
-                                Ok(Handoff::Recorded(_, replaced)) => {
+                                // released at this epoch; the record keeps
+                                // the entries a revert restores (Amendment 7).
+                                Ok(Handoff::Recorded(_) | Handoff::Found(_)) => {
                                     control.close_for_handoff(epoch);
-                                    control.keep_handoff_permissions(replaced.clone());
                                 }
-                                Ok(Handoff::Found(_)) => control.close_for_handoff(epoch),
                                 // Amendment 5 items 1 and 2: admission reopens
                                 // only once the row is durably `Active`.
                                 Ok(Handoff::Reverted | Handoff::Active) if intent.is_revert() => {

@@ -233,9 +233,9 @@ impl riffdb_storage_api::EpochStepPort for RedbOperationalPorts {
 
 /// The `Active` row at a `Continue` step's successor lineage. The same
 /// primary keeps its outstanding accepted-loss permissions across its own
-/// restart, each re-stamped to the new epoch (ADR-0410 Amendment 8 decision
-/// 10.5, as WP-984 reads it with decision 10.2: a `Continue` of the same
-/// primary is no lapsing designation; a `Fork` writes another store's row).
+/// restart, each re-stamped to the new epoch (ADR-0410 Amendment 12 item 1),
+/// including those its own hand-off closed, which the `handed_off` row
+/// records (ADR-0387 Amendment 7 item 2): no other node was designated.
 fn continued_admission(
     successor: riffdb_storage_api::ChangelogLineageV3,
     carried: &[riffdb_storage_api::AcceptedLossPermissionV1],
@@ -284,7 +284,7 @@ fn stage(
         drop(follower);
         carried = match crate::primary_admission_roots::read(&meta)? {
             Some(admission) if admission.fence().is_none() && admission.lineage() == lineage => {
-                admission.accepted_loss_permissions().to_vec()
+                admission.recorded_accepted_loss_permissions().to_vec()
             }
             Some(admission) if admission.fence().is_some() => return refused(Refusal::Fenced),
             _ => return Err(corrupt()),

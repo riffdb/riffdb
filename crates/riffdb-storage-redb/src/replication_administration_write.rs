@@ -122,25 +122,24 @@ impl riffdb_storage_api::ControlRegistrationPort for RedbOperationalPorts {
     fn revert_handoff(
         &self,
         authorize: &mut dyn FnMut(riffdb_types::LeadershipEpochV1) -> bool,
-        permissions: Vec<riffdb_storage_api::AcceptedLossPermissionV1>,
     ) -> Result<riffdb_storage_api::ControlHandoffOutcomeV1, StorageError> {
         if self.shared.is_follower_mode() {
             return Err(storage_error(StorageErrorKind::Unavailable));
         }
         let write = Barrier::acquire(Arc::clone(&self.shared))?.begin()?;
-        revert_handoff(write, authorize, permissions)
+        revert_handoff(write, authorize)
     }
 }
 
 /// ADR-0387 Amendment 5 item 1: replaces `handed_off` at the store's lineage
-/// with `Active` holding `permissions`, re-stamped to the store's epoch, in
+/// with `Active` holding the accepted-loss entries the `handed_off` row
+/// records, the permission record at that epoch (Amendment 7 item 3), in
 /// `write`, authorized by `authorize` at that epoch before anything is read.
 /// Like the hand-off it writes source-only metadata and no history frame. A
 /// row already `Active` there is left unchanged.
 fn revert_handoff(
     write: ControlWrite,
     authorize: &mut dyn FnMut(riffdb_types::LeadershipEpochV1) -> bool,
-    permissions: Vec<riffdb_storage_api::AcceptedLossPermissionV1>,
 ) -> Result<riffdb_storage_api::ControlHandoffOutcomeV1, StorageError> {
     use riffdb_storage_api::{
         ControlHandoffOutcomeV1 as Outcome, ControlRegistrationRefusalV1 as Refusal,
@@ -159,22 +158,14 @@ fn revert_handoff(
     if before.is_active() {
         return Ok(Outcome::Active);
     }
-    if before.handoff().is_none() {
+    let Some(handoff) = before.handoff() else {
         return Ok(Outcome::Refused(Refusal::Conflict));
-    }
-    let epoch = lineage.leadership_epoch();
-    let entries = permissions
-        .iter()
-        .map(|entry| {
-            riffdb_storage_api::AcceptedLossPermissionV1::new(
-                entry.node_id(),
-                entry.predecessor_incarnation(),
-                epoch,
-            )
-        })
-        .collect();
+    };
+    // The entries are at the row's epoch, which is the store's: the row's
+    // lineage is the store's.
     let active = riffdb_storage_api::ReplicationPrimaryAdmissionV1::active_with_permissions(
-        lineage, entries,
+        lineage,
+        handoff.accepted_loss_permissions().to_vec(),
     )
     .map_err(|_| invariant())?;
     let encoded = riffdb_storage_api::proto_codec::encode_replication_primary_admission(&active)
@@ -229,9 +220,14 @@ fn record_handoff(
     if !acknowledged(tail) {
         return Ok(Outcome::TargetBehind);
     }
-    let permissions = before.accepted_loss_permissions().to_vec();
-    let handoff =
-        riffdb_storage_api::ControlHandoffV1::new(lineage, tail).map_err(|_| invariant())?;
+    // The hand-off records the entries of the `Active` row it replaces
+    // (ADR-0387 Amendment 7 item 1).
+    let handoff = riffdb_storage_api::ControlHandoffV1::new(
+        lineage,
+        tail,
+        before.accepted_loss_permissions().to_vec(),
+    )
+    .map_err(|_| invariant())?;
     let encoded = riffdb_storage_api::proto_codec::encode_replication_primary_admission(
         &riffdb_storage_api::ReplicationPrimaryAdmissionV1::handed_off(handoff),
     )
@@ -243,7 +239,7 @@ fn record_handoff(
     }
     write.validate()?;
     write.commit()?;
-    Ok(Outcome::Recorded(tail, permissions))
+    Ok(Outcome::Recorded(tail))
 }
 
 /// Whether the store's admission row is handed off: from the hand-off

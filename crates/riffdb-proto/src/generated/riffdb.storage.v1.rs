@@ -3651,7 +3651,7 @@ pub struct StoredPrimaryFenceAdministrationV2 {
     #[prost(bytes = "vec", tag = "10")]
     pub catalog_digest: ::prost::alloc::vec::Vec<u8>,
 }
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ControlHandoffV1 {
     #[prost(bytes = "vec", tag = "1")]
     pub database_id: ::prost::alloc::vec::Vec<u8>,
@@ -3663,6 +3663,10 @@ pub struct ControlHandoffV1 {
     pub designation_epoch: u64,
     #[prost(message, optional, tag = "5")]
     pub handoff: ::core::option::Option<stored_changelog_history_state_v3::Position>,
+    #[prost(message, repeated, tag = "6")]
+    pub accepted_loss_permissions: ::prost::alloc::vec::Vec<
+        stored_replication_administration_v1::AcceptedLossPermission,
+    >,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ReplicationPrimaryAdmissionV2 {

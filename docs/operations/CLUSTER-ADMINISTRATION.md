@@ -296,9 +296,11 @@ member then discards its range, rebuilds whole from the designated primary
 (in place when the range holds no write), and re-attaches. The permission
 cannot discard anything by itself.
 
-A permission survives a restart of the designated primary. It lapses when it
-is consumed, when another node is designated by a failover or a switchover,
-or when the member leaves the membership. There is no revoke command: remove
+A permission survives a restart of the designated primary, and a switchover
+that does not complete: the hand-off record keeps it, whether the primary
+reverts the hand-off or is designated again. It lapses when it is consumed,
+when another node is designated by a failover or a switchover, or when the
+member leaves the membership. There is no revoke command: remove
 the member to revoke it. A permission that lapsed at a switchover is not
 carried to the target: run `follower rebootstrap` on the new primary. A retry
 there under the original request id records the permission again and answers

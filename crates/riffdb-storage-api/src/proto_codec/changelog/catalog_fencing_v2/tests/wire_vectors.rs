@@ -49,7 +49,13 @@ fn catalog_bound_fencing_canonical_wire_vectors_preserve_both_framings() {
         ),
         (
             "admission-handed-off",
-            encode_replication_primary_admission_v2(&handed_off(&source)).unwrap(),
+            encode_replication_primary_admission_v2(&handed_off(&source, false)).unwrap(),
+        ),
+        // ADR-0387 Amendment 7 item 4: the hand-off with the one entry of
+        // the `Active` row it replaced.
+        (
+            "admission-handed-off-permission",
+            encode_replication_primary_admission_v2(&handed_off(&source, true)).unwrap(),
         ),
     ];
     fn hex(bytes: &[u8]) -> String {
@@ -74,7 +80,8 @@ fn catalog_bound_fencing_canonical_wire_vectors_preserve_both_framings() {
             "admission-active"
             | "admission-fenced"
             | "admission-active-permission"
-            | "admission-handed-off" => {
+            | "admission-handed-off"
+            | "admission-handed-off-permission" => {
                 let compact_value =
                     decode_replication_primary_admission(compact.as_bytes()).unwrap();
                 assert_eq!(
@@ -139,7 +146,14 @@ fn permitted(source: &crate::PrimaryFenceSourceEvidenceV1) -> Admission {
     .unwrap()
 }
 
-fn handed_off(source: &crate::PrimaryFenceSourceEvidenceV1) -> Admission {
+fn handed_off(source: &crate::PrimaryFenceSourceEvidenceV1, permitted_entry: bool) -> Admission {
     let history = source.source_history();
-    Admission::handed_off(crate::ControlHandoffV1::new(history.lineage(), history.tail()).unwrap())
+    let entries = if permitted_entry {
+        permitted(source).accepted_loss_permissions().to_vec()
+    } else {
+        Vec::new()
+    };
+    Admission::handed_off(
+        crate::ControlHandoffV1::new(history.lineage(), history.tail(), entries).unwrap(),
+    )
 }

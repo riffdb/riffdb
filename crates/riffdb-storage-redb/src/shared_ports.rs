@@ -1681,12 +1681,10 @@ impl riffdb_storage_api::ControlRegistrationPort for RedbSharedPorts {
     fn revert_handoff(
         &self,
         authorize: &mut dyn FnMut(riffdb_types::LeadershipEpochV1) -> bool,
-        permissions: Vec<riffdb_storage_api::AcceptedLossPermissionV1>,
     ) -> Result<riffdb_storage_api::ControlHandoffOutcomeV1, StorageError> {
         riffdb_storage_api::ControlRegistrationPort::revert_handoff(
             &self.operational(),
             authorize,
-            permissions,
         )
     }
 }

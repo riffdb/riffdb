@@ -29,6 +29,10 @@ message ControlHandoffV1 {
   bytes catalog_digest = 3;
   uint64 designation_epoch = 4;
   StoredChangelogHistoryStateV3.Position handoff = 5;
+  // ADR-0387 Amendment 7 item 1: the accepted-loss entries of the `Active`
+  // row the hand-off replaced, under Amendment 4 item 2's rules. Empty
+  // encodes no bytes.
+  repeated StoredReplicationAdministrationV1.AcceptedLossPermission accepted_loss_permissions = 6;
 }
 
 // Proposed family 76/revision 2. Construction/decoding grants no authority.

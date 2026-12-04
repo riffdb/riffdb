@@ -610,7 +610,9 @@ async fn cluster_switchover_is_refused_for_application_roles_and_served_only_by_
 /// (`RIFFDB_TEST_SWITCHOVER_TRANSFER_FAIL`). Still leading its term with no
 /// later designation, it reverts the hand-off and answers `UNAVAILABLE`;
 /// cluster status is served throughout; it releases writes again, loses
-/// none, and a retry once transfers succeed hands over. RED: the primary
+/// none, keeps its outstanding permission, which the revert restores from the
+/// `handed_off` row (Amendment 7 item 3), and a retry once transfers succeed
+/// hands over. RED: the primary
 /// stayed leader with admission closed and refused every retry.
 // req: CPC-013, REP-011
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -629,6 +631,11 @@ async fn a_switchover_whose_transfer_fails_reverts_and_the_primary_resumes() {
         .commit_sequence
         .unwrap();
     super::deposed::applied_by_both(&voters, written, deadline).await;
+    // An outstanding permission, which the revert restores from the
+    // `handed_off` row (ADR-0387 Amendment 7 item 3).
+    super::rebootstrap::rebootstrap(&voters, 1, 3, fresh_request_id())
+        .await
+        .expect("the designated primary permits node 3");
     std::fs::write(&failing, b"").unwrap();
     let answer = loop {
         let answer = switchover(&voters, 1, 2, fresh_request_id()).await;
@@ -654,6 +661,11 @@ async fn a_switchover_whose_transfer_fails_reverts_and_the_primary_resumes() {
     assert_eq!(primary, 1);
     let resumed = released_on(&voters, 1, 0xab, deadline).await;
     assert!(!resumed.replayed, "the primary releases a new write");
+    assert_eq!(
+        super::rebootstrap::rebootstrap(&voters, 1, 3, fresh_request_id()).await,
+        Err(v1::ClusterRefusal::InProgress),
+        "the revert restored the permission the hand-off recorded"
+    );
     // Once the transfer can succeed, a retry hands over without loss.
     std::fs::remove_file(&failing).unwrap();
     let handed = loop {

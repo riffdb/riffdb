@@ -240,7 +240,6 @@ pub(crate) fn drive_handoff<R: riffdb_storage_api::ControlRegistrationPort + ?Si
     repository: &R,
     authority: Option<Arc<dyn ControlRegistrationAuthority>>,
     intent: &mut ControlHandoffIntent,
-    permissions: Vec<riffdb_storage_api::AcceptedLossPermissionV1>,
 ) -> Result<riffdb_storage_api::ControlHandoffOutcomeV1, riffdb_storage_api::StorageError> {
     let Some(authority) = authority else {
         return Ok(riffdb_storage_api::ControlHandoffOutcomeV1::Refused(
@@ -252,10 +251,7 @@ pub(crate) fn drive_handoff<R: riffdb_storage_api::ControlRegistrationPort + ?Si
             &mut |epoch| authority.authorizes_handoff(epoch),
             &mut **acknowledged,
         ),
-        None => repository.revert_handoff(
-            &mut |epoch| authority.authorizes_handoff_revert(epoch),
-            permissions,
-        ),
+        None => repository.revert_handoff(&mut |epoch| authority.authorizes_handoff_revert(epoch)),
     }
 }
 
@@ -397,7 +393,6 @@ mod tests {
         fn revert_handoff(
             &self,
             _: &mut dyn FnMut(LeadershipEpochV1) -> bool,
-            _: Vec<riffdb_storage_api::AcceptedLossPermissionV1>,
         ) -> Result<riffdb_storage_api::ControlHandoffOutcomeV1, StorageError> {
             Err(unmodelled())
         }

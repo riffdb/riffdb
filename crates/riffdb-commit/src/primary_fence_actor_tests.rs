@@ -111,7 +111,6 @@ impl CoordinatorActorOperations for FenceOperations {
         &mut self,
         _: &mut crate::ControlHandoffIntent,
         _: Option<Arc<dyn crate::ControlRegistrationAuthority>>,
-        _: Vec<riffdb_storage_api::AcceptedLossPermissionV1>,
     ) -> Result<riffdb_storage_api::ControlHandoffOutcomeV1, riffdb_storage_api::StorageError> {
         Err(control_unavailable())
     }
