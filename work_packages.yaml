@@ -40614,7 +40614,10 @@ work_packages:
       adapter freeze after the rebase onto WP-1016) and 3fec6b653 (ADR-0387 Amendment 6's
       storage descriptors, schema hashes, registries, inventories and V5 cluster-change
       vector; its one hand edit sets the distribution manifest's durable_format sha256 to
-      the regenerated durable manifest's digest). Plan scope edits for human review: c55db1d77 (allowed_paths widened to the crates and
+      the regenerated durable manifest's digest), then a third not yet approved:
+      46110c804 (the saga journal frame golden whose trailing hashes cover Amendment 6's
+      durable schema, regenerated as ec9baaed1 was, with the durable inventories and
+      manifest; its one hand edit is the same distribution manifest sha256). Plan scope edits for human review: c55db1d77 (allowed_paths widened to the crates and
       generated manifests the accepted decisions reach) and 8575e1653 (refusal telemetry
       deliverable), and 439de393a (the two MCP crates removed from allowed_paths, plan
       scope edit approved by the coordinator under delegated authority). Switchover (ADR-0387 Amendments 2 and 4, ADR-0405 Amendment 1),
@@ -40662,6 +40665,18 @@ work_packages:
       binaries, passes (read-only root, uid 65532, documented volumes only). ./scripts/check-allowed-paths --wp WP-984 fails
       only because the widening commit c55db1d77 is inside the branch's range; from
       c55db1d77..HEAD it passes (304 files inside scope).
+      c37 (review fixes, on 734938e8e): fmt and workspace clippy pass; the switchover:: and
+      rebootstrap:: proofs (12 tests) pass 3 of 3 runs, after 30d60e3ac fixed the N6 proof's
+      load failure (a stop that won over a crossing restart exited replication_source);
+      replication_follower 93 of 93; replication_control_plane 94 of 96, the two failures
+      under the full suite's load (the switchover kill proof's kill after its crash edge's
+      own exit, fixed in 822bc2838, and deposed::a_deposed_primary_past_the_fork_point_by_source_only_frames_converts_in_place,
+      see hazards), both 3 of 3 alone afterwards. ./scripts/check-allowed-paths --wp WP-984
+      --range 439de393a..HEAD passes. ./scripts/acceptance --range c55db1d77..HEAD passed 30
+      of 31 steps; nextest ran 9098 tests with 2 failures: the saga golden (regenerated in
+      46110c804, then passing) and public_guarantees, which needs the native Python build
+      (passing once built). check-generated, check-adr-obligations, check-requirement-coverage
+      (880 of 880 claimed) and check-version-topology pass after 46110c804; check-adr-obligations proves 369 of 369.
     decisions_taken:
       - "Provisional (c33): follower rebootstrap uses the replayable-invocation path; a same-id replay returns the committed status, and a different id is refused IN_PROGRESS."
       - "Provisional (c33): the deposing designation is the latest designation's epoch with the anchor of the designee's own tenure start, found through its Continue chain (registrations::tenure_anchor, extended in c36 to a switchover Continue)."
@@ -40683,7 +40698,9 @@ work_packages:
       - "Provisional (c37, review N6): ADR-0410 Amendment 13 (accepted, 8bb2c6a47) lets accepted-loss permissions lapse at a switchover rather than carrying them to the target, since re-deriving them there needs an unbounded audit scan. A same-id replay answers its record only while the Active row holds the entry or a later accepted-loss receipt consumed it; otherwise it commits the permission again under the same request id."
       - "Provisional (c37, review N1, I2, I3, I4): their proofs are unit tests (an injected admission-row read error, the promotion's Continue rule, the writer's admission of a registration after the hand-off, and the cursor's answer past S_handoff), each RED against the prior code; a public-boundary RED test would need a new fault-injection hook in the release path for N1 and I4, or a driver that designates a lossy Continue for I2, which the driver never does."
       - "Provisional (c37, review N5): campaign_rule.rs keeps its LEASE*8 wait; every test there runs on tokio's paused test clock and proves that no election happened over a window, which no hook can signal. The real-daemon busy-spins now poll with PollBackoff (1 ms doubling to 64 ms)."
+      - "Provisional (c37, found by the final proof battery under load): a follower generation's shutdown treats a receiver that ended to cross its designee's anchor or to rebuild under it (its crossing or rebuild request pending) as a clean stop, since the store is kept and the next start is answered the same way. Before, a clean stop that won over the crossing restart exited replication_source (ForeignLineage); the N6 proof failed so in 2 of 3 battery runs, and passed every run alone. Under test fixtures a stopping generation releases a held crossing, so switchover::a_follower_stopped_before_it_crosses_the_switchover_anchor_stops_cleanly makes the stop win every time (RED with the exact symptom, then GREEN; 30d60e3ac)."
     hazards:
+      - "deposed::a_deposed_primary_past_the_fork_point_by_source_only_frames_converts_in_place failed once under the full replication_control_plane suite (c37): the designee answered the deposed probe TRUNCATE_SUFFIX and node 1 wrote a Sibling suffix intent where the proof expects a conversion in place. It passed 3 of 3 alone and in every earlier full run; not diagnosed."
       - "The c37 rebase onto main resolved WP-1016 conflicts by keeping both behaviours (process_graph storage-capacity reporter and cluster administration, audit_executor storage_capacity_fence and admits_audits, orchestration StorageCapacity and AdmissionClosed causes, TROUBLESHOOTING sections); derived fixtures took the branch side during the replay and d8783406d regenerates them against main (approved by the coordinator). Intermediate commits in the replayed range carry stale derived fixtures and are not individually buildable against the regenerated set."
       - "A primary re-designated after its own hand-off (no revert, a later leader designates it again) has lost its accepted-loss permissions: the HandedOff row carries no entries for the epoch step, and the in-memory copy is used only by the revert. An operator re-runs follower rebootstrap."
       - "The hand-off permissions kept for the revert live only in the writer's memory; a process restart between the record and the revert cannot revert, and the node waits for a designation as before."
