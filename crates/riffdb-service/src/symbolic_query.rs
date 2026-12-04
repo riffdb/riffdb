@@ -3722,16 +3722,22 @@ async fn execute_projected_vector_named_query(
         .await?
         .into_application_query()
         .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
-    let minimum_application_head = match resolve_admission_head_floor(
-        &service,
-        &context,
-        minimum_application_head,
-        consistency,
-    )
-    .await
-    {
-        Ok(floor) => floor,
-        Err(failure) => return Err(finish_failure(&service, &context, &begun, failure).await),
+    // A continuation reuses the floor frozen in its cursor and never captures
+    // the moving head; only a first page resolves the admission-head floor.
+    let minimum_application_head = if cursor.is_some() {
+        minimum_application_head
+    } else {
+        match resolve_admission_head_floor(
+            &service,
+            &context,
+            minimum_application_head,
+            consistency,
+        )
+        .await
+        {
+            Ok(floor) => floor,
+            Err(failure) => return Err(finish_failure(&service, &context, &begun, failure).await),
+        }
     };
     let row_policy =
         resolve_authorized_query_row_policy_context(&execution_authorization, bundle.bundle())
@@ -4281,16 +4287,22 @@ async fn execute_projected_table_named_query(
     {
         return Err(begun.finish_authorization_denial(&service, &context).await);
     }
-    let minimum_application_head = match resolve_admission_head_floor(
-        &service,
-        &context,
-        minimum_application_head,
-        consistency,
-    )
-    .await
-    {
-        Ok(floor) => floor,
-        Err(failure) => return Err(finish_failure(&service, &context, &begun, failure).await),
+    // A continuation reuses the floor frozen in its cursor and never captures
+    // the moving head; only a first page resolves the admission-head floor.
+    let minimum_application_head = if cursor.is_some() {
+        minimum_application_head
+    } else {
+        match resolve_admission_head_floor(
+            &service,
+            &context,
+            minimum_application_head,
+            consistency,
+        )
+        .await
+        {
+            Ok(floor) => floor,
+            Err(failure) => return Err(finish_failure(&service, &context, &begun, failure).await),
+        }
     };
     let (cursor_lookup, prior, minimum_application_head) =
         match crate::symbolic_query_continuation::resolve_projected_table_cursor(

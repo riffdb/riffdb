@@ -2362,3 +2362,119 @@ fn summing_a_string_column_is_a_typed_actionable_rejection() {
         harness.stop_coordinator();
     });
 }
+
+/// A named query over the board columnar projection that returns one ticket
+/// per page, so two tickets need a continuation.
+const BOARD_PAGED_QUERY: &str = r#"
+query BoardPaged(
+    $organization_id: Ticket.organization_id,
+    $project_id: Ticket.project_id,
+    $limit: Limit<10> = 1
+) {
+    source projected board
+    freshness available
+
+    many tickets from Ticket
+        where organization_id == $organization_id
+          && project_id == $project_id
+        order by ticket_id asc
+        take $limit
+
+    return Found { tickets: tickets { ticket_id title } }
+    outcomes Found
+}
+"#;
+
+/// An admission-head continuation over a projected source reuses the floor
+/// frozen in its cursor (docs/concepts/CONSISTENCY.md: "Continuations reuse
+/// that state without capturing a moving head"). A commit between pages must
+/// not turn the repeated consistency option into `CursorInvalid`.
+#[test]
+fn admission_head_projected_continuation_survives_an_intervening_commit() {
+    run_async_threads(4, async move {
+        let org = uuid(0x44);
+        let project = uuid(0x56);
+        let (mut harness, module_hash) =
+            ServiceHarness::columnar_board_named_query("BoardPaged", BOARD_PAGED_QUERY);
+        let mut last = None;
+        for (index, (ticket, title)) in [(0x88_u8, "first"), (0x89, "second")]
+            .into_iter()
+            .enumerate()
+        {
+            let request = harness.create_ticket_request(
+                &format!("board-paged-{index}"),
+                org,
+                uuid(ticket),
+                project,
+                uuid(0x52),
+                uuid(0x53),
+                "Open",
+                title,
+            );
+            let seed = 0x74 + u8::try_from(index).expect("two tickets");
+            last = Some(journaled(&harness, seed, request).await);
+        }
+        let last = last.expect("two tickets");
+        harness
+            .board_columnar()
+            .wait_until_applied(last, Duration::from_secs(10));
+        // The harness authoritative head is test-owned; the first page
+        // captures the head at the last ticket.
+        harness.set_application_head(Some(last));
+        let named = || {
+            NamedSymbolicQueryRequest::new(
+                SymbolicContractSelector::active(),
+                "BoardPaged".to_owned(),
+                Some(module_hash),
+                SymbolicQueryParameters::new(BTreeMap::from([
+                    ("organization_id".to_owned(), SubmittedValue::Uuid(org)),
+                    ("project_id".to_owned(), SubmittedValue::Uuid(project)),
+                ]))
+                .expect("board parameters"),
+            )
+            .expect("named board request")
+            .with_admission_head_consistency()
+        };
+
+        let (context, _cancellation) = harness.context(0x76);
+        let first = harness
+            .service
+            .execute_named_symbolic_query(context, named())
+            .await
+            .expect("the admission-head first page is served");
+        let cursor = first
+            .next_cursor()
+            .expect("two tickets with take 1 continue on a second page");
+
+        // Any commit advances the authoritative head between the pages.
+        let note = harness.create_note_request("board-paged-note", org, uuid(0xc5), "between");
+        let between = journaled(&harness, 0x77, note).await;
+        harness
+            .board_columnar()
+            .wait_until_applied(between, Duration::from_secs(10));
+        harness.set_application_head(Some(between));
+
+        let (context, _cancellation) = harness.context(0x78);
+        let second = harness
+            .service
+            .execute_named_symbolic_query(context, named().with_cursor(cursor))
+            .await
+            .unwrap_or_else(|failure| {
+                panic!(
+                    "the continuation reuses its frozen floor, got {:?}",
+                    failure
+                        .public_error()
+                        .and_then(|error| error.application_code_hint())
+                )
+            });
+        let Some(SymbolicResultField::Many(tickets)) = second.fields().get("tickets") else {
+            panic!("board query returns many tickets");
+        };
+        assert_eq!(tickets.len(), 1, "the second page serves the second ticket");
+        assert!(
+            second.next_cursor().is_none(),
+            "two tickets end on page two"
+        );
+        harness.stop_coordinator();
+    });
+}
