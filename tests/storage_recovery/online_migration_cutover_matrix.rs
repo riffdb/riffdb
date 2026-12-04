@@ -4626,6 +4626,52 @@ async fn active_contract_version(client: &mut RiffDbClient, meta: &CallMetadata)
     desc.contract_version
 }
 
+/// Polls `client`, a follower, until it serves `expected` as its active
+/// contract version or `deadline` passes. A follower applying a replicated
+/// online-migration cutover may briefly answer the retryable
+/// `StorageUnavailable` (maintainer ruling; documented in
+/// `docs/operations/FOLLOWER-ADMINISTRATION.md`): only that refusal counts as
+/// "not yet", and every other refusal fails the test.
+#[cfg(feature = "test-fixtures")]
+async fn wait_for_follower_contract_version(
+    client: &mut RiffDbClient,
+    meta: &CallMetadata,
+    expected: u64,
+    deadline: std::time::Instant,
+    context: &str,
+) {
+    loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{context}: the follower never applied the cutover"
+        );
+        match client
+            .get_active_contract(
+                v1::GetActiveContractRequest {
+                    request_id: next_request_id(),
+                },
+                meta,
+            )
+            .await
+        {
+            Ok(response) => {
+                let Some(v1::get_active_contract_response::Result::Present(desc)) = response.result
+                else {
+                    panic!("{context}: expected active contract");
+                };
+                if desc.contract_version == expected {
+                    return;
+                }
+            }
+            Err(error)
+                if error.public_error().map(|public| public.kind())
+                    == Some(PublicErrorKind::StorageUnavailable) => {}
+            Err(error) => panic!("{context}: GetActiveContract refused with {error:?}"),
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
 async fn wait_until_entity_present(
     client: &mut RiffDbClient,
     meta: &CallMetadata,

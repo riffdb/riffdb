@@ -910,13 +910,7 @@ async fn migration_status_reads_answer_during_the_promotion_cutover() {
     drop(control);
     let mut follower = fixture.client("follower").await;
     let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
-    while active_contract_version(&mut follower, &app).await != 2 {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the follower never applied the cutover"
-        );
-        tokio::task::yield_now().await;
-    }
+    wait_for_follower_contract_version(&mut follower, &app, 2, deadline, "switchover").await;
     drop(follower);
 
     // Switch over A to B: A is demoted in place and attached to B.

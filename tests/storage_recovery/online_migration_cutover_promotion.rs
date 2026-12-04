@@ -1241,13 +1241,14 @@ hold_id = "{hold}"
         // The follower applies a replicated cutover after its own local
         // backfill, so its contract switches once that completes.
         let mut follower = cluster.fixture.client("primary").await;
-        while active_contract_version(&mut follower, &cluster.app).await != version {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "{restart:?}: the follower never applied the operation"
-            );
-            tokio::task::yield_now().await;
-        }
+        wait_for_follower_contract_version(
+            &mut follower,
+            &cluster.app,
+            version,
+            deadline,
+            &format!("{restart:?}"),
+        )
+        .await;
         assert_eq!(
             last_commit(&cluster.fixture, "primary", &cluster.admin).await,
             before,

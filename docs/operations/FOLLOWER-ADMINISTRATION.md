@@ -472,6 +472,14 @@ every primary start-up, so the abandoned migration no longer holds back history
 retention, followers of the new primary discard any stage they kept for it, and
 the same operation ID can be applied again.
 
+While a follower applies a replicated online-migration cutover, a read it
+serves, such as `GetActiveContract`, may briefly answer the retryable
+`storage_unavailable` (HTTP `503`, gRPC `UNAVAILABLE`) instead of waiting for
+the new contract. Nothing is lost: retry the read, with a bounded backoff, and
+it answers from the cut-over contract once the follower has applied it. Any
+other refusal during that window is not part of the cutover and should be
+handled as usual.
+
 An online contract migration requested on a database that was promoted from
 follower does not complete: it ends `FailedClosed`, releasing its retention hold
 and stage, and the database keeps serving the previous contract, including
