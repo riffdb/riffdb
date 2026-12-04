@@ -1446,8 +1446,11 @@ amend Stage B so the asynchronous tier precedes and does not require consensus.
   format, runs unchanged startup validation including the validated-prefix
   checkpoint, and applies changelog frames through one applier that is the
   follower's sole writer, one or more consecutive frames already received per
-  storage transaction, at most 32 frames within the byte and transition
-  ceilings of one frame, in strict sequence order, advancing the applied frontier only after local durability. Every
+  durable append, at most 32 frames within the byte and transition ceilings of
+  one frame, in strict sequence order; under the Standard profile a batch is
+  durable once every check passes and its journal append is synced, and is
+  materialized afterwards, and the applied frontier advances only as frames are
+  materialized (ADR-0422). Every
   command, administration, migration, maintenance, and export surface on a
   follower MUST return one typed follower-mode refusal and MUST NOT mutate
   authoritative state.
@@ -1483,7 +1486,8 @@ amend Stage B so the asynchronous tier precedes and does not require consensus.
   proof the old primary is fenced: direct primary fence evidence
   `PrimaryFenceSourceEvidenceV1`, or, under an ADR-0387 control plane, a
   committed designation of the promoted node at a higher leadership epoch. It
-  drains the received prefix, mints a new history incarnation at the applied
+  drains the received prefix, materializing every frame durable in its journal
+  before it serves, admits or appends (ADR-0422), mints a new history incarnation at the applied
   head through the ADR-0072 stamp path unless it is a lossless switchover or the
   previous primary's own re-designation, and moves the leadership epoch so every
   old-lineage frontier, token, cursor, and stream fails closed. The promotion
@@ -1525,7 +1529,9 @@ amend Stage B so the asynchronous tier precedes and does not require consensus.
   attribution of its receipts, on its open replication stream within 32 frames
   or 20 ms of quiet; an acknowledgement MUST NOT re-establish the stream, and
   MUST NOT append an audit record or any changelog receipt other than the
-  persisted advance of its hold. Each registration MUST carry a hold budget in
+  persisted advance of its hold. An acknowledgement or frontier report MUST name a
+  point synced in the follower's journal or committed in its store, and after a
+  restart MUST be sent only once journal recovery completes (ADR-0422). Each registration MUST carry a hold budget in
   sequences; exhausting it MUST degrade typed health first and MUST release the
   fence only through the audited retire operation or configured expiry. When
   `commit_acknowledgement = "quorum"` is configured on a primary, external

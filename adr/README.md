@@ -454,7 +454,7 @@ record with no front matter.
 | [0419](0419-storage-engine-moves-to-redb-5-0.md) | Storage Engine Moves To redb 5.0 | Accepted | guarantee |
 | [0420](0420-command-locators-live-in-redb.md) | Command Locators Live In redb | Accepted | guarantee |
 | [0421](0421-event-consumers-acknowledge-a-batch-in-one-frame.md) | Event Consumers Acknowledge A Batch In One Frame | Accepted | guarantee |
-| [0422](0422-followers-acknowledge-a-frame-once-it-is-durable-in-their-own-journal.md) | Followers Acknowledge A Frame Once It Is Durable In Their Own Journal | Proposed | guarantee |
+| [0422](0422-followers-acknowledge-a-frame-once-it-is-durable-in-their-own-journal.md) | Followers Acknowledge A Frame Once It Is Durable In Their Own Journal | Accepted | guarantee |
 | [0423](0423-deterministic-simulation-of-the-control-plane-and-data-plane-seam.md) | Deterministic Simulation Of The Control Plane And Data Plane Seam | Proposed | guarantee |
 <!-- adr-index:end -->
 

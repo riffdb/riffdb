@@ -1,11 +1,11 @@
 ---
 adr: "0422"
 title: Followers Acknowledge A Frame Once It Is Durable In Their Own Journal
-status: proposed
+status: accepted
 tier: guarantee
 date: 2026-12-04
-accepted: null
-acceptance: null
+accepted: "2026-12-04"
+acceptance: 'maintainer, in session, 2026-12-04: exact text accepted as it stands at 58648050c'
 requires: [ADR-0413, ADR-0415, ADR-0417, ADR-0420, ADR-0387, ADR-0403, ADR-0408, ADR-0410, ADR-0399, ADR-0239]
 amends:
   - ADR-0415 decisions 1 and 3 under the Standard profile, by making a batch durable in the follower's journal instead of one redb transaction, and recording the acknowledged point as the journal tail (decisions 1 and 4).
