@@ -2,6 +2,7 @@ syntax = "proto3";
 package riffdb.storage.v1;
 import "riffdb/storage/v1/common.proto";
 import "riffdb/storage/v1/changelog_history_state_v3.proto";
+import "riffdb/storage/v1/replication_administration_v1.proto";
 import "riffdb/storage/v1/service_audit_v3.proto";
 
 // Proposed family 77/revision 2. Full distinct record; never contextually
@@ -19,6 +20,17 @@ message StoredPrimaryFenceAdministrationV2 {
   bytes catalog_digest = 10;
 }
 
+// ADR-0387 Amendment 2 item 1 and Amendment 4 item 1: a designated primary's
+// durable hand-off at `S_handoff`. The lineage is `Active`'s at the
+// designation epoch; the point is the drained head it handed off.
+message ControlHandoffV1 {
+  bytes database_id = 1;
+  uint64 history_incarnation = 2;
+  bytes catalog_digest = 3;
+  uint64 designation_epoch = 4;
+  StoredChangelogHistoryStateV3.Position handoff = 5;
+}
+
 // Proposed family 76/revision 2. Construction/decoding grants no authority.
 message ReplicationPrimaryAdmissionV2 {
   message Active {
@@ -26,9 +38,17 @@ message ReplicationPrimaryAdmissionV2 {
     uint64 history_incarnation = 2;
     uint64 leadership_epoch = 3;
     bytes catalog_digest = 4;
+    // ADR-0387 Amendment 4 item 2: `riffdb follower rebootstrap`'s
+    // outstanding permissions (ADR-0410 Amendment 8 decision 10), unique and
+    // ascending by node id, at most MAX_CLUSTER_MEMBERS, each at this row's
+    // epoch. Empty encodes no bytes.
+    repeated StoredReplicationAdministrationV1.AcceptedLossPermission accepted_loss_permissions = 5;
   }
   oneof state {
     Active active = 1;
     StoredPrimaryFenceAdministrationV2 fenced = 2;
+    // ADR-0387 Amendment 4 item 1: admission closed at this epoch by the
+    // primary's durable switchover hand-off.
+    ControlHandoffV1 handed_off = 3;
   }
 }

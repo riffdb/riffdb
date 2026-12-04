@@ -3652,13 +3652,26 @@ pub struct StoredPrimaryFenceAdministrationV2 {
     pub catalog_digest: ::prost::alloc::vec::Vec<u8>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ControlHandoffV1 {
+    #[prost(bytes = "vec", tag = "1")]
+    pub database_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint64, tag = "2")]
+    pub history_incarnation: u64,
+    #[prost(bytes = "vec", tag = "3")]
+    pub catalog_digest: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint64, tag = "4")]
+    pub designation_epoch: u64,
+    #[prost(message, optional, tag = "5")]
+    pub handoff: ::core::option::Option<stored_changelog_history_state_v3::Position>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ReplicationPrimaryAdmissionV2 {
-    #[prost(oneof = "replication_primary_admission_v2::State", tags = "1, 2")]
+    #[prost(oneof = "replication_primary_admission_v2::State", tags = "1, 2, 3")]
     pub state: ::core::option::Option<replication_primary_admission_v2::State>,
 }
 /// Nested message and enum types in `ReplicationPrimaryAdmissionV2`.
 pub mod replication_primary_admission_v2 {
-    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+    #[derive(Clone, PartialEq, ::prost::Message)]
     pub struct Active {
         #[prost(bytes = "vec", tag = "1")]
         pub database_id: ::prost::alloc::vec::Vec<u8>,
@@ -3668,13 +3681,19 @@ pub mod replication_primary_admission_v2 {
         pub leadership_epoch: u64,
         #[prost(bytes = "vec", tag = "4")]
         pub catalog_digest: ::prost::alloc::vec::Vec<u8>,
+        #[prost(message, repeated, tag = "5")]
+        pub accepted_loss_permissions: ::prost::alloc::vec::Vec<
+            super::stored_replication_administration_v1::AcceptedLossPermission,
+        >,
     }
-    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
     pub enum State {
         #[prost(message, tag = "1")]
         Active(Active),
         #[prost(message, tag = "2")]
         Fenced(::prost::alloc::boxed::Box<super::StoredPrimaryFenceAdministrationV2>),
+        #[prost(message, tag = "3")]
+        HandedOff(super::ControlHandoffV1),
     }
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
