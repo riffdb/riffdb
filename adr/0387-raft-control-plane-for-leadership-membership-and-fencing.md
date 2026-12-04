@@ -15,19 +15,38 @@ packages: [WP-980, WP-981, WP-982, WP-983, WP-984, WP-985, WP-987]
 # pending requirement CPC-001..CPC-020 owned by one package, worded in
 # docs/architecture/CONTROL-PLANE-CONSENSUS-PENDING-REQUIREMENTS.md and added
 # to SPEC.md, this record and the packages by the acceptance commit.
-# Amendment 1's proofs, listed in its item 9 and tagged CPC-005, become
-# obligations once they exist:
-# a_primary_without_admission_refuses_audited_requests_and_keeps_serving,
-# a_primary_losing_admission_with_audits_in_flight_keeps_serving and the
-# riffdb-service test that a closed writer refuses exactly the audited
-# operations.
-# Amendment 2's proofs, listed in its item 10 and tagged CPC-013 and REP-011,
-# become obligations once they exist:
-# a_switchover_hands_over_without_loss_and_the_former_primary_attaches,
-# a_switchover_to_a_lagging_target_is_refused_and_the_primary_keeps_serving,
-# a_primary_killed_at_each_switchover_step_never_writes_at_its_epoch_again and
-# cluster_switchover_is_refused_for_application_roles_and_served_only_by_the_leader.
-obligations: []
+# Amendment 1's and Amendment 2's proofs, listed in their items 9 and 10,
+# are declared below.
+obligations:
+  - id: closed-admission-refuses-audited-requests
+    package: WP-984
+    proof: a_primary_without_admission_refuses_audited_requests_and_keeps_serving
+    says: Amendment 1. A primary whose control admission is closed refuses each audited request as unavailable before its audit, writes nothing for it, and keeps serving unaudited reads.
+  - id: losing-admission-with-audits-in-flight
+    package: WP-984
+    proof: a_primary_losing_admission_with_audits_in_flight_keeps_serving
+    says: Amendment 1. A primary that loses admission while audits are in flight refuses them without counting a closed-admission refusal as an audit failure, and keeps serving.
+  - id: closed-writer-refuses-exactly-audited
+    package: WP-984
+    proof: a_closed_writer_refuses_exactly_the_audited_operations
+    boundary_proof: a_primary_without_admission_refuses_audited_requests_and_keeps_serving
+    says: Amendment 1. A writer whose admission is closed refuses exactly the audited operations and admits every other.
+  - id: switchover-hands-over-without-loss
+    package: WP-984
+    proof: a_switchover_hands_over_without_loss_and_the_former_primary_attaches
+    says: Amendment 2. A switchover designates the target by Continue at the former primary's S_handoff; every released write is on the target and the former primary attaches as its follower without a rebuild.
+  - id: switchover-to-lagging-target-refused
+    package: WP-984
+    proof: a_switchover_to_a_lagging_target_is_refused_and_the_primary_keeps_serving
+    says: Amendment 2. A target that does not acknowledge S_handoff within L is refused TARGET_BEHIND with nothing recorded, and the primary reopens and keeps serving.
+  - id: killed-switchover-never-writes-at-its-epoch
+    package: WP-984
+    proof: a_primary_killed_at_each_switchover_step_never_writes_at_its_epoch_again
+    says: Amendment 2. A primary killed before, after or past its hand-off record writes no frame at its epoch past S_handoff, and the cluster recovers without loss.
+  - id: switchover-authorization
+    package: WP-984
+    proof: cluster_switchover_is_refused_for_application_roles_and_served_only_by_the_leader
+    says: Amendment 2. Application roles are refused cluster switchover with nothing written, and a member that is not the designated primary does not serve it.
 review_triggers:
   - An OpenRaft type, error or feature flag is named outside the private modules of riffdb-replication, or the pin, feature set or leader-id mode changes beyond a 0.10.x patch.
   - An application command, outcome, event, changelog frame, registration or hold is written to the Raft log, or a Raft write joins the commit hot path.
