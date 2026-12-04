@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-11-21
 accepted: 2026-11-22
-acceptance: 'maintainer, in session, 2026-11-22: exact text accepted as it stands at fdc486840; the Consequences bullet on unaudited control RPCs accepted in session, 2026-12-02, exact text as it stands at 3be8176f8; Amendment 1 accepted in session, 2026-12-02, exact text as it stands at 5db490ea4; Amendment 2 accepted in session, 2026-12-03, exact text as it stands at 1cdcbaadd on the WP-984 branch; Amendment 3 accepted in session, 2026-12-03, exact text as it stands at 0ef3e4a16; Amendment 4 accepted in session, 2026-12-03, exact text as it stands at 722d792c3'
+acceptance: 'maintainer, in session, 2026-11-22: exact text accepted as it stands at fdc486840; the Consequences bullet on unaudited control RPCs accepted in session, 2026-12-02, exact text as it stands at 3be8176f8; Amendment 1 accepted in session, 2026-12-02, exact text as it stands at 5db490ea4; Amendment 2 accepted in session, 2026-12-03, exact text as it stands at 1cdcbaadd on the WP-984 branch; Amendment 3 accepted in session, 2026-12-03, exact text as it stands at 0ef3e4a16; Amendment 4 accepted in session, 2026-12-03, exact text as it stands at 722d792c3; Amendments 5 and 6 accepted in session, 2026-12-04, exact text as it stands at 15321ed63 and 77585f6ef'
 requires: [ADR-0072, ADR-0093, ADR-0178, ADR-0337, ADR-0353, ADR-0358, ADR-0366, ADR-0374, ADR-0375, ADR-0376, ADR-0384]
 amends: [ADR-0093, ADR-0178, ADR-0337, ADR-0353, ADR-0374, ADR-0375, ADR-0376]
 supersedes: [ADR-0358, ADR-0366]
@@ -368,7 +368,7 @@ until the target's log matches, and only then sends `TimeoutNow`.
    only in memory, as the existing `PrepareHandoff` holds the gate before its
    fence and releases it on any refusal (`HoldReleaseGuard`,
    `daemon_demotion.rs`). So releasing it there reopens nothing durable.
-   After step 4 there is no path back at P's epoch. Accepted text has no
+   After step 4 there is no path back at P's epoch (Amendment 5: except its revert while P still leads its term). Accepted text has no
    rule for a demoted primary reopening at its own epoch. `REP-011` requires
    "transition the former primary cleanly to `DemotedStandby(S_handoff)`
    without irreversible `PrimaryFenced` bricking", and ADR-0353 decision 3
@@ -583,50 +583,7 @@ that admission at that epoch, so they become states of that row.
 5. **Package.** WP-984 implements this amendment with Amendment 2 and ADR-0410
    Amendment 8 decision 10, whose proofs cover it.
 
-## Options considered
-
-1. **Control-plane Raft through OpenRaft (chosen):** proven election, lease and
-   membership, for a fast-moving dependency, a store and heartbeats per
-   database, epoch gaps and a binding we model-check.
-2. **Repair the custom protocol:** format changes and unproven joint consensus.
-3. **Full Raft data path:** a second fsync on the hot path and changed
-   acknowledgement (ADR-0178's objection). Rejected.
-4. **External coordinator (etcd):** another failure domain, still this
-   binding. Rejected. Annex section 3 weighs raft-rs; 4.9 the read guards.
-
-## Consequences
-
-- A dead voter needs an operator replacement; losing a majority stops writes;
-  truncation can cost a full bootstrap (annex 4.6).
-- ADR-0385's failover, partition and membership scenarios need WP-983 to
-  WP-985 (earlier receipts are `partial`); profile A is three voters plus one
-  learner (maintainer, 2026-11-21). Deferred: lost-majority recovery, automatic
-  replacement, route placement, mixed-version clusters.
-- Control RPCs are not audited (WP-984): they run at heartbeat rate, are
-  served while no data generation (which holds the audit log) serves
-  (ADR-0393 Amendment 1), and confer no authority: only the audited `member
-  add` and the member CA confer it (ADR-0393). Their `UNAUTHENTICATED` and
-  `NOT_MEMBER` refusals are counted per refusal and method, with no identity.
-
-## Standing design tests
-
-- **Interface safety:** No application surface changes. No operator command
-  expresses an epoch, term, vote, designation, forced membership, unfence, or a
-  promotion that can lose a quorum-acknowledged commit; automatic truncation
-  covers only proven never-acknowledged suffixes, and accepted loss exists only
-  outside quorum epochs, named and recorded; no request skips confirmation.
-- **Scale:** only control entries enter Raft; one bounded group per database.
-
-## Checks
-
-Each CPC requirement is tagged on a public-boundary test or CI-wired script:
-library probes; confinement check; control-store crash matrix; explored model
-of decisions 5 to 10 with truncation; real-daemon partition, pause, frozen
-clock, kill, membership and restore tests at N = 3 plus a learner; profile A.
-
-## Amendments
-
-### Amendment 5: a hand-off whose transfer does not complete is reverted while its primary still leads its term (proposed)
+### Amendment 5: a hand-off whose transfer does not complete is reverted while its primary still leads its term (accepted 2026-12-04)
 
 WP-984's final review found on 2026-12-04 that Amendment 2 item 5 leaves a
 primary stranded. When `transfer_to` fails, or the target never campaigns,
@@ -682,7 +639,7 @@ checkable: a `Continue` from `S_handoff` by another node needs P's
    test-fixtures hook fails the transfer; P answers `UNAVAILABLE`, releases a
    write, loses none, and a retry hands over).
 
-### Amendment 6: a cluster change's audit names its change, so a reused `request_id` is refused (proposed)
+### Amendment 6: a cluster change's audit names its change, so a reused `request_id` is refused (accepted 2026-12-04)
 
 WP-984's final review found on 2026-12-04 that the `request_id` idempotency
 Amendments 2 and 3 and ADR-0410 Amendment 8 decision 10.5 promise is
@@ -723,3 +680,44 @@ idempotent surface refuses a reused key with another payload as
    first, tagged `CPC-013`:
    `a_reused_switchover_request_id_with_another_target_is_refused` and
    `a_reused_rebootstrap_request_id_for_another_member_is_refused`.
+
+## Options considered
+
+1. **Control-plane Raft through OpenRaft (chosen):** proven election, lease and
+   membership, for a fast-moving dependency, a store and heartbeats per
+   database, epoch gaps and a binding we model-check.
+2. **Repair the custom protocol:** format changes and unproven joint consensus.
+3. **Full Raft data path:** a second fsync on the hot path and changed
+   acknowledgement (ADR-0178's objection). Rejected.
+4. **External coordinator (etcd):** another failure domain, still this
+   binding. Rejected. Annex section 3 weighs raft-rs; 4.9 the read guards.
+
+## Consequences
+
+- A dead voter needs an operator replacement; losing a majority stops writes;
+  truncation can cost a full bootstrap (annex 4.6).
+- ADR-0385's failover, partition and membership scenarios need WP-983 to
+  WP-985 (earlier receipts are `partial`); profile A is three voters plus one
+  learner (maintainer, 2026-11-21). Deferred: lost-majority recovery, automatic
+  replacement, route placement, mixed-version clusters.
+- Control RPCs are not audited (WP-984): they run at heartbeat rate, are
+  served while no data generation (which holds the audit log) serves
+  (ADR-0393 Amendment 1), and confer no authority: only the audited `member
+  add` and the member CA confer it (ADR-0393). Their `UNAUTHENTICATED` and
+  `NOT_MEMBER` refusals are counted per refusal and method, with no identity.
+
+## Standing design tests
+
+- **Interface safety:** No application surface changes. No operator command
+  expresses an epoch, term, vote, designation, forced membership, unfence, or a
+  promotion that can lose a quorum-acknowledged commit; automatic truncation
+  covers only proven never-acknowledged suffixes, and accepted loss exists only
+  outside quorum epochs, named and recorded; no request skips confirmation.
+- **Scale:** only control entries enter Raft; one bounded group per database.
+
+## Checks
+
+Each CPC requirement is tagged on a public-boundary test or CI-wired script:
+library probes; confinement check; control-store crash matrix; explored model
+of decisions 5 to 10 with truncation; real-daemon partition, pause, frozen
+clock, kill, membership and restore tests at N = 3 plus a learner; profile A.
