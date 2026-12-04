@@ -95,8 +95,8 @@ fn contract_explain_reports_unknown_index_field_instead_of_aborting() {
 /// (here `, parent_id` was dropped from the source side) must be refused with
 /// the invalid-relationship diagnostic on the reference name. It used to
 /// panic while comparing partition routes before the arity was checked.
+// req: CMP-012
 #[test]
-#[ignore = "RED: reference with fewer source than target fields panics the contract compiler; fix needs surface change"]
 fn reference_arity_mismatch_is_a_diagnostic_not_a_panic() {
     const SOURCE: &str = r#"contract CrossPartitionReference version 1 {
   entity Tenant { key (tenant_id: uuid) }

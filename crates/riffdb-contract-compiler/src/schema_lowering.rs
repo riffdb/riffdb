@@ -690,19 +690,22 @@ pub(crate) fn validate_relationship_declarations(
                                     && source.value_type == target.value_type
                             })
                     });
-            let same_partition = hir
-                .aggregate_for_entity(source.id)
-                .zip(hir.aggregate_for_entity(target.id))
-                .is_some_and(|(source_owner, target_owner)| {
-                    relationship_partitions_match(
-                        hir,
-                        source,
-                        target,
-                        relationship,
-                        source_owner,
-                        target_owner,
-                    )
-                });
+            // Partition routes pair source and target fields by position, so
+            // they are compared only once the field lists have equal arity.
+            let same_partition = matching_arity
+                && hir
+                    .aggregate_for_entity(source.id)
+                    .zip(hir.aggregate_for_entity(target.id))
+                    .is_some_and(|(source_owner, target_owner)| {
+                        relationship_partitions_match(
+                            hir,
+                            source,
+                            target,
+                            relationship,
+                            source_owner,
+                            target_owner,
+                        )
+                    });
             if !(valid_name && complete_target && matching_arity && exact_types && same_partition) {
                 diagnostics.push(CompilerDiagnostic::new(
                     CompilerDiagnosticCode::InvalidRelationship,
@@ -797,7 +800,11 @@ fn relationship_partitions_match(
                 else {
                     return false;
                 };
-                if relationship.source_fields[mapped_position].0 != source_partition_field {
+                if relationship
+                    .source_fields
+                    .get(mapped_position)
+                    .is_none_or(|(field, _)| *field != source_partition_field)
+                {
                     return false;
                 }
             }
