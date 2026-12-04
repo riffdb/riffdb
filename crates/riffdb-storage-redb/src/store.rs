@@ -3841,32 +3841,7 @@ impl RedbOperationalPorts {
             )? {
                 return Ok(access);
             }
-            // Clone only the completion capability, never the checkpoint state
-            // lock or writer lease. Publication and fencing remain gate-owned.
-            let completion = self
-                .shared
-                .journal_checkpoint
-                .lock()
-                .map_err(|_| {
-                    self.shared.fence_writes(None);
-                    storage_error(StorageErrorKind::CommitStatusUnknown)
-                })?
-                .as_ref()
-                .and_then(|checkpoint| checkpoint.completion.clone());
-            let completion = match completion {
-                Some(completion) => Some(completion),
-                None => self
-                    .shared
-                    .journal_sealer
-                    .lock()
-                    .map_err(|_| {
-                        self.shared.fence_writes(None);
-                        storage_error(StorageErrorKind::CommitStatusUnknown)
-                    })?
-                    .as_ref()
-                    .filter(|sealer| !sealer.handle.is_finished())
-                    .map(|sealer| Arc::clone(&sealer.finished)),
-            };
+            let completion = self.direct_write_checkpoint_completion()?;
             match (completion, wait) {
                 (Some(completion), Some(wait)) => {
                     await_checkpoint_for_admission(&completion, wait)?;
@@ -3882,6 +3857,38 @@ impl RedbOperationalPorts {
                 (None, _) => {}
             }
         }
+    }
+
+    /// The in-flight checkpoint or extent sealing a direct write waits for.
+    /// Clones only the completion capability, never the checkpoint state lock
+    /// or writer lease. Publication and fencing remain gate-owned.
+    fn direct_write_checkpoint_completion(
+        &self,
+    ) -> Result<Option<Arc<CheckpointCompletion>>, StorageError> {
+        let completion = self
+            .shared
+            .journal_checkpoint
+            .lock()
+            .map_err(|_| {
+                self.shared.fence_writes(None);
+                storage_error(StorageErrorKind::CommitStatusUnknown)
+            })?
+            .as_ref()
+            .and_then(|checkpoint| checkpoint.completion.clone());
+        Ok(match completion {
+            Some(completion) => Some(completion),
+            None => self
+                .shared
+                .journal_sealer
+                .lock()
+                .map_err(|_| {
+                    self.shared.fence_writes(None);
+                    storage_error(StorageErrorKind::CommitStatusUnknown)
+                })?
+                .as_ref()
+                .filter(|sealer| !sealer.handle.is_finished())
+                .map(|sealer| Arc::clone(&sealer.finished)),
+        })
     }
 
     /// A deferrable direct write: `None`, with the gate already released,
@@ -4084,16 +4091,66 @@ impl RedbOperationalPorts {
         self.begin_deferred_epoch_within(&riffdb_storage_api::WriteAdmissionWait::unrequested())
     }
 
-    /// Opens one durability epoch. While the overlay is at its admission
-    /// bound the epoch waits off the writer lease for the in-flight
-    /// checkpoint until `wait` ends, and is then refused before durability
-    /// as overload (`ADR-0420` decision 8).
-    pub(crate) fn begin_deferred_epoch_within(
+    /// Waits, off the writer lease, until a write on `lane` begun now would
+    /// find capacity, or until `wait` is over (`ADR-0420` decision 8), as
+    /// that write's own begin would wait; it stages and commits nothing. A
+    /// fenced or sealed store answers at once: the write's begin refuses it
+    /// with its cause. While nothing could make the write wait, it answers
+    /// without taking the writer lease.
+    pub(crate) fn await_write_headroom(
+        &self,
+        lane: riffdb_storage_api::WriteAdmissionLane,
+        wait: &riffdb_storage_api::WriteAdmissionWait,
+    ) -> Result<(), StorageError> {
+        if self.shared.write_fenced.load(Ordering::Acquire) || self.shared.cutover_sealed() {
+            return Ok(());
+        }
+        match lane {
+            riffdb_storage_api::WriteAdmissionLane::Journaled => {
+                if self.shared.application_commit_profile != RedbCommitProfile::Standard
+                    || !self.shared.journaled_admission_may_wait()?
+                {
+                    return Ok(());
+                }
+                self.admitted_epoch_lease(wait).map(drop)
+            }
+            riffdb_storage_api::WriteAdmissionLane::Direct => loop {
+                if !self.shared.async_checkpoint_in_flight()? {
+                    return Ok(());
+                }
+                let lease = self.shared.mutation_gate.acquire()?;
+                if self.shared.write_fenced.load(Ordering::Acquire) || self.shared.cutover_sealed()
+                {
+                    return Ok(());
+                }
+                // Installs a finished checkpoint, as a deferrable direct
+                // write's begin does before it yields to one in flight.
+                self.shared.poll_async_checkpoint_locked(false)?;
+                let completion = if self.shared.async_checkpoint_in_flight()? {
+                    self.direct_write_checkpoint_completion()?
+                } else {
+                    None
+                };
+                drop(lease);
+                match completion {
+                    Some(completion) => await_checkpoint_for_admission(&completion, wait)?,
+                    None => return Ok(()),
+                }
+            },
+        }
+    }
+
+    /// The writer lease of a durability epoch admitted to stage. While a
+    /// full extent awaits rotation or the overlay is at its admission bound,
+    /// it releases the lease and waits for the in-flight checkpoint until
+    /// `wait` ends, and is then refused before durability as overload
+    /// (`ADR-0420` decision 8).
+    fn admitted_epoch_lease(
         &self,
         wait: &riffdb_storage_api::WriteAdmissionWait,
-    ) -> Result<RedbDurabilityEpoch, StorageError> {
+    ) -> Result<crate::gate::ExclusiveLease, StorageError> {
         let mut checkpoint_waits = 0;
-        let lease = loop {
+        loop {
             let lease = self.shared.mutation_gate.acquire()?;
             if self.shared.write_fenced.load(Ordering::Acquire)
                 || self.shared.cutover_sealed()
@@ -4121,13 +4178,24 @@ impl RedbOperationalPorts {
             }
             self.shared.maybe_start_async_checkpoint()?;
             match self.shared.overlay_stage_admission()? {
-                OverlayAdmission::Admitted => break lease,
+                OverlayAdmission::Admitted => return Ok(lease),
                 OverlayAdmission::AwaitCheckpoint(completion) => {
                     drop(lease);
                     await_checkpoint_for_admission(&completion, wait)?;
                 }
             }
-        };
+        }
+    }
+
+    /// Opens one durability epoch. While the overlay is at its admission
+    /// bound the epoch waits off the writer lease for the in-flight
+    /// checkpoint until `wait` ends, and is then refused before durability
+    /// as overload (`ADR-0420` decision 8).
+    pub(crate) fn begin_deferred_epoch_within(
+        &self,
+        wait: &riffdb_storage_api::WriteAdmissionWait,
+    ) -> Result<RedbDurabilityEpoch, StorageError> {
+        let lease = self.admitted_epoch_lease(wait)?;
         let mut frontier = self
             .shared
             .durable_read_frontier
@@ -5926,7 +5994,7 @@ impl SharedRedb {
             let command_publication =
                 matches!(&pending.payload, PendingPublicationPayload::Command(_));
             let receipt_started = Instant::now();
-            let fenced = pending.receipt.wait().map_err(journal_io_error);
+            let fenced = pending.receipt.wait().map_err(journal_receipt_error);
             let receipt_elapsed = receipt_started.elapsed();
             let durable_at = fenced.as_ref().ok().map(|fence| fence.durable_at);
             let publication_started = Instant::now();
@@ -6886,8 +6954,10 @@ impl SharedRedb {
                 runtime.last_hash,
             ),
         ) {
-            self.fence_writes(None);
-            return Err(journal_io_error(error));
+            // A full device names the fence's cause (`ADR-0420` decision 8).
+            let error = journal_io_error(error);
+            self.fence_writes(error.capacity_refusal());
+            return Err(error);
         }
         let mut frontier = match self.durable_read_frontier.write() {
             Ok(frontier) => frontier,
@@ -7073,6 +7143,20 @@ pub(crate) fn journal_io_error(error: crate::journal::JournalIoError) -> Storage
     }
 }
 
+/// A frame's group-sync failure, read from its receipt. The frame may be on
+/// media, so its outcome is unknown; exhausted storage is why when the device
+/// was full (`ADR-0420` decision 8), and the fence it causes refuses later
+/// writes as such.
+pub(crate) fn journal_receipt_error(error: crate::journal::JournalIoError) -> StorageError {
+    match error {
+        crate::journal::JournalIoError::StorageExhausted => {
+            storage_error(StorageErrorKind::CommitStatusUnknown)
+                .with_capacity_refusal(StorageCapacityRefusal::StorageExhausted)
+        }
+        other => journal_io_error(other),
+    }
+}
+
 pub(crate) fn recovery_journal_error(error: crate::journal::JournalIoError) -> StorageError {
     match error {
         crate::journal::JournalIoError::Corrupt => storage_error(StorageErrorKind::CorruptData),
@@ -7104,7 +7188,7 @@ impl DeferredCommandFence for RedbSubmittedCommandFence {
                 .as_ref()
                 .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?
                 .try_wait()
-                .map_err(journal_io_error)?;
+                .map_err(journal_receipt_error)?;
             let Some(fenced) = fenced else {
                 return Ok(None);
             };
@@ -7122,7 +7206,7 @@ impl DeferredCommandFence for RedbSubmittedCommandFence {
             .take()
             .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?
             .wait()
-            .map_err(journal_io_error)?;
+            .map_err(journal_receipt_error)?;
         self.publish_fenced(fenced)
     }
 }
@@ -7281,7 +7365,7 @@ impl riffdb_storage_api::DeferredServiceAuditFence for RedbSubmittedServiceAudit
             .as_ref()
             .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?
             .try_wait()
-            .map_err(journal_io_error)?;
+            .map_err(journal_receipt_error)?;
         let Some(fenced) = fenced else {
             return Ok(None);
         };
@@ -7297,7 +7381,7 @@ impl riffdb_storage_api::DeferredServiceAuditFence for RedbSubmittedServiceAudit
             .take()
             .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?
             .wait()
-            .map_err(journal_io_error)?;
+            .map_err(journal_receipt_error)?;
         self.publish_fenced(fenced)
     }
 }
@@ -7321,7 +7405,7 @@ impl RedbSubmittedServiceAuditFence {
             .take()
             .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?
             .wait()
-            .map_err(journal_io_error)?;
+            .map_err(journal_receipt_error)?;
         if let Some(label) = label {
             crate::journal::transition_kill::reach(
                 label,

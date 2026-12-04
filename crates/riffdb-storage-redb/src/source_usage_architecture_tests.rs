@@ -875,9 +875,13 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // off the lease until its request deadline and every fence names its
         // cause; no table recipe changed. Renewed for the WP-1016 rebase onto
         // WP-1012: a rotation's wait for the in-flight checkpoint ends with
-        // the request deadline too; no table recipe changed.
+        // the request deadline too; no table recipe changed. Renewed for the
+        // WP-1016 final review: the coordinator asks for the checkpoint a
+        // write would wait on without waiting, a frame append's ENOSPC is an
+        // uncertain capacity failure and an anchor failure fences with its
+        // cause; no table recipe changed.
         "store.rs",
-        "e5a7286cffc1c60f10c1a9791eaff832f2f43e2a91b6d4b277660781cee12c02",
+        "50afa74bee4fae1514c80195621e7eb1c1a7266e487439987757d20ce7ef8556",
     ),
     (
         // Renewed for WP-978 (ADR-0399): `SourceCreation::LegacyFixture`,

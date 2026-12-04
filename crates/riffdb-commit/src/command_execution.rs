@@ -1052,6 +1052,37 @@ impl CommandExecutionError {
         Self::without_detail(CommandExecutionErrorKind::CoordinatorFenced)
     }
 
+    /// Refused because the coordinator is fenced, carrying the fence's
+    /// storage capacity cause when exhausted storage set it (`ADR-0420`
+    /// decision 8).
+    pub(super) fn coordinator_fenced_for(
+        cause: Option<riffdb_storage_api::StorageCapacityRefusal>,
+    ) -> Self {
+        match cause {
+            Some(reason) => Self::with_storage(
+                CommandExecutionErrorKind::StorageCapacity(reason),
+                StorageError::capacity_refused(reason),
+            ),
+            None => Self::coordinator_fenced(),
+        }
+    }
+
+    /// Refused before any storage access: the command waited, off the
+    /// writer, for checkpoint headroom until its own deadline (`ADR-0420`
+    /// decision 8). Nothing was written; a later attempt may succeed.
+    pub(super) fn awaiting_checkpoint_lapsed() -> Self {
+        let reason = riffdb_storage_api::StorageCapacityRefusal::OverlayCeiling;
+        Self::with_storage(
+            CommandExecutionErrorKind::StorageCapacity(reason),
+            StorageError::capacity_refused(reason),
+        )
+    }
+
+    /// The request was cancelled while it waited for checkpoint headroom.
+    pub(super) const fn cancelled_before_admission() -> Self {
+        Self::without_detail(CommandExecutionErrorKind::Cancelled)
+    }
+
     /// Refused before any storage access: the control plane's admission is
     /// closed (ADR-0387 decision 5). Nothing was written.
     pub(super) const fn control_admission_closed() -> Self {
@@ -1133,6 +1164,25 @@ pub(super) trait CommandExecutionLifecycle {
 
     /// Stops authoritative readiness after a proven internal integrity failure.
     fn stop(&self);
+
+    /// The sole writer's observer of a wait for capacity (`ADR-0420`
+    /// decision 8), if the lifecycle belongs to one.
+    fn write_admission_observer(
+        &self,
+    ) -> Option<std::sync::Arc<dyn riffdb_storage_api::WriteAdmissionObserver>> {
+        None
+    }
+}
+
+/// `wait`, observed by the writer `lifecycle` belongs to, if any.
+fn observed_by_writer(
+    wait: riffdb_storage_api::WriteAdmissionWait,
+    lifecycle: &dyn CommandExecutionLifecycle,
+) -> riffdb_storage_api::WriteAdmissionWait {
+    match lifecycle.write_admission_observer() {
+        Some(observer) => wait.observed_by(observer),
+        None => wait,
+    }
 }
 
 /// Private continuation returned by a complete synchronous attempt phase.
@@ -2890,14 +2940,16 @@ where
     let mut evaluation_elapsed = Duration::ZERO;
     let batch_begin_started = crate::writer_census::stage_start();
     let opened = if use_deferred_tail {
-        // The group waits no longer than its earliest member may.
+        // ADR-0420 decision 8: the writer awaited headroom for each member
+        // before it ran the group; should capacity be taken again since, the
+        // group waits no longer than its earliest member may.
         let wait = first_slot
             .iter()
             .chain(acquired.iter())
             .map(|(_, member)| member.write_admission_wait())
             .reduce(riffdb_storage_api::WriteAdmissionWait::earliest)
             .unwrap_or_else(riffdb_storage_api::WriteAdmissionWait::unrequested);
-        port.begin_deferred_command_epoch_within(&wait)
+        port.begin_deferred_command_epoch_within(&observed_by_writer(wait, lifecycle))
             .and_then(DeferredCommandEpoch::begin_empty_batch)
     } else {
         port.begin_empty_batch()
@@ -4911,13 +4963,13 @@ where
     {
         let evaluation_elapsed = evaluation_started.elapsed();
         let opened = if use_deferred_tail {
-            // The group waits no longer than its earliest member may.
+            // ADR-0420 decision 8: as in the serial group.
             let wait = evaluated
                 .iter()
                 .map(|(_, member)| member.write_admission_wait())
                 .reduce(riffdb_storage_api::WriteAdmissionWait::earliest)
                 .unwrap_or_else(riffdb_storage_api::WriteAdmissionWait::unrequested);
-            port.begin_deferred_command_epoch_within(&wait)
+            port.begin_deferred_command_epoch_within(&observed_by_writer(wait, lifecycle))
                 .and_then(DeferredCommandEpoch::begin_empty_batch)
         } else {
             port.begin_empty_batch()
@@ -5869,7 +5921,10 @@ where
         );
     }
     let empty = match port
-        .begin_deferred_command_epoch_within(&attempt.write_admission_wait())
+        .begin_deferred_command_epoch_within(&observed_by_writer(
+            attempt.write_admission_wait(),
+            lifecycle,
+        ))
         .and_then(DeferredCommandEpoch::begin_empty_batch)
     {
         Ok(empty) => empty,

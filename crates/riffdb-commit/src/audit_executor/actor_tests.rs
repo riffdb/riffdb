@@ -1327,6 +1327,7 @@ fn completion_test_lifecycle() -> ActorLifecyclePublisher {
     ActorLifecyclePublisher {
         lifecycle: Arc::new(AtomicU8::new(LIFECYCLE_ACCEPTING)),
         submission_gate: Arc::new(SubmissionGate::new(PrimaryAdmissionGate::new())),
+        headroom: None,
     }
 }
 

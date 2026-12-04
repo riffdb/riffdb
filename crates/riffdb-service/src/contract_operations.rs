@@ -1679,7 +1679,7 @@ async fn finish_control_plane_execution_failure(
     begun: &BegunInvocation,
     error: ControlPlaneExecutionError,
 ) -> ServiceFailure {
-    let capacity = service.control_plane_capacity_refusal(error.kind());
+    let capacity = crate::storage_capacity::control_plane_capacity_refusal(&error);
     let (phase, failure) = match error.kind() {
         _ if let Some(reason) = capacity => (
             ServiceAuditPhaseV1::Failed,

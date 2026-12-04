@@ -44,8 +44,11 @@ use riffdb_policy::{
     AuthorizationClock, AuthorizedPrimaryFencePreparation,
     AuthorizedReplicationAdministrationPreparation,
 };
+#[path = "audit_executor/headroom_wait.rs"]
+mod headroom_wait;
 #[path = "primary_fence_actor.rs"]
 mod primary_fence;
+use headroom_wait::HeadroomWait;
 use riffdb_storage_api::{
     PrimaryFenceResultV1, PrimaryFenceTransactionPort, ReplicationAdministrationTransactionPort,
     ReplicationPrimaryAdmissionReadPort, ReplicationRegistrationMaintenancePort,
@@ -1802,6 +1805,7 @@ impl CommandIdempotencyInspector {
             ActorLifecyclePublisher {
                 lifecycle: Arc::clone(&self.lifecycle),
                 submission_gate: Arc::clone(&self.submission_gate),
+                headroom: None,
             },
         ) else {
             self.direct_batcher = None;
@@ -1838,6 +1842,7 @@ impl CommandIdempotencyInspector {
         let lifecycle = ActorLifecyclePublisher {
             lifecycle: Arc::clone(&self.lifecycle),
             submission_gate: Arc::clone(&self.submission_gate),
+            headroom: None,
         };
         let preparation = prepare_command_idempotency_inspection(
             self.digest_provider.as_ref(),
@@ -2401,9 +2406,11 @@ impl RunningCommandCoordinator {
         let queue_delay_estimate_micros = Arc::new(AtomicU64::new(0));
         let actor_lifecycle = Arc::clone(&lifecycle);
         let actor_submission_gate = Arc::clone(&submission_gate);
+        let headroom = Arc::new(HeadroomWait::new(Arc::clone(&lifecycle)));
         let lifecycle_publisher = ActorLifecyclePublisher {
             lifecycle: Arc::clone(&lifecycle),
             submission_gate: Arc::clone(&submission_gate),
+            headroom: Some(Arc::clone(&headroom)),
         };
         let writer_lifecycle = lifecycle_publisher.clone();
         let writer_operations = operations(lifecycle_publisher.clone());
@@ -2954,6 +2961,16 @@ trait CoordinatorActorOperations: Send {
     fn drive_command(&mut self, preparation: CommandExecutionPreparation)
     -> LocalCommandFuture<'_>;
 
+    /// Waits, off the storage lease, until a write on `lane` would find
+    /// headroom, or until `wait` is over (`ADR-0420` decision 8).
+    fn await_write_headroom(
+        &mut self,
+        _lane: riffdb_storage_api::WriteAdmissionLane,
+        _wait: &riffdb_storage_api::WriteAdmissionWait,
+    ) -> Result<(), StorageError> {
+        Ok(())
+    }
+
     fn drive_command_group(
         &mut self,
         preparations: Vec<CommandExecutionPreparation>,
@@ -3132,6 +3149,14 @@ where
             &self.lifecycle,
             preparation,
         )
+    }
+
+    fn await_write_headroom(
+        &mut self,
+        lane: riffdb_storage_api::WriteAdmissionLane,
+        wait: &riffdb_storage_api::WriteAdmissionWait,
+    ) -> Result<(), StorageError> {
+        ApplicationCommandTransactionPort::await_write_headroom(&self.repository, lane, wait)
     }
 
     fn drive_command(
@@ -3409,6 +3434,9 @@ where
 struct ActorLifecyclePublisher {
     lifecycle: Arc<AtomicU8>,
     submission_gate: Arc<SubmissionGate>,
+    /// The sole writer's wait for checkpoint headroom, on the coordinator's
+    /// own publisher (`ADR-0420` decision 8).
+    headroom: Option<Arc<HeadroomWait>>,
 }
 
 impl CommandExecutionLifecycle for ActorLifecyclePublisher {
@@ -3443,6 +3471,15 @@ impl CommandExecutionLifecycle for ActorLifecyclePublisher {
         }
         self.submission_gate.close();
     }
+
+    fn write_admission_observer(
+        &self,
+    ) -> Option<Arc<dyn riffdb_storage_api::WriteAdmissionObserver>> {
+        self.headroom.clone().map(|headroom| {
+            let observer: Arc<dyn riffdb_storage_api::WriteAdmissionObserver> = headroom;
+            observer
+        })
+    }
 }
 
 #[cfg(any(test, feature = "simulation"))]
@@ -3468,7 +3505,12 @@ enum WorkUnit {
     Shutdown,
 }
 
-struct UnitCompleted;
+/// The writer finished its unit. `headroom_wait_ended` is set when a shutdown
+/// or fence ended the writer's wait for checkpoint headroom (`ADR-0420`
+/// decision 8): the intake then answers every queued unit.
+struct UnitCompleted {
+    headroom_wait_ended: bool,
+}
 
 struct WriterHandle {
     work_tx: Option<std::sync::mpsc::SyncSender<WorkUnit>>,
@@ -3610,6 +3652,23 @@ async fn collect_until_coalesce_deadline(
                 }
             }
         }
+    }
+}
+
+/// Resolves at `check`, or never without one.
+async fn sleep_until_queued_check(check: Option<tokio::time::Instant>) {
+    match check {
+        Some(check) => tokio::time::sleep_until(check).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Resolves when the writer starts waiting for checkpoint headroom, or never
+/// on a coordinator without the wait.
+async fn headroom_wait_started(headroom: Option<&HeadroomWait>) {
+    match headroom {
+        Some(headroom) => headroom.started().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -3768,6 +3827,16 @@ impl CommandCoordinatorActor {
                 }
             }
 
+            // ADR-0420 decision 8: while the writer waits for checkpoint
+            // headroom, refuse each queued write whose own wait is over,
+            // before durability, keeping the rest of the queue in its order.
+            let queued_check = match self.lifecycle.headroom.as_deref() {
+                Some(headroom) if writer_busy && headroom.is_waiting() => {
+                    headroom_wait::expire_queued(&mut pending, Instant::now())
+                        .map(tokio::time::Instant::from_std)
+                }
+                _ => None,
+            };
             if writer_busy {
                 // While the writer holds unit N, accept at most one message when
                 // pending is under capacity — further arrivals remain in the
@@ -3778,7 +3847,7 @@ impl CommandCoordinatorActor {
                     biased;
                     completed = self.feedback.recv() => {
                         match completed {
-                            Some(UnitCompleted) => {
+                            Some(UnitCompleted { headroom_wait_ended }) => {
                                 writer_busy = false;
                                 if matches!(
                                     lifecycle_state(&self.lifecycle.lifecycle),
@@ -3794,6 +3863,15 @@ impl CommandCoordinatorActor {
                                     } else {
                                         self.reject_remaining_after_stop().await;
                                     }
+                                    return;
+                                }
+                                if headroom_wait_ended {
+                                    // ADR-0420 decision 8: a shutdown ended
+                                    // the writer's wait for headroom; every
+                                    // queued unit is answered as stopped,
+                                    // older deferred work first.
+                                    self.reject_pending(&mut pending);
+                                    self.reject_remaining_after_stop().await;
                                     return;
                                 }
                                 if self.completion_edge_coalescing_enabled
@@ -3816,6 +3894,9 @@ impl CommandCoordinatorActor {
                             }
                         }
                     }
+                    // The writer started waiting: look at the queue again.
+                    () = headroom_wait_started(self.lifecycle.headroom.as_deref()) => {}
+                    () = sleep_until_queued_check(queued_check) => {}
                     message = self.receiver.recv(), if !shutting_down
                         && pending.len() < workload_capacity =>
                     {
@@ -3861,14 +3942,16 @@ impl CommandCoordinatorActor {
     }
 
     async fn reject_remaining_after_fence(&mut self) {
-        self.drain_reject(reject_message_fenced).await;
+        let cause = lifecycle_capacity_fence(&self.lifecycle.lifecycle);
+        self.drain_reject(|message| reject_message_fenced(message, cause))
+            .await;
     }
 
     async fn reject_remaining_after_stop(&mut self) {
         self.drain_reject(reject_message_stopped).await;
     }
 
-    async fn drain_reject(&mut self, reject: fn(CoordinatorMessage)) {
+    async fn drain_reject(&mut self, reject: impl Fn(CoordinatorMessage)) {
         // Close first so recv terminates after draining residual accepted work.
         self.receiver.close();
         loop {
@@ -4279,7 +4362,10 @@ impl CommandWriter {
                 // `ADR-0380` decision 5: a request-scoped refusal that neither
                 // fences nor stops the coordinator.
                 reject_work_unit_cutover_sealed(unit);
-            } else {
+            } else if let Some(unit) = self.await_unit_headroom(unit) {
+                // ADR-0420 decision 8: the unit's members that waited past
+                // their own deadline or cancellation were refused; the rest
+                // run now, in their order.
                 let _panic_guard = ActorMessagePanicGuard::new(self.lifecycle.clone());
                 match unit {
                     WorkUnit::CommandGroup(group) => {
@@ -4385,12 +4471,21 @@ impl CommandWriter {
             // the intake actor is alive. During actor-panic unwind, avoid a
             // second panic from expect on a closed channel.
             let feedback_started = crate::writer_census::stage_start();
+            let headroom_wait_ended = self
+                .lifecycle
+                .headroom
+                .as_deref()
+                .is_some_and(HeadroomWait::take_ended);
             if !std::thread::panicking() {
                 feedback_tx
-                    .try_send(UnitCompleted)
+                    .try_send(UnitCompleted {
+                        headroom_wait_ended,
+                    })
                     .expect("intake actor must accept writer feedback");
             } else {
-                let _ = feedback_tx.try_send(UnitCompleted);
+                let _ = feedback_tx.try_send(UnitCompleted {
+                    headroom_wait_ended,
+                });
             }
             crate::writer_census::charge(crate::writer_census::POST_FEEDBACK, feedback_started);
             crate::writer_census::end_iteration(
@@ -5193,11 +5288,13 @@ fn unit_enqueue_hint(unit: &WorkUnit) -> Option<Instant> {
 
 fn reject_work_unit(unit: WorkUnit, lifecycle: &ActorLifecyclePublisher) {
     let fenced = lifecycle_state(&lifecycle.lifecycle) == CoordinatorLifecycleState::Fenced;
+    let cause = lifecycle_capacity_fence(&lifecycle.lifecycle);
     match unit {
         WorkUnit::CommandGroup(group) => {
             for (_, _, _, _, completion) in group {
                 if fenced {
-                    let _ = completion.send(Err(CommandExecutionError::coordinator_fenced()));
+                    let _ =
+                        completion.send(Err(CommandExecutionError::coordinator_fenced_for(cause)));
                 } else {
                     let _ = completion.send(Err(CommandExecutionError::coordinator_stopped()));
                 }
@@ -5206,8 +5303,7 @@ fn reject_work_unit(unit: WorkUnit, lifecycle: &ActorLifecyclePublisher) {
         WorkUnit::AuditGroup(group) => {
             for (_, completion) in group {
                 if fenced {
-                    let _ =
-                        completion.send(Err(AdministrationAuditExecutionError::CoordinatorFenced));
+                    let _ = completion.send(Err(audit_fenced_for(cause)));
                 } else {
                     let _ =
                         completion.send(Err(AdministrationAuditExecutionError::CoordinatorStopped));
@@ -5216,6 +5312,20 @@ fn reject_work_unit(unit: WorkUnit, lifecycle: &ActorLifecyclePublisher) {
         }
         WorkUnit::Single(message) => reject_message_stopped_or_fenced(message, lifecycle),
         WorkUnit::Shutdown => {}
+    }
+}
+
+/// An audit refused because the coordinator is fenced. A fence exhausted
+/// storage set is that refusal's cause, so it carries it (`ADR-0420`
+/// decision 8).
+fn audit_fenced_for(
+    cause: Option<riffdb_storage_api::StorageCapacityRefusal>,
+) -> AdministrationAuditExecutionError {
+    match cause {
+        Some(reason) => {
+            AdministrationAuditExecutionError::Storage(StorageError::capacity_refused(reason))
+        }
+        None => AdministrationAuditExecutionError::CoordinatorFenced,
     }
 }
 
@@ -5456,19 +5566,22 @@ fn reject_message_stopped_or_fenced(
     lifecycle: &ActorLifecyclePublisher,
 ) {
     if lifecycle_state(&lifecycle.lifecycle) == CoordinatorLifecycleState::Fenced {
-        reject_message_fenced(message);
+        reject_message_fenced(message, lifecycle_capacity_fence(&lifecycle.lifecycle));
     } else {
         reject_message_stopped(message);
     }
 }
 
-fn reject_message_fenced(message: CoordinatorMessage) {
+fn reject_message_fenced(
+    message: CoordinatorMessage,
+    cause: Option<riffdb_storage_api::StorageCapacityRefusal>,
+) {
     match message {
         CoordinatorMessage::AdministrationAudit { completion, .. } => {
-            let _ = completion.send(Err(AdministrationAuditExecutionError::CoordinatorFenced));
+            let _ = completion.send(Err(audit_fenced_for(cause)));
         }
         CoordinatorMessage::Command { completion, .. } => {
-            let _ = completion.send(Err(CommandExecutionError::coordinator_fenced()));
+            let _ = completion.send(Err(CommandExecutionError::coordinator_fenced_for(cause)));
         }
         CoordinatorMessage::ReadOnlyCommand { completion, .. } => {
             let _ = completion.send(Err(CommandExecutionError::coordinator_fenced()));
@@ -5477,22 +5590,34 @@ fn reject_message_fenced(message: CoordinatorMessage) {
             let _ = completion.send(Err(CommandIdempotencyInspectionError::coordinator_fenced()));
         }
         CoordinatorMessage::CatalogDeployment { completion, .. } => {
-            let _ = completion.send(Err(ControlPlaneExecutionError::coordinator_fenced()));
+            let _ = completion.send(Err(ControlPlaneExecutionError::coordinator_fenced_for(
+                cause,
+            )));
         }
         CoordinatorMessage::QueryModuleDeployment { completion, .. } => {
-            let _ = completion.send(Err(ControlPlaneExecutionError::coordinator_fenced()));
+            let _ = completion.send(Err(ControlPlaneExecutionError::coordinator_fenced_for(
+                cause,
+            )));
         }
         CoordinatorMessage::ReactiveModulePublication { completion, .. } => {
-            let _ = completion.send(Err(ControlPlaneExecutionError::coordinator_fenced()));
+            let _ = completion.send(Err(ControlPlaneExecutionError::coordinator_fenced_for(
+                cause,
+            )));
         }
         CoordinatorMessage::CapabilityCreate { completion, .. } => {
-            let _ = completion.send(Err(ControlPlaneExecutionError::coordinator_fenced()));
+            let _ = completion.send(Err(ControlPlaneExecutionError::coordinator_fenced_for(
+                cause,
+            )));
         }
         CoordinatorMessage::PrimaryFence { completion, .. } => {
-            let _ = completion.send(Err(ControlPlaneExecutionError::coordinator_fenced()));
+            let _ = completion.send(Err(ControlPlaneExecutionError::coordinator_fenced_for(
+                cause,
+            )));
         }
         CoordinatorMessage::ReplicationAdministration { completion, .. } => {
-            let _ = completion.send(Err(ControlPlaneExecutionError::coordinator_fenced()));
+            let _ = completion.send(Err(ControlPlaneExecutionError::coordinator_fenced_for(
+                cause,
+            )));
         }
         CoordinatorMessage::FollowerAcknowledgement { completion, .. } => {
             let _ = completion.send(Err(riffdb_storage_api::StorageError::new(
@@ -5508,16 +5633,24 @@ fn reject_message_fenced(message: CoordinatorMessage) {
             )));
         }
         CoordinatorMessage::ReplicationMaintenance { completion } => {
-            let _ = completion.send(Err(ControlPlaneExecutionError::coordinator_fenced()));
+            let _ = completion.send(Err(ControlPlaneExecutionError::coordinator_fenced_for(
+                cause,
+            )));
         }
         CoordinatorMessage::CapabilityRevoke { completion, .. } => {
-            let _ = completion.send(Err(ControlPlaneExecutionError::coordinator_fenced()));
+            let _ = completion.send(Err(ControlPlaneExecutionError::coordinator_fenced_for(
+                cause,
+            )));
         }
         CoordinatorMessage::CapabilityBootstrap { completion, .. } => {
-            let _ = completion.send(Err(ControlPlaneExecutionError::coordinator_fenced()));
+            let _ = completion.send(Err(ControlPlaneExecutionError::coordinator_fenced_for(
+                cause,
+            )));
         }
         CoordinatorMessage::CapabilityBootstrapTerminal { completion, .. } => {
-            let _ = completion.send(Err(ControlPlaneExecutionError::coordinator_fenced()));
+            let _ = completion.send(Err(ControlPlaneExecutionError::coordinator_fenced_for(
+                cause,
+            )));
         }
         CoordinatorMessage::Shutdown => {}
     }
@@ -6330,3 +6463,7 @@ mod form_next_unit_tests;
 #[cfg(test)]
 #[path = "audit_executor/actor_tests.rs"]
 mod actor_tests;
+
+#[cfg(test)]
+#[path = "audit_executor/headroom_wait_tests.rs"]
+mod headroom_wait_tests;

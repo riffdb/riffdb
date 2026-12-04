@@ -3336,7 +3336,9 @@ pub(crate) enum JournalIoError {
     Io,
     Stopped,
     Capacity,
-    /// Extent allocation found the device full (`ADR-0420` decision 8).
+    /// A journal write found the device full or the owner's quota used up
+    /// (`ADR-0420` decision 8): at extent allocation, an anchor advance or a
+    /// frame append.
     StorageExhausted,
     /// A legacy (pre-extent) journal, empty or not: another release's format,
     /// refused and never migrated (`ADR-0407` decision 4). Carries no path.
@@ -3820,7 +3822,7 @@ fn journal_worker(
                 .iter()
                 .try_for_each(|frame| {
                     file.write_all_at(&frame.bytes, frame.position)
-                        .map_err(|_| JournalIoError::Io)
+                        .map_err(|error| classify_journal_write_error(&error))
                 })
                 .and_then(|()| {
                     // A recycled extent can retain an older, differently sized
@@ -3830,7 +3832,7 @@ fn journal_worker(
                     // a torn current-generation frame.
                     if tail_position < file_bytes {
                         file.write_all_at(&[0_u8; EXTENT_FRAME_HEADER_BYTES], tail_position)
-                            .map_err(|_| JournalIoError::Io)?;
+                            .map_err(|error| classify_journal_write_error(&error))?;
                     }
                     Ok(())
                 })
@@ -3842,8 +3844,10 @@ fn journal_worker(
                 .checkpoint_test_pause(crate::hooks::RedbCheckpointTestPoint::BeforeJournalSync);
         }
         let sync_started = Instant::now();
-        let write =
-            positional_write.and_then(|()| file.sync_data().map_err(|_| JournalIoError::Io));
+        let write = positional_write.and_then(|()| {
+            file.sync_data()
+                .map_err(|error| classify_journal_write_error(&error))
+        });
         let sync_elapsed = sync_started.elapsed();
         if write.is_ok() {
             durable_flushes.fetch_add(1, Ordering::Relaxed);
@@ -5213,7 +5217,7 @@ fn create_extent_file_with_media(
         if let Err(error) = written {
             drop(file);
             let _ = media.remove_file(path);
-            return Err(classify_extent_creation_error(&error));
+            return Err(classify_journal_write_error(&error));
         }
         remaining -= count;
         if synced {
@@ -5227,13 +5231,15 @@ fn create_extent_file_with_media(
     {
         drop(file);
         let _ = media.remove_file(path);
-        return Err(classify_extent_creation_error(&error));
+        return Err(classify_journal_write_error(&error));
     }
     sync_parent_with_media(media, path)
 }
 
-fn classify_extent_creation_error(error: &io::Error) -> JournalIoError {
-    if error.kind() == io::ErrorKind::StorageFull {
+/// A journal write's I/O failure: exhausted storage (`ENOSPC`, `EDQUOT`) is
+/// told apart from any other failure (`ADR-0420` decision 8).
+pub(crate) fn classify_journal_write_error(error: &io::Error) -> JournalIoError {
+    if crate::error::is_storage_exhaustion(error.kind()) {
         JournalIoError::StorageExhausted
     } else {
         JournalIoError::Io
@@ -7639,19 +7645,19 @@ pub(crate) fn advance_journal_anchor_with_media(
             let count = zeros.len().min(extent_end - offset);
             file.write_all_at(&zeros[..count], offset)
                 .and_then(|()| file.sync_data())
-                .map_err(|_| JournalIoError::Io)?;
+                .map_err(|error| classify_journal_write_error(&error))?;
             offset += count;
         }
         file.write_all_at(&[0_u8; EXTENT_FRAME_HEADER_BYTES], tail.complete_bytes)
             .and_then(|()| file.sync_data())
-            .map_err(|_| JournalIoError::Io)?;
+            .map_err(|error| classify_journal_write_error(&error))?;
     }
     file.write_all_at(
         &anchored.encode(),
         usize::from(anchored.slot) * EXTENT_HEADER_SLOT_BYTES,
     )
     .and_then(|()| file.sync_data())
-    .map_err(|_| JournalIoError::Io)
+    .map_err(|error| classify_journal_write_error(&error))
 }
 
 /// Where an in-place checkpoint cut the active extent's published suffix
@@ -7924,19 +7930,19 @@ pub(crate) fn renew_hydrated_restore_extent_with_media(
     }
     let length = extent_file_bytes(EXTENT_DATA_BYTES);
     file.set_len(u64::try_from(length).map_err(|_| JournalIoError::Corrupt)?)
-        .map_err(|e| classify_extent_creation_error(&e))?;
+        .map_err(|e| classify_journal_write_error(&e))?;
     let zeroes = [0; 64 * 1024];
     let mut position = EXTENT_DATA_OFFSET;
     let mut unsynced = 0;
     while position < length {
         let count = zeroes.len().min(length - position);
         file.write_all_at(&zeroes[..count], position)
-            .map_err(|e| classify_extent_creation_error(&e))?;
+            .map_err(|e| classify_journal_write_error(&e))?;
         position += count;
         unsynced += count;
         if unsynced >= EXTENT_ZERO_FILL_SYNC_BYTES {
             file.sync_data()
-                .map_err(|e| classify_extent_creation_error(&e))?;
+                .map_err(|e| classify_journal_write_error(&e))?;
             #[cfg(test)]
             if std::env::var_os("RIFFDB_TEST_PRIVATE_CAPACITY_ABORT").is_some() {
                 crate::hooks::abort_without_core_dump();
@@ -7949,7 +7955,7 @@ pub(crate) fn renew_hydrated_restore_extent_with_media(
         usize::from(successor.slot) * EXTENT_HEADER_SLOT_BYTES,
     )
     .and_then(|()| file.sync_all())
-    .map_err(|e| classify_extent_creation_error(&e))?;
+    .map_err(|e| classify_journal_write_error(&e))?;
     let checked = read_selected_extent_header(&mut file, true)?;
     if checked.encode() != successor.encode() {
         return Err(JournalIoError::Corrupt);

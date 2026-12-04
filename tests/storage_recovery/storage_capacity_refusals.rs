@@ -71,11 +71,11 @@ async fn storage_capacity_refusals_are_typed_and_logged() -> TestResult<()> {
     database.bootstrap_and_deploy(address).await?;
     let mut acknowledged = database.write(address, 16, false).await?;
 
-    // Overlay pressure: the admission bound drops to zero and every
-    // checkpoint that would drain the overlay is held until the test
-    // releases it, so each write waits off the writer lease until its own
-    // deadline and is then refused as retryable overload.
-    make_fifo(&hold)?;
+    // Overlay pressure: a checkpoint is held in flight until the test
+    // releases it and the admission bound drops to zero, so each write waits
+    // off the writer lease until its own deadline and is then refused as
+    // retryable overload.
+    hold_a_checkpoint(&mut database, address, &mut acknowledged, &hold).await?;
     std::fs::write(&overlay_arm, b"armed")?;
     let refusals = refuse(
         &mut database,
@@ -122,6 +122,146 @@ async fn storage_capacity_refusals_are_typed_and_logged() -> TestResult<()> {
     restart_and_verify(&mut database, &acknowledged).await
 }
 
+/// A write waiting for checkpoint headroom waits off the single writer: a
+/// later write with an earlier deadline is refused as overload by its own
+/// deadline while the first still waits, and the first is refused by its
+/// own, later deadline. Neither outcome is unknown.
+// req: TXN-042, REC-001
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_awaiting_checkpoint_headroom_does_not_stall_the_writer() -> TestResult<()> {
+    awaiting_writes_keep_their_own_deadlines("storage-capacity-headroom", false, SUBMISSION_OFFSET)
+        .await
+}
+
+/// As [`a_write_awaiting_checkpoint_headroom_does_not_stall_the_writer`],
+/// with a third waiting write cancelled by its caller: the cancellation ends
+/// only that write's wait, never a peer's.
+// req: TXN-042, REC-001
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_waiting_write_leaves_its_peers_waiting() -> TestResult<()> {
+    awaiting_writes_keep_their_own_deadlines("storage-capacity-cancelled", true, SUBMISSION_OFFSET)
+        .await
+}
+
+/// Writes submitted together may form one command group. Each member still
+/// waits for, and is refused at, its own deadline: the short write's
+/// deadline never refuses the long one early.
+// req: TXN-042, REC-001
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writes_submitted_together_keep_their_own_deadlines() -> TestResult<()> {
+    awaiting_writes_keep_their_own_deadlines("storage-capacity-together", false, Duration::ZERO)
+        .await
+}
+
+/// The long waiting write's deadline.
+const LONG_BUDGET: Duration = Duration::from_secs(12);
+/// When the short write is submitted after the long one: load shape only,
+/// never synchronization.
+const SUBMISSION_OFFSET: Duration = Duration::from_millis(500);
+
+async fn awaiting_writes_keep_their_own_deadlines(
+    label: &str,
+    cancel_peer: bool,
+    offset: Duration,
+) -> TestResult<()> {
+    let mut database = Database::new(label, Profile::Standard)?;
+    let overlay_arm = database.root.join("overlay-ceiling.arm");
+    let hold = database.root.join("checkpoint.hold");
+    let daemon = Daemon::spawn(
+        &database,
+        &[
+            (OVERLAY_CEILING_ARM, path_str(&overlay_arm)?),
+            (CHECKPOINT_HOLD, path_str(&hold)?),
+            (SCHEDULED_CHECKPOINT_TRANSITIONS, SCHEDULED_TRANSITIONS),
+        ],
+    )?;
+    let address = daemon.address()?;
+    database.bootstrap_and_deploy(address).await?;
+    let mut acknowledged = database.write(address, 16, false).await?;
+
+    // Pressure: a checkpoint is held in flight, then the admission bound
+    // drops to zero; the first write is refused as overload.
+    hold_a_checkpoint(&mut database, address, &mut acknowledged, &hold).await?;
+    std::fs::write(&overlay_arm, b"armed")?;
+    let refusals = refuse(&mut database, address, &mut acknowledged, 1, true).await?;
+    assert_refusals(&refusals, &[OVERLOADED])?;
+
+    let authenticated = database.authenticated()?;
+    let mut submit = |budget: Duration| {
+        let index = database.next_command;
+        database.next_command += 1;
+        let metadata = authenticated.clone();
+        tokio::spawn(async move {
+            let mut client = connect(address).await?;
+            let started = Instant::now();
+            let metadata = metadata.with_request_deadline(started + budget);
+            let answer = tokio::time::timeout(
+                budget + ARRIVAL_SLACK,
+                execute(
+                    &mut client,
+                    Workload::Create,
+                    index,
+                    one_attempt(),
+                    &metadata,
+                ),
+            )
+            .await
+            .map_err(|_| failure(format!("write {index} was not answered by its deadline")))?;
+            TestResult::Ok((
+                answer.map(|_| ()).map_err(|error| codes(&error)),
+                Instant::now(),
+            ))
+        })
+    };
+    let long_submitted = Instant::now();
+    let long = submit(LONG_BUDGET);
+    // The cancelled peer's caller gives up while the write waits; its RPC is
+    // dropped, which is the cancellation the daemon observes.
+    let cancelled = cancel_peer.then(|| submit(LONG_BUDGET));
+    tokio::time::sleep(offset).await;
+    if let Some(cancelled) = cancelled {
+        cancelled.abort();
+        let _ = cancelled.await;
+    }
+    let short_submitted = Instant::now();
+    let short = submit(REQUEST_BUDGET).await??;
+    let long = long.await??;
+
+    for (name, (answer, _)) in [("short", &short), ("long", &long)] {
+        match answer {
+            Ok(()) => {
+                return Err(failure(format!(
+                    "the {name} write committed under pressure"
+                )));
+            }
+            Err(codes) => assert_refusals(std::slice::from_ref(codes), &[OVERLOADED])?,
+        }
+    }
+    let short_elapsed = short.1.duration_since(short_submitted);
+    if short_elapsed > REQUEST_BUDGET + ARRIVAL_SLACK {
+        return Err(failure(format!(
+            "the short write was refused after {short_elapsed:?}, past its deadline"
+        )));
+    }
+    if short.1 >= long.1 {
+        return Err(failure("the short write waited behind the long one"));
+    }
+    // The long write waited for its own deadline, not a peer's.
+    let long_elapsed = long.1.duration_since(long_submitted);
+    if long_elapsed + ARRIVAL_SLACK < LONG_BUDGET || long_elapsed > LONG_BUDGET + ARRIVAL_SLACK {
+        return Err(failure(format!(
+            "the long write was refused after {long_elapsed:?}, not by its own deadline"
+        )));
+    }
+    assert_ready(address, &authenticated).await?;
+
+    std::fs::remove_file(&overlay_arm)?;
+    release_checkpoint(&hold)?;
+    acknowledged.extend(database.write(address, 8, false).await?);
+    drop(daemon);
+    restart_and_verify(&mut database, &acknowledged).await
+}
+
 /// A direct commit, the control-plane write of a capability creation, that
 /// the file system refuses as full is never `StorageUnavailable`: its own
 /// outcome is unknown or refused for capacity, and every later write is
@@ -154,7 +294,7 @@ async fn exhausted_storage_at_a_direct_commit_is_a_capacity_refusal() -> TestRes
     )
     .await?;
     assert_refusals(&refusals, &[STORAGE_CAPACITY_EXHAUSTED])?;
-    assert_ready(address, &metadata).await?;
+    assert_serving(address, &metadata).await?;
     drop(daemon);
     std::fs::remove_file(&exhausted_arm)?;
     restart_and_verify(&mut database, &acknowledged).await
@@ -200,10 +340,11 @@ async fn exhausted_storage_at_a_hardened_commit_is_a_capacity_refusal() -> TestR
     restart_and_verify(&mut database, &acknowledged).await
 }
 
-/// An event-consumer acknowledgement is a journaled transition (`ADR-0418`),
-/// not a command. One that meets the write fence exhausted storage set is
-/// refused for capacity like any write, never as `StorageUnavailable`, and
-/// the daemon stays ready.
+/// A regression guard: it passed before the fix it accompanies. An
+/// event-consumer acknowledgement is a journaled transition (`ADR-0418`), not
+/// a command. One that meets the write fence exhausted storage set is refused
+/// for capacity like any write, never as `StorageUnavailable`, and the daemon
+/// stays ready.
 // req: TXN-042, REC-001
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_consumer_acknowledgement_under_a_capacity_fence_is_a_capacity_refusal() -> TestResult<()>
@@ -703,6 +844,28 @@ async fn assert_ready(address: SocketAddr, metadata: &CallMetadata) -> TestResul
     Ok(())
 }
 
+/// Exhausted storage leaves the daemon serving: it is not `NOT_READY`, and
+/// its authoritative storage and commit coordinator stay healthy. A
+/// projection that can no longer advance on the fenced store may honestly
+/// report itself degraded, whenever it next tries.
+async fn assert_serving(address: SocketAddr, metadata: &CallMetadata) -> TestResult<()> {
+    let status = health_status(address, metadata).await?;
+    let healthy = |kind: v1::HealthComponentKind| {
+        status.1.iter().any(|(component, state)| {
+            *component == kind as i32 && *state == v1::HealthComponentStatus::Healthy as i32
+        })
+    };
+    if status.0 == v1::HealthStatus::NotReady as i32
+        || !healthy(v1::HealthComponentKind::AuthoritativeStorage)
+        || !healthy(v1::HealthComponentKind::CommitCoordinator)
+    {
+        return Err(failure(format!(
+            "capacity refusals stopped the daemon serving: {status:?}"
+        )));
+    }
+    Ok(())
+}
+
 /// The daemon's overall health status and each component's, in order.
 async fn health_status(
     address: SocketAddr,
@@ -823,6 +986,37 @@ fn assert_one_redacted_event(
                 "{CAPACITY_EVENT} discloses {secret}: {line}"
             )));
         }
+    }
+    Ok(())
+}
+
+/// Holds the next checkpoint in flight: creates the hold pipe, then commits
+/// ordinary writes one at a time until a checkpoint has started and blocked
+/// on it, which its `.held` marker shows. Overlay pressure armed after this
+/// always finds an in-flight checkpoint to wait for, so a pressure write is
+/// refused as overload and never as a limit no checkpoint can relieve.
+async fn hold_a_checkpoint(
+    database: &mut Database,
+    address: SocketAddr,
+    acknowledged: &mut Vec<Acknowledged>,
+    hold: &Path,
+) -> TestResult<()> {
+    let mut held = hold.as_os_str().to_owned();
+    held.push(".held");
+    let held = std::path::PathBuf::from(held);
+    if held.exists() {
+        std::fs::remove_file(&held)?;
+    }
+    make_fifo(hold)?;
+    let mut written = 0;
+    while !held.exists() {
+        if written >= MAX_WRITES_BEFORE_REFUSAL {
+            return Err(failure(format!(
+                "no checkpoint was held after {written} writes"
+            )));
+        }
+        acknowledged.extend(database.write(address, 1, false).await?);
+        written += 1;
     }
     Ok(())
 }

@@ -175,6 +175,17 @@ impl CommandRequestControl {
     pub(crate) fn into_parts(self) -> (Instant, CancellationToken) {
         (self.deadline, self.cancellation)
     }
+
+    /// How long the command may wait, off the sole writer, for checkpoint
+    /// headroom: until its own request deadline, or its own cancellation
+    /// (`ADR-0420` decision 8).
+    pub(crate) fn write_admission_wait(&self) -> riffdb_storage_api::WriteAdmissionWait {
+        riffdb_storage_api::WriteAdmissionWait::until(self.deadline).cancelled_by(
+            std::sync::Arc::new(crate::command_attempt::RequestCancellation(
+                self.cancellation.clone(),
+            )),
+        )
+    }
 }
 
 impl fmt::Debug for CommandRequestControl {
@@ -532,6 +543,11 @@ impl CommandExecutionPreparation {
 
     pub(crate) fn telemetry_identity(&self) -> (CommandId, ServiceIngressKindV1) {
         (self.resolved_plan.reference().command_id(), self.ingress)
+    }
+
+    /// See [`CommandRequestControl::write_admission_wait`].
+    pub(crate) fn write_admission_wait(&self) -> riffdb_storage_api::WriteAdmissionWait {
+        self.control.write_admission_wait()
     }
 
     pub(crate) fn queued_byte_units(&self) -> u32 {

@@ -1342,13 +1342,41 @@ fn legacy_journal_is_refused_empty_or_not_and_never_migrated() {
 #[test]
 fn extent_preflight_maps_only_storage_exhaustion_to_capacity() {
     assert_eq!(
-        classify_extent_creation_error(&io::Error::from(io::ErrorKind::StorageFull)),
+        classify_journal_write_error(&io::Error::from(io::ErrorKind::StorageFull)),
         JournalIoError::StorageExhausted
     );
     assert_eq!(
-        classify_extent_creation_error(&io::Error::other("injected non-capacity failure")),
+        classify_journal_write_error(&io::Error::from(io::ErrorKind::QuotaExceeded)),
+        JournalIoError::StorageExhausted
+    );
+    assert_eq!(
+        classify_journal_write_error(&io::Error::other("injected non-capacity failure")),
         JournalIoError::Io
     );
+}
+
+/// A frame append or sync that finds the device full may still have left
+/// the frame on media: its receipt reads an unknown outcome caused by
+/// exhausted storage, so the fence it sets refuses later writes for capacity.
+// req: TXN-042
+#[test]
+fn a_full_device_at_a_frame_append_is_an_uncertain_capacity_failure() {
+    let failure = classify_journal_write_error(&io::Error::from(io::ErrorKind::StorageFull));
+    let error = crate::store::journal_receipt_error(failure);
+    assert_eq!(
+        error.kind(),
+        riffdb_storage_api::StorageErrorKind::CommitStatusUnknown
+    );
+    assert_eq!(
+        error.capacity_refusal(),
+        Some(riffdb_storage_api::StorageCapacityRefusal::StorageExhausted)
+    );
+    let other = crate::store::journal_receipt_error(JournalIoError::Io);
+    assert_eq!(
+        other.kind(),
+        riffdb_storage_api::StorageErrorKind::CommitStatusUnknown
+    );
+    assert_eq!(other.capacity_refusal(), None);
 }
 
 #[test]

@@ -197,15 +197,54 @@ impl WriteAdmissionCancellation for EitherCancelled {
     }
 }
 
+/// The writer whose wait for capacity storage is running: it learns when the
+/// wait starts and ends, and may end it early (`ADR-0420` decision 8). The
+/// sole command writer uses it so its intake keeps answering queued work
+/// while the writer waits, and so a shutdown or fence ends the wait promptly.
+pub trait WriteAdmissionObserver: Send + Sync {
+    /// The write starts (`true`) or stops (`false`) waiting, off the writer
+    /// lease, for an in-flight checkpoint.
+    fn waiting(&self, waiting: bool);
+
+    /// Whether the writer has ended every wait it started (it is stopping or
+    /// fenced). An ended wait is over, as a cancelled one is.
+    fn ended(&self) -> bool;
+}
+
+/// Reports a wait to its observer from start to end; see
+/// [`WriteAdmissionWait::awaiting`].
+#[must_use = "the wait is reported until the guard drops"]
+pub struct WriteAdmissionAwaiting<'a>(Option<&'a dyn WriteAdmissionObserver>);
+
+impl Drop for WriteAdmissionAwaiting<'_> {
+    fn drop(&mut self) {
+        if let Some(observer) = self.0 {
+            observer.waiting(false);
+        }
+    }
+}
+
+/// How a write reaches storage, which decides what it waits for before it may
+/// begin (`ADR-0420` decision 8).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WriteAdmissionLane {
+    /// A journal frame of a durability epoch: it waits while the overlay is
+    /// above its admission bound or a full extent awaits rotation.
+    Journaled,
+    /// A direct redb commit: it waits while any checkpoint is in flight.
+    Direct,
+}
+
 /// How long one write may wait, off the writer lease, for storage to admit it
 /// (`ADR-0420` decision 8): until its request's own deadline, less
-/// [`WRITE_ADMISSION_REFUSAL_LEAD`], or until its request is cancelled. A write
-/// still waiting then is refused before durability as
-/// [`StorageCapacityRefusal::OverlayCeiling`].
+/// [`WRITE_ADMISSION_REFUSAL_LEAD`], until its request is cancelled, or until
+/// its observer ends it. A write still waiting then is refused before
+/// durability as [`StorageCapacityRefusal::OverlayCeiling`].
 #[derive(Clone)]
 pub struct WriteAdmissionWait {
     until: std::time::Instant,
     cancelled: Option<std::sync::Arc<dyn WriteAdmissionCancellation>>,
+    observer: Option<std::sync::Arc<dyn WriteAdmissionObserver>>,
 }
 
 impl WriteAdmissionWait {
@@ -217,6 +256,7 @@ impl WriteAdmissionWait {
                 .checked_sub(WRITE_ADMISSION_REFUSAL_LEAD)
                 .unwrap_or(deadline),
             cancelled: None,
+            observer: None,
         }
     }
 
@@ -230,10 +270,12 @@ impl WriteAdmissionWait {
                 .checked_add(UNREQUESTED_WRITE_ADMISSION_WAIT)
                 .unwrap_or(now),
             cancelled: None,
+            observer: None,
         }
     }
 
-    /// The earlier-ending of two waits; the cancellation of either ends it.
+    /// The earlier-ending of two waits; the cancellation of either ends it,
+    /// and the first observer observes it.
     #[must_use]
     pub fn earliest(self, other: Self) -> Self {
         let until = self.until.min(other.until);
@@ -245,7 +287,11 @@ impl WriteAdmissionWait {
             }
             (first, second) => first.or(second),
         };
-        Self { until, cancelled }
+        Self {
+            until,
+            cancelled,
+            observer: self.observer.or(other.observer),
+        }
     }
 
     /// Also ends the wait once `cancelled` reports the request cancelled.
@@ -258,27 +304,53 @@ impl WriteAdmissionWait {
         self
     }
 
+    /// Reports the wait to `observer`, which may also end it.
+    #[must_use]
+    pub fn observed_by(mut self, observer: std::sync::Arc<dyn WriteAdmissionObserver>) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
+    /// Reports to the observer, if any, that the write waits off the writer
+    /// lease until the returned guard drops. Storage holds it across each
+    /// wait for an in-flight checkpoint, and only then.
+    pub fn awaiting(&self) -> WriteAdmissionAwaiting<'_> {
+        let observer = self.observer.as_deref();
+        if let Some(observer) = observer {
+            observer.waiting(true);
+        }
+        WriteAdmissionAwaiting(observer)
+    }
+
     /// The instant the wait ends at the latest.
     #[must_use]
     pub const fn ends_at(&self) -> std::time::Instant {
         self.until
     }
 
-    /// Whether the wait is over: its end has passed or its request was
-    /// cancelled.
+    /// Whether the wait is over: its end has passed, its request was
+    /// cancelled or its observer ended it.
     #[must_use]
     pub fn is_over(&self) -> bool {
-        std::time::Instant::now() >= self.until
-            || self
-                .cancelled
-                .as_ref()
-                .is_some_and(|cancelled| cancelled.is_cancelled())
+        std::time::Instant::now() >= self.until || self.is_cancelled()
     }
 
-    /// Whether this wait can be ended early by cancellation.
+    /// Whether the wait's request was cancelled or its observer ended it.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled
+            .as_ref()
+            .is_some_and(|cancelled| cancelled.is_cancelled())
+            || self
+                .observer
+                .as_ref()
+                .is_some_and(|observer| observer.ended())
+    }
+
+    /// Whether this wait can be ended early by cancellation or its observer.
     #[must_use]
     pub const fn is_cancellable(&self) -> bool {
-        self.cancelled.is_some()
+        self.cancelled.is_some() || self.observer.is_some()
     }
 }
 
@@ -288,6 +360,7 @@ impl fmt::Debug for WriteAdmissionWait {
             .debug_struct("WriteAdmissionWait")
             .field("until", &self.until)
             .field("cancellable", &self.cancelled.is_some())
+            .field("observed", &self.observer.is_some())
             .finish()
     }
 }

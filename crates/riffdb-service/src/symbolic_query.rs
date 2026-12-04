@@ -2970,7 +2970,7 @@ async fn deploy_module(
     let result = match receipt.completion().await {
         Ok(result) => result,
         Err(error) => {
-            let capacity = service.control_plane_capacity_refusal(error.kind());
+            let capacity = crate::storage_capacity::control_plane_capacity_refusal(&error);
             let phase = if capacity.is_none()
                 && error.kind() == ControlPlaneExecutionErrorKind::OutcomeUnknown
             {
@@ -3147,7 +3147,7 @@ async fn deploy_reactive_module(
     let result = match receipt.completion().await {
         Ok(result) => result,
         Err(error) => {
-            let capacity = service.control_plane_capacity_refusal(error.kind());
+            let capacity = crate::storage_capacity::control_plane_capacity_refusal(&error);
             let phase = if capacity.is_none()
                 && error.kind() == ControlPlaneExecutionErrorKind::OutcomeUnknown
             {

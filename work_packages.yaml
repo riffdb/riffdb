@@ -44879,7 +44879,7 @@ work_packages:
   human_review_triggers: *id001
   closure:
     status: complete
-    completed_at: '2026-12-03'
+    completed_at: '2026-12-04'
     requirements_satisfied: [TXN-042, REC-001]
     evidence: >-
       RED first through a real daemon (storage_capacity_refusals_are_typed_and_logged): with the
@@ -44920,15 +44920,50 @@ work_packages:
       event, exhausts storage at a checkpoint, and acknowledges: RDB-CAPACITY-0102, health
       unchanged. It passed its refusal assertion on the unpatched code too, because the
       acknowledgement's audit start is refused for capacity before the consumer port runs; it
-      is a regression guard, and the port gap is proven by the unit test above.
+      is a regression guard, and the port gap is proven by the unit test above. Final review
+      round, RED first through a real daemon with the overlay bound at zero and the checkpoint
+      held: a_write_awaiting_checkpoint_headroom_does_not_stall_the_writer (a 12 s write, then a
+      2 s write 500 ms later) and its cancelled-peer variant each read RDB-UNCERTAIN-0101,
+      because the first write's wait for headroom held the single coordinator writer;
+      writes_submitted_together_keep_their_own_deadlines (both submitted at once, so they can
+      share a command group) read RDB-UNCERTAIN-0101 the same way. GREEN, with strict FIFO kept
+      (the writer waits in order, the intake expires queued work): each write reads
+      RDB-CAPACITY-0101 by its own deadline, the 2 s write before the 12 s one, a cancelled peer
+      leaves the others waiting, the daemon stays ready, and after release and restart every
+      acknowledged write replays. The pressure setup now holds a checkpoint in flight (its
+      .held marker) before it arms the zero bound, so the first pressure write reads
+      RDB-CAPACITY-0101 and never RDB-COMMAND-0102; the storage_capacity_refusals binary then
+      passed ten consecutive runs at four test threads. Deterministic schedules of the writer's wait
+      against its intake (headroom_wait_tests, a test-granted headroom gate, every step ordered
+      by an observed event): a_queued_write_lapses_while_the_head_waits,
+      a_waiting_group_member_lapses_alone, completion_racing_expiry_answers_each_write_once,
+      shutdown_during_a_headroom_wait_answers_every_queued_unit,
+      a_fence_during_a_headroom_wait_answers_every_queued_unit and
+      a_lane_free_message_never_overtakes_a_write_awaiting_headroom. RED by mutation: with
+      queued expiry and the shutdown answer disabled, the queued-lapse, lane-free and shutdown
+      schedules fail (a queued write and the probe write behind a lane-free message are never
+      answered while the head waits; queued work runs during shutdown); with the observer never
+      ending a wait, the shutdown and fence schedules hang to their 30 s event bound. a_full_device_at_a_frame_append_is_an_uncertain_capacity_failure,
+      an_exceeded_quota_is_exhausted_storage,
+      fenced_refusals_carry_the_fence_capacity_cause_only_when_it_has_one and
+      a_warm_up_that_never_ends_is_warned_about_and_backed_off cover the review nits.
     decisions_taken:
     - Locator memory pool exhaustion (Budget::admit) is StorageCapacityExhausted, since retrying cannot
       succeed and retaining less is the remedy.
-    - A write above the overlay admission bound waits for the in-flight checkpoint off the writer
-      lease, as a rotation waits (ADR-0417 decision 3), until its request's own deadline less 25 ms
-      or its cancellation, and is then refused OverlayCeiling; the deferred epoch, deferred
-      service-audit and primary-fence audit writes and direct service-audit writes all take that
-      bound. CheckpointCompletion::wait_until is WP-1012's, with its signature and semantics.
+    - A coordinator write above the overlay admission bound, or whose extent must rotate, waits
+      for the in-flight checkpoint on the single writer, off the storage mutation lease, in
+      formation order; coordinator ordering is exactly as before this package (maintainer
+      ruling, 2026-12-04 - keep strict FIFO, expire queued work). Before it runs a write the
+      writer waits for headroom (await_write_headroom, the epoch open's own admission loop
+      without the epoch); each member of the waiting unit is refused OverlayCeiling
+      (RDB-CAPACITY-0101) before durability at its own request deadline less 25 ms, or as
+      cancelled when its request cancellation token fires, and the rest keep waiting in their
+      order. While the writer waits, the intake keeps reading messages and refuses each
+      queued, not yet started, write whose own deadline passes or whose request is cancelled,
+      removing it without reordering the rest; lane-free messages stay queued behind the
+      waiting write. A dropped receipt never cancels accepted work. A shutdown or fence ends
+      the wait at once, and every queued unit is answered as stopped, or fenced with its
+      cause. CheckpointCompletion::wait_until is WP-1012's, with its signature and semantics.
     - A stage that no checkpoint can drain is refused as the checkpoint start's own error, which
       is StorageCapacityExhausted when storage is exhausted, and otherwise LimitExceeded, never a
       retryable OverlayCeiling forever.
@@ -44947,14 +44982,58 @@ work_packages:
       service terminal and commit failure telemetry class is overloaded.
     - RDB-LOG-0311 is emitted by a per-database server reporter installed on ServiceProviders,
       which owns the alias and the once-a-minute limit per reason.
-    - Provisional - writes no request bounds (maintenance, sagas, catalog work and the
-      unrequested epoch) keep a compiled 10 s admission wait; an audit group waits until its
-      earliest member's deadline and is not cancellable, since a terminal audit already ignores
-      cancellation; a cancellable wait looks for cancellation every 20 ms; the refusal leads the
-      deadline by 25 ms so the transport's own timer does not answer first.
-    - Provisional - a request-scoped terminal-audit failure of a command refused for capacity is
-      recorded as that capacity refusal, so capacity refusals never count toward the eight
-      consecutive audit failures that stop readiness.
+    - Provisional - a waiting unit's members are judged one by one - a command against its own
+      deadline and cancellation token, an audit against its own admission deadline or, with
+      none, a compiled 10 s from when its wait began; a fused audit pair takes the earlier of
+      its two. Audits carry no cancellation token. A queued audit no request deadline bounds is
+      never expired while queued. The refusal leads the deadline by 25 ms so the transport's own
+      timer does not answer first. Writes off the coordinator that no request bounds
+      (maintenance, retention, saga batches, the outbox and consumer service-audit writes) keep
+      the compiled 10 s wait on their own thread.
+    - Provisional - the writer's wait is reported through a WriteAdmissionObserver carried on the
+      WriteAdmissionWait storage already takes. Storage reports only a wait it actually makes,
+      off the lease, so the intake is woken once per wait and looks for queued cancellation
+      every 20 ms only while the writer waits. The observer ends a wait once the coordinator
+      leaves Accepting (draining, fenced or stopped), so a graceful shutdown that meets a
+      headroom wait refuses the waiting and queued work as stopped instead of draining it.
+    - Provisional - await_write_headroom answers without the lease while the overlay is within
+      its bound and no in-flight checkpoint holds a full extent's rotation; otherwise it runs the
+      epoch open's admission loop, waiting for the lease rather than trying it, and releases the
+      lease. A failure other than an ended wait runs the unit, whose begin refuses it with its
+      cause, and errors are never swallowed. A single administration audit and a fused audit
+      pair are direct writes and wait while any checkpoint is in flight, as their deferrable
+      begin does; command groups, commands and grouped audits are journaled, and wait only
+      above the overlay bound or when rotation is due, under the Standard profile.
+    - Provisional - should another writer take the headroom between that wait and the epoch
+      open (an outbox, consumer, saga or retention frame), the command epoch open waits again
+      with the group's earliest member wait, observed by the writer, so the intake still
+      answers queued work; a group refused there is refused at its earliest member's end, as
+      before this package. Audit appends that wait there take their intents' request deadlines
+      (or the 10 s bound) without the observer.
+    - Provisional - a PrimaryFence message queued behind a waiting write keeps its place; it
+      takes effect once the writes ahead of it commit or are refused by their deadlines. Only
+      the coordinator fence (its lifecycle) ends the wait.
+    - Provisional - the FIFO proof uses a replication-maintenance message as the lane-free
+      message, since the coordinator unit tests have no capability-revoke fixture and every
+      lane-free message is queued the same way. The shutdown and fence proofs run against the
+      real coordinator actor and writer with a test-granted headroom gate, where a daemon
+      cannot hold a wait open on demand.
+    - Provisional - after exhausted storage fences writes, the projection component may report
+      degraded once it next fails to advance, which is true; the direct-commit daemon test
+      therefore requires the daemon to keep serving (not NOT_READY, storage and commit
+      coordinator healthy) rather than an overall READY, which it read in one of ten runs.
+    - Provisional - a refusal because the coordinator is fenced carries the fence's capacity
+      cause in the error itself, and the service attributes a failure to capacity only from the
+      error, never because the coordinator happens to be fenced; a terminal audit is noted as a
+      capacity refusal only when its own failure carries that cause.
+    - Provisional - ENOSPC and EDQUOT (QuotaExceeded) are exhausted storage wherever the journal
+      or redb writes - at extent creation, anchor advance and frame append. A frame append or sync
+      that fails may still have left the frame on media, so its receipt reads OutcomeUnknown with
+      the StorageExhausted cause, and the fence it sets refuses later writes as
+      RDB-CAPACITY-0102. A rotation failure's fence keeps the failing error's cause.
+    - Provisional - an outbox recovery that keeps reading as storage warming (a store fenced
+      without a capacity cause) is retried quietly every 10 ms for at most 500 attempts, then
+      warned about and retried after 1 s, as for a capacity refusal.
     - Provisional - a commit that fails for ENOSPC whose uncertainty lookup cannot prove it absent
       still reports RDB-UNCERTAIN-0101, which is true; only later writes are refused for capacity.
     - requirements are TXN-042 and REC-001, which this package's tests tag; STO-031, STO-032 and
@@ -44965,11 +45044,11 @@ work_packages:
     - plan scope edit approved by the coordinator under delegated authority -
       templates/generators/typescript/client.ts.j2 and examples/** were added to allowed_paths for
       the TypeScript registry row and its regenerated clients.
-    - Provisional - a frame whose extent must rotate waits for the in-flight checkpoint with the
-      same deadline-bounded wait as the overlay admission (await_checkpoint_for_admission), in
-      the deferred epoch and the deferred maintenance and service-audit writes, and is refused
-      OverlayCeiling (RDB-CAPACITY-0101, retry_later) when it ends; the closed reason set has no
-      rotation member, and the pressure is the same in-flight checkpoint. The eight-wait bound
+    - Provisional - a frame whose extent must rotate is held for the in-flight checkpoint like an
+      overlay admission (on the coordinator through the actor, elsewhere with
+      await_checkpoint_for_admission on the writing thread), and is refused OverlayCeiling
+      (RDB-CAPACITY-0101, retry_later) when its wait ends; the closed reason set has no rotation
+      member, and the pressure is the same in-flight checkpoint. The eight-wait bound
       (MAX_ROTATION_CHECKPOINT_WAITS) still refuses Unavailable.
     - Provisional - EventConsumerPortError gains StorageCapacity(reason); the server's consumer
       port keeps a capacity refusal before durability, and the service answers it with the typed
@@ -44987,9 +45066,26 @@ work_packages:
     - WP-1012's offline status view needs no change; it writes only to an in-memory view, which
       refuses LimitExceeded when it outgrows its bound; no device capacity is involved.
     hazards:
-    - Writes with no request deadline that wait for a checkpoint directly (the attributed
-      direct-write path without a WriteAdmissionWait, and the source reclamation turn) still
-      wait unbounded for its completion, as before this package.
+    - Not every admission wait is bounded by a request deadline. Direct writes opened with
+      begin_attributed_write and no WriteAdmissionWait still poll the in-flight checkpoint and
+      wait for it unbounded on their own thread, as before this package - the consumer view
+      write (consumer_view.rs, near line 249), the application command-admission write
+      (application.rs, near line 1230) and the administration-store writes in administration.rs
+      (near lines 1273, 1813, 2125, 3099 and 4001) - as does the source reclamation turn. Saga
+      batches and the outbox and consumer service-audit writes take the compiled 10 s bound but
+      do not observe cancellation.
+    - Each journaled or direct coordinator unit now makes a lease-free headroom check (two mutex
+      reads) before its begin, and runs the admission loop twice when the overlay is above its
+      bound - a small per-unit cost on the write path, not yet measured on the bench hosts.
+    - While the writer waits, a write still in the bounded channel (the intake's queue full of
+      writes with later deadlines) is answered only once it reaches the queue; at most the
+      workload capacity of writes are ahead of it, and each leaves by its own deadline or the
+      wait's end. In the rare race of the decisions above, a group is refused at its earliest
+      member's end, and audits waiting at their append do not wake the intake.
+    - A graceful shutdown that meets a headroom wait refuses queued work rather than draining
+      it; a shutdown with no wait in progress drains as before.
+    - Fixture commit 0ec80a3da also carries the wire-inventory test fix folded into it; its
+      message does not mention that.
     - The acknowledgement test cannot reach the consumer port's capacity mapping through a daemon
       while the audit start is refused first; WP-1018 moves the acknowledgement's audit pair into
       its consumer frame, after which the daemon test exercises the port directly.

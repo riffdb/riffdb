@@ -220,17 +220,6 @@ fn is_capacity_overload(failure: &ServiceFailure) -> bool {
     )
 }
 
-/// The capacity refusal a failure reports, by its public kind.
-fn storage_capacity_reason(failure: &ServiceFailure) -> Option<crate::StorageCapacityRefusal> {
-    match failure.public_error()?.kind() {
-        PublicErrorKind::Overloaded => Some(crate::StorageCapacityRefusal::OverlayCeiling),
-        PublicErrorKind::StorageCapacityExhausted => {
-            Some(crate::StorageCapacityRefusal::StorageExhausted)
-        }
-        _ => None,
-    }
-}
-
 impl CommandApplication for RiffDbService {
     fn execute_command(
         &self,
@@ -3221,17 +3210,12 @@ async fn finish_failure_with_link(
         .await
     {
         // ADR-0205 Decision 7: preserve the terminal-audit append's exact cause
-        // instead of replacing it with an unconditional subsystem cause.
-        // ADR-0420 decision 8: the request-scoped terminal audit of a write
-        // storage refused for capacity met that same pressure; it is noted as
-        // the capacity refusal and never counts toward the readiness stop.
-        let noted = match (audit_failure.cause(), storage_capacity_reason(&failure)) {
-            (AuditFailureCause::RequestScoped, Some(reason)) => {
-                AuditFailureCause::StorageCapacity(reason)
-            }
-            (cause, _) => cause,
-        };
-        service.note_audit_failure_with_cause(begun.operation(), noted);
+        // instead of replacing it with an unconditional subsystem cause. A
+        // terminal audit is noted as a capacity refusal (ADR-0420 decision 8),
+        // which never counts toward the readiness stop, only when its own
+        // failure carries that cause: the command's refusal is not evidence
+        // about why the audit failed.
+        service.note_audit_failure_with_cause(begun.operation(), audit_failure.cause());
         // F-108: an already-durable or outcome-uncertain command MUST report
         // `outcome_unknown` if its terminal audit fails; otherwise preserve
         // typed capacity overload and non-retryable internal defects so a

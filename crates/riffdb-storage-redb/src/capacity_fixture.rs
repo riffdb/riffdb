@@ -6,7 +6,8 @@
 //! - `RIFFDB_TEST_CHECKPOINT_HOLD=<fifo>`: while the named pipe `<fifo>`
 //!   exists, a checkpoint that starts blocks before it materializes until the
 //!   test opens the pipe for writing and closes it. The test, not a timer,
-//!   decides how long the checkpoint is held.
+//!   decides how long the checkpoint is held. A held checkpoint first creates
+//!   `<fifo>.held`, so the test can tell that one is in flight.
 //! - `RIFFDB_TEST_STORAGE_EXHAUSTED_ARM=<path>`: while `<path>` exists every
 //!   redb commit fails as the file system reports a full device, writing
 //!   nothing.
@@ -40,13 +41,17 @@ pub(crate) fn storage_exhaustion_armed() -> bool {
 }
 
 /// Holds a checkpoint before it materializes while the hold pipe exists:
-/// opening its read end blocks until the test opens the write end, and
-/// reading blocks until the test closes it.
+/// it creates the `.held` marker beside the pipe, then opening the pipe's
+/// read end blocks until the test opens the write end, and reading blocks
+/// until the test closes it.
 pub(crate) fn hold_checkpoint_while_requested() {
     static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
     let Some(path) = armed_path(CHECKPOINT_HOLD, &PATH) else {
         return;
     };
+    let mut held = path.as_os_str().to_owned();
+    held.push(".held");
+    let _ = std::fs::write(held, b"");
     if let Ok(mut pipe) = std::fs::File::open(path) {
         let mut released = Vec::new();
         let _ = std::io::Read::read_to_end(&mut pipe, &mut released);

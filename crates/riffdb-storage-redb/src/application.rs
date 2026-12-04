@@ -534,6 +534,14 @@ impl ApplicationCommandTransactionPort for RedbOperationalPorts {
             core: BatchCore::open(self)?,
         })
     }
+
+    fn await_write_headroom(
+        &self,
+        lane: riffdb_storage_api::WriteAdmissionLane,
+        wait: &riffdb_storage_api::WriteAdmissionWait,
+    ) -> Result<(), StorageError> {
+        self.await_write_headroom(lane, wait)
+    }
 }
 
 impl VectorObservationRepository for RedbOperationalPorts {

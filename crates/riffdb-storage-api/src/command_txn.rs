@@ -221,6 +221,23 @@ pub trait ApplicationCommandTransactionPort {
 
     /// Opens one synchronous empty batch without staging a write.
     fn begin_empty_batch(&self) -> Result<Self::EmptyBatch, StorageError>;
+
+    /// Waits, off the writer lease, until a write on `lane` begun now would
+    /// find capacity, or until `wait` is over (`ADR-0420` decision 8). It
+    /// stages and commits nothing. The sole command writer calls it before it
+    /// runs a write, so it can refuse each member of a waiting unit at that
+    /// member's own deadline. `Ok` says only that capacity existed: the
+    /// write's own begin still decides its admission and refuses whatever it
+    /// must, with its cause. A wait that ends first is refused as
+    /// [`crate::StorageCapacityRefusal::OverlayCeiling`].
+    fn await_write_headroom(
+        &self,
+        lane: crate::WriteAdmissionLane,
+        wait: &crate::WriteAdmissionWait,
+    ) -> Result<(), StorageError> {
+        let _ = (lane, wait);
+        Ok(())
+    }
 }
 
 /// Opens the closed unpublished-write protocol used by one bounded durability epoch.

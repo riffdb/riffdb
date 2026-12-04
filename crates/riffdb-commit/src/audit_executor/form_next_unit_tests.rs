@@ -292,6 +292,26 @@ fn command_preparation_with_digest(
     caller_key: &str,
     digest_byte: u8,
 ) -> CommandExecutionPreparation {
+    command_preparation_until(
+        seed,
+        caller_key,
+        digest_byte,
+        Instant::now()
+            .checked_add(Duration::from_secs(30))
+            .expect("deadline"),
+    )
+    .0
+}
+
+pub(super) fn command_preparation_until(
+    seed: u8,
+    caller_key: &str,
+    digest_byte: u8,
+    deadline: Instant,
+) -> (
+    CommandExecutionPreparation,
+    crate::CommandCancellationHandle,
+) {
     struct SeededDigestProvider(u8);
     impl IdempotencyDigestProvider for SeededDigestProvider {
         fn digest_candidates(
@@ -367,12 +387,8 @@ fn command_preparation_with_digest(
         .expect("bind");
     let facts =
         derive_input_command_facts(parts.resolved.plan(), normalized_input.clone()).expect("facts");
-    let (control, _) = CommandRequestControl::new(
-        Instant::now()
-            .checked_add(Duration::from_secs(30))
-            .expect("deadline"),
-    );
-    CommandExecutionPreparation::new(
+    let (control, cancellation) = CommandRequestControl::new(deadline);
+    let preparation = CommandExecutionPreparation::new(
         database,
         &environment,
         parts.resolved.clone(),
@@ -384,7 +400,8 @@ fn command_preparation_with_digest(
         ServiceIngressKindV1::Grpc,
         control,
     )
-    .expect("command preparation")
+    .expect("command preparation");
+    (preparation, cancellation)
 }
 
 fn command_preparation(seed: u8) -> CommandExecutionPreparation {
@@ -1555,7 +1572,8 @@ async fn follower_acknowledgement_lost_completion_preserves_uncertainty() {
 // req: REP-003, REC-001, LOG-001
 #[tokio::test]
 async fn follower_acknowledgement_fenced_and_stopped_messages_return_certain_refusal() {
-    for reject in [reject_message_fenced, reject_message_stopped] {
+    let fenced: fn(CoordinatorMessage) = |message| reject_message_fenced(message, None);
+    for reject in [fenced, reject_message_stopped] {
         let (completion, receiver) = oneshot::channel();
         reject(CoordinatorMessage::FollowerAcknowledgement {
             request: follower_acknowledgement_request(),
@@ -1567,6 +1585,69 @@ async fn follower_acknowledgement_fenced_and_stopped_messages_return_certain_ref
                 if error.kind() == riffdb_storage_api::StorageErrorKind::Unavailable)
         );
     }
+}
+
+/// Work refused because exhausted storage fenced the coordinator carries
+/// that cause, and only then: the service attributes a refusal to capacity
+/// from the error itself, never from the fence state (`ADR-0420` decision 8).
+// req: TXN-042
+#[tokio::test]
+async fn fenced_refusals_carry_the_fence_capacity_cause_only_when_it_has_one() {
+    let exhausted = riffdb_storage_api::StorageCapacityRefusal::StorageExhausted;
+    for cause in [Some(exhausted), None] {
+        let (completion, receiver) = oneshot::channel();
+        let CoordinatorMessage::AdministrationAudit { submission, .. } = audit_msg(1) else {
+            unreachable!("an audit message");
+        };
+        reject_message_fenced(
+            CoordinatorMessage::AdministrationAudit {
+                submission,
+                completion,
+            },
+            cause,
+        );
+        let audit = receiver.await.expect("refused").expect_err("refused");
+        assert_eq!(audit.storage_capacity_refusal(), cause);
+
+        let (completion, receiver) = oneshot::channel();
+        let CoordinatorMessage::Command {
+            preparation,
+            command_id,
+            ingress,
+            enqueued_at,
+            _retained_byte_permit,
+            ..
+        } = command_msg_with_id(2)
+        else {
+            unreachable!("a command message");
+        };
+        reject_message_fenced(
+            CoordinatorMessage::Command {
+                preparation,
+                command_id,
+                ingress,
+                enqueued_at,
+                completion,
+                _retained_byte_permit,
+            },
+            cause,
+        );
+        let command = receiver.await.expect("refused").expect_err("refused");
+        assert_eq!(
+            command.kind(),
+            cause.map_or(
+                crate::CommandExecutionErrorKind::CoordinatorFenced,
+                crate::CommandExecutionErrorKind::StorageCapacity
+            )
+        );
+
+        let control = ControlPlaneExecutionError::coordinator_fenced_for(cause);
+        assert_eq!(control.storage_capacity_refusal(), cause);
+    }
+    assert_eq!(
+        ControlPlaneExecutionError::coordinator_fenced().storage_capacity_refusal(),
+        None
+    );
 }
 
 fn command_msg_with_byte_units(seed: u8, byte_units: u32) -> CoordinatorMessage {
@@ -1643,6 +1724,7 @@ fn idle_singleton_seals_without_group_formation_wait() {
             lifecycle: ActorLifecyclePublisher {
                 lifecycle: Arc::new(AtomicU8::new(LIFECYCLE_ACCEPTING)),
                 submission_gate: Arc::new(SubmissionGate::new(PrimaryAdmissionGate::new())),
+                headroom: None,
             },
             feedback: feedback_rx,
             monotonic_clock: clock,
@@ -1664,7 +1746,9 @@ fn idle_singleton_seals_without_group_formation_wait() {
             .expect("idle singleton dispatched");
         assert!(matches!(unit, WorkUnit::CommandGroup(group) if group.len() == 1));
         feedback_tx
-            .send(UnitCompleted)
+            .send(UnitCompleted {
+                headroom_wait_ended: false,
+            })
             .await
             .expect("complete singleton");
 
@@ -1673,7 +1757,9 @@ fn idle_singleton_seals_without_group_formation_wait() {
             .await
             .expect("send shutdown");
         if let Ok(WorkUnit::Shutdown) = work_rx.recv_timeout(Duration::from_secs(1)) {
-            let _ = feedback_tx.send(UnitCompleted).await;
+            let _ = feedback_tx.send(UnitCompleted {
+                headroom_wait_ended: false,
+            }).await;
         }
         handle.await.expect("actor joined");
 

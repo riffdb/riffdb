@@ -1495,7 +1495,7 @@ fn bootstrap_execution_failure(
     service: &RiffDbServiceInner,
     error: ControlPlaneExecutionError,
 ) -> ServiceFailure {
-    if let Some(reason) = service.control_plane_capacity_refusal(error.kind()) {
+    if let Some(reason) = crate::storage_capacity::control_plane_capacity_refusal(&error) {
         return service.storage_capacity_refusal(reason).into();
     }
     match error.kind() {
@@ -1621,7 +1621,7 @@ async fn finish_control_plane_execution(
             PublicError::storage_unavailable().into(),
         ),
     };
-    let capacity = service.control_plane_capacity_refusal(error.kind());
+    let capacity = crate::storage_capacity::control_plane_capacity_refusal(&error);
     if capacity.is_none()
         && matches!(
             error.kind(),

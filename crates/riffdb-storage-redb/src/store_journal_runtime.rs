@@ -39,6 +39,9 @@ pub(super) fn await_checkpoint_for_admission(
     completion: &CheckpointCompletion,
     wait: &riffdb_storage_api::WriteAdmissionWait,
 ) -> Result<(), StorageError> {
+    // The wait's observer, the sole command writer's intake, learns that the
+    // writer now waits, and keeps answering its queued work meanwhile.
+    let _awaiting = wait.awaiting();
     loop {
         if wait.is_over() {
             return Err(StorageError::capacity_refused(
@@ -119,12 +122,22 @@ enum RotationRule {
     Forced,
 }
 
-struct JournalRotationFailureFence<'a>(Option<&'a SharedRedb>);
+/// Fences writes when a rotation stops part-way, with the capacity cause of
+/// the failure that stopped it, if any (`ADR-0420` decision 8).
+struct JournalRotationFailureFence<'a>(Option<&'a SharedRedb>, Option<StorageCapacityRefusal>);
+
+impl JournalRotationFailureFence<'_> {
+    /// Keeps `error`'s capacity cause for the fence and returns it.
+    fn record(&mut self, error: StorageError) -> StorageError {
+        self.1 = self.1.or(error.capacity_refusal());
+        error
+    }
+}
 
 impl Drop for JournalRotationFailureFence<'_> {
     fn drop(&mut self) {
         if let Some(shared) = self.0 {
-            shared.fence_writes(None);
+            shared.fence_writes(self.1);
         }
     }
 }
@@ -515,6 +528,31 @@ impl SharedRedb {
         }
     }
 
+    /// Without the writer lease, and changing nothing: whether a journal
+    /// frame begun now might have to wait for capacity (`ADR-0420` decision
+    /// 8), as far as the current state shows it. `false` admits it without
+    /// taking the lease: its overlay is within the bound, and no in-flight
+    /// checkpoint holds a full extent's rotation.
+    pub(super) fn journaled_admission_may_wait(&self) -> Result<bool, StorageError> {
+        if self.private_overlay_charged_bytes()? > overlay_stage_bound() {
+            return Ok(true);
+        }
+        if self.in_flight_checkpoint_completion()?.is_none() {
+            return Ok(false);
+        }
+        let profile = self.extent_profile;
+        let rotation_due = self
+            .journal_runtime
+            .lock()
+            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?
+            .as_ref()
+            .is_some_and(|runtime| {
+                runtime.reanchor_required
+                    || profile.extent_is_full(runtime.suffix_physical_bytes, runtime.extent_frames)
+            });
+        Ok(rotation_due)
+    }
+
     /// The completion of the checkpoint still materializing, if one is.
     fn in_flight_checkpoint_completion(
         &self,
@@ -816,7 +854,7 @@ impl SharedRedb {
             .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
         // No writer may treat the vacant slot as an empty journal after a
         // failed rotation. Reopen resolves which extent owns the prefix.
-        let mut failure_fence = JournalRotationFailureFence(Some(self));
+        let mut failure_fence = JournalRotationFailureFence(Some(self), None);
         drop(runtime_guard);
         if Arc::strong_count(&runtime.lane) != 1 {
             self.restore_journal_runtime(runtime)?;
@@ -831,7 +869,8 @@ impl SharedRedb {
         if self
             .journal_media
             .try_exists(&checkpoint_path)
-            .map_err(|_| storage_error(StorageErrorKind::Unavailable))?
+            .map_err(|_| storage_error(StorageErrorKind::Unavailable))
+            .map_err(|error| failure_fence.record(error))?
         {
             return Err(storage_error(StorageErrorKind::CorruptData));
         }
@@ -859,14 +898,16 @@ impl SharedRedb {
             runtime.last_hash,
         );
         // The previous checkpoint extent must have left the checkpoint name.
-        self.free_checkpoint_name(runtime.database_id)?;
+        self.free_checkpoint_name(runtime.database_id)
+            .map_err(|error| failure_fence.record(error))?;
         let media = self.journal_media.as_ref();
         // The spare name moves under the lock the background preparation takes,
         // so a preparation that finishes now never replaces the spare being used.
         let spare_guard = self
             .journal_spare
             .lock()
-            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
+            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))
+            .map_err(|error| failure_fence.record(error))?;
         crate::journal::reset_journal_after_with_media_and_capacity(
             media,
             &spare_path,
@@ -874,21 +915,26 @@ impl SharedRedb {
             &active_path,
             self.extent_profile.extent_data_bytes(),
         )
-        .map_err(journal_io_error)?;
+        .map_err(journal_io_error)
+        .map_err(|error| failure_fence.record(error))?;
         media
             .rename(&active_path, &checkpoint_path)
-            .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+            .map_err(|_| storage_error(StorageErrorKind::Unavailable))
+            .map_err(|error| failure_fence.record(error))?;
         // Persist removal of the old active name before the prepared spare is
         // allowed to replace it. A crash between these two syncs leaves the
         // complete checkpoint extent authoritative and no active suffix.
         crate::journal::sync_parent_directory_with_media(media, &active_path)
-            .map_err(journal_io_error)?;
+            .map_err(journal_io_error)
+            .map_err(|error| failure_fence.record(error))?;
         self.journal_spare_ready.store(false, Ordering::Release);
         media
             .rename(&spare_path, &active_path)
-            .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+            .map_err(|_| storage_error(StorageErrorKind::Unavailable))
+            .map_err(|error| failure_fence.record(error))?;
         crate::journal::sync_parent_directory_with_media(media, &active_path)
-            .map_err(journal_io_error)?;
+            .map_err(journal_io_error)
+            .map_err(|error| failure_fence.record(error))?;
         drop(spare_guard);
         // The new active extent is empty; no spare is prepared for it until
         // its own fullness reaches a quarter.
@@ -902,35 +948,36 @@ impl SharedRedb {
                 #[cfg(feature = "test-fixtures")]
                 self.test_controller.clone(),
             )
-            .map_err(journal_io_error)?,
+            .map_err(journal_io_error)
+            .map_err(|error| failure_fence.record(error))?,
         );
         *self
             .journal_runtime
             .lock()
-            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))? =
-            Some(JournalRuntime {
-                changelog_history: runtime.changelog_history,
-                lane,
-                database_id: runtime.database_id,
-                last_sequence: runtime.last_sequence,
-                last_administration_sequence: runtime.last_administration_sequence,
-                last_hash: runtime.last_hash,
-                published_sequence: runtime.published_sequence,
-                published_administration_sequence: runtime.published_administration_sequence,
-                published_hash: runtime.published_hash,
-                suffix_transitions: 0,
-                suffix_commands: 0,
-                suffix_audits: 0,
-                suffix_bytes: 0,
-                suffix_physical_bytes: 0,
-                extent_frames: 0,
-                suffix_frames: Vec::new(),
-                unpublished_transitions: 0,
-                unpublished_commands: 0,
-                unpublished_audits: 0,
-                unpublished_bytes: 0,
-                reanchor_required: false,
-            });
+            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))
+            .map_err(|error| failure_fence.record(error))? = Some(JournalRuntime {
+            changelog_history: runtime.changelog_history,
+            lane,
+            database_id: runtime.database_id,
+            last_sequence: runtime.last_sequence,
+            last_administration_sequence: runtime.last_administration_sequence,
+            last_hash: runtime.last_hash,
+            published_sequence: runtime.published_sequence,
+            published_administration_sequence: runtime.published_administration_sequence,
+            published_hash: runtime.published_hash,
+            suffix_transitions: 0,
+            suffix_commands: 0,
+            suffix_audits: 0,
+            suffix_bytes: 0,
+            suffix_physical_bytes: 0,
+            extent_frames: 0,
+            suffix_frames: Vec::new(),
+            unpublished_transitions: 0,
+            unpublished_commands: 0,
+            unpublished_audits: 0,
+            unpublished_bytes: 0,
+            reanchor_required: false,
+        });
         let started = self.spawn_checkpoint_worker(&mut checkpoint_guard, batch, prepared, None);
         if started.is_ok() {
             failure_fence.0 = None;

@@ -12,6 +12,20 @@ a `const fn`. Storage adapters calling it inside a const function must make
 that caller an ordinary function. Generated application interfaces and stored
 outcome bytes retain their existing contracts.
 
+## Storage capacity refusals
+
+`riffdb.v1.PublicErrorKind` gains `PUBLIC_ERROR_KIND_STORAGE_CAPACITY_EXHAUSTED
+= 15`, and `riffdb.app.v1.ApplicationErrorCode` gains
+`APPLICATION_ERROR_CODE_STORAGE_CAPACITY_EXHAUSTED = 28` with the fix code
+`APPLICATION_FIX_CODE_FREE_STORAGE_OR_RETAIN_LESS = 11`. They carry
+`RDB-CAPACITY-0102`, a write refused because the database's device is full or
+the command locator memory pool is exhausted. Overlay pressure, which was
+reported as `StorageUnavailable`, is now `PUBLIC_ERROR_KIND_OVERLOADED`
+(`RDB-CAPACITY-0101`). The additions are wire-compatible: a client built
+before them reads the new kind and code as unknown enum values, and must treat
+an unknown kind as a non-retryable failure. See
+[Errors](reference/ERRORS.md) for both codes.
+
 ## Per-write evidence in V25
 
 Grammar, executable IR, and bundle V25 apply to newly compiled

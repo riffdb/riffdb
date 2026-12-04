@@ -2131,10 +2131,10 @@ impl RiffDbServiceInner {
         })?
         // Coordinator admission failures are subsystem-level, unless a
         // write that failed for exhausted storage fenced the coordinator.
-        .map_err(|_| self.audit_admission_failure())?;
+        .map_err(|error| self.audit_admission_failure(error))?;
         let receipt = permit
             .submit(Box::new(input))
-            .map_err(|_| self.audit_admission_failure())?;
+            .map_err(|error| self.audit_admission_failure(error))?;
         self.await_audit_receipt(receipt).await
     }
 
@@ -2202,10 +2202,10 @@ impl RiffDbServiceInner {
                 AuditAppendFailure::request_scoped()
             }
         })?
-        .map_err(|_| self.audit_admission_failure())?;
+        .map_err(|error| self.audit_admission_failure(error))?;
         let receipt = permit
             .submit_fused_pair(Box::new(started), Box::new(terminal))
-            .map_err(|_| self.audit_admission_failure())?;
+            .map_err(|error| self.audit_admission_failure(error))?;
         self.await_audit_receipt(receipt).await
     }
 
@@ -2231,13 +2231,6 @@ impl RiffDbServiceInner {
             }
             Err(error) if error.is_transient_storage_unavailable() => {
                 Err(AuditAppendFailure::request_scoped())
-            }
-            Err(_) if let Some(reason) = self.coordinator_capacity_fence() => {
-                // An uncertain write that failed for exhausted storage fenced
-                // the coordinator: the refusal keeps its capacity cause.
-                Err(AuditAppendFailure {
-                    cause: AuditFailureCause::StorageCapacity(reason),
-                })
             }
             Err(error) => {
                 let fenced = matches!(error, AdministrationAuditExecutionError::CoordinatorFenced)
@@ -2352,7 +2345,10 @@ impl RiffDbServiceInner {
         };
         match receipt.completion().await {
             Ok(()) => Ok(()),
-            Err(error) if let Some(reason) = self.control_plane_capacity_refusal(error.kind()) => {
+            Err(error)
+                if let Some(reason) =
+                    crate::storage_capacity::control_plane_capacity_refusal(&error) =>
+            {
                 Err(AuditAppendFailure {
                     cause: AuditFailureCause::StorageCapacity(reason),
                 })
@@ -2425,12 +2421,18 @@ impl RiffDbServiceInner {
         }
     }
 
-    /// The failure of an audit the coordinator would not admit: a
-    /// coordinator fenced by a write that failed for exhausted storage refuses
-    /// it for capacity (`ADR-0420` decision 8), any other refusal is an audit
-    /// subsystem failure.
-    fn audit_admission_failure(&self) -> AuditAppendFailure {
-        self.coordinator_capacity_fence()
+    /// The failure of an audit the coordinator would not admit: refused
+    /// because a write that failed for exhausted storage fenced the
+    /// coordinator, it is refused for capacity (`ADR-0420` decision 8); a
+    /// draining or stopped coordinator, or a fence with no capacity cause, is
+    /// an audit subsystem failure.
+    fn audit_admission_failure(
+        &self,
+        error: riffdb_commit::AdministrationAuditAdmissionError,
+    ) -> AuditAppendFailure {
+        (error == riffdb_commit::AdministrationAuditAdmissionError::Fenced)
+            .then(|| self.coordinator_capacity_fence())
+            .flatten()
             .map_or_else(AuditAppendFailure::subsystem, |reason| AuditAppendFailure {
                 cause: AuditFailureCause::StorageCapacity(reason),
             })

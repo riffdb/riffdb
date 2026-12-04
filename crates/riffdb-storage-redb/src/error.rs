@@ -93,11 +93,21 @@ fn classify_table_error(error: redb::TableError) -> StorageError {
     storage_error(kind)
 }
 
+/// Whether an I/O failure means the device, or the database owner's quota on
+/// it, has no room left (`ADR-0420` decision 8): `ENOSPC` or `EDQUOT`.
+#[must_use]
+pub(crate) fn is_storage_exhaustion(kind: std::io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+    )
+}
+
 /// Redacts and classifies a redb storage failure proven to precede commit.
 #[must_use]
 pub(crate) fn precommit_storage_error(error: redb::StorageError) -> StorageError {
     if let redb::StorageError::Io(io) = &error
-        && io.kind() == std::io::ErrorKind::StorageFull
+        && is_storage_exhaustion(io.kind())
     {
         return StorageError::capacity_refused(StorageCapacityRefusal::StorageExhausted);
     }
@@ -121,7 +131,7 @@ pub(crate) fn commit_error(error: redb::CommitError) -> StorageError {
         // The commit stays uncertain; the full device is why (`ADR-0420`
         // decision 8), so the fence it causes refuses later writes as such.
         redb::CommitError::Storage(redb::StorageError::Io(io))
-            if io.kind() == std::io::ErrorKind::StorageFull =>
+            if is_storage_exhaustion(io.kind()) =>
         {
             uncertain.with_capacity_refusal(StorageCapacityRefusal::StorageExhausted)
         }
@@ -226,6 +236,23 @@ mod tests {
         );
         let other = precommit_storage_error(redb::StorageError::Io(io::Error::other("x")));
         assert_eq!(other.capacity_refusal(), None);
+    }
+
+    /// A quota the owner has used up (`EDQUOT`) is exhausted storage, as a
+    /// full device (`ENOSPC`) is.
+    // req: TXN-042
+    #[test]
+    fn an_exceeded_quota_is_exhausted_storage() {
+        let quota = || io::Error::from(io::ErrorKind::QuotaExceeded);
+        assert_eq!(
+            precommit_storage_error(redb::StorageError::Io(quota())).capacity_refusal(),
+            Some(StorageCapacityRefusal::StorageExhausted)
+        );
+        assert_eq!(
+            commit_error(redb::CommitError::Storage(redb::StorageError::Io(quota())))
+                .capacity_refusal(),
+            Some(StorageCapacityRefusal::StorageExhausted)
+        );
     }
 
     #[test]

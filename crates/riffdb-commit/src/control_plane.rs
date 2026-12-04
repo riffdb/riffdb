@@ -806,13 +806,6 @@ impl ControlPlaneExecutionErrorKind {
 /// Public-safe executor failure retaining only private trusted diagnostics.
 pub struct ControlPlaneExecutionError {
     kind: ControlPlaneExecutionErrorKind,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "retained for private trusted diagnostics without exposing internal sources"
-        )
-    )]
     detail: ControlPlaneExecutionErrorDetail,
 }
 
@@ -845,6 +838,37 @@ impl ControlPlaneExecutionError {
 
     pub(crate) const fn coordinator_fenced() -> Self {
         Self::without_detail(ControlPlaneExecutionErrorKind::CoordinatorFenced)
+    }
+
+    /// Refused because the coordinator is fenced. A fence exhausted storage
+    /// set is that refusal's cause, so it carries it (`ADR-0420` decision 8).
+    pub(crate) fn coordinator_fenced_for(
+        cause: Option<riffdb_storage_api::StorageCapacityRefusal>,
+    ) -> Self {
+        match cause {
+            Some(reason) => Self {
+                kind: ControlPlaneExecutionErrorKind::StorageCapacity(reason),
+                detail: ControlPlaneExecutionErrorDetail::Storage(StorageError::capacity_refused(
+                    reason,
+                )),
+            },
+            None => Self::coordinator_fenced(),
+        }
+    }
+
+    /// The storage capacity cause this failure carries itself: a capacity
+    /// refusal, or an unknown outcome storage reported for exhausted storage
+    /// (`ADR-0420` decision 8). A fence alone is never a cause.
+    #[must_use]
+    pub fn storage_capacity_refusal(&self) -> Option<riffdb_storage_api::StorageCapacityRefusal> {
+        match (self.kind, &self.detail) {
+            (ControlPlaneExecutionErrorKind::StorageCapacity(reason), _) => Some(reason),
+            (
+                ControlPlaneExecutionErrorKind::OutcomeUnknown,
+                ControlPlaneExecutionErrorDetail::Storage(error),
+            ) => error.capacity_refusal(),
+            _ => None,
+        }
     }
 
     /// Refused before any storage access: the control plane's admission is

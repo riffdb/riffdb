@@ -89,14 +89,19 @@ typed codes, never `StorageUnavailable` (`ADR-0420` decision 8).
 `retry_later` fix) means the write waited for a checkpoint to drain the
 journal overlay until just before its own request deadline, and the overlay
 stayed above its bound; the refusal arrives within that deadline and a later
-attempt can succeed. `RDB-CAPACITY-0102` (`storage_capacity_exhausted`,
+attempt can succeed. Writes queued behind a waiting write keep their order:
+none overtakes it, each is refused by its own deadline, and a cancelled
+request is refused as cancelled. A shutdown or fence during the wait answers
+every queued write at once, as stopped or fenced. `RDB-CAPACITY-0102` (`storage_capacity_exhausted`,
 `RESOURCE_EXHAUSTED`, HTTP 507, `contact_operator` recovery,
 `free_storage_or_retain_less` fix, message "database storage capacity is
-exhausted") means storage has no room left: the device was full when a
-checkpoint, a commit or a journal extent was written, or the command locator memory
-pool is exhausted. Retrying does not help until an operator frees storage or
-retains less history. Neither refusal fails readiness, and every write
-acknowledged before it is kept. Each also logs `RDB-LOG-0311`; see
+exhausted") means storage has no room left: the device was full, or a disk
+quota was used up, when a checkpoint, a commit or a journal write was made, or
+the command locator memory pool is exhausted. Retrying does not help: a write
+that failed for space fences the store, so after an operator frees storage or
+retains less history, `riffdbd` must be restarted before writes are admitted
+again. Neither refusal fails readiness, and every write acknowledged before it
+is kept. Each also logs `RDB-LOG-0311`; see
 [Troubleshooting](../operations/TROUBLESHOOTING.md#writes-are-refused-for-storage-capacity).
 
 `RDB-PROJECTION-0103` (`FAILED_PRECONDITION`, `retry` recovery, `retry_later`

@@ -1063,6 +1063,14 @@ impl ApplicationCommandTransactionPort for RedbSharedPorts {
     fn begin_empty_batch(&self) -> Result<Self::EmptyBatch, StorageError> {
         ApplicationCommandTransactionPort::begin_empty_batch(&self.operational())
     }
+
+    fn await_write_headroom(
+        &self,
+        lane: riffdb_storage_api::WriteAdmissionLane,
+        wait: &riffdb_storage_api::WriteAdmissionWait,
+    ) -> Result<(), StorageError> {
+        ApplicationCommandTransactionPort::await_write_headroom(&self.operational(), lane, wait)
+    }
 }
 
 impl DeferredCommandEpochPort for RedbSharedPorts {

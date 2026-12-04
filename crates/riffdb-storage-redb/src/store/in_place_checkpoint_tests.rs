@@ -332,8 +332,19 @@ fn a_rotation_wait_ends_at_the_request_deadline() {
     });
 
     // The released checkpoint installs; the rotation proceeds and writes are
-    // admitted.
+    // admitted. The audit group write never waits on its own (the
+    // coordinator holds it off the writer instead), so the test waits for
+    // the checkpoint first.
+    let completion = ports
+        .shared
+        .journal_checkpoint
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|checkpoint| checkpoint.completion.clone())
+        .unwrap();
     schedule.release(RedbCheckpointTestPoint::BeforeMaterialization);
+    completion.poll(true).unwrap().unwrap();
     append_audits(&mut ports, 5, 1);
     assert!(!ports.shared.write_fenced.load(Ordering::Acquire));
 }

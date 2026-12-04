@@ -86,7 +86,7 @@ impl PendingCommandCore {
 }
 
 /// A command request's cancellation, as storage observes it.
-struct RequestCancellation(CancellationToken);
+pub(crate) struct RequestCancellation(pub(crate) CancellationToken);
 
 impl riffdb_storage_api::WriteAdmissionCancellation for RequestCancellation {
     fn is_cancelled(&self) -> bool {

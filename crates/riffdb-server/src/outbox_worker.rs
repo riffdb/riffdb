@@ -1275,6 +1275,7 @@ fn run(
     let policy = delivery_policy();
     // Uncertain source completion returns through the same recovery type state,
     // preserving the already committed archive and its deduplication identity.
+    let mut recovery_retry = RecoveryRetry::default();
     loop {
         if stopping(stop) {
             return Some((directory, connector.into_archive()));
@@ -1306,18 +1307,18 @@ fn run(
             OutboxRecoveryResult::Ready { recovered, .. } => recovered,
             OutboxRecoveryResult::Degraded { error, .. } => {
                 health.destination_ready(false);
-                let locator_warming = recovery_is_warming(&error);
-                if !locator_warming {
+                let retry = recovery_retry.after(&error);
+                if retry.warn {
                     tracing::warn!(error = ?error, "local outbox recovery degraded");
                     initial_pass.notify();
                 }
-                let retry_ms = if locator_warming { 10 } else { 1000 };
-                if wait(stop, retry_ms) {
+                if wait(stop, retry.delay_ms) {
                     return Some((directory, connector.into_archive()));
                 }
                 continue;
             }
         };
+        recovery_retry = RecoveryRetry::default();
         let mut dispatcher = OutboxDispatcher::new(
             recovered,
             connector,
@@ -1463,6 +1464,7 @@ fn run_webhook(
     let mut diagnostics = NativeStageDiagnostics::new(storage.shared_read_ports());
     let policy = webhook_delivery_policy(&config);
     let mut connector = VerifiedWebhookConnector::new(config);
+    let mut recovery_retry = RecoveryRetry::default();
     loop {
         if stopping(stop) {
             return;
@@ -1494,18 +1496,18 @@ fn run_webhook(
             OutboxRecoveryResult::Ready { recovered, .. } => recovered,
             OutboxRecoveryResult::Degraded { error, .. } => {
                 health.destination_ready(false);
-                let locator_warming = recovery_is_warming(&error);
-                if !locator_warming {
+                let retry = recovery_retry.after(&error);
+                if retry.warn {
                     tracing::warn!(error = ?error, "webhook outbox recovery degraded");
                     initial_pass.notify();
                 }
-                let retry_ms = if locator_warming { 10 } else { 1000 };
-                if wait(stop, retry_ms) {
+                if wait(stop, retry.delay_ms) {
                     return;
                 }
                 continue;
             }
         };
+        recovery_retry = RecoveryRetry::default();
         let mut dispatcher = OutboxDispatcher::new(
             recovered,
             connector,
@@ -1673,6 +1675,44 @@ pub(crate) fn format_archive_stages(values: [[u64; 3]; 3]) -> String {
     line
 }
 
+/// How many consecutive warm-up retries (10 ms apart, about five seconds) a
+/// degraded outbox recovery takes before it is treated as degraded: a store
+/// fenced without a capacity cause never warms, so the worker warns and backs
+/// off instead of retrying every 10 ms forever (`ADR-0420` decision 8).
+const RECOVERY_WARMING_ATTEMPTS: u32 = 500;
+
+/// The next retry of a degraded outbox recovery.
+#[derive(Debug, Eq, PartialEq)]
+struct RecoveryRetryStep {
+    warn: bool,
+    delay_ms: u64,
+}
+
+/// Consecutive degraded recoveries since the last ready one.
+#[derive(Debug, Default)]
+struct RecoveryRetry {
+    warming_attempts: u32,
+}
+
+impl RecoveryRetry {
+    /// A warm-up is retried in 10 ms without a warning for a bounded number
+    /// of attempts; anything else, and a warm-up past that bound, is warned
+    /// about and retried after a second.
+    fn after(&mut self, error: &riffdb_outbox::OutboxWorkerError) -> RecoveryRetryStep {
+        if recovery_is_warming(error) && self.warming_attempts < RECOVERY_WARMING_ATTEMPTS {
+            self.warming_attempts += 1;
+            return RecoveryRetryStep {
+                warn: false,
+                delay_ms: 10,
+            };
+        }
+        RecoveryRetryStep {
+            warn: true,
+            delay_ms: 1000,
+        }
+    }
+}
+
 /// Whether a degraded outbox recovery is waiting for storage to warm, and is
 /// retried at once without a warning. A refusal for storage capacity is not:
 /// it is warned about and retried with the ordinary backoff (`ADR-0420`
@@ -1709,6 +1749,41 @@ mod recovery_warming_tests {
                 riffdb_outbox::OutboxWorkerError::Storage(StorageError::capacity_refused(reason));
             assert!(!super::recovery_is_warming(&refused));
         }
+    }
+
+    /// A store fenced without a capacity cause reads as warming forever: the
+    /// worker retries it quietly only for a bounded number of attempts, then
+    /// warns and backs off as for a capacity refusal.
+    // req: TXN-042
+    #[test]
+    fn a_warm_up_that_never_ends_is_warned_about_and_backed_off() {
+        let warming = riffdb_outbox::OutboxWorkerError::Storage(StorageError::new(
+            StorageErrorKind::Unavailable,
+            None,
+        ));
+        let mut retry = super::RecoveryRetry::default();
+        for _ in 0..super::RECOVERY_WARMING_ATTEMPTS {
+            assert_eq!(
+                retry.after(&warming),
+                super::RecoveryRetryStep {
+                    warn: false,
+                    delay_ms: 10
+                }
+            );
+        }
+        for _ in 0..3 {
+            assert_eq!(
+                retry.after(&warming),
+                super::RecoveryRetryStep {
+                    warn: true,
+                    delay_ms: 1000
+                }
+            );
+        }
+        let refused = riffdb_outbox::OutboxWorkerError::Storage(StorageError::capacity_refused(
+            StorageCapacityRefusal::StorageExhausted,
+        ));
+        assert!(super::RecoveryRetry::default().after(&refused).warn);
     }
 }
 
