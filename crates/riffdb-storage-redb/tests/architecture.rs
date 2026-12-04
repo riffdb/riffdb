@@ -2941,6 +2941,8 @@ fn only_commit_durable_advances_a_root_an_operational_reader_can_select() {
             "plant_unreadable_projection_frontier_fixture",
         ),
         ("fixtures.rs", "replace_audit_row_with_stray_fence_fixture"),
+        // Test-only admission row replacement (WP-984), on a stopped database.
+        ("fixtures.rs", "replace_primary_admission_fixture"),
         // Test-only checkpoint strip, likewise on a stopped database.
         ("fixtures.rs", "strip_validated_prefix_checkpoint_fixture"),
         // Test-only withdrawal of completed validation, on a stopped database.
