@@ -266,9 +266,16 @@ pub(crate) fn paginate_projected_vector_result<'a>(
     maximum_k: u32,
     minimum_application_head: Option<u64>,
     plan_hash: QueryPlanHash,
+    exact_search: bool,
 ) -> Result<(VectorProjectionResult, Option<CursorPublicationGuard<'a>>), ServiceFailure> {
     const OPERATION: ServiceOperationV1 = ServiceOperationV1::ExecuteQuery;
     let (mut nearest, frontier, head) = observed.into_parts();
+    // A pageable request is sliced by offset across pages, so a provider that
+    // answers it approximately would skip or repeat rows (ADR-0229 decision
+    // 7). That is a provider integrity failure, never a served page.
+    if exact_search && nearest.search_kind != riffdb_columnar::NearestSearchKind::Exact {
+        return Err(service.internal_failure(OPERATION, InternalDefect::LowerIntegrity));
+    }
     let FrontierPosition::AppliedThrough(epoch) = frontier.position() else {
         return Err(service.internal_failure(OPERATION, InternalDefect::ProofMismatch));
     };
@@ -1619,6 +1626,7 @@ query ListCategoryDocs(
                 10,
                 Some(42),
                 plan_hash,
+                true,
             )
             .expect("paginate vector result");
             let (nearest, _, _) = paginated.into_parts();

@@ -1642,6 +1642,7 @@ pub struct VectorProjectionRequest {
     minimum_epoch: Option<CommitSequence>,
     max_lag_ms: Option<u64>,
     max_lag_commits: Option<u64>,
+    exact_search: bool,
 }
 
 impl VectorProjectionRequest {
@@ -1683,7 +1684,18 @@ impl VectorProjectionRequest {
             minimum_epoch,
             max_lag_ms,
             max_lag_commits: None,
+            exact_search: false,
         }
+    }
+
+    /// Requires the exact search path for this request. Every page of a
+    /// continuation-capable query uses it, so warming or evicting an
+    /// approximate graph cannot change a paged candidate set (ADR-0229
+    /// decision 7).
+    #[must_use]
+    pub const fn with_exact_search(mut self) -> Self {
+        self.exact_search = true;
+        self
     }
 
     /// Attaches an optional commit-sequence lag ceiling (`head - frontier <= max_lag_commits`).
@@ -1758,6 +1770,11 @@ impl VectorProjectionRequest {
     /// Optional commit-sequence lag ceiling (`head - frontier`).
     pub const fn max_lag_commits(&self) -> Option<u64> {
         self.max_lag_commits
+    }
+    /// Whether the provider must use the exact search path and no
+    /// approximate graph.
+    pub const fn exact_search(&self) -> bool {
+        self.exact_search
     }
 }
 

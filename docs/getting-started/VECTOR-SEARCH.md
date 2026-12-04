@@ -154,7 +154,10 @@ of up to 65,536 rows each via `PartitionedHnswIndex`) when `ann_threshold` and
 `recall_target_bps` are declared. Search is exact at or below `ann_threshold`;
 above it, both primary and follower providers can reuse warm in-memory HNSW
 graphs for an unchanged admitted population at the same generation and
-frontier, falling back to exact search while a graph is cold. Model, policy, or
+frontier, falling back to exact search while a graph is cold. A query that can
+continue on a cursor (every continuation page, and every first page whose K is
+below its declared maximum) always searches exactly, so a graph that warms or
+is evicted between pages never skips or repeats a row. Model, policy, or
 capability changes cannot reuse a mismatched graph. Graphs reopen cold and are
 not part of backup identity.
 

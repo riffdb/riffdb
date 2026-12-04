@@ -424,6 +424,9 @@ impl riffdb_service::VectorProjectionPort for FollowerColumnarRuntime {
             .observe_with_vector_cache(request.source_name())
             .map_err(super::map_vector_port_error)?;
         let source = crate::projection_read_source::ProjectionReadSource::new(self.reads.clone());
+        // An exact-search request (every page of a pageable query) never
+        // consults the approximate graph cache (ADR-0229 decision 7).
+        let exact_search = request.exact_search();
         super::vector_view::execute(
             request,
             observation,
@@ -431,6 +434,7 @@ impl riffdb_service::VectorProjectionPort for FollowerColumnarRuntime {
             &source.query_executor(),
             cache
                 .as_ref()
+                .filter(|_| !exact_search)
                 .map(|(cache, generation)| (cache.as_ref(), *generation)),
         )
     }

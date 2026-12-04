@@ -478,6 +478,9 @@ rows per organization when `ann_threshold` is declared). If the contract declare
 `ann_threshold` and `recall_target_bps`, the server uses exact search at or
 below that per-organization threshold. Above it, an exactly matched warm HNSW
 graph may serve the query; cold or unavailable graphs use exact execution.
+A query that can continue on a cursor, which is every continuation page and
+every first page whose K is below its declared maximum, always uses exact
+search, so warming or evicting a graph never changes a paged result.
 Current organization, model and policy admission still run on every query.
 The choice and recall floor are compiler-owned; neither is a request option.
 See [Vector Search](../getting-started/VECTOR-SEARCH.md).

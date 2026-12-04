@@ -3903,6 +3903,14 @@ async fn execute_projected_vector_named_query(
         minimum_epoch,
         max_lag_ms,
     );
+    // A continuation, or a first page whose K is below the declared maximum,
+    // can be paged: every such page searches exactly (ADR-0229 decision 7).
+    let exact_search = prior.is_some() || k < maximum_k;
+    let request = if exact_search {
+        request.with_exact_search()
+    } else {
+        request
+    };
     let Some(provider) = service.providers.vector_projection.as_ref() else {
         let failure = PublicError::storage_unavailable().into();
         return Err(finish_failure(&service, &context, &begun, failure).await);
@@ -3941,6 +3949,7 @@ async fn execute_projected_vector_named_query(
             maximum_k,
             minimum_application_head,
             response_plan_hash,
+            exact_search,
         ) {
             Ok(paginated) => paginated,
             Err(failure) => return Err(finish_failure(&service, &context, &begun, failure).await),

@@ -723,6 +723,7 @@ impl ServiceHarness {
             Arc::clone(&capability_order),
             Arc::clone(&discovery_order),
             extra_permissions,
+            HARNESS_MAX_SCAN_ROWS,
         ));
         let ports = Arc::new(HarnessPorts::new(
             read_mode,
@@ -3055,7 +3056,9 @@ impl HarnessPolicy {
         capability_order: Arc<Mutex<Vec<&'static str>>>,
         discovery_order: Arc<Mutex<Vec<&'static str>>>,
         extra_permissions: Vec<CapabilityPermissionV1>,
+        max_scan_rows: u16,
     ) -> Self {
+        let max_scan_rows = NonZeroU16::new(max_scan_rows).expect("nonzero row limit");
         let mut permissions = vec![
             CapabilityPermissionV1::InvokeCommand(
                 command_reference.contract_lineage().clone(),
@@ -3164,7 +3167,7 @@ impl HarnessPolicy {
             partition_scope,
             permissions.clone(),
             field_visibility.clone(),
-            NonZeroU16::new(100).expect("nonzero row limit"),
+            max_scan_rows,
             Vec::new(),
         )
         .expect("bounded capability grant");
@@ -3177,7 +3180,7 @@ impl HarnessPolicy {
             .expect("one narrow harness partition"),
             permissions,
             field_visibility,
-            NonZeroU16::new(100).expect("nonzero row limit"),
+            max_scan_rows,
             Vec::new(),
         )
         .expect("bounded narrowed capability grant");
@@ -6297,6 +6300,36 @@ fn board_source_with_columnar_projection() -> String {
         "{body}\n  columnar_projection {BOARD_PROJECTION_NAME} {{\n    source entity Ticket\n    fields (project_id, reporter_id, assignee_id, status, title, story_points, cost)\n  }}\n}}\n"
     )
 }
+
+/// Row limit of the harness capability grants.
+const HARNESS_MAX_SCAN_ROWS: u16 = 100;
+
+/// The board contract plus a `Document` entity whose vector field declares an
+/// approximate tier above one admitted row per organization.
+fn board_source_with_vector_documents() -> String {
+    let body = TICKETDESK_BOARD_SOURCE
+        .trim_end()
+        .strip_suffix('}')
+        .expect("board contract closes with a brace");
+    format!(
+        "{body}
+  entity Document {{
+    key (organization_id: uuid, document_id: uuid)
+    field title: string<128>
+    field body: string<128>
+    vector_field embedding(4, cosine, (title, body), staleness_slo 60, model \"embed-v1\", current_version \"2026-08-21\", replay_age_seconds 86400, replay_bytes 1073741824, replay_backlog 100000, ann_threshold 1, recall_target_bps 9500)
+  }}
+
+  aggregate Documents {{
+    root Document
+    partition_by organization_id
+    conflict_key (organization_id, document_id)
+  }}
+}}
+"
+    )
+}
+
 pub(crate) const BOARD_HISTORY_INCARNATION: u64 = 1;
 /// Board select order used by the projected path (ticket_id arrives via PK).
 pub(crate) const BOARD_SELECT: [&str; 5] = [
@@ -6770,7 +6803,7 @@ impl ServiceHarness {
     /// Board acceptance harness: real coordinator + real redb storage + real
     /// symbolic executor over that storage + real columnar apply + real policy.
     pub(crate) fn columnar_board() -> Self {
-        Self::compose_columnar_board(TICKETDESK_BOARD_SOURCE.to_owned(), None).0
+        Self::compose_columnar_board(TICKETDESK_BOARD_SOURCE.to_owned(), None, None).0
     }
 
     /// Board harness whose contract declares the board columnar projection
@@ -6783,13 +6816,42 @@ impl ServiceHarness {
         let (harness, module_hash) = Self::compose_columnar_board(
             board_source_with_columnar_projection(),
             Some((query_name, query_source)),
+            None,
         );
         (harness, module_hash.expect("named board query module"))
+    }
+
+    /// Board harness whose contract adds the approximate-capable
+    /// `Document.embedding` vector field, served by `vector_projection`, and
+    /// whose active query module holds one named query over it.
+    pub(crate) fn vector_board_named_query(
+        query_name: &str,
+        query_source: &str,
+        vector_projection: Arc<dyn riffdb_service::VectorProjectionPort>,
+    ) -> (Self, riffdb_types::QueryModuleHash) {
+        let (harness, module_hash) = Self::compose_columnar_board(
+            board_source_with_vector_documents(),
+            Some((query_name, query_source)),
+            Some(vector_projection),
+        );
+        (harness, module_hash.expect("named vector query module"))
+    }
+
+    /// The field identities of the vector board's `Document` primary key and
+    /// of its `title` field.
+    pub(crate) fn vector_board_document_fields(&self) -> (Vec<FieldId>, FieldId) {
+        let bundle = self.database.active_catalog.bundle().bundle();
+        let field = |name: &str| board_field_id(bundle, "Document", name);
+        (
+            vec![field("organization_id"), field("document_id")],
+            field("title"),
+        )
     }
 
     fn compose_columnar_board(
         source: String,
         named_query: Option<(&str, &str)>,
+        vector_projection: Option<Arc<dyn riffdb_service::VectorProjectionPort>>,
     ) -> (Self, Option<riffdb_types::QueryModuleHash>) {
         let (database, note_plan) = AuditDatabase::create_board(source);
         let mut named_permissions = Vec::new();
@@ -6830,6 +6892,13 @@ impl ServiceHarness {
             Arc::clone(&capability_order),
             Arc::clone(&discovery_order),
             named_permissions,
+            // A nearest query is charged its provider's whole partition
+            // ceiling, beyond the ordinary harness row limit.
+            if vector_projection.is_some() {
+                u16::MAX
+            } else {
+                HARNESS_MAX_SCAN_ROWS
+            },
         ));
         let ports = Arc::new(HarnessPorts::new(
             ReadCommitMode::ImmediateNotFound,
@@ -6881,6 +6950,10 @@ impl ServiceHarness {
         .with_columnar(Arc::clone(&columnar) as Arc<dyn ColumnarProjectionPort>);
         let providers = match query_modules {
             Some(modules) => providers.with_query_modules(modules),
+            None => providers,
+        };
+        let providers = match vector_projection {
+            Some(vector_projection) => providers.with_vector_projection(vector_projection),
             None => providers,
         };
         let identity = ServiceIdentity::new(

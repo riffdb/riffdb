@@ -2177,12 +2177,16 @@ impl VectorProjectionPort for ServerColumnarProjectionPort {
             .generation
             .ok_or(VectorProjectionPortError::Integrity)?;
         let observation = captured.observation;
+        // An exact-search request (every page of a pageable query) never
+        // consults the approximate graph cache (ADR-0229 decision 7).
+        let cache =
+            (!request.exact_search()).then_some((&*captured.ann_cache, installed_generation));
         vector_view::execute(
             request,
             observation,
             self.runtime.storage(),
             &self.runtime.storage().query_executor(),
-            Some((&captured.ann_cache, installed_generation)),
+            cache,
         )
     }
 }

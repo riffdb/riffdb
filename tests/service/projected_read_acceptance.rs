@@ -2623,3 +2623,244 @@ fn projected_table_pages_continue_past_the_declared_page_maximum() {
         });
     }
 }
+
+/// A nearest query over the vector board whose K is a page bound below its
+/// declared maximum, so its first page can continue on a cursor.
+const SIMILAR_DOCUMENTS_QUERY: &str = r#"
+query SimilarDocuments(
+    $organization_id: Document.organization_id,
+    $query_vec: Document.embedding,
+    $k: Limit<4> = 2
+) {
+    source projected Document.embedding
+    freshness available
+
+    many results from Document
+        where organization_id == $organization_id
+        nearest(embedding, $query_vec, $k)
+
+    return Found { results: results { document_id title } }
+    outcomes Found
+}
+"#;
+
+/// A vector provider whose approximate-graph cache a test warms. Cold, it
+/// serves the exact ranking; warm, it serves the documented approximate
+/// ranking with recall below one (ADR-0229 decision 3).
+struct CacheControlledVectorProvider {
+    warm: std::sync::atomic::AtomicBool,
+    /// The `Document` primary-key fields and its `title` field.
+    fields: std::sync::OnceLock<(Vec<riffdb_types::FieldId>, riffdb_types::FieldId)>,
+    organization: [u8; 16],
+    /// Each request's K and whether it required the exact search path.
+    requests: std::sync::Mutex<Vec<(u32, bool)>>,
+}
+
+/// Exact distance order of the five documents.
+const EXACT_RANKING: [u8; 5] = [1, 2, 3, 4, 5];
+/// A warm graph's approximate order: it misses document 4 and swaps 2 and 3.
+const APPROXIMATE_RANKING: [u8; 4] = [1, 3, 2, 5];
+
+fn similar_document_id(ordinal: u8) -> [u8; 16] {
+    uuid(0xa0 | ordinal)
+}
+
+impl riffdb_service::VectorProjectionPort for CacheControlledVectorProvider {
+    fn execute(
+        &self,
+        request: riffdb_service::VectorProjectionRequest,
+    ) -> Result<riffdb_service::VectorProjectionResult, riffdb_service::VectorProjectionPortError>
+    {
+        self.requests
+            .lock()
+            .expect("vector request log")
+            .push((request.k(), request.exact_search()));
+        // Like the server providers, an exact-search request never consults
+        // the graph cache.
+        let approximate =
+            self.warm.load(std::sync::atomic::Ordering::Acquire) && !request.exact_search();
+        let (ranking, search_kind) = if approximate {
+            (
+                &APPROXIMATE_RANKING[..],
+                riffdb_columnar::NearestSearchKind::Approximate,
+            )
+        } else {
+            (
+                &EXACT_RANKING[..],
+                riffdb_columnar::NearestSearchKind::Exact,
+            )
+        };
+        let rows = ranking
+            .iter()
+            .take(usize::try_from(request.k()).expect("small k"))
+            .map(|ordinal| riffdb_columnar::NearestResultRow {
+                primary_key: vec![
+                    CanonicalValue::Uuid(self.organization),
+                    CanonicalValue::Uuid(similar_document_id(*ordinal)),
+                ],
+                cells: vec![CanonicalValue::string(format!("doc-{ordinal}")).expect("title")],
+                distance: f32::from(*ordinal),
+            })
+            .collect();
+        let frontier = ProjectionFrontier::new_scoped(
+            support::database_id(),
+            BOARD_HISTORY_INCARNATION,
+            FrontierPosition::AppliedThrough(CommitSequence::new(7).expect("epoch")),
+        );
+        let (primary_key_fields, title) = self.fields.get().expect("document fields");
+        Ok(riffdb_service::VectorProjectionResult::new(
+            riffdb_columnar::NearestQueryResult {
+                primary_key_fields: primary_key_fields.clone(),
+                projected_fields: vec![*title],
+                rows,
+                scanned_rows: 5,
+                search_kind,
+                ann_stats: None,
+            },
+            frontier.clone(),
+            frontier,
+        ))
+    }
+}
+
+/// Warming the approximate-graph cache between the pages of one cursor must
+/// not change the paged candidate set: ADR-0229 decision 7 runs every page of
+/// continuation-based vector execution on the exact path. The pages of one
+/// cursor return the exact ranking once each, never skipping or repeating a
+/// row.
+// req: QRY-002, VEC-009
+#[test]
+fn vector_pages_keep_one_ranking_when_the_graph_cache_warms_between_pages() {
+    run_async_threads(4, async move {
+        let organization = uuid(0x46);
+        let provider = Arc::new(CacheControlledVectorProvider {
+            warm: std::sync::atomic::AtomicBool::new(false),
+            fields: std::sync::OnceLock::new(),
+            organization,
+            requests: std::sync::Mutex::new(Vec::new()),
+        });
+        let (mut harness, module_hash) = ServiceHarness::vector_board_named_query(
+            "SimilarDocuments",
+            SIMILAR_DOCUMENTS_QUERY,
+            Arc::clone(&provider) as Arc<dyn riffdb_service::VectorProjectionPort>,
+        );
+        provider
+            .fields
+            .set(harness.vector_board_document_fields())
+            .expect("fields are set once");
+        let named_with_k = |k: Option<u64>| {
+            let mut parameters = BTreeMap::from([
+                (
+                    "organization_id".to_owned(),
+                    SubmittedValue::Uuid(organization),
+                ),
+                (
+                    "query_vec".to_owned(),
+                    SubmittedValue::Vector(
+                        riffdb_types::CanonicalVector::new(vec![1.0, 0.0, 0.0, 0.0])
+                            .expect("query vector"),
+                    ),
+                ),
+            ]);
+            if let Some(k) = k {
+                parameters.insert("k".to_owned(), SubmittedValue::U64(k));
+            }
+            NamedSymbolicQueryRequest::new(
+                SymbolicContractSelector::active(),
+                "SimilarDocuments".to_owned(),
+                Some(module_hash),
+                SymbolicQueryParameters::new(parameters).expect("vector parameters"),
+            )
+            .expect("named vector request")
+        };
+        let named = || named_with_k(None);
+        let titles = |result: &ExecuteSymbolicQueryResult| {
+            let Some(SymbolicResultField::Many(rows)) = result.fields().get("results") else {
+                panic!("nearest query returns many results");
+            };
+            rows.iter()
+                .map(|row| match &row.fields()["title"] {
+                    CanonicalValue::String(title) => title.as_str().to_owned(),
+                    other => panic!("title is a string, not {other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let (context, _cancellation) = harness.context(0x7a);
+        let first = harness
+            .service
+            .execute_named_symbolic_query(context, named())
+            .await
+            .unwrap_or_else(|failure| {
+                panic!(
+                    "the cold first page is served: {:?}",
+                    failure.public_error()
+                )
+            });
+        let cursor = first
+            .next_cursor()
+            .expect("two of four nearest rows continue on a second page");
+        let mut collected = titles(&first);
+
+        // The background builder installs the graph between the pages.
+        provider
+            .warm
+            .store(true, std::sync::atomic::Ordering::Release);
+        let (context, _cancellation) = harness.context(0x7b);
+        let second = harness
+            .service
+            .execute_named_symbolic_query(context, named().with_cursor(cursor))
+            .await
+            .unwrap_or_else(|failure| {
+                panic!(
+                    "the warm continuation is served: {:?}",
+                    failure.public_error()
+                )
+            });
+        collected.extend(titles(&second));
+        assert!(second.next_cursor().is_none(), "K = 4 ends on page two");
+
+        let expected = EXACT_RANKING[..4]
+            .iter()
+            .map(|ordinal| format!("doc-{ordinal}"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            collected, expected,
+            "the pages of one cursor return the exact ranking once each"
+        );
+        assert_eq!(
+            provider
+                .requests
+                .lock()
+                .expect("vector request log")
+                .clone(),
+            vec![(3, true), (4, true)],
+            "both pages of the pageable query require the exact path"
+        );
+
+        // A first page whose K is the declared maximum can never continue, so
+        // a warm graph may still serve it approximately.
+        let (context, _cancellation) = harness.context(0x7c);
+        let whole = harness
+            .service
+            .execute_named_symbolic_query(context, named_with_k(Some(4)))
+            .await
+            .unwrap_or_else(|failure| {
+                panic!("the unpaged query is served: {:?}", failure.public_error())
+            });
+        assert!(whole.next_cursor().is_none());
+        assert_eq!(
+            titles(&whole),
+            APPROXIMATE_RANKING
+                .iter()
+                .map(|ordinal| format!("doc-{ordinal}"))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            provider.requests.lock().expect("vector request log").last(),
+            Some(&(4, false)),
+            "an unpaged query keeps the approximate tier"
+        );
+        harness.stop_coordinator();
+    });
+}
