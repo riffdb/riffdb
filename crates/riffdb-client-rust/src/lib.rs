@@ -100,16 +100,16 @@ pub use projected::{
 };
 pub use reactive::{
     ApplicationContextualBatch, ApplicationContextualHydration, ApplicationContextualReaction,
-    ApplicationContextualWorkItem, ApplicationEvent, ApplicationEventBatch,
-    ApplicationEventCheckpoint, ApplicationEventConsumer, ApplicationEventConsumerPublicStatus,
-    ApplicationEventConsumerStatus, ApplicationEventDelivery, ApplicationEventId,
-    ApplicationEventLeaseEvidence, ApplicationEventMutationResult, ApplicationEventProgressCursor,
-    ApplicationEventPullDisposition, ApplicationEventResponseStream, ApplicationLiveQueryStream,
-    ApplicationLiveQueryUpdate, ApplicationProtectedEventConsumerStatus,
-    ApplicationReactiveOperation, EventConsumerOptions, LiveQueryCheckpoint, LiveQueryCursor,
-    LiveQueryPatch, LiveQueryPatchOperation, LiveQueryTerminal, TypedContextualBatch,
-    TypedContextualWorkItem, TypedEventBatch, TypedEventDelivery, TypedLiveQueryReset,
-    TypedLiveQuerySnapshot, TypedLiveQueryStream,
+    ApplicationContextualWorkItem, ApplicationEvent, ApplicationEventAcknowledgement,
+    ApplicationEventBatch, ApplicationEventCheckpoint, ApplicationEventConsumer,
+    ApplicationEventConsumerPublicStatus, ApplicationEventConsumerStatus, ApplicationEventDelivery,
+    ApplicationEventId, ApplicationEventLeaseEvidence, ApplicationEventMutationResult,
+    ApplicationEventProgressCursor, ApplicationEventPullDisposition,
+    ApplicationEventResponseStream, ApplicationLiveQueryStream, ApplicationLiveQueryUpdate,
+    ApplicationProtectedEventConsumerStatus, ApplicationReactiveOperation, EventConsumerOptions,
+    LiveQueryCheckpoint, LiveQueryCursor, LiveQueryPatch, LiveQueryPatchOperation,
+    LiveQueryTerminal, TypedContextualBatch, TypedContextualWorkItem, TypedEventBatch,
+    TypedEventDelivery, TypedLiveQueryReset, TypedLiveQuerySnapshot, TypedLiveQueryStream,
 };
 pub use reimport::StartApplicationReimport;
 /// Freshness policy and commit token types used by projected queries.

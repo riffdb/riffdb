@@ -2487,6 +2487,7 @@ fn mutation_result(value: ApplicationEventMutationResult) -> DriverValue {
             ApplicationEventMutationResult::OutstandingLease => "outstanding_lease",
             ApplicationEventMutationResult::StaleLease => "stale_lease",
             ApplicationEventMutationResult::LeaseExpired => "lease_expired",
+            ApplicationEventMutationResult::AlreadyResolved => "already_resolved",
         }
         .to_owned(),
     )

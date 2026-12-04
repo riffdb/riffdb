@@ -3,21 +3,22 @@
 use redb::ReadableTable;
 use riffdb_storage_api::{
     AuthoritativePointReader, CapabilityLifecycleV1, ConsumerDeliveryStateV1,
-    ConsumerLeaseCandidateV1, ConsumerStateError, CoordinateConsumerAcknowledgementV1,
-    CoordinateConsumerLeaseResultV1, CoordinatedConsumerLeaseV1, EncodedPageItem, EntityTarget,
-    EvaluatedEventConsumerTransitionV1, EventConsumerIdentityV1, EventConsumerRepository,
-    EventConsumerSnapshotV1, EventConsumerTransitionResultV1, EventConsumerTransitionV1,
-    EventPolicyAdmissionFenceV1, EventRouteContinuationV1, EventRoutePageLimit,
-    EventRouteScanRequestV1, EventRouteScanV1, EventRouteUpperFenceV1, ExpectedConsumerDeliveryV1,
-    IdempotencyIdentity, MAX_CONSUMER_BATCH_ITEMS, MAX_CONSUMER_DELIVERY_RECORDS,
-    MAX_CONSUMER_IN_FLIGHT, MAX_CONSUMER_SPARSE_RESOLUTIONS, MAX_EVENT_CONSUMERS,
-    MAX_SCAN_PAGE_BYTES, PartitionEventRouteReader, PolicyAuthorizedEventReplayItemV1,
-    PreparedConsumerResolutionV1, StorageError, StorageErrorKind, StoredCommitRecordV1,
-    StoredDurableEventV1, StoredEntityRecordV1, StoredEventConsumerDeliveryV1,
-    StoredEventConsumerV1, StoredOutcomeV1, StoredProvenanceRecordV1,
-    evaluate_consumer_lease_validation, evaluate_event_consumer_transition,
-    normalize_consumer_recovery, prepare_consumer_resolution, resolve_policy_hidden_state,
-    status_from_snapshot,
+    ConsumerLeaseCandidateV1, ConsumerStateError, CoordinateConsumerAcknowledgementBatchV1,
+    CoordinateConsumerAcknowledgementV1, CoordinateConsumerLeaseResultV1,
+    CoordinatedConsumerLeaseV1, EncodedPageItem, EntityTarget, EvaluatedEventConsumerTransitionV1,
+    EventConsumerIdentityV1, EventConsumerRepository, EventConsumerSnapshotV1,
+    EventConsumerTransitionResultV1, EventConsumerTransitionV1, EventPolicyAdmissionFenceV1,
+    EventRouteContinuationV1, EventRoutePageLimit, EventRouteScanRequestV1, EventRouteScanV1,
+    EventRouteUpperFenceV1, ExpectedConsumerDeliveryV1, IdempotencyIdentity,
+    MAX_CONSUMER_BATCH_ITEMS, MAX_CONSUMER_DELIVERY_RECORDS, MAX_CONSUMER_IN_FLIGHT,
+    MAX_CONSUMER_SPARSE_RESOLUTIONS, MAX_EVENT_CONSUMERS, MAX_SCAN_PAGE_BYTES,
+    PartitionEventRouteReader, PolicyAuthorizedEventReplayItemV1, PreparedConsumerResolutionV1,
+    StorageError, StorageErrorKind, StoredCommitRecordV1, StoredDurableEventV1,
+    StoredEntityRecordV1, StoredEventConsumerDeliveryV1, StoredEventConsumerV1, StoredOutcomeV1,
+    StoredProvenanceRecordV1, evaluate_consumer_lease_validation,
+    evaluate_event_consumer_transition, normalize_consumer_recovery,
+    prepare_consumer_acknowledgement_batch, prepare_consumer_resolution,
+    resolve_policy_hidden_state, status_from_snapshot,
 };
 use riffdb_types::{
     CommitSequence, DatabaseId, EventConsumerIdentityHash, EventDeliveryAttempt, EventId,
@@ -182,6 +183,24 @@ pub struct ProtectedEventConsumerResolutionV1 {
     pub retry_at: Option<Timestamp>,
     /// Executor-produced neutral observations rechecked at the mutation safe point.
     pub admission: EventPolicyAdmissionFenceV1,
+}
+
+/// One batched acknowledgement (`ADR-0421`), with the current-row policy
+/// admission of a row-policy-protected consumer re-evaluated inside the same
+/// redb mutation fence as the transition.
+pub struct EventConsumerAcknowledgementBatchV1 {
+    /// Checked batched acknowledgement intent.
+    pub acknowledgement: CoordinateConsumerAcknowledgementBatchV1,
+    /// For a protected consumer, executor-produced observations of exactly
+    /// the leases above the prefix's checkpoint, in ascending order; `None`
+    /// for an unprotected consumer or when no lease lies above it.
+    pub admission: Option<EventPolicyAdmissionFenceV1>,
+}
+
+impl std::fmt::Debug for EventConsumerAcknowledgementBatchV1 {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("EventConsumerAcknowledgementBatchV1([REDACTED])")
+    }
 }
 
 impl std::fmt::Debug for ProtectedEventConsumerResolutionV1 {
@@ -692,6 +711,75 @@ impl RedbOperationalPorts {
     }
 }
 
+impl RedbOperationalPorts {
+    /// Evaluates a batched acknowledgement under the writer lease against the
+    /// composite view and commits its one net transition (`ADR-0421`
+    /// decisions 2 and 3). Returns one answer per lease in request order.
+    pub fn coordinate_event_consumer_acknowledgement_batch(
+        &mut self,
+        request: EventConsumerAcknowledgementBatchV1,
+    ) -> Result<Vec<EventConsumerTransitionResultV1>, StorageError> {
+        let leases = request.acknowledgement.leases.len();
+        let write = ConsumerWrite::begin(self)?;
+        let view = write.view()?;
+        let database_id = read_database_id(view)?;
+        if request.acknowledgement.identity.database_id() != database_id {
+            return Err(corrupt());
+        }
+        let identity = request.acknowledgement.identity.identity_hash();
+        let current = read_snapshot(view, database_id, identity)?;
+        let Some(snapshot) = current.as_ref() else {
+            write.abort()?;
+            return Ok(vec![EventConsumerTransitionResultV1::NotFound; leases]);
+        };
+        if let Some(admission) = request.admission.as_ref() {
+            let above = request
+                .acknowledgement
+                .leases
+                .iter()
+                .map(|lease| lease.event_id)
+                .filter(|event_id| request.acknowledgement.prefix_after.precedes(*event_id))
+                .collect::<Vec<_>>();
+            if admission.observed_at() != request.acknowledgement.observed_at
+                || !admission_covers_exact(admission, &above)
+                || !revalidate_event_policy_admission(view, database_id, admission)?
+                || above
+                    .iter()
+                    .any(|event_id| admission_decision(admission, *event_id) != Some(true))
+            {
+                write.abort()?;
+                return Ok(vec![EventConsumerTransitionResultV1::StateChanged; leases]);
+            }
+        }
+        let prepared = prepare_consumer_acknowledgement_batch(snapshot, &request.acknowledgement)?;
+        if request.admission.is_none()
+            && request.acknowledgement.identity.principal().is_some()
+            && prepared.transition.is_some()
+        {
+            // A protected consumer's lease applies only under re-evaluated
+            // current-row policy.
+            return Err(corrupt());
+        }
+        let Some(transition) = prepared.transition else {
+            write.abort()?;
+            return Ok(prepared.answers);
+        };
+        let evaluated =
+            evaluate_event_consumer_transition(current.clone(), transition).map_err(state_error)?;
+        let replacement = match evaluated {
+            EvaluatedEventConsumerTransitionV1::Replace(replacement) => replacement,
+            EvaluatedEventConsumerTransitionV1::NoChange(result) => {
+                write.abort()?;
+                return Ok(vec![result; leases]);
+            }
+            EvaluatedEventConsumerTransitionV1::Retire(_) => return Err(corrupt()),
+        };
+        write.replace(current.as_ref(), replacement.as_ref())?;
+        write.commit(TransitionLabel::Acknowledge)?;
+        Ok(prepared.answers)
+    }
+}
+
 fn validate_protected_request(request: &ProtectedEventConsumerLeaseV1) -> Result<(), StorageError> {
     if request.history_incarnation == 0
         || request.observed_at >= request.expires_at
@@ -1181,6 +1269,7 @@ const fn transition_label(transition: &EventConsumerTransitionV1) -> TransitionL
         | EventConsumerTransitionV1::Lease { .. }
         | EventConsumerTransitionV1::PolicySelect { .. } => TransitionLabel::Lease,
         EventConsumerTransitionV1::Acknowledge { .. }
+        | EventConsumerTransitionV1::AcknowledgeBatch { .. }
         | EventConsumerTransitionV1::NegativeAcknowledge { .. } => TransitionLabel::Acknowledge,
         EventConsumerTransitionV1::Seek { .. }
         | EventConsumerTransitionV1::Retire { .. }

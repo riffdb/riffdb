@@ -752,7 +752,7 @@ impl RiffDbClient {
         event,
         acknowledge_event_stream,
         v1::AcknowledgeEventStreamRequest,
-        v1::EventConsumerMutationResponse
+        v1::AcknowledgeEventStreamResponse
     );
     unary!(
         negative_acknowledge_event_stream,

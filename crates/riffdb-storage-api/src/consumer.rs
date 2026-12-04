@@ -642,6 +642,20 @@ pub enum EventConsumerTransitionV1 {
         /// Coordinator-observed transition time.
         observed_at: Timestamp,
     },
+    /// Acknowledge 1 to 64 live leases of one consumer as one net transition
+    /// (`ADR-0421` decision 2).
+    AcknowledgeBatch {
+        /// Required current consumer revision.
+        expected_revision: EventConsumerRevision,
+        /// Exact next consumer state.
+        replacement_consumer: StoredEventConsumerV1,
+        /// The live leases this transition resolves, in ascending event order.
+        leases: Vec<ConsumerAcknowledgementLeaseV1>,
+        /// Current history incarnation.
+        history_incarnation: u64,
+        /// Coordinator-observed transition time.
+        observed_at: Timestamp,
+    },
     /// Release or dead-letter one live lease.
     NegativeAcknowledge {
         /// Required current consumer revision.
@@ -704,6 +718,10 @@ impl EventConsumerTransitionV1 {
                 replacement_consumer,
                 ..
             }
+            | Self::AcknowledgeBatch {
+                replacement_consumer,
+                ..
+            }
             | Self::NegativeAcknowledge {
                 replacement_consumer,
                 ..
@@ -735,6 +753,9 @@ pub enum EventConsumerTransitionResultV1 {
     StaleLease,
     /// The supplied lease expired before acknowledgement.
     LeaseExpired,
+    /// The event is at or before the checkpoint or already a sparse
+    /// resolution; nothing changed (`ADR-0421` decision 3).
+    AlreadyResolved,
 }
 
 /// Complete storage mutation produced by the backend-neutral transition evaluator.
@@ -962,6 +983,59 @@ pub fn evaluate_event_consumer_transition(
             }
             let mut deliveries = current.deliveries().to_vec();
             deliveries.remove(index);
+            Ok(Replace(Box::new(EventConsumerSnapshotV1::new(
+                replacement_consumer,
+                deliveries,
+            )?)))
+        }
+        EventConsumerTransitionV1::AcknowledgeBatch {
+            expected_revision,
+            replacement_consumer,
+            leases,
+            history_incarnation,
+            observed_at,
+        } => {
+            let Some(current) = current else {
+                return Ok(NoChange(EventConsumerTransitionResultV1::NotFound));
+            };
+            if current.consumer().revision() != expected_revision {
+                return Ok(NoChange(EventConsumerTransitionResultV1::StateChanged));
+            }
+            if leases.is_empty()
+                || leases.len() > MAX_CONSUMER_ACKNOWLEDGEMENT_LEASES
+                || !leases
+                    .windows(2)
+                    .all(|pair| pair[0].event_id < pair[1].event_id)
+            {
+                return Err(ConsumerStateError::InvalidShape);
+            }
+            validate_consumer_replacement(
+                current.consumer(),
+                &replacement_consumer,
+                true,
+                false,
+                false,
+            )?;
+            let mut deliveries = current.deliveries().to_vec();
+            for lease in &leases {
+                let Ok(index) = delivery_index(&deliveries, lease.event_id) else {
+                    return Ok(NoChange(EventConsumerTransitionResultV1::StateChanged));
+                };
+                match deliveries[index].state() {
+                    ConsumerDeliveryStateV1::Leased {
+                        token: live,
+                        expires_at,
+                        ..
+                    } if live == lease.token
+                        && history_incarnation == current.consumer().history_incarnation()
+                        && observed_at < expires_at => {}
+                    _ => return Ok(NoChange(EventConsumerTransitionResultV1::StateChanged)),
+                }
+                if !terminally_resolves(&replacement_consumer, lease.event_id) {
+                    return Err(ConsumerStateError::InvalidShape);
+                }
+                deliveries.remove(index);
+            }
             Ok(Replace(Box::new(EventConsumerSnapshotV1::new(
                 replacement_consumer,
                 deliveries,
@@ -1549,6 +1623,47 @@ pub struct CoordinateConsumerAcknowledgementV1 {
     pub selected_prefix: Vec<EventId>,
 }
 
+/// The most leases one acknowledgement carries: one pull's bound
+/// (`ADR-0421` decision 1).
+pub const MAX_CONSUMER_ACKNOWLEDGEMENT_LEASES: usize = MAX_CONSUMER_BATCH_ITEMS;
+
+/// One leased event a batched acknowledgement names, with its attempt token.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ConsumerAcknowledgementLeaseV1 {
+    /// Leased event.
+    pub event_id: EventId,
+    /// Attempt-specific token.
+    pub token: EventLeaseToken,
+}
+
+/// Checked batched acknowledgement intent (`ADR-0421` decisions 1 and 2).
+pub struct CoordinateConsumerAcknowledgementBatchV1 {
+    /// Exact durable consumer identity.
+    pub identity: EventConsumerIdentityV1,
+    /// 1 to 64 leases in strictly ascending event order.
+    pub leases: Vec<ConsumerAcknowledgementLeaseV1>,
+    /// Token restore fence.
+    pub history_incarnation: u64,
+    /// Coordinator-observed current instant.
+    pub observed_at: Timestamp,
+    /// The checkpoint the selected prefix was read from.
+    pub prefix_after: ConsumerCheckpointV1,
+    /// Complete selected prefix strictly after `prefix_after` through the
+    /// highest lease above it; empty when no lease lies above it.
+    pub selected_prefix: Vec<EventId>,
+}
+
+/// One already-inspected batched acknowledgement: one answer per lease in
+/// request order, and the one net transition when any lease applies.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct PreparedConsumerAcknowledgementBatchV1 {
+    /// One answer per lease, in request order.
+    pub answers: Vec<EventConsumerTransitionResultV1>,
+    /// The net consumer transition, present only when a lease applies.
+    pub transition: Option<EventConsumerTransitionV1>,
+}
+
 /// Checked high-level negative-acknowledgement intent.
 pub struct CoordinateConsumerNegativeAcknowledgementV1 {
     /// Exact durable consumer identity.
@@ -2083,6 +2198,120 @@ pub fn prepare_consumer_resolution(
     Ok(PreparedConsumerResolutionV1::Transition(transition))
 }
 
+/// Evaluates a batched acknowledgement against one snapshot read under the
+/// writer lease (`ADR-0421` decisions 2 and 3).
+///
+/// Each lease is answered in ascending order with the single-lease rules:
+/// `AlreadyResolved` at or before the checkpoint or in the sparse set,
+/// `StaleLease` when the event is not leased under that token in this
+/// history, `LeaseExpired` when the lease expired by `observed_at`, and
+/// `Applied` otherwise. The applied leases form one net transition: one
+/// consumer row with the advanced checkpoint and sparse set, and deletes of
+/// their delivery rows. When the checkpoint lies before the one the
+/// selected prefix was read from, the prefix no longer covers the consumer
+/// and every lease answers `StateChanged`.
+#[doc(hidden)]
+pub fn prepare_consumer_acknowledgement_batch(
+    snapshot: &EventConsumerSnapshotV1,
+    request: &CoordinateConsumerAcknowledgementBatchV1,
+) -> Result<PreparedConsumerAcknowledgementBatchV1, StorageError> {
+    let leases = &request.leases;
+    let prefix = &request.selected_prefix;
+    if leases.is_empty()
+        || leases.len() > MAX_CONSUMER_ACKNOWLEDGEMENT_LEASES
+        || !leases
+            .windows(2)
+            .all(|pair| pair[0].event_id < pair[1].event_id)
+        || prefix.len() > MAX_CONSUMER_SPARSE_RESOLUTIONS + 1
+        || !strict_event_order(prefix)
+        || prefix
+            .first()
+            .is_some_and(|first| !request.prefix_after.precedes(*first))
+        || leases.iter().any(|lease| {
+            request.prefix_after.precedes(lease.event_id)
+                && prefix.binary_search(&lease.event_id).is_err()
+        })
+    {
+        return Err(invariant_error("invalid batched acknowledgement"));
+    }
+    if snapshot.consumer().identity() != &request.identity {
+        return Err(invariant_error(
+            "consumer acknowledgement identity mismatch",
+        ));
+    }
+    let consumer = snapshot.consumer();
+    let covered = match request.prefix_after {
+        ConsumerCheckpointV1::BeforeFirst => true,
+        ConsumerCheckpointV1::After(after) => !consumer.checkpoint().precedes(after),
+    };
+    if !covered {
+        return Ok(PreparedConsumerAcknowledgementBatchV1 {
+            answers: vec![EventConsumerTransitionResultV1::StateChanged; leases.len()],
+            transition: None,
+        });
+    }
+    let mut answers = Vec::with_capacity(leases.len());
+    let mut applied = Vec::new();
+    for lease in leases {
+        let answer = if terminally_resolves(consumer, lease.event_id) {
+            EventConsumerTransitionResultV1::AlreadyResolved
+        } else {
+            match delivery_index(snapshot.deliveries(), lease.event_id)
+                .ok()
+                .map(|index| snapshot.deliveries()[index].state())
+            {
+                Some(ConsumerDeliveryStateV1::Leased {
+                    token, expires_at, ..
+                }) if token == lease.token
+                    && request.history_incarnation == consumer.history_incarnation() =>
+                {
+                    if request.observed_at >= expires_at {
+                        EventConsumerTransitionResultV1::LeaseExpired
+                    } else {
+                        applied.push(*lease);
+                        EventConsumerTransitionResultV1::Applied
+                    }
+                }
+                _ => EventConsumerTransitionResultV1::StaleLease,
+            }
+        };
+        answers.push(answer);
+    }
+    if applied.is_empty() {
+        return Ok(PreparedConsumerAcknowledgementBatchV1 {
+            answers,
+            transition: None,
+        });
+    }
+    let mut terminal = consumer.sparse_resolutions().to_vec();
+    for lease in &applied {
+        match terminal.binary_search_by_key(&lease.event_id, |resolution| resolution.event_id()) {
+            Ok(_) => return Err(invariant_error("duplicate terminal event")),
+            Err(index) => terminal.insert(
+                index,
+                SparseConsumerResolutionV1::new(
+                    lease.event_id,
+                    SparseResolutionKindV1::Acknowledged,
+                ),
+            ),
+        }
+    }
+    let (checkpoint, sparse) = advance_through_prefix(consumer.checkpoint(), terminal, prefix)?;
+    let replacement_consumer = consumer
+        .advance(checkpoint, sparse)
+        .map_err(|_| invariant_error("consumer terminal state exhausted"))?;
+    Ok(PreparedConsumerAcknowledgementBatchV1 {
+        answers,
+        transition: Some(EventConsumerTransitionV1::AcknowledgeBatch {
+            expected_revision: consumer.revision(),
+            replacement_consumer,
+            leases: applied,
+            history_incarnation: request.history_incarnation,
+            observed_at: request.observed_at,
+        }),
+    })
+}
+
 /// Atomically seeks one consumer after service-side stream membership proof.
 pub fn coordinate_consumer_seek<R: EventConsumerRepository>(
     repository: &mut R,
@@ -2159,7 +2388,16 @@ fn resolved_terminal_state(
             }
         }
     }
-    let mut checkpoint = consumer.checkpoint();
+    advance_through_prefix(consumer.checkpoint(), terminal, selected_prefix)
+}
+
+/// Advances `checkpoint` over the contiguous terminal events of the selected
+/// prefix, removing them from the sparse set.
+fn advance_through_prefix(
+    mut checkpoint: ConsumerCheckpointV1,
+    mut terminal: Vec<SparseConsumerResolutionV1>,
+    selected_prefix: &[EventId],
+) -> Result<(ConsumerCheckpointV1, Vec<SparseConsumerResolutionV1>), StorageError> {
     for event_id in selected_prefix {
         if !checkpoint.precedes(*event_id) {
             continue;
@@ -2587,6 +2825,151 @@ mod tests {
                 EventConsumerTransitionResultV1::LeaseExpired
             )
         );
+    }
+
+    fn batch_request(
+        leases: &[(EventId, [u8; 32])],
+        observed_seconds: i64,
+        selected_prefix: Vec<EventId>,
+    ) -> CoordinateConsumerAcknowledgementBatchV1 {
+        CoordinateConsumerAcknowledgementBatchV1 {
+            identity: identity(),
+            leases: leases
+                .iter()
+                .map(|(event_id, token)| ConsumerAcknowledgementLeaseV1 {
+                    event_id: *event_id,
+                    token: EventLeaseToken::from_bytes(*token),
+                })
+                .collect(),
+            history_incarnation: 1,
+            observed_at: Timestamp::new(observed_seconds, 0).expect("time"),
+            prefix_after: ConsumerCheckpointV1::BeforeFirst,
+            selected_prefix,
+        }
+    }
+
+    // req: CON-003, CON-004, CON-005
+    #[test]
+    fn a_batched_acknowledgement_decides_each_lease_and_makes_one_transition() {
+        let events = [event(1, 0), event(2, 0), event(3, 0), event(4, 0)];
+        let snapshot = EventConsumerSnapshotV1::new(
+            initial_consumer(),
+            events.iter().copied().map(leased_delivery).collect(),
+        )
+        .expect("snapshot");
+        let request = batch_request(
+            &[
+                (events[0], [4; 32]),
+                (events[1], [5; 32]),
+                (events[2], [4; 32]),
+            ],
+            9,
+            events[..3].to_vec(),
+        );
+        let prepared =
+            prepare_consumer_acknowledgement_batch(&snapshot, &request).expect("prepares");
+        assert_eq!(
+            prepared.answers,
+            vec![
+                EventConsumerTransitionResultV1::Applied,
+                EventConsumerTransitionResultV1::StaleLease,
+                EventConsumerTransitionResultV1::Applied,
+            ]
+        );
+        let Some(transition) = prepared.transition else {
+            panic!("an applied lease makes one transition");
+        };
+        let EvaluatedEventConsumerTransitionV1::Replace(next) =
+            evaluate_event_consumer_transition(Some(snapshot), transition).expect("evaluates")
+        else {
+            panic!("the batch replaces the consumer");
+        };
+        assert_eq!(
+            next.consumer().checkpoint(),
+            ConsumerCheckpointV1::After(events[0])
+        );
+        // The sparse resolution and the checkpointed event are already
+        // resolved, whatever token they carry; the stale lease now applies.
+        let retry = batch_request(
+            &[
+                (events[0], [9; 32]),
+                (events[1], [4; 32]),
+                (events[2], [9; 32]),
+            ],
+            9,
+            Vec::new(),
+        );
+        let retry = CoordinateConsumerAcknowledgementBatchV1 {
+            prefix_after: ConsumerCheckpointV1::After(events[0]),
+            selected_prefix: events[1..3].to_vec(),
+            ..retry
+        };
+        let prepared = prepare_consumer_acknowledgement_batch(&next, &retry).expect("prepares");
+        assert_eq!(
+            prepared.answers,
+            vec![
+                EventConsumerTransitionResultV1::AlreadyResolved,
+                EventConsumerTransitionResultV1::Applied,
+                EventConsumerTransitionResultV1::AlreadyResolved,
+            ]
+        );
+    }
+
+    // req: CON-003
+    #[test]
+    fn a_batched_acknowledgement_at_the_expiry_deadline_expires_only_that_lease() {
+        let events = [event(1, 0), event(2, 0)];
+        let mut deliveries = vec![leased_delivery(events[0])];
+        deliveries.push(
+            StoredEventConsumerDeliveryV1::new(
+                identity().identity_hash(),
+                events[1],
+                1,
+                ConsumerDeliveryStateV1::Leased {
+                    attempt: EventDeliveryAttempt::first(),
+                    token: EventLeaseToken::from_bytes([4; 32]),
+                    expires_at: Timestamp::new(20, 0).expect("timestamp"),
+                },
+            )
+            .expect("delivery"),
+        );
+        let snapshot =
+            EventConsumerSnapshotV1::new(initial_consumer(), deliveries).expect("snapshot");
+        let request = batch_request(
+            &[(events[0], [4; 32]), (events[1], [4; 32])],
+            10,
+            events.to_vec(),
+        );
+        let prepared =
+            prepare_consumer_acknowledgement_batch(&snapshot, &request).expect("prepares");
+        assert_eq!(
+            prepared.answers,
+            vec![
+                EventConsumerTransitionResultV1::LeaseExpired,
+                EventConsumerTransitionResultV1::Applied,
+            ]
+        );
+        assert!(prepared.transition.is_some());
+    }
+
+    // req: CON-005
+    #[test]
+    fn a_batched_acknowledgement_refuses_an_unordered_or_oversized_batch() {
+        let events = [event(1, 0), event(2, 0)];
+        let snapshot = EventConsumerSnapshotV1::new(
+            initial_consumer(),
+            events.iter().copied().map(leased_delivery).collect(),
+        )
+        .expect("snapshot");
+        for leases in [
+            Vec::new(),
+            vec![(events[1], [4; 32]), (events[0], [4; 32])],
+            vec![(events[0], [4; 32]), (events[0], [4; 32])],
+            vec![(events[0], [4; 32]); MAX_CONSUMER_ACKNOWLEDGEMENT_LEASES + 1],
+        ] {
+            let request = batch_request(&leases, 9, events.to_vec());
+            assert!(prepare_consumer_acknowledgement_batch(&snapshot, &request).is_err());
+        }
     }
 
     #[test]

@@ -123,7 +123,13 @@ riffdb query watch \
 ```
 
 `event ack`, `event nack`, and `event seek` use the exact identity printed by
-the consume or status result. `query watch` returns one update and cursor per
+the consume or status result. `event ack` takes the whole pulled batch as
+repeated `--lease COMMIT:ORDINAL=TOKEN` (1 to 64, ascending) and prints one
+answer per lease; `already_resolved` means a lease's event was already
+acknowledged or is behind the checkpoint, so a batch retried after an unknown
+outcome resolves each lease once. SDK workers acknowledge a pull the same way:
+Rust `acknowledge_events(consumer, &deliveries)` returns one typed answer per
+delivery, and `acknowledge_event` sends a batch of one. `query watch` returns one update and cursor per
 invocation so shell programs can durably apply the update before reconnecting.
 See the [CLI reference](../reference/CLI.md) for every bound and option.
 

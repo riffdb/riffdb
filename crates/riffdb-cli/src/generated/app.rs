@@ -10341,12 +10341,11 @@ async fn event_command(
         }
         EventCommand::Ack {
             consumer,
-            event_id,
-            lease_token,
+            leases,
             history_incarnation,
         } => {
-            let Some((selection, event_id, lease_token, history_incarnation)) =
-                event_consumer_lease_input(consumer, &event_id, &lease_token, &history_incarnation)
+            let Some((selection, leases, history_incarnation)) =
+                event_acknowledgement_input(consumer, &leases, &history_incarnation)
             else {
                 return invalid_input(identity);
             };
@@ -10355,15 +10354,14 @@ async fn event_command(
                     v1::AcknowledgeEventStreamRequest {
                         request_id,
                         selection: Some(selection),
-                        event_id: Some(event_id),
-                        lease_token,
                         history_incarnation,
+                        leases,
                     },
                     &metadata,
                 )
                 .await
             {
-                Ok(response) => render_consumer_mutation(identity, &response),
+                Ok(response) => render_consumer_acknowledgements(identity, &response),
                 Err(error) => client_error(identity, &error),
             }
         }
@@ -10732,6 +10730,43 @@ fn event_consumer_lease_input(
         event_consumer_selection(consumer).ok()?,
         parse_event_id(event_id).ok()?,
         parse_hash(lease_token).ok()?,
+        parse_nonzero_u64(history_incarnation).ok()?,
+    ))
+}
+
+/// Parses 1 to 64 repeated `--lease COMMIT:ORDINAL=TOKEN` values in strictly
+/// ascending event order (`ADR-0421`).
+fn event_acknowledgement_input(
+    consumer: EventConsumerArgs,
+    leases: &[String],
+    history_incarnation: &str,
+) -> Option<(v1::EventConsumerSelection, Vec<v1::EventLeaseEvidence>, u64)> {
+    if leases.is_empty() || leases.len() > 64 {
+        return None;
+    }
+    let leases = leases
+        .iter()
+        .map(|lease| {
+            let (event_id, token) = lease.split_once('=')?;
+            Some(v1::EventLeaseEvidence {
+                event_id: Some(parse_event_id(event_id).ok()?),
+                lease_token: parse_hash(token).ok()?,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let ascending = leases.windows(2).all(|pair| {
+        let (Some(first), Some(second)) = (&pair[0].event_id, &pair[1].event_id) else {
+            return false;
+        };
+        (first.commit_sequence, first.event_ordinal)
+            < (second.commit_sequence, second.event_ordinal)
+    });
+    if !ascending {
+        return None;
+    }
+    Some((
+        event_consumer_selection(consumer).ok()?,
+        leases,
         parse_nonzero_u64(history_incarnation).ok()?,
     ))
 }
@@ -11175,22 +11210,65 @@ fn contextual_item_json(item: &v1::ContextualWorkItem) -> Option<serde_json::Val
     }))
 }
 
+fn consumer_mutation_name(result: i32) -> Option<&'static str> {
+    v1::EventConsumerMutationResult::try_from(result)
+        .ok()
+        .and_then(|value| match value {
+            v1::EventConsumerMutationResult::Applied => Some("applied"),
+            v1::EventConsumerMutationResult::StateChanged => Some("state_changed"),
+            v1::EventConsumerMutationResult::NotFound => Some("not_found"),
+            v1::EventConsumerMutationResult::OutstandingLease => Some("outstanding_lease"),
+            v1::EventConsumerMutationResult::StaleLease => Some("stale_lease"),
+            v1::EventConsumerMutationResult::LeaseExpired => Some("lease_expired"),
+            v1::EventConsumerMutationResult::AlreadyResolved => Some("already_resolved"),
+            v1::EventConsumerMutationResult::Unspecified => None,
+        })
+}
+
+/// One answer per acknowledged lease, in request order (`ADR-0421`).
+fn render_consumer_acknowledgements(
+    identity: CommandIdentity,
+    response: &v1::AcknowledgeEventStreamResponse,
+) -> Terminal {
+    let answers = response
+        .acknowledgements
+        .iter()
+        .map(|acknowledgement| {
+            let event_id = acknowledgement.event_id.as_ref()?;
+            Some((
+                format!("{}:{}", event_id.commit_sequence, event_id.event_ordinal),
+                consumer_mutation_name(acknowledgement.result)?,
+            ))
+        })
+        .collect::<Option<Vec<_>>>();
+    let Some(answers) = answers.filter(|answers| (1..=64).contains(&answers.len())) else {
+        return local_error(
+            identity,
+            "invalid_response",
+            "consumer result is incomplete",
+        );
+    };
+    let lines = answers
+        .iter()
+        .map(|(event_id, result)| format!("{event_id} {result}"))
+        .collect::<Vec<_>>();
+    let acknowledgements = answers
+        .iter()
+        .map(|(event_id, result)| serde_json::json!({"event_id": event_id, "result": result}))
+        .collect::<Vec<_>>();
+    crate::output::success_lines(
+        identity,
+        "updated",
+        &serde_json::json!({"acknowledgements": acknowledgements}),
+        &lines,
+    )
+}
+
 fn render_consumer_mutation(
     identity: CommandIdentity,
     response: &v1::EventConsumerMutationResponse,
 ) -> Terminal {
-    let result = v1::EventConsumerMutationResult::try_from(response.result)
-        .ok()
-        .filter(|value| *value != v1::EventConsumerMutationResult::Unspecified)
-        .map(|value| match value {
-            v1::EventConsumerMutationResult::Applied => "applied",
-            v1::EventConsumerMutationResult::StateChanged => "state_changed",
-            v1::EventConsumerMutationResult::NotFound => "not_found",
-            v1::EventConsumerMutationResult::OutstandingLease => "outstanding_lease",
-            v1::EventConsumerMutationResult::StaleLease => "stale_lease",
-            v1::EventConsumerMutationResult::LeaseExpired => "lease_expired",
-            v1::EventConsumerMutationResult::Unspecified => unreachable!(),
-        });
+    let result = consumer_mutation_name(response.result);
     let Some(result) = result else {
         return local_error(
             identity,

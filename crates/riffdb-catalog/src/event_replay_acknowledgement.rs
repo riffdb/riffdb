@@ -77,7 +77,7 @@ impl fmt::Debug for ReplayedEventIdentity {
 /// The selected stream prefix from a consumer checkpoint through one
 /// acknowledged event, in ascending `EventId` order.
 pub struct ReactiveAcknowledgementPrefix {
-    preceding: Vec<EventId>,
+    preceding: Vec<ReplayedEventIdentity>,
     selected: ReplayedEventIdentity,
 }
 
@@ -87,9 +87,16 @@ impl ReactiveAcknowledgementPrefix {
     #[must_use]
     pub fn event_ids(&self) -> Vec<EventId> {
         let mut event_ids = Vec::with_capacity(self.preceding.len() + 1);
-        event_ids.extend_from_slice(&self.preceding);
+        event_ids.extend(self.preceding.iter().map(|identity| identity.event_id));
         event_ids.push(self.selected.event_id);
         event_ids
+    }
+
+    /// Returns every selected event's identity in ascending order, ending at
+    /// the acknowledged event. A batched acknowledgement (`ADR-0421`)
+    /// validates the policy anchor of each event it resolves.
+    pub fn identities(&self) -> impl Iterator<Item = &ReplayedEventIdentity> {
+        self.preceding.iter().chain(std::iter::once(&self.selected))
     }
 
     /// Returns the acknowledged event, which ends the prefix.
@@ -162,7 +169,7 @@ pub(super) enum RouteAdmission {
 pub(super) struct AcknowledgementPrefixScan {
     target: EventId,
     item_limit: usize,
-    preceding: Vec<EventId>,
+    preceding: Vec<ReplayedEventIdentity>,
     selected: Option<ReplayedEventIdentity>,
     state: ScanState,
     /// Whether any route past the acknowledged event has been reached.
@@ -205,7 +212,7 @@ impl AcknowledgementPrefixScan {
             self.selected = Some(identity);
             self.state = ScanState::Found;
         } else {
-            self.preceding.push(identity.event_id);
+            self.preceding.push(identity);
             if self.preceding.len() >= self.item_limit {
                 self.state = ScanState::Full;
             }

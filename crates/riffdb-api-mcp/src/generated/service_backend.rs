@@ -11,6 +11,7 @@ use std::{
 use base64::Engine as _;
 use riffdb_errors::ApplicationOperation;
 use riffdb_service::{
+    AcknowledgeEventStreamRequest, AcknowledgeEventStreamResult, EventLeaseEvidence,
     ApplicationCatalogFeatureStateV1, ApplicationCatalogRequest, ApplicationCatalogResult,
     ApplicationErrorContextBuilder, ApplicationService, CheckSymbolicQueryResult,
     CommandToolDescriptor, CommandToolDiscoveryItem, CompactCommandToolDiscoveryItem,
@@ -1600,31 +1601,69 @@ impl HostedServiceMcpBackend {
                     lease_token,
                     history_incarnation,
                 )?;
-                let operation = if nack {
-                    ServiceOperationV1::NegativeAcknowledgeEventStream
-                } else {
-                    ServiceOperationV1::AcknowledgeEventStream
-                };
-                let mut call = self.prepare_call(invocation, McpRateTarget::Service(operation))?;
-                let result = if nack {
-                    self.service
-                        .negative_acknowledge_event_stream(
-                            call.take_context()?,
-                            NegativeAcknowledgeEventStreamRequest::new(
-                                lease,
-                                Duration::from_nanos(retry_delay_nanos),
-                            )
-                            .map_err(invalid_response)?,
-                        )
-                        .await
-                } else {
-                    self.service
-                        .acknowledge_event_stream(call.take_context()?, lease)
-                        .await
+                if !nack {
+                    return Err(McpBackendError::InvalidResponse);
                 }
-                .map_err(map_service_failure)?;
+                let mut call = self.prepare_call(
+                    invocation,
+                    McpRateTarget::Service(ServiceOperationV1::NegativeAcknowledgeEventStream),
+                )?;
+                let result = self
+                    .service
+                    .negative_acknowledge_event_stream(
+                        call.take_context()?,
+                        NegativeAcknowledgeEventStreamRequest::new(
+                            lease,
+                            Duration::from_nanos(retry_delay_nanos),
+                        )
+                        .map_err(invalid_response)?,
+                    )
+                    .await
+                    .map_err(map_service_failure)?;
                 call.complete();
-                render_event_mutation(if nack { 22 } else { 21 }, result)
+                render_event_mutation(22, result)
+            }
+            McpFixedToolRequest::EventAck {
+                module_hash,
+                operation_name,
+                parameters,
+                consumer_name,
+                leases,
+                history_incarnation,
+            } => {
+                let selection = service_event_selection(
+                    module_hash,
+                    operation_name,
+                    parameters,
+                    consumer_name,
+                )?;
+                let leases = leases
+                    .into_iter()
+                    .map(|(event_id, lease_token)| {
+                        Ok(EventLeaseEvidence::new(
+                            service_event_id(event_id)?,
+                            EventLeaseToken::from_bytes(
+                                lease_token
+                                    .try_into()
+                                    .map_err(|_| McpBackendError::InvalidResponse)?,
+                            ),
+                        ))
+                    })
+                    .collect::<Result<Vec<_>, McpBackendError>>()?;
+                let request =
+                    AcknowledgeEventStreamRequest::new(selection, leases, history_incarnation)
+                        .map_err(invalid_response)?;
+                let mut call = self.prepare_call(
+                    invocation,
+                    McpRateTarget::Service(ServiceOperationV1::AcknowledgeEventStream),
+                )?;
+                let result = self
+                    .service
+                    .acknowledge_event_stream(call.take_context()?, request)
+                    .await
+                    .map_err(map_service_failure)?;
+                call.complete();
+                render_event_acknowledgements(&result)
             }
             McpFixedToolRequest::EventSeek {
                 module_hash,
@@ -4336,18 +4375,47 @@ fn render_event_next(
     )
 }
 
-fn render_event_mutation(
-    tag: u8,
-    result: EventConsumerMutationResult,
-) -> Result<McpToolResult, McpBackendError> {
-    let result = match result {
+const fn event_mutation_name(result: EventConsumerMutationResult) -> &'static str {
+    match result {
         EventConsumerMutationResult::Applied => "applied",
         EventConsumerMutationResult::StateChanged => "state_changed",
         EventConsumerMutationResult::NotFound => "not_found",
         EventConsumerMutationResult::OutstandingLease => "outstanding_lease",
         EventConsumerMutationResult::StaleLease => "stale_lease",
         EventConsumerMutationResult::LeaseExpired => "lease_expired",
-    };
+        EventConsumerMutationResult::AlreadyResolved => "already_resolved",
+    }
+}
+
+/// One answer per acknowledged lease, in request order (`ADR-0421`).
+fn render_event_acknowledgements(
+    result: &AcknowledgeEventStreamResult,
+) -> Result<McpToolResult, McpBackendError> {
+    let acknowledgements = result
+        .acknowledgements()
+        .iter()
+        .map(|acknowledgement| {
+            let event_id = acknowledgement.event_id();
+            serde_json::json!({
+                "event_id": format!("{}:{}", event_id.commit_sequence().get(), event_id.event_ordinal()),
+                "result": event_mutation_name(acknowledgement.result()),
+            })
+        })
+        .collect::<Vec<_>>();
+    compose(
+        21,
+        McpFixedResultBranch::EventAckCompleted,
+        Some(payload_from(
+            &serde_json::json!({"acknowledgements": acknowledgements}),
+        )?),
+    )
+}
+
+fn render_event_mutation(
+    tag: u8,
+    result: EventConsumerMutationResult,
+) -> Result<McpToolResult, McpBackendError> {
+    let result = event_mutation_name(result);
     let branch = match tag {
         21 => McpFixedResultBranch::EventAckCompleted,
         22 => McpFixedResultBranch::EventNackCompleted,
@@ -4490,14 +4558,7 @@ fn render_contextual_mutation(
     tag: u8,
     result: EventConsumerMutationResult,
 ) -> Result<McpToolResult, McpBackendError> {
-    let value = match result {
-        EventConsumerMutationResult::Applied => "applied",
-        EventConsumerMutationResult::StateChanged => "state_changed",
-        EventConsumerMutationResult::NotFound => "not_found",
-        EventConsumerMutationResult::OutstandingLease => "outstanding_lease",
-        EventConsumerMutationResult::StaleLease => "stale_lease",
-        EventConsumerMutationResult::LeaseExpired => "lease_expired",
-    };
+    let value = event_mutation_name(result);
     let branch = if tag == 27 {
         McpFixedResultBranch::ContextualAckCompleted
     } else if tag == 28 {

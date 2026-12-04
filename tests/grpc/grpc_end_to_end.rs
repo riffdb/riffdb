@@ -862,8 +862,8 @@ impl riffdb_service::EventConsumerServiceApplication for ProjectionService {
     denied_operation!(
         acknowledge_event_stream,
         RequestContext,
-        riffdb_service::EventConsumerLeaseSelection,
-        riffdb_service::EventConsumerMutationResult
+        riffdb_service::AcknowledgeEventStreamRequest,
+        riffdb_service::AcknowledgeEventStreamResult
     );
     denied_operation!(
         negative_acknowledge_event_stream,

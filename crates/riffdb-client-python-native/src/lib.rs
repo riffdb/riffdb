@@ -1852,6 +1852,7 @@ fn render_event_mutation(result: ApplicationEventMutationResult) -> PyResult<Str
         ApplicationEventMutationResult::OutstandingLease => "outstanding_lease",
         ApplicationEventMutationResult::StaleLease => "stale_lease",
         ApplicationEventMutationResult::LeaseExpired => "lease_expired",
+        ApplicationEventMutationResult::AlreadyResolved => "already_resolved",
     };
     serialize(&json!({"result": result}))
 }

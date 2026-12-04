@@ -3326,8 +3326,7 @@ fn validate_service_inventory(descriptor_set: &FileDescriptorSet) -> Result<(), 
                 "SubscribeCommits" => ".riffdb.v1.CommitNotification".to_owned(),
                 "WatchNamedQuery" => ".riffdb.v1.LiveQueryUpdate".to_owned(),
                 "StreamEventConsumer" => ".riffdb.v1.ConsumeEventStreamResponse".to_owned(),
-                "AcknowledgeEventStream"
-                | "AcknowledgeContextualSubscription"
+                "AcknowledgeContextualSubscription"
                 | "NegativeAcknowledgeContextualSubscription"
                 | "NegativeAcknowledgeEventStream"
                 | "SeekEventStreamConsumer"

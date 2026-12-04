@@ -1214,8 +1214,7 @@ impl PublicGrpcMcpBackend {
                     .await
                     .authenticated_client_result(&self.client_activity)?,
             ),
-            FixedGrpcRequest::EventAck(request) => response::event_mutation(
-                21,
+            FixedGrpcRequest::EventAck(request) => response::event_acknowledgements(
                 client
                     .acknowledge_event_stream(request, &self.metadata)
                     .await

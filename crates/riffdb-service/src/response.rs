@@ -16,20 +16,21 @@ use riffdb_types::{
 };
 
 use crate::{
-    ApplicationCatalogResult, ApplicationExportOperationV1, ApplicationExportPageV1,
-    ApplicationExportStartResultV1, ApplicationInstallationOperationResult,
-    ApplicationReimportOperationResultV1, AvailableContextualReaction, BuildInfo,
-    CheckSymbolicQueryResult, CheckedSymbolicQuery, CommandToolDescriptor,
-    CommandToolDiscoveryItem, CommitScanFence, CommitSubscriptionEvent, CommitView,
-    CompactCommandToolDescriptor, CompactCommandToolDiscoveryItem, CompactNamedQueryToolDescriptor,
-    CompactResourceDescriptor, CompactResourceDescriptorRef, ConsumeContextualSubscriptionResult,
-    ConsumeEventStreamResult, ConsumedEvent, ContextualHydration, ContextualWorkItem,
-    ContractDescriptor, ContractMigrationOperationObservation, ContractMigrationStartResult,
-    ContractValidationResult, ControlContractMigrationResult, CreateCapabilityResult, CursorToken,
-    DeclaredOutcomeView, DeployContractResult, DeployQueryModuleResult, DeployReactiveModuleResult,
-    DescribeEventResult, DescribeSymbolicContractResult, DiscoverCommandToolsResult,
-    DiscoverCommandToolsResultRef, DiscoverResourcesResult, DiscoverResourcesResultRef,
-    DiscoveryCatalogFence, DiscoveryCatalogStateRef, DurableEventView, EntityView,
+    AcknowledgeEventStreamResult, ApplicationCatalogResult, ApplicationExportOperationV1,
+    ApplicationExportPageV1, ApplicationExportStartResultV1,
+    ApplicationInstallationOperationResult, ApplicationReimportOperationResultV1,
+    AvailableContextualReaction, BuildInfo, CheckSymbolicQueryResult, CheckedSymbolicQuery,
+    CommandToolDescriptor, CommandToolDiscoveryItem, CommitScanFence, CommitSubscriptionEvent,
+    CommitView, CompactCommandToolDescriptor, CompactCommandToolDiscoveryItem,
+    CompactNamedQueryToolDescriptor, CompactResourceDescriptor, CompactResourceDescriptorRef,
+    ConsumeContextualSubscriptionResult, ConsumeEventStreamResult, ConsumedEvent,
+    ContextualHydration, ContextualWorkItem, ContractDescriptor,
+    ContractMigrationOperationObservation, ContractMigrationStartResult, ContractValidationResult,
+    ControlContractMigrationResult, CreateCapabilityResult, CursorToken, DeclaredOutcomeView,
+    DeployContractResult, DeployQueryModuleResult, DeployReactiveModuleResult, DescribeEventResult,
+    DescribeSymbolicContractResult, DiscoverCommandToolsResult, DiscoverCommandToolsResultRef,
+    DiscoverResourcesResult, DiscoverResourcesResultRef, DiscoveryCatalogFence,
+    DiscoveryCatalogStateRef, DurableEventView, EntityView, EventConsumerAcknowledgement,
     EventConsumerMutationResult, EventConsumerPublicStatus, EventConsumerStatus, EventDescriptor,
     EventFieldDescriptor, EventPage, ExecuteCommandResult, ExecuteProjectedQueryResult,
     ExecuteSymbolicQueryResult, ExplainCommandResult, ExplainSymbolicQueryResult,
@@ -1647,6 +1648,29 @@ impl ServiceResponseCharge for ConsumeContextualSubscriptionResult {
         charge.repeated(self.items())?;
         charge.nested(self.status())?;
         charge.fields(3)?;
+        Ok(charge.finish())
+    }
+}
+
+impl sealed::Sealed for EventConsumerAcknowledgement {}
+impl ServiceResponseCharge for EventConsumerAcknowledgement {
+    fn service_response_charge_v1(
+        &self,
+    ) -> Result<ServiceResponseChargeV1, ServiceResponseChargeOverflow> {
+        // An event id message (two varints) and a result enum.
+        let mut charge = ChargeAccumulator::message();
+        charge.fields(4)?;
+        Ok(charge.finish())
+    }
+}
+
+impl sealed::Sealed for AcknowledgeEventStreamResult {}
+impl ServiceResponseCharge for AcknowledgeEventStreamResult {
+    fn service_response_charge_v1(
+        &self,
+    ) -> Result<ServiceResponseChargeV1, ServiceResponseChargeOverflow> {
+        let mut charge = ChargeAccumulator::message();
+        charge.repeated(self.acknowledgements())?;
         Ok(charge.finish())
     }
 }

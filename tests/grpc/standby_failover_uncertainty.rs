@@ -436,7 +436,7 @@ impl EventService for FailoverProbeSvc {
     async fn acknowledge_event_stream(
         &self,
         _request: Request<v1::AcknowledgeEventStreamRequest>,
-    ) -> Result<Response<v1::EventConsumerMutationResponse>, Status> {
+    ) -> Result<Response<v1::AcknowledgeEventStreamResponse>, Status> {
         Err(Status::unimplemented("unused in reaction probe"))
     }
 

@@ -171,12 +171,21 @@ message ConsumeEventStreamResponse {
   EventConsumerPullDisposition disposition = 5;
 }
 
+// One leased event and the token of its live attempt.
+message EventLeaseEvidence {
+  EventId event_id = 1;
+  bytes lease_token = 2;
+}
+
+// Acknowledges 1 to 64 leases of one consumer in strictly ascending
+// `EventId` order; a single acknowledgement is a batch of one (ADR-0421).
 message AcknowledgeEventStreamRequest {
+  reserved 3, 4;
+  reserved "event_id", "lease_token";
   bytes request_id = 1;
   EventConsumerSelection selection = 2;
-  EventId event_id = 3;
-  bytes lease_token = 4;
   uint64 history_incarnation = 5;
+  repeated EventLeaseEvidence leases = 6;
 }
 
 message NegativeAcknowledgeEventStreamRequest {
@@ -213,10 +222,22 @@ enum EventConsumerMutationResult {
   EVENT_CONSUMER_MUTATION_RESULT_OUTSTANDING_LEASE = 4;
   EVENT_CONSUMER_MUTATION_RESULT_STALE_LEASE = 5;
   EVENT_CONSUMER_MUTATION_RESULT_LEASE_EXPIRED = 6;
+  EVENT_CONSUMER_MUTATION_RESULT_ALREADY_RESOLVED = 7;
 }
 
 message EventConsumerMutationResponse {
   EventConsumerMutationResult result = 1;
+}
+
+// The answer for one acknowledged lease.
+message EventConsumerAcknowledgement {
+  EventId event_id = 1;
+  EventConsumerMutationResult result = 2;
+}
+
+// One answer per acknowledged lease, in request order.
+message AcknowledgeEventStreamResponse {
+  repeated EventConsumerAcknowledgement acknowledgements = 1;
 }
 
 message GetEventStreamConsumerStatusResponse {

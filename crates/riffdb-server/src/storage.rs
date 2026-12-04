@@ -441,6 +441,15 @@ impl SharedRedbOperationalPorts {
         self.with_consumer(|ports| ports.coordinate_protected_event_consumer_resolution(request))
     }
 
+    /// Resolves a batched acknowledgement, re-evaluating a protected
+    /// consumer's current authority, in one redb mutation fence (`ADR-0421`).
+    pub(crate) fn coordinate_event_consumer_acknowledgement_batch(
+        &self,
+        request: riffdb_storage_redb::EventConsumerAcknowledgementBatchV1,
+    ) -> Result<Vec<riffdb_storage_api::EventConsumerTransitionResultV1>, StorageError> {
+        self.with_consumer(|ports| ports.coordinate_event_consumer_acknowledgement_batch(request))
+    }
+
     /// Executes protected replay under one current capability/row snapshot.
     pub(crate) fn replay_protected_events(
         &self,

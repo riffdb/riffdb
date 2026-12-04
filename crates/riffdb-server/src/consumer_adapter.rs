@@ -7,7 +7,8 @@ use riffdb_service::{
     EventConsumerPortResponse, EventConsumerStatus, PortAdmissionError, PortFuture, RequestControl,
 };
 use riffdb_storage_api::{
-    ConsumerCheckpointV1, CoordinateConsumerAcknowledgementV1, CoordinateConsumerLeaseV1,
+    ConsumerAcknowledgementLeaseV1, ConsumerCheckpointV1, CoordinateConsumerAcknowledgementBatchV1,
+    CoordinateConsumerAcknowledgementV1, CoordinateConsumerLeaseV1,
     CoordinateConsumerNegativeAcknowledgementV1, CoordinatedConsumerLeaseValidationV1,
     CoordinatedConsumerStatusV1, EventConsumerIdentityV1, EventConsumerTransitionResultV1,
     StorageErrorKind, coordinate_consumer_acknowledgement, coordinate_consumer_lease,
@@ -15,8 +16,9 @@ use riffdb_storage_api::{
     coordinate_consumer_retire, coordinate_consumer_seek, coordinate_consumer_status,
 };
 use riffdb_storage_redb::{
-    ProtectedEventConsumerLeaseV1, ProtectedEventConsumerLeaseValidationResultV1,
-    ProtectedEventConsumerLeaseValidationV1, ProtectedEventConsumerResolutionV1,
+    EventConsumerAcknowledgementBatchV1, ProtectedEventConsumerLeaseV1,
+    ProtectedEventConsumerLeaseValidationResultV1, ProtectedEventConsumerLeaseValidationV1,
+    ProtectedEventConsumerResolutionV1,
 };
 use riffdb_types::DatabaseId;
 
@@ -342,6 +344,74 @@ fn coordinate_request(
         )
         .map(|result| EventConsumerPortResponse::Mutated(mutation_result(result)))
         .map_err(map_storage),
+        EventConsumerPortRequest::AcknowledgeBatch {
+            identity,
+            leases,
+            history_incarnation,
+            observed_at,
+            prefix_after,
+            selected_prefix,
+            policy,
+        } => {
+            let prefix_after = storage_checkpoint(prefix_after);
+            // A protected consumer's leases above the prefix's checkpoint are
+            // authorized under current row policy; storage re-checks the
+            // admission inside its writer-lease fence.
+            let admission = match policy {
+                None => None,
+                Some(policy) => {
+                    let above = leases
+                        .iter()
+                        .map(|lease| lease.event_id())
+                        .filter(|event_id| prefix_after.precedes(*event_id))
+                        .collect::<Vec<_>>();
+                    if above.is_empty() {
+                        None
+                    } else {
+                        let admission = storage
+                            .query_executor()
+                            .authorize_event_candidates(&above, observed_at, &policy)
+                            .map_err(map_query_execution)?;
+                        let riffdb_query_executor::EventCandidateAuthorizationV1::Authorized(
+                            admission,
+                        ) = admission
+                        else {
+                            return Ok(EventConsumerPortResponse::Acknowledged(vec![
+                                EventConsumerMutationResult::StateChanged;
+                                leases.len()
+                            ]));
+                        };
+                        Some(*admission)
+                    }
+                }
+            };
+            storage
+                .coordinate_event_consumer_acknowledgement_batch(
+                    EventConsumerAcknowledgementBatchV1 {
+                        acknowledgement: CoordinateConsumerAcknowledgementBatchV1 {
+                            identity: storage_identity(database_id, identity),
+                            leases: leases
+                                .iter()
+                                .map(|lease| ConsumerAcknowledgementLeaseV1 {
+                                    event_id: lease.event_id(),
+                                    token: lease.token(),
+                                })
+                                .collect(),
+                            history_incarnation,
+                            observed_at,
+                            prefix_after,
+                            selected_prefix,
+                        },
+                        admission,
+                    },
+                )
+                .map(|results| {
+                    EventConsumerPortResponse::Acknowledged(
+                        results.into_iter().map(mutation_result).collect(),
+                    )
+                })
+                .map_err(map_storage)
+        }
         EventConsumerPortRequest::NegativeAcknowledge {
             identity,
             event_id,
@@ -445,6 +515,9 @@ const fn mutation_result(result: EventConsumerTransitionResultV1) -> EventConsum
         }
         EventConsumerTransitionResultV1::StaleLease => EventConsumerMutationResult::StaleLease,
         EventConsumerTransitionResultV1::LeaseExpired => EventConsumerMutationResult::LeaseExpired,
+        EventConsumerTransitionResultV1::AlreadyResolved => {
+            EventConsumerMutationResult::AlreadyResolved
+        }
     }
 }
 

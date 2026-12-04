@@ -1079,8 +1079,8 @@ fn append_reactive_tools(
         (
             21,
             "riffdb_event_ack",
-            "Acknowledge event",
-            "Acknowledge one exact authorized event lease.",
+            "Acknowledge events",
+            "Acknowledge 1 to 64 exact authorized leases of one consumer, answered per lease.",
             "AcknowledgeEventStream",
             "AcknowledgeEventStream",
             false,
@@ -1164,7 +1164,27 @@ fn append_reactive_tools(
                 "consumer_name",
             ]
         } else {
-            if matches!(kind, 21 | 22) {
+            if kind == 21 {
+                properties.insert(
+                    "leases".to_owned(),
+                    serde_json::json!({
+                        "type":"array", "minItems":1, "maxItems":64,
+                        "items":{
+                            "type":"object", "additionalProperties":false,
+                            "properties":{
+                                "event_id":{"type":"string", "minLength":3, "maxLength":32},
+                                "lease_token":{"type":"string", "pattern":"^[0-9a-f]{64}$"}
+                            },
+                            "required":["event_id", "lease_token"]
+                        }
+                    }),
+                );
+                properties.insert(
+                    "history_incarnation".to_owned(),
+                    serde_json::json!({"type":"string", "pattern":"^[1-9][0-9]*$"}),
+                );
+            }
+            if kind == 22 {
                 properties.insert(
                     "event_id".to_owned(),
                     serde_json::json!({"type":"string", "minLength":3, "maxLength":32}),
@@ -1177,12 +1197,10 @@ fn append_reactive_tools(
                     "history_incarnation".to_owned(),
                     serde_json::json!({"type":"string", "pattern":"^[1-9][0-9]*$"}),
                 );
-                if kind == 22 {
-                    properties.insert(
-                        "retry_delay_nanos".to_owned(),
-                        serde_json::json!({"type":"integer", "minimum":0, "maximum":3_600_000_000_000_u64}),
-                    );
-                }
+                properties.insert(
+                    "retry_delay_nanos".to_owned(),
+                    serde_json::json!({"type":"integer", "minimum":0, "maximum":3_600_000_000_000_u64}),
+                );
             }
             if kind == 23 {
                 properties.insert(
@@ -1200,7 +1218,10 @@ fn append_reactive_tools(
                 "parameters",
                 "consumer_name",
             ];
-            if matches!(kind, 21 | 22) {
+            if kind == 21 {
+                values.extend(["leases", "history_incarnation"]);
+            }
+            if kind == 22 {
                 values.extend(["event_id", "lease_token", "history_incarnation"]);
             }
             values
@@ -1913,6 +1934,44 @@ mod tests {
                 .schema_id(),
             "riffdb.fixed-tool/riffdb_query_check/input/v1"
         );
+    }
+
+    // req: CON-005, CON-008
+    #[test]
+    fn event_ack_input_schema_bounds_one_consumer_batch_of_leases() {
+        let registry = fixed_tool_registry().expect("accepted fixed registry loads");
+        let tool = registry
+            .by_name("riffdb_event_ack")
+            .expect("event ack tool");
+        let schema = tool.input_schema().json_object();
+        assert_eq!(
+            schema["required"],
+            serde_json::json!([
+                "module_hash",
+                "operation_name",
+                "parameters",
+                "consumer_name",
+                "leases",
+                "history_incarnation"
+            ])
+        );
+        let leases = &schema["properties"]["leases"];
+        assert_eq!(leases["type"], "array");
+        assert_eq!(leases["minItems"], 1);
+        assert_eq!(leases["maxItems"], 64);
+        assert_eq!(leases["items"]["additionalProperties"], false);
+        assert_eq!(
+            leases["items"]["required"],
+            serde_json::json!(["event_id", "lease_token"])
+        );
+        assert!(schema["properties"].get("event_id").is_none());
+        assert!(schema["properties"].get("lease_token").is_none());
+        assert_eq!(tool.service_operation(), "AcknowledgeEventStream");
+        assert_eq!(
+            tool.result_schema().schema_id(),
+            "riffdb.fixed-tool/riffdb_event_ack/result/v1"
+        );
+        assert!(!tool.annotations.read_only_hint && !tool.annotations.destructive_hint);
     }
 
     #[test]

@@ -4775,7 +4775,7 @@ impl EventService for GrpcApplication {
     async fn acknowledge_event_stream(
         &self,
         request: Request<v1::AcknowledgeEventStreamRequest>,
-    ) -> Result<Response<v1::EventConsumerMutationResponse>, Status> {
+    ) -> Result<Response<v1::AcknowledgeEventStreamResponse>, Status> {
         let (metadata, _peer, message) = split_request(request);
         let lifecycle = self.select_lifecycle(&metadata)?;
         let (service, principal, deadline) = self.normal_batch_invocation_with(
@@ -4787,8 +4787,8 @@ impl EventService for GrpcApplication {
         let (context, _cancellation) =
             Self::finish_normal_invocation(request_id, principal, deadline);
         let result = map_service(service.acknowledge_event_stream(context, request).await)?;
-        Ok(Response::new(event_consumer_mutation_result_to_proto(
-            result,
+        Ok(Response::new(acknowledge_event_stream_result_to_proto(
+            &result,
         )))
     }
 

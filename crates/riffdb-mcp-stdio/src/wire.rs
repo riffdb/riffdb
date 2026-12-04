@@ -336,6 +336,35 @@ pub(crate) fn fixed_request_to_proto(
             maximum_wait_nanos,
             progress_cursor: Vec::new(),
         }),
+        McpFixedToolRequest::EventAck {
+            module_hash,
+            operation_name,
+            parameters,
+            consumer_name,
+            leases,
+            history_incarnation,
+        } => FixedGrpcRequest::EventAck(v1::AcknowledgeEventStreamRequest {
+            request_id,
+            selection: Some(event_selection(
+                module_hash,
+                operation_name,
+                parameters,
+                consumer_name,
+            )?),
+            history_incarnation,
+            leases: leases
+                .into_iter()
+                .map(
+                    |((commit_sequence, event_ordinal), lease_token)| v1::EventLeaseEvidence {
+                        event_id: Some(v1::EventId {
+                            commit_sequence,
+                            event_ordinal,
+                        }),
+                        lease_token,
+                    },
+                )
+                .collect(),
+        }),
         McpFixedToolRequest::EventLeaseMutation {
             nack,
             module_hash,
@@ -357,24 +386,17 @@ pub(crate) fn fixed_request_to_proto(
                 commit_sequence: event_id.0,
                 event_ordinal: event_id.1,
             });
-            if nack {
-                FixedGrpcRequest::EventNack(v1::NegativeAcknowledgeEventStreamRequest {
-                    request_id,
-                    selection,
-                    event_id,
-                    lease_token,
-                    history_incarnation,
-                    retry_delay_nanos,
-                })
-            } else {
-                FixedGrpcRequest::EventAck(v1::AcknowledgeEventStreamRequest {
-                    request_id,
-                    selection,
-                    event_id,
-                    lease_token,
-                    history_incarnation,
-                })
+            if !nack {
+                return Err(WireConversionError);
             }
+            FixedGrpcRequest::EventNack(v1::NegativeAcknowledgeEventStreamRequest {
+                request_id,
+                selection,
+                event_id,
+                lease_token,
+                history_incarnation,
+                retry_delay_nanos,
+            })
         }
         McpFixedToolRequest::EventSeek {
             module_hash,

@@ -279,6 +279,22 @@ pub(crate) fn success<T: Serialize>(
     terminal
 }
 
+/// A success whose human rendering prints `status` and then one line per
+/// entry of `lines`, such as one answer per acknowledged lease (`ADR-0421`).
+pub(crate) fn success_lines<T: Serialize>(
+    command: CommandIdentity,
+    status: &str,
+    result: &T,
+    lines: &[String],
+) -> Terminal {
+    let mut human = format!("{}: {status}", command.as_str());
+    for line in lines {
+        human.push('\n');
+        human.push_str(line);
+    }
+    Terminal::new(command, true, result, human, false, 0)
+}
+
 #[derive(Serialize)]
 struct DomainError<'a, T: Serialize> {
     #[serde(rename = "type")]

@@ -68,6 +68,16 @@ impl RedbEventConsumerPorts {
             .coordinate_protected_event_consumer_resolution(request)
     }
 
+    /// Resolves a batched acknowledgement in one writer-lease fence
+    /// (`ADR-0421`).
+    pub fn coordinate_event_consumer_acknowledgement_batch(
+        &mut self,
+        request: crate::EventConsumerAcknowledgementBatchV1,
+    ) -> Result<Vec<EventConsumerTransitionResultV1>, StorageError> {
+        self.ports
+            .coordinate_event_consumer_acknowledgement_batch(request)
+    }
+
     /// Replays through the existing transaction-current protected reader.
     pub fn replay_protected_events(
         &mut self,

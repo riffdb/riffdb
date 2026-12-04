@@ -408,6 +408,7 @@ fn validate_ack(result: riffdb_client_rust::ApplicationEventMutationResult) -> R
         Mutation::OutstandingLease => Err("observer_ack_outstanding_lease"),
         Mutation::StaleLease => Err("observer_ack_stale_lease"),
         Mutation::LeaseExpired => Err("observer_ack_lease_expired"),
+        Mutation::AlreadyResolved => Err("observer_ack_already_resolved"),
     }
 }
 

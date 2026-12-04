@@ -1409,6 +1409,11 @@ fn expected_enum_values() -> BTreeSet<String> {
             "EVENT_CONSUMER_MUTATION_RESULT_LEASE_EXPIRED",
         ),
         (
+            "riffdb.v1.EventConsumerMutationResult",
+            7,
+            "EVENT_CONSUMER_MUTATION_RESULT_ALREADY_RESOLVED",
+        ),
+        (
             "riffdb.v1.EventConsumerPullDisposition",
             0,
             "EVENT_CONSUMER_PULL_DISPOSITION_UNSPECIFIED",

@@ -13,7 +13,8 @@
 //! window, an identifier between two stream events, one beyond the
 //! partition head, an already-acknowledged event, out-of-order sparse
 //! acknowledgements and a retired consumer. A third filters the stream so
-//! every window spans several route pages.
+//! every window spans several route pages. Every acknowledgement is a batch
+//! of one (`ADR-0421`), answered by its one per-lease result.
 // req: CON-002, CON-003, CON-005, CON-007
 #[allow(
     dead_code,
@@ -413,8 +414,8 @@ async fn pull(fixture: &Fixture, client: &mut RiffDbClient, batch: u32) -> TestR
         .collect()
 }
 
-/// The exact public answer of one acknowledgement: the mutation result's
-/// name, or the safe class of a refused call.
+/// The exact public answer of one acknowledgement, sent as a batch of one:
+/// its one per-lease result's name, or the safe class of a refused call.
 async fn acknowledge(
     fixture: &Fixture,
     client: &mut RiffDbClient,
@@ -428,9 +429,11 @@ async fn acknowledge(
             v1::AcknowledgeEventStreamRequest {
                 request_id: request_id()?,
                 selection: Some(selection(fixture)),
-                event_id: Some(event_id),
-                lease_token: token,
                 history_incarnation,
+                leases: vec![v1::EventLeaseEvidence {
+                    event_id: Some(event_id),
+                    lease_token: token,
+                }],
             },
             &fixture.consumer,
         ),
@@ -438,10 +441,15 @@ async fn acknowledge(
     .await
     .map_err(|_| failure("an acknowledgement exceeded its deadline"))?;
     Ok(match answer {
-        Ok(response) => v1::EventConsumerMutationResult::try_from(response.result).map_or_else(
-            |_| format!("result {}", response.result),
-            |result| result.as_str_name().to_owned(),
-        ),
+        Ok(response) => match response.acknowledgements.as_slice() {
+            [answer] if answer.event_id == Some(event_id) => {
+                v1::EventConsumerMutationResult::try_from(answer.result).map_or_else(
+                    |_| format!("result {}", answer.result),
+                    |result| result.as_str_name().to_owned(),
+                )
+            }
+            other => format!("answers {other:?}"),
+        },
         Err(ClientError::Public(error)) => format!("refused {:?}", error.kind()),
         Err(other) => return Err(failure(format!("acknowledgement failed: {other:?}"))),
     })
@@ -478,6 +486,7 @@ async fn checkpoint(fixture: &Fixture, client: &mut RiffDbClient) -> TestResult<
 const APPLIED: &str = "EVENT_CONSUMER_MUTATION_RESULT_APPLIED";
 const STALE: &str = "EVENT_CONSUMER_MUTATION_RESULT_STALE_LEASE";
 const NOT_FOUND: &str = "EVENT_CONSUMER_MUTATION_RESULT_NOT_FOUND";
+const ALREADY_RESOLVED: &str = "EVENT_CONSUMER_MUTATION_RESULT_ALREADY_RESOLVED";
 
 fn event_at(sequence: u64) -> v1::EventId {
     v1::EventId {
@@ -746,7 +755,9 @@ async fn every_acknowledgement_answer_is_decided_by_its_selected_prefix() -> Tes
     );
 
     // The answers the window-sized acknowledgement gave before the prefix
-    // read, recorded on the unpatched daemon.
+    // read, recorded on the unpatched daemon, except that an event at or
+    // behind the checkpoint is already resolved (`ADR-0421`), where the
+    // single-lease shape refused it as `refused Validation`.
     let invalid = "refused Validation".to_owned();
     let expected = vec![
         STALE.to_owned(),
@@ -759,7 +770,7 @@ async fn every_acknowledgement_answer_is_decided_by_its_selected_prefix() -> Tes
         APPLIED.to_owned(),
         APPLIED.to_owned(),
         APPLIED.to_owned(),
-        invalid,
+        ALREADY_RESOLVED.to_owned(),
         APPLIED.to_owned(),
         APPLIED.to_owned(),
         APPLIED.to_owned(),

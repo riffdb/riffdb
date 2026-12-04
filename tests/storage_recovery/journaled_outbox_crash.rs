@@ -409,9 +409,11 @@ impl Case {
                     v1::AcknowledgeEventStreamRequest {
                         request_id: request_id()?,
                         selection: Some(consumer_selection(&self.module_hash, 0)),
-                        event_id: event.event_id,
-                        lease_token: consumed.lease_token,
                         history_incarnation: event.history_incarnation,
+                        leases: vec![v1::EventLeaseEvidence {
+                            event_id: event.event_id,
+                            lease_token: consumed.lease_token,
+                        }],
                     },
                     &self.consumer,
                 ),

@@ -63,7 +63,7 @@ service EventService {
   rpc TailEvents(TailEventsRequest) returns (TailEventsResponse);
   rpc ConsumeEventStream(ConsumeEventStreamRequest) returns (ConsumeEventStreamResponse);
   rpc StreamEventConsumer(ConsumeEventStreamRequest) returns (stream ConsumeEventStreamResponse);
-  rpc AcknowledgeEventStream(AcknowledgeEventStreamRequest) returns (EventConsumerMutationResponse);
+  rpc AcknowledgeEventStream(AcknowledgeEventStreamRequest) returns (AcknowledgeEventStreamResponse);
   rpc NegativeAcknowledgeEventStream(NegativeAcknowledgeEventStreamRequest) returns (EventConsumerMutationResponse);
   rpc SeekEventStreamConsumer(SeekEventStreamConsumerRequest) returns (EventConsumerMutationResponse);
   rpc RetireEventStreamConsumer(RetireEventStreamConsumerRequest) returns (EventConsumerMutationResponse);

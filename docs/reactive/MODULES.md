@@ -118,8 +118,8 @@ riffdb event ack \
   --operation TicketEvents \
   --parameter 'organization_id={"type":"uuid","value":"018f6f50-6f31-7d62-9a7e-4f8b913d2f11"}' \
   --consumer-name ticket-indexer \
-  --event-id <commit-sequence:event-ordinal> \
-  --lease-token <64-hex-lease-token> \
+  --lease <commit-sequence:event-ordinal>=<64-hex-lease-token> \
+  --lease <commit-sequence:event-ordinal>=<64-hex-lease-token> \
   --history-incarnation <incarnation>
 
 riffdb event status \
@@ -129,7 +129,16 @@ riffdb event status \
   --consumer-name ticket-indexer
 ```
 
-`event nack` accepts the same lease identity plus an optional retry delay.
+`event ack` acknowledges a pulled batch in one request: repeat `--lease` once
+per lease, 1 to 64 of them, in strictly ascending event order as the pull
+returned them. It prints one answer per lease, in request order: `applied`,
+`already_resolved` (the event is at or behind the checkpoint, or was already
+acknowledged, so a retry under a new request is safe), `stale_lease`, or
+`lease_expired`; a `not_found` or `state_changed` answer repeats on every
+lease. An empty, oversized, unordered, or duplicated list, or one naming an
+event the stream does not hold, is refused and nothing is written.
+`event nack` takes one lease as `--event-id`, `--lease-token`, and
+`--history-incarnation`, plus an optional retry delay.
 `event seek` is an administrative checkpoint move and requires separately
 granted seek authority. `event retire` permanently retires that exact consumer
 and releases its retention fence. An active consumer's checkpoint prevents

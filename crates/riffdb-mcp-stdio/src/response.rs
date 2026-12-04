@@ -79,21 +79,58 @@ pub(crate) fn event_next(
     )
 }
 
+fn event_mutation_name(result: i32) -> Result<&'static str, ResponseConversionError> {
+    Ok(
+        match v1::EventConsumerMutationResult::try_from(result)
+            .map_err(|_| ResponseConversionError)?
+        {
+            v1::EventConsumerMutationResult::Applied => "applied",
+            v1::EventConsumerMutationResult::StateChanged => "state_changed",
+            v1::EventConsumerMutationResult::NotFound => "not_found",
+            v1::EventConsumerMutationResult::OutstandingLease => "outstanding_lease",
+            v1::EventConsumerMutationResult::StaleLease => "stale_lease",
+            v1::EventConsumerMutationResult::LeaseExpired => "lease_expired",
+            v1::EventConsumerMutationResult::AlreadyResolved => "already_resolved",
+            v1::EventConsumerMutationResult::Unspecified => return Err(ResponseConversionError),
+        },
+    )
+}
+
+/// One answer per acknowledged lease, in request order (`ADR-0421`).
+pub(crate) fn event_acknowledgements(
+    response: v1::AcknowledgeEventStreamResponse,
+) -> Result<McpToolResult, ResponseConversionError> {
+    if response.acknowledgements.is_empty() || response.acknowledgements.len() > 64 {
+        return Err(ResponseConversionError);
+    }
+    let acknowledgements = response
+        .acknowledgements
+        .iter()
+        .map(|acknowledgement| {
+            let event_id = acknowledgement
+                .event_id
+                .as_ref()
+                .ok_or(ResponseConversionError)?;
+            Ok(serde_json::json!({
+                "event_id": format!("{}:{}", event_id.commit_sequence, event_id.event_ordinal),
+                "result": event_mutation_name(acknowledgement.result)?,
+            }))
+        })
+        .collect::<Result<Vec<_>, ResponseConversionError>>()?;
+    compose(
+        21,
+        McpFixedResultBranch::EventAckCompleted,
+        Some(payload_from(
+            &serde_json::json!({"acknowledgements": acknowledgements}),
+        )?),
+    )
+}
+
 pub(crate) fn event_mutation(
     tag: u8,
     response: v1::EventConsumerMutationResponse,
 ) -> Result<McpToolResult, ResponseConversionError> {
-    let result = match v1::EventConsumerMutationResult::try_from(response.result)
-        .map_err(|_| ResponseConversionError)?
-    {
-        v1::EventConsumerMutationResult::Applied => "applied",
-        v1::EventConsumerMutationResult::StateChanged => "state_changed",
-        v1::EventConsumerMutationResult::NotFound => "not_found",
-        v1::EventConsumerMutationResult::OutstandingLease => "outstanding_lease",
-        v1::EventConsumerMutationResult::StaleLease => "stale_lease",
-        v1::EventConsumerMutationResult::LeaseExpired => "lease_expired",
-        v1::EventConsumerMutationResult::Unspecified => return Err(ResponseConversionError),
-    };
+    let result = event_mutation_name(response.result)?;
     let branch = match tag {
         21 => McpFixedResultBranch::EventAckCompleted,
         22 => McpFixedResultBranch::EventNackCompleted,

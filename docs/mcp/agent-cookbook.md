@@ -245,6 +245,13 @@ Reactive application roles may discover `riffdb_event_next`,
 permissions. Tool names contain underscores rather than dots for broad MCP host
 compatibility.
 
+`riffdb_event_ack` acknowledges a pulled batch in one call: its `leases` array
+holds 1 to 64 `{event_id, lease_token}` objects of one consumer in strictly
+ascending event order, with one `history_incarnation`. The result lists one
+`{event_id, result}` answer per lease in request order; `already_resolved`
+marks a lease whose event was already acknowledged or is behind the
+checkpoint, so retrying a batch after an unknown outcome is safe.
+
 Reactive parameters use the exact tagged scalar objects advertised by each
 tool schema. This prevents JSON number precision loss and preserves durable
 type identity. For example, UUID and signed-integer parameters are written as:

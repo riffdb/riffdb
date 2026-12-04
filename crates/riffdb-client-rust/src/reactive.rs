@@ -661,7 +661,23 @@ pub enum ApplicationEventMutationResult {
     StaleLease,
     /// Lease evidence is expired.
     LeaseExpired,
+    /// The event was already resolved: at or before the checkpoint or
+    /// already acknowledged; nothing changed (`ADR-0421`).
+    AlreadyResolved,
 }
+
+/// The answer for one lease of a batched acknowledgement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ApplicationEventAcknowledgement {
+    /// Acknowledged event.
+    pub event_id: ApplicationEventId,
+    /// Its answer.
+    pub result: ApplicationEventMutationResult,
+}
+
+/// The most leases one acknowledgement carries: one pull's bound
+/// (`ADR-0421`).
+const MAX_ACKNOWLEDGEMENT_LEASES: usize = 64;
 
 /// Stream of checked, application-safe durable consumer batches.
 pub struct ApplicationEventResponseStream {
@@ -1190,27 +1206,103 @@ impl StableApplicationClient {
             .await
     }
 
-    /// Acknowledges one exact checked lease identity.
+    /// Acknowledges one exact checked lease identity: a batch of one.
     pub async fn acknowledge_event_lease(
         &mut self,
         consumer: &ApplicationEventConsumer,
         evidence: &ApplicationEventLeaseEvidence,
         metadata: &CallMetadata,
     ) -> Result<ApplicationEventMutationResult, ApplicationClientError> {
+        let answers = self
+            .acknowledge_event_leases(consumer, std::slice::from_ref(evidence), metadata)
+            .await?;
+        match answers.as_slice() {
+            [answer] => Ok(answer.result),
+            _ => Err(ApplicationClientError::InvalidResponse),
+        }
+    }
+
+    /// Acknowledges a pulled batch in one request (`ADR-0421`): 1 to 64
+    /// deliveries of this consumer in strictly ascending event order, as a
+    /// pull returns them. Returns one typed answer per delivery, in order.
+    pub async fn acknowledge_events(
+        &mut self,
+        consumer: &ApplicationEventConsumer,
+        deliveries: &[ApplicationEventDelivery],
+        metadata: &CallMetadata,
+    ) -> Result<Vec<ApplicationEventAcknowledgement>, ApplicationClientError> {
+        let evidence = deliveries
+            .iter()
+            .map(ApplicationEventDelivery::lease_evidence)
+            .collect::<Vec<_>>();
+        self.acknowledge_event_leases(consumer, &evidence, metadata)
+            .await
+    }
+
+    /// Acknowledges 1 to 64 exact checked lease identities of this consumer,
+    /// in strictly ascending event order and of one history incarnation, in
+    /// one request. Returns one typed answer per lease, in order.
+    pub async fn acknowledge_event_leases(
+        &mut self,
+        consumer: &ApplicationEventConsumer,
+        evidence: &[ApplicationEventLeaseEvidence],
+        metadata: &CallMetadata,
+    ) -> Result<Vec<ApplicationEventAcknowledgement>, ApplicationClientError> {
+        let Some(first) = evidence.first() else {
+            return Err(ApplicationClientError::InvalidInput);
+        };
+        if evidence.len() > MAX_ACKNOWLEDGEMENT_LEASES
+            || evidence
+                .windows(2)
+                .any(|pair| pair[0].event_id >= pair[1].event_id)
+            || evidence
+                .iter()
+                .any(|lease| lease.history_incarnation != first.history_incarnation)
+        {
+            return Err(ApplicationClientError::InvalidInput);
+        }
         let response = self
             .inner
             .acknowledge_event_stream(
                 v1::AcknowledgeEventStreamRequest {
                     request_id: request_id()?,
                     selection: Some(consumer.selection()?),
-                    event_id: Some(lower_event_id(evidence.event_id)),
-                    lease_token: evidence.lease_token.clone(),
-                    history_incarnation: evidence.history_incarnation,
+                    history_incarnation: first.history_incarnation,
+                    leases: evidence
+                        .iter()
+                        .map(|lease| v1::EventLeaseEvidence {
+                            event_id: Some(lower_event_id(lease.event_id)),
+                            lease_token: lease.lease_token.clone(),
+                        })
+                        .collect(),
                 },
                 metadata,
             )
             .await?;
-        raise_mutation_result(response.result)
+        if response.acknowledgements.len() != evidence.len() {
+            return Err(ApplicationClientError::InvalidResponse);
+        }
+        response
+            .acknowledgements
+            .into_iter()
+            .zip(evidence)
+            .map(|(acknowledgement, lease)| {
+                let event_id = acknowledgement
+                    .event_id
+                    .ok_or(ApplicationClientError::InvalidResponse)?;
+                let event_id = ApplicationEventId {
+                    commit_sequence: event_id.commit_sequence,
+                    event_ordinal: event_id.event_ordinal,
+                };
+                if event_id != lease.event_id {
+                    return Err(ApplicationClientError::InvalidResponse);
+                }
+                Ok(ApplicationEventAcknowledgement {
+                    event_id,
+                    result: raise_mutation_result(acknowledgement.result)?,
+                })
+            })
+            .collect()
     }
 
     /// Negatively acknowledges one exact live lease with a bounded delay.
@@ -1717,6 +1809,9 @@ fn raise_mutation_result(
         }
         Some(v1::EventConsumerMutationResult::LeaseExpired) => {
             Ok(ApplicationEventMutationResult::LeaseExpired)
+        }
+        Some(v1::EventConsumerMutationResult::AlreadyResolved) => {
+            Ok(ApplicationEventMutationResult::AlreadyResolved)
         }
         Some(v1::EventConsumerMutationResult::Unspecified) | None => {
             Err(ApplicationClientError::InvalidResponse)

@@ -15,18 +15,19 @@ use riffdb_idempotency::{
     CommandIdempotencyScopeV1, IdempotencyDigestProvider, prepare_idempotency_lookup,
 };
 use riffdb_service::{
-    AbortContractMigrationRequest, AdministrationApplication, ApplicationCatalogRequest,
-    ApplicationCatalogResult, ApplicationInstallationApplication,
-    ApplicationInstallationOperationResult, ApplicationReimportApplication,
-    ApplicationReimportOperationRequestV1, ApplicationReimportOperationResultV1,
-    ApplyApplicationReimportPageRequestV1, ApplyContractMigrationRequest,
-    CheckContractMigrationRequest, CheckSymbolicQueryResult, CommandApplication, CommitApplication,
-    CompileSymbolicQueryRequest, ConsumeContextualSubscriptionRequest,
-    ConsumeContextualSubscriptionResult, ConsumeEventStreamRequest, ConsumeEventStreamResult,
-    ContextualSubscriptionApplication, ContractApplication, ContractMigrationApplication,
-    ContractMigrationStartResult, ContractValidationResult, ControlContractMigrationResult,
-    CreateCapabilityInvocation, CreateCapabilityResult, CreateOfflineBackupRequest,
-    DeployContractRequest, DeployContractResult, DeployQueryModuleRequest, DeployQueryModuleResult,
+    AbortContractMigrationRequest, AcknowledgeEventStreamRequest, AcknowledgeEventStreamResult,
+    AdministrationApplication, ApplicationCatalogRequest, ApplicationCatalogResult,
+    ApplicationInstallationApplication, ApplicationInstallationOperationResult,
+    ApplicationReimportApplication, ApplicationReimportOperationRequestV1,
+    ApplicationReimportOperationResultV1, ApplyApplicationReimportPageRequestV1,
+    ApplyContractMigrationRequest, CheckContractMigrationRequest, CheckSymbolicQueryResult,
+    CommandApplication, CommitApplication, CompileSymbolicQueryRequest,
+    ConsumeContextualSubscriptionRequest, ConsumeContextualSubscriptionResult,
+    ConsumeEventStreamRequest, ConsumeEventStreamResult, ContextualSubscriptionApplication,
+    ContractApplication, ContractMigrationApplication, ContractMigrationStartResult,
+    ContractValidationResult, ControlContractMigrationResult, CreateCapabilityInvocation,
+    CreateCapabilityResult, CreateOfflineBackupRequest, DeployContractRequest,
+    DeployContractResult, DeployQueryModuleRequest, DeployQueryModuleResult,
     DeployReactiveModuleRequest, DeployReactiveModuleResult, DescribeEventRequest,
     DescribeEventResult, DescribeSymbolicContractResult, DiscoverCommandToolsRequest,
     DiscoverCommandToolsResult, DiscoverResourcesRequest, DiscoverResourcesResult,
@@ -523,8 +524,8 @@ delegate_operation! {
         ) -> ConsumeEventStreamResult => ConsumeEventStream;
         acknowledge_event_stream(
             context: RequestContext,
-            request: EventConsumerLeaseSelection
-        ) -> EventConsumerMutationResult => AcknowledgeEventStream;
+            request: AcknowledgeEventStreamRequest
+        ) -> AcknowledgeEventStreamResult => AcknowledgeEventStream;
         negative_acknowledge_event_stream(
             context: RequestContext,
             request: NegativeAcknowledgeEventStreamRequest
@@ -2131,8 +2132,8 @@ impl EventConsumerServiceApplication for ProductionApplicationService {
     fn acknowledge_event_stream(
         &self,
         context: RequestContext,
-        request: EventConsumerLeaseSelection,
-    ) -> ServiceFuture<'_, EventConsumerMutationResult> {
+        request: AcknowledgeEventStreamRequest,
+    ) -> ServiceFuture<'_, AcknowledgeEventStreamResult> {
         let Some(admission) = self.control_admit() else {
             return unavailable();
         };
@@ -3163,8 +3164,8 @@ delegate_swappable_operation! {
         ) -> ConsumeEventStreamResult;
         acknowledge_event_stream(
             context: RequestContext,
-            request: EventConsumerLeaseSelection
-        ) -> EventConsumerMutationResult;
+            request: AcknowledgeEventStreamRequest
+        ) -> AcknowledgeEventStreamResult;
         negative_acknowledge_event_stream(
             context: RequestContext,
             request: NegativeAcknowledgeEventStreamRequest

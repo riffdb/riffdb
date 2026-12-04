@@ -691,9 +691,11 @@ mod consumer {
                 v1::AcknowledgeEventStreamRequest {
                     request_id: request_id()?,
                     selection: Some(selection(consumer)),
-                    event_id: Some(leased.event_id),
-                    lease_token: leased.token,
                     history_incarnation: leased.history_incarnation,
+                    leases: vec![v1::EventLeaseEvidence {
+                        event_id: Some(leased.event_id),
+                        lease_token: leased.token,
+                    }],
                 },
                 &consumer.metadata,
             ),
@@ -702,8 +704,8 @@ mod consumer {
         .map_err(|_| failure("the acknowledgement was neither applied nor refused"))?;
         match answer {
             Ok(response) => Err(failure(format!(
-                "an acknowledgement answered {} on exhausted storage",
-                response.result
+                "an acknowledgement answered {:?} on exhausted storage",
+                response.acknowledgements
             ))),
             Err(error) => Ok(super::client_codes(&error)),
         }

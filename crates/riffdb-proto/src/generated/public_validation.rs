@@ -9819,16 +9819,29 @@ fn validate_consumer_lease_request_parts(
     Ok(())
 }
 
+/// The most leases one acknowledgement carries: one pull's bound (ADR-0421).
+const MAX_ACKNOWLEDGEMENT_LEASES: usize = 64;
+
 fn validate_acknowledge_event_stream_request(
     message: &v1::AcknowledgeEventStreamRequest,
 ) -> Result<(), PublicWireError> {
-    validate_consumer_lease_request_parts(
-        &message.request_id,
-        message.selection.as_ref(),
-        message.event_id.as_ref(),
-        &message.lease_token,
-        message.history_incarnation,
-    )
+    request_id(&message.request_id)?;
+    validate_event_consumer_selection(message.selection.as_ref())?;
+    if message.history_incarnation == 0
+        || message.leases.is_empty()
+        || message.leases.len() > MAX_ACKNOWLEDGEMENT_LEASES
+    {
+        return Err(PublicWireError::InvalidValue);
+    }
+    let mut prior = None;
+    for lease in &message.leases {
+        let event_id = validate_event_id_value(lease.event_id.as_ref())?;
+        if lease.lease_token.len() != 32 || prior.is_some_and(|value| value >= event_id) {
+            return Err(PublicWireError::InvalidValue);
+        }
+        prior = Some(event_id);
+    }
+    Ok(())
 }
 
 fn validate_negative_acknowledge_event_stream_request(
@@ -9880,6 +9893,25 @@ fn validate_event_consumer_mutation_response(
         || v1::EventConsumerMutationResult::try_from(message.result).is_err()
     {
         return Err(PublicWireError::InvalidValue);
+    }
+    Ok(())
+}
+
+fn validate_acknowledge_event_stream_response(
+    message: &v1::AcknowledgeEventStreamResponse,
+) -> Result<(), PublicWireError> {
+    if message.acknowledgements.is_empty()
+        || message.acknowledgements.len() > MAX_ACKNOWLEDGEMENT_LEASES
+    {
+        return Err(PublicWireError::InvalidValue);
+    }
+    for acknowledgement in &message.acknowledgements {
+        validate_event_id_value(acknowledgement.event_id.as_ref())?;
+        if acknowledgement.result == v1::EventConsumerMutationResult::Unspecified as i32
+            || v1::EventConsumerMutationResult::try_from(acknowledgement.result).is_err()
+        {
+            return Err(PublicWireError::InvalidValue);
+        }
     }
     Ok(())
 }
@@ -10622,8 +10654,8 @@ impl_public_message!(
 impl_public_message!(
     v1::AcknowledgeEventStreamRequest,
     MAX_PUBLIC_REQUEST_BYTES,
-    5,
-    &[],
+    6,
+    &[6],
     &[],
     preflight_noop,
     validate_acknowledge_event_stream_request
@@ -10726,6 +10758,15 @@ impl_public_message!(
     &[],
     preflight_noop,
     validate_event_consumer_mutation_response
+);
+impl_public_message!(
+    v1::AcknowledgeEventStreamResponse,
+    MAX_PUBLIC_RESPONSE_BYTES,
+    1,
+    &[1],
+    &[],
+    preflight_noop,
+    validate_acknowledge_event_stream_response
 );
 impl_public_message!(
     v1::GetEventStreamConsumerStatusResponse,
@@ -12858,7 +12899,7 @@ pub const GENERATED_PUBLIC_VALIDATION_MESSAGES: &[GeneratedPublicValidationMessa
     GeneratedPublicValidationMessage { tag: 32, operation: "ExecuteProjectedQuery", request: "riffdb.app.v1.ExecuteProjectedQueryRequest", request_fields: 6, response: "riffdb.app.v1.ExecuteProjectedQueryResponse", response_fields: 8, request_bytes: 1048576, response_bytes: 4194304 },
     GeneratedPublicValidationMessage { tag: 33, operation: "DeployReactiveModule", request: "riffdb.app.v1.DeployReactiveModuleRequest", request_fields: 4, response: "riffdb.app.v1.DeployReactiveModuleResponse", response_fields: 3, request_bytes: 1048576, response_bytes: 4194304 },
     GeneratedPublicValidationMessage { tag: 34, operation: "ConsumeEventStream", request: "riffdb.v1.ConsumeEventStreamRequest", request_fields: 7, response: "riffdb.v1.ConsumeEventStreamResponse", response_fields: 5, request_bytes: 1048576, response_bytes: 4194304 },
-    GeneratedPublicValidationMessage { tag: 35, operation: "AcknowledgeEventStream", request: "riffdb.v1.AcknowledgeEventStreamRequest", request_fields: 5, response: "riffdb.v1.EventConsumerMutationResponse", response_fields: 1, request_bytes: 1048576, response_bytes: 4194304 },
+    GeneratedPublicValidationMessage { tag: 35, operation: "AcknowledgeEventStream", request: "riffdb.v1.AcknowledgeEventStreamRequest", request_fields: 4, response: "riffdb.v1.AcknowledgeEventStreamResponse", response_fields: 1, request_bytes: 1048576, response_bytes: 4194304 },
     GeneratedPublicValidationMessage { tag: 36, operation: "NegativeAcknowledgeEventStream", request: "riffdb.v1.NegativeAcknowledgeEventStreamRequest", request_fields: 6, response: "riffdb.v1.EventConsumerMutationResponse", response_fields: 1, request_bytes: 1048576, response_bytes: 4194304 },
     GeneratedPublicValidationMessage { tag: 37, operation: "SeekEventStreamConsumer", request: "riffdb.v1.SeekEventStreamConsumerRequest", request_fields: 4, response: "riffdb.v1.EventConsumerMutationResponse", response_fields: 1, request_bytes: 1048576, response_bytes: 4194304 },
     GeneratedPublicValidationMessage { tag: 38, operation: "RetireEventStreamConsumer", request: "riffdb.v1.RetireEventStreamConsumerRequest", request_fields: 2, response: "riffdb.v1.EventConsumerMutationResponse", response_fields: 1, request_bytes: 1048576, response_bytes: 4194304 },

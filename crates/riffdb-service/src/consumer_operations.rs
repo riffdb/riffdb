@@ -534,6 +534,152 @@ impl EventConsumerLeaseSelection {
     }
 }
 
+/// The most leases one acknowledgement carries: one pull's bound
+/// (`ADR-0421` decision 1).
+pub const MAX_ACKNOWLEDGEMENT_LEASES: usize = 64;
+
+/// One leased event and the token of its live attempt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EventLeaseEvidence {
+    event_id: EventId,
+    token: EventLeaseToken,
+}
+
+impl EventLeaseEvidence {
+    /// Joins one leased event and its attempt token.
+    #[must_use]
+    pub const fn new(event_id: EventId, token: EventLeaseToken) -> Self {
+        Self { event_id, token }
+    }
+    /// Leased event.
+    #[must_use]
+    pub const fn event_id(&self) -> EventId {
+        self.event_id
+    }
+    /// Attempt token.
+    #[must_use]
+    pub const fn token(&self) -> EventLeaseToken {
+        self.token
+    }
+}
+
+/// Acknowledges 1 to 64 leases of one consumer in strictly ascending
+/// `EventId` order; a single acknowledgement is a batch of one
+/// (`ADR-0421` decision 1). No cumulative form exists.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AcknowledgeEventStreamRequest {
+    selection: EventConsumerSelection,
+    leases: Vec<EventLeaseEvidence>,
+    history_incarnation: u64,
+}
+
+impl AcknowledgeEventStreamRequest {
+    /// Checks the lease count, their strict ascending order and the restore
+    /// fence.
+    pub fn new(
+        selection: EventConsumerSelection,
+        leases: Vec<EventLeaseEvidence>,
+        history_incarnation: u64,
+    ) -> Result<Self, ServiceDtoError> {
+        if history_incarnation == 0 {
+            return Err(ServiceDtoError::OutOfRange);
+        }
+        if leases.is_empty() {
+            return Err(ServiceDtoError::Empty);
+        }
+        if leases.len() > MAX_ACKNOWLEDGEMENT_LEASES {
+            return Err(ServiceDtoError::TooManyItems);
+        }
+        if !leases
+            .windows(2)
+            .all(|pair| pair[0].event_id < pair[1].event_id)
+        {
+            return Err(ServiceDtoError::InvalidShape);
+        }
+        Ok(Self {
+            selection,
+            leases,
+            history_incarnation,
+        })
+    }
+    /// Joins one exact lease as a batch of one.
+    #[must_use]
+    pub fn single(lease: EventConsumerLeaseSelection) -> Self {
+        Self {
+            leases: vec![EventLeaseEvidence::new(lease.event_id, lease.token)],
+            selection: lease.selection,
+            history_incarnation: lease.history_incarnation,
+        }
+    }
+    /// Exact consumer selection.
+    #[must_use]
+    pub const fn selection(&self) -> &EventConsumerSelection {
+        &self.selection
+    }
+    /// Leases in strictly ascending event order.
+    #[must_use]
+    pub fn leases(&self) -> &[EventLeaseEvidence] {
+        &self.leases
+    }
+    /// Restore fence carried by the pull response.
+    #[must_use]
+    pub const fn history_incarnation(&self) -> u64 {
+        self.history_incarnation
+    }
+}
+
+/// The answer for one acknowledged lease.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EventConsumerAcknowledgement {
+    event_id: EventId,
+    result: EventConsumerMutationResult,
+}
+
+impl EventConsumerAcknowledgement {
+    /// Joins one acknowledged event and its answer.
+    #[must_use]
+    pub const fn new(event_id: EventId, result: EventConsumerMutationResult) -> Self {
+        Self { event_id, result }
+    }
+    /// Acknowledged event.
+    #[must_use]
+    pub const fn event_id(&self) -> EventId {
+        self.event_id
+    }
+    /// Its answer.
+    #[must_use]
+    pub const fn result(&self) -> EventConsumerMutationResult {
+        self.result
+    }
+}
+
+/// One answer per acknowledged lease, in request order (`ADR-0421`
+/// decision 3).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AcknowledgeEventStreamResult {
+    acknowledgements: Vec<EventConsumerAcknowledgement>,
+}
+
+impl AcknowledgeEventStreamResult {
+    /// Joins one answer per lease; 1 to 64 entries.
+    pub fn new(
+        acknowledgements: Vec<EventConsumerAcknowledgement>,
+    ) -> Result<Self, ServiceDtoError> {
+        if acknowledgements.is_empty() {
+            return Err(ServiceDtoError::Empty);
+        }
+        if acknowledgements.len() > MAX_ACKNOWLEDGEMENT_LEASES {
+            return Err(ServiceDtoError::TooManyItems);
+        }
+        Ok(Self { acknowledgements })
+    }
+    /// Answers in request order.
+    #[must_use]
+    pub fn acknowledgements(&self) -> &[EventConsumerAcknowledgement] {
+        &self.acknowledgements
+    }
+}
+
 /// One negative acknowledgement with bounded retry delay.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NegativeAcknowledgeEventStreamRequest {
@@ -630,6 +776,9 @@ pub enum EventConsumerMutationResult {
     StaleLease,
     /// The attempt expired before this operation.
     LeaseExpired,
+    /// The event is at or before the checkpoint or already resolved; nothing
+    /// changed (`ADR-0421` decision 3).
+    AlreadyResolved,
 }
 
 /// Narrow lower-port exact identity with no storage record types.
@@ -791,6 +940,25 @@ pub enum EventConsumerPortRequest {
         /// Catalog-proven selected prefix ending at the acknowledged event.
         selected_prefix: Vec<EventId>,
     },
+    /// Acknowledge 1 to 64 leases as one net transition (`ADR-0421`).
+    AcknowledgeBatch {
+        /// Exact immutable consumer identity.
+        identity: EventConsumerPortIdentity,
+        /// Leases in strictly ascending event order.
+        leases: Vec<EventLeaseEvidence>,
+        /// Authoritative history incarnation used for prefix validation.
+        history_incarnation: u64,
+        /// Canonical acknowledgement transition time.
+        observed_at: Timestamp,
+        /// The checkpoint the selected prefix was read from.
+        prefix_after: EventConsumerCheckpoint,
+        /// Catalog-proven selected prefix after `prefix_after` through the
+        /// highest lease above it.
+        selected_prefix: Vec<EventId>,
+        /// For a row-policy-protected consumer, move-only current capability
+        /// and compiled row-policy authority.
+        policy: Option<AuthorizedQueryRowPolicyContextV1>,
+    },
     /// Negative acknowledgement with selected-prefix evidence.
     NegativeAcknowledge {
         /// Exact immutable consumer identity.
@@ -831,6 +999,7 @@ impl EventConsumerPortRequest {
             | Self::ProtectedAcknowledge { identity, .. }
             | Self::ProtectedNegativeAcknowledge { identity, .. }
             | Self::Acknowledge { identity, .. }
+            | Self::AcknowledgeBatch { identity, .. }
             | Self::NegativeAcknowledge { identity, .. }
             | Self::Seek { identity, .. }
             | Self::Retire { identity } => identity,
@@ -875,6 +1044,8 @@ pub enum EventConsumerPortResponse {
     },
     /// Mutation result.
     Mutated(EventConsumerMutationResult),
+    /// One answer per acknowledged lease, in request order.
+    Acknowledged(Vec<EventConsumerMutationResult>),
 }
 
 /// Closed public-service classification of exact lease validation.
@@ -936,12 +1107,13 @@ pub trait EventConsumerServiceApplication: Send + Sync {
         request: ConsumeEventStreamRequest,
     ) -> ServiceFuture<'_, ConsumeEventStreamResult>;
 
-    /// Acknowledges one exact live attempt.
+    /// Acknowledges 1 to 64 exact live attempts of one consumer, answering
+    /// each (`ADR-0421`).
     fn acknowledge_event_stream(
         &self,
         context: RequestContext,
-        request: EventConsumerLeaseSelection,
-    ) -> ServiceFuture<'_, EventConsumerMutationResult>;
+        request: AcknowledgeEventStreamRequest,
+    ) -> ServiceFuture<'_, AcknowledgeEventStreamResult>;
 
     /// Releases or dead-letters one exact live attempt.
     fn negative_acknowledge_event_stream(
@@ -999,24 +1171,15 @@ impl EventConsumerServiceApplication for RiffDbService {
     fn acknowledge_event_stream(
         &self,
         context: RequestContext,
-        request: EventConsumerLeaseSelection,
-    ) -> ServiceFuture<'_, EventConsumerMutationResult> {
+        request: AcknowledgeEventStreamRequest,
+    ) -> ServiceFuture<'_, AcknowledgeEventStreamResult> {
         let service = Arc::clone(&self.inner);
         let ingress = context.ingress();
         self.spawn_operation(
             context.control().fork(),
             ServiceOperationV1::AcknowledgeEventStream,
             ingress,
-            async move {
-                acknowledge(
-                    service,
-                    context,
-                    request,
-                    None,
-                    ServiceOperationV1::AcknowledgeEventStream,
-                )
-                .await
-            },
+            async move { acknowledge_batch(service, context, request).await },
         )
     }
 
@@ -3338,6 +3501,224 @@ async fn acknowledge(
         submit_consumer_mutation(&service, &context, &begun, &prepared, port_request).await
     };
     finish_mutation_response(&service, &context, &begun, response).await
+}
+
+/// Acknowledges 1 to 64 leases of one consumer (`ADR-0421` decisions 1 to
+/// 4): one prefix read from the inspected checkpoint through the highest
+/// lease above it, and one net transition evaluated under the writer lease.
+async fn acknowledge_batch(
+    service: Arc<RiffDbServiceInner>,
+    context: RequestContext,
+    request: AcknowledgeEventStreamRequest,
+) -> ServiceResult<AcknowledgeEventStreamResult> {
+    let operation = ServiceOperationV1::AcknowledgeEventStream;
+    if request.history_incarnation() != service.identity.history_incarnation() {
+        return Err(PublicError::history_incarnation_mismatch().into());
+    }
+    let AcknowledgeEventStreamRequest {
+        selection,
+        leases,
+        history_incarnation,
+    } = request;
+    let prepared = prepare_consumer(&service, &context, selection, operation).await?;
+    let begun = begin_consumer(
+        &service,
+        &context,
+        &prepared,
+        policy_request(&prepared, operation, 1)?,
+    )
+    .await?;
+    let answer = |results: Vec<EventConsumerMutationResult>| {
+        AcknowledgeEventStreamResult::new(
+            leases
+                .iter()
+                .zip(results)
+                .map(|(lease, result)| EventConsumerAcknowledgement::new(lease.event_id(), result))
+                .collect(),
+        )
+        .map_err(|_| service.internal_failure(operation, InternalDefect::ProofMismatch))
+    };
+    let status = match inspect_consumer(&service, &context, &begun, &prepared).await {
+        Ok(Some(status)) => status,
+        Ok(None) => {
+            let result = answer(vec![EventConsumerMutationResult::NotFound; leases.len()]);
+            finish_success(&service, &context, &begun).await?;
+            return result;
+        }
+        Err(failure) => return Err(finish_failure(&service, &context, &begun, failure).await),
+    };
+    let prefix_after = status.checkpoint();
+    let checkpoint = prepared.checkpoint_after(Some(&status));
+    let above = leases
+        .iter()
+        .map(EventLeaseEvidence::event_id)
+        .filter(|event_id| checkpoint.is_none_or(|after| *event_id > after))
+        .collect::<Vec<_>>();
+    // Every lease above the checkpoint must name a stream event inside the
+    // one prefix read from the checkpoint through the highest of them.
+    let prefix = match above.last() {
+        None => None,
+        Some(&highest) => {
+            match read_acknowledgement_prefix(
+                &service, &context, &begun, &prepared, checkpoint, highest,
+            )
+            .await
+            {
+                Ok(Some(prefix)) if prefix.selected().event_id() == highest => Some(prefix),
+                Ok(_) => {
+                    let failure = invalid_consumer_request();
+                    return Err(finish_failure(&service, &context, &begun, failure).await);
+                }
+                Err(failure) => {
+                    return Err(finish_failure(&service, &context, &begun, failure).await);
+                }
+            }
+        }
+    };
+    let selected_prefix = prefix
+        .as_ref()
+        .map_or_else(Vec::new, ReactiveAcknowledgementPrefix::event_ids);
+    if above
+        .iter()
+        .any(|event_id| selected_prefix.binary_search(event_id).is_err())
+    {
+        let failure = invalid_consumer_request();
+        return Err(finish_failure(&service, &context, &begun, failure).await);
+    }
+    let protected = begun
+        .initial_authorization()
+        .internal_row_policy_authority()
+        .is_some();
+    let entities = match prefix.as_ref().filter(|_| protected) {
+        None => Vec::new(),
+        Some(prefix) => {
+            let anchored = prefix
+                .identities()
+                .filter(|identity| above.binary_search(&identity.event_id()).is_ok())
+                .map(|identity| (identity.event_type_id(), identity.policy_anchor()))
+                .collect::<Vec<_>>();
+            match validate_event_policy_anchors(&service, &context, &prepared, &anchored).await {
+                Ok(entities) => entities,
+                Err(failure) => {
+                    return Err(finish_failure(&service, &context, &begun, failure).await);
+                }
+            }
+        }
+    };
+    let observed_at = match service
+        .providers
+        .consumer_clock
+        .as_ref()
+        .ok_or_else(|| service.internal_failure(operation, InternalDefect::ProofMismatch))
+        .and_then(|clock| {
+            clock
+                .now()
+                .map_err(|_| PublicError::storage_unavailable().into())
+        }) {
+        Ok(observed_at) => observed_at,
+        Err(failure) => return Err(finish_failure(&service, &context, &begun, failure).await),
+    };
+    let response = submit_consumer_acknowledgement_batch(
+        &service,
+        &context,
+        &begun,
+        &prepared,
+        protected.then_some(entities.as_slice()),
+        leases.clone(),
+        history_incarnation,
+        observed_at,
+        prefix_after,
+        selected_prefix,
+    )
+    .await;
+    match response {
+        Ok(EventConsumerPortResponse::Acknowledged(results)) if results.len() == leases.len() => {
+            let result = answer(results);
+            finish_success(&service, &context, &begun).await?;
+            result
+        }
+        Ok(_) => {
+            let failure = service.internal_failure(operation, InternalDefect::ProofMismatch);
+            Err(finish_failure(&service, &context, &begun, failure).await)
+        }
+        Err(failure) => Err(finish_failure(&service, &context, &begun, failure).await),
+    }
+}
+
+/// Submits one batched acknowledgement after a fresh authorization check
+/// immediately before writer admission; a protected consumer carries its
+/// current row-policy authority into the storage fence.
+#[allow(clippy::too_many_arguments)]
+async fn submit_consumer_acknowledgement_batch(
+    service: &RiffDbServiceInner,
+    context: &RequestContext,
+    begun: &BegunInvocation,
+    prepared: &PreparedConsumer,
+    protected_entities: Option<&[EntityTypeId]>,
+    leases: Vec<EventLeaseEvidence>,
+    history_incarnation: u64,
+    observed_at: Timestamp,
+    prefix_after: EventConsumerCheckpoint,
+    selected_prefix: Vec<EventId>,
+) -> ServiceResult<EventConsumerPortResponse> {
+    let operation = begun.initial_authorization().operation();
+    let port = service
+        .providers
+        .event_consumers
+        .as_ref()
+        .ok_or_else(|| service.internal_failure(operation, InternalDefect::ProofMismatch))?;
+    let permit = wait_with_control(
+        context.control(),
+        service.providers.deadline_scheduler.as_ref(),
+        port.reserve_event_consumer(context.control()),
+    )
+    .await
+    .map_err(controlled_failure)?
+    .map_err(map_admission)?;
+    let authorization = begun.reauthorize(service, context).await?;
+    ensure_consumer_authorization(service, &authorization, operation, prepared)?;
+    let identity = prepared.port_identity_for(context, &authorization);
+    if identity.principal.is_some() != protected_entities.is_some() {
+        return Err(PublicError::authorization_denied().into());
+    }
+    let policy = match protected_entities {
+        None => None,
+        Some(entities) => Some(
+            resolve_authorized_event_row_policy_context(
+                &authorization,
+                prepared.catalog.bundle().bundle(),
+                entities,
+            )
+            .map_err(|_| service.internal_failure(operation, InternalDefect::ProofMismatch))?
+            .ok_or_else(|| service.internal_failure(operation, InternalDefect::ProofMismatch))?,
+        ),
+    };
+    let receipt = permit
+        .submit(EventConsumerPortRequest::AcknowledgeBatch {
+            identity,
+            leases,
+            history_incarnation,
+            observed_at,
+            prefix_after,
+            selected_prefix,
+            policy,
+        })
+        .map_err(map_admission)?;
+    match receipt.completion().await {
+        Ok(Ok(response)) => Ok(response),
+        Ok(Err(EventConsumerPortError::OutcomeUnknown)) => {
+            Err(PublicError::outcome_unknown().into())
+        }
+        Ok(Err(EventConsumerPortError::StorageCapacity(reason))) => {
+            Err(service.storage_capacity_refusal(reason).into())
+        }
+        Ok(Err(EventConsumerPortError::Unavailable)) | Err(PortDriverStopped) => {
+            Err(PublicError::storage_unavailable().into())
+        }
+        Ok(Err(EventConsumerPortError::Integrity)) => {
+            Err(service.internal_failure(operation, InternalDefect::ProofMismatch))
+        }
+    }
 }
 
 async fn seek(

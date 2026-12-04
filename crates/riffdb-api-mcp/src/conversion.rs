@@ -621,7 +621,24 @@ pub enum McpFixedToolRequest {
         /// Long-poll bound.
         maximum_wait_nanos: u64,
     },
-    /// `riffdb_event_ack` or `riffdb_event_nack`.
+    /// `riffdb_event_ack`: 1 to 64 leases of one consumer in strictly
+    /// ascending order (`ADR-0421`).
+    EventAck {
+        /// Exact reactive-module hash.
+        module_hash: [u8; 32],
+        /// Exact stream operation name.
+        operation_name: String,
+        /// Natural symbolic parameters.
+        parameters: Map<String, Value>,
+        /// Durable consumer name.
+        consumer_name: String,
+        /// Each leased event's commit sequence and ordinal, with its opaque
+        /// attempt token.
+        leases: Vec<((u64, u32), Vec<u8>)>,
+        /// Restore-incarnation fence.
+        history_incarnation: u64,
+    },
+    /// `riffdb_event_nack`.
     EventLeaseMutation {
         /// True for negative acknowledge.
         nack: bool,
@@ -938,10 +955,37 @@ pub fn decode_fixed_tool_request(
                 maximum_wait_nanos: request.maximum_wait_nanos,
             })
         }
-        21 | 22 => {
+        21 => {
+            let request: RawEventAck = arguments.deserialize().map_err(conversion)?;
+            if request.leases.is_empty() || request.leases.len() > MAX_EVENT_ACK_LEASES {
+                return Err(McpConversionError);
+            }
+            let leases = request
+                .leases
+                .iter()
+                .map(|lease| {
+                    Ok((
+                        parse_event_id(&lease.event_id)?,
+                        parse_hex_bytes(&lease.lease_token)?,
+                    ))
+                })
+                .collect::<Result<Vec<_>, McpConversionError>>()?;
+            if !leases.windows(2).all(|pair| pair[0].0 < pair[1].0) {
+                return Err(McpConversionError);
+            }
+            Ok(McpFixedToolRequest::EventAck {
+                module_hash: parse_hash32(&request.module_hash)?,
+                operation_name: request.operation_name,
+                parameters: request.parameters,
+                consumer_name: request.consumer_name,
+                leases,
+                history_incarnation: parse_u64(&request.history_incarnation)?,
+            })
+        }
+        22 => {
             let request: RawEventLease = arguments.deserialize().map_err(conversion)?;
             Ok(McpFixedToolRequest::EventLeaseMutation {
-                nack: tag == 22,
+                nack: true,
                 module_hash: parse_hash32(&request.module_hash)?,
                 operation_name: request.operation_name,
                 parameters: request.parameters,
@@ -1758,6 +1802,28 @@ struct RawContextualReaction {
     expected_contract_version: Option<String>,
 }
 
+/// The most leases one `riffdb_event_ack` call carries (`ADR-0421`).
+pub const MAX_EVENT_ACK_LEASES: usize = 64;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawEventAck {
+    module_hash: String,
+    operation_name: String,
+    #[serde(default)]
+    parameters: Map<String, Value>,
+    consumer_name: String,
+    leases: Vec<RawEventLeaseEvidence>,
+    history_incarnation: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawEventLeaseEvidence {
+    event_id: String,
+    lease_token: String,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawEventLease {
@@ -2236,6 +2302,50 @@ mod tests {
 
     fn arguments(value: Value) -> McpToolArguments {
         McpToolArguments::from_validated(value)
+    }
+
+    fn event_ack(leases: Vec<Value>) -> McpToolArguments {
+        arguments(json!({
+            "module_hash": "11".repeat(32),
+            "operation_name": "RowChanges",
+            "parameters": {},
+            "consumer_name": "worker",
+            "leases": leases,
+            "history_incarnation": "1",
+        }))
+    }
+
+    fn lease(event_id: &str) -> Value {
+        json!({"event_id": event_id, "lease_token": "ab".repeat(32)})
+    }
+
+    // req: CON-005, CON-008
+    #[test]
+    fn event_ack_decodes_one_ascending_batch_and_refuses_every_other_shape() {
+        let Ok(McpFixedToolRequest::EventAck { leases, .. }) = decode_fixed_tool_request(
+            21,
+            &event_ack(vec![lease("7:0"), lease("7:1"), lease("9:0")]),
+        ) else {
+            panic!("an ascending batch decodes");
+        };
+        assert_eq!(
+            leases
+                .iter()
+                .map(|(event_id, _)| *event_id)
+                .collect::<Vec<_>>(),
+            vec![(7, 0), (7, 1), (9, 0)]
+        );
+        let oversized = (1..=65)
+            .map(|sequence| lease(&format!("{sequence}:0")))
+            .collect();
+        for refused in [
+            Vec::new(),
+            oversized,
+            vec![lease("9:0"), lease("7:0")],
+            vec![lease("7:0"), lease("7:0")],
+        ] {
+            assert!(decode_fixed_tool_request(21, &event_ack(refused)).is_err());
+        }
     }
 
     #[test]

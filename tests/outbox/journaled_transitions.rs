@@ -475,19 +475,26 @@ async fn consume(
                     v1::AcknowledgeEventStreamRequest {
                         request_id: request_id()?,
                         selection: Some(consumer_selection(&module_hash, 0)),
-                        event_id: Some(event_id),
-                        lease_token: consumed.lease_token,
                         history_incarnation: event.history_incarnation.max(history_incarnation),
+                        leases: vec![v1::EventLeaseEvidence {
+                            event_id: Some(event_id),
+                            lease_token: consumed.lease_token,
+                        }],
                     },
                     &metadata,
                 ),
             )
             .await?;
             ack_latencies.push(sent.elapsed());
-            if result.result != v1::EventConsumerMutationResult::Applied as i32 {
+            let results = result
+                .acknowledgements
+                .iter()
+                .map(|answer| answer.result)
+                .collect::<Vec<_>>();
+            if results != [v1::EventConsumerMutationResult::Applied as i32] {
                 return Err(failure(format!(
-                    "acknowledging event {} returned {}",
-                    event_id.commit_sequence, result.result
+                    "acknowledging event {} returned {results:?}",
+                    event_id.commit_sequence
                 )));
             }
             acknowledged.push(event_id.commit_sequence);

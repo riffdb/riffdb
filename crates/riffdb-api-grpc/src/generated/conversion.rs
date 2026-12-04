@@ -42,7 +42,8 @@ use riffdb_service::{
     DiscoverCommandToolsResult, DiscoverCommandToolsResultRef, DiscoverResourcesRequest,
     DiscoverResourcesResult, DiscoverResourcesResultRef, DiscoveryCatalogFence,
     DiscoveryCatalogStateRef, DiscoveryRepresentation, EventConsumerCheckpoint,
-    EventConsumerLeaseSelection, EventConsumerMutationResult, EventConsumerProgressCursor,
+    AcknowledgeEventStreamRequest, AcknowledgeEventStreamResult, EventConsumerLeaseSelection,
+    EventConsumerMutationResult, EventConsumerProgressCursor, EventLeaseEvidence,
     EventConsumerPublicStatus, EventConsumerPullDisposition, EventConsumerSelection,
     EventConsumerStatus, EventPartitionComponent, EventSelection, ExecuteCommandRequest,
     ExecuteCommandResult, ExecuteContextualReactionRequest, ExecuteSymbolicQueryRequest,
@@ -2441,19 +2442,32 @@ fn event_consumer_lease_from_parts(
     .map_err(|_| invalid_request())
 }
 
-/// Converts one acknowledgement request.
+/// Converts one acknowledgement request: 1 to 64 leases of one consumer in
+/// strictly ascending order (`ADR-0421`).
 pub fn acknowledge_event_stream_request_from_proto(
     value: v1::AcknowledgeEventStreamRequest,
-) -> Result<(RequestId, EventConsumerLeaseSelection), Status> {
-    Ok((
-        request_id_from_bytes(&value.request_id)?,
-        event_consumer_lease_from_parts(
-            value.selection,
-            value.event_id,
-            value.lease_token,
-            value.history_incarnation,
-        )?,
-    ))
+) -> Result<(RequestId, AcknowledgeEventStreamRequest), Status> {
+    let request_id = request_id_from_bytes(&value.request_id)?;
+    if value.leases.len() > riffdb_service::MAX_ACKNOWLEDGEMENT_LEASES {
+        return Err(invalid_request());
+    }
+    let leases = value
+        .leases
+        .into_iter()
+        .map(|lease| {
+            Ok(EventLeaseEvidence::new(
+                event_id_from_proto(lease.event_id.ok_or_else(invalid_request)?)?,
+                lease_token_from_bytes(lease.lease_token)?,
+            ))
+        })
+        .collect::<Result<Vec<_>, Status>>()?;
+    let request = AcknowledgeEventStreamRequest::new(
+        event_consumer_selection_from_proto(value.selection.ok_or_else(invalid_request)?)?,
+        leases,
+        value.history_incarnation,
+    )
+    .map_err(|_| invalid_request())?;
+    Ok((request_id, request))
 }
 
 /// Converts one negative acknowledgement request.
@@ -2818,9 +2832,28 @@ pub fn event_consumer_mutation_result_to_proto(
         }
         EventConsumerMutationResult::StaleLease => v1::EventConsumerMutationResult::StaleLease,
         EventConsumerMutationResult::LeaseExpired => v1::EventConsumerMutationResult::LeaseExpired,
+        EventConsumerMutationResult::AlreadyResolved => {
+            v1::EventConsumerMutationResult::AlreadyResolved
+        }
     };
     v1::EventConsumerMutationResponse {
         result: result as i32,
+    }
+}
+
+/// Converts one answer per acknowledged lease, in request order.
+pub fn acknowledge_event_stream_result_to_proto(
+    result: &AcknowledgeEventStreamResult,
+) -> v1::AcknowledgeEventStreamResponse {
+    v1::AcknowledgeEventStreamResponse {
+        acknowledgements: result
+            .acknowledgements()
+            .iter()
+            .map(|acknowledgement| v1::EventConsumerAcknowledgement {
+                event_id: Some(event_id_to_proto(acknowledgement.event_id())),
+                result: event_consumer_mutation_result_to_proto(acknowledgement.result()).result,
+            })
+            .collect(),
     }
 }
 

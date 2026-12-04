@@ -560,6 +560,7 @@ export interface ReactiveConsumerStatus {
 
 export type ReactiveEventMutationResult =
   | "applied"
+  | "already_resolved"
   | "state_changed"
   | "not_found"
   | "outstanding_lease"
@@ -926,13 +927,28 @@ export class CliApplicationTransport {
     args.push(
       "event", action, "--module-hash", request.reactiveModuleHash,
       "--operation", request.operationName, "--consumer-name", request.consumerName,
-      "--event-id", expectBoundedString(delivery.eventId, 64),
-      "--lease-token", expectHash(delivery.leaseToken),
-      "--history-incarnation", delivery.historyIncarnation.toString(),
     );
+    const eventId = expectBoundedString(delivery.eventId, 64);
+    const leaseToken = expectHash(delivery.leaseToken);
+    if (action === "ack") {
+      // ADR-0421: `event ack` takes the batch as repeated `--lease`; one
+      // delivery is a batch of one, answered by its one entry.
+      args.push("--lease", `${eventId}=${leaseToken}`);
+    } else {
+      args.push("--event-id", eventId, "--lease-token", leaseToken);
+    }
+    args.push("--history-incarnation", delivery.historyIncarnation.toString());
     if (action === "nack") args.push("--retry-delay-nanos", String(delay * 1_000_000));
     addReactiveParameters(args, request.parameters, request.parameterSchema);
-    return decodeEventMutationResult((await this.invokeArguments(args, true)).result);
+    const result = (await this.invokeArguments(args, true)).result;
+    if (action === "ack") {
+      const answers = expectArray(exactObject(result).acknowledgements);
+      if (answers.length !== 1 || exactObject(answers[0]).event_id !== eventId) {
+        throw new Error("invalid RiffDB consumer mutation result");
+      }
+      return decodeEventMutationResult(answers[0]);
+    }
+    return decodeEventMutationResult(result);
   }
 
   private async mutateContextualItem<P>(
@@ -2851,7 +2867,8 @@ function decodeReactiveConsumerStatus(value: unknown): ReactiveConsumerStatus {
 function decodeEventMutationResult(value: unknown): ReactiveEventMutationResult {
   const result = expectSymbol(exactObject(value).result);
   if (result === "applied" || result === "state_changed" || result === "not_found"
-    || result === "outstanding_lease" || result === "stale_lease" || result === "lease_expired") {
+    || result === "outstanding_lease" || result === "stale_lease" || result === "lease_expired"
+    || result === "already_resolved") {
     return result;
   }
   throw new Error("invalid RiffDB consumer mutation result");

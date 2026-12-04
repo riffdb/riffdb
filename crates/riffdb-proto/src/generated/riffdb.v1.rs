@@ -5344,18 +5344,23 @@ pub struct ConsumeEventStreamResponse {
     #[prost(enumeration = "EventConsumerPullDisposition", tag = "5")]
     pub disposition: i32,
 }
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct EventLeaseEvidence {
+    #[prost(message, optional, tag = "1")]
+    pub event_id: ::core::option::Option<EventId>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub lease_token: ::prost::alloc::vec::Vec<u8>,
+}
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct AcknowledgeEventStreamRequest {
     #[prost(bytes = "vec", tag = "1")]
     pub request_id: ::prost::alloc::vec::Vec<u8>,
     #[prost(message, optional, tag = "2")]
     pub selection: ::core::option::Option<EventConsumerSelection>,
-    #[prost(message, optional, tag = "3")]
-    pub event_id: ::core::option::Option<EventId>,
-    #[prost(bytes = "vec", tag = "4")]
-    pub lease_token: ::prost::alloc::vec::Vec<u8>,
     #[prost(uint64, tag = "5")]
     pub history_incarnation: u64,
+    #[prost(message, repeated, tag = "6")]
+    pub leases: ::prost::alloc::vec::Vec<EventLeaseEvidence>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct NegativeAcknowledgeEventStreamRequest {
@@ -5401,6 +5406,18 @@ pub struct GetEventStreamConsumerStatusRequest {
 pub struct EventConsumerMutationResponse {
     #[prost(enumeration = "EventConsumerMutationResult", tag = "1")]
     pub result: i32,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct EventConsumerAcknowledgement {
+    #[prost(message, optional, tag = "1")]
+    pub event_id: ::core::option::Option<EventId>,
+    #[prost(enumeration = "EventConsumerMutationResult", tag = "2")]
+    pub result: i32,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AcknowledgeEventStreamResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub acknowledgements: ::prost::alloc::vec::Vec<EventConsumerAcknowledgement>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GetEventStreamConsumerStatusResponse {
@@ -5616,6 +5633,7 @@ pub enum EventConsumerMutationResult {
     OutstandingLease = 4,
     StaleLease = 5,
     LeaseExpired = 6,
+    AlreadyResolved = 7,
 }
 impl EventConsumerMutationResult {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -5631,6 +5649,7 @@ impl EventConsumerMutationResult {
             Self::OutstandingLease => "EVENT_CONSUMER_MUTATION_RESULT_OUTSTANDING_LEASE",
             Self::StaleLease => "EVENT_CONSUMER_MUTATION_RESULT_STALE_LEASE",
             Self::LeaseExpired => "EVENT_CONSUMER_MUTATION_RESULT_LEASE_EXPIRED",
+            Self::AlreadyResolved => "EVENT_CONSUMER_MUTATION_RESULT_ALREADY_RESOLVED",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -5645,6 +5664,9 @@ impl EventConsumerMutationResult {
             }
             "EVENT_CONSUMER_MUTATION_RESULT_STALE_LEASE" => Some(Self::StaleLease),
             "EVENT_CONSUMER_MUTATION_RESULT_LEASE_EXPIRED" => Some(Self::LeaseExpired),
+            "EVENT_CONSUMER_MUTATION_RESULT_ALREADY_RESOLVED" => {
+                Some(Self::AlreadyResolved)
+            }
             _ => None,
         }
     }

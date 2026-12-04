@@ -1293,14 +1293,16 @@ pub(crate) enum EventCommand {
         #[arg(long, value_name = "BASE64_CURSOR")]
         progress_cursor: Option<String>,
     },
-    /// Acknowledges one exact live event lease.
+    /// Acknowledges 1 to 64 ascending live leases in one request
     Ack {
         #[command(flatten)]
         consumer: EventConsumerArgs,
-        #[arg(long, value_name = "COMMIT:ORDINAL")]
-        event_id: String,
-        #[arg(long, value_name = "64_HEX_CHARS")]
-        lease_token: String,
+        #[arg(
+            long = "lease",
+            required = true,
+            value_name = "COMMIT:ORDINAL=64_HEX_CHARS"
+        )]
+        leases: Vec<String>,
         #[arg(long, value_name = "INCARNATION")]
         history_incarnation: String,
     },

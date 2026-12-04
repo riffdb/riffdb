@@ -286,17 +286,23 @@ async fn consume(client: &mut RiffDbClient, module_hash: &[u8], consumer: &CallM
                     v1::AcknowledgeEventStreamRequest {
                         request_id: generate_capability_id().unwrap().into_bytes().to_vec(),
                         selection: Some(selection(module_hash)),
-                        event_id: event.event_id,
-                        lease_token: consumed.lease_token,
                         history_incarnation: event.history_incarnation,
+                        leases: vec![v1::EventLeaseEvidence {
+                            event_id: event.event_id,
+                            lease_token: consumed.lease_token,
+                        }],
                     },
                     consumer,
                 )
                 .await
                 .unwrap();
             assert_eq!(
-                result.result,
-                v1::EventConsumerMutationResult::Applied as i32
+                result
+                    .acknowledgements
+                    .iter()
+                    .map(|answer| answer.result)
+                    .collect::<Vec<_>>(),
+                vec![v1::EventConsumerMutationResult::Applied as i32]
             );
             acknowledged += 1;
         }
