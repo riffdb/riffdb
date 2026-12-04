@@ -45639,3 +45639,46 @@ work_packages:
     interface_safety: No request field, flag, tool argument, option or contract construct can skip the selection filter, set its ceiling, or learn a hidden candidate's key, count or position.
     scale: At most 256 inspected entries and their bounded probes per evaluation, three evaluations, and one writer recheck of the same set; nothing scales with hidden population.
   human_review_triggers: *id001
+- id: WP-1024
+  name: Language front ends refuse malformed or over-deep source with located diagnostics
+  tier: surface
+  depends_on: []
+  objective: After acceptance of ADR-0426, replace two contract compiler panics with their
+    diagnostics (decisions 1 and 2), give contract, RiffQL and reactive expressions one 32-level
+    depth rule enforced at the parser (decisions 3 and 4), make the RiffQL canonical round trip total
+    (decision 5), span RDB-QP001 at its literal (decision 6), locate contract explain diagnostics
+    at path, line and column (decision 7), and span list bounds separately (decision 8).
+  requirements: [RQL-001, RQL-005, CMP-010, CMP-011, CMP-012]
+  required_adrs: [ADR-0426, ADR-0002, ADR-0051]
+  allowed_paths:
+  - work_packages.yaml
+  - adr/0426-language-front-ends-refuse-malformed-source-with-located-diagnostics.md
+  - crates/riffdb-contract-syntax/**
+  - crates/riffdb-contract-compiler/**
+  - crates/riffdb-riffql-syntax/**
+  - crates/riffdb-reactive-syntax/**
+  - crates/riffdb-query-compiler/**
+  - crates/riffdb-query-module/**
+  - crates/riffdb-diagnostics/**
+  - crates/riffdb-catalog/src/query_module.rs
+  - crates/riffdb-cli/**
+  - fixtures/compatibility/operation-adapters-v1/riffdb-cli/app.rs.in
+  - fixtures/compatibility/public-adapter-freeze-v1.tsv
+  - fixtures/riffql/**
+  - docs/**
+  deliverables:
+  - "Decisions 1 and 2: index option fields resolved by id, and reference partition routes compared only at matching arity, each refused with its existing diagnostic."
+  - "Decisions 3 and 4: the shared depth rule in the contract parser, MAX_EXPRESSION_DEPTH in RiffQL and MAX_PREDICATE_DEPTH in reactive, and the expression_nesting bound resource."
+  - "Decision 5: \\b and \\f in the RiffQL formatter and QueryModuleErrorKind::CanonicalFormMismatch (RDB-QM011)."
+  - "Decisions 6 to 8: the RDB-QP001 literal span, contract explain locations from the regenerated CLI adapter, and per-bound list spans."
+  - "Proofs OBL-0426-1 to 8, the seven RED tests run RED on main first, and the handbook pages for the new limits and locations."
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1024
+  - ./scripts/ci-all
+  exit_gate: A real riffdbd refuses an 8,000-term RiffQL && chain with RDB-QS006 on query check and
+    RDB-QUERY-0101 on module deploy and keeps serving, and every RED test in language_front_end_regressions.rs passes
+    un-ignored.
+  standing_design_tests:
+    interface_safety: No option, flag or request field can raise or skip an expression depth bound, and no source reaches a panic or abort in a front end.
+    scale: Expression trees and every recursion over them are bounded by 32 levels, tracked in constant work per operator while parsing.
+  human_review_triggers: *id001

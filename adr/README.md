@@ -458,6 +458,7 @@ record with no front matter.
 | [0423](0423-deterministic-simulation-of-the-control-plane-and-data-plane-seam.md) | Deterministic Simulation Of The Control Plane And Data Plane Seam | Accepted | guarantee |
 | [0424](0424-a-command-releases-no-row-its-binding-policy-hides.md) | A Command Releases No Row Its Binding Policy Hides | Accepted | guarantee |
 | [0425](0425-indexed-selection-chooses-only-among-rows-its-policy-admits.md) | Indexed Selection Chooses Only Among Rows Its Policy Admits | Accepted | guarantee |
+| [0426](0426-language-front-ends-refuse-malformed-source-with-located-diagnostics.md) | Language Front Ends Refuse Malformed Source With Located Diagnostics | Accepted | surface |
 <!-- adr-index:end -->
 
 The human architecture review on 2026-07-12 approved the direction represented
