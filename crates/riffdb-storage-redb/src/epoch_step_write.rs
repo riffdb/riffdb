@@ -231,6 +231,30 @@ impl riffdb_storage_api::EpochStepPort for RedbOperationalPorts {
     }
 }
 
+/// The `Active` row at a `Continue` step's successor lineage. The same
+/// primary keeps its outstanding accepted-loss permissions across its own
+/// restart, each re-stamped to the new epoch (ADR-0410 Amendment 8 decision
+/// 10.5, as WP-984 reads it with decision 10.2: a `Continue` of the same
+/// primary is no lapsing designation; a `Fork` writes another store's row).
+fn continued_admission(
+    successor: riffdb_storage_api::ChangelogLineageV3,
+    carried: &[riffdb_storage_api::AcceptedLossPermissionV1],
+) -> Result<ReplicationPrimaryAdmissionV1, StorageError> {
+    let epoch = successor.leadership_epoch();
+    let entries = carried
+        .iter()
+        .map(|entry| {
+            riffdb_storage_api::AcceptedLossPermissionV1::new(
+                entry.node_id(),
+                entry.predecessor_incarnation(),
+                epoch,
+            )
+        })
+        .collect();
+    ReplicationPrimaryAdmissionV1::active_with_permissions(successor, entries)
+        .map_err(|_| corrupt())
+}
+
 fn stage(
     transaction: &redb::WriteTransaction,
     request: EpochStepRequestV1,
@@ -242,6 +266,7 @@ fn stage(
     if lineage.catalog_digest() != riffdb_storage_api::AuthoritativeStateCatalogV3.digest() {
         return refused(Refusal::NotCatalogV3);
     }
+    let carried;
     {
         let meta = transaction.open_table(META).map_err(table_error)?;
         let follower = meta
@@ -257,11 +282,13 @@ fn stage(
             return refused(Refusal::AttachedFollower);
         }
         drop(follower);
-        match crate::primary_admission_roots::read(&meta)? {
-            Some(admission) if admission.fence().is_none() && admission.lineage() == lineage => {}
+        carried = match crate::primary_admission_roots::read(&meta)? {
+            Some(admission) if admission.fence().is_none() && admission.lineage() == lineage => {
+                admission.accepted_loss_permissions().to_vec()
+            }
             Some(admission) if admission.fence().is_some() => return refused(Refusal::Fenced),
             _ => return Err(corrupt()),
-        }
+        };
     }
     if lineage.history_incarnation() != request.history_incarnation {
         return refused(Refusal::IncarnationMismatch);
@@ -319,10 +346,10 @@ fn stage(
             AuthoritativeNamespaceV2::ReplicationPrimaryAdmission
                 .metadata_key()
                 .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?,
-            encode_replication_primary_admission(
-                &ReplicationPrimaryAdmissionV1::active_catalog_bound(successor.lineage())
-                    .map_err(|_| corrupt())?,
-            )
+            encode_replication_primary_admission(&continued_admission(
+                successor.lineage(),
+                &carried,
+            )?)
             .map_err(codec_error)?,
         ),
     ];

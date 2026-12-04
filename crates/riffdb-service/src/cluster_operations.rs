@@ -37,7 +37,7 @@ use crate::{
 pub const MAX_CLUSTER_MEMBER_TEXT_BYTES: usize = 253;
 
 /// Most member records one status carries: twice the voter limit.
-pub const MAX_CLUSTER_MEMBERS: usize = 2 * riffdb_types::MAX_REPLICATION_VOTERS_V1;
+pub const MAX_CLUSTER_MEMBERS: usize = riffdb_types::MAX_CLUSTER_MEMBERS_V1;
 
 /// The acknowledgement mode of a replicated policy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -181,6 +181,10 @@ pub enum ClusterChange {
         /// acknowledgement; recorded only when such a loss is possible.
         accept_loss: bool,
     },
+    /// `follower rebootstrap <node>` (ADR-0410 Amendment 8 decision 10):
+    /// commits an audited accepted-loss permission for a member answered
+    /// `HISTORY_DIVERGED`, which its next open past its fork point consumes.
+    RebootstrapMember(NonZeroU64),
 }
 
 /// A checked `ChangeCluster` request.
@@ -253,6 +257,8 @@ pub struct ClusterOperator {
     pub capability_revision: NonZeroU64,
     /// The ingress the request arrived by.
     pub ingress: ServiceIngressKindV1,
+    /// The request's id, a permission's replay key.
+    pub request_id: riffdb_types::RequestId,
 }
 
 impl ClusterOperator {
@@ -264,6 +270,7 @@ impl ClusterOperator {
             capability_id: principal.capability_id(),
             capability_revision: principal.capability_revision(),
             ingress: context.ingress(),
+            request_id: context.request_id(),
         }
     }
 }
@@ -448,14 +455,25 @@ async fn run(
             AuditClass::ControlPlaneMutation,
         ),
     };
-    let begun = service
-        .begin_invocation(
-            &context,
-            policy.clone(),
-            ServiceAuditTargetsV1::empty(),
-            AuditScope::Intrinsic,
-        )
-        .await?;
+    // ADR-0410 Amendment 8 decision 10.5: a `follower rebootstrap` whose
+    // `Started` row is already durable (a retry after outcome_unknown or a
+    // crash) is replayed under that row; its permission is idempotent by
+    // request id, so the replay re-derives the recorded outcome.
+    let replayable = matches!(change, Some(ClusterChange::RebootstrapMember(_)));
+    let begun = if replayable {
+        service
+            .begin_replayable_invocation(&context, policy.clone(), ServiceAuditTargetsV1::empty())
+            .await?
+    } else {
+        service
+            .begin_invocation(
+                &context,
+                policy.clone(),
+                ServiceAuditTargetsV1::empty(),
+                AuditScope::Intrinsic,
+            )
+            .await?
+    };
     let mutation = change.is_some();
     let (result, submitted) = attempt(&service, &context, &policy, class, &begun, change).await;
     let phase = match (&result, submitted) {
@@ -467,10 +485,21 @@ async fn run(
         }
         (Err(_), _) => ServiceAuditPhaseV1::Failed,
     };
-    if let Err(audit_failure) = begun
-        .finish(&service, &context, phase, ServiceAuditLinkV1::None)
-        .await
-    {
+    let finished = if begun.replayed() {
+        // Only a found permission settles the replayed request's row; any
+        // other answer leaves it to the request it replays.
+        if matches!(result, Ok(ClusterResult::Status(_))) {
+            begun.finish_replay(&service, &context, phase).await
+        } else {
+            begun.leave_replayed_start_open();
+            Ok(())
+        }
+    } else {
+        begun
+            .finish(&service, &context, phase, ServiceAuditLinkV1::None)
+            .await
+    };
+    if let Err(audit_failure) = finished {
         service.note_audit_failure_with_cause(begun.operation(), audit_failure.cause());
         return Err(if submitted && mutation {
             PublicError::outcome_unknown().into()

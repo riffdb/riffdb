@@ -125,30 +125,66 @@ pub fn decode_primary_fence_administration_v2(
         catalog_fencing_v2_from_wire,
     )
 }
-/// Encodes explicit catalog-V3 Active or complete Fenced evidence.
+/// Encodes explicit catalog-V3 Active (with its accepted-loss permissions),
+/// complete Fenced, or handed-off evidence (ADR-0387 Amendment 4).
 pub fn encode_replication_primary_admission_v2(
     value: &Admission,
 ) -> Result<CanonicalStoredEnvelopeV1, DurableCodecError> {
     catalog_fencing_require_v3(value.lineage())?;
     use wire::replication_primary_admission_v2::{Active, State};
-    let state = match value.fence() {
-        Some(fence) => State::Fenced(Box::new(catalog_fencing_v2_to_wire(fence))),
-        None => {
-            let lineage = value.lineage();
-            State::Active(Active {
-                database_id: lineage.database_id().as_bytes().to_vec(),
-                history_incarnation: lineage.history_incarnation(),
-                leadership_epoch: lineage.leadership_epoch().get(),
-                catalog_digest: lineage.catalog_digest().to_vec(),
-            })
-        }
+    let lineage = value.lineage();
+    let state = match (value.fence(), value.handoff()) {
+        (Some(fence), _) => State::Fenced(Box::new(catalog_fencing_v2_to_wire(fence))),
+        (None, Some(handoff)) => State::HandedOff(wire::ControlHandoffV1 {
+            database_id: lineage.database_id().as_bytes().to_vec(),
+            history_incarnation: lineage.history_incarnation(),
+            catalog_digest: lineage.catalog_digest().to_vec(),
+            designation_epoch: lineage.leadership_epoch().get(),
+            handoff: Some(encode_position(handoff.handoff())),
+        }),
+        (None, None) => State::Active(Active {
+            database_id: lineage.database_id().as_bytes().to_vec(),
+            history_incarnation: lineage.history_incarnation(),
+            leadership_epoch: lineage.leadership_epoch().get(),
+            catalog_digest: lineage.catalog_digest().to_vec(),
+            accepted_loss_permissions: value
+                .accepted_loss_permissions()
+                .iter()
+                .map(|permission| {
+                    wire::stored_replication_administration_v1::AcceptedLossPermission {
+                        node_id: permission.node_id().get(),
+                        predecessor_incarnation: permission
+                            .predecessor_incarnation()
+                            .map(std::num::NonZeroU64::get),
+                        primary_epoch: permission.primary_epoch().get(),
+                    }
+                })
+                .collect(),
+        }),
     };
     encode_message(
         ADMISSION_V2,
         &wire::ReplicationPrimaryAdmissionV2 { state: Some(state) },
     )
 }
-/// Refuses missing/foreign catalog, mixed versions and contradictory identities.
+fn admission_lineage(
+    database_id: Vec<u8>,
+    history_incarnation: u64,
+    leadership_epoch: u64,
+    catalog_digest: Vec<u8>,
+) -> Result<ChangelogLineageV3, DurableCodecError> {
+    let digest = catalog_fencing_v3_digest(catalog_digest)?;
+    ChangelogLineageV3::new_with_catalog(
+        DatabaseId::from_bytes(fixed(database_id)?).map_err(|_| DurableCodecError::corrupt())?,
+        history_incarnation,
+        LeadershipEpochV1::new(leadership_epoch).ok_or_else(DurableCodecError::corrupt)?,
+        digest,
+    )
+    .map_err(|_| DurableCodecError::corrupt())
+}
+/// Refuses missing/foreign catalog, mixed versions and contradictory
+/// identities, and permissions out of node-id order, duplicated, at another
+/// epoch or over the bound (ADR-0387 Amendment 4 item 3).
 pub fn decode_replication_primary_admission_v2(
     encoded: &[u8],
 ) -> Result<EncodedPageItem<Admission>, DurableCodecError> {
@@ -156,19 +192,51 @@ pub fn decode_replication_primary_admission_v2(
     decode_message::<wire::ReplicationPrimaryAdmissionV2, _, _>(ADMISSION_V2, encoded, |value| {
         match require(value.state)? {
             State::Active(value) => {
-                let digest = catalog_fencing_v3_digest(value.catalog_digest)?;
-                let lineage = ChangelogLineageV3::new_with_catalog(
-                    DatabaseId::from_bytes(fixed(value.database_id)?)
-                        .map_err(|_| DurableCodecError::corrupt())?,
+                let lineage = admission_lineage(
+                    value.database_id,
                     value.history_incarnation,
-                    LeadershipEpochV1::new(value.leadership_epoch)
-                        .ok_or_else(DurableCodecError::corrupt)?,
-                    digest,
-                )
-                .map_err(|_| DurableCodecError::corrupt())?;
-                Admission::active_catalog_bound(lineage).map_err(|_| DurableCodecError::corrupt())
+                    value.leadership_epoch,
+                    value.catalog_digest,
+                )?;
+                if value.accepted_loss_permissions.len() > crate::MAX_ACCEPTED_LOSS_PERMISSIONS_V1 {
+                    return Err(DurableCodecError::corrupt());
+                }
+                let permissions = value
+                    .accepted_loss_permissions
+                    .into_iter()
+                    .map(|permission| {
+                        Ok(crate::AcceptedLossPermissionV1::new(
+                            std::num::NonZeroU64::new(permission.node_id)
+                                .ok_or_else(DurableCodecError::corrupt)?,
+                            permission
+                                .predecessor_incarnation
+                                .map(|incarnation| {
+                                    std::num::NonZeroU64::new(incarnation)
+                                        .ok_or_else(DurableCodecError::corrupt)
+                                })
+                                .transpose()?,
+                            LeadershipEpochV1::new(permission.primary_epoch)
+                                .ok_or_else(DurableCodecError::corrupt)?,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>, DurableCodecError>>()?;
+                Admission::active_with_permissions(lineage, permissions)
+                    .map_err(|_| DurableCodecError::corrupt())
             }
             State::Fenced(value) => Ok(Admission::fenced(catalog_fencing_v2_from_wire(*value)?)),
+            State::HandedOff(value) => {
+                let lineage = admission_lineage(
+                    value.database_id,
+                    value.history_incarnation,
+                    value.designation_epoch,
+                    value.catalog_digest,
+                )?;
+                let handoff = decode_position(require(value.handoff)?)?;
+                Ok(Admission::handed_off(
+                    crate::ControlHandoffV1::new(lineage, handoff)
+                        .map_err(|_| DurableCodecError::corrupt())?,
+                ))
+            }
         }
     })
 }

@@ -86,6 +86,12 @@ pub enum ControlRegistrationRefusalV1 {
     Conflict,
     /// The bounded source hold set is full.
     CapacityExhausted,
+    /// An accepted-loss suffix receipt that no outstanding permission at the
+    /// store's epoch covers (ADR-0410 Amendment 8 decision 10.3).
+    NotPermitted,
+    /// An accepted-loss permission for a node that already holds one
+    /// (decision 10.1): `IN_PROGRESS`.
+    InProgress,
 }
 
 /// The outcome of one control-plane registration.
@@ -132,6 +138,106 @@ pub trait ControlRegistrationPort {
             None,
         ))
     }
+
+    /// ADR-0410 Amendment 8 decision 10.1, stored per ADR-0387 Amendment 4
+    /// item 2: in one write transaction under the barrier, reads the store's
+    /// lineage, asks `authorize` at the store's epoch, and only then replays
+    /// a permission record of the same request id, refuses a node that
+    /// already holds a permission, or writes the audited
+    /// `ACTION_PERMIT_ACCEPTED_LOSS` record targeting the member's live
+    /// registration of `request`'s hold, unchanged, and rewrites `Active`
+    /// with the entry added, dropping any entry for a node `request` does not
+    /// name as a member. A backend without it refuses as unavailable.
+    fn permit_accepted_loss(
+        &self,
+        request: AcceptedLossPermissionRequestV1,
+        timestamp: Timestamp,
+        authorize: &mut dyn FnMut(LeadershipEpochV1) -> bool,
+    ) -> Result<AcceptedLossPermissionOutcomeV1, StorageError> {
+        let _ = (request, timestamp, authorize);
+        Err(StorageError::new(
+            crate::StorageErrorKind::Unavailable,
+            None,
+        ))
+    }
+}
+
+/// One `riffdb follower rebootstrap` permission to write; construction grants
+/// no authority.
+#[derive(Clone, Eq, PartialEq)]
+pub struct AcceptedLossPermissionRequestV1 {
+    hold: ReplicationSourceHoldIdV1,
+    node_id: std::num::NonZeroU64,
+    members: Vec<std::num::NonZeroU64>,
+    request_id: riffdb_types::RequestId,
+    principal: AuditPrincipalV1,
+}
+
+impl AcceptedLossPermissionRequestV1 {
+    /// A permission for `node_id`, whose registration hold is `hold`, under
+    /// the operator's `request_id` and `principal`; `members` are the applied
+    /// membership's node ids, at most [`crate::MAX_ACCEPTED_LOSS_PERMISSIONS_V1`].
+    /// The store names the predecessor incarnation its minting fact names.
+    #[must_use]
+    pub const fn new(
+        hold: ReplicationSourceHoldIdV1,
+        node_id: std::num::NonZeroU64,
+        members: Vec<std::num::NonZeroU64>,
+        request_id: riffdb_types::RequestId,
+        principal: AuditPrincipalV1,
+    ) -> Self {
+        Self {
+            hold,
+            node_id,
+            members,
+            request_id,
+            principal,
+        }
+    }
+    /// The member's registration hold, the record's target.
+    #[must_use]
+    pub const fn hold(&self) -> ReplicationSourceHoldIdV1 {
+        self.hold
+    }
+    /// The covered member's node id.
+    #[must_use]
+    pub const fn node_id(&self) -> std::num::NonZeroU64 {
+        self.node_id
+    }
+    /// The applied membership's node ids.
+    #[must_use]
+    pub fn members(&self) -> &[std::num::NonZeroU64] {
+        &self.members
+    }
+    /// The operator's request id, the replay key.
+    #[must_use]
+    pub const fn request_id(&self) -> riffdb_types::RequestId {
+        self.request_id
+    }
+    /// The operator principal the record names.
+    #[must_use]
+    pub const fn principal(&self) -> &AuditPrincipalV1 {
+        &self.principal
+    }
+}
+
+impl std::fmt::Debug for AcceptedLossPermissionRequestV1 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AcceptedLossPermissionRequestV1([REDACTED])")
+    }
+}
+
+/// The outcome of one accepted-loss permission.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AcceptedLossPermissionOutcomeV1 {
+    /// The record, its history frame and the rewritten `Active` row were
+    /// written atomically.
+    Committed(Box<StoredReplicationAdministrationV1>),
+    /// A permission record of the same request id exists: nothing was
+    /// written.
+    Replayed(Box<StoredReplicationAdministrationV1>),
+    /// Nothing was written.
+    Refused(ControlRegistrationRefusalV1),
 }
 
 /// One suffix receipt to write; construction grants no authority.

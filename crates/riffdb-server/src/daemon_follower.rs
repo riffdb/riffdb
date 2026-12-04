@@ -1117,9 +1117,14 @@ async fn deposed_primary_start(
                 #[cfg(feature = "test-fixtures")]
                 crate::control_plane_host::fixture::observe("deposed-answer\ttruncate");
                 suffix_edge("receipt");
-                if let Some(decided) =
-                    truncate(maintenance_storage, path, source, primary, rounds).await?
-                {
+                let truncated = truncate(maintenance_storage, path, source, primary, rounds).await;
+                #[cfg(feature = "test-fixtures")]
+                if let Err(error) = &truncated {
+                    crate::control_plane_host::fixture::observe(&format!(
+                        "truncate-failed\t{error:?}"
+                    ));
+                }
+                if let Some(decided) = truncated? {
                     return Ok(Some(decided));
                 }
             }
@@ -1170,6 +1175,8 @@ async fn truncate(
     use crate::replication_role_state::SuffixDiscardPathV1 as Path;
     let Some((node, fork_sequence, fork_hash)) = crate::control_plane_host::deposed_fork_point()
     else {
+        #[cfg(feature = "test-fixtures")]
+        crate::control_plane_host::fixture::observe("deposed-fork-point-unknown");
         return Ok(None);
     };
     // A store past T chains its tail to T (Amendment 8 decision 1): one that
@@ -1211,7 +1218,13 @@ async fn truncate(
     })
     .await
     .map_err(|_| ReplicationFailure::Unavailable)?
-    .map_err(|_| ReplicationFailure::Unavailable)?;
+    .map_err(|_error| {
+        #[cfg(feature = "test-fixtures")]
+        crate::control_plane_host::fixture::observe(&format!(
+            "suffix-intent-unwritten\t{_error:?}"
+        ));
+        ReplicationFailure::Unavailable
+    })?;
     #[cfg(feature = "test-fixtures")]
     crate::control_plane_host::fixture::observe(&format!("suffix-intent\t{discard:?}"));
     suffix_edge("intent");
@@ -1390,9 +1403,13 @@ async fn read_primary_suffix(
         let owner = slot
             .ordinary_ref()
             .map_err(|_| ReplicationFailure::Unavailable)?;
-        owner
-            .read_primary_suffix(fork_sequence)
-            .map_err(|_| ReplicationFailure::Unavailable)
+        owner.read_primary_suffix(fork_sequence).map_err(|_error| {
+            #[cfg(feature = "test-fixtures")]
+            crate::control_plane_host::fixture::observe(&format!(
+                "primary-suffix-unreadable\t{_error:?}"
+            ));
+            ReplicationFailure::Unavailable
+        })
     })
     .await
     .map_err(|_| ReplicationFailure::Unavailable)?

@@ -70,6 +70,7 @@ fn checksum_correct_active_and_fence_catalog_substitutions_refuse() {
                 history_incarnation: 2,
                 leadership_epoch: 7,
                 catalog_digest: digest.clone(),
+                accepted_loss_permissions: Vec::new(),
             })),
         };
         assert!(
@@ -90,6 +91,82 @@ fn checksum_correct_active_and_fence_catalog_substitutions_refuse() {
                 .is_err()
         );
     }
+}
+
+// req: CPC-011
+#[test]
+fn admission_permissions_refuse_disorder_duplicates_another_epoch_and_the_bound() {
+    use wire::replication_primary_admission_v2::{Active, State};
+    use wire::stored_replication_administration_v1::AcceptedLossPermission as Permission;
+    let source = lineage(2, 7);
+    let permission = |node_id, primary_epoch| Permission {
+        node_id,
+        predecessor_incarnation: Some(1),
+        primary_epoch,
+    };
+    let encode = |permissions: Vec<Permission>| {
+        raw(
+            ADMISSION_V2,
+            wire::ReplicationPrimaryAdmissionV2 {
+                state: Some(State::Active(Active {
+                    database_id: source.database_id().as_bytes().to_vec(),
+                    history_incarnation: 2,
+                    leadership_epoch: 7,
+                    catalog_digest: source.catalog_digest().to_vec(),
+                    accepted_loss_permissions: permissions,
+                })),
+            }
+            .encode_to_vec(),
+        )
+    };
+    // Ascending, unique and at the row's epoch decodes and round-trips.
+    let decoded =
+        decode_replication_primary_admission(&encode(vec![permission(3, 7), permission(9, 7)]))
+            .unwrap();
+    let nodes: Vec<u64> = decoded
+        .value()
+        .accepted_loss_permissions()
+        .iter()
+        .map(|permission| permission.node_id().get())
+        .collect();
+    assert_eq!(nodes, [3, 9]);
+    assert_eq!(
+        decode_replication_primary_admission(
+            encode_replication_primary_admission(decoded.value())
+                .unwrap()
+                .as_bytes()
+        )
+        .unwrap()
+        .value(),
+        decoded.value()
+    );
+    let bound = crate::MAX_ACCEPTED_LOSS_PERMISSIONS_V1 as u64;
+    for (case, permissions) in [
+        ("out of order", vec![permission(9, 7), permission(3, 7)]),
+        ("duplicate", vec![permission(3, 7), permission(3, 7)]),
+        ("another epoch", vec![permission(3, 6)]),
+        ("node 0", vec![permission(0, 7)]),
+        (
+            "over the bound",
+            (1..=bound + 1).map(|node| permission(node, 7)).collect(),
+        ),
+    ] {
+        assert!(
+            decode_replication_primary_admission(&encode(permissions)).is_err(),
+            "{case}"
+        );
+    }
+    // The constructor refuses exactly what the decoder refuses.
+    let value = |node| {
+        crate::AcceptedLossPermissionV1::new(
+            std::num::NonZeroU64::new(node).unwrap(),
+            None,
+            LeadershipEpochV1::new(7).unwrap(),
+        )
+    };
+    assert!(Admission::active_with_permissions(source, vec![value(9), value(3)]).is_err());
+    assert!(Admission::active_with_permissions(source, vec![value(3), value(3)]).is_err());
+    assert!(Admission::active_with_permissions(lineage(2, 8), vec![value(3)]).is_err());
 }
 
 #[test]

@@ -1653,6 +1653,19 @@ impl riffdb_storage_api::ControlRegistrationPort for RedbSharedPorts {
             authorize,
         )
     }
+    fn permit_accepted_loss(
+        &self,
+        request: riffdb_storage_api::AcceptedLossPermissionRequestV1,
+        timestamp: riffdb_types::Timestamp,
+        authorize: &mut dyn FnMut(riffdb_types::LeadershipEpochV1) -> bool,
+    ) -> Result<riffdb_storage_api::AcceptedLossPermissionOutcomeV1, StorageError> {
+        riffdb_storage_api::ControlRegistrationPort::permit_accepted_loss(
+            &self.operational(),
+            request,
+            timestamp,
+            authorize,
+        )
+    }
 }
 
 impl riffdb_storage_api::EpochStepPort for RedbSharedPorts {

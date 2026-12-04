@@ -831,7 +831,13 @@ impl ProductionGraphBuilder {
                         .ok()?
                         .submit_epoch_step(request, Arc::clone(&admission))
                         .ok()?;
-                    let epoch = receipt.completion().await.ok()?.stepped_epoch()?;
+                    let outcome = receipt.completion().await;
+                    #[cfg(feature = "test-fixtures")]
+                    crate::control_plane_host::fixture::observe(&format!(
+                        "epoch-step\t{:?}",
+                        outcome.as_ref().map_err(|error| error.kind())
+                    ));
+                    let epoch = outcome.ok()?.stepped_epoch()?;
                     admission.set_data_epoch(epoch);
                     Some(epoch)
                 })
@@ -1164,6 +1170,7 @@ impl ProductionGraphBuilder {
                             maintenance.membership_cutover_settler(storage.clone()),
                         ),
                         maintenance.control_store_initialiser(storage.clone()),
+                        coordinator.control_plane_executor(),
                     ),
                 )),
             _ => providers,

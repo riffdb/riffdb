@@ -288,6 +288,7 @@ fn storage_source_import_and_type_inventory_is_exact() {
                 vec![
                     "riffdb/storage/v1/common.proto",
                     "riffdb/storage/v1/changelog_history_state_v3.proto",
+                    "riffdb/storage/v1/replication_administration_v1.proto",
                     "riffdb/storage/v1/service_audit_v3.proto"
                 ]
             ),
@@ -688,7 +689,7 @@ fn storage_source_import_and_type_inventory_is_exact() {
             .iter()
             .map(|file| file.message_type.len())
             .sum::<usize>(),
-        244,
+        245,
         "exact top-level semantic messages, StoredEnvelope and registry support"
     );
     assert_eq!(
@@ -1833,7 +1834,8 @@ fn closed_oneof_and_enum_registries_are_exact() {
             ),
             (
                 "riffdb.storage.v1.ReplicationPrimaryAdmissionV2.state".to_owned(),
-                vec![("active", 1), ("fenced", 2)]
+                // ADR-0387 Amendment 4 item 1.
+                vec![("active", 1), ("fenced", 2), ("handed_off", 3)]
             ),
             (
                 "riffdb.storage.v1.CapabilityLifecycleV1.state".to_owned(),
@@ -2503,7 +2505,10 @@ fn replication_administration_nested_origin_and_closed_actions_are_exact() {
             ("ACTION_UNSPECIFIED", 0),
             ("ACTION_REGISTER_FOLLOWER", 1),
             ("ACTION_RETIRE_FOLLOWER", 2),
-            ("ACTION_EXPIRE_FOLLOWER", 3)
+            ("ACTION_EXPIRE_FOLLOWER", 3),
+            // ADR-0410 Amendment 8 decisions 3 and 10.
+            ("ACTION_DISCARD_SUFFIX", 4),
+            ("ACTION_PERMIT_ACCEPTED_LOSS", 5)
         ]
     );
     assert_eq!(
@@ -2512,7 +2517,13 @@ fn replication_administration_nested_origin_and_closed_actions_are_exact() {
             .iter()
             .map(|v| v.name())
             .collect::<Vec<_>>(),
-        ["Explicit", "ConfiguredExpiry", "ControlPlane"]
+        [
+            "Explicit",
+            "ConfiguredExpiry",
+            "ControlPlane",
+            "SuffixDiscard",
+            "AcceptedLossPermission"
+        ]
     );
     let explicit = &record.nested_type[0];
     assert_eq!(
@@ -2671,10 +2682,13 @@ fn registry_completion_descriptor_is_exact_and_predecessor_digest_remains_frozen
     // added the minimum-resume epoch to the changelog history record in place,
     // before 1.0, which changed it again. ADR-0410 decision 4 added the
     // control-plane origin to the replication administration record in place,
-    // before 1.0, which changed it once more.
+    // before 1.0, which changed it once more. ADR-0410 Amendment 8 added the
+    // suffix receipt and the accepted-loss permission to that record, and
+    // ADR-0387 Amendment 4 the hand-off and the permissions to the primary
+    // admission row, in place, before 1.0.
     assert_eq!(
         digest_hex,
-        "167145ea098c612f7aa79e15b5e26ef3fe8ff122ec531a8145e7b0d7bf3ea2ef"
+        "8411e4909262f166af9b2f14093de1fadf035b9da54277ebb83b2968ea4b12bb"
     );
     assert_ne!(digest, record_registry_digest());
 }

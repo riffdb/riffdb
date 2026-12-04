@@ -49,6 +49,8 @@ mod oracle;
 mod promote;
 #[path = "replication_control_plane/reads.rs"]
 mod reads;
+#[path = "replication_control_plane/rebootstrap.rs"]
+mod rebootstrap;
 #[allow(dead_code)]
 #[path = "replication_follower/support.rs"]
 mod support;

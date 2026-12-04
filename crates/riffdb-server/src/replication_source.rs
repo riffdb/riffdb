@@ -1112,7 +1112,10 @@ impl PublishedReplicationSource {
         let Some(hold) = riffdb_storage_api::ReplicationSourceHoldIdV1::new(*hold_id) else {
             return diverged;
         };
-        let Some(node) = crate::control_plane_host::suffix_member(
+        // Decision 10.3: an open the quorum check refuses is covered only by
+        // an outstanding accepted-loss permission, which the receipt's own
+        // transaction checks and consumes; its receipt records the loss.
+        let Some((node, quorum)) = crate::control_plane_host::suffix_member(
             hold,
             predecessor.leadership_epoch(),
             lineage.leadership_epoch(),
@@ -1131,7 +1134,7 @@ impl PublishedReplicationSource {
             lineage.leadership_epoch(),
             fork_point,
             after,
-            false,
+            !quorum,
         ) else {
             return diverged;
         };
@@ -1162,11 +1165,24 @@ impl PublishedReplicationSource {
                 None => "unavailable",
             }
         ));
+        #[cfg(feature = "test-fixtures")]
+        if discard.accepted_loss()
+            && matches!(
+                committed,
+                Some(riffdb_storage_api::SuffixDiscardOutcomeV1::Committed(_))
+            )
+        {
+            crate::control_plane_host::fixture::rebootstrap_edge("receipt");
+        }
         match committed {
             Some(
                 riffdb_storage_api::SuffixDiscardOutcomeV1::Committed(_)
                 | riffdb_storage_api::SuffixDiscardOutcomeV1::Found(_),
             ) => ReplicationFailure::TruncateSuffix,
+            // No permission covers it: nothing was written.
+            Some(riffdb_storage_api::SuffixDiscardOutcomeV1::Refused(
+                riffdb_storage_api::ControlRegistrationRefusalV1::NotPermitted,
+            )) => diverged,
             Some(riffdb_storage_api::SuffixDiscardOutcomeV1::Refused(_)) | None => {
                 ReplicationFailure::Unavailable
             }

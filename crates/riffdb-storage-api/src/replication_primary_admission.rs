@@ -241,10 +241,91 @@ impl std::fmt::Debug for StoredPrimaryFenceAdministrationV1 {
     }
 }
 
+/// One outstanding `riffdb follower rebootstrap` permission (ADR-0410
+/// Amendment 8 decision 10, stored per ADR-0387 Amendment 4 item 2): the
+/// node it covers, the predecessor incarnation the primary's minting fact
+/// names, if any, and the primary's epoch. Construction grants no authority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AcceptedLossPermissionV1 {
+    node_id: std::num::NonZeroU64,
+    predecessor_incarnation: Option<std::num::NonZeroU64>,
+    primary_epoch: riffdb_types::LeadershipEpochV1,
+}
+
+impl AcceptedLossPermissionV1 {
+    /// A permission value; its owner checks membership and authority.
+    #[must_use]
+    pub const fn new(
+        node_id: std::num::NonZeroU64,
+        predecessor_incarnation: Option<std::num::NonZeroU64>,
+        primary_epoch: riffdb_types::LeadershipEpochV1,
+    ) -> Self {
+        Self {
+            node_id,
+            predecessor_incarnation,
+            primary_epoch,
+        }
+    }
+    /// The covered member's control-plane node id.
+    #[must_use]
+    pub const fn node_id(&self) -> std::num::NonZeroU64 {
+        self.node_id
+    }
+    /// The predecessor incarnation the primary's minting fact names, if any.
+    #[must_use]
+    pub const fn predecessor_incarnation(&self) -> Option<std::num::NonZeroU64> {
+        self.predecessor_incarnation
+    }
+    /// The primary's epoch when the permission was committed.
+    #[must_use]
+    pub const fn primary_epoch(&self) -> riffdb_types::LeadershipEpochV1 {
+        self.primary_epoch
+    }
+}
+
+/// At most one permission per member (ADR-0387 Amendment 4 item 2).
+pub const MAX_ACCEPTED_LOSS_PERMISSIONS_V1: usize = riffdb_types::MAX_CLUSTER_MEMBERS_V1;
+
+/// A designated primary's durable switchover hand-off (ADR-0387 Amendment 2
+/// item 1, stored per Amendment 4 item 1): its lineage at the designation
+/// epoch and the drained point `S_handoff`. Construction grants no authority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ControlHandoffV1 {
+    lineage: ChangelogLineageV3,
+    handoff: ChangelogHistoryPointV3,
+}
+
+impl ControlHandoffV1 {
+    /// A catalog-V3 hand-off value at `handoff`.
+    pub fn new(
+        lineage: ChangelogLineageV3,
+        handoff: ChangelogHistoryPointV3,
+    ) -> Result<Self, StorageValueError> {
+        if lineage.catalog_digest() != crate::AuthoritativeStateCatalogV3.digest() {
+            return Err(StorageValueError::IdentityMismatch);
+        }
+        Ok(Self { lineage, handoff })
+    }
+    /// The primary's lineage at its designation epoch.
+    #[must_use]
+    pub const fn lineage(&self) -> ChangelogLineageV3 {
+        self.lineage
+    }
+    /// The drained head `S_handoff`.
+    #[must_use]
+    pub const fn handoff(&self) -> ChangelogHistoryPointV3 {
+        self.handoff
+    }
+}
+
 #[derive(Clone, Eq, PartialEq)]
 enum State {
-    Active(ChangelogLineageV3),
+    Active {
+        lineage: ChangelogLineageV3,
+        permissions: Vec<AcceptedLossPermissionV1>,
+    },
     Fenced(Box<StoredPrimaryFenceAdministrationV1>),
+    HandedOff(ControlHandoffV1),
 }
 
 /// Required source-only admission metadata in AuthoritativeStateCatalogV2.
@@ -257,10 +338,33 @@ impl ReplicationPrimaryAdmissionV1 {
     /// Constructs explicit catalog-V3 Active evidence, never writer authority.
     /// The historical active constructor remains fixed to catalog V2.
     pub fn active_catalog_bound(lineage: ChangelogLineageV3) -> Result<Self, StorageValueError> {
+        Self::active_with_permissions(lineage, Vec::new())
+    }
+
+    /// Catalog-V3 Active evidence with `permissions` (ADR-0387 Amendment 4
+    /// item 2): unique and ascending by node id, at most
+    /// [`MAX_ACCEPTED_LOSS_PERMISSIONS_V1`], each at the lineage's epoch.
+    pub fn active_with_permissions(
+        lineage: ChangelogLineageV3,
+        permissions: Vec<AcceptedLossPermissionV1>,
+    ) -> Result<Self, StorageValueError> {
         if lineage.catalog_digest() != crate::AuthoritativeStateCatalogV3.digest() {
             return Err(StorageValueError::IdentityMismatch);
         }
-        Ok(Self(State::Active(lineage)))
+        if permissions.len() > MAX_ACCEPTED_LOSS_PERMISSIONS_V1
+            || permissions
+                .windows(2)
+                .any(|pair| pair[0].node_id >= pair[1].node_id)
+            || permissions
+                .iter()
+                .any(|permission| permission.primary_epoch != lineage.leadership_epoch())
+        {
+            return Err(StorageValueError::InvalidShape);
+        }
+        Ok(Self(State::Active {
+            lineage,
+            permissions,
+        }))
     }
 
     /// Reconstructs explicit Active evidence. Only a validated atomic initial
@@ -270,7 +374,10 @@ impl ReplicationPrimaryAdmissionV1 {
         if lineage.catalog_digest() != crate::AuthoritativeStateCatalogV2.digest() {
             return Err(StorageValueError::IdentityMismatch);
         }
-        Ok(Self(State::Active(lineage)))
+        Ok(Self(State::Active {
+            lineage,
+            permissions: Vec::new(),
+        }))
     }
     /// Retains the complete exact control receipt, with no independently mutable
     /// operation, target, generation, lineage or application-head copy.
@@ -278,20 +385,49 @@ impl ReplicationPrimaryAdmissionV1 {
     pub fn fenced(receipt: StoredPrimaryFenceAdministrationV1) -> Self {
         Self(State::Fenced(Box::new(receipt)))
     }
-    /// Identity bound by either closed state.
+    /// Admission closed at the hand-off's epoch by the primary's durable
+    /// switchover hand-off (ADR-0387 Amendment 4 item 1).
+    #[must_use]
+    pub const fn handed_off(handoff: ControlHandoffV1) -> Self {
+        Self(State::HandedOff(handoff))
+    }
+    /// Identity bound by any state.
     #[must_use]
     pub fn lineage(&self) -> ChangelogLineageV3 {
         match &self.0 {
-            State::Active(lineage) => *lineage,
+            State::Active { lineage, .. } => *lineage,
             State::Fenced(receipt) => receipt.lineage(),
+            State::HandedOff(handoff) => handoff.lineage(),
         }
     }
-    /// Exact immutable control evidence, absent only for explicit Active.
+    /// Exact immutable control evidence, present only for Fenced.
     #[must_use]
     pub fn fence(&self) -> Option<&StoredPrimaryFenceAdministrationV1> {
         match &self.0 {
-            State::Active(_) => None,
             State::Fenced(receipt) => Some(receipt),
+            State::Active { .. } | State::HandedOff(_) => None,
+        }
+    }
+    /// The durable hand-off, present only when handed off.
+    #[must_use]
+    pub const fn handoff(&self) -> Option<&ControlHandoffV1> {
+        match &self.0 {
+            State::HandedOff(handoff) => Some(handoff),
+            State::Active { .. } | State::Fenced(_) => None,
+        }
+    }
+    /// Whether the primary admits writes at its epoch: Active only. Fenced
+    /// and handed-off admission admit no write and release no result.
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        matches!(self.0, State::Active { .. })
+    }
+    /// The outstanding accepted-loss permissions, empty unless Active.
+    #[must_use]
+    pub fn accepted_loss_permissions(&self) -> &[AcceptedLossPermissionV1] {
+        match &self.0 {
+            State::Active { permissions, .. } => permissions,
+            State::Fenced(_) | State::HandedOff(_) => &[],
         }
     }
     /// Rejects contradictory materialized source evidence. The storage owner must
@@ -308,7 +444,12 @@ impl ReplicationPrimaryAdmissionV1 {
             return Err(StorageValueError::IdentityMismatch);
         }
         match (&self.0, retained_fence) {
-            (State::Active(_), None) => Ok(()),
+            (State::Active { .. }, None) => Ok(()),
+            (State::HandedOff(handoff), None)
+                if handoff.handoff().frontier().application() == current_application_head =>
+            {
+                Ok(())
+            }
             (State::Fenced(expected), Some(retained))
                 if expected.as_ref() == retained
                     && expected.final_application_head() == current_application_head =>

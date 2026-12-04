@@ -70,9 +70,9 @@ pub fn change_cluster_request_from_proto(
             target: node(promotion.target)?,
             accept_loss: promotion.accept_loss,
         },
-        // ADR-0387 Amendment 2 and ADR-0410 Amendment 8 decision 10: refused
-        // until the service carries the arms.
-        Change::SwitchoverTo(_) | Change::RebootstrapMember(_) => {
+        Change::RebootstrapMember(node_id) => ClusterChange::RebootstrapMember(node(node_id)?),
+        // ADR-0387 Amendment 2: refused until the service carries the arm.
+        Change::SwitchoverTo(_) => {
             return Err(invalid_request());
         }
     };

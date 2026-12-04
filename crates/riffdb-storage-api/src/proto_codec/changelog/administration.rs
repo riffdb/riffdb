@@ -55,6 +55,7 @@ pub fn encode_replication_administration_v1(
                 Action::RetireFollower => 2,
                 Action::ExpireFollower => 3,
                 Action::DiscardSuffix => 4,
+                Action::PermitAcceptedLoss => 5,
             },
             target: Some(wire::ReplicationFollowerAuditTargetV3 {
                 database_id: target.database_id().as_bytes().to_vec(),
@@ -75,7 +76,15 @@ pub fn encode_replication_administration_v1(
                 range_end: Some(encode_position(discard.range_end())),
                 accepted_loss: discard.accepted_loss(),
             }),
-            accepted_loss_permission: None,
+            accepted_loss_permission: value.accepted_loss_permission().map(|permission| {
+                fields::AcceptedLossPermission {
+                    node_id: permission.node_id().get(),
+                    predecessor_incarnation: permission
+                        .predecessor_incarnation()
+                        .map(std::num::NonZeroU64::get),
+                    primary_epoch: permission.primary_epoch().get(),
+                }
+            }),
         },
     )
 }
@@ -128,15 +137,61 @@ pub fn decode_replication_administration_v1(
             },
         };
         let after = source_hold_v2::from_wire(require(v.after)?)?;
-        if after.generation().get() != v.registration_generation
-            || v.accepted_loss_permission.is_some()
-        {
+        if after.generation().get() != v.registration_generation {
             return Err(DurableCodecError::corrupt());
         }
         let administration_sequence = AdministrationSequence::new(v.administration_sequence)
             .ok_or_else(DurableCodecError::corrupt)?;
         // ADR-0410 Amendment 8 decision 3: a suffix receipt carries its
         // discard, and only it does.
+        // ADR-0410 Amendment 8 decision 10.1: a permission record carries its
+        // permission, and only it does.
+        if v.action == 5 {
+            let permission = require(v.accepted_loss_permission)?;
+            if v.suffix_discard.is_some() {
+                return Err(DurableCodecError::corrupt());
+            }
+            let permission = crate::AcceptedLossPermissionV1::new(
+                std::num::NonZeroU64::new(permission.node_id)
+                    .ok_or_else(DurableCodecError::corrupt)?,
+                permission
+                    .predecessor_incarnation
+                    .map(|value| {
+                        std::num::NonZeroU64::new(value).ok_or_else(DurableCodecError::corrupt)
+                    })
+                    .transpose()?,
+                LeadershipEpochV1::new(permission.primary_epoch)
+                    .ok_or_else(DurableCodecError::corrupt)?,
+            );
+            let (
+                Some(State::Registered(registration)),
+                Origin::Explicit {
+                    request_id,
+                    principal,
+                    approval_id: None,
+                },
+            ) = (before, origin)
+            else {
+                return Err(DurableCodecError::corrupt());
+            };
+            if registration != after {
+                return Err(DurableCodecError::corrupt());
+            }
+            return Record::new_accepted_loss_permission(
+                administration_sequence,
+                timestamp_from_proto(require(v.timestamp)?)?,
+                target,
+                registration,
+                decode_position(require(v.observed)?)?,
+                request_id,
+                principal,
+                permission,
+            )
+            .map_err(|_| DurableCodecError::corrupt());
+        }
+        if v.accepted_loss_permission.is_some() {
+            return Err(DurableCodecError::corrupt());
+        }
         if v.action == 4 {
             let discard = require(v.suffix_discard)?;
             let nonzero =

@@ -16697,6 +16697,9 @@ const fn command_identity(command: &TopLevel) -> CommandIdentity {
             command: FollowerCommand::Failover { .. },
         } => CommandIdentity::FollowerFailover,
         TopLevel::Follower {
+            command: FollowerCommand::Rebootstrap { .. },
+        } => CommandIdentity::FollowerRebootstrap,
+        TopLevel::Follower {
             command: FollowerCommand::Switchover { .. },
         } => CommandIdentity::FollowerSwitchover,
         TopLevel::Follower {
@@ -17460,6 +17463,7 @@ async fn follower_command(
         FollowerCommand::AcknowledgeReceiptLoss => {
             CommandIdentity::FollowerAcknowledgeReceiptLoss
         }
+        FollowerCommand::Rebootstrap { .. } => CommandIdentity::FollowerRebootstrap,
     };
     let metadata = match required_metadata(identity, config, environment) {
         Ok(metadata) => metadata,
@@ -17471,6 +17475,21 @@ async fn follower_command(
     };
     // Validate the entire selection before opening a transport connection.
     let (register, retire) = match command {
+        // ADR-0410 Amendment 8 decision 10: the cluster arm, on the
+        // designated primary.
+        FollowerCommand::Rebootstrap { node_id } => {
+            return cluster_change_command_with(
+                identity,
+                metadata,
+                first_request_id,
+                Some(v1::change_cluster_request::Change::RebootstrapMember(
+                    node_id.get(),
+                )),
+                None,
+                config,
+            )
+            .await;
+        }
         FollowerCommand::Switchover { .. } => return invalid_input(identity),
         FollowerCommand::AcknowledgeReceiptLoss => {
             let mut client = match connect(config).await {
@@ -18085,6 +18104,19 @@ async fn cluster_command(
             }
         }),
     };
+    cluster_change_command_with(identity, metadata, request_id, change, join_file, config).await
+}
+
+/// One cluster administration RPC under `identity`: `change`, or status when
+/// it is `None`, its membership also written as a join file when asked.
+async fn cluster_change_command_with(
+    identity: CommandIdentity,
+    metadata: CallMetadata,
+    request_id: Vec<u8>,
+    change: Option<v1::change_cluster_request::Change>,
+    join_file: Option<(std::path::PathBuf, JoinFileDesignee)>,
+    config: &EffectiveConfig,
+) -> Terminal {
     let mut client = match connect(config).await {
         Ok(client) => client,
         Err(error) => return client_error(identity, &error),

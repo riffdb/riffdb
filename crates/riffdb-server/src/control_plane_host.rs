@@ -1111,7 +1111,7 @@ fn deposed_at_start(
     let state = store
         .read_state_machine()
         .map_err(MemberSourceError::Store)?;
-    let Some(designation) = deposing_designation(state.designation, me) else {
+    let Some(designation) = deposing_designation(&state, me) else {
         return Ok(None);
     };
     let initial = store
@@ -1561,16 +1561,35 @@ pub(crate) fn take_deposed_restart() -> bool {
     DEPOSED.swap(false, std::sync::atomic::Ordering::SeqCst)
 }
 
-/// The applied latest designation when it is a `Fork` of a node other than
-/// this one, which deposes a primary store this node holds (ADR-0410
-/// Amendment 9 decision 1); `None` otherwise.
+/// What deposed this node: the latest applied designation names another
+/// node, and that designee's own `Fork` precedes it in the chain with only
+/// its `Continue`s after. `epoch` is the latest designation's, `anchor` the
+/// `Fork`'s, the fork point T. A designee that restarts and continues
+/// keeps deposing this node at the same T. `None` when this node is
+/// designated, or no such `Fork` is in the bounded chain.
+#[derive(Clone, Copy)]
+struct Deposing {
+    epoch: riffdb_types::LeadershipEpochV1,
+    anchor: riffdb_storage_api::control_store::ControlDesignationAnchorV1,
+}
+
 fn deposing_designation(
-    designation: Option<riffdb_storage_api::control_store::ControlDesignatePrimaryV1>,
+    state: &riffdb_storage_api::control_store::ControlStateMachineV1,
     me: ControlNodeIdV1,
-) -> Option<riffdb_storage_api::control_store::ControlDesignatePrimaryV1> {
-    designation.filter(|designation| {
-        designation.node_id != me
-            && designation.kind == riffdb_storage_api::control_store::ControlDesignationKindV1::Fork
+) -> Option<Deposing> {
+    use riffdb_storage_api::control_store::ControlDesignationKindV1::{Continue, Fork};
+    let latest = state
+        .designation
+        .filter(|designation| designation.node_id != me)?;
+    let fork = state
+        .designation_chain
+        .iter()
+        .rev()
+        .find(|link| !(link.node_id == latest.node_id && link.kind == Continue))
+        .filter(|link| link.node_id == latest.node_id && link.kind == Fork)?;
+    Some(Deposing {
+        epoch: latest.epoch,
+        anchor: fork.anchor,
     })
 }
 
@@ -1592,7 +1611,7 @@ pub(crate) async fn hold_primary_open_until_deposed() {
             let store = STORE.lock().unwrap_or_else(PoisonError::into_inner).clone();
             store
                 .and_then(|store| store.read_state_machine().ok())
-                .and_then(|state| deposing_designation(state.designation, me))
+                .and_then(|state| deposing_designation(&state, me))
                 .is_some()
         });
         if deposed {
@@ -1615,7 +1634,25 @@ pub(crate) fn deposed_fork_point() -> Option<(
 )> {
     let plane = running()?;
     let me = plane.node_id();
-    let designation = deposing_designation(plane.applied().designation, me)?;
+    let applied = plane.applied();
+    let designation = deposing_designation(&applied, me);
+    #[cfg(feature = "test-fixtures")]
+    if designation.is_none() {
+        fixture::observe(&format!(
+            "deposed-fork-point-chain\t{:?}\t{:?}",
+            applied.designation.map(|latest| (
+                latest.node_id.get(),
+                latest.kind,
+                latest.epoch.get()
+            )),
+            applied
+                .designation_chain
+                .iter()
+                .map(|link| (link.node_id.get(), link.kind, link.epoch.get()))
+                .collect::<Vec<_>>()
+        ));
+    }
+    let designation = designation?;
     Some((
         std::num::NonZeroU64::new(me.get())?,
         riffdb_storage_api::ChangelogTransactionSequence::new(
@@ -1644,7 +1681,7 @@ pub(crate) fn deposed_source(
     let plane = running()?;
     let applied = plane.applied();
     let me = plane.node_id();
-    let designation = deposing_designation(applied.designation, me)?;
+    let designation = deposing_designation(&applied, me)?;
     // Only a primary graph steps; a follower's has no stepper.
     GRAPH.stepper()?;
     depose(designation.epoch);
@@ -1769,18 +1806,22 @@ pub(crate) fn fork_designee_readiness() -> Result<Option<riffdb_types::Leadershi
 }
 
 /// The member whose registration hold a follower open past the fork point
-/// names, when its suffix may be truncated automatically (ADR-0410 Amendment
-/// 8 decision 2): the applied membership records `hold` for a member other
-/// than this node, so the transport bound the stream to that member on the
-/// cluster listener (ADR-0393 decision 8), and every designation governing an
-/// epoch from `fork_epoch` through `open_epoch` is retained in the applied
-/// chain (`MAX_DESIGNATION_CHAIN_V1`) and carries quorum mode (annex 4.8).
-/// `None` answers `HISTORY_DIVERGED`. One bounded walk of the chain.
+/// names, and whether its suffix may be truncated automatically (ADR-0410
+/// Amendment 8 decision 2): the applied membership records `hold` for a
+/// member other than this node, so the transport bound the stream to that
+/// member on the cluster listener (ADR-0393 decision 8), and the second value
+/// is whether every designation governing an epoch from `fork_epoch` through
+/// `open_epoch` is retained in the applied chain (`MAX_DESIGNATION_CHAIN_V1`)
+/// and carries quorum mode (annex 4.8). When it is not, only an outstanding
+/// accepted-loss permission covers the member (decision 10.3), which the
+/// receipt's transaction consults and consumes; without one the answer is
+/// `HISTORY_DIVERGED`. `None` is `HISTORY_DIVERGED` outright. One bounded
+/// walk of the chain.
 pub(crate) fn suffix_member(
     hold: riffdb_storage_api::ReplicationSourceHoldIdV1,
     fork_epoch: riffdb_types::LeadershipEpochV1,
     open_epoch: riffdb_types::LeadershipEpochV1,
-) -> Option<ControlNodeIdV1> {
+) -> Option<(ControlNodeIdV1, bool)> {
     use riffdb_storage_api::control_store::ControlAcknowledgementModeV1 as Mode;
     let plane = running()?;
     let applied = plane.applied();
@@ -1793,15 +1834,20 @@ pub(crate) fn suffix_member(
     let last = open_epoch.max(fork_epoch);
     // The designation governing T's epoch must be retained: the latest link
     // at or below it.
-    let governing = chain.iter().rev().find(|link| link.epoch <= fork_epoch)?;
-    let quorum = std::iter::once(governing)
-        .chain(
-            chain
-                .iter()
-                .filter(|link| link.epoch > fork_epoch && link.epoch <= last),
-        )
-        .all(|link| link.policy.mode == Mode::Quorum);
-    quorum.then_some(*node)
+    let quorum = chain
+        .iter()
+        .rev()
+        .find(|link| link.epoch <= fork_epoch)
+        .is_some_and(|governing| {
+            std::iter::once(governing)
+                .chain(
+                    chain
+                        .iter()
+                        .filter(|link| link.epoch > fork_epoch && link.epoch <= last),
+                )
+                .all(|link| link.policy.mode == Mode::Quorum)
+        });
+    Some((*node, quorum))
 }
 
 /// The cluster listener endpoint of the member this node streams from: the
@@ -3240,6 +3286,21 @@ pub(crate) mod fixture {
     pub(crate) fn observe(line: &str) {
         if let Some(observe) = OBSERVE.get() {
             observe(&format!("{PREFIX}\t{line}"));
+        }
+    }
+
+    /// Exits the process at a named step of `follower rebootstrap` on the
+    /// designated primary when a test asks for it
+    /// (`RIFFDB_REBOOTSTRAP_CRASH_EDGE`): after the permission commits, or
+    /// after the accepted-loss receipt commits and before its answer.
+    pub(crate) fn rebootstrap_edge(name: &str) {
+        if std::env::var("RIFFDB_REBOOTSTRAP_CRASH_EDGE")
+            .ok()
+            .as_deref()
+            == Some(name)
+        {
+            observe(&format!("rebootstrap-edge\t{name}"));
+            std::process::exit(91);
         }
     }
 

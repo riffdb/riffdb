@@ -1,4 +1,4 @@
-// req: REP-005, STO-012, REC-001
+// req: REP-005, STO-012, REC-001, CPC-011, CPC-013
 use super::*;
 
 #[test]
@@ -35,6 +35,16 @@ fn catalog_bound_fencing_canonical_wire_vectors_preserve_both_framings() {
             "promotion-designation",
             encode_promotion_administration_v2(&designated(false)).unwrap(),
         ),
+        // ADR-0387 Amendment 4 item 3: `Active` with one accepted-loss
+        // permission, and the hand-off.
+        (
+            "admission-active-permission",
+            encode_replication_primary_admission_v2(&permitted(&source)).unwrap(),
+        ),
+        (
+            "admission-handed-off",
+            encode_replication_primary_admission_v2(&handed_off(&source)).unwrap(),
+        ),
     ];
     fn hex(bytes: &[u8]) -> String {
         let mut result = String::with_capacity(bytes.len() * 2);
@@ -55,7 +65,10 @@ fn catalog_bound_fencing_canonical_wire_vectors_preserve_both_framings() {
         let schema = readable_record_schema(decoded.record_type()).unwrap();
         let legacy = riffdb_proto::envelope::encode_v1(schema, decoded.payload()).unwrap();
         match name {
-            "admission-active" | "admission-fenced" => {
+            "admission-active"
+            | "admission-fenced"
+            | "admission-active-permission"
+            | "admission-handed-off" => {
                 let compact_value =
                     decode_replication_primary_admission(compact.as_bytes()).unwrap();
                 assert_eq!(
@@ -101,4 +114,22 @@ fn catalog_bound_fencing_canonical_wire_vectors_preserve_both_framings() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../fixtures/proto/durable-catalog-bound-fencing-v2-wire-vectors.txt");
     assert_eq!(fixture, std::fs::read_to_string(path).unwrap());
+}
+
+fn permitted(source: &crate::PrimaryFenceSourceEvidenceV1) -> Admission {
+    let lineage = source.source_history().lineage();
+    Admission::active_with_permissions(
+        lineage,
+        vec![crate::AcceptedLossPermissionV1::new(
+            std::num::NonZeroU64::new(3).unwrap(),
+            std::num::NonZeroU64::new(1),
+            lineage.leadership_epoch(),
+        )],
+    )
+    .unwrap()
+}
+
+fn handed_off(source: &crate::PrimaryFenceSourceEvidenceV1) -> Admission {
+    let history = source.source_history();
+    Admission::handed_off(crate::ControlHandoffV1::new(history.lineage(), history.tail()).unwrap())
 }

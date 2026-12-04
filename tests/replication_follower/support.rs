@@ -475,6 +475,15 @@ hold_id = {hold_hex:?}
             .unwrap()
     }
 
+    /// As [`Self::client`], `None` while the node does not accept a
+    /// connection, as while it restarts.
+    #[allow(dead_code, reason = "used by the control-plane fixture only")]
+    pub(super) async fn try_client(&self, name: &str) -> Option<RiffDbClient> {
+        RiffDbClient::connect_verified_tls(&self.tls_config(name))
+            .await
+            .ok()
+    }
+
     pub(super) async fn application_client(&self) -> riffdb_client_rust::StableApplicationClient {
         self.application_client_for("primary").await
     }

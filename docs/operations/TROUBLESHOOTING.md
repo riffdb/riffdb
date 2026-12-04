@@ -356,7 +356,7 @@ interruption, such as a source restart, logs neither.
 | `behind_fork_anchor` | After a failover that started a new history, a control-plane member's store ends before the point the new primary's history forked from. Not retried: the follower logs `RDB-LOG-0309` once with `retry` `false`, then rebuilds itself from the new primary with no operator step, and logs `RDB-LOG-0310` once it re-attaches. | `riffdb cluster status`: that the rebuild from the designated primary completes. |
 | `bootstrap_not_permitted` | A control-plane member asked to bootstrap although its registration already acknowledged writes past the designated primary's anchor: its store was lost, replaced or rewound. Not retried: the follower logs `RDB-LOG-0309` at once with `retry` `false` and its start ends. A member that has made progress is never bootstrapped again, because its earlier acknowledgements may have released commits. | Remove the member and add it again (`riffdb cluster member remove`, then `riffdb cluster member add`); it gets a new registration. |
 | `truncate_suffix` | After a failover that started a new history, a control-plane member's store, such as the deposed primary's, holds writes past the point the new primary's history forked from that no quorum acknowledged. The new primary first records one audited suffix receipt naming the member, the fork point and the range, then answers. Not retried: the member logs `RDB-LOG-0309` once with `retry` `false`, discards exactly that range (in place when it holds no write, otherwise by rebuilding from the new primary), and logs `RDB-LOG-0310` once it re-attaches. A start interrupted at any step resumes under the same receipt. | `riffdb cluster status`: that the rebuild from the designated primary completes. |
-| `history_diverged` | A control-plane member's store holds writes past the fork point that the new primary cannot prove were never released, as when the deposed primary's epoch was designated under local acknowledgement. Nothing is written and the store is kept; the member reopens at the bounded replication backoff. | Remove the member and add it again (`riffdb cluster member remove`, then `riffdb cluster member add`). |
+| `history_diverged` | A control-plane member's store holds writes past the fork point that the new primary cannot prove were never released, as when the deposed primary's epoch was designated under local acknowledgement. Nothing is written and the store is kept; the member reopens at the bounded replication backoff. | To keep the member, accept the loss of those writes: run `riffdb follower rebootstrap <node-id>` on the designated primary. Its next open discards the range under an audited receipt marked accepted loss and rebuilds it whole (see [cluster administration](CLUSTER-ADMINISTRATION.md#rejoining-a-diverged-member)). Otherwise remove the member and add it again (`riffdb cluster member remove`, then `riffdb cluster member add`). |
 
 An authorization refusal after the follower's bootstrap is not retried: the
 follower stops replicating, logs one `RDB-LOG-0309` at once with `reason`
@@ -400,6 +400,17 @@ is freed, and its health component may report degraded.
 | --- | --- | --- | --- |
 | `overlay_ceiling` | `RDB-CAPACITY-0101` | A write waited, until just before its own request deadline (ten seconds for work with no request deadline), for the in-flight checkpoint to drain the journal overlay or to install so a full journal extent can rotate, and it had not; or it was queued, until its own request deadline, behind a write waiting so. The checkpoint is slower than the write rate, usually because the device is saturated. | Transient: writes are admitted again once the checkpoint completes. If it persists, reduce the write rate or move the database to faster storage. |
 | `storage_exhausted` | `RDB-CAPACITY-0102` | The device was full, or a disk quota was used up, when a checkpoint, a commit or a journal write was made, or the command locator memory pool is exhausted. | Free space on the database's device, or retain less history, then restart `riffdbd`. A write that failed for space refuses every later write, administration writes included, until the restart; the write that hit the full device itself may report `RDB-UNCERTAIN-0101`, and recovery replays every acknowledged write. |
+
+## A `replication-conversion-pending-v1` file in the data directory
+
+A deposed primary that converts its store into a follower first writes an
+empty `replication-conversion-pending-v1` file beside the database (prefixed
+`<alias>-` for a database other than `default`), synced before the conversion
+commits. After the commit it retires the old primary's journal sidecars,
+sealed extents and receipts, and then removes the file. A start that finds the
+file beside an attached follower finishes that retirement before any follower
+open. The file carries no content, and its presence alone is the evidence. Do
+not remove it by hand: the start removes it once the retirement is done.
 
 ## A promoted primary reports a missing promotion receipt
 

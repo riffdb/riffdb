@@ -44,6 +44,10 @@ pub enum ReplicationAdministrationActionV1 {
     /// discards (ADR-0410 Amendment 8 decision 3). The member's registration
     /// is its target and its hold is unchanged.
     DiscardSuffix,
+    /// `riffdb follower rebootstrap`'s accepted-loss permission (ADR-0410
+    /// Amendment 8 decision 10.1). The member's registration is its target
+    /// and its hold is unchanged.
+    PermitAcceptedLoss,
 }
 
 /// The suffix one member past its fork point discards (ADR-0410 Amendment 8
@@ -177,8 +181,73 @@ pub struct StoredReplicationAdministrationV1 {
     observed: Point,
     origin: ReplicationAdministrationOriginV1,
     suffix_discard: Option<StoredSuffixDiscardV1>,
+    accepted_loss_permission: Option<crate::AcceptedLossPermissionV1>,
 }
 impl StoredReplicationAdministrationV1 {
+    /// Checks an accepted-loss permission record (ADR-0410 Amendment 8
+    /// decision 10.1) without granting permission to write it: the target is
+    /// the member's live registration at the store's lineage, before and
+    /// after are its hold, unchanged, the origin is the operator's explicit
+    /// request, the permission names the target's epoch, and the
+    /// administration sequence immediately follows the drained source
+    /// predecessor.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_accepted_loss_permission(
+        administration_sequence: AdministrationSequence,
+        timestamp: Timestamp,
+        target: ReplicationFollowerAuditTargetV1,
+        registration: Policy,
+        observed: Point,
+        request_id: RequestId,
+        principal: AuditPrincipalV1,
+        permission: crate::AcceptedLossPermissionV1,
+    ) -> Result<Self, Error> {
+        let hold = registration.hold();
+        let lineage = hold.lineage();
+        if target.database_id() != lineage.database_id()
+            || target.history_incarnation() != lineage.history_incarnation()
+            || target.leadership_epoch() < lineage.leadership_epoch()
+            || target.hold_id() != hold.id()
+            || next_administration(observed)? != administration_sequence
+            || observed.sequence().checked_next().is_none()
+            || !hold.fence().precedes_or_equals(observed)
+            || !registration.registered_at().precedes_or_equals(observed)
+        {
+            return Err(Error::IdentityMismatch);
+        }
+        if permission.primary_epoch() != target.leadership_epoch()
+            || registration.phase() == Phase::Retired
+            || permission
+                .predecessor_incarnation()
+                .is_some_and(|incarnation| incarnation.get() >= target.history_incarnation())
+        {
+            return Err(Error::InvalidShape);
+        }
+        Ok(Self {
+            administration_sequence,
+            timestamp,
+            action: ReplicationAdministrationActionV1::PermitAcceptedLoss,
+            target,
+            before: Some(ReplicationSourceHoldStateV1::Registered(registration)),
+            after: registration,
+            observed,
+            origin: ReplicationAdministrationOriginV1::Explicit {
+                request_id,
+                principal,
+                approval_id: None,
+            },
+            suffix_discard: None,
+            accepted_loss_permission: Some(permission),
+        })
+    }
+
+    /// The permission, exactly for
+    /// [`ReplicationAdministrationActionV1::PermitAcceptedLoss`].
+    #[must_use]
+    pub const fn accepted_loss_permission(&self) -> Option<&crate::AcceptedLossPermissionV1> {
+        self.accepted_loss_permission.as_ref()
+    }
+
     /// Checks a `Fork` designee's suffix receipt (ADR-0410 Amendment 8
     /// decision 3) without granting permission to write it: the target is the
     /// member's live registration at the store's lineage, before and after
@@ -229,6 +298,7 @@ impl StoredReplicationAdministrationV1 {
                 designation_epoch,
             },
             suffix_discard: Some(discard),
+            accepted_loss_permission: None,
         })
     }
 
@@ -390,6 +460,7 @@ impl StoredReplicationAdministrationV1 {
             observed,
             origin,
             suffix_discard: None,
+            accepted_loss_permission: None,
         })
     }
     /// Coordinator-assigned administration sequence, not a caller-selected result.

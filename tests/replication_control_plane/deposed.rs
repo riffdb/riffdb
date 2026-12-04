@@ -35,7 +35,7 @@ pub(super) async fn applied_by_both(voters: &Voters, written: u64, deadline: Ins
 
 /// Node `id`'s closed store is an attached follower in `designee`'s
 /// incarnation holding commit `sequence`.
-fn attached_in_incarnation_of(voters: &Voters, id: u64, designee: u64, sequence: u64) {
+pub(super) fn attached_in_incarnation_of(voters: &Voters, id: u64, designee: u64, sequence: u64) {
     let lineage = super::failover::primary_lineage(voters, designee);
     let history = super::oracle::follower(&voters.fixture.database(name(id)))
         .durable_history()
@@ -311,7 +311,10 @@ fn attached_history(voters: &Voters, id: u64) -> riffdb_storage_api::ChangelogHi
 
 /// Node `id`'s closed primary store's history, read after recovery of its
 /// committed transactions only.
-fn primary_history(voters: &Voters, id: u64) -> riffdb_storage_api::ChangelogHistoryStateV3 {
+pub(super) fn primary_history(
+    voters: &Voters,
+    id: u64,
+) -> riffdb_storage_api::ChangelogHistoryStateV3 {
     riffdb_storage_redb::RedbMaintenanceStorage::acquire_for_startup_recovery(
         voters.fixture.database(name(id)),
         voters.fixture.root().join(format!("{}-backups", name(id))),
@@ -328,9 +331,23 @@ fn suffix_receipts(
     voters: &Voters,
     id: u64,
 ) -> Vec<riffdb_storage_api::StoredReplicationAdministrationV1> {
+    administration_records(
+        voters,
+        id,
+        riffdb_storage_api::ReplicationAdministrationActionV1::DiscardSuffix,
+    )
+}
+
+/// The replication administration records of `action` in node `id`'s closed
+/// store's audit, in audit order.
+pub(super) fn administration_records(
+    voters: &Voters,
+    id: u64,
+    action: riffdb_storage_api::ReplicationAdministrationActionV1,
+) -> Vec<riffdb_storage_api::StoredReplicationAdministrationV1> {
     use riffdb_storage_api::{
         AdministrationAuditReader as _, AdministrationAuditScan, AdministrationAuditScanRequest,
-        ReplicationAdministrationActionV1, StorageScanLimit, StoredAdministrationAuditRecordV1,
+        StorageScanLimit, StoredAdministrationAuditRecordV1,
     };
     let ports = open_primary(&voters.fixture.database(name(id)));
     let started = Instant::now();
@@ -354,9 +371,7 @@ fn suffix_receipts(
     records
         .into_iter()
         .filter_map(|record| match record.into_parts().0 {
-            StoredAdministrationAuditRecordV1::Replication(value)
-                if value.action() == ReplicationAdministrationActionV1::DiscardSuffix =>
-            {
+            StoredAdministrationAuditRecordV1::Replication(value) if value.action() == action => {
                 Some(*value)
             }
             _ => None,
@@ -486,7 +501,7 @@ fn assert_one_receipt(voters: &Voters, designee: u64, tail: &Probed) {
 }
 
 /// No suffix intent remains beside node `id`'s store.
-fn no_suffix_intent(voters: &Voters, id: u64) -> bool {
+pub(super) fn no_suffix_intent(voters: &Voters, id: u64) -> bool {
     store_files(voters, id).iter().all(|path| {
         !path
             .file_name()
@@ -496,7 +511,7 @@ fn no_suffix_intent(voters: &Voters, id: u64) -> bool {
 }
 
 /// Reads node 1's observations until `done`, failing on any in `forbidden`.
-fn observe_until(
+pub(super) fn observe_until(
     voters: &Voters,
     done: &str,
     forbidden: &[&str],
@@ -735,6 +750,12 @@ async fn a_deposed_primary_past_the_fork_point_by_source_only_frames_converts_in
     let acknowledged = released_on(&voters, 1, 0x72, deadline).await;
     let written = acknowledged.commit_sequence.unwrap();
     applied_by_both(&voters, written, deadline).await;
+    // The write's journaled service-audit frame lands after its release:
+    // both followers must hold the primary's whole durable head, audit
+    // included, before it stops, or the designee's predecessor tail is
+    // below a source-only frame of node 1 and its clean close is not the
+    // only frame past T.
+    super::fences::followers_hold_primary_tail(&voters, deadline).await;
     voters.stop(1);
     let before = instance(&voters, 1);
     let stopped = primary_history(&voters, 1).tail();
@@ -792,7 +813,12 @@ async fn a_deposed_primary_past_the_fork_point_by_source_only_frames_converts_in
 
 /// Waits until node 1 exits at the kill its environment names, failing on
 /// a line that shows it went past it.
-fn until_exited(voters: &Voters, edge: &str, past: &[&str], deadline: Instant) -> Vec<String> {
+pub(super) fn until_exited(
+    voters: &Voters,
+    edge: &str,
+    past: &[&str],
+    deadline: Instant,
+) -> Vec<String> {
     let mut seen = Vec::new();
     loop {
         match super::failover::seen(voters.node(1), Duration::from_millis(200)) {

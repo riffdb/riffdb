@@ -3,6 +3,10 @@
 /// Maximum number of voters in one control-plane voter configuration.
 pub const MAX_REPLICATION_VOTERS_V1: usize = 15;
 
+/// Maximum number of members, voters and learners, in one control-plane
+/// membership: a full voter configuration and as many learners.
+pub const MAX_CLUSTER_MEMBERS_V1: usize = 2 * MAX_REPLICATION_VOTERS_V1;
+
 use std::num::NonZeroU64;
 
 /// Nonzero lineage-shared leadership fence, distinct from a transaction position.

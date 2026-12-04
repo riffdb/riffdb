@@ -262,7 +262,7 @@ fn generated_inventory_covers_every_registry_operation_in_tag_order() {
     // The cluster operator surface (`ADR-0387` decision 12).
     for (index, tag, operation, fields) in [
         (65, 0x42, "GetClusterStatus", (1, 2)),
-        (66, 0x43, "ChangeCluster", (7, 2)),
+        (66, 0x43, "ChangeCluster", (10, 2)),
     ] {
         let entry = &riffdb_proto::GENERATED_PUBLIC_VALIDATION_MESSAGES[index];
         assert_eq!((entry.tag, entry.operation), (tag, operation));

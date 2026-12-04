@@ -398,7 +398,101 @@ fn a_control_plane_registration_is_a_service_registration_at_its_own_epoch() {
     );
 }
 
-fn cases() -> [Record; 5] {
+fn permission_record(
+    phase: Phase,
+    primary_epoch: u64,
+    predecessor: Option<u64>,
+) -> Result<Record, riffdb_storage_api::StorageValueError> {
+    let observed = point(8, 3, 2);
+    let lineage = Lineage::new_frozen_catalog_v1(
+        DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [1; 10]).unwrap(),
+        2,
+        LeadershipEpochV1::new(3).unwrap(),
+    )
+    .unwrap();
+    let held = Hold::new(
+        ReplicationSourceHoldIdV1::new([1; 16]).unwrap(),
+        Kind::FollowerAcknowledgement,
+        lineage,
+        point(6, 2, 1),
+    );
+    let registration = Policy::new(
+        held,
+        observed,
+        FollowerHoldBudget::new(2).unwrap(),
+        None,
+        phase,
+        None,
+    )
+    .unwrap();
+    let Origin::Explicit {
+        request_id,
+        principal,
+        ..
+    } = origin()
+    else {
+        unreachable!()
+    };
+    Record::new_accepted_loss_permission(
+        AdministrationSequence::new(3).unwrap(),
+        Timestamp::new(1_700_000_000, 0).unwrap(),
+        target(held),
+        registration,
+        observed,
+        request_id,
+        principal,
+        riffdb_storage_api::AcceptedLossPermissionV1::new(
+            NonZeroU64::new(7).unwrap(),
+            predecessor.map(|value| NonZeroU64::new(value).unwrap()),
+            LeadershipEpochV1::new(primary_epoch).unwrap(),
+        ),
+    )
+}
+
+/// ADR-0410 Amendment 8 decision 10.1 (CPC-011): a permission names the
+/// member's registration, unchanged, under the operator's explicit origin,
+/// at the target's epoch and a predecessor incarnation below the primary's;
+/// it round-trips exactly, and the decoder refuses action 5 without its
+/// permission, a permission on any other action, and one under the control
+/// plane's origin.
+// req: CPC-011
+#[test]
+fn an_accepted_loss_permission_is_an_operator_record_of_an_unchanged_registration() {
+    let value = permission_record(Phase::Attached, 3, Some(1)).unwrap();
+    assert_eq!(value.action(), Action::PermitAcceptedLoss);
+    assert_eq!(value.before(), Some(State::Registered(value.after())));
+    assert_eq!(value.accepted_loss_permission().unwrap().node_id().get(), 7);
+    assert!(permission_record(Phase::Attached, 3, None).is_ok());
+    // Another epoch, a retired registration, or a predecessor not below the
+    // primary's incarnation.
+    assert!(permission_record(Phase::Attached, 4, Some(1)).is_err());
+    assert!(permission_record(Phase::Retired, 3, Some(1)).is_err());
+    assert!(permission_record(Phase::Attached, 3, Some(2)).is_err());
+
+    let bytes = encode(&value).unwrap();
+    assert_eq!(decode(bytes.as_bytes()).unwrap().value(), &value);
+    let reencoded = |wire: wire::StoredReplicationAdministrationV1| raw(wire.encode_to_vec());
+    let mut missing = wire_record(&value);
+    missing.accepted_loss_permission = None;
+    assert!(
+        decode(&reencoded(missing)).is_err(),
+        "action 5 without its permission"
+    );
+    let mut other = wire_record(&cases()[2]);
+    other.accepted_loss_permission = wire_record(&value).accepted_loss_permission;
+    assert!(
+        decode(&reencoded(other)).is_err(),
+        "a permission on a retirement"
+    );
+    let mut control_plane = wire_record(&value);
+    control_plane.origin = wire_record(&cases()[4]).origin;
+    assert!(
+        decode(&reencoded(control_plane)).is_err(),
+        "a control plane's permission"
+    );
+}
+
+fn cases() -> [Record; 6] {
     let observed = point(8, 3, 2);
     let pending = policy(observed, Phase::AwaitingBootstrap, 7, None);
     let legacy = hold(point(6, 2, 1));
@@ -450,6 +544,8 @@ fn cases() -> [Record; 5] {
             control(ActorKind::Service, LeadershipEpochV1::initial().get()),
         )
         .unwrap(),
+        // ADR-0410 Amendment 8 decision 10.1.
+        permission_record(Phase::Attached, 3, Some(1)).unwrap(),
     ]
 }
 

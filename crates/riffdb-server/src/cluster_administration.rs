@@ -297,13 +297,19 @@ pub(crate) type ControlInitialiser = Arc<
 pub(crate) struct ClusterAdministration {
     barrier: Arc<ReleaseBarrier>,
     initialiser: ControlInitialiser,
+    executor: riffdb_commit::ControlPlaneExecutor,
 }
 
 impl ClusterAdministration {
-    pub(crate) fn new(barrier: ReleaseBarrier, initialiser: ControlInitialiser) -> Self {
+    pub(crate) fn new(
+        barrier: ReleaseBarrier,
+        initialiser: ControlInitialiser,
+        executor: riffdb_commit::ControlPlaneExecutor,
+    ) -> Self {
         Self {
             barrier: Arc::new(barrier),
             initialiser,
+            executor,
         }
     }
 }
@@ -507,6 +513,108 @@ async fn promote(
     }
 }
 
+/// `follower rebootstrap <node>` on `plane` (ADR-0410 Amendment 8 decision
+/// 10.1): served only by the designated primary, which commits one audited
+/// accepted-loss permission for a member other than itself through its
+/// commit coordinator. The coordinator re-checks, under the report lock and
+/// inside the write transaction, that the latest applied designation names
+/// this node at the store's epoch and that its vote maps to it; a node that
+/// does not lead, or has not applied and admitted at its own designation,
+/// refuses `NOT_LEADER`.
+async fn rebootstrap(
+    plane: Arc<riffdb_replication::ControlPlane>,
+    executor: riffdb_commit::ControlPlaneExecutor,
+    node_id: NonZeroU64,
+    operator: ClusterOperator,
+) -> Result<ClusterResult, ClusterAdministrationPortError> {
+    use riffdb_storage_api::{
+        AcceptedLossPermissionOutcomeV1 as Outcome, ControlRegistrationRefusalV1 as Refusal,
+    };
+    let applied = plane.applied();
+    let me = plane.node_id();
+    let designated = applied
+        .designation
+        .is_some_and(|designation| designation.node_id == me);
+    if !plane.is_leader() || !designated {
+        return Ok(ClusterResult::Refused(ClusterRefusal::NotLeader));
+    }
+    let Some(target) = node(node_id) else {
+        return Ok(ClusterResult::Refused(ClusterRefusal::UnknownMember));
+    };
+    if target == me {
+        return Ok(ClusterResult::Refused(
+            ClusterRefusal::RemovesDesignatedPrimary,
+        ));
+    }
+    let Some(hold) = applied
+        .membership
+        .members()
+        .get(&target)
+        .and_then(|member| member.registration_hold)
+        .and_then(riffdb_storage_api::ReplicationSourceHoldIdV1::new)
+    else {
+        return Ok(ClusterResult::Refused(ClusterRefusal::UnknownMember));
+    };
+    let members = applied
+        .membership
+        .members()
+        .keys()
+        .filter_map(|id| NonZeroU64::new(id.get()))
+        .collect();
+    let request = riffdb_storage_api::AcceptedLossPermissionRequestV1::new(
+        hold,
+        node_id,
+        members,
+        operator.request_id,
+        riffdb_storage_api::AuditPrincipalV1::new(
+            operator.principal_id,
+            operator.actor_kind,
+            operator.capability_id,
+            operator.capability_revision,
+        ),
+    );
+    let receipt = executor
+        .reserve_capacity()
+        .await
+        .map_err(|_| ClusterAdministrationPortError::Unavailable)?
+        .submit_accepted_loss_permission(riffdb_commit::ControlAcceptedLossPermissionIntent::new(
+            request,
+        ))
+        .map_err(|_| ClusterAdministrationPortError::Unavailable)?;
+    let outcome = receipt
+        .completion()
+        .await
+        .map_err(|_| ClusterAdministrationPortError::OutcomeUnknown)?;
+    #[cfg(feature = "test-fixtures")]
+    control_plane_host::fixture::observe(&format!(
+        "accepted-loss-permission\t{}",
+        match &outcome {
+            Outcome::Committed(_) => "committed",
+            Outcome::Replayed(_) => "replayed",
+            Outcome::Refused(_) => "refused",
+        }
+    ));
+    #[cfg(feature = "test-fixtures")]
+    if matches!(outcome, Outcome::Committed(_)) {
+        control_plane_host::fixture::rebootstrap_edge("permission");
+    }
+    let refusal = match outcome {
+        Outcome::Committed(_) | Outcome::Replayed(_) => {
+            return status_of(&plane)
+                .map(ClusterResult::Status)
+                .ok_or(ClusterAdministrationPortError::OutcomeUnknown);
+        }
+        Outcome::Refused(Refusal::NotAuthorized) => ClusterRefusal::NotLeader,
+        Outcome::Refused(Refusal::InProgress) => ClusterRefusal::InProgress,
+        Outcome::Refused(Refusal::CapacityExhausted) => ClusterRefusal::LimitExceeded,
+        // The member's hold names no live registration at this lineage yet.
+        Outcome::Refused(Refusal::Conflict | Refusal::NotPermitted) => {
+            ClusterRefusal::UnknownMember
+        }
+    };
+    Ok(ClusterResult::Refused(refusal))
+}
+
 /// Runs one change on `plane` to completion.
 async fn change(
     plane: Arc<riffdb_replication::ControlPlane>,
@@ -537,6 +645,10 @@ async fn change(
             target,
             accept_loss,
         } => return promote(plane, target, accept_loss, operator).await,
+        // Served before a barrier is taken; see `ClusterAdministration::change`.
+        ClusterChange::RebootstrapMember(_) => {
+            return Err(ClusterAdministrationPortError::Unavailable);
+        }
         ClusterChange::AddLearner {
             endpoint,
             tls_identity,
@@ -636,6 +748,13 @@ impl ClusterAdministrationPort for ClusterAdministration {
         };
         // The change runs to completion on its own task: dropping the
         // caller's wait never leaves a barrier open or a phase half-walked.
+        if let ClusterChange::RebootstrapMember(node_id) = request {
+            let task = tokio::spawn(rebootstrap(plane, self.executor.clone(), node_id, operator));
+            return Box::pin(async move {
+                task.await
+                    .map_err(|_| ClusterAdministrationPortError::OutcomeUnknown)?
+            });
+        }
         let task = tokio::spawn(change(plane, Arc::clone(&self.barrier), request, operator));
         Box::pin(async move {
             task.await

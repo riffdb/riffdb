@@ -127,6 +127,27 @@ impl ControlSuffixDiscardIntent {
     }
 }
 
+/// One `riffdb follower rebootstrap` permission for the coordinator to
+/// commit (ADR-0410 Amendment 8 decision 10.1). It carries the operator's
+/// request id and principal, which the service authorized as capability
+/// administration immediately before; the coordinator asks its bound control
+/// plane, under the report lock and inside the record's write transaction,
+/// whether the latest applied designation names this node at the store's
+/// epoch, the vote maps to it and the member's hold is one the applied
+/// membership records.
+#[derive(Debug)]
+pub struct ControlAcceptedLossPermissionIntent {
+    request: riffdb_storage_api::AcceptedLossPermissionRequestV1,
+}
+
+impl ControlAcceptedLossPermissionIntent {
+    /// Commits `request`'s permission.
+    #[must_use]
+    pub const fn new(request: riffdb_storage_api::AcceptedLossPermissionRequestV1) -> Self {
+        Self { request }
+    }
+}
+
 /// A control-plane intent the coordinator commits under its bound authority.
 #[derive(Debug)]
 pub(crate) enum ControlPlaneIntent {
@@ -134,6 +155,8 @@ pub(crate) enum ControlPlaneIntent {
     Registration(ControlRegistrationIntent),
     /// A member's suffix receipt (Amendment 8 decision 3).
     SuffixDiscard(ControlSuffixDiscardIntent),
+    /// A member's accepted-loss permission (Amendment 8 decision 10.1).
+    AcceptedLossPermission(ControlAcceptedLossPermissionIntent),
 }
 
 /// The outcome of a [`ControlPlaneIntent`].
@@ -141,6 +164,30 @@ pub(crate) enum ControlPlaneIntent {
 pub(crate) enum ControlPlaneOutcome {
     Registration(ControlRegistrationOutcomeV1),
     SuffixDiscard(riffdb_storage_api::SuffixDiscardOutcomeV1),
+    AcceptedLossPermission(riffdb_storage_api::AcceptedLossPermissionOutcomeV1),
+}
+
+/// Commits `intent` through `repository` under the authority bound to the
+/// coordinator's admission; without one, refuses with nothing written.
+pub(crate) fn drive_accepted_loss_permission<
+    R: riffdb_storage_api::ControlRegistrationPort + ?Sized,
+>(
+    repository: &R,
+    authority: Option<Arc<dyn ControlRegistrationAuthority>>,
+    timestamp: riffdb_types::Timestamp,
+    intent: &ControlAcceptedLossPermissionIntent,
+) -> Result<riffdb_storage_api::AcceptedLossPermissionOutcomeV1, riffdb_storage_api::StorageError> {
+    let Some(authority) = authority else {
+        return Ok(
+            riffdb_storage_api::AcceptedLossPermissionOutcomeV1::Refused(
+                ControlRegistrationRefusalV1::NotAuthorized,
+            ),
+        );
+    };
+    let hold = intent.request.hold();
+    repository.permit_accepted_loss(intent.request.clone(), timestamp, &mut |epoch| {
+        authority.authorizes(epoch, hold)
+    })
 }
 
 /// Commits `intent` through `repository` under the authority bound to the

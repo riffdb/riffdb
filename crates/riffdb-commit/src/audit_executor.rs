@@ -1138,6 +1138,28 @@ impl ControlPlaneExecutionCapacityPermit {
         Ok(ControlSuffixDiscardReceipt { receiver })
     }
 
+    /// Submits one `riffdb follower rebootstrap` permission (ADR-0410
+    /// Amendment 8 decision 10.1): the writer commits it only as the
+    /// authority bound to its control admission authorizes it, under that
+    /// authority's report lock, inside the record's write transaction;
+    /// without one it refuses with nothing written.
+    #[doc(hidden)]
+    pub fn submit_accepted_loss_permission(
+        self,
+        intent: crate::ControlAcceptedLossPermissionIntent,
+    ) -> Result<ControlAcceptedLossPermissionReceipt, ControlPlaneExecutionAdmissionError> {
+        let (permit, submission) = self.into_submission()?;
+        let (completion, receiver) = oneshot::channel();
+        let _sender = permit.send(CoordinatorMessage::ControlRegistration {
+            intent: Box::new(
+                crate::control_registration::ControlPlaneIntent::AcceptedLossPermission(intent),
+            ),
+            completion,
+        });
+        drop(submission);
+        Ok(ControlAcceptedLossPermissionReceipt { receiver })
+    }
+
     /// Submits one bounded continuation of persisted registration policy.
     pub fn submit_replication_maintenance(
         self,
@@ -1346,7 +1368,8 @@ impl ControlRegistrationReceipt {
     {
         match control_plane_intent_completion(self.receiver).await? {
             crate::control_registration::ControlPlaneOutcome::Registration(outcome) => Ok(outcome),
-            crate::control_registration::ControlPlaneOutcome::SuffixDiscard(_) => {
+            crate::control_registration::ControlPlaneOutcome::SuffixDiscard(_)
+            | crate::control_registration::ControlPlaneOutcome::AcceptedLossPermission(_) => {
                 Err(riffdb_storage_api::StorageError::new(
                     riffdb_storage_api::StorageErrorKind::InvariantViolation,
                     None,
@@ -1369,7 +1392,35 @@ impl ControlSuffixDiscardReceipt {
     ) -> Result<riffdb_storage_api::SuffixDiscardOutcomeV1, riffdb_storage_api::StorageError> {
         match control_plane_intent_completion(self.receiver).await? {
             crate::control_registration::ControlPlaneOutcome::SuffixDiscard(outcome) => Ok(outcome),
-            crate::control_registration::ControlPlaneOutcome::Registration(_) => {
+            crate::control_registration::ControlPlaneOutcome::Registration(_)
+            | crate::control_registration::ControlPlaneOutcome::AcceptedLossPermission(_) => {
+                Err(riffdb_storage_api::StorageError::new(
+                    riffdb_storage_api::StorageErrorKind::InvariantViolation,
+                    None,
+                ))
+            }
+        }
+    }
+}
+
+/// The receipt of one accepted-loss permission's commit. Dropping it does not
+/// cancel it; a lost reply is an unknown outcome a retry under the same
+/// request id replays.
+#[doc(hidden)]
+pub struct ControlAcceptedLossPermissionReceipt {
+    receiver: ControlPlaneIntentReceiver,
+}
+impl ControlAcceptedLossPermissionReceipt {
+    pub async fn completion(
+        self,
+    ) -> Result<riffdb_storage_api::AcceptedLossPermissionOutcomeV1, riffdb_storage_api::StorageError>
+    {
+        match control_plane_intent_completion(self.receiver).await? {
+            crate::control_registration::ControlPlaneOutcome::AcceptedLossPermission(outcome) => {
+                Ok(outcome)
+            }
+            crate::control_registration::ControlPlaneOutcome::Registration(_)
+            | crate::control_registration::ControlPlaneOutcome::SuffixDiscard(_) => {
                 Err(riffdb_storage_api::StorageError::new(
                     riffdb_storage_api::StorageErrorKind::InvariantViolation,
                     None,
@@ -3090,6 +3141,18 @@ trait CoordinatorActorOperations: Send {
         ))
     }
 
+    fn permit_accepted_loss(
+        &mut self,
+        _intent: &crate::ControlAcceptedLossPermissionIntent,
+        _authority: Option<Arc<dyn crate::ControlRegistrationAuthority>>,
+    ) -> Result<riffdb_storage_api::AcceptedLossPermissionOutcomeV1, riffdb_storage_api::StorageError>
+    {
+        Err(riffdb_storage_api::StorageError::new(
+            riffdb_storage_api::StorageErrorKind::Unavailable,
+            None,
+        ))
+    }
+
     fn maintain_replication(
         &mut self,
     ) -> Result<ReplicationRegistrationMaintenanceResultV1, ControlPlaneExecutionError>;
@@ -3311,6 +3374,26 @@ where
             &self.repository,
             authority,
             capability,
+            timestamp,
+            intent,
+        )
+    }
+
+    fn permit_accepted_loss(
+        &mut self,
+        intent: &crate::ControlAcceptedLossPermissionIntent,
+        authority: Option<Arc<dyn crate::ControlRegistrationAuthority>>,
+    ) -> Result<riffdb_storage_api::AcceptedLossPermissionOutcomeV1, riffdb_storage_api::StorageError>
+    {
+        let timestamp = self.administration_clock.now().map_err(|_| {
+            riffdb_storage_api::StorageError::new(
+                riffdb_storage_api::StorageErrorKind::Unavailable,
+                None,
+            )
+        })?;
+        crate::control_registration::drive_accepted_loss_permission(
+            &self.repository,
+            authority,
             timestamp,
             intent,
         )
@@ -4876,6 +4959,10 @@ impl CommandWriter {
                         .operations
                         .discard_member_suffix(&intent, authority)
                         .map(ControlPlaneOutcome::SuffixDiscard),
+                    ControlPlaneIntent::AcceptedLossPermission(intent) => self
+                        .operations
+                        .permit_accepted_loss(&intent, authority)
+                        .map(ControlPlaneOutcome::AcceptedLossPermission),
                 };
                 let _receiver_may_be_dropped = completion.send(result);
             }

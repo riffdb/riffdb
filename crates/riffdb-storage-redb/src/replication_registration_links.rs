@@ -227,9 +227,10 @@ impl RegistrationLinksValidation {
                 }
                 entry.released = true;
             }
-            // A suffix receipt leaves its registration unchanged (ADR-0410
-            // Amendment 8 decision 3): it names a live registered hold.
-            Action::DiscardSuffix => {
+            // A suffix receipt or an accepted-loss permission leaves its
+            // registration unchanged (ADR-0410 Amendment 8 decisions 3 and
+            // 10): it names a live registered hold.
+            Action::DiscardSuffix | Action::PermitAcceptedLoss => {
                 if !entry.registered || entry.released {
                     return Err(corrupt());
                 }

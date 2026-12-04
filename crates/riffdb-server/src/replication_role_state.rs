@@ -377,7 +377,6 @@ pub(crate) fn load_verified_suffix_intent(
     Ok(Some(envelope.intent))
 }
 
-/// Removes the suffix intent if present and fsyncs its directory.
 /// The file marking a deposed primary's store conversion whose post-commit
 /// retirement of the primary's journal sidecars, sealed extents and receipts
 /// may not have run (ADR-0410 Amendment 9 decision 3). Its presence is the
@@ -434,6 +433,7 @@ pub(crate) fn remove_conversion_marker(
         .sync_all()
 }
 
+/// Removes the suffix intent if present and fsyncs its directory.
 pub(crate) fn remove_suffix_intent(
     database_path: &Path,
     alias: &DatabaseAlias,

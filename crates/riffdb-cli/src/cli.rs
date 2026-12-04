@@ -1721,6 +1721,17 @@ pub(crate) enum FollowerCommand {
     /// health finding. Audited; it binds only this store's own retired
     /// promotion and never lifts a fence.
     AcknowledgeReceiptLoss,
+    /// Under a control plane, permits a member refused `history_diverged`
+    /// to rejoin by discarding its suffix (ADR-0410 Amendment 8 decision
+    /// 10). Run it on the designated primary, which records one audited
+    /// accepted-loss permission for the node; the node's next open consumes
+    /// it under a receipt marked accepted loss, then rebuilds whole from the
+    /// designated primary. A node has at most one outstanding permission.
+    Rebootstrap {
+        /// The node id of the member to rebuild.
+        #[arg(value_name = "NODE_ID")]
+        node_id: std::num::NonZeroU64,
+    },
     /// Coordinates a lossless primary-to-follower switchover and delta re-attachment (`RPO = 0`).
     Switchover {
         #[command(flatten)]

@@ -247,7 +247,9 @@ primary then answers each member from its own history:
   re-attaches. A start killed at any step resumes under the same receipt;
   a second open commits no second receipt. Otherwise, as under local
   acknowledgement, it is answered `history_diverged`: it keeps its store,
-  writes nothing and reopens at the bounded replication backoff. Remove it
+  writes nothing and reopens at the bounded replication backoff. Accept the
+  loss with `riffdb follower rebootstrap` (see
+  [Rejoining a diverged member](#rejoining-a-diverged-member)), or remove it
   and add it again.
 - A member whose store is of another history of this database is answered `foreign_lineage`. (A store
   of another database is refused `authorization_denied` by the
@@ -269,6 +271,38 @@ as the follower it became, whatever its configuration's role.
 
 Under a quorum policy with too few re-attached members, writes are admitted
 but not released.
+
+## Rejoining a diverged member
+
+A member answered `history_diverged` holds writes past the fork point that
+may have been acknowledged and that the new primary does not have. To keep
+the member and accept the loss of those writes, run on the designated
+primary:
+
+```bash
+riffdb follower rebootstrap 1
+```
+
+The argument is the member's node id from `riffdb cluster status`. The
+primary records one audited accepted-loss permission for the node, under
+your principal and request id, and answers the cluster status. A member has
+at most one outstanding permission: a retry under the same request id
+answers as done, and another request is refused `cluster_change_in_progress`.
+The member's next open past the fork point consumes the permission in the
+same transaction as its suffix receipt, which records the accepted loss. The
+member then discards its range, rebuilds whole from the designated primary
+(in place when the range holds no write), and re-attaches. The permission
+cannot discard anything by itself.
+
+A permission survives a restart of the designated primary. It lapses when it
+is consumed, when another node is designated by a failover, or when the
+member leaves the membership. There is no revoke command: remove the member
+to revoke it.
+
+It needs the same administrative authority as every cluster change, and is
+refused to application roles. A follower answers `follower_mode`. The
+designated primary itself is refused `cluster_removes_designated_primary`,
+and a node id that is not a member `cluster_unknown_member`.
 
 ## Elections and a database that does not serve
 

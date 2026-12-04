@@ -383,12 +383,14 @@ fn a_designation_promotion_cutover_stamps_exactly_e_and_validates_cold() {
         pending_designated,
         ServiceIngressKindV1::ControlPlane,
     );
-    // An operator ingress never carries a designation.
+    // A designation is carried only by the control plane or, for an
+    // operator's `cluster promote`, by gRPC (ADR-0387 Amendment 3 item 6):
+    // never by another ingress.
     assert!(
         StoredPromotionAdministrationV1::new_catalog_bound(
             record.attempt().clone(),
             Timestamp::new(1234, 2).unwrap(),
-            ServiceIngressKindV1::Grpc,
+            ServiceIngressKindV1::McpHttp,
             None,
         )
         .is_err()

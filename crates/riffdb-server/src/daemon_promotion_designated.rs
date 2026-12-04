@@ -190,6 +190,11 @@ pub(crate) async fn restore_follower(
         maintenance.storage(),
     )
     .await
+    .map_err(|error| {
+        #[cfg(feature = "test-fixtures")]
+        crate::control_plane_host::fixture::observe(&format!("follower-restart-failed\t{error:?}"));
+        error
+    })
     .map_err(|error| match error {
         // Undecided for now, as a deposed primary's probe the designee
         // answers `UNAVAILABLE`: the caller retries the start.

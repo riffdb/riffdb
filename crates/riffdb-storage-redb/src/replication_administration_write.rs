@@ -93,6 +93,164 @@ impl riffdb_storage_api::ControlRegistrationPort for RedbOperationalPorts {
         let write = Barrier::acquire(Arc::clone(&self.shared))?.begin()?;
         discard_member_suffix(write, &request, timestamp, authorize)
     }
+
+    fn permit_accepted_loss(
+        &self,
+        request: riffdb_storage_api::AcceptedLossPermissionRequestV1,
+        timestamp: riffdb_types::Timestamp,
+        authorize: &mut dyn FnMut(riffdb_types::LeadershipEpochV1) -> bool,
+    ) -> Result<riffdb_storage_api::AcceptedLossPermissionOutcomeV1, StorageError> {
+        if self.shared.is_follower_mode() {
+            return Err(storage_error(StorageErrorKind::Unavailable));
+        }
+        let write = Barrier::acquire(Arc::clone(&self.shared))?.begin()?;
+        permit_accepted_loss(write, &request, timestamp, authorize)
+    }
+}
+
+/// The store's admission row, which must be `Active` at `lineage`.
+fn active_admission(
+    write: &ControlWrite,
+    lineage: riffdb_storage_api::ChangelogLineageV3,
+) -> Result<Option<riffdb_storage_api::ReplicationPrimaryAdmissionV1>, StorageError> {
+    let meta = write.transaction()?.open_table(META).map_err(table_error)?;
+    Ok(crate::primary_admission_roots::read(&meta)?
+        .filter(|admission| admission.is_active() && admission.lineage() == lineage))
+}
+
+/// The member's live registration of `hold` at `lineage`, or one it
+/// continues from.
+fn live_registration(
+    write: &ControlWrite,
+    hold: riffdb_types::ReplicationSourceHoldIdV1,
+    lineage: riffdb_storage_api::ChangelogLineageV3,
+) -> Result<Option<Policy>, StorageError> {
+    let key = Hold::storage_key_for(hold, Kind::FollowerAcknowledgement);
+    let before = write
+        .transaction()?
+        .open_table(SOURCE_HOLDS)
+        .map_err(table_error)?
+        .get(key.as_slice())
+        .map_err(precommit_storage_error)?
+        .map(|row| {
+            decode_replication_source_hold(row.value())
+                .map(|v| *v.value())
+                .map_err(crate::error::codec_error)
+        })
+        .transpose()?;
+    Ok(match before {
+        Some(State::Registered(policy))
+            if policy.phase() != Phase::Retired
+                && policy.hold().lineage().continues_into(lineage) =>
+        {
+            Some(policy)
+        }
+        _ => None,
+    })
+}
+
+/// ADR-0410 Amendment 8 decision 10.1, stored per ADR-0387 Amendment 4 item
+/// 2: one accepted-loss permission in `write`, authorized by `authorize` at
+/// the store's epoch before anything is read for the write, idempotent by
+/// request id, at most one outstanding per node. The record targets the
+/// member's live registration, unchanged, and `Active` is rewritten with the
+/// entry added and without any entry for a node that left the membership.
+fn permit_accepted_loss(
+    write: ControlWrite,
+    request: &riffdb_storage_api::AcceptedLossPermissionRequestV1,
+    timestamp: riffdb_types::Timestamp,
+    authorize: &mut dyn FnMut(riffdb_types::LeadershipEpochV1) -> bool,
+) -> Result<riffdb_storage_api::AcceptedLossPermissionOutcomeV1, StorageError> {
+    use riffdb_storage_api::{
+        AcceptedLossPermissionOutcomeV1 as Outcome, ControlRegistrationRefusalV1 as Refusal,
+    };
+    let lineage = write.history().lineage();
+    if !authorize(lineage.leadership_epoch()) {
+        return Ok(Outcome::Refused(Refusal::NotAuthorized));
+    }
+    if let Some(found) = find_record(&write, |record| {
+        record.action() == Action::PermitAcceptedLoss
+            && matches!(record.origin(), Origin::Explicit { request_id, .. } if *request_id == request.request_id())
+    })? {
+        return Ok(Outcome::Replayed(Box::new(found)));
+    }
+    let Some(admission) = active_admission(&write, lineage)? else {
+        return Ok(Outcome::Refused(Refusal::Conflict));
+    };
+    if admission
+        .accepted_loss_permissions()
+        .iter()
+        .any(|permission| permission.node_id() == request.node_id())
+    {
+        return Ok(Outcome::Refused(Refusal::InProgress));
+    }
+    let Some(registration) = live_registration(&write, request.hold(), lineage)? else {
+        return Ok(Outcome::Refused(Refusal::Conflict));
+    };
+    // The predecessor incarnation this store's minting fact names, if any.
+    let predecessor = {
+        let audit = write
+            .transaction()?
+            .open_table(AUDIT)
+            .map_err(table_error)?;
+        let row = |sequence: riffdb_types::AdministrationSequence| {
+            audit
+                .get(crate::keys::encode_audit_key(sequence).as_slice())
+                .map_err(precommit_storage_error)?
+                .map(|row| row.value().to_vec())
+                .ok_or_else(corrupt)
+        };
+        crate::native_source_fresh::inheritance::read_minting_predecessor(
+            &row,
+            write.history().anchor(),
+            &riffdb_types::ProjectionSourceWorkingBudgetV1::new(),
+        )?
+        .and_then(|lineage| std::num::NonZeroU64::new(lineage.history_incarnation()))
+    };
+    let permission = riffdb_storage_api::AcceptedLossPermissionV1::new(
+        request.node_id(),
+        predecessor,
+        lineage.leadership_epoch(),
+    );
+    let mut entries: Vec<_> = admission
+        .accepted_loss_permissions()
+        .iter()
+        .copied()
+        .filter(|entry| request.members().contains(&entry.node_id()))
+        .collect();
+    entries.push(permission);
+    entries.sort_by_key(riffdb_storage_api::AcceptedLossPermissionV1::node_id);
+    let Ok(rewritten) = riffdb_storage_api::ReplicationPrimaryAdmissionV1::active_with_permissions(
+        lineage, entries,
+    ) else {
+        return Ok(Outcome::Refused(Refusal::CapacityExhausted));
+    };
+    let target = riffdb_types::ReplicationFollowerAuditTargetV1::new(
+        lineage.database_id(),
+        lineage.history_incarnation(),
+        lineage.leadership_epoch(),
+        request.hold(),
+    )
+    .ok_or_else(invariant)?;
+    let request_id = request.request_id();
+    let principal = request.principal().clone();
+    commit_record_with_admission(
+        write,
+        |sequence, observed| {
+            Record::new_accepted_loss_permission(
+                sequence,
+                timestamp,
+                target,
+                registration,
+                observed,
+                request_id,
+                principal,
+                permission,
+            )
+        },
+        Some(&rewritten),
+    )
+    .map(Outcome::Committed)
 }
 
 /// ADR-0410 Amendment 8 decision 3: one suffix receipt in `write`, authorized
@@ -112,30 +270,46 @@ fn discard_member_suffix(
     if !authorize(lineage.leadership_epoch()) {
         return Ok(Outcome::Refused(Refusal::NotAuthorized));
     }
-    if let Some(found) = find_suffix_discard(&write, request.discard())? {
+    let discard = *request.discard();
+    if let Some(found) = find_record(&write, |record| {
+        record
+            .suffix_discard()
+            .is_some_and(|found| found.same_receipt_key(&discard))
+    })? {
         return Ok(Outcome::Found(Box::new(found)));
     }
-    let key = Hold::storage_key_for(request.hold(), Kind::FollowerAcknowledgement);
-    let before = write
-        .transaction()?
-        .open_table(SOURCE_HOLDS)
-        .map_err(table_error)?
-        .get(key.as_slice())
-        .map_err(precommit_storage_error)?
-        .map(|row| {
-            decode_replication_source_hold(row.value())
-                .map(|v| *v.value())
-                .map_err(crate::error::codec_error)
-        })
-        .transpose()?;
-    let registration = match before {
-        Some(State::Registered(policy))
-            if policy.phase() != Phase::Retired
-                && policy.hold().lineage().continues_into(lineage) =>
-        {
-            policy
+    let Some(registration) = live_registration(&write, request.hold(), lineage)? else {
+        return Ok(Outcome::Refused(Refusal::Conflict));
+    };
+    // ADR-0410 Amendment 8 decision 10.3: an accepted-loss receipt consumes
+    // the permission covering its node at the store's epoch, in this
+    // transaction; without one it writes nothing.
+    let rewritten = if discard.accepted_loss() {
+        let Some(admission) = active_admission(&write, lineage)? else {
+            return Ok(Outcome::Refused(Refusal::NotPermitted));
+        };
+        let covers = |permission: &riffdb_storage_api::AcceptedLossPermissionV1| {
+            permission.node_id() == discard.node_id()
+                && permission.predecessor_incarnation() == Some(discard.predecessor_incarnation())
+                && permission.primary_epoch() == lineage.leadership_epoch()
+        };
+        if !admission.accepted_loss_permissions().iter().any(covers) {
+            return Ok(Outcome::Refused(Refusal::NotPermitted));
         }
-        _ => return Ok(Outcome::Refused(Refusal::Conflict)),
+        Some(
+            riffdb_storage_api::ReplicationPrimaryAdmissionV1::active_with_permissions(
+                lineage,
+                admission
+                    .accepted_loss_permissions()
+                    .iter()
+                    .copied()
+                    .filter(|permission| !covers(permission))
+                    .collect(),
+            )
+            .map_err(|_| invariant())?,
+        )
+    } else {
+        None
     };
     let target = riffdb_types::ReplicationFollowerAuditTargetV1::new(
         lineage.database_id(),
@@ -145,27 +319,30 @@ fn discard_member_suffix(
     )
     .ok_or_else(invariant)?;
     let principal = request.principal().clone();
-    let discard = *request.discard();
-    commit_record(write, |sequence, observed| {
-        Record::new_suffix_discard(
-            sequence,
-            timestamp,
-            target,
-            registration,
-            observed,
-            principal,
-            lineage.leadership_epoch(),
-            discard,
-        )
-    })
+    commit_record_with_admission(
+        write,
+        |sequence, observed| {
+            Record::new_suffix_discard(
+                sequence,
+                timestamp,
+                target,
+                registration,
+                observed,
+                principal,
+                lineage.leadership_epoch(),
+                discard,
+            )
+        },
+        rewritten.as_ref(),
+    )
     .map(Outcome::Committed)
 }
 
-/// The suffix receipt of `discard`'s key among the administration records,
-/// newest first, as a replay locates its receipt.
-fn find_suffix_discard(
+/// The newest administration record `matches` accepts, as a replay locates
+/// its receipt.
+fn find_record(
     write: &ControlWrite,
-    discard: &riffdb_storage_api::StoredSuffixDiscardV1,
+    matches: impl Fn(&Record) -> bool,
 ) -> Result<Option<Record>, StorageError> {
     let audit = write
         .transaction()?
@@ -183,11 +360,7 @@ fn find_suffix_discard(
             }
             Err(error) => return Err(crate::error::codec_error(error)),
         };
-        if decoded
-            .value()
-            .suffix_discard()
-            .is_some_and(|found| found.same_receipt_key(discard))
-        {
+        if matches(decoded.value()) {
             return Ok(Some(decoded.value().clone()));
         }
     }
@@ -447,6 +620,25 @@ fn commit_record(
         riffdb_storage_api::ChangelogHistoryPointV3,
     ) -> Result<Record, riffdb_storage_api::StorageValueError>,
 ) -> Result<Box<Record>, StorageError> {
+    commit_record_with_admission(write, build, None)
+}
+
+/// [`commit_record`], also rewriting the source-only primary admission row
+/// to `admission` in the same transaction (ADR-0387 Amendment 4 item 2).
+fn commit_record_with_admission(
+    write: ControlWrite,
+    build: impl FnOnce(
+        riffdb_types::AdministrationSequence,
+        riffdb_storage_api::ChangelogHistoryPointV3,
+    ) -> Result<Record, riffdb_storage_api::StorageValueError>,
+    admission: Option<&riffdb_storage_api::ReplicationPrimaryAdmissionV1>,
+) -> Result<Box<Record>, StorageError> {
+    let admission = admission
+        .map(|admission| {
+            riffdb_storage_api::proto_codec::encode_replication_primary_admission(admission)
+                .map_err(crate::error::codec_error)
+        })
+        .transpose()?;
     let history = write.history();
     let lineage = history.lineage();
     let transaction = write.transaction()?;
@@ -518,11 +710,15 @@ fn commit_record(
         return Err(corrupt());
     }
     crash_edge("administration-audit");
-    transaction
-        .open_table(META)
-        .map_err(table_error)?
-        .insert(META_ADMINISTRATION_SEQUENCE, allocator.as_bytes())
-        .map_err(precommit_storage_error)?;
+    {
+        let mut meta = transaction.open_table(META).map_err(table_error)?;
+        meta.insert(META_ADMINISTRATION_SEQUENCE, allocator.as_bytes())
+            .map_err(precommit_storage_error)?;
+        if let Some(admission) = &admission {
+            meta.insert(crate::primary_admission_roots::key()?, admission.as_bytes())
+                .map_err(precommit_storage_error)?;
+        }
+    }
     {
         let mut holds = transaction.open_table(SOURCE_HOLDS).map_err(table_error)?;
         holds

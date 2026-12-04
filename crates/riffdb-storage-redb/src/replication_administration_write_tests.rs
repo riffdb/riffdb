@@ -1031,3 +1031,75 @@ fn a_bootstrap_returns_only_an_anchor_registration_to_awaiting_bootstrap() {
     )
     .unwrap();
 }
+
+/// ADR-0410 Amendment 12 decision 1 (proposed), as WP-984 implements it: a
+/// `Continue` epoch step of the same primary keeps its outstanding
+/// accepted-loss permissions, each re-stamped to the stepped epoch, and the
+/// stepped store reopens with them.
+// req: CPC-011
+#[test]
+fn an_epoch_step_keeps_outstanding_permissions_at_the_stepped_epoch() {
+    use riffdb_storage_api::{
+        AcceptedLossPermissionV1, AuthoritativeNamespaceV2, EpochStepOutcomeV1,
+        EpochStepRequestV1, ReplicationPrimaryAdmissionReadPort as _,
+        ReplicationPrimaryAdmissionV1,
+    };
+    let (scope, ports, _) = fixture();
+    let before = history(&ports);
+    let lineage = before.lineage();
+    let permission = |epoch| {
+        AcceptedLossPermissionV1::new(
+            std::num::NonZeroU64::new(7).unwrap(),
+            std::num::NonZeroU64::new(1),
+            epoch,
+        )
+    };
+    {
+        let write = ports.shared.database.begin_write().unwrap();
+        {
+            let mut meta = write.open_table(crate::layout::META).unwrap();
+            meta.insert(
+                AuthoritativeNamespaceV2::ReplicationPrimaryAdmission
+                    .metadata_key()
+                    .unwrap(),
+                riffdb_storage_api::proto_codec::encode_replication_primary_admission(
+                    &ReplicationPrimaryAdmissionV1::active_with_permissions(
+                        lineage,
+                        vec![permission(lineage.leadership_epoch())],
+                    )
+                    .unwrap(),
+                )
+                .unwrap()
+                .as_bytes(),
+            )
+            .unwrap();
+        }
+        write.commit().unwrap();
+    }
+    let to = LeadershipEpochV1::new(lineage.leadership_epoch().get() + 2).unwrap();
+    let outcome = ports
+        .step_epoch(EpochStepRequestV1 {
+            to_epoch: to,
+            history_incarnation: lineage.history_incarnation(),
+            anchor_sequence: before.tail().sequence(),
+            anchor_hash: before.tail().history_hash(),
+            designation_digest: [0x6e; 32],
+        })
+        .unwrap();
+    assert!(
+        matches!(outcome, EpochStepOutcomeV1::Stepped(_)),
+        "{outcome:?}"
+    );
+    let admission = ports.read_replication_primary_admission().unwrap();
+    assert_eq!(admission.lineage().leadership_epoch(), to);
+    assert_eq!(admission.accepted_loss_permissions(), &[permission(to)]);
+    drop(ports);
+    let reopened = reopen_operational(&scope.0);
+    assert_eq!(
+        reopened
+            .read_replication_primary_admission()
+            .unwrap()
+            .accepted_loss_permissions(),
+        &[permission(to)]
+    );
+}
