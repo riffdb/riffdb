@@ -1871,7 +1871,11 @@ amend Stage B so the asynchronous tier precedes and does not require consensus.
   recovery MUST revalidate them without the control store. A latest `Fork`
   designee below its epoch MUST be designated again by `Fork`. While a control
   plane is configured, an operator promotion other than a lossless switchover
-  MUST be refused before drain (ADR-0405).
+  MUST be refused before drain (ADR-0405). A switchover target MUST promote only
+  on its own applied latest `Continue` designation, at exactly that designation's
+  epoch, keeping the history incarnation, from a store whose tail equals the
+  designation's anchor, with the same vote check, frozen reports and recorded
+  reports as a `Fork` designee (ADR-0405 Amendment 1).
 - `CPC-029`: A member or learner whose history is a prefix of the designee's
   lineage below the designee's minimum resume point, other than at an anchor's
   predecessor tail, MUST be rebuilt from the designee without operator action

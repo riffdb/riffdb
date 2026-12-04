@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-11-28
 accepted: 2026-11-28
-acceptance: 'maintainer, in session, 2026-11-28: exact text accepted as it stands at cab4ce0e5'
+acceptance: 'maintainer, in session, 2026-11-28: exact text accepted as it stands at cab4ce0e5; Amendment 1 accepted in session, 2026-12-04, exact text as it stands at 002369322'
 requires: [ADR-0072, ADR-0325, ADR-0326, ADR-0384, ADR-0387, ADR-0395, ADR-0399, ADR-0402, ADR-0403]
 amends:
   - ADR-0387 decision 4, by designating a latest `Fork` designee that has not reached its epoch again by `Fork`; decision 12, by refusing before drain an operator promotion that is not a lossless switchover while a control plane is configured; and annex 4.2 and 4.5, by decisions 4 and 6 here.
@@ -154,57 +154,7 @@ designation is the fence; no record from the old primary is needed.
     configured, an operator promotion other than a lossless switchover MUST be
     refused before drain."
 
-## Options considered
-
-1. **Synthesize a primary fence from quorum evidence**, as the removed quorum
-   certificate did: a record the old primary never wrote. Rejected.
-2. **Collect fresh voter certificates at promotion:** repeats the Raft vote.
-   Rejected.
-3. **Store the reports in every `DesignatePrimary` entry:** every control entry
-   grows for data only the designee needs. Rejected.
-4. **Revalidate against the control store at recovery:** later designations
-   and purges change it, and a frozen record must not be reinterpreted.
-   Rejected.
-5. **The committed designation as evidence, frozen at `CutoverPending`:**
-   chosen; Raft's term fence.
-
-## Consequences
-
-- Automatic failover completes: two surviving voters designate, and the
-  designee promotes and admits writes with no operator and no old primary.
-- One evidence variant, one oneof field, one ingress value, one receipt
-  version and one commitment domain; no new family, attribution or Raft entry.
-- A designee crash before `CutoverPending` costs a term and a re-designation.
-
-## Standing design tests
-
-- **Interface safety:** no operator surface names an epoch, term or
-  designation, or promotes around one, while a control plane runs.
-- **Scale:** at most `MAX_CONTROL_MEMBERS_V1` reports per record within 8 KiB;
-  two control-store reads per promotion.
-
-## Checks
-
-- Storage: evidence and selection refuse a wrong anchor, epoch, designee
-  report, outranking report, lossless mode, fence operation id or RPO; the
-  revision-2 record and version-3 receipt round trip and refuse both or
-  neither variant and field 17; the widest record fits; restart, recovery and
-  cold validation pass with no control store present.
-- Model (CPC-004): primary death, a designee killed at each phase, a vote
-  granted during promotion; one writer per epoch, published epoch exactly E,
-  no quorum-acknowledged commit lost, re-`Fork` never `Continue`, no report
-  between the check and the commit.
-- Real daemons, three voters under quorum and automatic failover: the primary
-  is killed after a quorum-acknowledged write, the survivors designate by
-  `Fork`, and the designee promotes and admits a write at E with a new
-  incarnation that reads the earlier one; its receipt holds both reports and
-  RPO 0; `PromoteFollower` on the other survivor is refused with that follower
-  intact; killing the designee at each phase leaves exactly one Promotion
-  transaction and a valid store.
-
-## Amendments
-
-### Amendment 1: a switchover target promotes on its own `Continue` and keeps the incarnation (proposed)
+### Amendment 1: a switchover target promotes on its own `Continue` and keeps the incarnation (accepted 2026-12-04)
 
 WP-984 found on 2026-12-04 that ADR-0387 Amendment 2 item 3 cannot be built
 on this record. There, the switchover target X designates itself `Continue`
@@ -271,3 +221,51 @@ corrupt data.
 Review trigger: a designation promotion keeps the incarnation without being
 its node's own applied latest `Continue` at an anchor in the previous
 designation's epoch, or mints one under a `Continue`.
+
+## Options considered
+
+1. **Synthesize a primary fence from quorum evidence**, as the removed quorum
+   certificate did: a record the old primary never wrote. Rejected.
+2. **Collect fresh voter certificates at promotion:** repeats the Raft vote.
+   Rejected.
+3. **Store the reports in every `DesignatePrimary` entry:** every control entry
+   grows for data only the designee needs. Rejected.
+4. **Revalidate against the control store at recovery:** later designations
+   and purges change it, and a frozen record must not be reinterpreted.
+   Rejected.
+5. **The committed designation as evidence, frozen at `CutoverPending`:**
+   chosen; Raft's term fence.
+
+## Consequences
+
+- Automatic failover completes: two surviving voters designate, and the
+  designee promotes and admits writes with no operator and no old primary.
+- One evidence variant, one oneof field, one ingress value, one receipt
+  version and one commitment domain; no new family, attribution or Raft entry.
+- A designee crash before `CutoverPending` costs a term and a re-designation.
+
+## Standing design tests
+
+- **Interface safety:** no operator surface names an epoch, term or
+  designation, or promotes around one, while a control plane runs.
+- **Scale:** at most `MAX_CONTROL_MEMBERS_V1` reports per record within 8 KiB;
+  two control-store reads per promotion.
+
+## Checks
+
+- Storage: evidence and selection refuse a wrong anchor, epoch, designee
+  report, outranking report, lossless mode, fence operation id or RPO; the
+  revision-2 record and version-3 receipt round trip and refuse both or
+  neither variant and field 17; the widest record fits; restart, recovery and
+  cold validation pass with no control store present.
+- Model (CPC-004): primary death, a designee killed at each phase, a vote
+  granted during promotion; one writer per epoch, published epoch exactly E,
+  no quorum-acknowledged commit lost, re-`Fork` never `Continue`, no report
+  between the check and the commit.
+- Real daemons, three voters under quorum and automatic failover: the primary
+  is killed after a quorum-acknowledged write, the survivors designate by
+  `Fork`, and the designee promotes and admits a write at E with a new
+  incarnation that reads the earlier one; its receipt holds both reports and
+  RPO 0; `PromoteFollower` on the other survivor is refused with that follower
+  intact; killing the designee at each phase leaves exactly one Promotion
+  transaction and a valid store.
