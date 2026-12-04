@@ -86,6 +86,8 @@ pub(super) struct EvidenceScanCoreV1<O: EvidenceScanReadOwnerV1 = Arc<SharedRedb
     pub(super) reactive_publication_audit_decodes: u64,
     /// Bounded cross-link findings for unconsumed/orphan chains (VecDeque: O(1) drain).
     pub(super) pending_entity_orphan_findings: VecDeque<StructuralFinding>,
+    /// ADR-0420 decision 9: derived rows the walk proved present.
+    pub(super) derived_rows: super::derived_row_validation::DerivedRowTally,
     pub(super) historical_plan: Option<HistoricalEvidencePlan>,
     /// Verified active checkpoint enabling prefix-skipping startup.
     pub(super) checkpoint: Option<crate::validated_prefix::ActiveCheckpoint>,
@@ -1060,7 +1062,17 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
                 .as_mut()
                 .ok_or_else(invariant)?
                 .next_commit_sequence = last.and_then(CommitSequence::checked_next);
-            return Ok(finding);
+            if finding.is_some() || self.bounded_dirty_startup {
+                return Ok(finding);
+            }
+            // ADR-0420 decision 9: the segment's derived rows exist as derived.
+            let transaction = self.validation_read.as_ref().ok_or_else(invariant)?;
+            return Ok(super::derived_row_validation::check_commits_row(
+                transaction,
+                value,
+                &mut self.derived_rows,
+            )?
+            .map(authoritative));
         }
         if phase == 11 {
             let transaction = self.validation_read.as_ref().ok_or_else(invariant)?;
@@ -1082,7 +1094,17 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
         }
         if phase == 14 {
             let transaction = self.validation_read.as_ref().ok_or_else(invariant)?;
-            return inspect_outbox_row(transaction, &self.command_history, key, value);
+            let finding = inspect_outbox_row(transaction, &self.command_history, key, value)?;
+            if finding.is_some() || self.bounded_dirty_startup {
+                return Ok(finding);
+            }
+            // ADR-0420 Amendment 1 item 5: a standalone intent's pending row.
+            return Ok(super::derived_row_validation::check_outbox_row(
+                transaction,
+                key,
+                &mut self.derived_rows,
+            )?
+            .map(authoritative));
         }
         if phase == 15 {
             return inspect_outbox_status_row(
@@ -1631,6 +1653,30 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
             if leaving == 5 {
                 self.queue_entity_orphan_findings();
                 self.entity_chains = None;
+            }
+            // ADR-0420 decision 9: with no checkpoint skip the walk covered
+            // every source row, so the derived tables hold exactly what it
+            // proved.
+            if (leaving == 10 || leaving == 15)
+                && self.checkpoint.is_none()
+                && !self.bounded_dirty_startup
+            {
+                let transaction = self.validation_read.as_ref().ok_or_else(invariant)?;
+                let code = if leaving == 10 {
+                    super::derived_row_validation::check_locator_table_length(
+                        transaction,
+                        &self.derived_rows,
+                    )?
+                } else {
+                    super::derived_row_validation::check_pending_table_length(
+                        transaction,
+                        &self.derived_rows,
+                    )?
+                };
+                if let Some(code) = code {
+                    self.pending_entity_orphan_findings
+                        .push_back(authoritative(code));
+                }
             }
         }
     }

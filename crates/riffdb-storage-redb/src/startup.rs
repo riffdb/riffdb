@@ -1,5 +1,6 @@
 //! Exclusive read-only startup evidence over one immutable redb snapshot.
 
+mod derived_row_validation;
 mod offline_integrity;
 mod scan_core;
 mod source_row_commitment;
@@ -1194,6 +1195,7 @@ impl RedbStore {
                     prebuilt_commit_plans: None,
                     reactive_publication_audit_decodes: 0,
                     pending_entity_orphan_findings: VecDeque::new(),
+                    derived_rows: derived_row_validation::DerivedRowTally::default(),
                     historical_plan: None,
                     checkpoint: None,
                     sampled_window_rows_inspected: 0,
@@ -1403,6 +1405,7 @@ impl RedbStore {
                 prebuilt_commit_plans: None,
                 reactive_publication_audit_decodes,
                 pending_entity_orphan_findings: VecDeque::new(),
+                derived_rows: derived_row_validation::DerivedRowTally::default(),
                 historical_plan: None,
                 checkpoint,
                 sampled_window_rows_inspected,
