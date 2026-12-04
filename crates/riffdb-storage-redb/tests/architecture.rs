@@ -1380,13 +1380,17 @@ fn every_live_database_engine_commit_routes_through_the_epoch_boundary() {
     assert!(control.contains("set_durability(Durability::Immediate)"));
     assert!(control.contains("shared.mutation_gate.acquire()?"));
     assert!(control.contains("shared.fence_writes(None)"));
+    // Renewed for ADR-0420 (WP-1015): the transient-index invalidation that
+    // followed the deferred path left with the in-memory indexes, so the
+    // path now ends at the write's abort.
     let deferred = store
         .split_once("fnapply_unpublished(")
         .expect("closed deferred commit path")
         .1
-        .split_once("fninvalidate_transient_indexes(")
+        .split_once("pub(crate)fnabort(")
         .expect("deferred commit path end")
         .0;
+    assert!(!deferred.contains("transient_deltas"));
     assert_eq!(deferred.matches("transaction.commit()").count(), 0);
     assert!(deferred.contains("ifself.transaction.take().is_some()"));
     let maintenance = without_whitespace(&production_source(
@@ -1541,18 +1545,17 @@ fn captured_immediate_owner_keeps_one_transaction_and_no_raw_mutation_escape() {
         .split_once("pub(crate)fnapply_unpublished(")
         .unwrap()
         .0;
-    // ADR-0420: locator rows commit in this transaction; only the interim
-    // outbox delta is published after the commit.
+    // ADR-0420: locator rows commit in this transaction. Renewed for
+    // Amendment 1 (WP-1015): the interim outbox delta published after the
+    // commit left with the in-memory outbox sets, since `OUTBOX_PENDING`
+    // rows commit in this transaction too, so nothing is published after it.
     assert!(
         commit.find("transaction.finish()").unwrap()
             < commit.find("prepared.commit(&self.shared)").unwrap()
     );
     assert!(commit.contains("refresh_durable_read_frontier()"));
     assert!(commit.contains("finish_journal_checkpoint(runtime)"));
-    assert!(
-        commit.find("prepared.commit(&self.shared)").unwrap()
-            < commit.find("state.publish(delta)").unwrap()
-    );
+    assert!(!commit.contains(".publish(delta)"));
     assert!(!commit.contains("locator_generation"));
     let capture = without_whitespace(&production_source(
         crate_root().join("src/changelog_v3_capture.rs"),
@@ -2343,15 +2346,17 @@ fn v3_receipt_cursor_has_no_writer_or_journal_io_capability() {
         production_source(crate_root().join("src/store/maintenance_writer.rs")),
     );
     assert_eq!(store.matches("append_changelog_source(").count(), 2);
+    // Renewed for WP-1015: rustfmt now wraps this binding after `=`, so the
+    // two construction sites are matched without whitespace.
+    let store = without_whitespace(&store);
     assert_eq!(
         store
             .matches(
-                "let checkpoint_mutations = crate::changelog_v3_cursor::SourceMutations::try_new("
+                "letcheckpoint_mutations=crate::changelog_v3_cursor::SourceMutations::try_new("
             )
             .count(),
         2
     );
-    let store = without_whitespace(&store);
     assert_eq!(store.matches("checkpoint_mutations.clone(),").count(), 2);
     assert_eq!(store.matches("mutations:checkpoint_mutations,").count(), 2);
     assert!(store.contains("mutations:crate::changelog_v3_cursor::SharedSourceMutations"));
