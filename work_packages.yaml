@@ -45262,7 +45262,7 @@ work_packages:
       descending or duplicate pair, event id 0:0) is refused on hosted and stdio MCP as the
       retryable internal backend_response error, as every fixed tool's decode refusal is
       (pre-existing, cross-cutting); it writes nothing, but it is not reported as validation.
-      OBL-0421-4's MCP check covers the generated schema bounds. Follow-up: map fixed-tool
+      OBL-0421-4's MCP check covers the generated schema bounds. A follow-up should map fixed-tool
       decode refusals to the validation class for every tool.
     - Decisions 5 and 6 (the fused audit frame, receipts and replication) and OBL-0421-6 to 9
       belong to WP-1018; until it lands an acknowledgement still makes three group syncs.
