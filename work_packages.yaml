@@ -44967,6 +44967,7 @@ work_packages:
   - docs/configuration.md
   - docs/compatibility.md
   - docs/performance/alpha-endurance.md
+  - docs/performance/wp-1015-command-locators.md
   - scripts/check-dirty-recovery-evidence
   - scripts/wp705-lifecycle-referee
   - crates/riffdb-service/src/initial_native_dependency.rs
