@@ -15,8 +15,8 @@ packages: [WP-980, WP-981, WP-982, WP-983, WP-984, WP-985, WP-987]
 # pending requirement CPC-001..CPC-020 owned by one package, worded in
 # docs/architecture/CONTROL-PLANE-CONSENSUS-PENDING-REQUIREMENTS.md and added
 # to SPEC.md, this record and the packages by the acceptance commit.
-# Amendment 1's and Amendment 2's proofs, listed in their items 9 and 10,
-# are declared below.
+# Amendment 1's, 2's, 5's and 6's proofs, listed in their items 9, 10, 7 and
+# 6, are declared below.
 obligations:
   - id: closed-admission-refuses-audited-requests
     package: WP-984
@@ -47,6 +47,18 @@ obligations:
     package: WP-984
     proof: cluster_switchover_is_refused_for_application_roles_and_served_only_by_the_leader
     says: Amendment 2. Application roles are refused cluster switchover with nothing written, and a member that is not the designated primary does not serve it.
+  - id: failed-transfer-reverts-hand-off
+    package: WP-984
+    proof: a_switchover_whose_transfer_fails_reverts_and_the_primary_resumes
+    says: Amendment 5. A primary whose leadership transfer fails after its hand-off record, still leading its term with its own designation, reverts the hand-off in one transaction, answers UNAVAILABLE, resumes writing without loss, and a later switchover succeeds.
+  - id: reused-switchover-request-id-refused
+    package: WP-984
+    proof: a_reused_switchover_request_id_with_another_target_is_refused
+    says: Amendment 6. A switchover request_id reused for another target is refused IDEMPOTENCY_KEY_REUSE with nothing written, and the same request_id and target still replays.
+  - id: reused-rebootstrap-request-id-refused
+    package: WP-984
+    proof: a_reused_rebootstrap_request_id_for_another_member_is_refused
+    says: Amendment 6. A follower rebootstrap request_id reused for another member is refused IDEMPOTENCY_KEY_REUSE and grants nothing.
 review_triggers:
   - An OpenRaft type, error or feature flag is named outside the private modules of riffdb-replication, or the pin, feature set or leader-id mode changes beyond a 0.10.x patch.
   - An application command, outcome, event, changelog frame, registration or hold is written to the Raft log, or a Raft write joins the commit hot path.

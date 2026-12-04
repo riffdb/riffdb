@@ -53,7 +53,12 @@ packages: [WP-984]
 # exist: a_deposed_primary_past_the_fork_point_by_source_only_frames_converts_in_place,
 # a_source_only_suffix_conversion_killed_at_each_step_lands_on_one_store and
 # a_deposed_primary_store_converts_over_a_source_only_suffix.
-obligations: []
+# Amendment 13's proof is declared below.
+obligations:
+  - id: permission-lapses-at-switchover
+    package: WP-984
+    proof: a_permission_lapses_at_a_switchover_and_its_replay_re_permits_on_the_target
+    says: Amendment 13. An accepted-loss permission lapses at a switchover, and a replay of its request_id on the target commits the permission there rather than answering done for one the target does not hold.
 review_triggers:
   - A member's store is replaced, wiped or rewound while it holds a frame past its fork point, other than by decision 10's truncation after its receipt.
   - A rebuild swaps in a sibling store that has not validated, or while the node's vote maps above the source's epoch, or a node serves a read or sends an acknowledgement while its rebuild intent exists.
