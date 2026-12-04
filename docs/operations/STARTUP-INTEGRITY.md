@@ -52,9 +52,9 @@ after an abrupt stop does not require a storage-engine repair walk proportional
 to database file size unless the engine's two-phase root slots themselves fail
 validation and fall back to full repair.
 
-Command locators are rows of the `command_locators` table in `database.redb`
-(ADR-0420). Each command's rows, which locate its idempotency, provenance,
-audit and event members, are written in the same redb transaction as its
+Command locators are rows of the `command_locators` table in `database.redb`.
+Each command's rows, which locate its idempotency, provenance, audit and event
+members, are written in the same redb transaction as its
 `COMMITS` segment or stub: at journal checkpoint, Hardened and direct-lane
 commit, follower materialization, and restore. Commands still in the
 unmaterialized journal suffix answer from the journal overlay. Startup builds,
