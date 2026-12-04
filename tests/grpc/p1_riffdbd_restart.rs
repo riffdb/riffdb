@@ -3632,6 +3632,463 @@ contract ScopedDelegation version 1 {
     Ok(())
 }
 
+/// A contract whose projected vector field tolerates one stale entity per
+/// organization, under an owner-only read policy.
+const VECTOR_POLICY_SOURCE: &str = r#"
+contract VectorPolicyFreshness version 1 {
+  entity Document {
+    key (org_id: uuid, doc_id: uuid)
+    field owner_id: uuid
+    field title: string<64>
+    vector_field embedding(4, cosine, (title), staleness_slo 1,
+      model "embed-v1", current_version "2026-08-21",
+      replay_age_seconds 86400, replay_bytes 1073741824,
+      replay_backlog 100000)
+  }
+  aggregate Documents {
+    root Document
+    partition_by org_id
+    conflict_key (org_id, doc_id)
+  }
+  row policy OwnerOnly on Document {
+    allow read when owner_id == principal.id
+    allow create when owner_id == principal.id
+    allow update when owner_id == principal.id
+  }
+  command CreateEmbeddedDocument {
+    input request_key: string<128>
+    input org_id: uuid
+    input doc_id: uuid
+    input owner_id: uuid
+    input title: string<64>
+    input embedding: vector<4>
+    input submitted_model: string<256>
+    input submitted_version: string<256>
+    idempotency_key request_key
+    create Document(org_id, doc_id) as document else Exists {}
+    set document.owner_id = owner_id
+    set document.title = title
+    embed document.embedding = embedding
+      from (submitted_model, submitted_version)
+    return Created {}
+  }
+  command RetitleDocument {
+    input request_key: string<128>
+    input org_id: uuid
+    input doc_id: uuid
+    input title: string<64>
+    idempotency_key request_key
+    mutate Document(org_id, doc_id) as document else Missing {}
+    overwrite document.title = title
+    return Retitled {}
+  }
+}
+"#;
+
+const VECTOR_POLICY_QUERY: &str = r#"
+query SimilarDocuments(
+    $org_id: Document.org_id,
+    $query_vector: Document.embedding,
+    $k: Limit<16>,
+) {
+    source projected Document.embedding
+    freshness causal inherit_session_commit true max_wait_ms 2000
+
+    many documents from Document
+        where org_id == $org_id
+        nearest(embedding, $query_vector, $k)
+
+    return Found {
+        documents: documents {
+            org_id
+            doc_id
+        }
+    }
+
+    outcomes Found
+}
+"#;
+
+const VECTOR_POLICY_ORGANIZATION: [u8; 16] = [0x71; 16];
+const VECTOR_POLICY_ALICE: &str = "018f0000-0000-7000-8000-000000000201";
+const VECTOR_POLICY_BOB: &str = "018f0000-0000-7000-8000-000000000202";
+
+/// One row-policy principal of `VECTOR_POLICY_SOURCE` that may create its own
+/// documents and run the projected nearest query.
+async fn vector_policy_principal(
+    client: &mut RiffDbClient,
+    admin: &CallMetadata,
+    module_hash: [u8; 32],
+    principal: &str,
+) -> TestResult<CallMetadata> {
+    use v1::capability_permission::Permission;
+
+    let bundle = compile_contract_source(VECTOR_POLICY_SOURCE)?;
+    let lineage = bundle.lineage().as_str().to_owned();
+    let entity = &bundle.schema().entities()[0];
+    let role = vec![0x72; 32];
+    let mut field_ids: Vec<u32> = entity
+        .record()
+        .fields()
+        .iter()
+        .map(|field| field.id().get())
+        .collect();
+    field_ids.sort_unstable();
+    let grant = v1::CapabilityGrant {
+        tenant_scope: Some(v1::TenantScope {
+            scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),
+        }),
+        partition_scope: Some(v1::PartitionScope {
+            scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
+        }),
+        permissions: bundle
+            .commands()
+            .iter()
+            .map(|command| {
+                Permission::InvokeCommand(v1::LineageScopedStableId {
+                    contract_lineage: lineage.clone(),
+                    stable_id: command.command_id().get(),
+                })
+            })
+            .chain([
+                Permission::ReadEntity(v1::LineageScopedStableId {
+                    contract_lineage: lineage.clone(),
+                    stable_id: entity.id().get(),
+                }),
+                Permission::ExecuteNamedQuery(v1::NamedQueryPermission {
+                    contract_lineage: lineage.clone(),
+                    query_module_hash: module_hash.to_vec(),
+                    query_name: "SimilarDocuments".to_owned(),
+                }),
+                Permission::ApplicationRoleIdentity(role.clone()),
+            ])
+            .map(|permission| v1::CapabilityPermission {
+                permission: Some(permission),
+            })
+            .collect(),
+        field_visibility: vec![v1::EntityFieldVisibility {
+            contract_lineage: lineage.clone(),
+            entity_type_id: entity.id().get(),
+            field_ids,
+            secret_field_ids: vec![],
+        }],
+        max_scan_rows: 1000,
+        row_policy: Some(v1::CapabilityRowPolicyGrant {
+            application_role_hash: role,
+            principal_facts: vec![],
+            policies: vec![v1::CapabilityRowPolicyBinding {
+                contract_lineage: lineage,
+                policy_name: "OwnerOnly".to_owned(),
+                entity_type_id: entity.id().get(),
+                operations: vec![
+                    v1::CapabilityRowPolicyOperation::Read as i32,
+                    v1::CapabilityRowPolicyOperation::Create as i32,
+                    v1::CapabilityRowPolicyOperation::Update as i32,
+                ],
+            }],
+        }),
+        ..Default::default()
+    };
+    let created = client
+        .create_capability(
+            v1::CreateCapabilityRequest {
+                request_id: fresh_request_id_bytes()?,
+                mode: v1::CapabilityCreateMode::Normal as i32,
+                capability_id: generate_capability_id()?.as_bytes().to_vec(),
+                principal_id: principal.to_owned(),
+                actor_kind: v1::ActorKind::Service as i32,
+                requested_lifetime_seconds: 3600,
+                audiences: vec![AUDIENCE.to_owned()],
+                grant: Some(grant),
+            },
+            admin,
+        )
+        .await?;
+    normal_capability_metadata(created)
+}
+
+/// Runs `command` of `VECTOR_POLICY_SOURCE` on document `document` with
+/// `extra` input and returns its commit.
+async fn vector_policy_command(
+    stable: &mut riffdb_client_rust::StableApplicationClient,
+    caller: &CallMetadata,
+    command: &str,
+    document: u8,
+    extra: Vec<(&str, riffdb_client_rust::ApplicationValue)>,
+) -> TestResult<u64> {
+    use riffdb_client_rust::{ApplicationCommand, ApplicationUuid, ApplicationValue};
+    use std::collections::BTreeMap;
+
+    let mut input = BTreeMap::from([
+        (
+            "request_key".to_owned(),
+            ApplicationValue::String(format!("vector-policy-{command}-{document}")),
+        ),
+        (
+            "org_id".to_owned(),
+            ApplicationValue::Uuid(ApplicationUuid::from_bytes(VECTOR_POLICY_ORGANIZATION)),
+        ),
+        (
+            "doc_id".to_owned(),
+            ApplicationValue::Uuid(ApplicationUuid::from_bytes([document; 16])),
+        ),
+    ]);
+    input.extend(
+        extra
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value)),
+    );
+    let written = stable
+        .execute_command(
+            ApplicationCommand::new(command, Some(1), input)?,
+            one_attempt(),
+            caller,
+        )
+        .await?;
+    assert!(
+        matches!(written.outcome.as_deref(), Some("Created" | "Retitled")),
+        "{command}: {:?}",
+        written.outcome
+    );
+    written
+        .commit_sequence
+        .ok_or_else(|| test_failure("a document write omitted its commit"))
+}
+
+/// Creates embedded document `document` owned by `principal`.
+async fn vector_policy_create(
+    stable: &mut riffdb_client_rust::StableApplicationClient,
+    caller: &CallMetadata,
+    principal: &str,
+    document: u8,
+    components: [f32; 4],
+) -> TestResult<u64> {
+    use riffdb_client_rust::{ApplicationUuid, ApplicationValue, CanonicalVector};
+
+    vector_policy_command(
+        stable,
+        caller,
+        "CreateEmbeddedDocument",
+        document,
+        vec![
+            (
+                "owner_id",
+                ApplicationValue::Uuid(ApplicationUuid::from_text(principal)?),
+            ),
+            (
+                "title",
+                ApplicationValue::String(format!("document {document}")),
+            ),
+            (
+                "embedding",
+                ApplicationValue::Vector(CanonicalVector::new(components.to_vec())?),
+            ),
+            (
+                "submitted_model",
+                ApplicationValue::String("embed-v1".to_owned()),
+            ),
+            (
+                "submitted_version",
+                ApplicationValue::String("2026-08-21".to_owned()),
+            ),
+        ],
+    )
+    .await
+}
+
+/// Writes a source field of `document` after its embedding, leaving it stale.
+async fn vector_policy_retitle(
+    stable: &mut riffdb_client_rust::StableApplicationClient,
+    caller: &CallMetadata,
+    document: u8,
+) -> TestResult<u64> {
+    vector_policy_command(
+        stable,
+        caller,
+        "RetitleDocument",
+        document,
+        vec![(
+            "title",
+            riffdb_client_rust::ApplicationValue::String(format!("retitled {document}")),
+        )],
+    )
+    .await
+}
+
+/// One causal nearest read of the shared organization, with no client retry.
+async fn vector_policy_nearest(
+    stable: &mut riffdb_client_rust::StableApplicationClient,
+    caller: &CallMetadata,
+    module_hash: [u8; 32],
+    token: u64,
+) -> Result<Vec<[u8; 16]>, Option<riffdb_errors::ApplicationErrorCode>> {
+    use riffdb_client_rust::{
+        ApplicationContract, ApplicationUuid, ApplicationValue, CanonicalVector, NamedQuery,
+        QueryOptions,
+    };
+    use std::collections::BTreeMap;
+
+    let query = NamedQuery::new(
+        ApplicationContract::Active,
+        "SimilarDocuments",
+        Some(module_hash),
+        BTreeMap::from([
+            (
+                "org_id".into(),
+                ApplicationValue::Uuid(ApplicationUuid::from_bytes(VECTOR_POLICY_ORGANIZATION)),
+            ),
+            (
+                "query_vector".into(),
+                ApplicationValue::Vector(
+                    CanonicalVector::new(vec![1.0, 0.0, 0.0, 0.0]).expect("query vector"),
+                ),
+            ),
+            ("k".into(), ApplicationValue::U64(16)),
+        ]),
+        None,
+    )
+    .expect("nearest query")
+    .with_options(
+        QueryOptions::new()
+            .read_after_commit(token)
+            .with_maximum_attempts(one_attempt()),
+    )
+    .expect("query options");
+    let result = stable
+        .execute_named_query(query, caller)
+        .await
+        .map_err(|error| error.semantic_error().map(|semantic| semantic.code()))?;
+    Ok(result.fields["documents"]
+        .records
+        .iter()
+        .map(|row| match row.fields.get("doc_id") {
+            Some(ApplicationValue::Uuid(document)) => *document.as_bytes(),
+            other => panic!("unexpected document id {other:?}"),
+        })
+        .collect())
+}
+
+/// RAP-006/RAP-007 over the real daemon: a row-policy principal's projected
+/// nearest read is gated on the embedding staleness of the rows it may see.
+/// Another principal's hidden source writes that are not yet re-embedded, in
+/// the same organization, neither refuse it nor change its answer, while the writer,
+/// who can see them, is still refused under the same declared threshold.
+// req: RAP-006, RAP-007
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hidden_unembedded_rows_do_not_refuse_a_row_policy_nearest_read() -> TestResult<()> {
+    use riffdb_client_rust::StableApplicationClient;
+    use riffdb_errors::ApplicationErrorCode;
+
+    let temporary = TemporaryDirectory::new()?;
+    let (mut process, _, mut client, admin) =
+        bootstrap_contract_process(&temporary, VECTOR_POLICY_SOURCE).await?;
+    let bundle = compile_contract_source(VECTOR_POLICY_SOURCE)?;
+    let module = client
+        .deploy_query_module(
+            app_v1::DeployQueryModuleRequest {
+                request_id: fresh_request_id_bytes()?,
+                contract: Some(app_v1::ContractSelector {
+                    lineage: bundle.lineage().as_str().to_owned(),
+                    version: 1,
+                    bundle_hash: bundle.bundle_hash().as_bytes().to_vec(),
+                }),
+                module_name: "vector_policy".into(),
+                module_version: 1,
+                queries: vec![app_v1::NamedQuerySource {
+                    name: "SimilarDocuments".into(),
+                    source: VECTOR_POLICY_QUERY.into(),
+                }],
+                expected_active: Some(
+                    app_v1::deploy_query_module_request::ExpectedActive::AbsentActive(true),
+                ),
+            },
+            &admin,
+        )
+        .await?;
+    assert_eq!(
+        module.outcome,
+        app_v1::QueryModuleDeploymentOutcome::Activated as i32,
+        "{module:?}"
+    );
+    let module_hash: [u8; 32] = module
+        .module
+        .ok_or_else(|| test_failure("module descriptor"))?
+        .module_hash
+        .try_into()
+        .map_err(|_| test_failure("module hash width"))?;
+    let alice =
+        vector_policy_principal(&mut client, &admin, module_hash, VECTOR_POLICY_ALICE).await?;
+    let bob = vector_policy_principal(&mut client, &admin, module_hash, VECTOR_POLICY_BOB).await?;
+
+    // Columnar source admission is startup-fixed: restart so the vector
+    // projection source is admitted before application writes.
+    drop(client);
+    process.shutdown_cleanly()?;
+    let mut process = ServerProcess::spawn(
+        &temporary.path().join("riffdb.redb"),
+        &temporary.path().join("capability.keys"),
+        &temporary.path().join("idempotency.keys"),
+    )?;
+    let address = process.wait_for_ready_address()?;
+    let mut stable =
+        StableApplicationClient::connect(Endpoint::from_shared(format!("http://{address}"))?)
+            .await?;
+
+    // Bob's documents are embedded and current at first; they are hidden
+    // from Alice by the owner-only policy.
+    for document in [0x11, 0x12] {
+        vector_policy_create(
+            &mut stable,
+            &bob,
+            VECTOR_POLICY_BOB,
+            document,
+            [0.0, 1.0, 0.0, 0.0],
+        )
+        .await?;
+    }
+    let alice_commit = vector_policy_create(
+        &mut stable,
+        &alice,
+        VECTOR_POLICY_ALICE,
+        0x01,
+        [1.0, 0.0, 0.0, 0.0],
+    )
+    .await?;
+    let before = vector_policy_nearest(&mut stable, &alice, module_hash, alice_commit).await;
+    assert_eq!(
+        before,
+        Ok(vec![[0x01; 16]]),
+        "Alice's nearest read sees exactly her own document"
+    );
+
+    // Bob rewrites the source field of more of his private documents than
+    // the declared threshold of one tolerates, without re-embedding them.
+    let mut bob_commit = alice_commit;
+    for document in [0x11, 0x12] {
+        bob_commit = vector_policy_retitle(&mut stable, &bob, document).await?;
+    }
+
+    let after = vector_policy_nearest(&mut stable, &alice, module_hash, alice_commit).await;
+    assert_eq!(
+        after, before,
+        "Bob's hidden, not re-embedded writes changed Alice's identical nearest read"
+    );
+    let after_bob_head = vector_policy_nearest(&mut stable, &alice, module_hash, bob_commit).await;
+    assert_eq!(
+        after_bob_head, before,
+        "Alice's nearest read at Bob's commit still sees only her own document"
+    );
+
+    // Fail-closed stays intact for a principal who can see the stale rows.
+    assert_eq!(
+        vector_policy_nearest(&mut stable, &bob, module_hash, bob_commit).await,
+        Err(Some(ApplicationErrorCode::FreshnessUnsatisfied)),
+        "Bob sees two stale documents over a threshold of one"
+    );
+    process.shutdown_cleanly()?;
+    Ok(())
+}
+
 // req: WF-011, WF-012, WF-013, TXN-001
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_sagas_complete_and_replay_over_the_default_journal() -> TestResult<()> {

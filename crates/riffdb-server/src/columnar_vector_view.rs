@@ -87,6 +87,9 @@ pub(super) fn execute(
     let mut all_candidates = BTreeSet::new();
     let mut current = BTreeSet::new();
     let mut retained_evidences = Vec::new();
+    // Under row policy the freshness gate counts only admitted stale rows:
+    // a hidden row must not refuse or shape the caller's read (RAP-007).
+    let mut admitted_stale = BTreeSet::new();
     let mut saw_policy_admission = false;
     let mut reached_exact_end = false;
 
@@ -133,6 +136,15 @@ pub(super) fn execute(
             if !admission.covers(request.entity(), &page_keys) {
                 return Err(VectorProjectionPortError::Integrity);
             }
+            admitted_stale.extend(
+                evidence
+                    .candidates()
+                    .iter()
+                    .filter(|candidate| {
+                        admission.admits(candidate.entity_key()) && source_stale(candidate)
+                    })
+                    .map(|candidate| candidate.entity_key().clone()),
+            );
             saw_policy_admission = true;
         } else if saw_policy_admission || request.row_policy().is_some() {
             return Err(VectorProjectionPortError::Integrity);
@@ -152,7 +164,13 @@ pub(super) fn execute(
         }
     }
 
-    let total_stale_entities = observed_stale_entities.unwrap_or(0);
+    // The partition-wide count includes rows the caller cannot see, so it
+    // gates only a read with whole-partition authority.
+    let total_stale_entities = if saw_policy_admission {
+        u64::try_from(admitted_stale.len()).map_err(|_| VectorProjectionPortError::Integrity)?
+    } else {
+        observed_stale_entities.unwrap_or(0)
+    };
 
     let Some(evidence_head) = evidence_frontier else {
         return Err(VectorProjectionPortError::FreshnessUnsatisfied);
@@ -227,6 +245,17 @@ pub(super) fn execute(
         observation.published_frontier().clone(),
         observation.head().clone(),
     ))
+}
+
+/// Whether a candidate's declared source fields were written after its
+/// embedding, or exist without one: the authoritative stale classification
+/// (`VectorEvidenceClassificationV1`) applied to one admitted row.
+fn source_stale(candidate: &riffdb_query_executor::VectorInspectionCandidateV1) -> bool {
+    candidate.newest_source_write().is_some_and(|source| {
+        candidate
+            .embedding_write()
+            .is_none_or(|(embedding, _)| source > *embedding)
+    })
 }
 
 /// Rows one organization may merge before a production vector query refuses,
