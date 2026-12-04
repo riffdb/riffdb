@@ -24,22 +24,7 @@ obligations:
     package: WP-825
     proof: owned_snapshot_provenance_survives_retention_of_original_command
     says: A captured read retains its original provenance after later retention.
-  - id: OBL-0327-3
-    package: WP-825
-    proof: locator_generation_publication_never_splices_two_source_views
-    says: Command, pruning and checkpoint publication keep source and directory together.
-  - id: OBL-0327-4
-    package: WP-825
-    proof: locator_generation_budget_refuses_before_durable_submission
-    says: Exhaustion refuses before durability and charges protected old generations.
-  - id: OBL-0327-5
-    package: WP-825
-    proof: locator_generation_last_owner_releases_all_charges
-    says: Cancellation and final owner release reclaim all charged derived ownership.
-  - id: OBL-0327-6
-    package: WP-825
-    proof: locator_generation_pending_never_proves_absence
-    says: All snapshot constructors distinguish pending, invalid and complete directories.
+# OBL-0327-3 to 6 are withdrawn by ADR-0420 decision 11: snapshot-owned locator generations and the process locator pool no longer exist.
 review_triggers:
   - A compiled ceiling, its scope or its attribution would change.
   - A lookup would consult a different authoritative source or an incomplete directory.
