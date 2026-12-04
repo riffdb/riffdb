@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-11-27
 accepted: 2026-11-27
-acceptance: 'maintainer, in session, 2026-11-27: exact text accepted as it stands at 004d9a875; Amendment 1 accepted in session, 2026-11-28, exact text as it stands at a2086aac6; Amendment 2 accepted in session, 2026-11-28, exact text as it stands at e9996666a'
+acceptance: 'maintainer, in session, 2026-11-27: exact text accepted as it stands at 004d9a875; Amendment 1 accepted in session, 2026-11-28, exact text as it stands at a2086aac6; Amendment 2 accepted in session, 2026-11-28, exact text as it stands at e9996666a; Amendment 3 accepted in session, 2026-12-04, exact text as it stands at ba3440feb'
 requires: [ADR-0399, ADR-0401]
 amends:
   - ADR-0399 decision 3 and ADR-0401 decision 2, by carrying a restore's or archive replay's format refusal, with both identities and its remedy, to the operator API and CLI instead of collapsing it into an integrity failure.
@@ -129,6 +129,37 @@ denial to everyone else.
    refused with a receipt found by a later status read; an unauthorized one,
    including with a syntactically valid unknown bearer, receives the same
    denial as a missing backup name, writes nothing, and logs the refusal once.
+
+### Amendment 3: every failed-closed maintenance result exits 1 (accepted 2026-12-04)
+
+Decision 5 gives only the unsupported-format refusal exit code 1. Every other
+terminal `failed_closed` maintenance observation renders as a success: the
+accepted golden `backup.restore.terminal.jsonl` is `ok: true` with
+`phase: failed_closed`, and `riffdb backup operation` exits 0 for a restore
+that ended `artifact_unavailable`. A script that polls an operation to its
+terminal state cannot tell success from failure without parsing the JSON body,
+while `riffdb push --migrate` already exits 1 when its migration check fails.
+The CLI output registry of ADR-0041 binds these bytes, so changing them needs
+this decision.
+
+1. **Failed closed is a domain failure.** When the CLI renders a maintenance
+   observation whose phase is `failed_closed`, from `backup operation`, or from
+   `backup create`, `backup restore`, `backup retire`, `storage restore` or
+   `storage scrub` when the start answer is already terminal, it reports
+   `ok: false` and exits 1. The error is
+   `{type: domain, code: maintenance_failed_closed, message, details}` whose
+   `details` is the unchanged operation object, failure class included. The
+   human line is `<command>: maintenance_failed_closed: failure=<class>`.
+2. **Unchanged.** The unsupported-format refusal keeps its `RDB-FORMAT-0101`
+   rendering (decision 5). Accepted, already-accepted, nonterminal, succeeded
+   and not-found observations keep exit 0, and uncertainty keeps exit 3. The
+   protocol, receipts, service and `riffdb migration status` are unchanged.
+3. **Registry.** The golden `backup.restore.terminal.jsonl` is replaced by its
+   failed form, and `backup.operation.failed_closed.jsonl` is added. This is a
+   CLI break before 1.0, named in the release notes.
+4. **Proof.** A process test of the release CLI: `riffdb backup operation` of a
+   `failed_closed` receipt exits 1 with the code and failure class, and of a
+   succeeded receipt exits 0.
 
 ## Options considered
 
