@@ -297,7 +297,7 @@ mod tests {
                 JournalMutation::put(
                     JournalTable::Commits,
                     crate::keys::encode_application_sequence_key(sequence),
-                    [0x41],
+                    crate::command_locators::fixture_commit_value(),
                 )
                 .unwrap(),
                 JournalMutation::put(

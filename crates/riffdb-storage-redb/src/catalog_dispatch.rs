@@ -126,7 +126,10 @@ pub(crate) fn exact_physical_tables(
         .filter(|name| {
             !matches!(
                 *name,
-                "idempotency_locators" | "provenance_locators" | "audit_by_request_locators"
+                "idempotency_locators"
+                    | "provenance_locators"
+                    | "audit_by_request_locators"
+                    | "command_locators"
             )
         })
         .collect();

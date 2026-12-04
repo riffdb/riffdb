@@ -118,6 +118,12 @@ impl MutationCapture {
         if self.inactive_legacy {
             return Ok(());
         }
+        // ADR-0420 locator rows are engine-derived from COMMITS and outside the
+        // authoritative catalog: a receipt never carries them, and every
+        // receiving engine derives its own from the segments it holds.
+        if table == crate::layout::COMMAND_LOCATORS.name() {
+            return Ok(());
+        }
         // A receipt binds the resolved prior value of a history stub, never the
         // stub itself, so followers holding the full segment agree (ADR-0263 C3).
         let resolved_before = match before {

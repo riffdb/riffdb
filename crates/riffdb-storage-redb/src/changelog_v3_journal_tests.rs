@@ -657,7 +657,7 @@ fn command_source(
             JournalMutation::put(
                 JournalTable::Commits,
                 sequence.get().to_be_bytes(),
-                b"opaque-commit".to_vec(),
+                crate::command_locators::fixture_commit_value(),
             )
             .unwrap(),
             entity,

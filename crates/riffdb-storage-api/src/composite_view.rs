@@ -37,7 +37,7 @@ const OVERLAY_ENTRY_OVERHEAD: usize = OVERLAY_NODE_CONTROL_BYTES
     + 2 * OVERLAY_BYTE_CONTROL_BYTES
     + OVERLAY_FAMILY_CONTROL_BYTES
     + 128;
-const TABLE_COUNT: usize = 25;
+const TABLE_COUNT: usize = 26;
 
 /// Closed authoritative table catalog shared by journal overlays.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -93,6 +93,9 @@ pub enum CompositeTableV1 {
     EventConsumers = 24,
     /// Durable event-consumer delivery rows (ADR-0418).
     EventConsumerDeliveries = 25,
+    /// Exact command locators derived from retained command segments
+    /// (ADR-0420). Command frames never carry a put to this table.
+    CommandLocators = 26,
 }
 
 impl CompositeTableV1 {
@@ -123,10 +126,18 @@ impl CompositeTableV1 {
         Self::ApplicationInstallationCampaigns,
         Self::EventConsumers,
         Self::EventConsumerDeliveries,
+        Self::CommandLocators,
     ];
 
     const fn index(self) -> usize {
         self as usize - 1
+    }
+
+    /// Whether rows of this table derive from other tables' rows (ADR-0420):
+    /// command frames imply their puts rather than carrying them.
+    #[must_use]
+    pub const fn is_derived(self) -> bool {
+        matches!(self, Self::CommandLocators)
     }
 }
 
@@ -355,6 +366,8 @@ pub struct CompositeFrameV1 {
     previous_hash: [u8; 32],
     frame_hash: [u8; 32],
     mutations: Vec<CompositeMutationV1>,
+    /// ADR-0420 derived puts the frame implies but never carries.
+    derived: Vec<CompositeMutationV1>,
 }
 
 impl fmt::Debug for CompositeFrameV1 {
@@ -451,7 +464,23 @@ impl CompositeFrameV1 {
             previous_hash,
             frame_hash,
             mutations,
+            derived: Vec::new(),
         })
+    }
+
+    /// Adds the derived rows this frame's command segments imply (ADR-0420
+    /// decision 3). Each must be an unconditional put of a derived table; the
+    /// overlay applies them after the frame's own mutations and tracks them in
+    /// its lineage, but they never become part of the frame.
+    pub fn with_derived(
+        mut self,
+        derived: Vec<CompositeMutationV1>,
+    ) -> Result<Self, StorageValueError> {
+        if derived.iter().any(|mutation| !is_derived_put(mutation)) {
+            return Err(StorageValueError::InvalidShape);
+        }
+        self.derived = derived;
+        Ok(self)
     }
 
     /// Returns the closed frame class.
@@ -561,19 +590,31 @@ impl CompositeOverlayBuilder {
             self.lineage.clone(),
             self.lineage_bytes,
             &frame.mutations,
+            &frame.derived,
             family.as_ref(),
         )?;
         let maximum_table_charge = MAX_COMPOSITE_OVERLAY_BYTES
             .checked_sub(lineage_bytes)
             .and_then(|n| n.checked_sub(OVERLAY_NODE_PLAN_BYTES))
             .ok_or(StorageValueError::LimitExceeded)?;
+        let mut charged_bytes = self.charged_bytes;
         apply_mutations_atomically(
             &mut tables,
-            &mut self.charged_bytes,
+            &mut charged_bytes,
             &frame.mutations,
             base,
             maximum_table_charge,
         )?;
+        if !frame.derived.is_empty() {
+            apply_mutations_atomically(
+                &mut tables,
+                &mut charged_bytes,
+                &frame.derived,
+                base,
+                maximum_table_charge,
+            )?;
+        }
+        self.charged_bytes = charged_bytes;
         self.transition_count = self
             .transition_count
             .checked_add(usize::from(frame.transition_count))
@@ -644,6 +685,9 @@ pub struct CompositeMutationStage {
     tables: [PersistentOverlayMap; TABLE_COUNT],
     charged_bytes: usize,
     mutations: Vec<CompositeMutationV1>,
+    /// ADR-0420 derived puts: visible to staged reads and tracked in lineage,
+    /// never part of the sealed frame.
+    derived: Vec<CompositeMutationV1>,
     predecessor_lineage: Option<riffdb_types::OwnedCapacitySharedV1<OverlayLineageNode>>,
     predecessor_lineage_bytes: usize,
     staged_lineage_bytes: usize,
@@ -663,6 +707,7 @@ impl CompositeMutationStage {
             tables: predecessor.tables.clone(),
             charged_bytes: predecessor.charged_bytes,
             mutations: Vec::new(),
+            derived: Vec::new(),
             predecessor_lineage: predecessor.lineage.clone(),
             predecessor_lineage_bytes: predecessor.lineage_bytes,
             staged_lineage_bytes: 0,
@@ -690,7 +735,33 @@ impl CompositeMutationStage {
             Some(OverlayValue::Tombstone) => None,
             None => base.read_base(mutation.table(), mutation.key())?,
         };
-        self.apply_after_current_validation(mutation, current.as_deref())
+        self.apply_after_current_validation(mutation, current.as_deref(), false)
+    }
+
+    /// Stages one derived put the staged mutations imply (ADR-0420 decision
+    /// 3): a fresh row of a derived table, charged to the overlay like any
+    /// other entry and published with the frame, but never part of it. A
+    /// prior private value for the key is a conflict.
+    pub fn stage_derived(
+        &mut self,
+        mutation: CompositeMutationV1,
+    ) -> Result<(), StorageValueError> {
+        if !is_derived_put(&mutation) {
+            return Err(StorageValueError::InvalidShape);
+        }
+        if matches!(
+            self.tables[mutation.table().index()].get(mutation.key()),
+            Some(OverlayValue::Value(_))
+        ) {
+            return Err(StorageValueError::IdentityMismatch);
+        }
+        self.apply_after_current_validation(mutation, None, true)
+    }
+
+    /// The derived puts staged so far, in order.
+    #[must_use]
+    pub fn staged_derived(&self) -> &[CompositeMutationV1] {
+        &self.derived
     }
 
     /// Applies one mutation using the exact current bytes already read by the
@@ -708,7 +779,7 @@ impl CompositeMutationStage {
     ) -> Result<(), StorageValueError> {
         validate_overlay_family(&self.tables)?;
         base.validate_entry(mutation.table(), mutation.key(), mutation.value())?;
-        self.apply_after_current_validation(mutation, observed_current)
+        self.apply_after_current_validation(mutation, observed_current, false)
     }
 
     /// Applies canonical bytes already proven by a typed in-process record
@@ -724,7 +795,7 @@ impl CompositeMutationStage {
         mutation: CompositeMutationV1,
         proven_current: Option<&[u8]>,
     ) -> Result<(), StorageValueError> {
-        self.apply_after_current_validation(mutation, proven_current)
+        self.apply_after_current_validation(mutation, proven_current, false)
     }
 
     /// Replaces the private value of the row that staged mutation `index`
@@ -779,6 +850,7 @@ impl CompositeMutationStage {
         &mut self,
         mutation: CompositeMutationV1,
         current: Option<&[u8]>,
+        derived: bool,
     ) -> Result<(), StorageValueError> {
         validate_overlay_family(&self.tables)?;
         validate_before_image(current, mutation.expected_hash())?;
@@ -812,7 +884,11 @@ impl CompositeMutationStage {
         self.tables[mutation.table().index()].insert(key, replacement)?;
         self.charged_bytes = next_charge;
         self.staged_lineage_bytes = next_staged_lineage_bytes;
-        self.mutations.push(mutation);
+        if derived {
+            self.derived.push(mutation);
+        } else {
+            self.mutations.push(mutation);
+        }
         Ok(())
     }
 
@@ -848,6 +924,7 @@ impl CompositeMutationStage {
             self.predecessor_lineage,
             self.predecessor_lineage_bytes,
             &self.mutations,
+            &self.derived,
             self.tables[0].family.as_ref(),
         )?;
         if lineage_bytes
@@ -940,6 +1017,7 @@ impl CompositeMutationStage {
             tables,
             charged_bytes,
             mutations,
+            derived,
             predecessor_lineage,
             predecessor_lineage_bytes,
             staged_lineage_bytes: _,
@@ -976,6 +1054,7 @@ impl CompositeMutationStage {
             predecessor_lineage,
             predecessor_lineage_bytes,
             &frame.mutations,
+            &derived,
             tables[0].family.as_ref(),
         )?;
         if lineage_bytes
@@ -1675,7 +1754,8 @@ impl Drop for OverlayLineageNode {
 fn overlay_lineage_successor(
     predecessor: Option<riffdb_types::OwnedCapacitySharedV1<OverlayLineageNode>>,
     predecessor_bytes: usize,
-    mutations: &[CompositeMutationV1],
+    frame_mutations: &[CompositeMutationV1],
+    derived: &[CompositeMutationV1],
     family: Option<&riffdb_types::exact_provider_budget_v1::PhysicalOwnershipFamily>,
 ) -> Result<
     (
@@ -1684,11 +1764,13 @@ fn overlay_lineage_successor(
     ),
     StorageValueError,
 > {
-    if mutations.is_empty() {
+    if frame_mutations.is_empty() && derived.is_empty() {
         return Ok((predecessor, predecessor_bytes));
     }
+    let mutations = || frame_mutations.iter().chain(derived);
+    let mutation_count = frame_mutations.len() + derived.len();
     let mut added_bytes = 0_usize;
-    for mutation in mutations {
+    for mutation in mutations() {
         added_bytes = added_bytes
             .checked_add(lineage_key_charge(mutation.key())?)
             .ok_or(StorageValueError::SizeOverflow)?;
@@ -1708,22 +1790,16 @@ fn overlay_lineage_successor(
         .checked_add(32)
         .and_then(|n| {
             n.checked_add(
-                mutations
-                    .len()
-                    .checked_mul(std::mem::size_of::<(CompositeTableV1, Box<[u8]>)>())?,
+                mutation_count.checked_mul(std::mem::size_of::<(CompositeTableV1, Box<[u8]>)>())?,
             )
         })
-        .and_then(|n| {
-            mutations
-                .iter()
-                .try_fold(n, |n, m| n.checked_add(m.key().len()))
-        })
+        .and_then(|n| mutations().try_fold(n, |n, m| n.checked_add(m.key().len())))
         .ok_or(StorageValueError::SizeOverflow)?;
     let ownership = family
         .register_member(u64::try_from(actual_bytes).map_err(|_| StorageValueError::SizeOverflow)?)
         .map_err(|_| StorageValueError::LimitExceeded)?;
-    let mut keys = Vec::with_capacity(mutations.len());
-    for mutation in mutations {
+    let mut keys = Vec::with_capacity(mutation_count);
+    for mutation in mutations() {
         keys.push((mutation.table(), mutation.key().into()));
     }
     Ok((
@@ -2316,6 +2392,13 @@ impl<'map> Iterator for PersistentOverlayRangeReverse<'map> {
         self.push_right(node.left.as_deref());
         Some((node.key.as_ref(), &node.value))
     }
+}
+
+/// A derived put: a fresh row of a derived table, with no prior image.
+fn is_derived_put(mutation: &CompositeMutationV1) -> bool {
+    mutation.table().is_derived()
+        && mutation.value().is_some()
+        && mutation.expected_hash().is_none()
 }
 
 fn validate_before_image(

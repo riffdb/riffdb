@@ -235,12 +235,16 @@ impl SharedRedb {
                 // A command segment is written as a history stub naming the
                 // retained frame (ADR-0263 Amendment 3); every other row as is.
                 if let Some(stub) = segment_stub(frame, index, mutation)? {
-                    crate::journal::apply_byte_mutation_parts(
+                    // ADR-0420 decision 2: the segment's locator rows derive
+                    // from the frame's canonical bytes in this transaction.
+                    let canonical = mutation
+                        .value()
+                        .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+                    crate::journal::apply_commits_stub(
                         &transaction,
-                        crate::layout::COMMITS,
                         mutation.key(),
-                        Some(&stub),
-                        None,
+                        &stub,
+                        canonical,
                     )
                     .map_err(journal_io_error)?;
                 } else {

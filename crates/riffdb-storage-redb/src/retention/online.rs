@@ -1365,6 +1365,7 @@ fn delete_whole_command_rows(
             .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?,
     );
     let mut keys = Vec::new();
+    let mut locator_rows = Vec::new();
     for entry in table
         .range::<&[u8]>(lower.as_slice()..=upper.as_slice())
         .map_err(precommit_storage_error)?
@@ -1376,11 +1377,17 @@ fn delete_whole_command_rows(
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
         keys.push(key.value().to_vec());
+        // ADR-0420 decision 7: every locator row of a pruned command goes in
+        // this same transaction, checked against the segment's derivation.
+        if let Some(rows) = crate::command_locators::commits_value_rows(value.value())? {
+            locator_rows.extend(rows);
+        }
     }
     for key in keys {
         let _ = table
             .remove(key.as_slice())
             .map_err(precommit_storage_error)?;
     }
-    Ok(())
+    drop(table);
+    crate::command_locators::delete_segment_rows(write.command_locator_transaction(), &locator_rows)
 }

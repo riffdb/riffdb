@@ -397,6 +397,17 @@ impl PreparedPrune {
         for (key, _) in commits {
             views.remove(JournalTable::Commits, &key)?;
         }
+        // ADR-0420 decision 7: every locator row of each pruned command is an
+        // explicit delete whose before-image is its derived value. A missing
+        // or different row is corruption, never a skipped delete.
+        for segment in &segments {
+            for (key, value) in crate::command_locators::segment_rows(segment)? {
+                let before = views.remove(JournalTable::CommandLocators, &key)?;
+                if before.as_deref() != Some(value.as_slice()) {
+                    return Err(storage_error(StorageErrorKind::CorruptData));
+                }
+            }
+        }
         for (label, key, _) in additional {
             views.remove(
                 match label {

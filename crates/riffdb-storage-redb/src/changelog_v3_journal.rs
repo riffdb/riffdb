@@ -41,7 +41,8 @@ pub(crate) fn has_recovery_roots(transaction: &ReadTransaction) -> Result<bool, 
         .map_err(precommit_storage_error)?
         .enumerate()
     {
-        if count >= N::ALL.len() {
+        // ADR-0420: COMMAND_LOCATORS is the one table beside the namespaces.
+        if count > N::ALL.len() {
             return Err(storage_error(StorageErrorKind::LimitExceeded));
         }
         if N::ALL.into_iter().any(|n| {

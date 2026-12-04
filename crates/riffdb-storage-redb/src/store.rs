@@ -4852,6 +4852,7 @@ impl RedbWriteAccess {
         key: Vec<u8>,
         value: riffdb_storage_api::CanonicalStoredEnvelopeV1,
         summary: crate::history_stub::SegmentSummary,
+        locator_rows: &[crate::command_locators::LocatorRow],
         command_count: usize,
         raw_envelope_bytes: usize,
     ) -> Result<bool, StorageError> {
@@ -4878,6 +4879,7 @@ impl RedbWriteAccess {
                 .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
             stage.apply_with_proven_current(&mutation, None)?;
             stage.note_staged_segment(summary);
+            stage.stage_locator_rows(locator_rows)?;
         }
         if let Some(retained) = self.journal_mutations.as_ref() {
             retained
@@ -7884,10 +7886,13 @@ fn classify_table_names(
     }
 
     let mut tables = tables;
+    // ADR-0420 command locators are engine-derived rows outside the
+    // authoritative catalog; they are classified beside the retired tables.
     for retired in [
         "idempotency_locators",
         "provenance_locators",
         "audit_by_request_locators",
+        "command_locators",
     ] {
         tables.remove(retired);
     }

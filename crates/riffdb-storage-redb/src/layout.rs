@@ -43,6 +43,10 @@ pub(crate) const PROVENANCE_LOCATORS: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new("provenance_locators");
 pub(crate) const AUDIT_BY_REQUEST_LOCATORS: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new("audit_by_request_locators");
+/// ADR-0420: exact command locators, written in the transaction that writes
+/// their command's COMMITS row or stub. Key: kind byte and exact manifest key.
+pub(crate) const COMMAND_LOCATORS: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("command_locators");
 pub(crate) const PROJECTION_STATE: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new("projection_state");
 pub(crate) const PROJECTION_FRONTIER: TableDefinition<&[u8], &[u8]> =
@@ -239,6 +243,7 @@ pub(crate) fn create_all_tables(tx: &WriteTransaction) -> Result<(), TableError>
     drop(tx.open_table(IDEMPOTENCY)?);
     drop(tx.open_table(IDEMPOTENCY_PENDING)?);
     drop(tx.open_table(COMMITS)?);
+    drop(tx.open_table(COMMAND_LOCATORS)?);
     drop(tx.open_table(PROVENANCE)?);
     drop(tx.open_table(EVENTS)?);
     drop(tx.open_table(EVENT_ROUTES)?);

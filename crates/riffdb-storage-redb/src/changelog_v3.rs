@@ -623,6 +623,23 @@ fn journaled_transition_admits(
 
 type MutationSource<'a> = (JournalTable, &'a [u8], Option<[u8; 32]>, Option<&'a [u8]>);
 
+/// ADR-0420: locator rows are engine-derived and never replicated; a receiver
+/// derives a prune's deletes from the COMMITS before-images. Only a prune
+/// frame carries them, and only as deletes (decision 3).
+fn derived_locator_mutation(
+    source: ChangelogAttributionV3,
+    table: JournalTable,
+    value: Option<&[u8]>,
+) -> Result<bool, ChangelogV3Error> {
+    if table != JournalTable::CommandLocators {
+        return Ok(false);
+    }
+    if source != ChangelogAttributionV3::RetentionPrune || value.is_some() {
+        return Err(ChangelogV3Error::InvalidNamespace);
+    }
+    Ok(true)
+}
+
 fn receipt_from_sources<'a, T>(
     binding: AuthoritativeTransactionBindingV3,
     source: ChangelogAttributionV3,
@@ -647,6 +664,9 @@ fn receipt_from_sources<'a, T>(
     let mut allocator_seen = false;
     for mutation in mutations {
         let (table, key, expected_hash, value) = get(mutation)?;
+        if derived_locator_mutation(source, table, value)? {
+            continue;
+        }
         let namespace = AuthoritativeStateCatalogV3
             .lookup_base(table.label(), key)
             .ok_or(ChangelogV3Error::InvalidNamespace)?;
@@ -679,6 +699,9 @@ fn receipt_from_sources<'a, T>(
     let changes =
         AuthoritativeMutationAccumulatorV3::fold_borrowed_indexed_v1(mutations.len(), |index| {
             let (table, key, expected, value) = get(&mutations[index])?;
+            if derived_locator_mutation(source, table, value)? {
+                return Ok(None);
+            }
             let namespace = AuthoritativeStateCatalogV3
                 .lookup_base(table.label(), key)
                 .ok_or(ChangelogV3Error::InvalidNamespace)?;
@@ -808,6 +831,9 @@ fn fold_borrowed_sources<'a>(
     let mut changes = BorrowedMutationAccumulatorV3::default();
     for mutation in mutations {
         let (table, key, expected_hash, value) = mutation?;
+        if derived_locator_mutation(source, table, value)? {
+            continue;
+        }
         let namespace = AuthoritativeStateCatalogV3
             .lookup_base(table.label(), key)
             .ok_or(ChangelogV3Error::InvalidNamespace)?;

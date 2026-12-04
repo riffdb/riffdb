@@ -24,6 +24,12 @@ pub(super) fn retention_prune_mutation_is_closed(mutation: &JournalMutation) -> 
         | JournalTable::IdempotencyLocators
         | JournalTable::ProvenanceLocators
         | JournalTable::AuditByRequestLocators => mutation.value().is_none(),
+        // ADR-0420 decision 7: a checked delete of a pruned command's locator.
+        JournalTable::CommandLocators => {
+            mutation.value().is_none()
+                && mutation.expected_hash().is_some()
+                && crate::command_locators::decode_key_kind(mutation.key()).is_ok()
+        }
         _ => false,
     }
 }

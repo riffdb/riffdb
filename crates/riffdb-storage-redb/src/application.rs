@@ -251,6 +251,7 @@ fn capsulate_command_rows(
         commit_key.to_vec(),
         encoded_segment,
         crate::history_stub::SegmentSummary::of(&segment)?,
+        &crate::command_locators::manifest_rows(&segment),
         segment.commands().len(),
         encoding_metrics.raw_envelope_bytes(),
     )? {

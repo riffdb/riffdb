@@ -223,7 +223,7 @@ fn recovery_frame(database_id: DatabaseId) -> JournalFrame {
             JournalMutation::put(
                 JournalTable::Commits,
                 crate::keys::encode_application_sequence_key(sequence(1)).to_vec(),
-                vec![0x41],
+                crate::command_locators::fixture_commit_value(),
             )
             .expect("commit mutation"),
             JournalMutation::put(JournalTable::Entities, vec![0x10], vec![0x20])
@@ -1629,7 +1629,7 @@ fn frames_appended_after_an_anchor_are_retained_through_a_second_recovery() {
             JournalMutation::put(
                 JournalTable::Commits,
                 crate::keys::encode_application_sequence_key(sequence(2)).to_vec(),
-                vec![0x42],
+                crate::command_locators::fixture_commit_value(),
             )
             .expect("commit mutation"),
             JournalMutation::put(JournalTable::Entities, vec![0x11], vec![0x21])

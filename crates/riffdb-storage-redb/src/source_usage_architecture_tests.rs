@@ -774,15 +774,23 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // Renewed for WP-983 (ADR-0403 decision 11): the EpochStep
         // attribution joins the direct-attribution list; no table recipe
         // changed.
+        // Renewed for WP-1015 (ADR-0420 decision 2): a receipt's COMMITS
+        // put or delete also inserts or deletes that segment's derived
+        // COMMAND_LOCATORS rows in the same transaction, checked against the
+        // before-image; the engine-derived table is admitted beside the
+        // catalog's namespaces. No source-table recipe changed.
         "changelog_v3_write.rs",
-        "b14796dec97edacf3c36c575a6fa3eede543fc6283fd3e017e7e9c67d68f59ab",
+        "e06ac32c0b0f95672743ed252518522a1aef79bb9c2e91957b26f739f49fe6b3",
     ),
     (
         // Renewed for WP-998 (ADR-0399): `BYTE_TABLES` is now compiled only
         // for tests and benchmark support because the open-time byte-table
         // migration that read it is gone; no table recipe changed.
+        // Renewed for WP-1015 (ADR-0420 decision 1): a fresh store creates
+        // the engine-derived COMMAND_LOCATORS table; no source-table recipe
+        // changed.
         "layout.rs",
-        "c10b63f86b914088fc2273c1b31dd3d34469f2658223872f2cd2bac91e9073cf",
+        "1bc7c70378b6c2d572074c46671c79f3d2892df4de67fcc73ba96df76e28ff0d",
     ),
     (
         // Renewed for WP-998 (ADR-0399): the `cut` module declaration is
@@ -884,8 +892,10 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // `format_preflight_storage_error` maps `NotAStore` to
         // `IncompatibleFormat` with the new-database remedy and its own
         // cause; no table recipe changed.
+        // Renewed for WP-1015 (ADR-0420): COMMAND_LOCATORS rows are derived
+        // beside their COMMITS row or stub; no source-table recipe changed.
         "store.rs",
-        "73d7b48906d5e1ff35c7805298eec74ea140f6e9306860c2c5430b80f97ad876",
+        "3e55b4b997aa21826c7fc65787f61933b80437e4d14abd151c8b73aece4d323a",
     ),
     (
         // Renewed for WP-978 (ADR-0399): `SourceCreation::LegacyFixture`,

@@ -83,6 +83,7 @@ mod clean_close;
 mod codec;
 mod columnar_projection_control;
 mod command_authority;
+mod command_locators;
 
 /// The last command segment one bounded request decoded, reused only for
 /// identical row bytes (`ADR-0286`), so a request reading many events or

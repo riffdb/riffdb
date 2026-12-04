@@ -103,7 +103,10 @@ fn replication_inventory_classifies_every_storage_namespace() {
         .list_tables()
         .unwrap()
         .map(|t| t.name().to_owned())
+        .filter(|name| name != "command_locators")
         .collect();
+    // ADR-0420: COMMAND_LOCATORS is engine-derived, outside the catalog; every
+    // receiver derives its own rows from the segments it applies.
     assert_eq!(
         tables,
         catalog()

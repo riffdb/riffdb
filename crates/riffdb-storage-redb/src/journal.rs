@@ -556,10 +556,13 @@ pub(crate) enum JournalTable {
     ApplicationInstallationCampaigns = 23,
     EventConsumers = 24,
     EventConsumerDeliveries = 25,
+    /// ADR-0420 command locators. Only a retention prune frame carries a
+    /// mutation of this table, and only a delete.
+    CommandLocators = 26,
 }
 
 impl JournalTable {
-    pub(crate) const ALL: [Self; 25] = [
+    pub(crate) const ALL: [Self; 26] = [
         Self::Meta,
         Self::Entities,
         Self::SecondaryIndexes,
@@ -585,6 +588,7 @@ impl JournalTable {
         Self::ApplicationInstallationCampaigns,
         Self::EventConsumers,
         Self::EventConsumerDeliveries,
+        Self::CommandLocators,
     ];
 
     pub(crate) const fn label(self) -> &'static str {
@@ -614,6 +618,7 @@ impl JournalTable {
             Self::ApplicationInstallationCampaigns => "application_installation_campaigns",
             Self::EventConsumers => "event_consumers",
             Self::EventConsumerDeliveries => "event_consumer_deliveries",
+            Self::CommandLocators => "command_locators",
         }
     }
 
@@ -644,6 +649,7 @@ impl JournalTable {
             23 => Ok(Self::ApplicationInstallationCampaigns),
             24 => Ok(Self::EventConsumers),
             25 => Ok(Self::EventConsumerDeliveries),
+            26 => Ok(Self::CommandLocators),
             _ => Err(JournalCodecError::UnknownTable),
         }
     }
@@ -659,6 +665,7 @@ impl JournalTable {
             Self::EventConsumerDeliveries => {
                 riffdb_storage_api::CompositeTableV1::EventConsumerDeliveries
             }
+            Self::CommandLocators => riffdb_storage_api::CompositeTableV1::CommandLocators,
             Self::Meta => riffdb_storage_api::CompositeTableV1::Meta,
             Self::Entities => riffdb_storage_api::CompositeTableV1::Entities,
             Self::SecondaryIndexes => riffdb_storage_api::CompositeTableV1::SecondaryIndexes,
@@ -1369,6 +1376,7 @@ fn service_audit_mutation_is_closed(mutation: &JournalMutation) -> bool {
         | JournalTable::OutboxStatus
         | JournalTable::EventConsumers
         | JournalTable::EventConsumerDeliveries
+        | JournalTable::CommandLocators
         | JournalTable::ApplicationInstallationCampaigns => false,
     }
 }
@@ -2438,7 +2446,9 @@ impl JournalFrame {
         for _ in 0..mutation_count {
             let table =
                 JournalTable::decode(*bytes.get(cursor).ok_or(JournalCodecError::Truncated)?)?;
+            // ADR-0420 decision 3: a command frame never carries a locator row.
             if table == JournalTable::ApplicationInstallationCampaigns
+                || table == JournalTable::CommandLocators
                 || transition_frame::is_consumer_table(table)
             {
                 return Err(JournalCodecError::InvalidValue);
@@ -2648,7 +2658,10 @@ impl JournalFrame {
             let step = (|| -> Result<DecodedMutationStep<'_>, JournalCodecError> {
                 let table =
                     JournalTable::decode(*bytes.get(cursor).ok_or(JournalCodecError::Truncated)?)?;
+                // ADR-0420 decision 3: a command frame never carries a
+                // locator row; checkpoint and replay derive them.
                 if table == JournalTable::ApplicationInstallationCampaigns
+                    || table == JournalTable::CommandLocators
                     || transition_frame::is_consumer_table(table)
                 {
                     return Err(JournalCodecError::InvalidValue);
@@ -2849,7 +2862,10 @@ impl JournalFrame {
             for _ in 0..mutation_count {
                 let table =
                     JournalTable::decode(*bytes.get(cursor).ok_or(JournalCodecError::Truncated)?)?;
+                // ADR-0420 decision 3: a command frame never carries a
+                // locator row; checkpoint and replay derive them.
                 if table == JournalTable::ApplicationInstallationCampaigns
+                    || table == JournalTable::CommandLocators
                     || transition_frame::is_consumer_table(table)
                 {
                     return Err(JournalCodecError::InvalidValue);
@@ -2959,6 +2975,11 @@ impl JournalFrame {
         for _ in 0..mutation_count {
             let table =
                 JournalTable::decode(*bytes.get(cursor).ok_or(JournalCodecError::Truncated)?)?;
+            // ADR-0420 decision 3: the only locator mutation a frame carries
+            // is a retention prune's delete.
+            if table == JournalTable::CommandLocators && kind != JournalFrameKind::RetentionPrune {
+                return Err(JournalCodecError::InvalidValue);
+            }
             let operation = *bytes.get(cursor + 1).ok_or(JournalCodecError::Truncated)?;
             let expectation = *bytes.get(cursor + 2).ok_or(JournalCodecError::Truncated)?;
             if bytes.get(cursor + 3) != Some(&0) {
@@ -7047,7 +7068,7 @@ pub(crate) fn apply_located_mutation(
         .segment_stub(value)
         .map_err(|_| JournalIoError::Corrupt)?
     {
-        return apply_byte_mutation_parts(transaction, COMMITS, mutation.key(), Some(&stub), None);
+        return apply_commits_stub(transaction, mutation.key(), &stub, value);
     }
     apply_mutation(transaction, mutation)
 }
@@ -7091,6 +7112,9 @@ pub(crate) fn apply_mutation(
         ),
         JournalTable::OutboxStatus => {
             apply_byte_mutation(transaction, crate::layout::OUTBOX_STATUS, mutation)
+        }
+        JournalTable::CommandLocators => {
+            apply_byte_mutation(transaction, crate::layout::COMMAND_LOCATORS, mutation)
         }
         JournalTable::ApplicationInstallationCampaigns => saga_frame::apply_saga_put(
             transaction,
@@ -7155,6 +7179,13 @@ pub(crate) fn apply_validated_composite_mutation(
         CompositeTableV1::OutboxStatus => apply_byte_mutation_parts(
             transaction,
             crate::layout::OUTBOX_STATUS,
+            mutation.key(),
+            mutation.value(),
+            mutation.expected_hash(),
+        ),
+        CompositeTableV1::CommandLocators => apply_byte_mutation_parts(
+            transaction,
+            crate::layout::COMMAND_LOCATORS,
             mutation.key(),
             mutation.value(),
             mutation.expected_hash(),
@@ -7381,11 +7412,39 @@ pub(crate) fn apply_byte_mutation_parts(
     value: Option<&[u8]>,
     expected_hash: Option<[u8; 32]>,
 ) -> Result<(), JournalIoError> {
+    apply_byte_mutation_with_canonical(transaction, definition, key, value, value, expected_hash)
+}
+
+/// Writes a COMMITS stub that stands for `canonical`, the segment bytes the
+/// frame carries. The segment's ADR-0420 locator rows derive from `canonical`.
+pub(crate) fn apply_commits_stub(
+    transaction: &redb::WriteTransaction,
+    key: &[u8],
+    stub: &[u8],
+    canonical: &[u8],
+) -> Result<(), JournalIoError> {
+    apply_byte_mutation_with_canonical(transaction, COMMITS, key, Some(stub), Some(canonical), None)
+}
+
+/// A COMMITS insert of a segment into an absent row also inserts the
+/// segment's locator rows in this transaction (ADR-0420 decision 2). Deletes
+/// never derive locator deletes here: a prune names them explicitly.
+fn apply_byte_mutation_with_canonical(
+    transaction: &redb::WriteTransaction,
+    definition: TableDefinition<&[u8], &[u8]>,
+    key: &[u8],
+    value: Option<&[u8]>,
+    canonical: Option<&[u8]>,
+    expected_hash: Option<[u8; 32]>,
+) -> Result<(), JournalIoError> {
+    let is_commits = redb::TableHandle::name(&definition) == redb::TableHandle::name(&COMMITS);
     let mut table = transaction
         .open_table(definition)
         .map_err(|_| JournalIoError::Corrupt)?;
+    let prior_present;
     {
         let current = table.get(key).map_err(|_| JournalIoError::Corrupt)?;
+        prior_present = current.is_some();
         let stored = current.as_ref().map(|row| row.value());
         let resolved = if redb::TableHandle::name(&definition) == redb::TableHandle::name(&COMMITS)
         {
@@ -7408,6 +7467,18 @@ pub(crate) fn apply_byte_mutation_parts(
         }
         None => {
             table.remove(key).map_err(|_| JournalIoError::Corrupt)?;
+        }
+    }
+    drop(table);
+    if is_commits
+        && !prior_present
+        && let Some(canonical) = canonical
+    {
+        let rows = crate::command_locators::commits_value_rows(canonical)
+            .map_err(|_| JournalIoError::Corrupt)?;
+        if let Some(rows) = rows {
+            crate::command_locators::insert_segment_rows(transaction, &rows)
+                .map_err(|_| JournalIoError::Corrupt)?;
         }
     }
     Ok(())
@@ -7487,6 +7558,7 @@ fn read_value_inner_bounded(
         JournalTable::OutboxStatus => crate::layout::OUTBOX_STATUS,
         JournalTable::EventConsumers => crate::layout::EVENT_CONSUMERS,
         JournalTable::EventConsumerDeliveries => crate::layout::EVENT_CONSUMER_DELIVERIES,
+        JournalTable::CommandLocators => crate::layout::COMMAND_LOCATORS,
         JournalTable::ApplicationInstallationCampaigns => {
             crate::layout::APPLICATION_INSTALLATION_CAMPAIGNS
         }
@@ -7538,6 +7610,7 @@ pub(crate) fn read_write_value(
         JournalTable::OutboxStatus => crate::layout::OUTBOX_STATUS,
         JournalTable::EventConsumers => crate::layout::EVENT_CONSUMERS,
         JournalTable::EventConsumerDeliveries => crate::layout::EVENT_CONSUMER_DELIVERIES,
+        JournalTable::CommandLocators => crate::layout::COMMAND_LOCATORS,
         JournalTable::ApplicationInstallationCampaigns => {
             crate::layout::APPLICATION_INSTALLATION_CAMPAIGNS
         }
@@ -7578,6 +7651,7 @@ pub(crate) const fn byte_table_definition(
         JournalTable::OutboxStatus => Some(crate::layout::OUTBOX_STATUS),
         JournalTable::EventConsumers => Some(crate::layout::EVENT_CONSUMERS),
         JournalTable::EventConsumerDeliveries => Some(crate::layout::EVENT_CONSUMER_DELIVERIES),
+        JournalTable::CommandLocators => Some(crate::layout::COMMAND_LOCATORS),
         JournalTable::ApplicationInstallationCampaigns => {
             Some(crate::layout::APPLICATION_INSTALLATION_CAMPAIGNS)
         }

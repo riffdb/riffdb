@@ -329,6 +329,12 @@ impl CapturedImmediateWrite {
         })
     }
 
+    /// ADR-0420 locator rows are engine-derived and never captured into a
+    /// receipt, so their writes bypass capture on this same transaction.
+    pub(crate) fn command_locator_transaction(&self) -> &WriteTransaction {
+        &self.transaction
+    }
+
     pub(crate) fn open_table<K: Key + 'static>(
         &self,
         definition: TableDefinition<K, &'static [u8]>,
@@ -990,8 +996,14 @@ pub(crate) fn table_inventory(
         .namespaces()
         .count();
     transaction.visit_table_names(&mut |count, name| {
-        if count >= maximum {
+        // ADR-0420: COMMAND_LOCATORS is the one table beside the namespaces.
+        if count > maximum {
             return Err(storage_error(StorageErrorKind::LimitExceeded));
+        }
+        // ADR-0420 locator rows are engine-derived, outside the catalog.
+        if name == crate::layout::COMMAND_LOCATORS.name() {
+            tables.insert(crate::layout::COMMAND_LOCATORS.name());
+            return Ok(());
         }
         let namespace = riffdb_storage_api::AuthoritativeStateCatalogV3
             .namespaces()
@@ -1018,6 +1030,9 @@ pub(crate) fn table_inventory(
     // Every store this release opens declares catalog V3 (ADR-0399).
     let selected = declared.ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
     for table in &tables {
+        if *table == crate::layout::COMMAND_LOCATORS.name() {
+            continue;
+        }
         if !crate::catalog_dispatch::namespaces(selected)?
             .filter(|namespace| crate::catalog_dispatch::primary_physical_namespace(*namespace))
             .any(|namespace| namespace.table() == *table)
@@ -1157,12 +1172,52 @@ pub(crate) fn apply_mutation(
             }
             let definition: TableDefinition<&[u8], &[u8]> = TableDefinition::new(physical.table);
             let mut table = transaction.open_table(definition).map_err(table_error)?;
-            if let Some(value) = physical.value {
-                table.insert(key, value).map_err(precommit_storage_error)?;
+            let prior = if let Some(value) = physical.value {
+                table
+                    .insert(key, value)
+                    .map_err(precommit_storage_error)?
+                    .map(|prior| prior.value().to_vec())
             } else {
-                table.remove(key).map_err(precommit_storage_error)?;
+                table
+                    .remove(key)
+                    .map_err(precommit_storage_error)?
+                    .map(|prior| prior.value().to_vec())
+            };
+            drop(table);
+            if physical.table == crate::layout::COMMITS.name() {
+                apply_commits_locators(transaction, prior.as_deref(), physical.value)?;
             }
         }
+    }
+    Ok(())
+}
+
+/// A received COMMITS change keeps the ADR-0420 locator rows of exactly the
+/// segments the table holds: a receipt never carries locator rows, so the
+/// receiving engine derives them, in this transaction, from the segment it
+/// inserts and from the before-image it removes. Replacing a row with the
+/// same segment (a stub for its bytes) leaves its rows unchanged.
+fn apply_commits_locators(
+    transaction: &WriteTransaction,
+    prior: Option<&[u8]>,
+    value: Option<&[u8]>,
+) -> Result<(), StorageError> {
+    let before = prior
+        .map(crate::command_locators::commits_value_rows)
+        .transpose()?
+        .flatten();
+    let after = value
+        .map(crate::command_locators::commits_value_rows)
+        .transpose()?
+        .flatten();
+    if before == after {
+        return Ok(());
+    }
+    if let Some(rows) = before {
+        crate::command_locators::delete_segment_rows(transaction, &rows)?;
+    }
+    if let Some(rows) = after {
+        crate::command_locators::insert_segment_rows(transaction, &rows)?;
     }
     Ok(())
 }

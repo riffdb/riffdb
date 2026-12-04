@@ -300,10 +300,37 @@ impl RedbCompositeMutationStage {
         &mut self,
         mutation: &crate::journal::JournalMutation,
     ) -> Result<(), StorageError> {
-        let mutation = mutation.composite().map_err(corrupt_value)?;
+        let composite = mutation.composite().map_err(corrupt_value)?;
         self.stage
-            .apply(mutation, &RedbCheckpointBase { root: &self.root })
-            .map_err(corrupt_value)
+            .apply(composite, &RedbCheckpointBase { root: &self.root })
+            .map_err(corrupt_value)?;
+        // ADR-0420 decision 3: replaying a frame re-derives the locator puts
+        // of each command segment it freshly inserts.
+        if let (crate::journal::JournalTable::Commits, Some(value), None) =
+            (mutation.table(), mutation.value(), mutation.expected_hash())
+            && let Some(rows) = crate::command_locators::canonical_segment_rows(value)?
+        {
+            self.stage_locator_rows(&rows)?;
+        }
+        Ok(())
+    }
+
+    /// Stages one segment's derived locator rows as overlay puts the sealed
+    /// frame never carries (ADR-0420 decision 3).
+    pub(crate) fn stage_locator_rows(
+        &mut self,
+        rows: &[crate::command_locators::LocatorRow],
+    ) -> Result<(), StorageError> {
+        for (key, value) in rows {
+            let put = riffdb_storage_api::CompositeMutationV1::put(
+                CompositeTableV1::CommandLocators,
+                key.clone(),
+                value.to_vec(),
+            )
+            .map_err(corrupt_value)?;
+            self.stage.stage_derived(put).map_err(corrupt_value)?;
+        }
+        Ok(())
     }
 
     /// Validates a prune against the actual pinned view, resolving command
@@ -1145,6 +1172,14 @@ fn validate_canonical_entry(
         // ADR-0165 locator rows: the key must decode as its own kind and the
         // value must decode as a command locator. Anything else is closed here
         // rather than reaching a reader that could report absence.
+        // ADR-0420 rows: the key must name a closed kind and the value must be
+        // the exact versioned record for that kind.
+        CompositeTableV1::CommandLocators => {
+            let kind = crate::command_locators::decode_key_kind(key).map_err(invalid_shape)?;
+            if let Some(value) = value {
+                crate::command_locators::decode_value(kind, value).map_err(invalid_shape)?;
+            }
+        }
         CompositeTableV1::IdempotencyLocators => {
             crate::keys::decode_idempotency_key(key).map_err(invalid_shape)?;
             if let Some(value) = value {
@@ -1339,6 +1374,7 @@ const fn journal_table(table: CompositeTableV1) -> crate::journal::JournalTable 
         CompositeTableV1::EventConsumerDeliveries => {
             crate::journal::JournalTable::EventConsumerDeliveries
         }
+        CompositeTableV1::CommandLocators => crate::journal::JournalTable::CommandLocators,
         CompositeTableV1::ApplicationInstallationCampaigns => {
             crate::journal::JournalTable::ApplicationInstallationCampaigns
         }
@@ -1545,6 +1581,7 @@ mod tests {
                 CompositeTableV1::VectorEvidenceIndex,
                 Some("vector_evidence_index"),
             ),
+            (CompositeTableV1::CommandLocators, Some("command_locators")),
         ] {
             let resolved = crate::journal::byte_table_definition(journal_table(table))
                 .map(|definition| definition.name().to_owned());
@@ -1557,7 +1594,7 @@ mod tests {
 
         // Every variant is pinned above, so no table can silently acquire a
         // mapping without also acquiring a pin.
-        assert_eq!(CompositeTableV1::ALL.len(), 25);
+        assert_eq!(CompositeTableV1::ALL.len(), 26);
     }
 
     /// The cached frontier belongs to one published view, so a successor that
