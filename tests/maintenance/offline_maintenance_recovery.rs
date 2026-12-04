@@ -982,6 +982,67 @@ async fn create_backup_of_a_published_name_is_not_a_retryable_storage_failure() 
     Ok(())
 }
 
+// A just-bootstrapped database with no contract is a ready database. A
+// backup of it either succeeds or is refused for a cause no retry can change;
+// it is never the retryable `StorageUnavailable`.
+// req: REC-001
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "RED: a DeploymentRequired database answers every offline-maintenance RPC as retryable StorageUnavailable; fix needs ADR-0062 Amendment 1 (proposed) to choose the typed refusal"]
+async fn create_backup_of_a_bootstrapped_database_without_a_contract_is_never_retryable()
+-> TestResult<()> {
+    let temporary = TemporaryDirectory::new()?;
+    let ReadyFixture {
+        mut process,
+        mut client,
+        authenticated,
+    } = ready_fixture_with(&temporary, false).await?;
+
+    let create = CreateOfflineBackup::new(
+        generate_offline_maintenance_operation_id()?,
+        BackupNameV1::new("before-first-contract")?,
+    );
+    let answer = timeout(
+        RPC_TIMEOUT,
+        client.create_offline_backup(
+            create_backup_request(
+                fresh_request_id_bytes()?,
+                create.operation_id(),
+                create.backup_name(),
+            ),
+            &authenticated,
+        ),
+    )
+    .await
+    .map_err(|_| test_failure("CreateOfflineBackup without a contract timed out"))?;
+    match answer {
+        Ok(_) => {
+            let operation =
+                poll_until_terminal(&mut client, create.operation_id(), &authenticated).await?;
+            if operation.phase != v1::OfflineMaintenancePhase::Succeeded as i32 {
+                return Err(test_failure(format!(
+                    "a backup without a contract did not succeed: phase {} failure {}",
+                    operation.phase, operation.failure
+                )));
+            }
+        }
+        Err(ClientError::Public(error)) => {
+            if error.kind() == riffdb_errors::PublicErrorKind::StorageUnavailable {
+                return Err(test_failure(
+                    "a backup without a contract was refused as retryable StorageUnavailable",
+                ));
+            }
+        }
+        Err(other) => {
+            return Err(test_failure(format!(
+                "a backup without a contract failed unexpectedly: {other:?}"
+            )));
+        }
+    }
+    drop(client);
+    process.shutdown_cleanly()?;
+    Ok(())
+}
+
 struct ReadyFixture {
     process: ServerProcess,
     client: RiffDbClient,
@@ -990,6 +1051,15 @@ struct ReadyFixture {
 
 /// A ready primary with the bootstrap operator and the budget contract.
 async fn ready_fixture(temporary: &TemporaryDirectory) -> TestResult<ReadyFixture> {
+    ready_fixture_with(temporary, true).await
+}
+
+/// A ready primary with the bootstrap operator and, when `deploy`, the
+/// budget contract.
+async fn ready_fixture_with(
+    temporary: &TemporaryDirectory,
+    deploy: bool,
+) -> TestResult<ReadyFixture> {
     let database_path = temporary.path().join("riffdb.redb");
     let backup_root = temporary.path().join("backups");
     let capability_keys_path = temporary.path().join("capability.keys");
@@ -1026,6 +1096,13 @@ async fn ready_fixture(temporary: &TemporaryDirectory) -> TestResult<ReadyFixtur
         )
         .await?,
     )?;
+    if !deploy {
+        return Ok(ReadyFixture {
+            process,
+            client,
+            authenticated,
+        });
+    }
     assert_contract_activated(
         bounded_rpc(
             "ready fixture deployment",
