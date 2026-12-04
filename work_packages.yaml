@@ -40590,31 +40590,35 @@ work_packages:
     requirements_satisfied: [REP-005, REP-006, REP-011, CPC-007, CPC-010, CPC-011, CPC-012, CPC-013, CPC-016, CPC-017, CPC-018, CPC-019, CPC-024, CPC-025, CPC-026, CPC-029, CPC-030, CPC-022, CPC-031]
     evidence: >-
       Branch wp984-c29 on main 734938e8e (rebased in c37 from 903520898 over WP-1016 and the ADR-0387 Amendment 5 and 6 and ADR-0410 Amendment 13 acceptances; the closure's shas name the rebased commits). Fixture commits for human review (subjects
-      ending "(for human fixture review)"): 3eec9a73c, 1ba7b0c75, d42cb9707, b80d38328,
-      80b363ad3, 3aea6bf66, 3b6900047, c5297c994, a885bd4ac, 01dc7f1d6, 11d8b4b32,
-      a0c4e340c, aea80cdf6, d0021f9bd, 258c35cf0, 8f40f4459, 2949e5361, 9e8b76bd6,
-      fb6d88e12, d3e7eac89, a7b4ee91b, 45caf4413, 881a7ebfa, f02fe281d, 6df48ec79 and
-      8960e8008 (the c35 fixtures, formerly c6073feaf) and ada9c136e. Of these, the
+      ending "(for human fixture review)"): 3dc2ffccd, 69fad67be, 93d281a47, 12cdf87f5,
+      3381254fc, f7a26a59c, 71317b513, 439e246d9, c1fddd4ec, 786d76d6e, 6e49e1fec,
+      299fb2d72, 999a5b743, 500e9f5e3, bf94b7058, 37ae81352, 49502f3f7, b8ad3e383,
+      79e38dccf, 15a130a2e, cae06ef77, 1e4c488b9, cf2cf5d2a, cc0dae877, 062ea6629 and
+      ad92da055 (the c35 fixtures, formerly c6073feaf) and ec9baaed1. Of these, the
       following carry hand edits beside regenerated output, each for human review:
-      9e8b76bd6 adds the riffdb_control_rpc_refusals_total family to the frozen metric
-      inventory by hand; aea80cdf6, 8f40f4459 and fb6d88e12 each hand-write one
+      b8ad3e383 adds the riffdb_control_rpc_refusals_total family to the frozen metric
+      inventory by hand; 999a5b743, 37ae81352 and 79e38dccf each hand-write one
       public-client-vectors row (and the decode expectation in public_client_vectors.rs)
-      for refusals 12, 13 and 14, and fb6d88e12 adds that refusal's adapter-freeze row;
-      d3e7eac89 hand-edits the frozen public-validation-v1.rs.in for the sender_lineage
-      and designee_node_id fields and the adapter-freeze rows; a7b4ee91b hand-writes
+      for refusals 12, 13 and 14, and 79e38dccf adds that refusal's adapter-freeze row;
+      15a130a2e hand-edits the frozen public-validation-v1.rs.in for the sender_lineage
+      and designee_node_id fields and the adapter-freeze rows; cae06ef77 hand-writes
       the client vectors, public-validation bounds, CLI adapter template and
       adapter-freeze rows for refusals 15 to 17, rebootstrap_member and switchover_to;
-      881a7ebfa hand-writes the client vectors, CLI adapter template, adapter-freeze rows
+      cf2cf5d2a hand-writes the client vectors, CLI adapter template, adapter-freeze rows
       and the public-validation oneof bound (fields 8 to 10) for ClusterPromotion and
-      refusals 18 to 21; 6df48ec79 hand-adds the admission-active-permission and
+      refusals 18 to 21; 062ea6629 hand-adds the admission-active-permission and
       admission-handed-off wire-vector rows, one PERMIT_ACCEPTED_LOSS administration
       vector row, the durable fixture inventory entries and the follower.rebootstrap
-      CLI template and adapter-freeze rows. The review round after c37 changed no
-      fixture. Plan scope edits for human review: 7c2c40855 (allowed_paths widened to the crates and
-      generated manifests the accepted decisions reach) and c8bbc0066 (refusal telemetry
-      deliverable), and 95b608491 (the two MCP crates removed from allowed_paths, plan
+      CLI template and adapter-freeze rows. The c37 round adds two, both approved by the coordinator under delegated
+      authority: d8783406d (pure regeneration of the public descriptors, schema hashes and
+      adapter freeze after the rebase onto WP-1016) and 3fec6b653 (ADR-0387 Amendment 6's
+      storage descriptors, schema hashes, registries, inventories and V5 cluster-change
+      vector; its one hand edit sets the distribution manifest's durable_format sha256 to
+      the regenerated durable manifest's digest). Plan scope edits for human review: c55db1d77 (allowed_paths widened to the crates and
+      generated manifests the accepted decisions reach) and 8575e1653 (refusal telemetry
+      deliverable), and 439de393a (the two MCP crates removed from allowed_paths, plan
       scope edit approved by the coordinator under delegated authority). Switchover (ADR-0387 Amendments 2 and 4, ADR-0405 Amendment 1),
-      6584734c1: tests/replication_control_plane/switchover.rs's four item 10 proofs were
+      5f58c5355: tests/replication_control_plane/switchover.rs's four item 10 proofs were
       RED on a40e5ef29 (the arm refused as Validation, no crash edge); the hand-off and
       kill proofs were then RED with the former primary's member refused STALE_EPOCH
       (receiver at epoch 2, tail 56, against the target's anchor 57) and never deposed,
@@ -40626,18 +40630,18 @@ work_packages:
       hand-off and kill proofs 5 of 5 in a row and again in every later run. Port defaults:
       ControlRegistrationPort and CoordinatorActorOperations have no default bodies for the
       WP-984 control writes, so a missing delegation is a compile error (it found one test
-      double). Test-only follow-ups: 98d7c4bcc (the bootstrap kill matrix
+      double). Test-only follow-ups: faded5f1e (the bootstrap kill matrix
       armed its attachment holds while the deposed primary, rebuilt from the designee, could
       reach them first; the unavailable-designee proof now accepts the TRUNCATE_SUFFIX
-      rejoin of a primary that died holding a source-only frame past T), 1dfec5173 (a
-      replaced-voter probe's own OUTCOME_UNKNOWN retry replays its write) and 716bdd0da (the
-      kill proof retries TARGET_BEHIND under load) and 25d8c7557 (CPC-018, untagged until the
+      rejoin of a primary that died holding a source-only frame past T), 243d14a1f (a
+      replaced-voter probe's own OUTCOME_UNKNOWN retry replays its write) and 03d10aaac (the
+      kill proof retries TARGET_BEHIND under load) and 8a44cf94b (CPC-018, untagged until the
       closure: a joined member refuses start with its join marker and its control store
-      missing or the primary's, and starts again over its own); ada9c136e regenerates the saga journal
+      missing or the primary's, and starts again over its own); ec9baaed1 regenerates the saga journal
       frame golden whose trailing hashes cover the durable schema the switchover changed, with the durable inventories and manifests.
-      Suites at 716bdd0da's code: replication_follower 93 of 93; replication_control_plane
+      Suites at 03d10aaac's code: replication_follower 93 of 93; replication_control_plane
       90 of 91 twice, the one failure each time a known load intermittent
-      (membership::a_replaced_dead_voter..., then fixed in 1dfec5173;
+      (membership::a_replaced_dead_voter..., then fixed in 243d14a1f;
       deposed::a_source_only_suffix_conversion_killed_at_each_step_lands_on_one_store, see
       hazards), each passing 2 of 2 alone; bootstrap:: with the deposed retry proof 6 runs,
       with the two fixed flakes; the switchover hand-off and kill proofs 5 of 5.
@@ -40645,19 +40649,19 @@ work_packages:
       ./scripts/acceptance over the branch (TMPDIR shortened for AF_UNIX paths) passed 28 of
       31 steps (check-allowed-paths, run separately below, left out) including fmt, clippy, handbook check, check-sdk-runtimes,
       check-requirement-coverage (880 of 880 claimed once
-      25d8c7557 tags CPC-018), check-adr-obligations (357 of 357 proven), check-production-refusals,
+      8a44cf94b tags CPC-018), check-adr-obligations (357 of 357 proven), check-production-refusals,
       downstream-adapter-check and check-helm-render; nextest ran 9053 tests, 9049 passed:
-      the saga golden (regenerated in ada9c136e), the switchover kill proof under load
-      (fixed in 716bdd0da), journaled_transition_crash_at_each_step_applies_exactly_once
+      the saga golden (regenerated in ec9baaed1), the switchover kill proof under load
+      (fixed in 03d10aaac), journaled_transition_crash_at_each_step_applies_exactly_once
       and a timeout of acknowledgement::quorum_releases_every_write_while_the_source_reclaims_history,
       both of which pass alone; check-generated failed there only because a test file was edited
-      during its run; rerun on a clean tree after ada9c136e (which also regenerates the
+      during its run; rerun on a clean tree after ec9baaed1 (which also regenerates the
       durable inventories and both manifests) it passes, with no TypeScript error once the
       pinned checker is installed by npm ci; check-version-topology passes.
       ./scripts/check-container-startup, run after building the three release
       binaries, passes (read-only root, uid 65532, documented volumes only). ./scripts/check-allowed-paths --wp WP-984 fails
-      only because the widening commit 7c2c40855 is inside the branch's range; from
-      7c2c40855..HEAD it passes (304 files inside scope).
+      only because the widening commit c55db1d77 is inside the branch's range; from
+      c55db1d77..HEAD it passes (304 files inside scope).
     decisions_taken:
       - "Provisional (c33): follower rebootstrap uses the replayable-invocation path; a same-id replay returns the committed status, and a different id is refused IN_PROGRESS."
       - "Provisional (c33): the deposing designation is the latest designation's epoch with the anchor of the designee's own tenure start, found through its Continue chain (registrations::tenure_anchor, extended in c36 to a switchover Continue)."
@@ -40674,13 +40678,13 @@ work_packages:
       - "Provisional (c36): the Fork designee readiness gate (ADR-0410 Amendment 5) and anchor placement of registrations apply to a switchover tenure as to a Fork tenure."
       - "Provisional (c37, review I2 and N7): the handed_off rule is enforced at the lossless promotion (verify_designation, continue_rule_holds), not in the control state machine: a Continue of another node needs that node's report in the designation evidence with handed_off set at exactly the anchor, and a Continue with accepted_loss is refused. The evidence's reports are digest-bound, so no control-entry format change was needed."
       - "Provisional (c37, review I1): ADR-0387 Amendment 5 (accepted, 81e10ee57) authorizes reverting a recorded hand-off when the transfer fails. The revert runs under the report lock and requires the durable vote term and vote cell at E, Raft leadership of that term, and this node's own designation at E; it rewrites HandedOff as Active in one transaction with the permissions the hand-off replaced, which the writer keeps in memory from the Recorded outcome. A restart never reverts (enable_leader_restore is off). The answer is UNAVAILABLE; a revert that cannot run leaves the hand-off and answers as before. Concurrent switchovers on one node answer IN_PROGRESS. Status and the switchover arm are served unaudited while closed for hand-off (Amendment 5 item 4), since an audit row is a frame."
-      - "Provisional (c37, review I3): after close_for_handoff the writer refuses every control registration intent but the hand-off itself (it answers Unavailable and the registrar retries under the next designation); storage also refuses registrations and suffix discards on a HandedOff row, and validate_write_receipt_fields refuses every receipt on a HandedOff row. A dirty or clean open of a handed-off store defers its lifecycle receipt (as a vote past the epoch already does), because the kill proof's N3 assertion found a DirtyActivation frame at E past S_handoff (898234447)."
-      - "Provisional (c37, review I5): ADR-0387 Amendment 6 (accepted, 81e10ee57) is built: ClusterChangeAuditTargetV1 (ServiceAuditTargetV4 field 14, V5 records only) names every ChangeCluster audit's change, so the Started-row match, which already compares targets, refuses a reused request_id with another change IDEMPOTENCY_KEY_REUSE. add_learner names node 0, as set_policy and initialize do. The follower-unaudited path builds the same target but writes no audit. Code 396ddd131, fixtures 4fa891ff6 (approved by the coordinator under delegated authority)."
+      - "Provisional (c37, review I3): after close_for_handoff the writer refuses every control registration intent but the hand-off itself (it answers Unavailable and the registrar retries under the next designation); storage also refuses registrations and suffix discards on a HandedOff row, and validate_write_receipt_fields refuses every receipt on a HandedOff row. A dirty or clean open of a handed-off store defers its lifecycle receipt (as a vote past the epoch already does), because the kill proof's N3 assertion found a DirtyActivation frame at E past S_handoff (7502163b5)."
+      - "Provisional (c37, review I5): ADR-0387 Amendment 6 (accepted, 81e10ee57) is built: ClusterChangeAuditTargetV1 (ServiceAuditTargetV4 field 14, V5 records only) names every ChangeCluster audit's change, so the Started-row match, which already compares targets, refuses a reused request_id with another change IDEMPOTENCY_KEY_REUSE. add_learner names node 0, as set_policy and initialize do. The follower-unaudited path builds the same target but writes no audit. Code 91187dc2b, fixtures 3fec6b653 (approved by the coordinator under delegated authority)."
       - "Provisional (c37, review N6): ADR-0410 Amendment 13 (accepted, 8bb2c6a47) lets accepted-loss permissions lapse at a switchover rather than carrying them to the target, since re-deriving them there needs an unbounded audit scan. A same-id replay answers its record only while the Active row holds the entry or a later accepted-loss receipt consumed it; otherwise it commits the permission again under the same request id."
       - "Provisional (c37, review N1, I2, I3, I4): their proofs are unit tests (an injected admission-row read error, the promotion's Continue rule, the writer's admission of a registration after the hand-off, and the cursor's answer past S_handoff), each RED against the prior code; a public-boundary RED test would need a new fault-injection hook in the release path for N1 and I4, or a driver that designates a lossy Continue for I2, which the driver never does."
       - "Provisional (c37, review N5): campaign_rule.rs keeps its LEASE*8 wait; every test there runs on tokio's paused test clock and proves that no election happened over a window, which no hook can signal. The real-daemon busy-spins now poll with PollBackoff (1 ms doubling to 64 ms)."
     hazards:
-      - "The c37 rebase onto main resolved WP-1016 conflicts by keeping both behaviours (process_graph storage-capacity reporter and cluster administration, audit_executor storage_capacity_fence and admits_audits, orchestration StorageCapacity and AdmissionClosed causes, TROUBLESHOOTING sections); derived fixtures took the branch side during the replay and 85ad84ff8 regenerates them against main (approved by the coordinator). Intermediate commits in the replayed range carry stale derived fixtures and are not individually buildable against the regenerated set."
+      - "The c37 rebase onto main resolved WP-1016 conflicts by keeping both behaviours (process_graph storage-capacity reporter and cluster administration, audit_executor storage_capacity_fence and admits_audits, orchestration StorageCapacity and AdmissionClosed causes, TROUBLESHOOTING sections); derived fixtures took the branch side during the replay and d8783406d regenerates them against main (approved by the coordinator). Intermediate commits in the replayed range carry stale derived fixtures and are not individually buildable against the regenerated set."
       - "A primary re-designated after its own hand-off (no revert, a later leader designates it again) has lost its accepted-loss permissions: the HandedOff row carries no entries for the epoch step, and the in-memory copy is used only by the revert. An operator re-runs follower rebootstrap."
       - "The hand-off permissions kept for the revert live only in the writer's memory; a process restart between the record and the revert cannot revert, and the node waits for a designation as before."
       - "With the deposed primary dead and the third voter rebuilding, a restarted designee cannot be designated: a node without a serving generation refuses FrontierReport (ADR-0393 Amendment 1 decision 4), so rank_reports has no majority and the leader logs a failed designation each term until a voter reports. This fails closed under accepted text. The c34 report of a designee leading with `designation 3 Failed` 240 times did not reproduce in 15 runs of the bootstrap kill matrix in c36, with each failed-attempt branch of designate_once instrumented."
@@ -40688,9 +40692,9 @@ work_packages:
       - "A test-fixture HOLD_PRIMARY_OPEN start followed by an unfolded journal leaves read_primary_suffix Unavailable, so truncation fails; the proofs avoid the hold step (c33)."
       - "The primary admission row bound is Exact(1024), sized to the members limit (c33)."
       - "A store reopened after a crossing answers administration-audit scans Unavailable until its command locators are built in the background; the switchover proof retries, and operators reading audit right after a restart may see a retryable refusal."
-      - "WP-984's allowed_paths were widened by plan scope edits 7c2c40855 (the crates and generated manifests its accepted decisions reach) and c8bbc0066 (refusal telemetry deliverable text), both approved by the coordinator under delegated authority; they need human review at closure."
+      - "WP-984's allowed_paths were widened by plan scope edits c55db1d77 (the crates and generated manifests its accepted decisions reach) and 8575e1653 (refusal telemetry deliverable text), both approved by the coordinator under delegated authority; they need human review at closure."
       - "Known intermittents under load, not caused by this package's last round: deposed::a_source_only_suffix_conversion_killed_at_each_step_lands_on_one_store sometimes sees suffix-intent Sibling (a frame that is not source-only, or an unknown fork point, in the receipt range; seen since c29); bootstrap::a_member_behind_minimum_resume_bootstraps_under_its_anchor_registration can hang with rebuild-incomplete Source(StaleEpoch) (seen in c23, c31, c32 and once in c36); bootstrap::a_member_answered_foreign_lineage_neither_crosses_nor_rebuilds compares a redb candidate file byte for byte and failed once when its header changed (seen in c23 and c36)."
-      - "The full-range check-allowed-paths fails while the widening commit 7c2c40855 is inside the range; it passes from 7c2c40855 on."
+      - "The full-range check-allowed-paths fails while the widening commit c55db1d77 is inside the range; it passes from c55db1d77 on."
 
 - id: WP-985
   name: Real-daemon partition, pause and kill matrix and endurance prerequisites
