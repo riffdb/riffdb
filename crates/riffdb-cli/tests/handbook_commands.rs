@@ -28,7 +28,9 @@ fn page(relative: &str) -> String {
 fn command_words(text: &str) -> Vec<String> {
     text.split_whitespace()
         .take_while(|word| {
-            word.bytes().next().is_some_and(|byte| byte.is_ascii_lowercase())
+            word.bytes()
+                .next()
+                .is_some_and(|byte| byte.is_ascii_lowercase())
                 && word
                     .bytes()
                     .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
@@ -66,7 +68,10 @@ fn named_commands(markdown: &str) -> Vec<Named> {
                     continue;
                 }
                 let arguments: Vec<String> = rest.split_whitespace().map(str::to_owned).collect();
-                if arguments.iter().any(|word| word == "--version" || word == "-V") {
+                if arguments
+                    .iter()
+                    .any(|word| word == "--version" || word == "-V")
+                {
                     continue;
                 }
                 named.push(Named {
