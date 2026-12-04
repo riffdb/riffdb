@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-11-29
 accepted: 2026-11-30
-acceptance: 'maintainer, in session, 2026-11-30: exact text, with its annex text, accepted as it stands at 0281d6d80; Amendment 1 accepted in session, 2026-11-30, exact text as it stands at f5dd582c8; Amendment 2 accepted in session, 2026-11-30, exact text as it stands at c4c8ed9af; Amendment 3 accepted in session, 2026-12-02, exact text as it stands at 8e67050c6; Amendment 4 accepted in session, 2026-12-02, exact text as it stands at 8c420c50a; Amendment 5 accepted in session, 2026-12-02, exact text as it stands at b7a328a95; Amendment 5 item 9 accepted in session, 2026-12-02, exact text as it stands at 9bd0e0067; Amendment 6 accepted in session, 2026-12-02, exact text as it stands at ed060ec15; Amendment 7 accepted in session, 2026-12-03, exact text as it stands at 5026fa0f5; Amendment 8 accepted in session, 2026-12-03, exact text as it stands at ef2f408f4 on the WP-984 branch; Amendment 9 accepted in session, 2026-12-03, exact text as it stands at 958234a9d; Amendment 10 accepted in session, 2026-12-03, exact text as it stands at 4b14cce58; Amendment 11 accepted in session, 2026-12-03, exact text as it stands at 1ada58ba4'
+acceptance: 'maintainer, in session, 2026-11-30: exact text, with its annex text, accepted as it stands at 0281d6d80; Amendment 1 accepted in session, 2026-11-30, exact text as it stands at f5dd582c8; Amendment 2 accepted in session, 2026-11-30, exact text as it stands at c4c8ed9af; Amendment 3 accepted in session, 2026-12-02, exact text as it stands at 8e67050c6; Amendment 4 accepted in session, 2026-12-02, exact text as it stands at 8c420c50a; Amendment 5 accepted in session, 2026-12-02, exact text as it stands at b7a328a95; Amendment 5 item 9 accepted in session, 2026-12-02, exact text as it stands at 9bd0e0067; Amendment 6 accepted in session, 2026-12-02, exact text as it stands at ed060ec15; Amendment 7 accepted in session, 2026-12-03, exact text as it stands at 5026fa0f5; Amendment 8 accepted in session, 2026-12-03, exact text as it stands at ef2f408f4 on the WP-984 branch; Amendment 9 accepted in session, 2026-12-03, exact text as it stands at 958234a9d; Amendment 10 accepted in session, 2026-12-03, exact text as it stands at 4b14cce58; Amendment 11 accepted in session, 2026-12-03, exact text as it stands at 1ada58ba4; Amendment 12 accepted in session, 2026-12-04, exact text as it stands at bdbd2ff19'
 requires: [ADR-0387, ADR-0326, ADR-0403, ADR-0405, ADR-0408]
 amends:
   - ADR-0387 decision 8, by meeting its registration rule with fresh audited registrations at the new primary's lineage; decision 10, by replacing premise U6 with decisions 1 to 3 here; decision 11 and annex 4.5, by admitting decision 3's rebuild beside truncation; and annex 4.6 and section 6, by the annex text decision 5 names.
@@ -1339,7 +1339,7 @@ designee holds identical rows at T, and drops only source-only state:
 clean-close lifecycle row. The ADR-0353 switchover demotion is unchanged, and
 no SPEC text names the validated-prefix rows, so SPEC is unchanged.
 
-### Amendment 12: a permission survives its primary's restart, and a follower answers `FOLLOWER_MODE` (proposed)
+### Amendment 12: a permission survives its primary's restart, and a follower answers `FOLLOWER_MODE` (accepted 2026-12-04)
 
 WP-984 found two conflicts in Amendment 8 decision 10 while proving it over
 real daemons.
