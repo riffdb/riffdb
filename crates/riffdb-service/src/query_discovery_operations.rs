@@ -38,7 +38,7 @@ use crate::orchestration::{AuditScope, BegunInvocation, BegunInvocationCompletio
 use crate::wait::{
     ControlledWaitError, MAX_PROJECTION_WAIT_OBSERVATIONS_PER_WINDOW,
     PROJECTION_WAIT_OBSERVATION_WINDOW, ProjectionOperationWaitError,
-    wait_for_projection_operation, wait_with_control,
+    poll_projection_operation_once, wait_for_projection_operation, wait_with_control,
 };
 use crate::{
     AuthoritativeEntityRequest, AuthoritativeEntitySnapshot, AuthoritativeIndexPage,
@@ -1254,17 +1254,30 @@ async fn query_projection(
         } else {
             projection_wait_deadline
         };
-        let permit = match wait_for_projection_operation(
-            context.control(),
-            service.providers.deadline_scheduler.as_ref(),
-            observation_deadline,
-            service
-                .providers
-                .projection
-                .reserve_query_projection(context.control()),
-        )
-        .await
-        {
+        let reservation = service
+            .providers
+            .projection
+            .reserve_query_projection(context.control());
+        let reserved = if final_observation && last_pending.is_some() {
+            // The wait deadline has elapsed and a validated pending
+            // observation exists: the final observation takes capacity only
+            // when it is free at once. Saturated capacity answers from that
+            // observation instead of queuing until the request deadline.
+            match poll_projection_operation_once(context.control(), reservation).await {
+                Ok(Some(reserved)) => Ok(reserved),
+                Ok(None) => Err(ProjectionOperationWaitError::ProjectionDeadlineElapsed),
+                Err(error) => Err(ProjectionOperationWaitError::Controlled(error)),
+            }
+        } else {
+            wait_for_projection_operation(
+                context.control(),
+                service.providers.deadline_scheduler.as_ref(),
+                observation_deadline,
+                reservation,
+            )
+            .await
+        };
+        let permit = match reserved {
             Ok(Ok(permit)) => permit,
             Ok(Err(error)) => {
                 return Err(finish_admission_failure(&service, &context, &begun, error).await);

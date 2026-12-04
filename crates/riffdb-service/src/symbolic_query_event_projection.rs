@@ -4,7 +4,7 @@
 use super::*;
 use crate::wait::{
     MAX_PROJECTION_WAIT_OBSERVATIONS_PER_WINDOW, PROJECTION_WAIT_OBSERVATION_WINDOW,
-    ProjectionOperationWaitError, wait_for_projection_operation,
+    ProjectionOperationWaitError, poll_projection_operation_once, wait_for_projection_operation,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -110,26 +110,52 @@ pub(super) async fn fetch_event_projection_candidate_rows(
             .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
         let mut window_observations = 0usize;
         let ready = loop {
-            let permit = match wait_with_control(
-                context.control(),
-                service.providers.deadline_scheduler.as_ref(),
-                service
-                    .providers
-                    .projection
-                    .reserve_query_projection(context.control()),
-            )
-            .await
-            {
-                Ok(Ok(permit)) => permit,
-                Ok(Err(_)) => return Err(PublicError::storage_unavailable().into()),
-                Err(err) => return Err(controlled_failure(err)),
-            };
-            begun.reauthorize_read(service, context).await?;
             let page_required_sequence = if continuation.is_none() {
                 required_sequence
             } else {
                 None
             };
+            // Capacity for a page that waits for the caller's commit is part
+            // of that wait: saturation through the wait deadline is a wait
+            // still behind at its end, the typed `FreshnessUnsatisfied`, never
+            // the request deadline. After that deadline the final observation
+            // takes capacity only when it is free at once.
+            let reservation_deadline = page_required_sequence.and(projection_wait_deadline);
+            let reservation = service
+                .providers
+                .projection
+                .reserve_query_projection(context.control());
+            let reserved = if final_observation && reservation_deadline.is_some() {
+                poll_projection_operation_once(context.control(), reservation)
+                    .await
+                    .map_err(controlled_failure)?
+            } else {
+                match wait_for_projection_operation(
+                    context.control(),
+                    service.providers.deadline_scheduler.as_ref(),
+                    reservation_deadline,
+                    reservation,
+                )
+                .await
+                {
+                    Ok(reserved) => Some(reserved),
+                    Err(ProjectionOperationWaitError::Controlled(err)) => {
+                        return Err(controlled_failure(err));
+                    }
+                    Err(ProjectionOperationWaitError::ProjectionDeadlineElapsed) => None,
+                }
+            };
+            let permit = match reserved {
+                Some(Ok(permit)) => permit,
+                Some(Err(_)) => return Err(PublicError::storage_unavailable().into()),
+                None => {
+                    return Err(application_validation_failure(
+                        ValidationCode::InvalidValue,
+                        ApplicationErrorCode::FreshnessUnsatisfied,
+                    ));
+                }
+            };
+            begun.reauthorize_read(service, context).await?;
             let lower_request = crate::ProjectionPortRequest::new(
                 bound_schema.identity().clone(),
                 leading_components.clone(),

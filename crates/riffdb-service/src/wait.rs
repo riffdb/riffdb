@@ -100,6 +100,36 @@ pub(crate) enum ProjectionOperationWaitError {
     ProjectionDeadlineElapsed,
 }
 
+/// Polls one lower projection future exactly once, after request cancellation
+/// and the request deadline: `None` when it is not ready at once.
+///
+/// A projection wait whose deadline has elapsed uses this for its final
+/// capacity reservation, so saturated capacity answers from the wait's own
+/// state instead of queuing until the request deadline. Dropping the pending
+/// future releases its place in the queue.
+pub(crate) async fn poll_projection_operation_once<F>(
+    control: &RequestControl,
+    future: F,
+) -> Result<Option<F::Output>, ControlledWaitError>
+where
+    F: Future,
+{
+    let mut future = Box::pin(future);
+    poll_fn(|context| {
+        if control.is_cancelled() {
+            return Poll::Ready(Err(ControlledWaitError::Cancelled));
+        }
+        if control.is_deadline_exceeded() {
+            return Poll::Ready(Err(ControlledWaitError::DeadlineExceeded));
+        }
+        Poll::Ready(Ok(match Pin::as_mut(&mut future).poll(context) {
+            Poll::Ready(output) => Some(output),
+            Poll::Pending => None,
+        }))
+    })
+    .await
+}
+
 /// Races one lower projection future against request cancellation, the request
 /// deadline, and the optional projection wait deadline.
 pub(crate) async fn wait_for_projection_operation<F>(

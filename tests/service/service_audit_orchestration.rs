@@ -2167,9 +2167,9 @@ fn stalled_symbolic_projection_wait_is_unsatisfied_at_its_deadline() {
                 async move { service.execute_named_symbolic_query(context, request).await },
             );
 
-        // Capacity admission stays bounded by the request deadline; only the
-        // stalled observation waits on the projection wait deadline.
-        harness.wait_for_projection_waiters(1).await;
+        // The capacity reservation and the stalled observation both wait on
+        // the projection wait deadline.
+        harness.wait_for_projection_waiters(2).await;
         assert_eq!(harness.ports.projection_submissions(), 1);
         harness.elapse_projection_deadline();
         let failure = invocation
@@ -2190,6 +2190,112 @@ fn stalled_symbolic_projection_wait_is_unsatisfied_at_its_deadline() {
         );
         assert!(submitted[0].deadline() < outer_deadline);
         harness.stop_coordinator();
+    });
+}
+
+/// Projection capacity saturated through `max_wait_ms` is a wait still behind
+/// at its end: docs/concepts/CONSISTENCY.md answers it with
+/// `FreshnessUnsatisfied`. Only the request deadline answers the deadline
+/// error. Covered both before any observation and after one pending
+/// observation.
+#[test]
+fn saturated_symbolic_projection_wait_is_unsatisfied_at_its_deadline() {
+    use riffdb_service::SymbolicQueryApplication;
+
+    for granted in [0_usize, 1] {
+        run_async(async move {
+            let required = sequence(5);
+            let (mut harness, request) = daily_allocations_harness(required);
+            harness.set_projection_observations(vec![ProjectionObservation::Pending(
+                harness
+                    .projection_fence(ProjectionGeneration::first(), FrontierPosition::BeforeFirst),
+            )]);
+            harness.ports.saturate_projection_capacity_after(granted);
+            harness.control_projection_deadline();
+            // The request deadline is far beyond the wait and is never elapsed.
+            let (context, _cancellation) =
+                harness.context_with_deadline(0x3b, Instant::now() + Duration::from_secs(20));
+            let service = harness.service.clone();
+            let invocation = tokio::spawn(async move {
+                service.execute_named_symbolic_query(context, request).await
+            });
+
+            harness
+                .ports
+                .wait_for_saturated_projection_reservation(1)
+                .await;
+            assert_eq!(harness.ports.projection_submissions(), granted);
+            harness.elapse_projection_deadline();
+            let failure = invocation
+                .await
+                .expect("service task does not panic")
+                .expect_err("a wait saturated through its deadline is unsatisfied");
+
+            assert_eq!(
+                application_code(&failure),
+                Some(riffdb_errors::ApplicationErrorCode::FreshnessUnsatisfied),
+                "{granted} granted: the wait deadline answers the typed freshness refusal, \
+                 not {failure:?}"
+            );
+            assert_eq!(harness.ports.projection_reservations(), granted + 1);
+            assert_eq!(harness.ports.projection_submissions(), granted);
+            harness.stop_coordinator();
+        });
+    }
+}
+
+/// The wait deadline elapses while the provider has not answered, after one
+/// validated pending observation, and capacity is then saturated. The final
+/// observation cannot be reserved, so the last validated pending observation
+/// answers the typed timeout; the request deadline is never reached.
+#[test]
+fn saturated_final_projection_observation_answers_the_last_pending_observation() {
+    run_async(async move {
+        const REQUEST_SEED: u8 = 0x3c;
+        let mut harness = ServiceHarness::new(ReadCommitMode::ImmediateNotFound, false);
+        let required = sequence(5);
+        let behind =
+            harness.projection_fence(ProjectionGeneration::first(), FrontierPosition::BeforeFirst);
+        harness.set_projection_observations(vec![
+            ProjectionObservation::Pending(behind),
+            ProjectionObservation::Stalled,
+        ]);
+        harness.ports.saturate_projection_capacity_after(2);
+        harness.control_projection_deadline();
+        let (context, _cancellation) =
+            harness.context_with_deadline(REQUEST_SEED, Instant::now() + Duration::from_secs(20));
+        let service = harness.service.clone();
+        let request = harness.query_projection_request(required);
+        let invocation =
+            tokio::spawn(async move { service.query_projection(context, request).await });
+
+        // Two observations, each with its capacity and receipt deadline waits.
+        harness.wait_for_stalled_projection().await;
+        harness.wait_for_projection_waiters(4).await;
+        harness.elapse_projection_deadline();
+        let result = invocation
+            .await
+            .expect("service task does not panic")
+            .unwrap_or_else(|failure| {
+                panic!(
+                    "a saturated final observation answers the last pending one: {:?}",
+                    failure.public_error().map(|error| error.kind())
+                )
+            });
+
+        let QueryProjectionResult::WaitTimedOut {
+            required: timed_out_required,
+            current,
+        } = result
+        else {
+            panic!("the wait ends as WaitTimedOut, not {result:?}");
+        };
+        assert_eq!(timed_out_required, required);
+        assert_eq!(current, FrontierPosition::BeforeFirst);
+        assert_eq!(harness.ports.projection_reservations(), 3);
+        assert_eq!(harness.ports.projection_submissions(), 2);
+        harness.stop_coordinator();
+        assert!(harness.audit_phases(REQUEST_SEED).is_empty());
     });
 }
 

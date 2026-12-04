@@ -59,8 +59,11 @@ observing it, however many commits it applies; it re-observes the projection at
 most 64 times per second and otherwise waits for the next second. A projection
 still behind the required sequence when the `wait` ends answers the typed
 `WaitTimedOut` result with the frontier observed at that moment, never a
-storage error, and a retry with the same sequence is safe. When the request
-deadline ends first, the call fails with the deadline error instead.
+storage error, and a retry with the same sequence is safe. If projection
+capacity is saturated when the `wait` ends, the last frontier the wait observed
+answers `WaitTimedOut` at once; a wait that never observed the projection fails
+with the deadline error. When the request deadline ends first, the call fails
+with the deadline error instead.
 
 A named query over an event or columnar projection
 (`source projected <ProjectionName>` with `freshness causal ... max_wait_ms N`)
@@ -68,8 +71,10 @@ waits the same way, until the earlier of `max_wait_ms` and the request
 deadline. It keeps observing the projection while it publishes, however many
 times, at most 64 times per second. A projection still
 behind the caller's commit when `max_wait_ms` ends returns
-`FreshnessUnsatisfied`, never a storage error, and a retry is safe. When the
-request deadline ends first, the call fails with the deadline error instead.
+`FreshnessUnsatisfied`, never a storage error, and a retry is safe. Projection
+capacity that stays saturated until `max_wait_ms` ends is the same
+`FreshnessUnsatisfied`. When the request deadline ends first, the call fails
+with the deadline error instead.
 
 Aggregate projection catch-up groups up to 64 consecutive commits within the
 existing total row and byte bounds. Each commit, including one with no relevant

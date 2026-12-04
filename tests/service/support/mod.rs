@@ -3666,6 +3666,11 @@ struct HarnessPortState {
     pending_projection:
         Mutex<Option<PortCompletionSender<ProjectionPortResult, ProjectionPortError>>>,
     projection_stalled: Notify,
+    /// Query-projection reservations granted before capacity saturates;
+    /// every later reservation stays queued and is never granted.
+    projection_capacity: AtomicUsize,
+    saturated_projection_polls: AtomicUsize,
+    projection_saturated: Notify,
     operation_calls: Mutex<Vec<&'static str>>,
     token_issue_calls: AtomicUsize,
     capability_order: Arc<Mutex<Vec<&'static str>>>,
@@ -3751,6 +3756,9 @@ impl HarnessPorts {
                 projection_requests: Mutex::new(Vec::new()),
                 pending_projection: Mutex::new(None),
                 projection_stalled: Notify::new(),
+                projection_capacity: AtomicUsize::new(usize::MAX),
+                saturated_projection_polls: AtomicUsize::new(0),
+                projection_saturated: Notify::new(),
                 operation_calls: Mutex::new(Vec::new()),
                 token_issue_calls: AtomicUsize::new(0),
                 capability_order,
@@ -4205,6 +4213,32 @@ impl HarnessPorts {
                 return;
             }
             self.shared.projection_stalled.notified().await;
+        }
+    }
+
+    /// Grants `granted` query-projection reservations; every later one queues
+    /// behind saturated capacity and is never granted.
+    pub(crate) fn saturate_projection_capacity_after(&self, granted: usize) {
+        self.shared
+            .projection_capacity
+            .store(granted, Ordering::Release);
+    }
+
+    /// Waits until a saturated reservation has been polled at least `count`
+    /// times, which happens only after every wait racing it is registered.
+    pub(crate) async fn wait_for_saturated_projection_reservation(&self, count: usize) {
+        loop {
+            let mut notified = std::pin::pin!(self.shared.projection_saturated.notified());
+            notified.as_mut().enable();
+            if self
+                .shared
+                .saturated_projection_polls
+                .load(Ordering::Acquire)
+                >= count
+            {
+                return;
+            }
+            notified.await;
         }
     }
 }
@@ -5278,10 +5312,32 @@ impl ProjectionQueryPort for HarnessPorts {
         >,
         PortAdmissionError,
     > {
-        self.shared
+        let prior = self
+            .shared
             .projection_reservations
             .fetch_add(1, Ordering::AcqRel);
         let shared = Arc::clone(&self.shared);
+        if prior >= self.shared.projection_capacity.load(Ordering::Acquire) {
+            // Saturated capacity: the reservation queues and is never granted.
+            // Each poll is counted after the service registered every wait
+            // racing it, so a test may then elapse a deadline without loss.
+            return Box::pin(std::future::poll_fn(move |_| {
+                shared
+                    .saturated_projection_polls
+                    .fetch_add(1, Ordering::AcqRel);
+                shared.projection_saturated.notify_waiters();
+                std::task::Poll::<
+                    Result<
+                        riffdb_service::BoxPortCapacityPermit<
+                            ProjectionPortRequest,
+                            ProjectionPortResult,
+                            ProjectionPortError,
+                        >,
+                        PortAdmissionError,
+                    >,
+                >::Pending
+            }));
+        }
         Box::pin(async move { Ok(Box::new(ProjectionQueryPermit { shared }) as _) })
     }
 
