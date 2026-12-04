@@ -69,7 +69,9 @@ pub(crate) fn inspect(command: &OutboxCommand) -> Terminal {
 }
 
 fn parse_binding(text: &str) -> Option<DatabaseId> {
-    if text.len() != 32 {
+    // Hexadecimal digits only: `u8::from_str_radix` alone admits a leading
+    // `+`, so `+0` would decode as the byte 0.
+    if text.len() != 32 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
     let mut bytes = [0; 16];
@@ -93,6 +95,7 @@ mod tests {
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
         assert_eq!(parse_binding(&text), Some(binding));
+        assert_eq!(parse_binding(&format!("+0{}", &text[2..])), None);
         for bad in [
             "",
             "00000000000000000000000000000000",
