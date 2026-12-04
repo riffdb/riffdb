@@ -359,7 +359,7 @@ fn receipt_reclamation_proceeds_after_a_checkpoint_installs_behind_its_commit() 
     let lane = ports.online_retention_lane();
     let retain = NonZeroU64::new(u64::MAX).unwrap();
     let budget = NonZeroU64::new(256).unwrap();
-    let mut steps = |count: usize| {
+    let steps = |count: usize| {
         let mut removed = 0;
         for _ in 0..count {
             let (_, phases) = lane.step_timed(retain, budget, false).unwrap();
