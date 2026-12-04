@@ -199,6 +199,22 @@ the sets need every intent and every status, and they held every retained event 
    every `OUTBOX_STATUS` row remains, and a later reopen lists nothing; the 2,000,000-command
    run's flat RSS covers memory. Interface safety is unchanged: no surface gains an option.
 
+### Amendment 2: the prune frame counts covered events from its tombstone (proposed)
+
+WP-1015 found that Amendment 1 item 1's decode bound cannot be met as written. A segment-owned
+event (ADR-0263) has no `EVENTS` row, so a prune frame removing it carries no `EVENTS` delete,
+yet its event-route and pending-outbox locator rows are deleted. Counting "two per `EVENTS`
+delete" refuses every valid prune of a command that emitted an event.
+
+1. **Decode bound.** Item 1's second sentence reads: "Decoding a prune frame refuses as typed
+   corruption more locator deletes than six per command plus two per event its tombstone
+   covers, and more than 1,536 when its `COMMITS` deletes name more than one segment." The
+   tombstone's `commits_count` and `events_count` are the covered commands and events; both
+   are already checked against the frame's range and bound into the tombstone's content
+   digest, and `events_count` counts segment-owned and standalone events alike.
+2. **Unchanged.** The step bound, the planner's stop rule, the Scale test and every other
+   decision stand. No durable shape changes.
+
 ## Options considered
 
 1. **Raise the ceiling again:** moves the failure, still linear in history and shared across
