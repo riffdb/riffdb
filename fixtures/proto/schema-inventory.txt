@@ -918,6 +918,11 @@ messages
     2 entity_type_id optional uint32
     3 field_id optional uint32
     4 allow_counts optional bool
+  riffdb.storage.v1.ClusterChangeAuditTargetV1 fields=4
+    1 arm optional uint32
+    2 node_id optional uint64
+    3 second_node_id optional uint64
+    4 accept_loss optional bool
   riffdb.storage.v1.CommandAuditTargetV1 fields=2
     1 contract_lineage optional string
     2 command_id optional uint32
@@ -1269,7 +1274,7 @@ messages
     9 capability_id optional bytes oneof=target
     10 event_consumer optional .riffdb.storage.v1.EventConsumerAuditTargetV2 oneof=target
     11 replication_follower optional .riffdb.storage.v1.ReplicationFollowerAuditTargetV3 oneof=target
-  riffdb.storage.v1.ServiceAuditTargetV4 fields=13
+  riffdb.storage.v1.ServiceAuditTargetV4 fields=14
     1 contract_lineage optional string oneof=target
     2 contract_version optional .riffdb.storage.v1.ContractVersionAuditTargetV1 oneof=target
     3 entity_type optional .riffdb.storage.v1.EntityTypeAuditTargetV1 oneof=target
@@ -1283,6 +1288,7 @@ messages
     11 replication_follower optional .riffdb.storage.v1.ReplicationFollowerAuditTargetV3 oneof=target
     12 saga_compensation optional .riffdb.storage.v1.SagaCompensationAuditTargetV1 oneof=target
     13 saga_abandon optional .riffdb.storage.v1.SagaAbandonAuditTargetV1 oneof=target
+    14 cluster_change optional .riffdb.storage.v1.ClusterChangeAuditTargetV1 oneof=target
   riffdb.storage.v1.SparseConsumerResolutionV1 fields=2
     1 event_id optional .riffdb.storage.v1.EventIdV1
     2 kind optional uint32
