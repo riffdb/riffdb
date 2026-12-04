@@ -958,12 +958,13 @@ messages
   riffdb.storage.v1.ContractVersionAuditTargetV1 fields=2
     1 contract_lineage optional string
     2 contract_version optional uint64
-  riffdb.storage.v1.ControlHandoffV1 fields=5
+  riffdb.storage.v1.ControlHandoffV1 fields=6
     1 database_id optional bytes
     2 history_incarnation optional uint64
     3 catalog_digest optional bytes
     4 designation_epoch optional uint64
     5 handoff optional .riffdb.storage.v1.StoredChangelogHistoryStateV3.Position
+    6 accepted_loss_permissions repeated .riffdb.storage.v1.StoredReplicationAdministrationV1.AcceptedLossPermission
   riffdb.storage.v1.ControlPlaneServiceAuditLinkV1 fields=1
     1 administration_sequence optional uint64
   riffdb.storage.v1.DeadLetteredConsumerDeliveryV1 fields=3
