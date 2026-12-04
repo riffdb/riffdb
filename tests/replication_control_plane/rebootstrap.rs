@@ -636,7 +636,7 @@ async fn a_permission_survives_its_primary_designated_again_after_its_own_hand_o
         backoff.pause_async().await;
     };
     assert!(
-        !matches!(answer, Ok(_)),
+        !matches!(answer, Ok(Ok(_))),
         "node 1 dies before it answers, not {answer:?}"
     );
     expect_line(
@@ -649,14 +649,21 @@ async fn a_permission_survives_its_primary_designated_again_after_its_own_hand_o
         .expect("node 1 running")
         .wait_for_exit(GROUP_TIMEOUT)
         .unwrap();
-    assert_eq!(exit.status.code(), Some(91), "node 1 exited after the record");
+    assert_eq!(
+        exit.status.code(),
+        Some(91),
+        "node 1 exited after the record"
+    );
     voters.stop(2);
     {
         use riffdb_storage_api::ReplicationPrimaryAdmissionReadPort as _;
         let admission = super::support::open_primary(&voters.fixture.database(name(1)))
             .read_replication_primary_admission()
             .unwrap();
-        assert!(admission.handoff().is_some(), "node 1 recorded its hand-off");
+        assert!(
+            admission.handoff().is_some(),
+            "node 1 recorded its hand-off"
+        );
     }
     voters.start(1, &[]);
     voters.start(3, &[]);

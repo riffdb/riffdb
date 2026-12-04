@@ -2107,10 +2107,7 @@ impl riffdb_storage_api::ControlRegistrationPort for SharedRedbOperationalPorts 
         &self,
         authorize: &mut dyn FnMut(riffdb_types::LeadershipEpochV1) -> bool,
     ) -> Result<riffdb_storage_api::ControlHandoffOutcomeV1, StorageError> {
-        riffdb_storage_api::ControlRegistrationPort::revert_handoff(
-            &self.shared,
-            authorize,
-        )
+        riffdb_storage_api::ControlRegistrationPort::revert_handoff(&self.shared, authorize)
     }
 }
 

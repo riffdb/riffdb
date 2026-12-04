@@ -816,7 +816,11 @@ async fn a_follower_stopped_before_it_crosses_the_switchover_anchor_stops_cleanl
     // The kept store's next start is offered the same anchor alone, and
     // the crossing then completes: node 3 applies the target's next write.
     voters.start(3, &[]);
-    expect_line(voters.node(3), &format!("{OBSERVED}\tfork-crossed"), deadline);
+    expect_line(
+        voters.node(3),
+        &format!("{OBSERVED}\tfork-crossed"),
+        deadline,
+    );
     let next = released_on(&voters, 2, 0xaf, deadline)
         .await
         .commit_sequence
@@ -878,7 +882,11 @@ async fn handed_off_and_exited(
         .expect("node 1 running")
         .wait_for_exit(GROUP_TIMEOUT)
         .unwrap();
-    assert_eq!(exit.status.code(), Some(91), "node 1 exited after the record");
+    assert_eq!(
+        exit.status.code(),
+        Some(91),
+        "node 1 exited after the record"
+    );
     let (recorded, killed) = closed_primary(voters, 1);
     let (_, handoff) = recorded.expect("node 1 recorded its hand-off");
     assert_eq!(
@@ -984,7 +992,8 @@ async fn an_open_past_s_handoff_is_answered_history_diverged() {
     )
     .unwrap();
     drop(open_primary(&database));
-    let active = riffdb_storage_redb::replace_primary_admission_fixture(&database, &handed).unwrap();
+    let active =
+        riffdb_storage_redb::replace_primary_admission_fixture(&database, &handed).unwrap();
     assert!(active.is_active());
     let (_, past) = closed_primary(&voters, 1);
     assert_eq!(past.lineage(), cut_history.lineage());
