@@ -265,6 +265,7 @@ pub fn fenced_former_primary_fixture(path: &Path) -> Result<(), StorageError> {
 /// lineage, failing over from a fence of that lineage.
 fn promotion_attempt(
     history: ChangelogHistoryStateV3,
+    follower: riffdb_types::StoreInstanceId,
 ) -> Result<ReplicationPromotionReceiptV1, StorageError> {
     let lineage = history.lineage();
     let target = ReplicationFollowerAuditTargetV1::new(
@@ -274,6 +275,13 @@ fn promotion_attempt(
         ReplicationSourceHoldIdV1::new([0x51; 16]).ok_or_else(invalid)?,
     )
     .ok_or_else(invalid)?;
+    // The fence observes the follower's administration frontier and is the
+    // next administration fact after it.
+    let observed_administration = history
+        .tail()
+        .frontier()
+        .administration()
+        .unwrap_or(AdministrationSequence::first());
     let observed = ChangelogHistoryPointV3::new(
         history
             .tail()
@@ -283,11 +291,11 @@ fn promotion_attempt(
         [0x52; 32],
         DualFrontier::new(
             history.tail().frontier().application(),
-            Some(AdministrationSequence::first()),
+            Some(observed_administration),
         ),
     );
     let parts = (
-        AdministrationSequence::new(2).ok_or_else(invalid)?,
+        observed_administration.checked_next().ok_or_else(invalid)?,
         Timestamp::new(1234, 0).map_err(|_| invalid())?,
         ReplicationFenceOperationId::from_bytes(uuid(0x53)).map_err(|_| invalid())?,
         request_id(0x54)?,
@@ -336,7 +344,7 @@ fn promotion_attempt(
     let selection = ReplicationPromotionSelectionV1::new_at_next_epoch(
         request,
         ReplicationFollowerStateV3::attached(
-            follower_store_instance(lineage.database_id())?,
+            follower,
             lineage,
             history.tail(),
             Some(history.anchor()),
@@ -413,11 +421,30 @@ pub fn promoted_source_fixture(directory: &Path) -> Result<PathBuf, StorageError
             .validate(inputs()?)?,
     );
     let path = candidate.join("follower.redb");
-    let mut owner = crate::RedbMaintenanceStorage::open_for_promotion_recovery(
+    promote_follower_fixture(
         &path,
-        directory.join("backups"),
+        &directory.join("backups"),
+        history,
+        follower_store_instance(history.lineage().database_id())?,
+        inputs()?,
     )?;
-    let attempt = promotion_attempt(history)?;
+    Ok(path)
+}
+
+/// Promotes by failover, through the physical promotion cutover and its
+/// reconciliation, the closed attached follower at `path` whose store
+/// instance is `follower`, bootstrapped from a source at `history` that was
+/// then fenced. The promoted store is closed again on return.
+#[doc(hidden)]
+pub fn promote_follower_fixture(
+    path: &Path,
+    backups: &Path,
+    history: ChangelogHistoryStateV3,
+    follower: riffdb_types::StoreInstanceId,
+    inputs: riffdb_storage_api::StartupValidationInputs,
+) -> Result<(), StorageError> {
+    let mut owner = crate::RedbMaintenanceStorage::open_for_promotion_recovery(path, backups)?;
+    let attempt = promotion_attempt(history, follower)?;
     let mut published = ReplicationPromotionReceiptV1::attempted(
         attempt.request(),
         attempt.request_id(),
@@ -454,14 +481,14 @@ pub fn promoted_source_fixture(directory: &Path) -> Result<PathBuf, StorageError
     owner.apply_promotion_cutover(&record)?;
     let store = owner.reconcile_committed_promotion(
         &record,
-        inputs()?,
+        inputs,
         Arc::new(AtomicBool::new(false)),
         crate::RedbCommitProfile::Standard,
         Arc::new(NoChangelogPublicationPort),
     )?;
     drop(store);
     drop(owner);
-    Ok(path)
+    Ok(())
 }
 
 /// Commits the chosen canonical fence receipt at the tail of the stopped,

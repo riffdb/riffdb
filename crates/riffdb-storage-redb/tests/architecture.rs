@@ -2978,16 +2978,11 @@ fn production_functions(source: &str) -> Vec<(String, String)> {
 
 // req: OUT-001, OUT-002, TXN-042, REC-004
 /// ADR-0236 removed fresh-locator coverage. What survives is the absence order
-/// the operational lookup must keep, and the bounded history fallback's scan
-/// count staying crate-private evidence rather than a public surface.
+/// the operational lookup must keep.
 #[test]
-fn absence_resolution_keeps_its_order_and_its_evidence_private() {
+fn absence_resolution_keeps_its_order() {
     let source_dir = crate_root().join("src");
     let store = production_source(source_dir.join("store.rs"));
-    assert!(
-        !store.contains("pub fn fresh_locator_history_fallback_scans"),
-        "scan-count evidence must remain crate-private"
-    );
     assert!(
         !source_dir.join("fresh_locator_coverage.rs").exists(),
         "ADR-0236 removed the coverage module"

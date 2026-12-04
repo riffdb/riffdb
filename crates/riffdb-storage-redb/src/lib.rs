@@ -140,7 +140,7 @@ mod primary_fence_lineage_fixtures;
 #[doc(hidden)]
 pub use primary_fence_lineage_fixtures::{
     PrimaryFenceLineagePlantFixture, fenced_former_primary_fixture,
-    plant_primary_fence_lineage_fixture, promoted_source_fixture,
+    plant_primary_fence_lineage_fixture, promote_follower_fixture, promoted_source_fixture,
 };
 #[cfg(feature = "test-fixtures")]
 mod promotion_retirement_fixtures;

@@ -16,11 +16,20 @@ use riffdb_storage_api::{
     StoredOutboxStatusV1, decode_command_segment_v1, locator_segment_decode_work_bound_v1,
     proto_codec::decode_outbox_status_v1,
 };
+use riffdb_storage_api::{
+    OfflineMaintenanceAdmissionV1, OfflineMaintenanceReceiptPersistencePort,
+    OfflineMaintenanceReceiptPhaseV1, OfflineMaintenanceReceiptTransitionV1,
+    OfflineMaintenanceReceiptV1,
+};
 use riffdb_storage_redb::{
     RedbMaintenanceStorage, RedbOfflineBackup, RedbOfflineRestore, RedbVerifiedArchiveBackup,
-    resolve_history_row_fixture,
+    promote_follower_fixture, resolve_history_row_fixture,
 };
-use riffdb_types::{BackupNameV1, OfflineMaintenanceOperationId};
+use riffdb_types::{
+    ActorId, ActorKind, BackupNameV1, CapabilityId, OfflineMaintenanceOperationId,
+    OfflineMaintenanceOperationKind, OfflineMaintenanceReplacementConfirmation,
+    offline_maintenance_input_hash,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicBool;
 
@@ -483,6 +492,134 @@ fn restore_from_backup_keeps_exact_locator_and_pending_rows() {
     assert_primary_validates(&restored, "the restored store");
     assert_exact_derived_rows(&restored, "the restored store");
     assert_eq!(first_retained_sequence(&restored), SEGMENT + 1, "pruned");
+}
+
+// req: STO-031, REC-001
+/// A store restored from an online backup of a live Standard primary holds
+/// exactly the derived rows of its own sources, and its complete validation
+/// finds nothing. The primary is not closed: its last commits and status
+/// moves sit in the uncheckpointed journal suffix, which the online backup
+/// writes into its artifact beside the checkpoint root's tables, so the
+/// suffix's locator and pending rows must travel with it.
+#[test]
+fn restore_from_online_backup_keeps_exact_locator_and_pending_rows() {
+    let scope = ScratchScope::new("derived-rows-online-backup");
+    let source = scope.path().join("source.redb");
+    let database = install_fixture(&source).lineage().database_id();
+    let (mut ports, receiver) = observed_ports(&source, RedbCommitProfile::Standard);
+    let shared = ports.shared_ports();
+    let _ = derived_history(&mut ports);
+    commit_segment(&ports, 1 + 3 * SEGMENT);
+    deliver(&mut ports, 3 * SEGMENT + 1);
+    claim(&mut ports, 3 * SEGMENT + 2);
+
+    let backups = scope.path().join("backups");
+    std::fs::create_dir(&backups).expect("backups directory");
+    let (mut maintenance, _) =
+        RedbMaintenanceStorage::open(&source, &backups).expect("maintenance beside the primary");
+    let name = BackupNameV1::new("online").expect("backup name");
+    let operation =
+        OfflineMaintenanceOperationId::from_unix_milliseconds_and_random(1234, [0x81; 10])
+            .expect("operation id");
+    let confirmation = OfflineMaintenanceReplacementConfirmation::NotProvided;
+    let mut receipt = OfflineMaintenanceReceiptV1::accepted(
+        operation,
+        OfflineMaintenanceOperationKind::CreateBackup,
+        name.clone(),
+        offline_maintenance_input_hash(
+            OfflineMaintenanceOperationKind::CreateBackup,
+            &name,
+            confirmation,
+        ),
+        confirmation,
+        OfflineMaintenanceAdmissionV1::new(
+            ActorId::new("operator").expect("actor"),
+            ActorKind::Human,
+            CapabilityId::from_unix_milliseconds_and_random(1234, [0x82; 10]).expect("capability"),
+            None,
+        ),
+    )
+    .expect("accepted receipt");
+    receipt
+        .record_source_database_id(database)
+        .expect("source database");
+    for phase in [
+        OfflineMaintenanceReceiptPhaseV1::Draining,
+        OfflineMaintenanceReceiptPhaseV1::Offline,
+    ] {
+        receipt
+            .advance(OfflineMaintenanceReceiptTransitionV1::phase(phase))
+            .expect("advance the receipt");
+    }
+    maintenance
+        .create_or_read_receipt(&receipt)
+        .expect("persist the receipt");
+    maintenance
+        .create_online_named_backup(
+            &shared,
+            operation,
+            &name,
+            &BackupBuildMetadataV1::new("0.1.0", "0123456789abcdef", "rustc-1.97.0", 1, vec![])
+                .expect("build metadata"),
+        )
+        .expect("online backup");
+    drop(maintenance);
+    drop(shared);
+    drop(receiver);
+    drop(ports);
+
+    let target = scope.path().join("restored");
+    assert!(matches!(
+        RedbOfflineRestore::bind(backups.join(name.as_str()), &target)
+            .restore_offline_backup(OfflineRestoreOverwritePolicyV1::RefuseNonEmpty)
+            .expect("restore the online backup"),
+        OfflineRestoreResultV1::Restored { .. }
+    ));
+    let restored = target.join("database.redb");
+    assert_primary_validates(&restored, "the store restored from an online backup");
+    assert_exact_derived_rows(&restored, "the store restored from an online backup");
+    assert_eq!(first_retained_sequence(&restored), SEGMENT + 1, "pruned");
+    let delivering = stored_rows(&restored)
+        .pending
+        .iter()
+        .filter(|key| key[0] == 2)
+        .count();
+    assert_eq!(delivering, 2, "both claims, one from the journal suffix");
+}
+
+// req: STO-031, REC-001, REP-002
+/// A follower bootstrapped from a primary whose history holds every delivery
+/// state and a pruned segment, then promoted by failover through the
+/// physical promotion cutover and its reconciliation, is a primary holding
+/// exactly the derived rows of its own sources, and its complete validation
+/// finds nothing.
+#[test]
+fn promotion_cutover_keeps_exact_locator_and_pending_rows() {
+    let scope = ScratchScope::new("derived-rows-promotion");
+    let source = scope.path().join("source.redb");
+    install_fixture(&source);
+    let (mut ports, receiver) = observed_ports(&source, RedbCommitProfile::Standard);
+    let _ = derived_history(&mut ports);
+    commit_segment(&ports, 1 + 3 * SEGMENT);
+    claim(&mut ports, 3 * SEGMENT + 1);
+    let follower = scope.path().join("follower.redb");
+    let baseline = prefix_predecessors::bootstrap(&ports, &follower);
+    drop(receiver);
+    drop(ports);
+    assert_exact_derived_rows(&follower, "the follower before its promotion");
+
+    let backups = scope.path().join("follower-backups");
+    promote_follower_fixture(
+        &follower,
+        &backups,
+        baseline,
+        prefix_predecessors::bootstrapped_store_instance(),
+        prefix_predecessors::inputs(),
+    )
+    .expect("promote the follower");
+    assert_primary_validates(&follower, "the promoted primary");
+    assert_exact_derived_rows(&follower, "the promoted primary");
+    assert_eq!(first_retained_sequence(&follower), SEGMENT + 1, "pruned");
 }
 
 // req: STO-031, REC-001

@@ -53,6 +53,11 @@ pub(super) fn open_follower(path: &Path) -> RedbFollowerApplier {
         .unwrap()
 }
 
+/// The store instance every follower [`bootstrap`] materializes records.
+pub(super) fn bootstrapped_store_instance() -> riffdb_types::StoreInstanceId {
+    riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap()
+}
+
 pub(super) fn bootstrap(ports: &RedbOperationalPorts, path: &Path) -> ChangelogHistoryStateV3 {
     let source_path = path.with_extension("source-transfer");
     let mut build = ports
@@ -78,10 +83,7 @@ pub(super) fn bootstrap(ports: &RedbOperationalPorts, path: &Path) -> ChangelogH
     .unwrap();
     while materializer.copy_next_page().unwrap().is_some() {}
     materializer
-        .finish(
-            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
-                .unwrap(),
-        )
+        .finish(bootstrapped_store_instance())
         .unwrap()
         .validate(inputs())
         .unwrap()
