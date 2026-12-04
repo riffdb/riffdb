@@ -140,7 +140,7 @@ async fn a_deposed_primary_at_the_fork_point_crosses_in_place_without_a_bootstra
 
     voters.start(1, &[("RIFFDB_TEST_HOLD_PRIMARY_OPEN_UNTIL_DEPOSED", "1")]);
     let held = until_exited(
-        &voters,
+        &mut voters,
         "held",
         &["deposed-", "follower-", "suffix-"],
         deadline,
@@ -149,7 +149,6 @@ async fn a_deposed_primary_at_the_fork_point_crosses_in_place_without_a_bootstra
         held.contains(&format!("{OBSERVED}\tprimary-open-held\tdeposed")),
         "node 1 applied its deposing designation before a primary open: {held:?}"
     );
-    voters.kill(1);
     assert_eq!(
         primary_history(&voters, 1).tail(),
         stopped,
@@ -661,9 +660,8 @@ async fn a_deposed_primary_conversion_killed_at_each_step_lands_on_one_store() {
     // Node 1 applies the designation before any primary open, so every
     // restart below is deposed at start and probes at T.
     voters.start(1, &[("RIFFDB_TEST_HOLD_PRIMARY_OPEN_UNTIL_DEPOSED", "1")]);
-    let held = until_exited(&voters, "held", &["deposed-", "follower-"], deadline);
+    let held = until_exited(&mut voters, "held", &["deposed-", "follower-"], deadline);
     assert!(held.contains(&format!("{OBSERVED}\tprimary-open-held\tdeposed")));
-    voters.kill(1);
     let original = voters.lineage.history_incarnation();
     for (edge, committed) in [
         ("replayed", false),
@@ -673,7 +671,7 @@ async fn a_deposed_primary_conversion_killed_at_each_step_lands_on_one_store() {
     ] {
         voters.start(1, &[("RIFFDB_DEMOTION_CUTOVER_CRASH_EDGE", edge)]);
         let seen = until_exited(
-            &voters,
+            &mut voters,
             edge,
             &[
                 "member-applied",
@@ -684,7 +682,6 @@ async fn a_deposed_primary_conversion_killed_at_each_step_lands_on_one_store() {
             ],
             deadline,
         );
-        voters.kill(1);
         if !committed {
             assert!(
                 seen.contains(&format!("{OBSERVED}\tdeposed-answer\tanchor")),
@@ -821,7 +818,7 @@ async fn a_deposed_primary_past_the_fork_point_by_source_only_frames_converts_in
 /// Waits until node 1 exits at the kill its environment names, failing on
 /// a line that shows it went past it.
 pub(super) fn until_exited(
-    voters: &Voters,
+    voters: &mut Voters,
     edge: &str,
     past: &[&str],
     deadline: Instant,
@@ -829,7 +826,16 @@ pub(super) fn until_exited(
     let mut seen = Vec::new();
     loop {
         match super::failover::seen(voters.node(1), Duration::from_millis(200)) {
-            super::failover::Seen::Exited => return seen,
+            // The edge exits the process itself, so its exit is awaited and
+            // reaped rather than a kill sent, which races its reaper.
+            super::failover::Seen::Exited => {
+                voters.nodes[0]
+                    .take()
+                    .expect("node 1 running")
+                    .wait_for_exit(GROUP_TIMEOUT)
+                    .unwrap();
+                return seen;
+            }
             super::failover::Seen::Line(line) => {
                 for refused in past {
                     assert!(
@@ -878,12 +884,11 @@ async fn a_source_only_suffix_conversion_killed_at_each_step_lands_on_one_store(
     ] {
         voters.start(1, &[(variable, edge)]);
         let seen = until_exited(
-            &voters,
+            &mut voters,
             edge,
             &["member-applied", "rebuil", "deposed-crossing-refused"],
             deadline,
         );
-        voters.kill(1);
         note_probes(&seen, &mut probed, &point_of(stopped));
         assert_eq!(instance(&voters, 1), before, "edge {edge}: one store");
         // The running designee's store is read after its last stop: its
@@ -1107,9 +1112,8 @@ async fn a_truncation_killed_at_each_step_resumes_inside_its_receipt() {
             std::fs::remove_file(&step).unwrap();
         } else {
             voters.start(1, &[(variable, edge)]);
-            let seen = until_exited(&voters, edge, &["member-applied"], deadline);
+            let seen = until_exited(&mut voters, edge, &["member-applied"], deadline);
             note_probes(&seen, &mut probed, &point_of(stopped));
-            voters.kill(1);
         }
         // The running designee's store is read after its last stop: its
         // administration audit only appends, so exactly one receipt then is
@@ -1182,9 +1186,8 @@ async fn a_local_acknowledgement_suffix_is_refused_as_history_diverged() {
     // Node 1 applies the designation before any primary open, so its store
     // is deposed at start and its primary open writes no frame.
     voters.start(1, &[("RIFFDB_TEST_HOLD_PRIMARY_OPEN_UNTIL_DEPOSED", "1")]);
-    let held = until_exited(&voters, "held", &["deposed-", "follower-"], deadline);
+    let held = until_exited(&mut voters, "held", &["deposed-", "follower-"], deadline);
     assert!(held.contains(&format!("{OBSERVED}\tprimary-open-held\tdeposed")));
-    voters.kill(1);
 
     voters.start(1, &[]);
     for _ in 0..2 {
