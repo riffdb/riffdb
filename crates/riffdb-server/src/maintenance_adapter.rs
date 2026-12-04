@@ -2881,6 +2881,26 @@ fn admit_retire_start(
         }
         archive::refuse_archive_collision(controller, &mut storage, operation_id)?;
         scrub::refuse_scrub_collision(controller, &mut storage, operation_id)?;
+        // A name with no succeeded create receipt, or one already retired,
+        // is refused before any receipt is written; it is never an integrity
+        // failure of the lifecycle.
+        if let Some(refusal) = storage
+            .ordinary_ref()
+            .backup_name_refusal(
+                riffdb_types::OfflineMaintenanceOperationKind::RetireBackup,
+                request.backup_name(),
+            )
+            .map_err(|error| {
+                map_start_read_error(
+                    controller,
+                    operation_id,
+                    riffdb_types::OfflineMaintenanceOperationKind::RetireBackup,
+                    error,
+                )
+            })?
+        {
+            return Err(backup_name_refused(refusal));
+        }
         let (create_operation, manifest) = storage
             .prepare_backup_retirement(request.backup_name())
             .map_err(|error| {

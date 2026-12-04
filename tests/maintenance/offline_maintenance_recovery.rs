@@ -29,8 +29,8 @@ use riffdb_client_rust::{
     AttemptBudget, BackupNameV1, BearerCredential, BootstrapCallMetadata,
     BootstrapCredential as TransportBootstrapCredential, CallMetadata, ClientError,
     CreateOfflineBackup, DetailsFreeStatus, OfflineMaintenanceOperationId,
-    OfflineMaintenanceReplacementConfirmation, RestoreOfflineBackup, RiffDbClient,
-    generate_offline_maintenance_operation_id, generate_request_id, v1,
+    OfflineMaintenanceReplacementConfirmation, RestoreOfflineBackup, RetireOfflineBackup,
+    RiffDbClient, generate_offline_maintenance_operation_id, generate_request_id, v1,
 };
 use riffdb_errors::PublicErrorKind;
 use riffdb_storage_api::{DatabaseIdentityProbe, DatabaseIdentityProbePort};
@@ -978,6 +978,98 @@ async fn create_backup_of_a_published_name_is_not_a_retryable_storage_failure() 
     poll_terminal_operation(&mut client, distinct.operation_id(), &authenticated).await?;
     drop(client);
     process.shutdown_cleanly()?;
+    Ok(())
+}
+
+// Retiring a name that holds no backup (an operator typo) or a name already
+// retired is a refusal of that one request. It must not fail the maintenance
+// lifecycle closed or report an internal defect, and later backups and
+// restarts keep working.
+// req: REC-001
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retire_of_a_missing_or_retired_name_is_a_typed_refusal_that_keeps_serving()
+-> TestResult<()> {
+    let temporary = TemporaryDirectory::new()?;
+    let ReadyFixture {
+        mut process,
+        mut client,
+        authenticated,
+    } = ready_fixture(&temporary).await?;
+
+    let published = BackupNameV1::new("retire-once")?;
+    let create = CreateOfflineBackup::new(
+        generate_offline_maintenance_operation_id()?,
+        published.clone(),
+    );
+    let _ = bounded_rpc(
+        "CreateOfflineBackup to retire",
+        client.create_offline_backup_with_retry(&create, one_attempt(), &authenticated),
+    )
+    .await?;
+    poll_terminal_operation(&mut client, create.operation_id(), &authenticated).await?;
+    let retire = RetireOfflineBackup::new(
+        generate_offline_maintenance_operation_id()?,
+        published.clone(),
+    );
+    let _ = bounded_rpc(
+        "RetireOfflineBackup of a published name",
+        client.retire_offline_backup_with_retry(&retire, one_attempt(), &authenticated),
+    )
+    .await?;
+    // Retirement is offline: the listener closes and reopens around it.
+    drop(client);
+    let address = process.wait_for_ready_address(MAINTENANCE_TIMEOUT)?;
+    let mut client = connect_eventually(address).await?;
+    let retired = poll_until_terminal(&mut client, retire.operation_id(), &authenticated).await?;
+    if retired.phase != v1::OfflineMaintenancePhase::Succeeded as i32 {
+        return Err(test_failure("the published backup was not retired"));
+    }
+
+    for name in [BackupNameV1::new("no-such-backup")?, published] {
+        let refused = RetireOfflineBackup::new(generate_offline_maintenance_operation_id()?, name);
+        let answer = timeout(
+            RPC_TIMEOUT,
+            client.retire_offline_backup_with_retry(&refused, one_attempt(), &authenticated),
+        )
+        .await
+        .map_err(|_| test_failure("RetireOfflineBackup of an unusable name timed out"))?;
+        match answer {
+            Err(ClientError::Public(error))
+                if error.kind() == riffdb_errors::PublicErrorKind::Validation => {}
+            other => {
+                return Err(test_failure(format!(
+                    "retiring an unusable name was not a validation refusal: {other:?}"
+                )));
+            }
+        }
+    }
+
+    let after = CreateOfflineBackup::new(
+        generate_offline_maintenance_operation_id()?,
+        BackupNameV1::new("after-refused-retire")?,
+    );
+    let _ = bounded_rpc(
+        "CreateOfflineBackup after a refused retire",
+        client.create_offline_backup_with_retry(&after, one_attempt(), &authenticated),
+    )
+    .await?;
+    let operation = poll_until_terminal(&mut client, after.operation_id(), &authenticated).await?;
+    if operation.phase != v1::OfflineMaintenancePhase::Succeeded as i32 {
+        return Err(test_failure(
+            "a backup after a refused retire did not succeed",
+        ));
+    }
+    drop(client);
+    process.shutdown_cleanly()?;
+
+    let mut restarted = ServerProcess::spawn(
+        &temporary.path().join("riffdb.redb"),
+        &temporary.path().join("backups"),
+        &temporary.path().join("capability.keys"),
+        &temporary.path().join("idempotency.keys"),
+    )?;
+    restarted.wait_for_ready_address(PROCESS_START_TIMEOUT)?;
+    restarted.shutdown_cleanly()?;
     Ok(())
 }
 

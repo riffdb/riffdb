@@ -202,6 +202,11 @@ parents, deletes only those four known regular files, and records terminal
 success. Poll the returned operation ID with `backup operation` exactly as for
 create and restore.
 
+A retirement of a name with no succeeded create, a mistyped name, or a name
+already retired is refused before any receipt is written, as the
+non-retryable `validation_failed` (`invalid_value`). The database keeps
+serving; check the name.
+
 A terminal retirement receipt is the only reason startup accepts a succeeded
 create receipt whose published artifact is absent. Missing artifacts without
 that exact receipt pair, symlinks, unknown files, manifest mismatches, and

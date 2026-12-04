@@ -996,6 +996,13 @@ are not part of the `v0.2.5` artifacts.
   `storage_unavailable`, so a retrying client looped forever. It is now
   refused before any receipt is written as the non-retryable
   `validation_failed` (`invalid_value`). See `docs/backup-restore.md`.
+- **Retiring a mistyped or retired backup name is a refusal, not an internal
+  defect.** `riffdb backup retire` of a name with no succeeded create was
+  answered `internal_defect`, failed the maintenance lifecycle closed and
+  reported an authoritative integrity failure in health; retiring a name
+  already retired answered the retryable `storage_unavailable`. Both are now
+  refused before any receipt is written as the non-retryable
+  `validation_failed` (`invalid_value`), and the database keeps serving.
 
 ## Product Binaries
 
