@@ -444,7 +444,11 @@ async fn a_primary_killed_at_each_switchover_step_never_writes_at_its_epoch_agai
                 assert_eq!(
                     killed.tail(),
                     handoff,
-                    "edge {edge}: no frame past S_handoff"
+                    "edge {edge}: no frame past S_handoff (tail {:?} {:?}, hand-off {:?} {:?})",
+                    killed.tail().sequence(),
+                    killed.tail().frontier(),
+                    handoff.sequence(),
+                    handoff.frontier()
                 );
             }
             (_, recorded) => panic!("edge {edge}: unexpected hand-off {recorded:?}"),

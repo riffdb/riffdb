@@ -43,6 +43,19 @@ pub(super) fn prepare(
     if !crate::vote_fence::permits(history.lineage().leadership_epoch()) {
         return Ok(None);
     }
+    // Likewise once this lineage is handed off: a former primary writes no
+    // frame at its epoch past `S_handoff` (ADR-0387 Amendment 2 item 1), so
+    // its activation and close leave the history ending at the hand-off.
+    {
+        let meta = transaction.open_table(META).map_err(table_error)?;
+        if crate::primary_admission_roots::read(&meta)?.is_some_and(|admission| {
+            admission
+                .handoff()
+                .is_some_and(|handoff| handoff.lineage() == history.lineage())
+        }) {
+            return Ok(None);
+        }
+    }
     let sequence = history
         .expected_allocator()
         .allocate_one()
