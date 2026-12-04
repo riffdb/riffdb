@@ -315,3 +315,61 @@ fn literal_type_mismatch_points_at_the_literal() {
         );
     }
 }
+
+const DEEP_CHAIN_CHILD: &str = "RIFFDB_LANGUAGE_REGRESSION_DEEP_CHAIN_CHILD";
+
+/// A RiffQL predicate is a left-deep tree of binary operators, but the parser
+/// bounds only parenthesis nesting. A 160 KiB source with an 8,000-term `&&`
+/// chain (well inside the 1 MiB, 131,072-token limits) recursed through module
+/// compilation until a 2 MiB thread, the default for an async worker,
+/// overflowed its stack and aborted the whole process. The contract parser
+/// already refuses such a chain with its nesting-limit diagnostic.
+///
+/// The compilation runs in a re-executed copy of this test so the abort is
+/// observed as a failed child rather than taking down the harness.
+#[test]
+#[ignore = "RED: a long && chain in a RiffQL predicate overflows the stack during module compilation; fix needs surface change"]
+fn long_predicate_operator_chain_is_refused_not_a_stack_overflow() {
+    if std::env::var_os(DEEP_CHAIN_CHILD).is_some() {
+        let mut predicate = String::from("organization_id == $organization_id");
+        for index in 0..8_000 {
+            predicate.push_str(&format!(" && state != \"s{index}\""));
+        }
+        let query = format!(
+            "query UsersInState($organization_id: User.organization_id) {{\n  many users from User\n    where {predicate}\n    order by user_id asc\n    take 10\n  return Found {{ users: users {{ user_id state }} }}\n  outcomes Found\n}}\n"
+        );
+        assert!(query.len() < riffdb_riffql_syntax::MAX_SOURCE_BYTES);
+        let outcome = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || compile_directory_query(&query).map(|_| ()))
+            .expect("spawn compiler thread")
+            .join()
+            .expect("compiler thread does not panic");
+        let error = outcome.expect_err("an unbounded operator chain is refused");
+        assert_eq!(
+            error.kind(),
+            riffdb_query_module::QueryModuleErrorKind::InvalidQuery
+        );
+        println!("deep-chain-refused");
+        return;
+    }
+    let output = Command::new(std::env::current_exe().expect("test executable"))
+        .args([
+            "--exact",
+            "long_predicate_operator_chain_is_refused_not_a_stack_overflow",
+            "--include-ignored",
+            "--nocapture",
+            "--test-threads",
+            "1",
+        ])
+        .env(DEEP_CHAIN_CHILD, "1")
+        .output()
+        .expect("re-execute test binary");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("deep-chain-refused"),
+        "status={:?}\nstdout={stdout}\nstderr={stderr}",
+        output.status
+    );
+}
