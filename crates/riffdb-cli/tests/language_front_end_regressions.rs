@@ -31,8 +31,8 @@ fn index_option_after_unknown_field(option: &str) -> String {
 /// by a `text_key(...)` or `presence(...)` option must be refused with the
 /// unknown-name diagnostic on the misspelled field. It used to panic the
 /// compiler (and every CLI or editor path that compiles a local contract).
+// req: CMP-012
 #[test]
-#[ignore = "RED: index option after unknown index field panics the contract compiler; fix needs surface change"]
 fn index_option_after_unknown_field_is_a_diagnostic_not_a_panic() {
     for option in ["text_key(code, binary_utf8_v1)", "presence(code)"] {
         let source = index_option_after_unknown_field(option);
@@ -62,8 +62,8 @@ fn index_option_after_unknown_field_is_a_diagnostic_not_a_panic() {
 }
 
 /// The shipped CLI must report the same diagnostic rather than abort.
+// req: CMP-012
 #[test]
-#[ignore = "RED: `riffdb contract explain` aborts with exit 101 on an index option after an unknown field; fix needs surface change"]
 fn contract_explain_reports_unknown_index_field_instead_of_aborting() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let path = directory.path().join("probe.riff");

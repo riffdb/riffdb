@@ -1040,10 +1040,16 @@ fn lower_entities(
                                 ),
                             ),
                         };
-                        let Some(position) = index
-                            .fields
-                            .iter()
-                            .position(|candidate| candidate.value == field.value)
+                        // Resolve the option field to its id and find it among the
+                        // resolved index fields. `encodings` is indexed by
+                        // `index_fields`, which omits unknown source fields, so
+                        // a source-list position would run past its end.
+                        let Some(position) =
+                            field_scope.get(&field.value).and_then(|(field_id, _)| {
+                                index_fields
+                                    .iter()
+                                    .position(|(candidate, _)| candidate == field_id)
+                            })
                         else {
                             diagnostics.push(CompilerDiagnostic::new(
                                 CompilerDiagnosticCode::UnknownName,
