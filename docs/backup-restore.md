@@ -197,9 +197,10 @@ riffdb --config "$HOME/.config/riffdb/client.toml" \
 Retirement requires the same global `AdministerCapabilities` authority as
 create and restore. The server resolves the exact succeeded create receipt and
 manifest; the client never submits a path. It then renames the complete
-four-file inventory into an operation-private maintenance directory, syncs both
-parents, deletes only those four known regular files, and records terminal
-success. Poll the returned operation ID with `backup operation` exactly as for
+[closed backup inventory](#closed-backup-inventory) (the five fixed files and
+any sealed journal extents) into an operation-private maintenance directory,
+syncs both parents, deletes only those known regular files, and records
+terminal success. Poll the returned operation ID with `backup operation` exactly as for
 create and restore.
 
 A retirement of a name with no succeeded create, a mistyped name, or a name
