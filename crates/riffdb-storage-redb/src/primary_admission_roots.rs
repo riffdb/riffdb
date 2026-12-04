@@ -147,6 +147,24 @@ fn validate_write_receipt_fields(
     if admission.lineage() != history.lineage() {
         return Err(storage_error(StorageErrorKind::CorruptData));
     }
+    // ADR-0387 Amendment 2 item 1 and Amendment 4 item 1: a row handed off
+    // at this lineage admits nothing at its epoch but the empty lifecycle
+    // receipts a fence admits, which change no application state; every
+    // audit, registration or other receipt is refused, as for `Fenced`.
+    if let Some(handoff) = admission.handoff() {
+        let lifecycle = matches!(
+            attribution,
+            A::CleanClose | A::DirtyActivation | A::ReplicationSourceHold
+        ) && is_empty;
+        let head = handoff.handoff().frontier().application();
+        if !lifecycle
+            || binding.predecessor_frontier.application() != head
+            || binding.covered_frontier.application() != head
+        {
+            return Err(storage_error(StorageErrorKind::Unavailable));
+        }
+        return Ok(());
+    }
     let Some(fence) = admission.fence() else {
         return Ok(());
     };

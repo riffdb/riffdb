@@ -118,6 +118,75 @@ impl riffdb_storage_api::ControlRegistrationPort for RedbOperationalPorts {
         let write = Barrier::acquire(Arc::clone(&self.shared))?.begin()?;
         record_handoff(write, authorize, acknowledged)
     }
+
+    fn revert_handoff(
+        &self,
+        authorize: &mut dyn FnMut(riffdb_types::LeadershipEpochV1) -> bool,
+        permissions: Vec<riffdb_storage_api::AcceptedLossPermissionV1>,
+    ) -> Result<riffdb_storage_api::ControlHandoffOutcomeV1, StorageError> {
+        if self.shared.is_follower_mode() {
+            return Err(storage_error(StorageErrorKind::Unavailable));
+        }
+        let write = Barrier::acquire(Arc::clone(&self.shared))?.begin()?;
+        revert_handoff(write, authorize, permissions)
+    }
+}
+
+/// ADR-0387 Amendment 5 item 1: replaces `handed_off` at the store's lineage
+/// with `Active` holding `permissions`, re-stamped to the store's epoch, in
+/// `write`, authorized by `authorize` at that epoch before anything is read.
+/// Like the hand-off it writes source-only metadata and no history frame. A
+/// row already `Active` there is left unchanged.
+fn revert_handoff(
+    write: ControlWrite,
+    authorize: &mut dyn FnMut(riffdb_types::LeadershipEpochV1) -> bool,
+    permissions: Vec<riffdb_storage_api::AcceptedLossPermissionV1>,
+) -> Result<riffdb_storage_api::ControlHandoffOutcomeV1, StorageError> {
+    use riffdb_storage_api::{
+        ControlHandoffOutcomeV1 as Outcome, ControlRegistrationRefusalV1 as Refusal,
+    };
+    let lineage = write.history().lineage();
+    if !authorize(lineage.leadership_epoch()) {
+        return Ok(Outcome::Refused(Refusal::NotAuthorized));
+    }
+    let before = {
+        let meta = write.transaction()?.open_table(META).map_err(table_error)?;
+        crate::primary_admission_roots::read(&meta)?
+    };
+    let Some(before) = before.filter(|admission| admission.lineage() == lineage) else {
+        return Ok(Outcome::Refused(Refusal::Conflict));
+    };
+    if before.is_active() {
+        return Ok(Outcome::Active);
+    }
+    if before.handoff().is_none() {
+        return Ok(Outcome::Refused(Refusal::Conflict));
+    }
+    let epoch = lineage.leadership_epoch();
+    let entries = permissions
+        .iter()
+        .map(|entry| {
+            riffdb_storage_api::AcceptedLossPermissionV1::new(
+                entry.node_id(),
+                entry.predecessor_incarnation(),
+                epoch,
+            )
+        })
+        .collect();
+    let active = riffdb_storage_api::ReplicationPrimaryAdmissionV1::active_with_permissions(
+        lineage, entries,
+    )
+    .map_err(|_| invariant())?;
+    let encoded = riffdb_storage_api::proto_codec::encode_replication_primary_admission(&active)
+        .map_err(crate::error::codec_error)?;
+    {
+        let mut meta = write.transaction()?.open_table(META).map_err(table_error)?;
+        meta.insert(crate::primary_admission_roots::key()?, encoded.as_bytes())
+            .map_err(precommit_storage_error)?;
+    }
+    write.validate()?;
+    write.commit()?;
+    Ok(Outcome::Reverted)
 }
 
 /// ADR-0387 Amendment 2 item 1, stored per Amendment 4 item 1: replaces
@@ -160,6 +229,7 @@ fn record_handoff(
     if !acknowledged(tail) {
         return Ok(Outcome::TargetBehind);
     }
+    let permissions = before.accepted_loss_permissions().to_vec();
     let handoff =
         riffdb_storage_api::ControlHandoffV1::new(lineage, tail).map_err(|_| invariant())?;
     let encoded = riffdb_storage_api::proto_codec::encode_replication_primary_admission(
@@ -173,7 +243,16 @@ fn record_handoff(
     }
     write.validate()?;
     write.commit()?;
-    Ok(Outcome::Recorded(tail))
+    Ok(Outcome::Recorded(tail, permissions))
+}
+
+/// Whether the store's admission row is handed off: from the hand-off
+/// record on, the store writes no frame at its epoch, a control-plane write
+/// included (ADR-0387 Amendment 2 item 1, Amendment 4 item 1).
+fn handed_off(write: &ControlWrite) -> Result<bool, StorageError> {
+    let meta = write.transaction()?.open_table(META).map_err(table_error)?;
+    Ok(crate::primary_admission_roots::read(&meta)?
+        .is_some_and(|admission| admission.handoff().is_some()))
 }
 
 /// The store's admission row, which must be `Active` at `lineage`.
@@ -236,13 +315,40 @@ fn permit_accepted_loss(
     if !authorize(lineage.leadership_epoch()) {
         return Ok(Outcome::Refused(Refusal::NotAuthorized));
     }
+    let admission = active_admission(&write, lineage)?;
+    // A replay answers its record only for the same node, and only while the
+    // permission it granted is still held or a receipt consumed it; one that
+    // lapsed unconsumed at a switchover is committed again below (ADR-0387
+    // Amendment 6 item 3, ADR-0410 Amendment 13 item 2).
     if let Some(found) = find_record(&write, |record| {
         record.action() == Action::PermitAcceptedLoss
             && matches!(record.origin(), Origin::Explicit { request_id, .. } if *request_id == request.request_id())
     })? {
-        return Ok(Outcome::Replayed(Box::new(found)));
+        let permission = *found.accepted_loss_permission().ok_or_else(invariant)?;
+        if permission.node_id() != request.node_id() {
+            return Ok(Outcome::Refused(Refusal::RequestReused));
+        }
+        let held = admission.as_ref().is_some_and(|admission| {
+            admission
+                .accepted_loss_permissions()
+                .iter()
+                .any(|entry| entry.node_id() == permission.node_id())
+        });
+        if held
+            || find_record_after(&write, found.administration_sequence(), |record| {
+                record.suffix_discard().is_some_and(|discard| {
+                    discard.accepted_loss()
+                        && discard.node_id() == permission.node_id()
+                        && Some(discard.predecessor_incarnation())
+                            == permission.predecessor_incarnation()
+                })
+            })?
+            .is_some()
+        {
+            return Ok(Outcome::Replayed(Box::new(found)));
+        }
     }
-    let Some(admission) = active_admission(&write, lineage)? else {
+    let Some(admission) = admission else {
         return Ok(Outcome::Refused(Refusal::Conflict));
     };
     if admission
@@ -339,6 +445,9 @@ fn discard_member_suffix(
         return Ok(Outcome::Refused(Refusal::NotAuthorized));
     }
     let discard = *request.discard();
+    if handed_off(&write)? {
+        return Ok(Outcome::Refused(Refusal::Conflict));
+    }
     if let Some(found) = find_record(&write, |record| {
         record
             .suffix_discard()
@@ -412,11 +521,38 @@ fn find_record(
     write: &ControlWrite,
     matches: impl Fn(&Record) -> bool,
 ) -> Result<Option<Record>, StorageError> {
+    find_record_after_key(write, None, matches)
+}
+
+/// The newest administration record after `after` that `matches` accepts;
+/// the scan reads no row at or before `after`.
+fn find_record_after(
+    write: &ControlWrite,
+    after: riffdb_types::AdministrationSequence,
+    matches: impl Fn(&Record) -> bool,
+) -> Result<Option<Record>, StorageError> {
+    find_record_after_key(write, Some(after), matches)
+}
+
+fn find_record_after_key(
+    write: &ControlWrite,
+    after: Option<riffdb_types::AdministrationSequence>,
+    matches: impl Fn(&Record) -> bool,
+) -> Result<Option<Record>, StorageError> {
     let audit = write
         .transaction()?
         .open_table(AUDIT)
         .map_err(table_error)?;
-    for row in audit.iter().map_err(precommit_storage_error)?.rev() {
+    let lower = after.map(crate::keys::encode_audit_key);
+    let rows = match &lower {
+        Some(lower) => audit.range::<&[u8]>((
+            std::ops::Bound::Excluded(lower.as_slice()),
+            std::ops::Bound::Unbounded,
+        )),
+        None => audit.iter(),
+    }
+    .map_err(precommit_storage_error)?;
+    for row in rows.rev() {
         let (_, bytes) = row.map_err(precommit_storage_error)?;
         let decoded = match decode_replication_administration_v1(bytes.value()) {
             Ok(decoded) => decoded,
@@ -452,6 +588,9 @@ fn register_control_member(
     let lineage = history.lineage();
     if !authorize(lineage.leadership_epoch()) {
         return Ok(Outcome::Refused(Refusal::NotAuthorized));
+    }
+    if handed_off(&write)? {
+        return Ok(Outcome::Refused(Refusal::Conflict));
     }
     let key = Hold::storage_key_for(request.hold(), Kind::FollowerAcknowledgement);
     let (before, count) = {

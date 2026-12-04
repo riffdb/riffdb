@@ -287,7 +287,9 @@ The argument is the member's node id from `riffdb cluster status`. The
 primary records one audited accepted-loss permission for the node, under
 your principal and request id, and answers the cluster status. A member has
 at most one outstanding permission: a retry under the same request id
-answers as done, and another request is refused `cluster_change_in_progress`.
+answers as done, another request is refused `cluster_change_in_progress`,
+and a request id reused for another node is refused
+as idempotency-key reuse (`RDB-COMMAND-0101`) with nothing written.
 The member's next open past the fork point consumes the permission in the
 same transaction as its suffix receipt, which records the accepted loss. The
 member then discards its range, rebuilds whole from the designated primary
@@ -295,9 +297,12 @@ member then discards its range, rebuilds whole from the designated primary
 cannot discard anything by itself.
 
 A permission survives a restart of the designated primary. It lapses when it
-is consumed, when another node is designated by a failover, or when the
-member leaves the membership. There is no revoke command: remove the member
-to revoke it.
+is consumed, when another node is designated by a failover or a switchover,
+or when the member leaves the membership. There is no revoke command: remove
+the member to revoke it. A permission that lapsed at a switchover is not
+carried to the target: run `follower rebootstrap` on the new primary. A retry
+there under the original request id records the permission again and answers
+as done; it never reports a permission the new primary does not hold.
 
 It needs the same administrative authority as every cluster change, and is
 refused to application roles. A follower answers `follower_mode`. The
@@ -382,12 +387,18 @@ rebuild.
 
 A target that has not acknowledged the hand-off position within L is refused
 with `cluster_target_behind`. Nothing is recorded, and the primary reopens
-writes and reads at once; check the target's replication and retry. Once
-the hand-off is recorded there is no way back to writing at the old
-designation: the primary returns to service only when a leader designates
-it again, as one does if the transfer fails or the target is lost, or when
-you retry the switchover. The command is replayable by its request id; a
-retry once the target is designated returns its status unchanged.
+writes and reads at once; check the target's replication and retry. If the
+leadership transfer fails after the hand-off is recorded, and the primary
+still leads its term with no later designation, it reverts the hand-off in
+one durable transaction, keeping any accepted-loss permissions, reopens
+writes and reads, and answers `StorageUnavailable`; retry the switchover.
+Once another designation is applied or observed it never reverts: it returns
+to service only when a leader designates it again, or rejoins the target as a
+follower. While the hand-off is recorded and not yet reverted,
+`cluster status` and a switchover retry are still served. A member that opens
+the former primary's history at a position past the hand-off is refused
+`history_diverged`. The command is replayable by its request id;
+a retry once the target is designated returns its status unchanged.
 
 Run it with the same administrative authority as every cluster change.
 Application roles are refused, and a member that is not the designated

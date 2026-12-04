@@ -79,13 +79,15 @@ impl CoordinatorActorOperations for FenceOperations {
     ) -> Result<ReplicationAdministrationExecutionResult, ControlPlaneExecutionError> {
         Err(ControlPlaneExecutionError::coordinator_stopped())
     }
+    /// A registration that reaches storage is found already registered, so
+    /// a test can tell it apart from one the writer refused.
     fn register_control_member(
         &mut self,
         _: &crate::ControlRegistrationIntent,
         _: Option<Arc<dyn crate::ControlRegistrationAuthority>>,
     ) -> Result<riffdb_storage_api::ControlRegistrationOutcomeV1, riffdb_storage_api::StorageError>
     {
-        Err(control_unavailable())
+        Ok(riffdb_storage_api::ControlRegistrationOutcomeV1::AlreadyRegistered)
     }
 
     fn discard_member_suffix(
@@ -109,6 +111,7 @@ impl CoordinatorActorOperations for FenceOperations {
         &mut self,
         _: &mut crate::ControlHandoffIntent,
         _: Option<Arc<dyn crate::ControlRegistrationAuthority>>,
+        _: Vec<riffdb_storage_api::AcceptedLossPermissionV1>,
     ) -> Result<riffdb_storage_api::ControlHandoffOutcomeV1, riffdb_storage_api::StorageError> {
         Err(control_unavailable())
     }
@@ -347,4 +350,47 @@ fn primary_fence_queue_uncertainty_and_corruption_never_reopen_authority() {
         }
         assert!(command.try_reserve_capacity().is_err());
     }
+}
+
+/// WP-984 review I3 (ADR-0387 Amendment 2 item 1, Amendment 4 item 1): a
+/// control-plane registration reaches storage while admission is closed only
+/// until the primary closes it for a hand-off; from then on the writer
+/// admits no frame at that epoch, a registration included.
+// req: CPC-013
+#[test]
+fn a_primary_closed_for_its_hand_off_admits_no_control_registration() {
+    use crate::{AdmissionAuthorityCell, ControlAdmission, ControlVoteCell};
+    let h = Harness::new(ActorOutcome::Applied, false);
+    let epoch = riffdb_types::LeadershipEpochV1::new(4).unwrap();
+    let admission = Arc::new(ControlAdmission::new(
+        Arc::new(AdmissionAuthorityCell::closed()),
+        Arc::new(ControlVoteCell::new()),
+        Arc::new(crate::MonotonicLeaseClock::new()),
+        Some(epoch),
+    ));
+    assert!(h.running().bind_control_admission(Arc::clone(&admission)));
+    let register = || {
+        let intent = crate::ControlRegistrationIntent::new(
+            riffdb_types::ReplicationSourceHoldIdV1::new([0x31; 16]).unwrap(),
+            riffdb_storage_api::ControlRegistrationPlacementV1::Anchor,
+            riffdb_storage_api::FollowerHoldBudget::new(1).unwrap(),
+        );
+        block_on(
+            block_on(h.running().control_plane_executor().reserve_capacity())
+                .unwrap()
+                .submit_control_registration(intent)
+                .unwrap()
+                .completion(),
+        )
+    };
+    assert_eq!(
+        register(),
+        Ok(riffdb_storage_api::ControlRegistrationOutcomeV1::AlreadyRegistered),
+        "a closed admission still registers, as a new primary must"
+    );
+    admission.close_for_handoff(epoch);
+    assert!(
+        register().is_err(),
+        "nothing reaches storage after the hand-off"
+    );
 }

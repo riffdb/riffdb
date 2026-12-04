@@ -196,6 +196,22 @@ impl Shared {
         term > self.closed_through.load(Ordering::SeqCst)
     }
 
+    /// The epoch base, once known.
+    pub(crate) fn epoch_base(&self) -> Option<u64> {
+        let base = self.epoch_base.load(Ordering::SeqCst);
+        (base != UNKNOWN_BASE).then_some(base)
+    }
+
+    /// The epoch the newest durable vote's term maps to, once the epoch
+    /// base is known.
+    pub(crate) fn durable_vote_epoch(&self) -> Option<LeadershipEpochV1> {
+        let base = self.epoch_base.load(Ordering::SeqCst);
+        if base == UNKNOWN_BASE {
+            return None;
+        }
+        vote_epoch(base, self.vote_term.load(Ordering::SeqCst))
+    }
+
     /// The term of the newest vote made durable on this node.
     pub(crate) fn durable_vote_term(&self) -> u64 {
         self.vote_term.load(Ordering::SeqCst)

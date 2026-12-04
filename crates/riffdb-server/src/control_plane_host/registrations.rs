@@ -125,6 +125,26 @@ impl ControlRegistrationAuthority for PlaneRegistrations {
         })
     }
 
+    /// ADR-0387 Amendment 5 item 1: under the report lock, the vote cell
+    /// maps to `epoch`, this node leads the term `epoch` maps to with its
+    /// newest durable vote in that term, and its latest applied designation
+    /// still names it at `epoch`. A report this node seals in a later term
+    /// reads its durable vote term first, so it precedes this check, which
+    /// then refuses, or follows the revert and states no hand-off.
+    fn authorizes_handoff_revert(&self, epoch: LeadershipEpochV1) -> bool {
+        let (Some(plane), Some(vote)) = (super::running(), super::vote_cell()) else {
+            return false;
+        };
+        let me = plane.node_id();
+        vote.under_report_lock(|voted| {
+            voted == Some(epoch)
+                && plane.leads_at(epoch)
+                && plane.applied().designation.is_some_and(|designation| {
+                    designation.node_id == me && designation.epoch == epoch
+                })
+        })
+    }
+
     fn is_member_hold(&self, hold: ReplicationSourceHoldIdV1) -> bool {
         super::running().is_some_and(|plane| {
             plane

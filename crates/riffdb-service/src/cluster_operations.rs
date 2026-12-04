@@ -290,6 +290,9 @@ pub enum ClusterAdministrationPortError {
     Unavailable,
     /// A change may have been appended.
     OutcomeUnknown,
+    /// The request id names an earlier change of another content: nothing
+    /// was changed (`IDEMPOTENCY_KEY_REUSE`, ADR-0387 Amendment 6).
+    RequestReused,
 }
 
 /// Server-private owner of the control plane's operator surface.
@@ -312,6 +315,15 @@ impl RiffDbService {
         context: RequestContext,
         _request: GetClusterStatusRequest,
     ) -> ServiceFuture<'_, ClusterResult> {
+        // ADR-0387 Amendment 5 item 4: a primary closed for a switchover
+        // hand-off answers status with no service audit.
+        if self
+            .inner
+            .executors
+            .serves_unaudited_for_handoff(ServiceOperationV1::GetClusterStatus)
+        {
+            return self.follower_promotion(context, None);
+        }
         let service = Arc::clone(&self.inner);
         let ingress = context.ingress();
         self.spawn_operation(
@@ -333,12 +345,18 @@ impl RiffDbService {
         // alone, unaudited; every other arm answers `FollowerMode` there.
         // ADR-0387 Amendment 2 item 10: a follower authorizes `switchover`
         // as it does `promote`, unaudited, and refuses it `NOT_LEADER`.
-        if matches!(
+        // ADR-0387 Amendment 5 item 4: a primary closed for a switchover
+        // hand-off serves a switchover retry the same way, writing nothing.
+        if (matches!(
             request.change,
             ClusterChange::Promote { .. } | ClusterChange::SwitchoverTo(_)
-        ) && service.executors.is_follower()
+        ) && service.executors.is_follower())
+            || (matches!(request.change, ClusterChange::SwitchoverTo(_))
+                && service
+                    .executors
+                    .serves_unaudited_for_handoff(ServiceOperationV1::ChangeCluster))
         {
-            return self.follower_promotion(context, request.change);
+            return self.follower_promotion(context, Some(request.change));
         }
         self.spawn_operation(
             context.control().fork(),
@@ -354,21 +372,31 @@ impl RiffDbService {
     /// audit; the promotion then runs, and is awaited, holding nothing of
     /// this graph, since promoting this node takes it offline and reopens
     /// its store.
+    ///
+    /// The same path serves cluster status (`change` `None`) and a
+    /// switchover retry on a primary closed for a hand-off (ADR-0387
+    /// Amendment 5 item 4), with no service audit.
     fn follower_promotion(
         &self,
         context: RequestContext,
-        change: ClusterChange,
+        change: Option<ClusterChange>,
     ) -> ServiceFuture<'static, ClusterResult> {
         let service = Arc::clone(&self.inner);
         let control = context.control().fork();
         let ingress = context.ingress();
         let operator = ClusterOperator::of(&context);
         let scheduler = Arc::clone(&self.inner.providers.deadline_scheduler);
+        let operation = if change.is_some() {
+            ServiceOperationV1::ChangeCluster
+        } else {
+            ServiceOperationV1::GetClusterStatus
+        };
+        let status = change.is_none();
         let admitted = self.spawn_follower_unaudited_operation(
             context.control().fork(),
-            ServiceOperationV1::ChangeCluster,
+            operation,
             ingress,
-            async move { authorize_follower_promotion(service, context).await },
+            async move { authorize_follower_promotion(service, context, status).await },
         );
         Box::pin(async move {
             let port = match admitted.await? {
@@ -377,12 +405,17 @@ impl RiffDbService {
                     return Ok(ClusterResult::Refused(refusal));
                 }
             };
-            match wait_with_control(&control, scheduler.as_ref(), port.change(change, operator))
-                .await
-            {
+            let work = match change {
+                Some(change) => port.change(change, operator),
+                None => port.status(),
+            };
+            match wait_with_control(&control, scheduler.as_ref(), work).await {
                 Ok(Ok(result)) => Ok(result),
                 Ok(Err(ClusterAdministrationPortError::Unavailable)) => {
                     Err(PublicError::storage_unavailable().into())
+                }
+                Ok(Err(ClusterAdministrationPortError::RequestReused)) => {
+                    Err(PublicError::idempotency_key_reuse().into())
                 }
                 // The port runs a promotion to completion on its own task:
                 // a caller that stopped waiting does not know its outcome.
@@ -412,6 +445,7 @@ pub(crate) enum ClusterPromotionAdmission {
 async fn authorize_follower_promotion(
     service: Arc<RiffDbServiceInner>,
     context: RequestContext,
+    status: bool,
 ) -> ServiceResult<ClusterPromotionAdmission> {
     if context.control().is_cancelled() {
         return Err(ServiceFailure::Cancelled);
@@ -419,8 +453,17 @@ async fn authorize_follower_promotion(
     if context.control().is_deadline_exceeded() {
         return Err(ServiceFailure::DeadlineExceeded);
     }
-    let policy = OperationRequest::change_cluster();
-    let class = AuditClass::ControlPlaneMutation;
+    let (policy, class) = if status {
+        (
+            OperationRequest::get_cluster_status(),
+            AuditClass::AdministrativeRead,
+        )
+    } else {
+        (
+            OperationRequest::change_cluster(),
+            AuditClass::ControlPlaneMutation,
+        )
+    };
     let begun = service
         .begin_follower_unaudited_invocation(
             &context,
@@ -602,6 +645,9 @@ async fn attempt(
         Ok(Ok(result)) => Ok(result),
         Ok(Err(ClusterAdministrationPortError::Unavailable)) => {
             return (Err(PublicError::storage_unavailable().into()), false);
+        }
+        Ok(Err(ClusterAdministrationPortError::RequestReused)) => {
+            return (Err(PublicError::idempotency_key_reuse().into()), false);
         }
         Ok(Err(ClusterAdministrationPortError::OutcomeUnknown)) => {
             Err(PublicError::outcome_unknown().into())

@@ -847,11 +847,57 @@ pub(crate) fn verify_designation(
     let initialised = applied
         .cluster_init
         .is_some_and(|init| init.database_id == database_id && init.cluster_id == cluster_id);
-    if designated && initialised && evidence.cluster_id() == cluster_id {
+    let continued = applied.designation.is_some_and(|designation| {
+        continue_rule_holds(&designation, &applied.designation_chain, evidence.reports())
+    });
+    if designated && continued && initialised && evidence.cluster_id() == cluster_id {
         Ok(())
     } else {
         Err(DesignationRefusal::NotDesignated)
     }
+}
+
+/// The rules a promotion checks for a `Continue` designation, which the
+/// control state machine cannot check because the entry carries only the
+/// reports' digest (WP-984 review I2 and N7): a `Continue` accepts no loss,
+/// and a `Continue` of another node than the previous link's designee is
+/// backed by that designee's report in the evidence, stating its hand-off
+/// at exactly the anchor (ADR-0387 Amendment 2 items 2 and 3). A `Fork`
+/// passes; the evidence's digest already binds every report.
+fn continue_rule_holds(
+    designation: &riffdb_storage_api::control_store::ControlDesignatePrimaryV1,
+    chain: &[riffdb_storage_api::control_store::ControlDesignationLinkV1],
+    reports: &BTreeMap<
+        ControlNodeIdV1,
+        riffdb_storage_api::control_store::ControlReportDigestInputV1,
+    >,
+) -> bool {
+    use riffdb_storage_api::control_store::ControlDesignationKindV1 as Kind;
+    if designation.kind != Kind::Continue {
+        return true;
+    }
+    if designation.accepted_loss {
+        return false;
+    }
+    let previous = match chain {
+        [.., previous, latest]
+            if latest.epoch == designation.epoch && latest.node_id == designation.node_id =>
+        {
+            previous
+        }
+        _ => return false,
+    };
+    if previous.node_id == designation.node_id {
+        return true;
+    }
+    let anchor = designation.anchor;
+    reports.get(&previous.node_id).is_some_and(|report| {
+        report.handed_off
+            && report.leadership_epoch == anchor.leadership_epoch
+            && report.transaction_sequence == anchor.transaction_sequence
+            && report.history_incarnation == anchor.history_incarnation
+            && report.history_hash == anchor.history_hash
+    })
 }
 
 /// Holds this node's frontier reports frozen from a designation
@@ -3361,6 +3407,17 @@ pub(crate) mod fixture {
         }
     }
 
+    /// Whether a test fails `cluster switchover`'s leadership transfer: while
+    /// the file named by `RIFFDB_TEST_SWITCHOVER_TRANSFER_FAIL` exists, the
+    /// transfer is not sent, as a refused or lost `TimeoutNow` would be.
+    pub(crate) fn switchover_transfer_fails() -> bool {
+        let fails = held("RIFFDB_TEST_SWITCHOVER_TRANSFER_FAIL");
+        if fails {
+            observe("switchover-transfer-failed");
+        }
+        fails
+    }
+
     pub(crate) fn rebootstrap_edge(name: &str) {
         if std::env::var("RIFFDB_REBOOTSTRAP_CRASH_EDGE")
             .ok()
@@ -3954,6 +4011,97 @@ pub(crate) mod fixture {
 
 #[cfg(test)]
 mod tests {
+    /// WP-984 review I2 and N7: a promotion refuses a `Continue` of another
+    /// node unless the previous designee's report in the evidence states its
+    /// hand-off at exactly the anchor, and refuses any `Continue` that
+    /// accepted loss; a `Fork` and a `Continue` of the same node pass.
+    // req: CPC-013
+    #[test]
+    fn a_continue_needs_the_previous_designees_hand_off_and_accepts_no_loss() {
+        use riffdb_storage_api::control_store::{
+            ControlAcknowledgementModeV1, ControlDesignatePrimaryV1, ControlDesignationAnchorV1,
+            ControlDesignationKindV1 as Kind, ControlDesignationLinkV1, ControlNodeIdV1,
+            ControlReplicationPolicyV1, ControlReportDigestInputV1,
+        };
+        use std::collections::BTreeMap;
+        let node = |id| ControlNodeIdV1::new(id).unwrap();
+        let epoch = |value| riffdb_types::LeadershipEpochV1::new(value).unwrap();
+        let anchor = ControlDesignationAnchorV1 {
+            leadership_epoch: 3,
+            transaction_sequence: 57,
+            history_incarnation: 1,
+            history_hash: [7; 32],
+        };
+        let policy = ControlReplicationPolicyV1 {
+            mode: ControlAcknowledgementModeV1::Local,
+            acknowledgement_count: 0,
+            auto_failover: false,
+        };
+        let designation = |kind, accepted_loss| ControlDesignatePrimaryV1 {
+            node_id: node(2),
+            epoch: epoch(4),
+            kind,
+            anchor,
+            policy,
+            reports_digest: [0; 32],
+            accepted_loss,
+        };
+        let link = |id, at| ControlDesignationLinkV1 {
+            node_id: node(id),
+            epoch: epoch(at),
+            kind: Kind::Continue,
+            anchor,
+            policy,
+        };
+        let chain = [link(1, 3), link(2, 4)];
+        let report = |handed_off, sequence| ControlReportDigestInputV1 {
+            vote_term: 4,
+            leadership_epoch: 3,
+            transaction_sequence: sequence,
+            history_incarnation: 1,
+            history_hash: [7; 32],
+            prepared_cutover: None,
+            handed_off,
+        };
+        let reports = |entry: Option<ControlReportDigestInputV1>| {
+            entry
+                .map(|entry| BTreeMap::from([(node(1), entry)]))
+                .unwrap_or_default()
+        };
+        let lossless = designation(Kind::Continue, false);
+        assert!(super::continue_rule_holds(
+            &lossless,
+            &chain,
+            &reports(Some(report(true, 57)))
+        ));
+        // A tie the previous designee did not hand off, a hand-off at
+        // another point, and no report of it at all are refused.
+        for missing in [
+            reports(Some(report(false, 57))),
+            reports(Some(report(true, 56))),
+            reports(None),
+        ] {
+            assert!(!super::continue_rule_holds(&lossless, &chain, &missing));
+        }
+        // N7: a `Continue` never accepts loss.
+        assert!(!super::continue_rule_holds(
+            &designation(Kind::Continue, true),
+            &chain,
+            &reports(Some(report(true, 57)))
+        ));
+        // A `Continue` of the same node, and a `Fork`, are not this rule's.
+        assert!(super::continue_rule_holds(
+            &lossless,
+            &[link(2, 3), link(2, 4)],
+            &reports(None)
+        ));
+        assert!(super::continue_rule_holds(
+            &designation(Kind::Fork, true),
+            &chain,
+            &reports(None)
+        ));
+    }
+
     /// WP-984: a new control store mints its node id from operating-system
     /// entropy, so two creations record distinct node ids, and a source
     /// that only returns the one value naming no node id is refused.

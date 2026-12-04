@@ -799,6 +799,16 @@ impl AdministrationAuditExecutor {
             .is_none_or(|control| control.admit().is_ok())
     }
 
+    /// Whether the writer's admission is closed for a switchover hand-off
+    /// (ADR-0387 Amendment 5 item 4): the service then serves cluster status
+    /// and the switchover arm without a service audit.
+    #[must_use]
+    pub fn closed_for_handoff(&self) -> bool {
+        self.control
+            .get()
+            .is_some_and(|control| control.closed_for_handoff())
+    }
+
     /// Number of accepted administration-audit submissions (Single or FusedPair).
     ///
     /// Each `submit` / `submit_fused_pair` success increments by one. Used by
@@ -1181,6 +1191,17 @@ impl ControlPlaneExecutionCapacityPermit {
         });
         drop(submission);
         Ok(ControlHandoffReceipt { receiver })
+    }
+
+    /// Submits the revert of this primary's switchover hand-off (ADR-0387
+    /// Amendment 5 item 1): the writer replaces `handed_off` with `Active`
+    /// only as the bound authority authorizes the revert at the store's
+    /// epoch, and admission reopens once the row is `Active`.
+    #[doc(hidden)]
+    pub fn submit_handoff_revert(
+        self,
+    ) -> Result<ControlHandoffReceipt, ControlPlaneExecutionAdmissionError> {
+        self.submit_handoff(crate::ControlHandoffIntent::revert())
     }
 
     /// Submits one bounded continuation of persisted registration policy.
@@ -3191,6 +3212,7 @@ trait CoordinatorActorOperations: Send {
         &mut self,
         intent: &mut crate::ControlHandoffIntent,
         authority: Option<Arc<dyn crate::ControlRegistrationAuthority>>,
+        permissions: Vec<riffdb_storage_api::AcceptedLossPermissionV1>,
     ) -> Result<riffdb_storage_api::ControlHandoffOutcomeV1, riffdb_storage_api::StorageError>;
 
     fn maintain_replication(
@@ -3443,8 +3465,9 @@ where
         &mut self,
         intent: &mut crate::ControlHandoffIntent,
         authority: Option<Arc<dyn crate::ControlRegistrationAuthority>>,
+        permissions: Vec<riffdb_storage_api::AcceptedLossPermissionV1>,
     ) -> Result<riffdb_storage_api::ControlHandoffOutcomeV1, riffdb_storage_api::StorageError> {
-        crate::control_registration::drive_handoff(&self.repository, authority, intent)
+        crate::control_registration::drive_handoff(&self.repository, authority, intent, permissions)
     }
 
     fn administer_replication_guarded(
@@ -3813,6 +3836,7 @@ where
         &mut self,
         _: &mut crate::ControlHandoffIntent,
         _: Option<Arc<dyn crate::ControlRegistrationAuthority>>,
+        _: Vec<riffdb_storage_api::AcceptedLossPermissionV1>,
     ) -> Result<riffdb_storage_api::ControlHandoffOutcomeV1, riffdb_storage_api::StorageError> {
         Err(control_unavailable())
     }
@@ -4588,12 +4612,27 @@ impl CommandWriter {
         };
         let mutation = match unit {
             WorkUnit::CommandGroup(_) | WorkUnit::AuditGroup(_) => true,
+            // ADR-0387 Amendment 2 item 1 and Amendment 4 item 1: once
+            // admission closes for a hand-off, no frame is admitted at its
+            // epoch, a control-plane registration, suffix receipt or
+            // permission included; only the hand-off's own frameless record
+            // and its revert pass. Before that, control writes run while
+            // admission is closed, since registrations open it (CPC-012).
+            WorkUnit::Single(CoordinatorMessage::ControlRegistration { intent, .. }) => {
+                if !matches!(
+                    **intent,
+                    crate::control_registration::ControlPlaneIntent::Handoff(_)
+                ) && control.closed_for_handoff()
+                {
+                    return false;
+                }
+                false
+            }
             WorkUnit::Single(message) => !matches!(
                 message,
                 CoordinatorMessage::ReadOnlyCommand { .. }
                     | CoordinatorMessage::IdempotencyInspection { .. }
                     | CoordinatorMessage::EpochStep { .. }
-                    | CoordinatorMessage::ControlRegistration { .. }
                     | CoordinatorMessage::Shutdown
             ),
             WorkUnit::Shutdown => false,
@@ -5046,18 +5085,34 @@ impl CommandWriter {
                         .permit_accepted_loss(&intent, authority)
                         .map(ControlPlaneOutcome::AcceptedLossPermission),
                     ControlPlaneIntent::Handoff(mut intent) => {
-                        let result = self.operations.record_handoff(&mut intent, authority);
-                        // ADR-0387 Amendment 2 item 1: from the durable
-                        // record on, nothing is admitted or released at this
-                        // epoch.
-                        if let Ok(
-                            riffdb_storage_api::ControlHandoffOutcomeV1::Recorded(_)
-                            | riffdb_storage_api::ControlHandoffOutcomeV1::Found(_),
-                        ) = &result
-                            && let Some(control) = self.control.get()
+                        use riffdb_storage_api::ControlHandoffOutcomeV1 as Handoff;
+                        let control = self.control.get();
+                        let permissions = control
+                            .map(|control| control.handoff_permissions())
+                            .unwrap_or_default();
+                        let result =
+                            self.operations
+                                .record_handoff(&mut intent, authority, permissions);
+                        if let Some(control) = control
                             && let Some(epoch) = control.data_epoch()
                         {
-                            control.close_for_handoff(epoch);
+                            match &result {
+                                // ADR-0387 Amendment 2 item 1: from the
+                                // durable record on, nothing is admitted or
+                                // released at this epoch; the entries it
+                                // replaced are kept for a revert.
+                                Ok(Handoff::Recorded(_, replaced)) => {
+                                    control.close_for_handoff(epoch);
+                                    control.keep_handoff_permissions(replaced.clone());
+                                }
+                                Ok(Handoff::Found(_)) => control.close_for_handoff(epoch),
+                                // Amendment 5 items 1 and 2: admission reopens
+                                // only once the row is durably `Active`.
+                                Ok(Handoff::Reverted | Handoff::Active) if intent.is_revert() => {
+                                    control.reopen_after_handoff(epoch);
+                                }
+                                _ => {}
+                            }
                         }
                         result.map(ControlPlaneOutcome::Handoff)
                     }

@@ -42,6 +42,15 @@ pub trait ControlRegistrationAuthority: Send + Sync {
         let _ = epoch;
         false
     }
+
+    /// Under the report lock: whether this node may revert its switchover
+    /// hand-off at `epoch` (ADR-0387 Amendment 5 item 1): its persisted vote
+    /// term and its vote cell both still map to `epoch`, it leads that term,
+    /// and its latest applied designation still names it at `epoch`.
+    fn authorizes_handoff_revert(&self, epoch: LeadershipEpochV1) -> bool {
+        let _ = epoch;
+        false
+    }
 }
 
 /// One control-plane registration for the coordinator to commit. It carries
@@ -163,7 +172,9 @@ impl ControlAcceptedLossPermissionIntent {
 /// control plane, under the report lock, whether its latest applied
 /// designation names this node at the store's epoch and the vote maps to it.
 pub struct ControlHandoffIntent {
-    acknowledged: Box<dyn FnMut(riffdb_storage_api::ChangelogHistoryPointV3) -> bool + Send>,
+    /// `None` for a revert (ADR-0387 Amendment 5 item 1).
+    acknowledged:
+        Option<Box<dyn FnMut(riffdb_storage_api::ChangelogHistoryPointV3) -> bool + Send>>,
 }
 
 impl std::fmt::Debug for ControlHandoffIntent {
@@ -180,7 +191,24 @@ impl ControlHandoffIntent {
     pub fn new(
         acknowledged: Box<dyn FnMut(riffdb_storage_api::ChangelogHistoryPointV3) -> bool + Send>,
     ) -> Self {
-        Self { acknowledged }
+        Self {
+            acknowledged: Some(acknowledged),
+        }
+    }
+
+    /// Reverts this primary's hand-off while it still leads its term
+    /// (ADR-0387 Amendment 5 item 1): `handed_off` returns to `Active` with
+    /// the entries it replaced, and admission reopens. A row already
+    /// `Active` is left as it is, and admission reopens too.
+    #[must_use]
+    pub fn revert() -> Self {
+        Self { acknowledged: None }
+    }
+
+    /// Whether this intent reverts a hand-off.
+    #[must_use]
+    pub const fn is_revert(&self) -> bool {
+        self.acknowledged.is_none()
     }
 }
 
@@ -212,16 +240,23 @@ pub(crate) fn drive_handoff<R: riffdb_storage_api::ControlRegistrationPort + ?Si
     repository: &R,
     authority: Option<Arc<dyn ControlRegistrationAuthority>>,
     intent: &mut ControlHandoffIntent,
+    permissions: Vec<riffdb_storage_api::AcceptedLossPermissionV1>,
 ) -> Result<riffdb_storage_api::ControlHandoffOutcomeV1, riffdb_storage_api::StorageError> {
     let Some(authority) = authority else {
         return Ok(riffdb_storage_api::ControlHandoffOutcomeV1::Refused(
             ControlRegistrationRefusalV1::NotAuthorized,
         ));
     };
-    repository.record_handoff(
-        &mut |epoch| authority.authorizes_handoff(epoch),
-        &mut *intent.acknowledged,
-    )
+    match intent.acknowledged.as_mut() {
+        Some(acknowledged) => repository.record_handoff(
+            &mut |epoch| authority.authorizes_handoff(epoch),
+            &mut **acknowledged,
+        ),
+        None => repository.revert_handoff(
+            &mut |epoch| authority.authorizes_handoff_revert(epoch),
+            permissions,
+        ),
+    }
 }
 
 /// Commits `intent` through `repository` under the authority bound to the
@@ -355,6 +390,14 @@ mod tests {
             &self,
             _: &mut dyn FnMut(LeadershipEpochV1) -> bool,
             _: &mut dyn FnMut(riffdb_storage_api::ChangelogHistoryPointV3) -> bool,
+        ) -> Result<riffdb_storage_api::ControlHandoffOutcomeV1, StorageError> {
+            Err(unmodelled())
+        }
+
+        fn revert_handoff(
+            &self,
+            _: &mut dyn FnMut(LeadershipEpochV1) -> bool,
+            _: Vec<riffdb_storage_api::AcceptedLossPermissionV1>,
         ) -> Result<riffdb_storage_api::ControlHandoffOutcomeV1, StorageError> {
             Err(unmodelled())
         }

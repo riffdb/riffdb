@@ -609,6 +609,14 @@ impl ControlPlane {
         self.binding.is_leader()
     }
 
+    /// Whether this node leads the term `epoch` maps to and its newest
+    /// durable vote is in that term (ADR-0387 Amendment 5 item 1): no later
+    /// term has reached it. Read with the vote cell under the report lock.
+    #[must_use]
+    pub fn leads_at(&self, epoch: LeadershipEpochV1) -> bool {
+        self.binding.leads_at(epoch)
+    }
+
     /// Whether this node may say who the designee is: it knows a current
     /// leader in its vote's term, and its applied latest designation was
     /// made in that term (the Raft known-leader rule). A member whose view

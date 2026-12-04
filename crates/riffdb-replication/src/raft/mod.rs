@@ -474,6 +474,17 @@ impl Binding {
         metrics.state == ServerState::Leader && metrics.current_leader == Some(self.me)
     }
 
+    /// Whether this node leads the term that `epoch` maps to and its newest
+    /// durable vote is in that term, so no later term has reached it.
+    pub(crate) fn leads_at(&self, epoch: LeadershipEpochV1) -> bool {
+        let metrics = self.raft.metrics().borrow_watched().clone();
+        let base = self.shared.epoch_base();
+        metrics.state == ServerState::Leader
+            && metrics.current_leader == Some(self.me)
+            && base.and_then(|base| shared::vote_epoch(base, metrics.current_term)) == Some(epoch)
+            && self.shared.durable_vote_epoch() == Some(epoch)
+    }
+
     /// Proposes this node's designation at the epoch base plus the current
     /// term. Apply refuses it unless the entry's own log id has that term and
     /// the term holds no designation yet.

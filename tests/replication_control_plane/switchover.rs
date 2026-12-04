@@ -11,7 +11,7 @@ use super::failover::{Voters, name, primary_lineage, released_on};
 use super::*;
 
 /// `cluster switchover --target` on node `id` under `request_id`.
-async fn switchover(
+pub(super) async fn switchover(
     voters: &Voters,
     id: u64,
     target: u64,
@@ -122,17 +122,15 @@ fn handoff_of(voters: &Voters, id: u64) -> Option<u64> {
         .map(|handoff| handoff.handoff().sequence().get())
 }
 
-/// The service audit records of `request_id` in node `id`'s closed store.
-fn audit_of(
+/// Every administration audit record in node `id`'s closed store, in order.
+fn administration_records(
     voters: &Voters,
     id: u64,
-    request_id: &[u8],
-) -> Vec<riffdb_storage_api::StoredServiceAuditRecordV1> {
+) -> Vec<riffdb_storage_api::StoredAdministrationAuditRecordV1> {
     use riffdb_storage_api::{
         AdministrationAuditReader as _, AdministrationAuditScan, AdministrationAuditScanRequest,
-        StorageScanLimit, StoredAdministrationAuditRecordV1,
+        StorageScanLimit,
     };
-    let request = riffdb_types::RequestId::from_bytes(request_id.try_into().unwrap()).unwrap();
     let ports = open_primary(&voters.fixture.database(name(id)));
     let mut after = None;
     let mut found = Vec::new();
@@ -140,6 +138,7 @@ fn audit_of(
     // which resolve command audits, are built in the background.
     let deadline = Instant::now() + GROUP_TIMEOUT;
     for _ in 0..64 {
+        let mut backoff = PollBackoff::new();
         let scan = loop {
             match ports.scan_administration_audit(AdministrationAuditScanRequest::new(
                 after,
@@ -149,7 +148,7 @@ fn audit_of(
                     if error.kind() == riffdb_storage_api::StorageErrorKind::Unavailable
                         && Instant::now() < deadline =>
                 {
-                    std::thread::yield_now();
+                    backoff.pause();
                 }
                 scanned => break scanned.unwrap(),
             }
@@ -161,20 +160,62 @@ fn audit_of(
             } => (records, Some(next_after)),
             AdministrationAuditScan::ExactEnd { records } => (records, None),
         };
-        found.extend(records.into_iter().filter_map(|item| match item.value() {
-            StoredAdministrationAuditRecordV1::Service(record)
-                if record.request_id() == request =>
-            {
-                Some(record.clone())
-            }
-            _ => None,
-        }));
+        found.extend(records.into_iter().map(|item| item.value().clone()));
         match next {
             Some(next) => after = Some(next),
             None => return found,
         }
     }
     panic!("the administration audit ends within its bound")
+}
+
+/// The service audit records of `request_id` in node `id`'s closed store.
+fn audit_of(
+    voters: &Voters,
+    id: u64,
+    request_id: &[u8],
+) -> Vec<riffdb_storage_api::StoredServiceAuditRecordV1> {
+    let request = riffdb_types::RequestId::from_bytes(request_id.try_into().unwrap()).unwrap();
+    administration_records(voters, id)
+        .into_iter()
+        .filter_map(|record| match record {
+            riffdb_storage_api::StoredAdministrationAuditRecordV1::Service(record)
+                if record.request_id() == request =>
+            {
+                Some(record)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Node `id`'s closed store as a primary: its admission row's hand-off
+/// epoch and point, if handed off, and its durable history.
+fn closed_primary(
+    voters: &Voters,
+    id: u64,
+) -> (
+    Option<(u64, riffdb_storage_api::ChangelogHistoryPointV3)>,
+    riffdb_storage_api::ChangelogHistoryStateV3,
+) {
+    use riffdb_storage_api::ReplicationPrimaryAdmissionReadPort as _;
+    let ports = open_primary(&voters.fixture.database(name(id)));
+    let handoff = ports
+        .read_replication_primary_admission()
+        .unwrap()
+        .handoff()
+        .map(|handoff| {
+            (
+                handoff.lineage().leadership_epoch().get(),
+                handoff.handoff(),
+            )
+        });
+    let history = ports
+        .shared_ports()
+        .observe_replication_source_progress_v3()
+        .unwrap()
+        .history();
+    (handoff, history)
 }
 
 /// Item 10's first proof. Three voters run under quorum, and writes are in
@@ -392,6 +433,22 @@ async fn a_primary_killed_at_each_switchover_step_never_writes_at_its_epoch_agai
             deadline,
         );
         voters.kill(1);
+        // At the kill, node 1's history at its epoch E ends at the hand-off
+        // it recorded, `S_handoff`, if it recorded one.
+        let (recorded, killed) = closed_primary(&voters, 1);
+        let killed_epoch = killed.lineage().leadership_epoch().get();
+        match (edge, recorded) {
+            ("before-record", None) => {}
+            ("after-record" | "after-transfer", Some((epoch, handoff))) => {
+                assert_eq!(epoch, killed_epoch, "edge {edge}: handed off at E");
+                assert_eq!(
+                    killed.tail(),
+                    handoff,
+                    "edge {edge}: no frame past S_handoff"
+                );
+            }
+            (_, recorded) => panic!("edge {edge}: unexpected hand-off {recorded:?}"),
+        }
         voters.start(1, &[]);
         let (primary, status) = primary_among(&voters, &[1, 2, 3], deadline).await;
         assert_eq!(
@@ -427,6 +484,46 @@ async fn a_primary_killed_at_each_switchover_step_never_writes_at_its_epoch_agai
         voters.stop(3);
         if primary != 1 {
             attached_in_incarnation_of(&voters, 1, primary, next);
+        }
+        // Node 1's store holds no frame at E past `S_handoff`: E's history
+        // ends there, either at node 1's own epoch step to its next
+        // designation or at the anchor it crossed as a follower.
+        if let Some((epoch, handoff)) = recorded {
+            if primary == 1 {
+                let (_, history) = closed_primary(&voters, 1);
+                assert!(
+                    history.lineage().leadership_epoch().get() > epoch,
+                    "edge {edge}: node 1 writes only at a later designation"
+                );
+                let steps =
+                    administration_records(&voters, 1)
+                        .into_iter()
+                        .filter_map(|record| match record {
+                            riffdb_storage_api::StoredAdministrationAuditRecordV1::EpochStep(
+                                step,
+                            ) if step.from_epoch().get() == epoch => Some(step.predecessor()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>();
+                assert_eq!(
+                    steps,
+                    [handoff],
+                    "edge {edge}: E's history ends at S_handoff"
+                );
+            } else {
+                let crossed = super::oracle::follower(&voters.fixture.database(name(1)))
+                    .durable_history()
+                    .unwrap();
+                assert!(
+                    crossed.lineage().leadership_epoch().get() > epoch,
+                    "edge {edge}: node 1 left E"
+                );
+                assert_eq!(
+                    crossed.anchor().sequence().get(),
+                    handoff.sequence().get() + 1,
+                    "edge {edge}: node 1 crossed directly after S_handoff"
+                );
+            }
         }
     }
 }
@@ -495,4 +592,83 @@ async fn cluster_switchover_is_refused_for_application_roles_and_served_only_by_
     voters.stop(3);
     voters.stop(1);
     assert_eq!(handoff_of(&voters, 1), None, "nothing was written");
+}
+
+/// WP-984 review I1 (ADR-0387 Amendment 5): the primary records its
+/// hand-off, then its leadership transfer fails
+/// (`RIFFDB_TEST_SWITCHOVER_TRANSFER_FAIL`). Still leading its term with no
+/// later designation, it reverts the hand-off and answers `UNAVAILABLE`;
+/// cluster status is served throughout; it releases writes again, loses
+/// none, and a retry once transfers succeed hands over. RED: the primary
+/// stayed leader with admission closed and refused every retry.
+// req: CPC-013, REP-011
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_switchover_whose_transfer_fails_reverts_and_the_primary_resumes() {
+    let deadline = Instant::now() + 10 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare_with(0xaa, true).await;
+    let failing = voters.fixture.root().join("transfer.fail");
+    let failing_path = failing.to_str().unwrap().to_owned();
+    let environment = [(
+        "RIFFDB_TEST_SWITCHOVER_TRANSFER_FAIL",
+        failing_path.as_str(),
+    )];
+    voters.form_each(&environment, [&[], &[]], deadline).await;
+    let written = released_on(&voters, 1, 0xaa, deadline)
+        .await
+        .commit_sequence
+        .unwrap();
+    super::deposed::applied_by_both(&voters, written, deadline).await;
+    std::fs::write(&failing, b"").unwrap();
+    let answer = loop {
+        let answer = switchover(&voters, 1, 2, fresh_request_id()).await;
+        if !matches!(answer, Ok(Err(v1::ClusterRefusal::TargetBehind)))
+            || Instant::now() >= deadline
+        {
+            break answer;
+        }
+    };
+    let refused = answer.expect_err("a reverted switchover is answered as an error");
+    assert_eq!(
+        refused.public_error().map(|error| error.kind()),
+        Some(riffdb_errors::PublicErrorKind::StorageUnavailable),
+        "{refused:?}"
+    );
+    expect_line(
+        voters.node(1),
+        &format!("{OBSERVED}\tswitchover-revert\tSome(Reverted)"),
+        deadline,
+    );
+    // Node 1 still leads and is designated, serves status, and writes again.
+    let (primary, _) = primary_among(&voters, &[1], deadline).await;
+    assert_eq!(primary, 1);
+    let resumed = released_on(&voters, 1, 0xab, deadline).await;
+    assert!(!resumed.replayed, "the primary releases a new write");
+    // Once the transfer can succeed, a retry hands over without loss.
+    std::fs::remove_file(&failing).unwrap();
+    let handed = loop {
+        let answer = switchover(&voters, 1, 2, fresh_request_id()).await;
+        if !matches!(answer, Ok(Err(v1::ClusterRefusal::TargetBehind)))
+            || Instant::now() >= deadline
+        {
+            break answer;
+        }
+    };
+    assert_eq!(
+        handed
+            .expect("the primary answers")
+            .expect("the retry is served")
+            .designated_node_id,
+        2
+    );
+    let (target, _) = primary_among(&voters, &[2], deadline).await;
+    assert_eq!(target, 2);
+    for probe in [0xaa, 0xab] {
+        assert!(
+            released_on(&voters, 2, probe, deadline).await.replayed,
+            "write {probe:02x} survives"
+        );
+    }
+    voters.stop(3);
+    voters.stop(1);
+    voters.stop(2);
 }

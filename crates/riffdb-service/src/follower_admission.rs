@@ -25,6 +25,20 @@ impl ServiceExecutors {
         self.admit_operation(operation)
     }
 
+    /// Whether this primary's writer is closed for a switchover hand-off, in
+    /// which case it serves `GetClusterStatus` and `ChangeCluster`'s
+    /// `switchover` arm with no service audit (ADR-0387 Amendment 5 item
+    /// 4): an audit row would be a frame at the handed-off epoch.
+    pub(crate) fn serves_unaudited_for_handoff(&self, operation: ServiceOperationV1) -> bool {
+        matches!(
+            operation,
+            ServiceOperationV1::GetClusterStatus | ServiceOperationV1::ChangeCluster
+        ) && !self.is_follower()
+            && self
+                .writer()
+                .is_ok_and(|writer| writer.audit.closed_for_handoff())
+    }
+
     /// A node that cannot audit admits no audited operation (ADR-0387
     /// Amendment 1): while the writer's control admission is closed
     /// (decision 5), the writer refuses every audit, so an operation that
@@ -85,7 +99,9 @@ impl RiffDbServiceInner {
         } else {
             self.executors.admit_operation(operation)?;
         }
-        if let Err(failure) = self.executors.admit_audited(operation) {
+        let handoff_unaudited =
+            follower_unaudited && self.executors.serves_unaudited_for_handoff(operation);
+        if !handoff_unaudited && let Err(failure) = self.executors.admit_audited(operation) {
             let result: ServiceResult<()> = Err(failure);
             self.providers
                 .telemetry

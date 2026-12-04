@@ -607,6 +607,9 @@ async fn rebootstrap(
         Outcome::Refused(Refusal::NotAuthorized) => ClusterRefusal::NotLeader,
         Outcome::Refused(Refusal::InProgress) => ClusterRefusal::InProgress,
         Outcome::Refused(Refusal::CapacityExhausted) => ClusterRefusal::LimitExceeded,
+        Outcome::Refused(Refusal::RequestReused) => {
+            return Err(ClusterAdministrationPortError::RequestReused);
+        }
         // The member's hold names no live registration at this lineage yet.
         Outcome::Refused(Refusal::Conflict | Refusal::NotPermitted) => {
             ClusterRefusal::UnknownMember
@@ -630,6 +633,28 @@ impl Drop for SwitchoverHold {
 /// acknowledgement arrives sooner.
 const SWITCHOVER_TICK: Duration = Duration::from_millis(20);
 
+/// One switchover at a time on this node: a second while one runs is
+/// refused `IN_PROGRESS`, so no revert races another hand-off.
+static SWITCHOVER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Reverts this primary's hand-off, or finds its row still `Active`, and
+/// reopens admission (ADR-0387 Amendment 5 items 1 and 2); `false` when the
+/// revert was not authorized or did not complete, which leaves admission
+/// closed.
+async fn revert_handoff(executor: &riffdb_commit::ControlPlaneExecutor) -> bool {
+    use riffdb_storage_api::ControlHandoffOutcomeV1 as Outcome;
+    let outcome = match executor.clone().reserve_capacity().await {
+        Ok(capacity) => match capacity.submit_handoff_revert() {
+            Ok(receipt) => receipt.completion().await.ok(),
+            Err(_) => None,
+        },
+        Err(_) => None,
+    };
+    #[cfg(feature = "test-fixtures")]
+    control_plane_host::fixture::observe(&format!("switchover-revert\t{outcome:?}"));
+    matches!(outcome, Some(Outcome::Reverted | Outcome::Active))
+}
+
 /// `cluster switchover --target` on this node (ADR-0387 Amendment 2 item 4):
 /// the designated primary, while it leads, refuses a target that is not
 /// another voter and any switchover during a membership change; closes
@@ -639,9 +664,12 @@ const SWITCHOVER_TICK: Duration = Duration::from_millis(20);
 /// admission row, which writes no frame; transfers leadership to the
 /// target; and answers the status once the target's designation is applied,
 /// or after L as it stands. A target that does not acknowledge `S_handoff`
-/// in time is refused `TARGET_BEHIND`, admission reopens at this epoch and
-/// nothing is written. A retry from the record skips the drain and the
-/// record (item 5).
+/// in time is refused `TARGET_BEHIND`, and nothing is written. A transfer
+/// that fails, or after which this node still leads its term with no later
+/// designation applied after L, is reverted and answered `UNAVAILABLE`
+/// (Amendment 5). Admission reopens only through the revert transaction,
+/// which finds the row `Active` or makes it so. A retry from the record
+/// skips the drain and the record (item 5).
 async fn switchover(
     plane: Arc<riffdb_replication::ControlPlane>,
     barrier: Arc<ReleaseBarrier>,
@@ -649,6 +677,9 @@ async fn switchover(
     target: NonZeroU64,
 ) -> Result<ClusterResult, ClusterAdministrationPortError> {
     let refused = |refusal| Ok(ClusterResult::Refused(refusal));
+    let Ok(_serial) = SWITCHOVER.try_lock() else {
+        return refused(ClusterRefusal::InProgress);
+    };
     let me = plane.node_id();
     let applied = plane.applied();
     let Some(epoch) = applied
@@ -694,6 +725,7 @@ async fn switchover(
     let _hold = SwitchoverHold(route);
     // Steps 3 and 4: the record is written only once the target holds the
     // store's tail, which the writer checks again inside the transaction.
+    // A retry from the record checks this target against it too.
     let deadline = tokio::time::Instant::now() + lease;
     let mut acknowledgements = barrier.acknowledgements.clone();
     let recorded = loop {
@@ -707,7 +739,7 @@ async fn switchover(
         let intent = riffdb_commit::ControlHandoffIntent::new(Box::new(move |tail| {
             acknowledged.is_some_and(|point| point.sequence() >= tail.sequence())
         }));
-        let outcome = match executor.reserve_capacity().await {
+        let outcome = match executor.clone().reserve_capacity().await {
             Ok(capacity) => match capacity.submit_handoff(intent) {
                 Ok(receipt) => receipt.completion().await.ok(),
                 Err(_) => None,
@@ -716,12 +748,17 @@ async fn switchover(
         };
         use riffdb_storage_api::ControlHandoffOutcomeV1 as Outcome;
         match outcome {
-            Some(Outcome::Recorded(_) | Outcome::Found(_)) => break true,
+            Some(Outcome::Recorded(..)) => break true,
+            Some(Outcome::Found(point)) => {
+                if acknowledged.is_some_and(|ack| ack.sequence() >= point.sequence()) {
+                    break true;
+                }
+            }
             Some(Outcome::Refused(_)) => {
-                admission.reopen_after_handoff(epoch);
+                revert_handoff(&executor).await;
                 return refused(ClusterRefusal::NotLeader);
             }
-            Some(Outcome::TargetBehind) | None => {}
+            Some(Outcome::TargetBehind | Outcome::Reverted | Outcome::Active) | None => {}
         }
         let now = tokio::time::Instant::now();
         if now >= deadline {
@@ -736,15 +773,22 @@ async fn switchover(
         }
     };
     if !recorded {
-        admission.reopen_after_handoff(epoch);
-        return refused(ClusterRefusal::TargetBehind);
+        // Nothing was written unless an earlier attempt's outcome was
+        // unknown; the revert makes the row `Active` either way.
+        return if revert_handoff(&executor).await {
+            refused(ClusterRefusal::TargetBehind)
+        } else {
+            Err(ClusterAdministrationPortError::Unavailable)
+        };
     }
     #[cfg(feature = "test-fixtures")]
     control_plane_host::fixture::switchover_edge("after-record");
-    // Step 5: admission is already closed (annex 4.7). A transfer that fails
-    // leaves this primary handed off; a later leader designates it again or
-    // continues the target (item 5).
-    let transferred = plane.transfer_to(target).await.is_ok();
+    // Step 5: admission is already closed (annex 4.7).
+    #[cfg(feature = "test-fixtures")]
+    let transfer_fails = control_plane_host::fixture::switchover_transfer_fails();
+    #[cfg(not(feature = "test-fixtures"))]
+    let transfer_fails = false;
+    let transferred = !transfer_fails && plane.transfer_to(target).await.is_ok();
     #[cfg(feature = "test-fixtures")]
     if transferred {
         control_plane_host::fixture::switchover_edge("after-transfer");
@@ -760,6 +804,18 @@ async fn switchover(
         && tokio::time::Instant::now() < deadline
     {
         tokio::time::sleep(SWITCHOVER_TICK).await;
+    }
+    // Amendment 5 item 1: a transfer that failed, or that left this node
+    // leading its term with its own designation still the latest, is
+    // reverted; the revert's authorization refuses once a later term or
+    // designation has reached this node.
+    let stranded = plane.leads_at(epoch)
+        && plane
+            .applied()
+            .designation
+            .is_some_and(|designation| designation.node_id == me && designation.epoch == epoch);
+    if (!transferred || stranded) && revert_handoff(&executor).await {
+        return Err(ClusterAdministrationPortError::Unavailable);
     }
     status_of(&plane)
         .map(ClusterResult::Status)

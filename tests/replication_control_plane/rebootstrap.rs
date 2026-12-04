@@ -489,3 +489,111 @@ async fn follower_rebootstrap_is_refused_for_application_roles_and_served_only_b
     );
     assert!(outstanding_permissions(&voters, 1).is_empty());
 }
+
+/// `follower rebootstrap <node>` on node `id` under `request_id`, as the
+/// client sees it, refusals of every kind included.
+async fn rebootstrap_answer(
+    voters: &Voters,
+    id: u64,
+    node: u64,
+    request_id: Vec<u8>,
+) -> Result<v1::ChangeClusterResponse, riffdb_client_rust::ClientError> {
+    voters
+        .fixture
+        .client(name(id))
+        .await
+        .change_cluster(
+            v1::ChangeClusterRequest {
+                request_id,
+                change: Some(v1::change_cluster_request::Change::RebootstrapMember(node)),
+            },
+            &voters.admin,
+        )
+        .await
+}
+
+/// WP-984 review I5 (ADR-0387 Amendment 6 item 3): a `follower rebootstrap`
+/// replayed under a request id whose permission names another node is
+/// refused `IDEMPOTENCY_KEY_REUSE`, never answered as done, and grants
+/// nothing. RED: the replay answered the other node's permission as done.
+// req: CPC-011
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reused_rebootstrap_request_id_for_another_member_is_refused() {
+    let deadline = Instant::now() + 4 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare_with(0x86, false).await;
+    voters.form(&[], deadline).await;
+    let request = fresh_request_id();
+    rebootstrap(&voters, 1, 3, request.clone())
+        .await
+        .expect("the designated primary permits node 3");
+    let reused = rebootstrap_answer(&voters, 1, 2, request)
+        .await
+        .expect_err("a reused request id for another node is refused");
+    assert_eq!(
+        reused.public_error().map(|error| error.kind()),
+        Some(riffdb_errors::PublicErrorKind::IdempotencyKeyReuse),
+        "{reused:?}"
+    );
+    voters.stop(2);
+    voters.stop(3);
+    voters.stop(1);
+    assert_eq!(
+        outstanding_permissions(&voters, 1),
+        vec![3],
+        "only node 3's permission exists"
+    );
+    assert_eq!(
+        administration_records(&voters, 1, Action::PermitAcceptedLoss).len(),
+        1,
+        "the reused request wrote nothing"
+    );
+}
+
+/// WP-984 review N6 (ADR-0410 Amendment 13): a switchover lapses the former
+/// primary's outstanding permission, since the target cannot know it, and a
+/// replay of the permission's request id on the target commits it again
+/// there rather than answering as done for a permission it does not hold.
+/// RED: the replay answered done and the target held no permission.
+// req: CPC-029
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_permission_lapses_at_a_switchover_and_its_replay_re_permits_on_the_target() {
+    let deadline = Instant::now() + 8 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare_with(0x87, true).await;
+    voters.form(&[], deadline).await;
+    let written = released_on(&voters, 1, 0x87, deadline)
+        .await
+        .commit_sequence
+        .unwrap();
+    super::deposed::applied_by_both(&voters, written, deadline).await;
+    let request = fresh_request_id();
+    rebootstrap(&voters, 1, 3, request.clone())
+        .await
+        .expect("the designated primary permits node 3");
+    let handed = loop {
+        let answer = super::switchover::switchover(&voters, 1, 2, fresh_request_id()).await;
+        if !matches!(answer, Ok(Err(v1::ClusterRefusal::TargetBehind)))
+            || Instant::now() >= deadline
+        {
+            break answer;
+        }
+    };
+    assert_eq!(
+        handed
+            .expect("the primary answers")
+            .expect("the switchover is served")
+            .designated_node_id,
+        2
+    );
+    let replayed = rebootstrap_when_served(&voters, 2, 3, &request, deadline)
+        .await
+        .expect("the target re-permits under the same request id");
+    assert_eq!(replayed.designated_node_id, 2);
+    voters.stop(3);
+    voters.stop(1);
+    voters.stop(2);
+    assert_eq!(
+        outstanding_permissions(&voters, 2),
+        vec![3],
+        "the target holds the permission the replay reports"
+    );
+}

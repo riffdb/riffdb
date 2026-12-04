@@ -1814,9 +1814,10 @@ impl RiffDbServiceInner {
         // lifecycle is created for this intrinsic diagnostic exception, nor
         // for `cluster promote` on a follower leader (ADR-0387 Amendment 3
         // item 6), which appends no service audit.
-        let follower_statistics = self.executors.is_follower()
+        let follower_statistics = (self.executors.is_follower()
             && (operation == ServiceOperationV1::GetStatistics
-                || (follower_unaudited && operation == ServiceOperationV1::ChangeCluster));
+                || (follower_unaudited && operation == ServiceOperationV1::ChangeCluster)))
+            || (follower_unaudited && self.executors.serves_unaudited_for_handoff(operation));
         let scope = if follower_statistics {
             AuditScope::StandardRead
         } else {
