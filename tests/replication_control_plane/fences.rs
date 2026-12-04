@@ -37,18 +37,32 @@ fn last_number(line: &str) -> u64 {
 }
 
 /// Node `id`'s application frontier as its own Stats report it: what its
-/// published reads have applied.
+/// published reads have applied. A follower whose generation is still
+/// starting, or restarting its receiver, answers `StorageUnavailable` and is
+/// asked again, within the group timeout.
 pub(super) async fn applied_on(voters: &Voters, id: u64) -> Option<u64> {
+    let deadline = Instant::now() + GROUP_TIMEOUT;
     let mut client = voters.fixture.client(name(id)).await;
-    let stats = client
-        .stats(
-            v1::StatsRequest {
-                request_id: fresh_request_id(),
-            },
-            &voters.admin,
-        )
-        .await
-        .unwrap_or_else(|error| panic!("node {id} stats: {error:?}"));
+    let stats = loop {
+        match client
+            .stats(
+                v1::StatsRequest {
+                    request_id: fresh_request_id(),
+                },
+                &voters.admin,
+            )
+            .await
+        {
+            Ok(stats) => break stats,
+            Err(riffdb_client_rust::ClientError::Public(refused))
+                if refused.kind() == riffdb_errors::PublicErrorKind::StorageUnavailable
+                    && Instant::now() < deadline =>
+            {
+                tokio::task::yield_now().await;
+            }
+            Err(error) => panic!("node {id} stats: {error:?}"),
+        }
+    };
     match stats
         .replication
         .and_then(|replication| replication.applied_frontier)

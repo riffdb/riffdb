@@ -190,10 +190,12 @@ pub(crate) async fn restore_follower(
         maintenance.storage(),
     )
     .await
-    .map_err(|error| {
+    .inspect_err(|_error| {
         #[cfg(feature = "test-fixtures")]
-        crate::control_plane_host::fixture::observe(&format!("follower-restart-failed\t{error:?}"));
-        error
+        crate::control_plane_host::fixture::observe(&match _error {
+            DaemonError::Replication(failure) => format!("follower-restart-failed\t{failure:?}"),
+            other => format!("follower-restart-failed\t{other:?}"),
+        });
     })
     .map_err(|error| match error {
         // Undecided for now, as a deposed primary's probe the designee

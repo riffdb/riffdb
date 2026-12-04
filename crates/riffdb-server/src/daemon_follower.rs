@@ -139,6 +139,12 @@ pub(super) async fn start_online(
 /// is retried rather than left failed: a source unavailable for now, or a
 /// deposed primary's probe that decided nothing yet (ADR-0410 Amendment 9
 /// decision 2).
+///
+/// Under a control plane a source's stale-epoch refusal is retried too: the
+/// member is behind its source's epoch step, or its vote is ahead of a
+/// source that has not stepped or been replaced yet, which the plane's next
+/// designation resolves; a running receiver reconnects on it the same way
+/// (CPC-027). The stall is reported (`RDB-LOG-0309`) while it lasts.
 pub(super) fn start_retried(failure: ReplicationFailure) -> bool {
     matches!(
         failure,
@@ -146,7 +152,9 @@ pub(super) fn start_retried(failure: ReplicationFailure) -> bool {
             | ReplicationFailure::NotMember
             | ReplicationFailure::NotDesignee(_)
             | ReplicationFailure::Source(riffdb_service::ReplicationStreamErrorV3::Unavailable)
-    )
+    ) || (crate::control_plane_host::hosted()
+        && failure
+            == ReplicationFailure::Source(riffdb_service::ReplicationStreamErrorV3::StaleEpoch))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -289,17 +297,8 @@ async fn start_inner(
             // designee re-reads its applied designation at the next open
             // (ADR-0414 Amendment 3 decision 3); an empty joiner moves on to
             // the next member of its round (ADR-0410 Amendment 4 decision 4).
-            let retried = matches!(
-                &error,
-                DaemonError::Replication(
-                    ReplicationFailure::Unavailable
-                        | ReplicationFailure::NotMember
-                        | ReplicationFailure::NotDesignee(_)
-                        | ReplicationFailure::Source(
-                            riffdb_service::ReplicationStreamErrorV3::Unavailable,
-                        ),
-                )
-            );
+            let retried =
+                matches!(&error, DaemonError::Replication(failure) if start_retried(*failure));
             if !retried {
                 // A member whose registration acknowledged past the
                 // anchor is never bootstrapped again: reported at once,
@@ -671,7 +670,7 @@ pub(super) async fn open_managed_with_maintenance(
         // (rebuild), foreign (terminal) or unavailable (retried by the next
         // anchor it sends) (Amendment 5 decision 3).
         if crate::control_plane_host::take_fork_crossing() {
-            let outcome = try_cross_fork_anchor(maint, peer).await;
+            let outcome = try_cross_fork_anchor(maint, peer, &repository, &path).await;
             #[cfg(feature = "test-fixtures")]
             {
                 use crate::control_plane_host::CrossingOutcome;
@@ -1541,6 +1540,8 @@ pub(super) async fn probe_designee(
 async fn try_cross_fork_anchor(
     maintenance_storage: &crate::maintenance_adapter::SharedMaintenanceStorage,
     peer: &dyn ReplicationSourcePort,
+    repository: &RedbBootstrapReceiverRepository,
+    path: &std::path::Path,
 ) -> crate::control_plane_host::CrossingOutcome {
     use crate::control_plane_host::CrossingOutcome;
     // The designee's typed answer, whether returned by the open or as the
@@ -1603,6 +1604,22 @@ async fn try_cross_fork_anchor(
     let Ok(encoded) = anchor.encode() else {
         return CrossingOutcome::Foreign;
     };
+    // A bootstrap attachment still pending names the predecessor lineage,
+    // which the crossed store never continues: it is settled here, at the
+    // tail the designee answered, so the follower reopens over the crossed
+    // store under its registration at the anchor (CPC-011, CPC-012).
+    let retiring = (repository.clone(), path.to_path_buf());
+    let retired = tokio::task::spawn_blocking(move || {
+        let (repository, path) = retiring;
+        match repository.attachment_manifest()? {
+            Some(_) => repository.retire_before_fork_crossing(&path, local),
+            None => Ok(()),
+        }
+    })
+    .await;
+    if !matches!(retired, Ok(Ok(()))) {
+        return CrossingOutcome::Unavailable;
+    }
     let maint_write = maintenance_storage.clone();
     let crossed = tokio::task::spawn_blocking(move || {
         let mut slot = maint_write.write().ok()?;

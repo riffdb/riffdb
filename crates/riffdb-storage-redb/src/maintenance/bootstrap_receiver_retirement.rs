@@ -15,6 +15,24 @@ impl RedbBootstrapReceiverRepository {
         self.inner.attachment_manifest()
     }
 
+    /// Retires a pending attachment's bootstrap scratch before the closed
+    /// follower store at `path`, whose validated history is `history`, crosses
+    /// a `Fork` designee's anchor in place (ADR-0410 decision 2). The anchor
+    /// was answered at exactly that history's tail, and the designee
+    /// registered this member's hold at its anchor (`CPC-012`), so the
+    /// attachment to the predecessor lineage is settled: the crossed store
+    /// attaches under the designee's registration, and a manifest of the
+    /// predecessor incarnation can never continue into the crossed lineage.
+    /// The history must still continue the manifest, as for any retirement.
+    pub fn retire_before_fork_crossing(
+        &self,
+        path: &std::path::Path,
+        history: ChangelogHistoryStateV3,
+    ) -> Result<(), StorageError> {
+        let mut namespace = FollowerNamespace::open(path)?;
+        self.retire_attached(history, &mut namespace)
+    }
+
     pub(crate) fn retire_attached(
         &self,
         history: ChangelogHistoryStateV3,

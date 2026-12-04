@@ -2366,6 +2366,184 @@ async fn a_joiner_restarted_after_tailing_across_a_step_with_its_attachment_pend
     );
 }
 
+/// Waits until node `id` serves a read that has applied `written`; its
+/// listener answers `StorageUnavailable` while its generation still starts.
+async fn applied_through(voters: &Voters, id: u64, written: u64, deadline: Instant) {
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "node {id} never applied {written}"
+        );
+        let Some(mut client) = voters.fixture.try_client(name(id)).await else {
+            tokio::task::yield_now().await;
+            continue;
+        };
+        let stats = match client
+            .stats(
+                v1::StatsRequest {
+                    request_id: fresh_request_id(),
+                },
+                &voters.admin,
+            )
+            .await
+        {
+            Ok(stats) => stats,
+            Err(riffdb_client_rust::ClientError::Public(refused))
+                if refused.kind() == riffdb_errors::PublicErrorKind::StorageUnavailable =>
+            {
+                tokio::task::yield_now().await;
+                continue;
+            }
+            Err(error) => panic!("node {id} stats: {error:?}"),
+        };
+        if matches!(
+            stats
+                .replication
+                .and_then(|replication| replication.applied_frontier)
+                .and_then(|frontier| frontier.application)
+                .and_then(|position| position.position),
+            Some(v1::frontier_position::Position::AppliedThrough(through)) if through >= written
+        ) {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+/// ADR-0410 decision 2 with a bootstrap attachment still pending: node 2
+/// installed its bootstrap before the plane, tailed across the primary's
+/// `Continue` step without acknowledging, so its bootstrap manifest is still
+/// retained, and holds the primary's whole head when the primary dies. Node
+/// 3 is designated by a `Fork` (node 2 starts no term). Node 2's next open
+/// is answered with the anchor alone at its tail: it crosses the anchor in
+/// place, restarts its follower over the crossed store, re-attaches in the
+/// designee's incarnation without a bootstrap, and applies a write the
+/// designee releases.
+///
+/// Before the fix the restart refused the retained manifest of the
+/// predecessor incarnation as corrupt, fell back to a bootstrap the
+/// designee refused as `STALE_EPOCH`, and quarantined the generation.
+// req: CPC-011, CPC-007
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_with_its_attachment_pending_crosses_a_fork_and_restarts_its_follower() {
+    let deadline = Instant::now() + 4 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare_holding(58, true, true).await;
+    let transfer = voters.fixture.root().join("transfer");
+    let transfer_path = transfer.to_str().unwrap().to_owned();
+    let hold = voters.attach_hold();
+    let hold_path = hold.to_str().unwrap().to_owned();
+    let election = voters.fixture.root().join("election.hold");
+    let election_path = election.to_str().unwrap().to_owned();
+    voters.start(1, &[("RIFFDB_TEST_TRANSFER", transfer_path.as_str())]);
+    expect_line(voters.node(1), "riffdbd-ready-v1\t", deadline);
+    voters.start(
+        2,
+        &[
+            ("RIFFDB_TEST_ATTACH_HOLD", hold_path.as_str()),
+            ("RIFFDB_TEST_ELECTION_HOLD", election_path.as_str()),
+        ],
+    );
+    voters.start(3, &[]);
+    let mut awaited = vec![
+        format!("{OBSERVED}\tstarted\t2"),
+        format!("{OBSERVED}\tattach-held"),
+    ];
+    while !awaited.is_empty() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "node 2 never printed {awaited:?}");
+        if let Ok(line) = voters.node(2).wait_for_readiness("riffdb", remaining) {
+            awaited.retain(|wanted| !line.starts_with(wanted.as_str()));
+        }
+    }
+    expect_line(voters.node(3), &format!("{OBSERVED}\tstarted\t3"), deadline);
+    expect_formed_and_designated(voters.node(1), 3, deadline);
+    assert!(!released_on(&voters, 1, 0x7c, deadline).await.replayed);
+    // The primary steps its epoch by `Continue` while node 2 waits.
+    std::fs::write(&transfer, b"3").unwrap();
+    expect_line(
+        voters.node(1),
+        &format!("{OBSERVED}\ttransferred\t3"),
+        deadline,
+    );
+    loop {
+        let line = expect_line(
+            voters.node(1),
+            &format!("{OBSERVED}\tdesignation\t"),
+            deadline,
+        );
+        assert_no_operator_or_failed(1, std::slice::from_ref(&line));
+        if line.ends_with("\tDesignated") {
+            break;
+        }
+    }
+    std::fs::remove_file(&transfer).unwrap();
+    let head = released_on(&voters, 1, 0x7d, deadline).await;
+    assert!(!head.replayed);
+    let head = head.commit_sequence.expect("a committed write");
+    // Released, node 2 tails across the step to the primary's head without
+    // acknowledging; its next open, the attaching one, is held again.
+    std::fs::remove_file(&hold).unwrap();
+    expect_line(
+        voters.node(2),
+        &format!("{OBSERVED}\tattach-released"),
+        deadline,
+    );
+    applied_through(&voters, 2, head, deadline).await;
+    applied_through(&voters, 3, head, deadline).await;
+    std::fs::write(&hold, b"").unwrap();
+    expect_line(
+        voters.node(2),
+        &format!("{OBSERVED}\tattach-held"),
+        deadline,
+    );
+
+    // The primary dies; node 3 is designated by a `Fork` at the head both
+    // survivors hold.
+    std::fs::write(&election, b"").unwrap();
+    voters.kill(1);
+    loop {
+        let line = expect_line(
+            voters.node(3),
+            &format!("{OBSERVED}\tdesignation\t"),
+            deadline,
+        );
+        assert_no_operator_or_failed(3, std::slice::from_ref(&line));
+        if line.ends_with("\tDesignated") {
+            break;
+        }
+    }
+    std::fs::remove_file(&election).unwrap();
+    std::fs::remove_file(&hold).unwrap();
+    expect_line(
+        voters.node(2),
+        &format!("{OBSERVED}\tfork-crossed"),
+        deadline,
+    );
+    expect_line(
+        voters.node(2),
+        &format!("{OBSERVED}\tfollower-restarted\tOk(())"),
+        deadline,
+    );
+    let after = released_on(&voters, 3, 0x7e, deadline).await;
+    assert!(!after.replayed);
+    let written = after.commit_sequence.expect("a committed write");
+    applied_through(&voters, 2, written, deadline).await;
+    let store = voters.fixture.database(name(2));
+    voters.stop(2);
+    voters.stop(3);
+    let designee = open_primary(&voters.fixture.database(name(3)))
+        .read_replication_primary_admission()
+        .unwrap()
+        .lineage();
+    let crossed = super::oracle::follower(&store).durable_history().unwrap();
+    assert_eq!(
+        crossed.lineage().history_incarnation(),
+        designee.history_incarnation(),
+        "node 2 re-attached in the designee's incarnation"
+    );
+    assert!(crossed.tail().frontier().application().map(|s| s.get()) >= Some(written));
+}
+
 /// A retained receipt: its sequence, attribution and, for an epoch step,
 /// (from-epoch, to-epoch).
 pub(super) type RetainedReceipt = (

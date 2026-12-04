@@ -94,13 +94,20 @@ async fn rebootstrap_when_served(
     }
 }
 
-/// Waits until node `id` exits at the rebootstrap crash edge `edge`.
-fn exited_at(voters: &Voters, id: u64, edge: &str, deadline: Instant) {
+/// Waits until node `id` exits at the rebootstrap crash edge `edge`, and
+/// reaps it: its exit is the edge's, never a kill's.
+fn exited_at(voters: &mut Voters, id: u64, edge: &str, deadline: Instant) {
     let mut reached = false;
     loop {
         match super::failover::seen(voters.node(id), Duration::from_millis(200)) {
             super::failover::Seen::Exited => {
                 assert!(reached, "node {id} exited before edge {edge}");
+                let exit = voters.nodes[usize::try_from(id - 1).unwrap()]
+                    .take()
+                    .unwrap()
+                    .wait_for_exit(GROUP_TIMEOUT)
+                    .unwrap();
+                assert_eq!(exit.status.code(), Some(91), "node {id} exited at {edge}");
                 return;
             }
             super::failover::Seen::Line(line) => {
@@ -359,8 +366,7 @@ async fn a_rebootstrap_permission_survives_a_primary_kill_and_is_consumed_once()
         )
         .await;
     assert!(killed.is_err(), "no answer after the kill: {killed:?}");
-    exited_at(&voters, designee, "permission", deadline);
-    voters.kill(designee);
+    exited_at(&mut voters, designee, "permission", deadline);
     assert_eq!(outstanding_permissions(&voters, designee), vec![1]);
 
     let edge = [("RIFFDB_REBOOTSTRAP_CRASH_EDGE", "receipt")];
@@ -375,8 +381,7 @@ async fn a_rebootstrap_permission_survives_a_primary_kill_and_is_consumed_once()
         "the permission survived the kill"
     );
     voters.start(1, &[]);
-    exited_at(&voters, designee, "receipt", deadline);
-    voters.kill(designee);
+    exited_at(&mut voters, designee, "receipt", deadline);
     assert!(
         outstanding_permissions(&voters, designee).is_empty(),
         "the receipt consumed the permission"
@@ -448,17 +453,28 @@ async fn follower_rebootstrap_is_refused_for_application_roles_and_served_only_b
             "node {id}: {refused:?}"
         );
     }
+    // A follower whose generation is still starting answers
+    // `StorageUnavailable` and is asked again.
     let mut follower = voters.fixture.client(name(2)).await;
-    let refused = follower
-        .change_cluster(
-            v1::ChangeClusterRequest {
-                request_id: fresh_request_id(),
-                change: Some(v1::change_cluster_request::Change::RebootstrapMember(3)),
-            },
-            &voters.admin,
-        )
-        .await
-        .expect_err("a follower does not serve it");
+    let refused = loop {
+        let refused = follower
+            .change_cluster(
+                v1::ChangeClusterRequest {
+                    request_id: fresh_request_id(),
+                    change: Some(v1::change_cluster_request::Change::RebootstrapMember(3)),
+                },
+                &voters.admin,
+            )
+            .await
+            .expect_err("a follower does not serve it");
+        if refused.public_error().map(|error| error.kind())
+            != Some(riffdb_errors::PublicErrorKind::StorageUnavailable)
+        {
+            break refused;
+        }
+        assert!(Instant::now() < deadline, "node 2 never served");
+        tokio::task::yield_now().await;
+    };
     assert_eq!(
         refused.public_error().map(|error| error.kind()),
         Some(riffdb_errors::PublicErrorKind::FollowerMode),

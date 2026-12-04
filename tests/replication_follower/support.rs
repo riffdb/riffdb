@@ -706,8 +706,24 @@ pub(super) fn startup_inputs() -> StartupValidationInputs {
     )
 }
 
+/// Opens the closed primary store at `path`. The ports of an earlier open in
+/// this process release the store's file lock only when their background
+/// workers finish dropping it, so an open that finds the store still held
+/// (`Unavailable`) is retried, within [`TIMEOUT`].
 pub(super) fn open_primary(path: &Path) -> RedbOperationalPorts {
-    validate_primary_store(RedbStore::open(path).unwrap())
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    let store = loop {
+        match RedbStore::open(path) {
+            Err(error)
+                if error.kind() == riffdb_storage_api::StorageErrorKind::Unavailable
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::yield_now();
+            }
+            opened => break opened.unwrap(),
+        }
+    };
+    validate_primary_store(store)
 }
 
 pub(super) fn validate_primary_store(store: RedbStore) -> RedbOperationalPorts {
