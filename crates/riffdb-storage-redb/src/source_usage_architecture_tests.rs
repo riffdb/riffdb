@@ -494,10 +494,13 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         &["0a030fd833d51dc25b973d5710f689cbcfe55df2f016f292328132b9ee4d3725"],
     ),
     (
+        // Renewed for WP-1015 (ADR-0420 decision 5): the cleanup quota is
+        // named by the root tracker, not the deleted locator pool; the raw
+        // write is unchanged.
         "extent_reclamation.rs",
         "extent_reader_tracking_is_bounded_and_releases_dropped_roots",
         1,
-        &["6ed9dcf7afff801b90344a6f227f6ffcc29a5341538a19a96d0179bf7b83ddee"],
+        &["c9095c37a5741b7d4f360452a33498b60c071491004894a54d90ee8e375ccf30"],
     ),
     (
         "fixtures.rs",
@@ -916,8 +919,11 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // Renewed for WP-1015 (ADR-0420 Amendment 1): the transient outbox
         // index, its deltas and lazy builder left; outbox reads are durable
         // OUTBOX_PENDING ranges. No table recipe changed.
+        // Renewed for WP-1015 (ADR-0420 decision 5 part 2): the locator pool,
+        // its charges and the transient index rebuild counters left. No
+        // table recipe changed.
         "store.rs",
-        "3db43bb26831198d932300c616c2fd7323f65560dd3cf1cf596166805cb58c15",
+        "1fcdfd51c28ec78b7893b4e78f149a43882e1b5f9b69e7e965a5cfa5260d2605",
     ),
     (
         // Renewed for WP-978 (ADR-0399): `SourceCreation::LegacyFixture`,
