@@ -921,9 +921,13 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // OUTBOX_PENDING ranges. No table recipe changed.
         // Renewed for WP-1015 (ADR-0420 decision 5 part 2): the locator pool,
         // its charges and the transient index rebuild counters left. No
+        // table recipe changed. Renewed for the WP-1015 rebase onto WP-1016:
+        // the deferred maintenance write keeps WP-1016's request-deadline
+        // wait without the removed native-dependency yield, and each fence
+        // keeps its capacity cause where the transient indexes left; no
         // table recipe changed.
         "store.rs",
-        "1fcdfd51c28ec78b7893b4e78f149a43882e1b5f9b69e7e965a5cfa5260d2605",
+        "4a837971e0b7613d87e6d01d107f116f71e667273f6cf375d3c0f822b7aae5ec",
     ),
     (
         // Renewed for WP-978 (ADR-0399): `SourceCreation::LegacyFixture`,

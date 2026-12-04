@@ -168,8 +168,8 @@ with no request deadline by ten seconds), and drains in order. `RDB-CAPACITY-010
 `RESOURCE_EXHAUSTED`, HTTP 507, `contact_operator` recovery,
 `free_storage_or_retain_less` fix, message "database storage capacity is
 exhausted") means storage has no room left: the device was full, or a disk
-quota was used up, when a checkpoint, a commit or a journal write was made, or
-the command locator memory pool is exhausted. Retrying does not help: a write
+quota was used up, when a checkpoint, a commit or a journal write was made.
+Retrying does not help: a write
 that failed for space fences the store, so after an operator frees storage or
 retains less history, `riffdbd` must be restarted before writes are admitted
 again. Neither refusal fails readiness, and every write acknowledged before it
