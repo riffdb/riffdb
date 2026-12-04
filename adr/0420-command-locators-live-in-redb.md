@@ -200,3 +200,57 @@ The packages write each test first and run it RED on main.
   2,000,000 commands at 32 clients under default `Hold` retention, RSS sampled every 10 s, with
   RSS at 2,000,000 within 10% of RSS at 500,000 and no refusal, then a reopen whose readiness does
   not grow with history.
+
+## Amendments
+
+### Amendment 1: bounded prune steps and a durable pending-outbox index (proposed)
+
+WP-1015 found two gaps. First, decision 7's arithmetic and the Scale test's bound are false for
+commands with events. A command owns one provenance row, at most one idempotency row, two
+audit-sequence and two audit-request rows, and an event-route and a pending-outbox row per
+event, and it may carry 4,096 events (`MAX_EVENT_INTENTS`). A hard cap of 1,536 deletes that
+one segment can exceed would wedge the lane on that segment forever. Second, the delivery
+worker's pending, undelivered and intent sets (ADR-0418 decision 4's pending-outbox transient
+index) were built from the generations decision 5 removes. No durable state enumerates them in
+backlog-proportional work: an event without an `OUTBOX_STATUS` row is pending (SPEC 8.6), a
+delivered event keeps its `Delivered` row until retention, and status keys carry no state, so
+the sets need every intent and every status, and they held every retained event in memory.
+
+1. **Step bound.** A prune step covers at most 256 sequences (STO-031) and stops before a whole
+   segment whose locator deletes would take the step past 1,536, unless that segment is the
+   step's first, which is removed alone, as a segment larger than the step budget is today.
+   Decoding a prune frame refuses as typed corruption more locator deletes than six per
+   command its tombstone covers plus two per `EVENTS` delete, and more than 1,536 when its
+   `COMMITS` deletes name more than one segment.
+2. **The table.** redb gains `OUTBOX_PENDING`, derived and authoritative for enumeration only.
+   Its key is a closed state byte (1 pending: no status row or `Pending`; 2 delivering; 3 dead
+   letter) followed by the event's exact `OUTBOX` key; its value is one version byte, 1. An
+   event has exactly one row while it is not `Delivered` and none after. A dead letter keeps
+   its row in state 3: it stays undelivered, as it fences retention and counts as undelivered
+   today, and an operator's redrive moves it back to state 1.
+3. **Writes.** The rows are a pure function of the materialized rows, written as decision 2
+   writes locator rows, in every transaction that materializes a segment or an
+   `OUTBOX_STATUS` put: a segment puts state 1 for each of its events; a status put deletes
+   the event's row in the state its before-image names (absence names state 1) and puts the
+   new state's row unless it is `Delivered`. The writer and replay stage the same rows as
+   overlay entries for the suffix (decision 3). Frames carry no index put or delete, and
+   ADR-0418's frame shapes are unchanged; a decoded frame carrying one is typed corruption.
+4. **Reads.** The worker's pending page is a range of state 1 in the reader's composite view,
+   its undelivered page the ordered merge of states 1 to 3, the undelivered count a bounded
+   count of those ranges, and `outbox_intent_last` a reverse range of kind 6. Each is
+   proportional to the backlog or the page, never to history; no process holds a set of
+   events. This replaces ADR-0418 decision 4's pending-outbox transient index.
+5. **Retention, startup, followers, restore, format.** A prune deletes, with before-images, any
+   row that remains for a pruned event. Open does no index work. Followers, restore and
+   archive derive the rows as they derive locator rows. The table rides decision 10's
+   writer-6 break. Complete validation and the scrub (decision 9) verify one row per
+   undelivered retained event and none for a delivered or missing one.
+6. **Scale test and obligation.** The Scale test reads: "a prune step deletes at most 1,536
+   locator rows, or the rows of its one segment (at most six per command and two per event);
+   outbox enumeration is proportional to the backlog; startup does no history-proportional
+   locator or outbox work". OBL-0420-9 (owner WP-1015, proof
+   `a_reopen_after_delivering_a_backlog_enumerates_only_the_backlog`): through the storage
+   crate's public boundary, a backlog of undelivered events is listed after a reopen in event
+   order, delivering it leaves zero pending and undelivered with `OUTBOX_PENDING` empty while
+   every `OUTBOX_STATUS` row remains, and a later reopen lists nothing; the 2,000,000-command
+   run's flat RSS covers memory. Interface safety is unchanged: no surface gains an option.
