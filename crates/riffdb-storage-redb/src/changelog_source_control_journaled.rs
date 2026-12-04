@@ -95,7 +95,12 @@ impl ReplicationSourceControl {
         // before reading actual checkpoint evidence, keeping two pins total.
         self.eligible_bytes
             .share_qualified_pin(source.clone(), history, epoch)?;
-        let checkpoint_root = self.shared.capture_checkpoint_root()?;
+        // The checkpoint observed is the one installed in the composite
+        // publication that every source pin reads, never an engine root that
+        // has committed but still awaits installation: the cut is admitted on
+        // a later source pin, which must bind the licensing checkpoint, or the
+        // license and its independent evidence are spent with no cut.
+        let checkpoint_root = self.shared.installed_checkpoint_root()?;
         let checkpoint = Observation {
             publication: checkpoint_root.identity(),
             durable_epoch: self.shared.durable_commit_epoch(),

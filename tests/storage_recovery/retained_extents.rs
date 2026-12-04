@@ -338,6 +338,69 @@ fn production_receipt_reclamation_progresses_with_interleaved_durable_writes() {
 }
 
 // req: STO-030, STO-031, STO-032, END-008
+/// The background checkpoint commits its engine root before the writer
+/// installs it into the composite view that every source pin reads. A lane
+/// step in that window must not spend the checkpoint's independent evidence
+/// on a cut its source pin cannot admit yet: once the checkpoint installs,
+/// receipt reclamation proceeds with no further checkpoint.
+#[test]
+fn receipt_reclamation_proceeds_after_a_checkpoint_installs_behind_its_commit() {
+    use std::num::NonZeroU64;
+
+    let path = TestDatabasePath::new("receipt-reclamation-late-install");
+    prepare_command_database(&path.0);
+    let (controller, schedule) = RedbTestController::checkpoint_schedule();
+    let ports =
+        open_operational(RedbStore::open_with_test_controller(&path.0, controller).unwrap());
+    for ordinal in 1..=600 {
+        seal(&ports, ordinal).wait().unwrap();
+    }
+    complete_checkpoint(&ports, &schedule);
+    let lane = ports.online_retention_lane();
+    let retain = NonZeroU64::new(u64::MAX).unwrap();
+    let budget = NonZeroU64::new(256).unwrap();
+    let mut steps = |count: usize| {
+        let mut removed = 0;
+        for _ in 0..count {
+            let (_, phases) = lane.step_timed(retain, budget, false).unwrap();
+            assert!(phases.reclaimed_receipts <= 256);
+            removed += phases.reclaimed_receipts;
+        }
+        removed
+    };
+    // Each installed checkpoint licenses the prefix below its predecessor.
+    let mut removed_before = 0;
+    for ordinal in 601..=604 {
+        seal(&ports, ordinal).wait().unwrap();
+        complete_checkpoint(&ports, &schedule);
+        removed_before += steps(24);
+    }
+    assert!(
+        removed_before > 0,
+        "installed checkpoints license receipt reclamation"
+    );
+
+    // The next checkpoint commits and is held there, not yet installed; the
+    // lane steps meanwhile, as a lane woken by that commit does.
+    seal(&ports, 605).wait().unwrap();
+    schedule.arm(Point::Materialized);
+    schedule.request_checkpoint();
+    drop(ports.begin_deferred_command_epoch().unwrap());
+    schedule.wait(Point::Materialized);
+    let removed_in_window = steps(24);
+    schedule.release(Point::Materialized);
+    // The next writer turn installs it. No later checkpoint follows.
+    drop(ports.begin_deferred_command_epoch().unwrap());
+    riffdb_storage_redb::join_extent_sealing_fixture(&ports);
+    let removed_after = steps(24);
+    assert!(
+        removed_in_window + removed_after > 0,
+        "the installed checkpoint licenses the prefix below its predecessor, \
+         but its evidence was spent while it awaited installation"
+    );
+}
+
+// req: STO-030, STO-031, STO-032, END-008
 #[test]
 fn production_receipt_continuation_survives_command_audit_materialization() {
     use riffdb_storage_redb::OnlineRetentionStep;

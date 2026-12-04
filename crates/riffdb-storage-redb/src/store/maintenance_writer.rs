@@ -797,6 +797,18 @@ impl SharedRedb {
             .map(crate::source_validation_pin::ValidationSource::Checkpoint)
     }
 
+    /// The checkpoint root bound to the current composite publication: the
+    /// installed checkpoint a source pin captured now reads. An engine root
+    /// that has committed but awaits installation is not it.
+    pub(super) fn installed_checkpoint_root(
+        &self,
+    ) -> Result<crate::checkpoint_root::CheckpointRootOwner, StorageError> {
+        Ok(self
+            .capture_source_validation_pin()?
+            .checkpoint_pin()
+            .clone())
+    }
+
     pub(super) fn source_composite_for_write(
         self: &Arc<Self>,
         source: crate::source_validation_pin::ValidationSource,
