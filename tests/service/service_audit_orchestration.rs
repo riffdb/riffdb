@@ -1702,14 +1702,24 @@ fn controlled_deadline_wakeups_survive_the_create_to_first_poll_window() {
     });
 }
 
+/// A projection that makes no progress is still behind when the wait ends,
+/// and the provider has not answered yet. The service asks the provider for
+/// one final observation at the elapsed deadline instead of reporting storage
+/// as unavailable, and answers the typed timeout from that observation.
 #[test]
-fn stalled_projection_receipt_uses_the_original_wait_deadline_without_fabricating_a_frontier() {
+fn stalled_projection_wait_answers_wait_timed_out_from_a_final_observation() {
     run_async(async move {
         const REQUEST_SEED: u8 = 0x3a;
         let mut harness = ServiceHarness::new(ReadCommitMode::ImmediateNotFound, false);
-        harness.set_projection_observations(vec![ProjectionObservation::Stalled]);
-        harness.control_projection_deadline();
         let required = sequence(5);
+        harness.set_projection_observations(vec![
+            ProjectionObservation::Stalled,
+            ProjectionObservation::TimedOut(
+                harness
+                    .projection_fence(ProjectionGeneration::first(), FrontierPosition::BeforeFirst),
+            ),
+        ]);
+        harness.control_projection_deadline();
         let (context, _cancellation) = harness.context(REQUEST_SEED);
         let outer_deadline = context.control().deadline();
         let service = harness.service.clone();
@@ -1719,20 +1729,34 @@ fn stalled_projection_receipt_uses_the_original_wait_deadline_without_fabricatin
 
         harness.wait_for_stalled_projection().await;
         harness.elapse_projection_deadline();
-        let failure = invocation
+        let result = invocation
             .await
             .expect("service task does not panic")
-            .expect_err("a stalled provider cannot invent a typed projection timeout frontier");
+            .unwrap_or_else(|failure| {
+                panic!(
+                    "a projection still behind at the deadline is a typed timeout: {:?}",
+                    failure.public_error().map(|error| error.kind())
+                )
+            });
 
-        assert_eq!(
-            failure.public_error().map(|error| error.kind()),
-            Some(PublicErrorKind::StorageUnavailable)
-        );
-        assert_eq!(harness.policy.calls(), 2);
-        assert_eq!(harness.ports.projection_reservations(), 1);
-        assert_eq!(harness.ports.projection_submissions(), 1);
+        let QueryProjectionResult::WaitTimedOut {
+            required: timed_out_required,
+            current,
+        } = result
+        else {
+            panic!("a stalled projection wait ends as WaitTimedOut, not {result:?}");
+        };
+        assert_eq!(timed_out_required, required);
+        assert_eq!(current, FrontierPosition::BeforeFirst);
+        assert_eq!(harness.policy.calls(), 4);
+        assert_eq!(harness.ports.projection_reservations(), 2);
+        assert_eq!(harness.ports.projection_submissions(), 2);
         let submitted = harness.ports.projection_requests();
-        assert_eq!(submitted.len(), 1);
+        assert_eq!(submitted.len(), 2);
+        assert_eq!(
+            submitted[0], submitted[1],
+            "the final observation resubmits the same request and elapsed wait deadline"
+        );
         assert!(
             submitted[0].deadline() < outer_deadline,
             "the lower request retains its original projection-specific absolute deadline"
@@ -1807,32 +1831,163 @@ fn projection_pending_observation_rejects_wrong_identity_and_satisfied_frontier(
     });
 }
 
+/// A projection that keeps advancing, one commit per observation, needs more
+/// than 64 observations before it reaches the required sequence. The wait is
+/// paced per second, never refused, and ends `Ready`.
 #[test]
-fn projection_pending_observation_ceiling_fails_closed() {
+fn projection_wait_advancing_past_64_observations_reaches_ready() {
     run_async(async move {
         const REQUEST_SEED: u8 = 0x33;
-        const OBSERVATION_CEILING: usize = 64;
+        const BEHIND_OBSERVATIONS: u64 = 80;
         let mut harness = ServiceHarness::new(ReadCommitMode::ImmediateNotFound, false);
-        let required = sequence(5);
-        let pending = ProjectionObservation::Pending(
-            harness.projection_fence(ProjectionGeneration::first(), FrontierPosition::BeforeFirst),
-        );
-        harness.set_projection_observations(vec![pending; OBSERVATION_CEILING]);
+        let required = sequence(BEHIND_OBSERVATIONS + 1);
+        let generation = ProjectionGeneration::first();
+        let mut observations = (1..=BEHIND_OBSERVATIONS)
+            .map(|applied| {
+                ProjectionObservation::Pending(harness.projection_fence(
+                    generation,
+                    FrontierPosition::AppliedThrough(sequence(applied)),
+                ))
+            })
+            .collect::<Vec<_>>();
+        observations.push(ProjectionObservation::ReadyEmpty(
+            harness.projection_fence(generation, FrontierPosition::AppliedThrough(required)),
+        ));
+        harness.set_projection_observations(observations);
+        harness.control_projection_pacing();
         let (context, _cancellation) = harness.context(REQUEST_SEED);
 
-        let failure = harness
+        let result = harness
             .service
             .query_projection(context, harness.query_projection_request(required))
             .await
-            .expect_err("an immediate-wake provider cannot drive unbounded work");
+            .unwrap_or_else(|failure| {
+                panic!(
+                    "a projection wait that keeps advancing is not a storage failure: {:?}",
+                    failure.public_error().map(|error| error.kind())
+                )
+            });
 
+        let QueryProjectionResult::Ready(ready) = result else {
+            panic!("the projection reaches the required sequence within the wait");
+        };
+        assert_eq!(ready.frontier(), FrontierPosition::AppliedThrough(required));
+        let observed = usize::try_from(BEHIND_OBSERVATIONS).expect("small count") + 1;
+        assert_eq!(harness.ports.projection_reservations(), observed);
+        assert_eq!(harness.ports.projection_submissions(), observed);
         assert_eq!(
-            failure.public_error().map(|error| error.kind()),
-            Some(PublicErrorKind::StorageUnavailable)
+            harness.projection_paced_waits(),
+            1,
+            "the 64 observations of the first window are followed by one pacing wait"
         );
-        assert_eq!(harness.ports.projection_reservations(), OBSERVATION_CEILING);
-        assert_eq!(harness.ports.projection_submissions(), OBSERVATION_CEILING);
-        assert_eq!(harness.policy.calls(), 1 + (2 * OBSERVATION_CEILING));
+        assert_eq!(harness.policy.calls(), 1 + (2 * observed));
+        harness.stop_coordinator();
+        assert!(harness.audit_phases(REQUEST_SEED).is_empty());
+    });
+}
+
+/// A provider that wakes immediately without progress cannot drive unbounded
+/// work: every 64 observations wait for the next one-second window. The wait
+/// still ends with the provider's typed timeout, never a storage failure.
+#[test]
+fn immediate_wake_projection_wait_is_paced_per_window() {
+    run_async(async move {
+        const REQUEST_SEED: u8 = 0x36;
+        const BEHIND_OBSERVATIONS: usize = 129;
+        let mut harness = ServiceHarness::new(ReadCommitMode::ImmediateNotFound, false);
+        let required = sequence(5);
+        let behind =
+            harness.projection_fence(ProjectionGeneration::first(), FrontierPosition::BeforeFirst);
+        let mut observations =
+            vec![ProjectionObservation::Pending(behind.clone()); BEHIND_OBSERVATIONS];
+        observations.push(ProjectionObservation::TimedOut(behind));
+        harness.set_projection_observations(observations);
+        harness.control_projection_pacing();
+        let (context, _cancellation) = harness.context(REQUEST_SEED);
+
+        let result = harness
+            .service
+            .query_projection(context, harness.query_projection_request(required))
+            .await
+            .unwrap_or_else(|failure| {
+                panic!(
+                    "an immediate-wake provider is paced, not refused: {:?}",
+                    failure.public_error().map(|error| error.kind())
+                )
+            });
+
+        assert!(
+            matches!(
+                result,
+                QueryProjectionResult::WaitTimedOut {
+                    current: FrontierPosition::BeforeFirst,
+                    ..
+                }
+            ),
+            "the provider's deadline answer is released as the typed timeout"
+        );
+        assert_eq!(harness.projection_paced_waits(), 2);
+        assert_eq!(
+            harness.ports.projection_submissions(),
+            BEHIND_OBSERVATIONS + 1
+        );
+        assert_eq!(harness.policy.calls(), 1 + (2 * (BEHIND_OBSERVATIONS + 1)));
+        harness.stop_coordinator();
+        assert!(harness.audit_phases(REQUEST_SEED).is_empty());
+    });
+}
+
+/// The wait deadline elapses while the service paces observations. The
+/// service makes one final observation and answers the typed timeout.
+#[test]
+fn projection_deadline_during_observation_pacing_answers_wait_timed_out() {
+    run_async(async move {
+        const REQUEST_SEED: u8 = 0x37;
+        const WINDOW_OBSERVATIONS: usize = 64;
+        let mut harness = ServiceHarness::new(ReadCommitMode::ImmediateNotFound, false);
+        let required = sequence(5);
+        let behind =
+            harness.projection_fence(ProjectionGeneration::first(), FrontierPosition::BeforeFirst);
+        let mut observations =
+            vec![ProjectionObservation::Pending(behind.clone()); WINDOW_OBSERVATIONS];
+        observations.push(ProjectionObservation::TimedOut(behind));
+        harness.set_projection_observations(observations);
+        harness.control_projection_deadline();
+        let (context, _cancellation) = harness.context(REQUEST_SEED);
+        let service = harness.service.clone();
+        let request = harness.query_projection_request(required);
+        let invocation =
+            tokio::spawn(async move { service.query_projection(context, request).await });
+
+        // Each observation registers its capacity and receipt deadline waits;
+        // the pacing wait registers its own and the projection deadline.
+        harness
+            .wait_for_projection_waiters((2 * WINDOW_OBSERVATIONS) + 2)
+            .await;
+        assert_eq!(harness.ports.projection_submissions(), WINDOW_OBSERVATIONS);
+        harness.elapse_projection_deadline();
+        let result = invocation
+            .await
+            .expect("service task does not panic")
+            .unwrap_or_else(|failure| {
+                panic!(
+                    "a deadline during pacing is a typed timeout: {:?}",
+                    failure.public_error().map(|error| error.kind())
+                )
+            });
+
+        assert!(matches!(
+            result,
+            QueryProjectionResult::WaitTimedOut {
+                current: FrontierPosition::BeforeFirst,
+                ..
+            }
+        ));
+        assert_eq!(
+            harness.ports.projection_submissions(),
+            WINDOW_OBSERVATIONS + 1,
+            "exactly one final observation follows the elapsed deadline"
+        );
         harness.stop_coordinator();
         assert!(harness.audit_phases(REQUEST_SEED).is_empty());
     });

@@ -1600,6 +1600,15 @@ impl ServiceHarness {
         self.deadline_scheduler.control_request_deadline();
     }
 
+    /// Elapses every projection observation pacing wait at once and counts it.
+    pub(crate) fn control_projection_pacing(&self) {
+        self.deadline_scheduler.control_projection_pacing();
+    }
+
+    pub(crate) fn projection_paced_waits(&self) -> usize {
+        self.deadline_scheduler.projection_paced_waits()
+    }
+
     pub(crate) async fn wait_for_request_deadline(&self) {
         self.deadline_scheduler.wait_for_request_waiter().await;
     }
@@ -1726,6 +1735,12 @@ impl ServiceHarness {
 
     pub(crate) fn elapse_projection_deadline(&self) {
         self.deadline_scheduler.elapse_projection_deadline();
+    }
+
+    pub(crate) async fn wait_for_projection_waiters(&self, expected: usize) {
+        self.deadline_scheduler
+            .wait_for_projection_waiters(expected)
+            .await;
     }
 
     /// Deterministic guarantee probe: a controlled projection-deadline
@@ -3584,6 +3599,8 @@ struct PendingReadState {
 pub(crate) enum ProjectionObservation {
     Pending(ProjectionPageFence),
     ReadyEmpty(ProjectionPageFence),
+    /// The provider's own deadline answer: still behind at this fence.
+    TimedOut(ProjectionPageFence),
     Stalled,
 }
 
@@ -4717,6 +4734,15 @@ impl PortCapacityPermit<ProjectionPortRequest, ProjectionPortResult, ProjectionP
                     .expect("empty ready projection observation"),
                 ))
             }
+            ProjectionObservation::TimedOut(fence) => {
+                assert_eq!(fence.identity(), request.identity());
+                Some(ProjectionPortResult::WaitTimedOut {
+                    required: request
+                        .required_sequence()
+                        .expect("a timed-out projection observation has a required sequence"),
+                    fence,
+                })
+            }
             ProjectionObservation::Stalled => None,
         };
         let hook = self
@@ -5359,6 +5385,10 @@ impl ServiceJobSpawner for TokioSpawner {
 /// fallthrough that parks on the cap.
 const ADMISSION_WAIT_HORIZON: Duration = Duration::from_secs(1);
 
+/// The service paces projection wait observations in one-second windows, so a
+/// pacing wait never ends further away than this.
+const PROJECTION_PACING_HORIZON: Duration = Duration::from_secs(1);
+
 #[derive(Default)]
 struct HarnessDeadlineScheduler {
     admission_wait_registrations: AtomicUsize,
@@ -5368,6 +5398,8 @@ struct HarnessDeadlineScheduler {
     request_deadline: Notify,
     request_registered: Notify,
     control_projection_deadline: AtomicBool,
+    control_projection_pacing: AtomicBool,
+    projection_paced_waits: AtomicUsize,
     projection_waiters: AtomicUsize,
     projection_deadline: Notify,
     projection_registered: Notify,
@@ -5411,6 +5443,15 @@ impl HarnessDeadlineScheduler {
     fn control_projection_deadline(&self) {
         self.control_projection_deadline
             .store(true, Ordering::Release);
+    }
+
+    fn control_projection_pacing(&self) {
+        self.control_projection_pacing
+            .store(true, Ordering::Release);
+    }
+
+    fn projection_paced_waits(&self) -> usize {
+        self.projection_paced_waits.load(Ordering::Acquire)
     }
 
     async fn wait_for_projection_waiters(&self, expected: usize) {
@@ -5486,6 +5527,16 @@ impl RequestDeadlineScheduler for HarnessDeadlineScheduler {
             notified.as_mut().enable();
             self.stream_lifetime_waiters.fetch_add(1, Ordering::AcqRel);
             return notified;
+        }
+        // Projection observation pacing waits for the end of its current
+        // window, at most one second away; every projection wait deadline in
+        // these harnesses is further out. A controlled pacing wait elapses at
+        // once and is counted, so a test observes the pacing without time.
+        if self.control_projection_pacing.load(Ordering::Acquire)
+            && deadline.saturating_duration_since(Instant::now()) <= PROJECTION_PACING_HORIZON
+        {
+            self.projection_paced_waits.fetch_add(1, Ordering::AcqRel);
+            return Box::pin(std::future::ready(()));
         }
         if self.control_projection_deadline.load(Ordering::Acquire)
             && deadline.saturating_duration_since(Instant::now()) < Duration::from_secs(10)

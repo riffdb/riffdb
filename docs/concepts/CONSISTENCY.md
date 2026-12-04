@@ -53,6 +53,15 @@ to a projection generation. Callers that need read-after-commit behavior pass a
 known commit sequence and wait within a bounded deadline. A projection can be
 rebuilt from authoritative history without changing command truth.
 
+`QueryProjection` waits until the earlier of its `wait` (at most 30 seconds)
+and the request deadline. While the projection advances, the wait keeps
+observing it, however many commits it applies; it re-observes the projection at
+most 64 times per second and otherwise waits for the next second. A projection
+still behind the required sequence when the `wait` ends answers the typed
+`WaitTimedOut` result with the frontier observed at that moment, never a
+storage error, and a retry with the same sequence is safe. When the request
+deadline ends first, the call fails with the deadline error instead.
+
 Aggregate projection catch-up groups up to 64 consecutive commits within the
 existing total row and byte bounds. Each commit, including one with no relevant
 event, retains its equality marker. Rows, all markers and the final frontier

@@ -66,9 +66,12 @@ use crate::{
 };
 use crate::{CursorAccessError, CursorContractIdentity};
 
-// Bounds policy reloads and lower-port admissions even if a provider emits an
-// adversarial sequence of immediate wake observations within the 30-second wait.
-const MAX_PROJECTION_WAIT_OBSERVATIONS: usize = 64;
+// Bounds policy reloads and lower-port admissions per unit of time even if a
+// provider emits an adversarial sequence of immediate wake observations within
+// the 30-second wait. A wait that uses its window's observations waits for the
+// next window; the wait deadline alone ends the wait, with the typed timeout.
+const MAX_PROJECTION_WAIT_OBSERVATIONS_PER_WINDOW: usize = 64;
+const PROJECTION_WAIT_OBSERVATION_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ProjectionOperationWaitError {
@@ -1285,12 +1288,28 @@ async fn query_projection(
     // remains governed by the outer request deadline. A real bounded wait owns
     // this one absolute deadline across every fresh capacity reservation.
     let projection_wait_deadline = (!request.wait().is_zero()).then_some(wait_deadline);
-    let mut observation_count = 0_usize;
+    // Once the projection wait deadline elapses, the service makes one final
+    // observation of the same request. Its deadline has passed, so the provider
+    // answers at once; only the outer request deadline bounds it. A projection
+    // still behind then is the typed `WaitTimedOut`, never a storage failure.
+    let mut final_observation = false;
+    let Some(mut window_end) = Instant::now().checked_add(PROJECTION_WAIT_OBSERVATION_WINDOW)
+    else {
+        let failure = service.internal_failure(OPERATION, InternalDefect::ProofMismatch);
+        return Err(finish_failure(&service, &context, &begun, failure).await);
+    };
+    let mut window_observations = 0_usize;
+    let mut last_pending: Option<ProjectionPageFence> = None;
     let lower_result = loop {
+        let observation_deadline = if final_observation {
+            None
+        } else {
+            projection_wait_deadline
+        };
         let permit = match wait_for_projection_operation(
             context.control(),
             service.providers.deadline_scheduler.as_ref(),
-            projection_wait_deadline,
+            observation_deadline,
             service
                 .providers
                 .projection
@@ -1306,13 +1325,24 @@ async fn query_projection(
                 return Err(finish_controlled_wait(&service, &context, &begun, error).await);
             }
             Err(ProjectionOperationWaitError::ProjectionDeadlineElapsed) => {
-                return Err(finish_controlled_wait(
-                    &service,
-                    &context,
-                    &begun,
-                    ControlledWaitError::DeadlineExceeded,
-                )
-                .await);
+                // Capacity stayed saturated through the wait deadline. The
+                // last validated observation behind the required sequence is
+                // the typed timeout; with none, the wait never observed the
+                // projection and the deadline is exceeded.
+                let Some(fence) = last_pending.take() else {
+                    return Err(finish_controlled_wait(
+                        &service,
+                        &context,
+                        &begun,
+                        ControlledWaitError::DeadlineExceeded,
+                    )
+                    .await);
+                };
+                let Some(required) = request.required_sequence() else {
+                    let failure = lower_integrity_failure(&service, OPERATION);
+                    return Err(finish_failure(&service, &context, &begun, failure).await);
+                };
+                break ProjectionPortResult::WaitTimedOut { required, fence };
             }
         };
 
@@ -1358,7 +1388,7 @@ async fn query_projection(
         let observed = match wait_for_projection_operation(
             context.control(),
             service.providers.deadline_scheduler.as_ref(),
-            projection_wait_deadline,
+            observation_deadline,
             receipt,
         )
         .await
@@ -1377,12 +1407,12 @@ async fn query_projection(
                 return Err(finish_controlled_wait(&service, &context, &begun, error).await);
             }
             Err(ProjectionOperationWaitError::ProjectionDeadlineElapsed) => {
-                let failure =
-                    projection_failure(&service, OPERATION, ProjectionPortError::Unavailable);
-                return Err(finish_failure(&service, &context, &begun, failure).await);
+                // The provider has not answered by the wait deadline. Its
+                // receipt is dropped and the final observation answers.
+                final_observation = true;
+                continue;
             }
         };
-        observation_count += 1;
 
         let ProjectionPortResult::PendingObservation { fence } = observed else {
             break observed;
@@ -1407,6 +1437,16 @@ async fn query_projection(
                 );
             }
         }
+        if final_observation {
+            // The validated pending fence is one atomic observation behind the
+            // required sequence after the wait deadline: the typed timeout.
+            // The return safe point below still precedes its release.
+            let Some(required) = request.required_sequence() else {
+                let failure = lower_integrity_failure(&service, OPERATION);
+                return Err(finish_failure(&service, &context, &begun, failure).await);
+            };
+            break ProjectionPortResult::WaitTimedOut { required, fence };
+        }
 
         // This is the mandatory post-wake safe point. Its proof cannot be
         // reused after the next bounded capacity wait; the loop reauthorizes
@@ -1429,10 +1469,37 @@ async fn query_projection(
             return Err(begun.finish_authorization_denial(&service, &context).await);
         };
         effective_policy = narrowed_policy;
+        last_pending = Some(fence);
 
-        if observation_count >= MAX_PROJECTION_WAIT_OBSERVATIONS {
-            let failure = projection_failure(&service, OPERATION, ProjectionPortError::Unavailable);
-            return Err(finish_failure(&service, &context, &begun, failure).await);
+        window_observations += 1;
+        if window_observations >= MAX_PROJECTION_WAIT_OBSERVATIONS_PER_WINDOW {
+            // The window's observations are used: wait for the next window. A
+            // window that has already ended resolves at once.
+            let scheduler = service.providers.deadline_scheduler.as_ref();
+            match wait_for_projection_operation(
+                context.control(),
+                scheduler,
+                projection_wait_deadline,
+                scheduler.wait_until(window_end),
+            )
+            .await
+            {
+                Ok(()) => {}
+                Err(ProjectionOperationWaitError::Controlled(error)) => {
+                    return Err(finish_controlled_wait(&service, &context, &begun, error).await);
+                }
+                Err(ProjectionOperationWaitError::ProjectionDeadlineElapsed) => {
+                    final_observation = true;
+                }
+            }
+            let Some(next_window_end) =
+                Instant::now().checked_add(PROJECTION_WAIT_OBSERVATION_WINDOW)
+            else {
+                let failure = service.internal_failure(OPERATION, InternalDefect::ProofMismatch);
+                return Err(finish_failure(&service, &context, &begun, failure).await);
+            };
+            window_end = next_window_end;
+            window_observations = 0;
         }
     };
 
