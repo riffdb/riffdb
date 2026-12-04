@@ -1104,51 +1104,64 @@ pub(crate) struct CatalogV3Witness {
 /// WP-970 (ADR-0399 decision 5) writes the v1 fence before the v2 marker at
 /// initialization, adding fault-eligible durable steps to creation; the rule
 /// was rerun then and its selections re-pinned.
+///
+/// WP-1015 (ADR-0420) writes `COMMAND_LOCATORS` and `OUTBOX_PENDING` rows in
+/// every transaction that materializes a segment or an outbox status, which
+/// moves the physical operation stream again. The rule was rerun on
+/// 2026-12-04: 0x51C2C000 and 0x51C2C30A reach their territory at their own
+/// seeds again, so their witnesses are gone, and every selection below is the
+/// rule's, each with 12/12 identical reruns.
 pub(crate) const CATALOG_V3_ROTATION: &[CatalogV3Witness] = &[
     CatalogV3Witness {
-        v2_seed: 0x51C2_C000,
-        v3_seed: 0x51C2_C004,
-        pinned: "2026-11-26",
-        why: "first rule witness up from 0x51C2C000 for heavy torn recovery: \
-              36 torn decisions, four interrupted commits absent, six \
-              recovery-window crashes and eight initialization resolutions, \
-              identical in 12/12 reruns. The coordinate is the V2 corpus's \
-              inaugural wedge seed; under the current redb pin it completes, \
-              and the rule selects it by territory alone. Pinned 2026-11-22 \
-              at 0x51C2C003; the fence-first initialization moved it.",
-    },
-    CatalogV3Witness {
-        v2_seed: 0x51C2_C30A,
-        v3_seed: 0x51C2_C30B,
-        pinned: "2026-11-26",
-        why: "first rule witness up from 0x51C2C30A for heavy torn recovery: \
-              46 torn decisions, one interrupted commit absent, six \
+        v2_seed: 0x51C2_C067,
+        v3_seed: 0x51C2_C068,
+        pinned: "2026-12-04",
+        why: "first rule witness up from 0x51C2C067 for heavy torn recovery: \
+              31 torn decisions, two interrupted commits absent, seven \
               recovery-window crashes and ten initialization resolutions, \
               identical in 12/12 reruns. The coordinate reached its territory \
-              on V3 until the fence-first initialization moved it.",
+              on V3 until the durable locator and pending-outbox rows moved it.",
+    },
+    CatalogV3Witness {
+        v2_seed: 0x51C2_C301,
+        v3_seed: 0x51C2_C303,
+        pinned: "2026-12-04",
+        why: "first rule witness up from 0x51C2C301 for heavy torn recovery: \
+              43 torn decisions, two interrupted commits absent, five \
+              recovery-window crashes and nine initialization resolutions, \
+              identical in 12/12 reruns. The coordinate reached its territory \
+              on V3 until the durable locator and pending-outbox rows moved it.",
     },
     CatalogV3Witness {
         v2_seed: 0x51C2_C420,
-        v3_seed: 0x51C2_C421,
-        pinned: "2026-11-22",
+        v3_seed: 0x51C2_C423,
+        pinned: "2026-12-04",
         why: "first rule witness up from 0x51C2C420 for interrupted commit \
-              and admission: three commits resolve absent, four admissions \
-              resolve, no commit resolves present, 56 torn decisions and ten \
-              recovery-window crashes, identical in 12/12 reruns (rerun \
-              2026-11-26 under the fence-first initialization; same seed).",
+              and admission: four commits resolve absent, one admission \
+              resolves, no commit resolves present, 41 torn decisions and 18 \
+              recovery-window crashes, identical in 12/12 reruns. Pinned \
+              2026-11-22 at 0x51C2C421; the durable locator and \
+              pending-outbox rows moved it.",
     },
     CatalogV3Witness {
         v2_seed: 0x51C2_C500,
-        v3_seed: 0x51C2_C501,
-        pinned: "2026-11-22",
+        v3_seed: 0x51C2_C503,
+        pinned: "2026-12-04",
         why: "first rule witness up from 0x51C2C500 for recovery-window \
-              crashes and interrupted admission: seven recovery-window \
-              crashes, 13 torn decisions and one admission, identical in \
-              12/12 reruns (rerun 2026-11-26 under the fence-first \
-              initialization; same seed). It is also the V2 terminal witness \
-              of the same territory. The retired 0x51C2C508 reaches this \
-              territory on V3, but the rule does not select it, so it stays \
-              retired.",
+              crashes and interrupted admission: four recovery-window \
+              crashes, 29 torn decisions and two admissions, identical in \
+              12/12 reruns. Pinned 2026-11-22 at 0x51C2C501; the durable \
+              locator and pending-outbox rows moved it. The retired \
+              0x51C2C508 stays retired: the rule does not select it.",
+    },
+    CatalogV3Witness {
+        v2_seed: 0x51C2_C501,
+        v3_seed: 0x51C2_C503,
+        pinned: "2026-12-04",
+        why: "first rule witness up from 0x51C2C501, the V2 terminal witness \
+              of the 0x51C2C500 territory, which it reached on V3 until the \
+              durable locator and pending-outbox rows moved it: the same \
+              0x51C2C503 report, identical in 12/12 reruns.",
     },
 ];
 
