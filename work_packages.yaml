@@ -44971,20 +44971,20 @@ work_packages:
       OverlayCeiling (RDB-CAPACITY-0101, retry_later) when it ends; the closed reason set has no
       rotation member, and the pressure is the same in-flight checkpoint. The eight-wait bound
       (MAX_ROTATION_CHECKPOINT_WAITS) still refuses Unavailable.
-    - Provisional - EventConsumerPortError gains StorageCapacity(reason): the server's consumer
+    - Provisional - EventConsumerPortError gains StorageCapacity(reason); the server's consumer
       port keeps a capacity refusal before durability, and the service answers it with the typed
       refusal and reports it to RDB-LOG-0311. An uncertain commit with a capacity cause stays
       OutcomeUnknown, as for commands.
-    - Provisional - an outbox recovery refused for storage capacity is not storage warming: the
+    - Provisional - an outbox recovery refused for storage capacity is not storage warming; the
       worker warns and retries after 1 s, and the outbox component reports degraded as for any
       recovery failure. Delivery state is internal; no public outbox write exists to refuse.
     - Provisional - the remaining write sites that refused a fenced store as bare Unavailable now
-      refuse with the fence's cause: WP-1012's source journal write and source reclamation turn,
+      refuse with the fence's cause - WP-1012's source journal write and source reclamation turn,
       the follower acknowledgement hold write, the migration-witness barrier and the online
       backup checkpoint pin. Follower mode, a non-Standard profile and source-mode admission keep
       Unavailable, as do replication source reads (bootstrap custody, source usage census) that
       refuse a fenced store, since decision 8 names writes.
-    - WP-1012's offline status view needs no change: it writes only to an in-memory view, which
+    - WP-1012's offline status view needs no change; it writes only to an in-memory view, which
       refuses LimitExceeded when it outgrows its bound; no device capacity is involved.
     hazards:
     - Writes with no request deadline that wait for a checkpoint directly (the attributed
