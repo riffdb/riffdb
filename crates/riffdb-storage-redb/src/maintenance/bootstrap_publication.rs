@@ -331,11 +331,17 @@ fn lock_target(
     let read = database.begin_read().map_err(unavailable)?;
     let old = crate::changelog_v3_roots::read_checkpoint_roots(&read)?.ok_or_else(corrupt)?;
     let new = manifest.fence().history();
+    // Within one incarnation the target may be at an earlier epoch: a
+    // follower stopped behind a lossless switchover anchor, which keeps the
+    // incarnation and steps the epoch, is rebuilt from the target (ADR-0387
+    // Amendment 2 item 6, ADR-0410 Amendment 5 decision 3), as
+    // `rebuilds_a_prefix` already admitted.
     if old.lineage().database_id() != new.lineage().database_id()
         || old.lineage().history_incarnation() > new.lineage().history_incarnation()
         || old.lineage().leadership_epoch() > new.lineage().leadership_epoch()
         || (old.lineage().history_incarnation() == new.lineage().history_incarnation()
-            && (old.lineage() != new.lineage() || !old.tail().precedes_or_equals(new.tail())))
+            && (old.lineage().catalog_digest() != new.lineage().catalog_digest()
+                || !old.tail().precedes_or_equals(new.tail())))
     {
         return Err(corrupt());
     }

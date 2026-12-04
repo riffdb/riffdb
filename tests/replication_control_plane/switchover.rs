@@ -773,8 +773,8 @@ async fn a_reused_switchover_request_id_with_another_target_is_refused() {
 /// clean stop that reaches the daemon before the crossing restart is a clean
 /// stop, with the store kept for the next start to cross. The crossing is
 /// held, and released by the stop itself, so the stop always wins. The
-/// next start is offered the same anchor and crosses it, and node 3 then
-/// applies the target's writes. RED: the daemon exited unsuccessfully with
+/// next start is answered the same way and completes, crossing in place or
+/// rebuilding, and node 3 then applies the target's writes. RED: the daemon exited unsuccessfully with
 /// `replication_source` (`ForeignLineage`), the receiver's crossing request.
 // req: CPC-013
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -813,14 +813,28 @@ async fn a_follower_stopped_before_it_crosses_the_switchover_anchor_stops_cleanl
     // daemon is already stopping, and the daemon exits successfully.
     voters.stop(3);
     std::fs::remove_file(&held).unwrap();
-    // The kept store's next start is offered the same anchor alone, and
-    // the crossing then completes: node 3 applies the target's next write.
+    // The kept store's next start is answered the same way, and then
+    // completes: node 3 applies the target's next write. Node 3 holds
+    // `S_handoff` only if it applied the former primary's last frames before
+    // the hand-off, which this test does not order: at it, it crosses the
+    // anchor in place; behind it, it is rebuilt from the target.
     voters.start(3, &[]);
-    expect_line(
-        voters.node(3),
-        &format!("{OBSERVED}\tfork-crossed"),
-        deadline,
-    );
+    loop {
+        let line = expect_line(voters.node(3), OBSERVED, deadline);
+        for refused in [
+            "rebuild-incomplete",
+            "rebuild-refused",
+            "fork-crossing-refused",
+        ] {
+            assert!(
+                !line.starts_with(&format!("{OBSERVED}\t{refused}")),
+                "node 3 observed {line}"
+            );
+        }
+        if line == format!("{OBSERVED}\tfork-crossed") || line == format!("{OBSERVED}\trebuilt") {
+            break;
+        }
+    }
     let next = released_on(&voters, 2, 0xaf, deadline)
         .await
         .commit_sequence
@@ -1020,4 +1034,62 @@ async fn an_open_past_s_handoff_is_answered_history_diverged() {
     assert_eq!(still, 2, "the designee keeps serving");
     voters.stop(3);
     voters.stop(2);
+}
+
+/// WP-984 (ADR-0387 Amendment 2 item 6, ADR-0410 Amendment 5 decision 3): a
+/// follower stopped behind the former primary's `S_handoff` is answered
+/// `BEHIND_FORK_ANCHOR` by the target, and rebuilds itself from it with no
+/// operator step: the switchover keeps the incarnation and steps the epoch,
+/// so its store is a prefix of the target's history at an earlier epoch.
+/// RED: the rebuild's publication refused the store as corrupt because its
+/// epoch was not the target's (`rebuild-incomplete Source(CorruptHistory)`),
+/// and node 3 never applied again.
+// req: CPC-013
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_follower_behind_the_switchover_anchor_rebuilds_from_the_target() {
+    let deadline = Instant::now() + 6 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare_with(0xb4, true).await;
+    voters.form(&[], deadline).await;
+    let written = released_on(&voters, 1, 0xb4, deadline)
+        .await
+        .commit_sequence
+        .unwrap();
+    super::deposed::applied_by_both(&voters, written, deadline).await;
+    voters.stop(3);
+    let missed = released_on(&voters, 1, 0xb5, deadline)
+        .await
+        .commit_sequence
+        .unwrap();
+    super::failover::applied_through(&voters, 2, missed, deadline).await;
+    assert_eq!(
+        switchover_past_target_behind(&voters, deadline)
+            .await
+            .expect("the primary answers")
+            .expect("the switchover is served")
+            .designated_node_id,
+        2
+    );
+    primary_among(&voters, &[2], deadline).await;
+    voters.start(3, &[]);
+    loop {
+        let line = expect_line(voters.node(3), OBSERVED, deadline);
+        for refused in ["rebuild-incomplete", "rebuild-refused", "fork-crossed"] {
+            assert!(
+                !line.starts_with(&format!("{OBSERVED}\t{refused}")),
+                "node 3 observed {line}"
+            );
+        }
+        if line == format!("{OBSERVED}\trebuilt") {
+            break;
+        }
+    }
+    let next = released_on(&voters, 2, 0xb6, deadline)
+        .await
+        .commit_sequence
+        .unwrap();
+    super::failover::applied_through(&voters, 3, next, deadline).await;
+    voters.stop(3);
+    voters.stop(1);
+    voters.stop(2);
+    attached_in_incarnation_of(&voters, 3, 2, next);
 }
