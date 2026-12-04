@@ -251,8 +251,8 @@ fn compile_directory_query(
 /// refuses. Module compilation reparses the canonical source, so a valid query
 /// was refused with a syntax diagnostic that points into text the author never
 /// wrote.
+// req: RQL-001
 #[test]
-#[ignore = "RED: canonical RiffQL formatter emits \\u escapes the lexer refuses; fix needs surface change"]
 fn string_literal_control_escapes_survive_canonical_formatting() {
     for escape in [r"\b", r"\f"] {
         let query = format!(

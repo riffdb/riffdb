@@ -596,6 +596,11 @@ fn escape_string(value: &str) -> String {
             '\n' => output.push_str("\\n"),
             '\r' => output.push_str("\\r"),
             '\t' => output.push_str("\\t"),
+            '\u{0008}' => output.push_str("\\b"),
+            '\u{000c}' => output.push_str("\\f"),
+            // The lexer admits no other control character in a string, so a
+            // parsed document never reaches this arm; a hand-built one that
+            // does is refused when the canonical text is reparsed.
             character if character < '\u{0020}' => {
                 write!(output, "\\u{:04x}", character as u32).expect("String writes cannot fail");
             }

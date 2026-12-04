@@ -212,6 +212,7 @@ fn map_module_error(error: riffdb_query_module::QueryModuleError) -> QueryModule
         | QueryModuleErrorKind::InvalidQuery
         | QueryModuleErrorKind::InvalidContract
         | QueryModuleErrorKind::InvalidEncoding
-        | QueryModuleErrorKind::UnsupportedVersion => QueryModuleCatalogError::InvalidModule,
+        | QueryModuleErrorKind::UnsupportedVersion
+        | QueryModuleErrorKind::CanonicalFormMismatch => QueryModuleCatalogError::InvalidModule,
     }
 }

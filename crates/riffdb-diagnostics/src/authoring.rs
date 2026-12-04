@@ -1491,6 +1491,9 @@ const fn query_module_help(kind: QueryModuleErrorKind) -> &'static str {
         QueryModuleErrorKind::UnsupportedVersion => {
             "use a toolchain that supports the locked module version; do not rewrite or downgrade the module bytes"
         }
+        QueryModuleErrorKind::CanonicalFormMismatch => {
+            "this is a RiffDB compiler defect, not an error in the query: keep the query source unchanged and report this code with the query name and the exact contract and tool identities"
+        }
     }
 }
 
@@ -1643,7 +1646,8 @@ static_registry!(
         QueryModuleErrorKind::InvalidEncoding => ("RDB-QM007", "query module encoding is invalid", AuthoringCause::IdentityDrift, AuthoringFix::WriteLock),
         QueryModuleErrorKind::ContractMismatch => ("RDB-QM008", "query module contract identity is stale", AuthoringCause::IdentityDrift, AuthoringFix::WriteLock),
         QueryModuleErrorKind::IdentityMismatch => ("RDB-QM009", "query module identity cannot be reproduced", AuthoringCause::IdentityDrift, AuthoringFix::WriteLock),
-        QueryModuleErrorKind::UnsupportedVersion => ("RDB-QM010", "query module version is unsupported", AuthoringCause::IdentityDrift, AuthoringFix::WriteLock)
+        QueryModuleErrorKind::UnsupportedVersion => ("RDB-QM010", "query module version is unsupported", AuthoringCause::IdentityDrift, AuthoringFix::WriteLock),
+        QueryModuleErrorKind::CanonicalFormMismatch => ("RDB-QM011", "query canonical form does not reproduce the query", AuthoringCause::InternalInvariant, AuthoringFix::ContactOperator)
     }
 );
 

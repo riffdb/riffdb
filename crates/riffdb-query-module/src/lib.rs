@@ -993,19 +993,27 @@ impl QueryModule {
                     )
                     .with_source(&submitted.source)
                 })?;
-            let canonical_document = parse_query(&canonical_source).map_err(|diagnostics| {
-                QueryModuleError::query(
-                    submitted.name.clone(),
-                    QueryCompilationDiagnostics::Syntax(diagnostics),
-                )
-            })?;
-            let plan =
-                compile_document_plan(&canonical_document, catalog).map_err(|diagnostics| {
-                    QueryModuleError::query(
+            // The canonical text is compiler output, not the author's source.
+            // The author's source already parsed and planned above, so a
+            // failure here is a compiler defect: it is refused as one, without
+            // diagnostics whose spans would point into text the author never
+            // wrote. Reformatting the canonical document must also reproduce
+            // the canonical text exactly.
+            let canonical_document = parse_query(&canonical_source)
+                .ok()
+                .filter(|canonical| format_query(canonical) == canonical_source)
+                .ok_or_else(|| {
+                    QueryModuleError::named(
+                        QueryModuleErrorKind::CanonicalFormMismatch,
                         submitted.name.clone(),
-                        QueryCompilationDiagnostics::Planner(diagnostics),
                     )
                 })?;
+            let plan = compile_document_plan(&canonical_document, catalog).map_err(|_| {
+                QueryModuleError::named(
+                    QueryModuleErrorKind::CanonicalFormMismatch,
+                    submitted.name.clone(),
+                )
+            })?;
             if !cursor_routes_match_plan(&plan) {
                 return Err(QueryModuleError::named(
                     QueryModuleErrorKind::InvalidQuery,
@@ -1314,6 +1322,9 @@ pub enum QueryModuleErrorKind {
     IdentityMismatch,
     /// A codec or semantic version is unsupported.
     UnsupportedVersion,
+    /// The canonical form of a query that compiled does not reparse, replan,
+    /// or reformat to itself. This is a compiler defect, never a source error.
+    CanonicalFormMismatch,
 }
 
 /// Detailed value-free source diagnostics retained for an invalid named query.
@@ -1410,6 +1421,9 @@ impl fmt::Display for QueryModuleError {
             QueryModuleErrorKind::ContractMismatch => "query module contract identity differs",
             QueryModuleErrorKind::IdentityMismatch => "query module identity does not reproduce",
             QueryModuleErrorKind::UnsupportedVersion => "query module version is unsupported",
+            QueryModuleErrorKind::CanonicalFormMismatch => {
+                "query canonical form does not reproduce the query"
+            }
         })
     }
 }
