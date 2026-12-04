@@ -91,7 +91,6 @@ The explicit authoring operations are:
 
 ```text
 riffdb application check --source-only
-riffdb application check --write
 riffdb application lock --write
 riffdb application check
 riffdb application generate --locked
@@ -101,9 +100,9 @@ riffdb application generate --locked
 application and roles without comparing an intentionally stale lock during an
 edit cycle. Exact `check` performs no writes and verifies source, lock, and
 every generated artifact; it cannot report a false green over drift.
-`check --write` and `lock --write` are the only operations that accept
-new derived identities; both compile symbolic sources, stage generated files,
-and publish the lock last in one offline step without starting a server.
+`lock --write` is the only operation that accepts new derived identities; it
+compiles symbolic sources, stages generated files, and publishes the lock last
+in one offline step without starting a server. `check` has no write mode.
 `generate --locked` reproduces bindings only when the current symbolic sources
 compile to the exact reviewed lock. A stale, substituted, interrupted, or
 partially generated application therefore fails before role binding,
