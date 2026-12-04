@@ -1970,7 +1970,7 @@ messages
   riffdb.storage.v1.StoredPromotionAdministrationV2.PreparedCutover fields=2
     1 attempt optional uint64
     2 cutover_hash optional bytes
-  riffdb.storage.v1.StoredPromotionAdministrationV2.Report fields=7
+  riffdb.storage.v1.StoredPromotionAdministrationV2.Report fields=8
     1 node_id optional uint64
     2 vote_term optional uint64
     3 leadership_epoch optional uint64
@@ -1978,6 +1978,7 @@ messages
     5 history_incarnation optional uint64
     6 history_hash optional bytes
     7 prepared_cutover optional .riffdb.storage.v1.StoredPromotionAdministrationV2.PreparedCutover proto3-optional oneof=_prepared_cutover
+    8 handed_off optional bool
   riffdb.storage.v1.StoredPromotionRetirementAdministrationV1 fields=12
     1 administration_sequence optional uint64
     2 database_id optional bytes
