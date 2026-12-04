@@ -69,9 +69,11 @@ with alias `default`. A process may instead define 1 through 512
 | Telemetry bearer token | `--telemetry-bearer-token-file` | `RIFFDB_TELEMETRY_BEARER_TOKEN_FILE` | `server.telemetry_bearer_token_file` | absent | Yes | Collector bearer authentication |
 | Telemetry CA certificate | `--telemetry-ca-certificate-path` | `RIFFDB_TELEMETRY_CA_CERTIFICATE_PATH` | `server.telemetry_ca_certificate_path` | absent | Yes | Collector TLS verification |
 | Backup root | `--backup-root` | `RIFFDB_BACKUP_ROOT` | `maintenance.backup_root` | `$CWD/backups` | Yes | Correctness, recovery, security |
+| Projections root | `--projections-root` | `RIFFDB_PROJECTIONS_ROOT` | `maintenance.projections_root` or `databases.<alias>.projections_root` | `$CWD/projections`; for a named database, `<alias>-projections` beside its `backup_root` | Yes | Derived projection storage location, disk usage |
 | Capability key path | `--capability-keys` | `RIFFDB_CAPABILITY_KEYS` | `server.capability_keys` | `config/capability.keys` | Yes | Authentication and key compatibility |
 | Idempotency key path | `--idempotency-keys` | `RIFFDB_IDEMPOTENCY_KEYS` | `server.idempotency_keys` | `config/idempotency.keys` | Yes | Same-key recovery compatibility |
 | Authorization diagnostics | `--authorization-diagnostics` | `RIFFDB_AUTHORIZATION_DIAGNOSTICS` | `server.authorization_diagnostics` or `databases.<alias>.authorization_diagnostics` | `true` (`false` when `environment` is `prod` or `production`) | Yes | Development authorization debugging vs production hardening |
+| redb commit profile | `--redb-commit-profile` | `RIFFDB_REDB_COMMIT_PROFILE` | `server.redb_commit_profile` | `standard` | Yes | Durability defense, write throughput |
 
 The only TOML tables and keys are:
 
@@ -83,6 +85,7 @@ environment = "local"
 audience = "riffdb-grpc-loopback"
 capability_keys = "/etc/riffdb/capability.keys"
 idempotency_keys = "/etc/riffdb/idempotency.keys"
+# redb_commit_profile = "standard"
 # mcp_listen = "127.0.0.1:7444"
 # mcp_origins = ["http://127.0.0.1:3000"]
 # http_listen = "127.0.0.1:7445"
@@ -96,7 +99,26 @@ idempotency_keys = "/etc/riffdb/idempotency.keys"
 
 [maintenance]
 backup_root = "/var/lib/riffdb/backups"
+# projections_root = "/var/lib/riffdb/projections"
 ```
+
+`projections_root` is the absolute directory where columnar projection workers
+keep their derived, rebuildable state. It must be a normalized absolute path
+with a parent directory, and is resolved per database: the legacy
+single-database form reads `--projections-root`, `RIFFDB_PROJECTIONS_ROOT`, then
+`maintenance.projections_root`, defaulting to `projections` under the working
+directory; a `[databases.<alias>]` table sets its own `projections_root`, and
+without one uses `<alias>-projections` beside that database's `backup_root`. In
+a container, point it inside the writable data volume.
+
+`redb_commit_profile` is `standard` (the default) or `hardened`; any other value
+refuses start. Both profiles commit every acknowledged write with immediate
+durability under the same acknowledgement contract. `standard` uses redb's
+checksummed one-phase commit slots with group commit, and assumes a
+non-Byzantine host and storage stack. `hardened` adds redb's two-phase commit
+defense for a stronger local threat model and takes the synchronous commit path
+instead of group commit, at lower write throughput. The profile applies to
+every database the process serves, and changing it requires a restart.
 
 `server.database` must name a store this release wrote, or a path with no
 store, which the first start initializes as a new catalog V3 database. No
@@ -987,6 +1009,8 @@ first:
 | Credential file | `--credential-file` | `RIFFDB_CREDENTIAL_FILE` | `client.credential_file` | absent |
 | TLS trust root | `--tls-trust-root` | `RIFFDB_TLS_TRUST_ROOT` | `client.tls_trust_root` | system CA bundle on `https://` |
 | TLS server name | `--tls-server-name` | `RIFFDB_TLS_SERVER_NAME` | `client.tls_server_name` | endpoint host on `https://` |
+| TLS client certificate | `--tls-client-cert` | `RIFFDB_TLS_CLIENT_CERT` | `client.tls_client_cert` | absent (no client certificate) |
+| TLS client key | `--tls-client-key` | `RIFFDB_TLS_CLIENT_KEY` | `client.tls_client_key` | absent (no client certificate) |
 
 The TOML path is selected only by `--config`, then `RIFFDB_CONFIG`, then
 absence. There is no directory discovery. A present invalid higher-precedence
@@ -998,8 +1022,12 @@ The endpoint is either exact lowercase
 selects the platform system CA bundle, and omitting `tls_server_name` derives
 the expected peer identity from the endpoint authority host; when supplied,
 `tls_trust_root` must be an absolute, normalized path and `tls_server_name` must
-match the endpoint authority. Supplying either TLS field for cleartext or
-requesting a trust-all/downgrade mode rejects.
+match the endpoint authority. `tls_client_cert` and `tls_client_key` select a
+PEM client certificate chain and its private key for servers that require
+mutual TLS: both must be supplied together, each as an absolute path naming a
+file distinct from the other and from `tls_trust_root`; supplying only one
+rejects. Supplying any TLS field
+for cleartext or requesting a trust-all/downgrade mode rejects.
 Generated application client configuration retains any explicit non-secret TLS
 selectors. Unknown, duplicate, or wrong-type input rejects. Output is `human`
 or `json`. Attempts is canonical decimal `1..=10`.
