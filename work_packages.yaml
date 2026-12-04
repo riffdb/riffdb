@@ -44936,14 +44936,35 @@ work_packages:
       passed ten consecutive runs at four test threads. Deterministic schedules of the writer's wait
       against its intake (headroom_wait_tests, a test-granted headroom gate, every step ordered
       by an observed event): a_queued_write_lapses_while_the_head_waits,
-      a_waiting_group_member_lapses_alone, completion_racing_expiry_answers_each_write_once,
-      shutdown_during_a_headroom_wait_answers_every_queued_unit,
-      a_fence_during_a_headroom_wait_answers_every_queued_unit and
+      a_waiting_group_member_lapses_alone (now also asserting that the two writes were dispatched
+      as one group), a_fence_during_a_headroom_wait_answers_every_queued_unit and
       a_lane_free_message_never_overtakes_a_write_awaiting_headroom. RED by mutation: with
-      queued expiry and the shutdown answer disabled, the queued-lapse, lane-free and shutdown
-      schedules fail (a queued write and the probe write behind a lane-free message are never
-      answered while the head waits; queued work runs during shutdown); with the observer never
-      ending a wait, the shutdown and fence schedules hang to their 30 s event bound. a_full_device_at_a_frame_append_is_an_uncertain_capacity_failure,
+      queued expiry disabled, the queued-lapse and lane-free schedules fail (a queued write and
+      the probe write behind a lane-free message are never answered while the head waits); with
+      the observer never ending a wait, the fence schedule hangs to its 30 s event bound. Review
+      fixes round (deterministic schedules, each step ordered by an observed event, each RED by
+      mutation): a_peer_lapsing_at_the_epoch_open_refuses_only_that_peer (the decision-4 race:
+      headroom taken between the writer's wait and the group's epoch open; a peer's cancellation
+      or earlier deadline refuses only that peer, and the first and last members run once
+      headroom returns; RED with the open refusing the whole group as before - the group never
+      waits again); work_queued_behind_a_control_plane_checkpoint_wait_lapses_at_its_own_deadline
+      (a control-plane write waiting for a checkpoint under the lease, observed only through the
+      writer's thread observer; a queued write and a queued read-only command read
+      RDB-CAPACITY-0101 at their own deadlines while it waits, a later write keeps its place; RED
+      with the writer's thread observer not installed, or the read's queued expiry removed);
+      a_direct_write_reports_its_checkpoint_wait_to_its_thread_writer (storage: a held checkpoint;
+      a control-plane direct write waiting under the lease and a direct audit's own begin each
+      report the wait to the observer on their thread, a thread without one reports nothing; RED
+      with CheckpointCompletion::poll not reporting); a_graceful_shutdown_keeps_each_waiting_unit_to_its_own_deadline
+      (replaces shutdown_during_a_headroom_wait_answers_every_queued_unit: the waiting head and a
+      queued write read RDB-CAPACITY-0101 at their own deadlines and the queued maintenance still
+      runs) and a_graceful_shutdown_drains_in_order_across_a_routine_checkpoint (the wait looks at
+      its end after the shutdown began and keeps waiting; once headroom returns every unit runs in
+      submission order) - RED with Draining ending the wait as before;
+      completion_and_expiry_in_either_order_answer_each_write_once replaces the unordered stress
+      loop completion_racing_expiry_answers_each_write_once, which passed with queued expiry
+      disabled: expiry first must be answered by the intake while the head still waits (RED with
+      expiry disabled), completion first by the writer. a_full_device_at_a_frame_append_is_an_uncertain_capacity_failure,
       an_exceeded_quota_is_exhausted_storage,
       fenced_refusals_carry_the_fence_capacity_cause_only_when_it_has_one and
       a_warm_up_that_never_ends_is_warned_about_and_backed_off cover the review nits.
@@ -44961,9 +44982,10 @@ work_packages:
       order. While the writer waits, the intake keeps reading messages and refuses each
       queued, not yet started, write whose own deadline passes or whose request is cancelled,
       removing it without reordering the rest; lane-free messages stay queued behind the
-      waiting write. A dropped receipt never cancels accepted work. A shutdown or fence ends
-      the wait at once, and every queued unit is answered as stopped, or fenced with its
-      cause. CheckpointCompletion::wait_until is WP-1012's, with its signature and semantics.
+      waiting write. A dropped receipt never cancels accepted work. A fence or stop ends the
+      wait at once, and every queued unit is answered as stopped, or fenced with its cause; a
+      graceful shutdown keeps waiting, each unit bounded by its own deadline, and drains in
+      order. CheckpointCompletion::wait_until is WP-1012's, with its signature and semantics.
     - A stage that no checkpoint can drain is refused as the checkpoint start's own error, which
       is StorageCapacityExhausted when storage is exhausted, and otherwise LimitExceeded, never a
       retryable OverlayCeiling forever.
@@ -44993,9 +45015,11 @@ work_packages:
     - Provisional - the writer's wait is reported through a WriteAdmissionObserver carried on the
       WriteAdmissionWait storage already takes. Storage reports only a wait it actually makes,
       off the lease, so the intake is woken once per wait and looks for queued cancellation
-      every 20 ms only while the writer waits. The observer ends a wait once the coordinator
-      leaves Accepting (draining, fenced or stopped), so a graceful shutdown that meets a
-      headroom wait refuses the waiting and queued work as stopped instead of draining it.
+      every 20 ms only while the writer waits. The observer ends a wait only once the
+      coordinator is fenced or stopped; a graceful shutdown (Draining) keeps the wait, each
+      waiting command bounded by its own deadline and an audit by its own deadline or the 10 s
+      bound, and drains in order (review fix I-3). No shutdown bound exists in the coordinator
+      to end the wait sooner.
     - Provisional - await_write_headroom answers without the lease while the overlay is within
       its bound and no in-flight checkpoint holds a full extent's rotation; otherwise it runs the
       epoch open's admission loop, waiting for the lease rather than trying it, and releases the
@@ -45005,11 +45029,36 @@ work_packages:
       begin does; command groups, commands and grouped audits are journaled, and wait only
       above the overlay bound or when rotation is due, under the Standard profile.
     - Provisional - should another writer take the headroom between that wait and the epoch
-      open (an outbox, consumer, saga or retention frame), the command epoch open waits again
-      with the group's earliest member wait, observed by the writer, so the intake still
-      answers queued work; a group refused there is refused at its earliest member's end, as
-      before this package. Audit appends that wait there take their intents' request deadlines
-      (or the 10 s bound) without the observer.
+      open (an outbox, consumer, saga or retention frame), the command epoch open waits again,
+      observed by the writer, with the same per-member handling as the writer's wait (review
+      fix I-1, open_group_epoch_per_member, in both the serial and the compatible group) - each
+      member is refused at its own deadline less 25 ms (RDB-CAPACITY-0101) or as cancelled by
+      its own request token, releasing its share of the group's conflict authority, and the
+      rest wait again in order. A refusal no member's own wait explains is the open's own, as
+      before. The members' request cancellation is judged without the writer's observer, so a
+      fenced coordinator never reads as a cancelled request.
+    - Provisional - every wait a write on the sole writer's thread makes for an in-flight
+      checkpoint reports through the writer's observer (review fix I-2) - the writer installs
+      its observer on its dedicated thread (riffdb_storage_api::observe_write_admission_on_this_thread,
+      a thread-scoped guard), a WriteAdmissionWait with no observer of its own falls back to it,
+      and CheckpointCompletion::poll reports a blocking wait to it. So a direct audit's own
+      begin after its pre-wait, and a control-plane write's wait, wake the intake, which
+      expires queued work meanwhile. A thread-scoped observer was chosen over threading a wait
+      through every control-plane port, since the writer thread is dedicated to the coordinator
+      and storage already keeps thread-scoped state; a thread with no observer reports nothing.
+    - Provisional - a control-plane write's wait for an in-flight checkpoint stays under the
+      writer lease in its begin (poll_async_checkpoint_locked(true)) and is observed there - no
+      request bounds it, and moving it off the lease would need a retry loop that successive
+      checkpoints could starve, or a new bound that refuses control-plane writes. Instead the
+      writer pre-waits off the lease, observed, before a catalog, query-module,
+      reactive-module or capability write (the Direct lane, as for a direct audit), bounded by
+      the compiled 10 s; if that ends first the write runs and waits under the lease. Replication
+      administration, primary fence, maintenance and epoch step write through other begins and
+      get no pre-wait; any blocking checkpoint wait they make is still observed.
+    - Provisional - while the writer waits, the intake also expires a queued read-only command,
+      the one lane-free message a request deadline and cancellation bound, at its own deadline
+      less 25 ms as RDB-CAPACITY-0101 or as cancelled, in place; lane-free messages no request
+      bounds (control-plane, replication and capability messages) stay queued.
     - Provisional - a PrimaryFence message queued behind a waiting write keeps its place; it
       takes effect once the writes ahead of it commit or are refused by their deadlines. Only
       the coordinator fence (its lifecycle) ends the wait.
@@ -45068,7 +45117,9 @@ work_packages:
     hazards:
     - Not every admission wait is bounded by a request deadline. Direct writes opened with
       begin_attributed_write and no WriteAdmissionWait still poll the in-flight checkpoint and
-      wait for it unbounded on their own thread, as before this package - the consumer view
+      wait for it unbounded, under the lease, as before this package; on the sole writer's
+      thread that wait is now observed, so queued work expires meanwhile, but a fence cannot
+      end it early. Off the writer thread they are the consumer view
       write (consumer_view.rs, near line 249), the application command-admission write
       (application.rs, near line 1230) and the administration-store writes in administration.rs
       (near lines 1273, 1813, 2125, 3099 and 4001) - as does the source reclamation turn. Saga
@@ -45080,10 +45131,14 @@ work_packages:
     - While the writer waits, a write still in the bounded channel (the intake's queue full of
       writes with later deadlines) is answered only once it reaches the queue; at most the
       workload capacity of writes are ahead of it, and each leaves by its own deadline or the
-      wait's end. In the rare race of the decisions above, a group is refused at its earliest
-      member's end, and audits waiting at their append do not wake the intake.
-    - A graceful shutdown that meets a headroom wait refuses queued work rather than draining
-      it; a shutdown with no wait in progress drains as before.
+      wait's end.
+    - A graceful shutdown now waits for a checkpoint that does not complete - each waiting
+      command to its own deadline, each audit with no request deadline 10 s; so a drain queue of
+      many unrequested audits behind a stalled checkpoint takes up to 10 s each; only a fence or
+      stop ends it sooner.
+    - The writer's observer is thread-scoped - a coordinator write that storage ever moves off
+      the writer thread would wait unobserved. riffdb-commit installs it in CommandWriter::run,
+      and the headroom schedules prove it through the real writer thread.
     - Fixture commit 0ec80a3da also carries the wire-inventory test fix folded into it; its
       message does not mention that.
     - The acknowledgement test cannot reach the consumer port's capacity mapping through a daemon

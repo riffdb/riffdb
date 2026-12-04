@@ -224,9 +224,11 @@ pub trait ApplicationCommandTransactionPort {
 
     /// Waits, off the writer lease, until a write on `lane` begun now would
     /// find capacity, or until `wait` is over (`ADR-0420` decision 8). It
-    /// stages and commits nothing. The sole command writer calls it before it
-    /// runs a write, so it can refuse each member of a waiting unit at that
-    /// member's own deadline. `Ok` says only that capacity existed: the
+    /// stages none of the write and commits no application data, though, as
+    /// the write's own begin would, it may install a finished checkpoint or
+    /// start a due one. The sole command writer calls it before it runs a
+    /// write, so it can refuse each member of a waiting unit at that member's
+    /// own deadline. `Ok` says only that capacity existed: the
     /// write's own begin still decides its admission and refuses whatever it
     /// must, with its cause. A wait that ends first is refused as
     /// [`crate::StorageCapacityRefusal::OverlayCeiling`].

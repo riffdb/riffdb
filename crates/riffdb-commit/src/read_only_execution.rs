@@ -388,7 +388,7 @@ fn check_request_control(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{
         cell::Cell,
         collections::BTreeMap,
@@ -441,6 +441,14 @@ contract ReadOnlyRows version 1 {
   }
 }
 "#;
+
+    /// One checked read-only preparation bounded by its own request
+    /// `deadline`, with its cancellation.
+    pub(crate) fn read_only_preparation_until(
+        deadline: Instant,
+    ) -> (ReadOnlyExecutionPreparation, CommandCancellationHandle) {
+        ReadOnlyFixture::new(1).prepare(deadline)
+    }
 
     struct ReadOnlyFixture {
         database_id: DatabaseId,

@@ -39,6 +39,11 @@ struct GateState {
     grants: usize,
     /// Waits the writer has started for headroom.
     waits: usize,
+    /// Times a blocked wait looked at its own end and kept waiting.
+    looks: usize,
+    /// A replication maintenance waits, as a control-plane write's begin
+    /// waits under the writer lease, for an in-flight checkpoint.
+    hold_maintenance: bool,
     ran: Vec<Ran>,
 }
 
@@ -62,15 +67,66 @@ impl HeadroomGate {
             .changed
             .wait_timeout_while(state, EVENT_BOUND, |state| state.waits < count)
             .expect("gate");
+        let reached = state.waits;
+        // Release the gate before asserting, so a failure never poisons it.
+        drop(state);
         assert!(
             !timeout.timed_out(),
             "the writer started {} of {count} waits",
-            state.waits
+            reached
         );
     }
 
     fn ran(&self) -> Vec<Ran> {
         self.state.lock().expect("gate").ran.clone()
+    }
+
+    fn waits(&self) -> usize {
+        self.state.lock().expect("gate").waits
+    }
+
+    fn looks(&self) -> usize {
+        self.state.lock().expect("gate").looks
+    }
+
+    /// Blocks until a blocked wait has looked at its own end `count` times
+    /// in all and kept waiting.
+    fn await_looks(&self, count: usize) {
+        let state = self.state.lock().expect("gate");
+        let (state, timeout) = self
+            .changed
+            .wait_timeout_while(state, EVENT_BOUND, |state| state.looks < count)
+            .expect("gate");
+        let reached = state.looks;
+        // Release the gate before asserting, so a failure never poisons it.
+        drop(state);
+        assert!(
+            !timeout.timed_out(),
+            "the wait looked {} of {count} times and kept waiting",
+            reached
+        );
+    }
+
+    fn hold_maintenance(&self) {
+        self.state.lock().expect("gate").hold_maintenance = true;
+    }
+
+    /// A control-plane write's wait for an in-flight checkpoint that no
+    /// request bounds, as storage makes it under the writer lease: it is
+    /// reported only through the observer the writer installed on its
+    /// thread, and held until a grant.
+    fn hold_unbounded(&self) {
+        let mut state = self.state.lock().expect("gate");
+        if !state.hold_maintenance {
+            return;
+        }
+        let _awaiting = riffdb_storage_api::WriteAdmissionAwaiting::on_this_thread();
+        state.waits += 1;
+        self.changed.notify_all();
+        while state.grants == 0 {
+            state = self.changed.wait(state).expect("gate");
+        }
+        state.grants -= 1;
     }
 
     fn record(&self, ran: Ran) {
@@ -99,6 +155,8 @@ impl HeadroomGate {
                     riffdb_storage_api::StorageCapacityRefusal::OverlayCeiling,
                 ));
             }
+            state.looks += 1;
+            self.changed.notify_all();
             state = self
                 .changed
                 .wait_timeout(state, FAKE_WAIT_SLICE)
@@ -110,6 +168,18 @@ impl HeadroomGate {
 
 struct HeadroomOperations {
     gate: Arc<HeadroomGate>,
+}
+
+/// Records the size of every command group the intake dispatches.
+#[derive(Default)]
+struct DispatchedGroups(Mutex<Vec<u16>>);
+
+impl CommitTelemetry for DispatchedGroups {
+    fn record(&self, event: CommitTelemetryEvent) {
+        if let CommitTelemetryEvent::CommandGroupDispatched { selected, .. } = event {
+            self.0.lock().expect("dispatched").push(selected);
+        }
+    }
 }
 
 /// The marker every run command and maintenance answers with: the run log,
@@ -202,6 +272,7 @@ impl CoordinatorActorOperations for HeadroomOperations {
     fn maintain_replication(
         &mut self,
     ) -> Result<ReplicationRegistrationMaintenanceResultV1, ControlPlaneExecutionError> {
+        self.gate.hold_unbounded();
         self.gate.record(Ran::Maintenance);
         Err(ControlPlaneExecutionError::coordinator_stopped())
     }
@@ -266,6 +337,7 @@ const OVERLOAD: crate::CommandExecutionErrorKind =
 struct Harness {
     running: Option<RunningCommandCoordinator>,
     gate: Arc<HeadroomGate>,
+    dispatched: Arc<DispatchedGroups>,
     base: Instant,
     next: u8,
 }
@@ -274,12 +346,13 @@ impl Harness {
     fn new() -> Self {
         let gate = Arc::new(HeadroomGate::default());
         let operations_gate = Arc::clone(&gate);
+        let dispatched = Arc::new(DispatchedGroups::default());
         let running = RunningCommandCoordinator::spawn_with_operations(
             CoordinatorWorkloadCapacity::new(8).expect("capacity"),
             false,
             PrimaryAdmissionGate::new(),
             Arc::new(DiscardApplicationCommitNotifications),
-            Arc::new(NoopCommitTelemetry),
+            Arc::clone(&dispatched) as Arc<dyn CommitTelemetry>,
             move |_| {
                 Box::new(HeadroomOperations {
                     gate: operations_gate,
@@ -290,6 +363,7 @@ impl Harness {
         Self {
             running: Some(running),
             gate,
+            dispatched,
             // Far enough that no wait in these schedules ends by its deadline
             // unless the test gives it a near one.
             base: Instant::now() + Duration::from_secs(600),
@@ -331,17 +405,41 @@ impl Harness {
             .expect("accepted")
     }
 
-    /// Shuts the coordinator down; the writer's wait must end for the join
-    /// to return.
-    fn shutdown(&mut self) {
+    /// Submits a read-only command, a lane-free message a request bounds,
+    /// with its own `deadline`.
+    fn submit_read_only(&self, deadline: Instant) -> ReadOnlyExecutionReceipt {
+        let (preparation, _cancel) =
+            crate::read_only_execution::tests::read_only_preparation_until(deadline);
+        let executor = self.running().command_executor();
+        block_on(executor.reserve_capacity())
+            .expect("capacity")
+            .submit_read_only(preparation)
+            .expect("accepted")
+    }
+
+    /// Starts a graceful shutdown and returns once the coordinator drains:
+    /// it no longer admits work, and the join answers on the receiver.
+    fn begin_shutdown(&mut self) -> std_mpsc::Receiver<Result<(), CoordinatorShutdownError>> {
         let running = self.running.take().expect("running");
+        let executor = running.command_executor();
         let (joined_tx, joined) = std_mpsc::channel();
         thread::spawn(move || {
             let _ = joined_tx.send(running.shutdown());
         });
+        let started = Instant::now();
+        while executor.lifecycle_state() == CoordinatorLifecycleState::Accepting {
+            assert!(started.elapsed() < EVENT_BOUND, "shutdown never began");
+            thread::yield_now();
+        }
+        joined
+    }
+
+    /// Shuts the coordinator down once nothing is left waiting.
+    fn shutdown(&mut self) {
+        let joined = self.begin_shutdown();
         joined
             .recv_timeout(EVENT_BOUND)
-            .expect("shutdown ends the writer's wait promptly")
+            .expect("shutdown drains promptly")
             .expect("clean shutdown");
     }
 }
@@ -352,6 +450,16 @@ impl Drop for Harness {
         self.gate.grant(usize::MAX / 2);
         drop(self.running.take());
     }
+}
+
+fn read_only_answered(receipt: ReadOnlyExecutionReceipt) -> crate::CommandExecutionErrorKind {
+    block_on(async {
+        tokio::time::timeout(EVENT_BOUND, receipt.completion())
+            .await
+            .expect("the read is answered")
+    })
+    .expect_err("the fake answers every read with an error")
+    .kind()
 }
 
 fn maintenance_answered(
@@ -413,6 +521,12 @@ fn a_waiting_group_member_lapses_alone() {
     h.gate.grant(1);
     assert_eq!(head.answer(), None);
     h.gate.await_waits(2);
+    // The two queued writes were dispatched as one group, which now waits.
+    assert_eq!(
+        h.dispatched.0.lock().expect("dispatched").last(),
+        Some(&2),
+        "the queued writes formed one group"
+    );
     first.cancel.cancel();
     assert_eq!(
         first.answer(),
@@ -425,60 +539,154 @@ fn a_waiting_group_member_lapses_alone() {
     h.shutdown();
 }
 
-/// Completion racing expiry: the head's headroom and a queued write's
-/// cancellation arrive together, unsynchronized. Whichever the writer and
-/// intake observe first, the head runs, the cancelled write never does, and
-/// each is answered once.
+/// Completion and expiry, in each order. Expiry first: the intake refuses a
+/// queued write whose request is cancelled while the head still waits, so
+/// the writer, once the head completes, never takes it (it starts no wait for
+/// it). Completion first: the queued write becomes the head and waits; its
+/// cancellation then refuses it at the writer. Either way the head runs, the
+/// cancelled write never does, and each is answered once.
 // req: TXN-042, REC-001
 #[test]
-fn completion_racing_expiry_answers_each_write_once() {
-    for _ in 0..16 {
+fn completion_and_expiry_in_either_order_answer_each_write_once() {
+    for expiry_first in [true, false] {
         let mut h = Harness::new();
         let head = h.submit(None);
         h.gate.await_waits(1);
         let queued = h.submit(None);
         let (head_ran, queued_ran) = (head.ran, queued.ran);
-        // One grant: only the head can find headroom.
         let cancel = queued.cancel.clone();
-        let gate = Arc::clone(&h.gate);
-        let racer = thread::spawn(move || gate.grant(1));
-        cancel.cancel();
-        racer.join().expect("grant");
-        assert_eq!(head.answer(), None);
-        assert_eq!(
-            queued.answer(),
-            Some(crate::CommandExecutionErrorKind::Cancelled)
-        );
+        if expiry_first {
+            cancel.cancel();
+            // Answered while the head still waits: only the intake can have
+            // answered it.
+            assert_eq!(
+                queued.answer(),
+                Some(crate::CommandExecutionErrorKind::Cancelled)
+            );
+            assert_eq!(h.gate.ran(), Vec::new());
+            h.gate.grant(1);
+            assert_eq!(head.answer(), None);
+            assert_eq!(h.gate.waits(), 1, "the writer never took the refused write");
+        } else {
+            h.gate.grant(1);
+            assert_eq!(head.answer(), None);
+            // The queued write is now the head, waiting at the writer.
+            h.gate.await_waits(2);
+            cancel.cancel();
+            assert_eq!(
+                queued.answer(),
+                Some(crate::CommandExecutionErrorKind::Cancelled)
+            );
+        }
         assert_eq!(h.gate.ran(), vec![head_ran]);
         assert!(!h.gate.ran().contains(&queued_ran));
         h.shutdown();
     }
 }
 
-/// Shutdown during the writer's wait ends it at once and answers every
-/// queued unit as stopped; nothing runs.
+/// A graceful shutdown during the writer's wait keeps waiting: each unit
+/// stays bounded by its own deadline, and the coordinator drains in order. The
+/// waiting head and a queued write lapse at their own deadlines as overload,
+/// and the queued maintenance, which no request bounds, still runs.
 // req: TXN-042, REC-001
 #[test]
-fn shutdown_during_a_headroom_wait_answers_every_queued_unit() {
+fn a_graceful_shutdown_keeps_each_waiting_unit_to_its_own_deadline() {
+    let mut h = Harness::new();
+    let head_deadline = Instant::now() + Duration::from_millis(300);
+    let head = h.submit(Some(head_deadline));
+    h.gate.await_waits(1);
+    let queued = h.submit(Some(Instant::now() + Duration::from_millis(400)));
+    let maintenance = h.submit_maintenance();
+    let joined = h.begin_shutdown();
+    assert_eq!(head.answer(), Some(OVERLOAD));
+    assert!(
+        Instant::now() + riffdb_storage_api::WRITE_ADMISSION_REFUSAL_LEAD >= head_deadline,
+        "the head waited for its own deadline"
+    );
+    assert_eq!(queued.answer(), Some(OVERLOAD));
+    assert_eq!(
+        maintenance_answered(maintenance),
+        ControlPlaneExecutionErrorKind::CoordinatorStopped
+    );
+    assert_eq!(h.gate.ran(), vec![Ran::Maintenance]);
+    joined
+        .recv_timeout(EVENT_BOUND)
+        .expect("the drain ends")
+        .expect("clean shutdown");
+}
+
+/// A graceful shutdown that meets a routine checkpoint drains across it: the
+/// checkpoint installs (headroom returns) and every unit accepted before the
+/// close runs, in submission order, before the shutdown completes.
+// req: TXN-042, REC-001
+#[test]
+fn a_graceful_shutdown_drains_in_order_across_a_routine_checkpoint() {
     let mut h = Harness::new();
     let head = h.submit(None);
     h.gate.await_waits(1);
     let queued = h.submit(None);
     let maintenance = h.submit_maintenance();
-    h.shutdown();
-    assert_eq!(
-        head.answer(),
-        Some(crate::CommandExecutionErrorKind::CoordinatorStopped)
-    );
-    assert_eq!(
-        queued.answer(),
-        Some(crate::CommandExecutionErrorKind::CoordinatorStopped)
-    );
+    let later = h.submit(None);
+    let (head_ran, queued_ran, later_ran) = (head.ran, queued.ran, later.ran);
+    let joined = h.begin_shutdown();
+    // The head's wait looked at its end, after the shutdown began, and kept
+    // waiting: a look counted after this one began after the shutdown.
+    let looked = h.gate.looks();
+    h.gate.await_looks(looked + 2);
+    assert_eq!(h.gate.ran(), Vec::new());
+    // The checkpoint installs: headroom for each write.
+    h.gate.grant(3);
+    assert_eq!(head.answer(), None);
+    assert_eq!(queued.answer(), None);
     assert_eq!(
         maintenance_answered(maintenance),
         ControlPlaneExecutionErrorKind::CoordinatorStopped
     );
+    assert_eq!(later.answer(), None);
+    joined
+        .recv_timeout(EVENT_BOUND)
+        .expect("the drain ends")
+        .expect("clean shutdown");
+    assert_eq!(
+        h.gate.ran(),
+        vec![head_ran, queued_ran, Ran::Maintenance, later_ran]
+    );
+}
+
+/// A control-plane write whose own begin waits for an in-flight checkpoint,
+/// under the writer lease and bounded by no request, reports that wait
+/// through the writer's thread observer. A write and a read queued behind it
+/// are refused as overload at their own deadlines, before they run, never
+/// left to an uncertain outcome; a later write keeps its place and runs after
+/// the control-plane write.
+// req: TXN-042, REC-001
+#[test]
+fn work_queued_behind_a_control_plane_checkpoint_wait_lapses_at_its_own_deadline() {
+    let mut h = Harness::new();
+    h.gate.hold_maintenance();
+    let maintenance = h.submit_maintenance();
+    h.gate.await_waits(1);
+    let write_deadline = Instant::now() + Duration::from_millis(300);
+    let write = h.submit(Some(write_deadline));
+    let read = h.submit_read_only(Instant::now() + Duration::from_millis(300));
+    let later = h.submit(None);
+    let later_ran = later.ran;
+    assert_eq!(write.answer(), Some(OVERLOAD));
+    assert!(
+        Instant::now() + riffdb_storage_api::WRITE_ADMISSION_REFUSAL_LEAD >= write_deadline,
+        "the queued write lapsed at its own deadline"
+    );
+    assert_eq!(read_only_answered(read), OVERLOAD);
+    // The control-plane write still waits: nothing has run.
     assert_eq!(h.gate.ran(), Vec::new());
+    h.gate.grant(2);
+    assert_eq!(
+        maintenance_answered(maintenance),
+        ControlPlaneExecutionErrorKind::CoordinatorStopped
+    );
+    assert_eq!(later.answer(), None);
+    assert_eq!(h.gate.ran(), vec![Ran::Maintenance, later_ran]);
+    h.shutdown();
 }
 
 /// A fence during the writer's wait ends it at once and answers every

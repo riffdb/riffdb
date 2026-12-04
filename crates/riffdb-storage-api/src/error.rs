@@ -211,14 +211,79 @@ pub trait WriteAdmissionObserver: Send + Sync {
     fn ended(&self) -> bool;
 }
 
+std::thread_local! {
+    /// The observer of the writer that owns this thread, if any; see
+    /// [`observe_write_admission_on_this_thread`].
+    static THREAD_WRITE_ADMISSION_OBSERVER: std::cell::RefCell<
+        Option<std::sync::Arc<dyn WriteAdmissionObserver>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+/// The observer this thread's writer installed, if any.
+fn thread_write_admission_observer() -> Option<std::sync::Arc<dyn WriteAdmissionObserver>> {
+    THREAD_WRITE_ADMISSION_OBSERVER.with(|observer| observer.borrow().clone())
+}
+
+/// Makes `observer` observe every wait for capacity that a write begun on
+/// this thread makes, until the returned guard drops (`ADR-0420` decision 8).
+///
+/// The sole command writer installs its observer on its own dedicated thread.
+/// A wait a write makes there without a request wait of its own (a direct
+/// audit's begin, a control-plane write's wait for an in-flight checkpoint,
+/// even under the writer lease) then reports to the writer's intake exactly
+/// as its command waits do, and its observer may end the waits it can end.
+pub fn observe_write_admission_on_this_thread(
+    observer: std::sync::Arc<dyn WriteAdmissionObserver>,
+) -> ThreadWriteAdmissionObserver {
+    let previous =
+        THREAD_WRITE_ADMISSION_OBSERVER.with(|current| current.borrow_mut().replace(observer));
+    ThreadWriteAdmissionObserver {
+        previous,
+        _thread_bound: std::marker::PhantomData,
+    }
+}
+
+/// Keeps a thread's writer observer installed; dropping it restores the
+/// observer it replaced. It never leaves the thread it was made on.
+#[must_use = "the observer is installed until the guard drops"]
+pub struct ThreadWriteAdmissionObserver {
+    previous: Option<std::sync::Arc<dyn WriteAdmissionObserver>>,
+    _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl Drop for ThreadWriteAdmissionObserver {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        THREAD_WRITE_ADMISSION_OBSERVER.with(|current| *current.borrow_mut() = previous);
+    }
+}
+
 /// Reports a wait to its observer from start to end; see
 /// [`WriteAdmissionWait::awaiting`].
 #[must_use = "the wait is reported until the guard drops"]
-pub struct WriteAdmissionAwaiting<'a>(Option<&'a dyn WriteAdmissionObserver>);
+pub struct WriteAdmissionAwaiting(Option<std::sync::Arc<dyn WriteAdmissionObserver>>);
 
-impl Drop for WriteAdmissionAwaiting<'_> {
+impl WriteAdmissionAwaiting {
+    /// Reports to this thread's writer observer, if one is installed, that
+    /// a write on this thread waits for an in-flight checkpoint until the
+    /// returned guard drops. Storage holds it across a wait that no
+    /// [`WriteAdmissionWait`] bounds, such as a direct write's wait under
+    /// the writer lease.
+    pub fn on_this_thread() -> Self {
+        Self::reporting(thread_write_admission_observer())
+    }
+
+    fn reporting(observer: Option<std::sync::Arc<dyn WriteAdmissionObserver>>) -> Self {
+        if let Some(observer) = &observer {
+            observer.waiting(true);
+        }
+        Self(observer)
+    }
+}
+
+impl Drop for WriteAdmissionAwaiting {
     fn drop(&mut self) {
-        if let Some(observer) = self.0 {
+        if let Some(observer) = &self.0 {
             observer.waiting(false);
         }
     }
@@ -311,15 +376,19 @@ impl WriteAdmissionWait {
         self
     }
 
+    /// The wait's own observer, else the observer of the writer that owns
+    /// the calling thread ([`observe_write_admission_on_this_thread`]).
+    fn observer(&self) -> Option<std::sync::Arc<dyn WriteAdmissionObserver>> {
+        self.observer
+            .clone()
+            .or_else(thread_write_admission_observer)
+    }
+
     /// Reports to the observer, if any, that the write waits off the writer
     /// lease until the returned guard drops. Storage holds it across each
     /// wait for an in-flight checkpoint, and only then.
-    pub fn awaiting(&self) -> WriteAdmissionAwaiting<'_> {
-        let observer = self.observer.as_deref();
-        if let Some(observer) = observer {
-            observer.waiting(true);
-        }
-        WriteAdmissionAwaiting(observer)
+    pub fn awaiting(&self) -> WriteAdmissionAwaiting {
+        WriteAdmissionAwaiting::reporting(self.observer())
     }
 
     /// The instant the wait ends at the latest.
@@ -338,19 +407,22 @@ impl WriteAdmissionWait {
     /// Whether the wait's request was cancelled or its observer ended it.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
+        self.is_request_cancelled() || self.observer().is_some_and(|observer| observer.ended())
+    }
+
+    /// Whether the wait's own request was cancelled. An observer that ended
+    /// the wait did not cancel the request.
+    #[must_use]
+    pub fn is_request_cancelled(&self) -> bool {
         self.cancelled
             .as_ref()
             .is_some_and(|cancelled| cancelled.is_cancelled())
-            || self
-                .observer
-                .as_ref()
-                .is_some_and(|observer| observer.ended())
     }
 
     /// Whether this wait can be ended early by cancellation or its observer.
     #[must_use]
-    pub const fn is_cancellable(&self) -> bool {
-        self.cancelled.is_some() || self.observer.is_some()
+    pub fn is_cancellable(&self) -> bool {
+        self.cancelled.is_some() || self.observer().is_some()
     }
 }
 

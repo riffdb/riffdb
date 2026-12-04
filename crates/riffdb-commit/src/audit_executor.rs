@@ -3505,12 +3505,7 @@ enum WorkUnit {
     Shutdown,
 }
 
-/// The writer finished its unit. `headroom_wait_ended` is set when a shutdown
-/// or fence ended the writer's wait for checkpoint headroom (`ADR-0420`
-/// decision 8): the intake then answers every queued unit.
-struct UnitCompleted {
-    headroom_wait_ended: bool,
-}
+struct UnitCompleted;
 
 struct WriterHandle {
     work_tx: Option<std::sync::mpsc::SyncSender<WorkUnit>>,
@@ -3847,7 +3842,7 @@ impl CommandCoordinatorActor {
                     biased;
                     completed = self.feedback.recv() => {
                         match completed {
-                            Some(UnitCompleted { headroom_wait_ended }) => {
+                            Some(UnitCompleted) => {
                                 writer_busy = false;
                                 if matches!(
                                     lifecycle_state(&self.lifecycle.lifecycle),
@@ -3863,15 +3858,6 @@ impl CommandCoordinatorActor {
                                     } else {
                                         self.reject_remaining_after_stop().await;
                                     }
-                                    return;
-                                }
-                                if headroom_wait_ended {
-                                    // ADR-0420 decision 8: a shutdown ended
-                                    // the writer's wait for headroom; every
-                                    // queued unit is answered as stopped,
-                                    // older deferred work first.
-                                    self.reject_pending(&mut pending);
-                                    self.reject_remaining_after_stop().await;
                                     return;
                                 }
                                 if self.completion_edge_coalescing_enabled
@@ -4206,6 +4192,13 @@ impl CommandWriter {
         runtime: &runtime::Runtime,
     ) {
         const COMPLETION_LANE_CAPACITY: usize = riffdb_storage_api::MAX_GROUPED_WRITE_TRANSITIONS;
+        // ADR-0420 decision 8: every wait a write on this dedicated writer
+        // thread makes for an in-flight checkpoint, including one no request
+        // wait bounds, reports to the intake.
+        let _write_admission_observer = self
+            .lifecycle
+            .write_admission_observer()
+            .map(riffdb_storage_api::observe_write_admission_on_this_thread);
         let (completion_tx, completion_rx) =
             std::sync::mpsc::sync_channel::<SubmittedCompletionUnit>(COMPLETION_LANE_CAPACITY);
         let (published_tx, published_rx) =
@@ -4471,21 +4464,12 @@ impl CommandWriter {
             // the intake actor is alive. During actor-panic unwind, avoid a
             // second panic from expect on a closed channel.
             let feedback_started = crate::writer_census::stage_start();
-            let headroom_wait_ended = self
-                .lifecycle
-                .headroom
-                .as_deref()
-                .is_some_and(HeadroomWait::take_ended);
             if !std::thread::panicking() {
                 feedback_tx
-                    .try_send(UnitCompleted {
-                        headroom_wait_ended,
-                    })
+                    .try_send(UnitCompleted)
                     .expect("intake actor must accept writer feedback");
             } else {
-                let _ = feedback_tx.try_send(UnitCompleted {
-                    headroom_wait_ended,
-                });
+                let _ = feedback_tx.try_send(UnitCompleted);
             }
             crate::writer_census::charge(crate::writer_census::POST_FEEDBACK, feedback_started);
             crate::writer_census::end_iteration(

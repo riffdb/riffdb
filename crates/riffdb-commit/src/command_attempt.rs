@@ -2516,6 +2516,18 @@ contract AttemptMaterialization version {version} {{
         pending
     }
 
+    /// [`serial_group_attempt`] bounded by its own request `deadline` and
+    /// `cancellation`.
+    pub(crate) fn serial_group_attempt_until(
+        deadline: Instant,
+        cancellation: CancellationToken,
+    ) -> PendingCommandAttempts {
+        let mut pending = serial_group_attempt();
+        pending.core.deadline = deadline;
+        pending.core.cancellation = cancellation;
+        pending
+    }
+
     fn execution_fixture() -> (PendingCommandAttempts, ReadSnapshot) {
         let bundle = ValidatedContractBundle::decode(include_bytes!(
             "../../../fixtures/compiler/bundle.bin"

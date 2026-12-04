@@ -4093,8 +4093,11 @@ impl RedbOperationalPorts {
 
     /// Waits, off the writer lease, until a write on `lane` begun now would
     /// find capacity, or until `wait` is over (`ADR-0420` decision 8), as
-    /// that write's own begin would wait; it stages and commits nothing. A
-    /// fenced or sealed store answers at once: the write's begin refuses it
+    /// that write's own begin would wait. It stages none of the write and
+    /// commits no application data; like the write's own begin under the
+    /// lease, it may install a finished checkpoint, drain the published
+    /// journal prefix a checkpoint needs, or start a checkpoint that is due.
+    /// A fenced or sealed store answers at once: the write's begin refuses it
     /// with its cause. While nothing could make the write wait, it answers
     /// without taking the writer lease.
     pub(crate) fn await_write_headroom(

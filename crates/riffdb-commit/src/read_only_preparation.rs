@@ -124,6 +124,13 @@ impl ReadOnlyExecutionPreparation {
         queued_preparation_units(&self.normalized_input)
     }
 
+    /// How long the read may stay queued behind a write awaiting checkpoint
+    /// headroom: until its own request deadline, or its own cancellation
+    /// (`ADR-0420` decision 8).
+    pub(crate) fn queued_wait(&self) -> riffdb_storage_api::WriteAdmissionWait {
+        self.control.write_admission_wait()
+    }
+
     pub(crate) fn into_parts(self) -> ReadOnlyExecutionPreparationParts {
         let (deadline, cancellation) = self.control.into_parts();
         ReadOnlyExecutionPreparationParts {

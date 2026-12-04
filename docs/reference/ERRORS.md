@@ -89,10 +89,20 @@ typed codes, never `StorageUnavailable` (`ADR-0420` decision 8).
 `retry_later` fix) means the write waited for a checkpoint to drain the
 journal overlay until just before its own request deadline, and the overlay
 stayed above its bound; the refusal arrives within that deadline and a later
-attempt can succeed. Writes queued behind a waiting write keep their order:
-none overtakes it, each is refused by its own deadline, and a cancelled
-request is refused as cancelled. A shutdown or fence during the wait answers
-every queued write at once, as stopped or fenced. `RDB-CAPACITY-0102` (`storage_capacity_exhausted`,
+attempt can succeed. Each member of a write group waits to its own deadline;
+a peer's deadline or cancellation never refuses another member. Work queued
+behind a write that waits for a checkpoint keeps its order, and nothing
+overtakes the waiting write. That holds as well while a direct write waits
+for a checkpoint to install: an administration audit, or a control-plane
+write (a catalog, module or capability change), which itself waits until
+the checkpoint completes. Meanwhile each queued command, read-only command
+or audit that a request deadline bounds is refused with
+`RDB-CAPACITY-0101` at that deadline, before it runs, or as cancelled when
+its request is cancelled; queued work with no request deadline stays queued
+and runs in order. A fence or stop during the wait answers every queued unit
+at once, as fenced or stopped. A graceful shutdown does not: it keeps
+waiting, each waiting command or audit bounded by its own deadline (an audit
+with no request deadline by ten seconds), and drains in order. `RDB-CAPACITY-0102` (`storage_capacity_exhausted`,
 `RESOURCE_EXHAUSTED`, HTTP 507, `contact_operator` recovery,
 `free_storage_or_retain_less` fix, message "database storage capacity is
 exhausted") means storage has no room left: the device was full, or a disk

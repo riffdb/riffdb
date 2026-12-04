@@ -348,3 +348,113 @@ fn a_rotation_wait_ends_at_the_request_deadline() {
     append_audits(&mut ports, 5, 1);
     assert!(!ports.shared.write_fenced.load(Ordering::Acquire));
 }
+
+/// A direct write that waits for an in-flight checkpoint reports that wait
+/// to the writer observer installed on its thread (`ADR-0420` decision 8):
+/// a control-plane write, whose wait sits under the writer lease and no
+/// request bounds, and a direct audit's own begin, whose wait is off the
+/// lease. The sole command writer installs its observer on its thread, so its
+/// intake keeps answering queued work during either wait. A thread with no
+/// observer reports nothing.
+// req: TXN-042, REC-001
+#[cfg(feature = "test-fixtures")]
+#[test]
+fn a_direct_write_reports_its_checkpoint_wait_to_its_thread_writer() {
+    use crate::hooks::RedbCheckpointTestPoint;
+    use riffdb_storage_api::{WriteAdmissionObserver, observe_write_admission_on_this_thread};
+
+    /// Sends every report the writer's intake would receive.
+    struct Reporter(std::sync::Mutex<std::sync::mpsc::Sender<bool>>);
+
+    impl WriteAdmissionObserver for Reporter {
+        fn waiting(&self, waiting: bool) {
+            let _ = self.0.lock().unwrap().send(waiting);
+        }
+
+        fn ended(&self) -> bool {
+            false
+        }
+    }
+
+    type Write = fn(&mut RedbOperationalPorts, u64) -> Result<(), StorageError>;
+
+    let (controller, schedule) = crate::RedbTestController::checkpoint_schedule();
+    let (_scope, mut ports, _) =
+        crate::changelog_v3_control_tests::fixture_with_controller(controller);
+    let mut next = 1;
+    let writes: [(&str, Write); 2] = [
+        ("control-plane write", |ports, _| {
+            ports.begin_write()?.commit().map(drop)
+        }),
+        ("direct audit", |ports, ordinal| {
+            ports.append_service_audit(&audit_intent(ordinal)).map(drop)
+        }),
+    ];
+    for (name, write) in writes {
+        // Journaled audits give the checkpoint something to materialize.
+        append_audits(&mut ports, next, 4);
+        let ordinal = next + 4;
+        next += 5;
+        schedule.arm(RedbCheckpointTestPoint::BeforeMaterialization);
+        {
+            let _lease = ports.shared.mutation_gate.acquire().unwrap();
+            assert_eq!(
+                ports
+                    .shared
+                    .start_async_checkpoint_for_direct_write()
+                    .unwrap(),
+                journal_runtime::CheckpointStart::Started
+            );
+        }
+        schedule.wait(RedbCheckpointTestPoint::BeforeMaterialization);
+        let (sender, reports) = std::sync::mpsc::channel();
+        let mut writer = RedbOperationalPorts {
+            shared: Arc::clone(&ports.shared),
+        };
+        let thread = std::thread::spawn(move || {
+            let _observer = observe_write_admission_on_this_thread(Arc::new(Reporter(
+                std::sync::Mutex::new(sender),
+            )));
+            write(&mut writer, ordinal)
+        });
+        // The write is held by the checkpoint and has said so; a watchdog
+        // bounds the wait, it never orders it.
+        let first = reports.recv_timeout(std::time::Duration::from_secs(20));
+        schedule.release(RedbCheckpointTestPoint::BeforeMaterialization);
+        thread.join().unwrap().unwrap();
+        assert_eq!(first, Ok(true), "{name}: the held write reported its wait");
+        let rest = reports.iter().collect::<Vec<_>>();
+        assert_eq!(
+            rest.last(),
+            Some(&false),
+            "{name}: the wait's end was reported"
+        );
+        assert!(!ports.shared.write_fenced.load(Ordering::Acquire));
+    }
+
+    // A thread with no observer: the same held wait reports to nobody, and
+    // nothing installed on another thread observes it.
+    append_audits(&mut ports, next, 4);
+    schedule.arm(RedbCheckpointTestPoint::BeforeMaterialization);
+    {
+        let _lease = ports.shared.mutation_gate.acquire().unwrap();
+        assert_eq!(
+            ports
+                .shared
+                .start_async_checkpoint_for_direct_write()
+                .unwrap(),
+            journal_runtime::CheckpointStart::Started
+        );
+    }
+    schedule.wait(RedbCheckpointTestPoint::BeforeMaterialization);
+    let (sender, reports) = std::sync::mpsc::channel();
+    let _observer =
+        observe_write_admission_on_this_thread(Arc::new(Reporter(std::sync::Mutex::new(sender))));
+    let writer = RedbOperationalPorts {
+        shared: Arc::clone(&ports.shared),
+    };
+    let thread = std::thread::spawn(move || writer.begin_write()?.commit().map(drop));
+    schedule.release(RedbCheckpointTestPoint::BeforeMaterialization);
+    thread.join().unwrap().unwrap();
+    assert_eq!(reports.try_iter().count(), 0);
+}

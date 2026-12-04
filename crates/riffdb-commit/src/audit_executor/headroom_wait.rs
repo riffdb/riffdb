@@ -8,10 +8,15 @@
 //! their own deadline or request cancellation, and the rest keep waiting in
 //! their order.
 //!
-//! While the writer waits, the intake keeps reading messages. It refuses each
-//! queued, not yet started, write whose own deadline passes or whose request
-//! is cancelled, removing it without reordering the rest. A shutdown or fence
-//! ends the writer's wait at once; the intake then answers every queued unit.
+//! Every other wait a write on the writer's thread makes for an in-flight
+//! checkpoint (a direct audit's own begin, a control-plane write's, even
+//! under the lease) reports through the same observer, which the writer
+//! installs on its thread. While the writer waits, the intake keeps reading
+//! messages. It refuses each queued, not yet started, unit whose own request
+//! deadline passes or whose request is cancelled, removing it without
+//! reordering the rest; a queued unit no request bounds stays queued. A
+//! graceful shutdown keeps waiting and drains in order; a fence or stop ends
+//! the writer's wait at once, and the intake then answers every queued unit.
 
 use super::*;
 
@@ -23,10 +28,8 @@ pub(super) const QUEUED_CANCELLATION_SLICE: Duration = Duration::from_millis(20)
 /// the intake.
 pub(super) struct HeadroomWait {
     lifecycle: Arc<AtomicU8>,
-    /// The writer is waiting, off the lease, for an in-flight checkpoint.
+    /// The writer is waiting for an in-flight checkpoint.
     waiting: std::sync::atomic::AtomicBool,
-    /// A wait ended because the coordinator is stopping or fenced.
-    ended: std::sync::atomic::AtomicBool,
     /// Wakes the intake when the writer starts waiting.
     started: tokio::sync::Notify,
 }
@@ -36,7 +39,6 @@ impl HeadroomWait {
         Self {
             lifecycle,
             waiting: std::sync::atomic::AtomicBool::new(false),
-            ended: std::sync::atomic::AtomicBool::new(false),
             started: tokio::sync::Notify::new(),
         }
     }
@@ -50,11 +52,6 @@ impl HeadroomWait {
     pub(super) async fn started(&self) {
         self.started.notified().await;
     }
-
-    /// Whether a wait ended for shutdown or a fence since the last call.
-    pub(super) fn take_ended(&self) -> bool {
-        self.ended.swap(false, Ordering::AcqRel)
-    }
 }
 
 impl riffdb_storage_api::WriteAdmissionObserver for HeadroomWait {
@@ -65,17 +62,25 @@ impl riffdb_storage_api::WriteAdmissionObserver for HeadroomWait {
         }
     }
 
+    /// A fence or stop ends every wait at once. A graceful shutdown
+    /// (`Draining`) does not: each waiting unit stays bounded by its own
+    /// deadline, and the coordinator drains in order.
     fn ended(&self) -> bool {
-        let ended = lifecycle_state(&self.lifecycle) != CoordinatorLifecycleState::Accepting;
-        if ended {
-            self.ended.store(true, Ordering::Release);
-        }
-        ended
+        wait_ended(lifecycle_state(&self.lifecycle))
     }
 }
 
+/// Whether the coordinator's lifecycle ends every wait for headroom at once.
+pub(super) const fn wait_ended(state: CoordinatorLifecycleState) -> bool {
+    matches!(
+        state,
+        CoordinatorLifecycleState::Fenced | CoordinatorLifecycleState::Stopped
+    )
+}
+
 /// How a unit reaches storage, if it writes through a path that may wait
-/// for headroom.
+/// for headroom. A control-plane write commits directly, so it waits off the
+/// lease while a checkpoint is in flight, as a direct audit does.
 pub(super) fn admission_lane(unit: &WorkUnit) -> Option<riffdb_storage_api::WriteAdmissionLane> {
     use riffdb_storage_api::WriteAdmissionLane::{Direct, Journaled};
     match unit {
@@ -86,7 +91,16 @@ pub(super) fn admission_lane(unit: &WorkUnit) -> Option<riffdb_storage_api::Writ
             [(AdministrationAuditSubmission::FusedPair { .. }, _)] => Direct,
             _ => Journaled,
         }),
-        WorkUnit::Single(CoordinatorMessage::AdministrationAudit { .. }) => Some(Direct),
+        WorkUnit::Single(
+            CoordinatorMessage::AdministrationAudit { .. }
+            | CoordinatorMessage::CatalogDeployment { .. }
+            | CoordinatorMessage::QueryModuleDeployment { .. }
+            | CoordinatorMessage::ReactiveModulePublication { .. }
+            | CoordinatorMessage::CapabilityCreate { .. }
+            | CoordinatorMessage::CapabilityRevoke { .. }
+            | CoordinatorMessage::CapabilityBootstrap { .. }
+            | CoordinatorMessage::CapabilityBootstrapTerminal { .. },
+        ) => Some(Direct),
         WorkUnit::Single(_) | WorkUnit::Shutdown => None,
     }
 }
@@ -185,14 +199,7 @@ fn command_refusal(
     preparation: &CommandExecutionPreparation,
     now: Instant,
 ) -> Option<CommandExecutionError> {
-    let wait = preparation.write_admission_wait();
-    if wait.is_cancelled() {
-        Some(CommandExecutionError::cancelled_before_admission())
-    } else if now >= wait.ends_at() {
-        Some(CommandExecutionError::awaiting_checkpoint_lapsed())
-    } else {
-        None
-    }
+    CommandExecutionError::lapsed_awaiting_headroom(&preparation.write_admission_wait(), now)
 }
 
 /// Refuses the members of `unit` whose own wait is over at `now` and
@@ -247,9 +254,10 @@ pub(super) fn refuse_lapsed_members(
     (rest, refused)
 }
 
-/// Refuses `message` when it is a write whose own wait is over at `now`;
-/// otherwise returns it. A queued audit no request bounds (`since` is
-/// `None`) is never refused here.
+/// Refuses `message` when a request bounds it and its own wait is over at
+/// `now`; otherwise returns it. A queued audit no request bounds (`since` is
+/// `None`), and every message without a request deadline or cancellation,
+/// is never refused here.
 fn refuse_lapsed_message(
     message: CoordinatorMessage,
     now: Instant,
@@ -295,13 +303,36 @@ fn refuse_lapsed_message(
                 })
             }
         }
+        CoordinatorMessage::ReadOnlyCommand {
+            preparation,
+            command_id,
+            ingress,
+            enqueued_at,
+            completion,
+            _retained_byte_permit,
+        } => match CommandExecutionError::lapsed_awaiting_headroom(&preparation.queued_wait(), now)
+        {
+            Some(refusal) => {
+                let _receiver_may_be_dropped = completion.send(Err(refusal));
+                None
+            }
+            None => Some(CoordinatorMessage::ReadOnlyCommand {
+                preparation,
+                command_id,
+                ingress,
+                enqueued_at,
+                completion,
+                _retained_byte_permit,
+            }),
+        },
         other => Some(other),
     }
 }
 
-/// While the writer waits for headroom: refuses every queued write whose own
-/// wait is over at `now`, keeping the rest of `pending` in its order, and
-/// returns when the next queued write's wait may end, if any write is queued.
+/// While the writer waits for headroom: refuses every queued unit a request
+/// bounds whose own wait is over at `now`, keeping the rest of `pending` in
+/// its order, and returns when the next such unit's wait may end, if any is
+/// queued.
 pub(super) fn expire_queued(
     pending: &mut VecDeque<CoordinatorMessage>,
     now: Instant,
@@ -316,6 +347,10 @@ pub(super) fn expire_queued(
             CoordinatorMessage::Command { preparation, .. } => {
                 cancellable = true;
                 Some(preparation.write_admission_wait().ends_at())
+            }
+            CoordinatorMessage::ReadOnlyCommand { preparation, .. } => {
+                cancellable = true;
+                Some(preparation.queued_wait().ends_at())
             }
             CoordinatorMessage::AdministrationAudit { submission, .. } => {
                 queued_audit_end(submission)
@@ -338,8 +373,9 @@ impl CommandWriter {
     /// Waits, off the storage lease, until the unit's write would find
     /// headroom. Each member whose own wait ends first is refused, the rest
     /// keep waiting in their order; `None` when no member is left to run. A
-    /// wait a shutdown or fence ends refuses the unit as the lifecycle
-    /// requires, and the intake then answers every queued unit.
+    /// wait a fence or stop ends refuses the unit as the lifecycle requires,
+    /// and the intake then answers every queued unit. A graceful shutdown
+    /// keeps the wait: the unit is still bounded by its members' own waits.
     pub(super) fn await_unit_headroom(&mut self, unit: WorkUnit) -> Option<WorkUnit> {
         let Some(lane) = admission_lane(&unit) else {
             return Some(unit);
@@ -353,9 +389,7 @@ impl CommandWriter {
             }
             match self.operations.await_write_headroom(lane, &wait) {
                 Err(error) if is_headroom_refusal(&error) => {
-                    if lifecycle_state(&self.lifecycle.lifecycle)
-                        != CoordinatorLifecycleState::Accepting
-                    {
+                    if wait_ended(lifecycle_state(&self.lifecycle.lifecycle)) {
                         reject_work_unit(unit, &self.lifecycle);
                         return None;
                     }

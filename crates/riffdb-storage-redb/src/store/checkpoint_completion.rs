@@ -12,6 +12,12 @@ impl CheckpointCompletion {
         let Ok(mut result) = self.result.lock() else {
             return Some(Err(storage_error(StorageErrorKind::CommitStatusUnknown)));
         };
+        // ADR-0420 decision 8: a write that blocks here, even under the
+        // writer lease, reports its wait to the sole command writer's intake
+        // when it runs on that writer's thread, so the intake keeps answering
+        // the writer's queued work meanwhile.
+        let _awaiting = (wait && result.is_none())
+            .then(riffdb_storage_api::WriteAdmissionAwaiting::on_this_thread);
         while wait && result.is_none() {
             result = match self.changed.wait(result) {
                 Ok(result) => result,

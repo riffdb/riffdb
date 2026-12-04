@@ -1746,9 +1746,7 @@ fn idle_singleton_seals_without_group_formation_wait() {
             .expect("idle singleton dispatched");
         assert!(matches!(unit, WorkUnit::CommandGroup(group) if group.len() == 1));
         feedback_tx
-            .send(UnitCompleted {
-                headroom_wait_ended: false,
-            })
+            .send(UnitCompleted)
             .await
             .expect("complete singleton");
 
@@ -1757,9 +1755,7 @@ fn idle_singleton_seals_without_group_formation_wait() {
             .await
             .expect("send shutdown");
         if let Ok(WorkUnit::Shutdown) = work_rx.recv_timeout(Duration::from_secs(1)) {
-            let _ = feedback_tx.send(UnitCompleted {
-                headroom_wait_ended: false,
-            }).await;
+            let _ = feedback_tx.send(UnitCompleted).await;
         }
         handle.await.expect("actor joined");
 

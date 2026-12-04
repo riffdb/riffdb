@@ -1083,6 +1083,23 @@ impl CommandExecutionError {
         Self::without_detail(CommandExecutionErrorKind::Cancelled)
     }
 
+    /// The refusal of a command whose own wait for checkpoint headroom,
+    /// `wait`, is over at `now`: its request was cancelled, or its deadline
+    /// passed (`ADR-0420` decision 8). `None` keeps it waiting. A peer's
+    /// deadline or cancellation never enters it.
+    pub(super) fn lapsed_awaiting_headroom(
+        wait: &riffdb_storage_api::WriteAdmissionWait,
+        now: Instant,
+    ) -> Option<Self> {
+        if wait.is_request_cancelled() {
+            Some(Self::cancelled_before_admission())
+        } else if now >= wait.ends_at() {
+            Some(Self::awaiting_checkpoint_lapsed())
+        } else {
+            None
+        }
+    }
+
     /// Refused before any storage access: the control plane's admission is
     /// closed (ADR-0387 decision 5). Nothing was written.
     pub(super) const fn control_admission_closed() -> Self {
@@ -1182,6 +1199,71 @@ fn observed_by_writer(
     match lifecycle.write_admission_observer() {
         Some(observer) => wait.observed_by(observer),
         None => wait,
+    }
+}
+
+/// An indexed command result, as the group drivers collect them.
+type IndexedCommandResult = (usize, Result<CommandExecutionResult, CommandExecutionError>);
+
+/// Opens a command group's durability epoch (`ADR-0420` decision 8).
+///
+/// The sole writer awaited headroom for every member before it ran the
+/// group; should another writer have taken that headroom since, the group
+/// waits again exactly as the writer's own wait does: each member is refused
+/// at its own deadline or by its own request cancellation, into `refused`,
+/// and the rest keep waiting in their order. A peer's deadline or
+/// cancellation never ends another member's wait. `Ok(None)` when no member
+/// is left; an error the open reports for none of the members' own waits is
+/// returned as the open's.
+fn open_group_epoch_per_member<P, Member>(
+    port: &P,
+    lifecycle: &dyn CommandExecutionLifecycle,
+    members: &mut std::collections::VecDeque<(usize, Member)>,
+    refused: &mut Vec<IndexedCommandResult>,
+    member_wait: impl Fn(&Member) -> riffdb_storage_api::WriteAdmissionWait,
+) -> Result<Option<<P as ApplicationCommandTransactionPort>::EmptyBatch>, StorageError>
+where
+    P: ApplicationCommandTransactionPort + DeferredCommandEpochPort,
+    <P as DeferredCommandEpochPort>::Epoch:
+        DeferredCommandEpoch<EmptyBatch = <P as ApplicationCommandTransactionPort>::EmptyBatch>,
+{
+    loop {
+        let Some(wait) = members
+            .iter()
+            .map(|(_, member)| member_wait(member))
+            .reduce(riffdb_storage_api::WriteAdmissionWait::earliest)
+        else {
+            return Ok(None);
+        };
+        let error = match port
+            .begin_deferred_command_epoch_within(&observed_by_writer(wait, lifecycle))
+            .and_then(DeferredCommandEpoch::begin_empty_batch)
+        {
+            Ok(empty) => return Ok(Some(empty)),
+            Err(error) => error,
+        };
+        if error.capacity_refusal()
+            != Some(riffdb_storage_api::StorageCapacityRefusal::OverlayCeiling)
+        {
+            return Err(error);
+        }
+        let now = Instant::now();
+        let before = refused.len();
+        for (index, member) in std::mem::take(members) {
+            match CommandExecutionError::lapsed_awaiting_headroom(&member_wait(&member), now) {
+                Some(refusal) => {
+                    // Dropping the member releases its share of the group's
+                    // conflict authority before anything else runs.
+                    drop(member);
+                    refused.push((index, Err(refusal)));
+                }
+                None => members.push_back((index, member)),
+            }
+        }
+        if refused.len() == before {
+            // No member's own wait is over: the refusal is the open's own.
+            return Err(error);
+        }
     }
 }
 
@@ -1466,6 +1548,9 @@ where
             crate::writer_census::EXEC_SERIAL_SETUP,
             serial_setup_started,
         );
+        // Members refused while they waited for headroom at the group's
+        // epoch open (`ADR-0420` decision 8).
+        let mut refused = Vec::new();
         let grouped = drive_transaction_local_serial_pending_group(
             port,
             conflicts,
@@ -1479,9 +1564,13 @@ where
             use_deferred_tail,
             evaluation_frontier,
             serial,
+            &mut refused,
         )
         .await;
         let finalize_started = crate::writer_census::stage_start();
+        for (index, result) in refused {
+            results[index] = Some(result);
+        }
         let drive_result = match grouped {
             IndexedCommandGroupDriveResult::Complete(grouped) => {
                 for (index, result) in grouped {
@@ -2865,6 +2954,7 @@ async fn drive_transaction_local_serial_pending_group<P>(
     use_deferred_tail: bool,
     evaluation_frontier: CommandEvaluationFrontier,
     pending: Vec<(usize, PendingCommandAttempts)>,
+    refused: &mut Vec<IndexedCommandResult>,
 ) -> IndexedCommandGroupDriveResult
 where
     P: AdmissionRepository
@@ -2930,31 +3020,30 @@ where
     let mut acquired =
         std::collections::VecDeque::from(indices.into_iter().zip(acquired).collect::<Vec<_>>());
     crate::writer_census::charge(crate::writer_census::EXEC_SERIAL_SETUP, serial_zip_started);
-    let Some(first_pair) = acquired.pop_front() else {
+    if acquired.is_empty() {
         return Vec::new().into();
-    };
-    let first_index_for_open = first_pair.0;
-    let mut first_slot = Some(first_pair);
+    }
 
     let serial_started = Instant::now();
     let mut evaluation_elapsed = Duration::ZERO;
     let batch_begin_started = crate::writer_census::stage_start();
     let opened = if use_deferred_tail {
-        // ADR-0420 decision 8: the writer awaited headroom for each member
-        // before it ran the group; should capacity be taken again since, the
-        // group waits no longer than its earliest member may.
-        let wait = first_slot
-            .iter()
-            .chain(acquired.iter())
-            .map(|(_, member)| member.write_admission_wait())
-            .reduce(riffdb_storage_api::WriteAdmissionWait::earliest)
-            .unwrap_or_else(riffdb_storage_api::WriteAdmissionWait::unrequested);
-        port.begin_deferred_command_epoch_within(&observed_by_writer(wait, lifecycle))
-            .and_then(DeferredCommandEpoch::begin_empty_batch)
+        // ADR-0420 decision 8: each member waits for headroom taken since
+        // the writer's wait only as long as its own request allows.
+        match open_group_epoch_per_member(port, lifecycle, &mut acquired, refused, |member| {
+            member.write_admission_wait()
+        }) {
+            Ok(Some(empty)) => Ok(empty),
+            Ok(None) => return Vec::new().into(),
+            Err(error) => Err(error),
+        }
     } else {
         port.begin_empty_batch()
     };
     crate::writer_census::charge(crate::writer_census::EXEC_BATCH_BEGIN, batch_begin_started);
+    let first_pair = acquired.pop_front().expect("nonempty serial group");
+    let first_index_for_open = first_pair.0;
+    let mut first_slot = Some(first_pair);
     let empty = match opened {
         Ok(empty) => empty,
         Err(error) => {
@@ -4962,22 +5051,26 @@ where
         && evaluated.len() > 1
     {
         let evaluation_elapsed = evaluation_started.elapsed();
+        let mut evaluated = std::collections::VecDeque::from(evaluated);
         let opened = if use_deferred_tail {
             // ADR-0420 decision 8: as in the serial group.
-            let wait = evaluated
-                .iter()
-                .map(|(_, member)| member.write_admission_wait())
-                .reduce(riffdb_storage_api::WriteAdmissionWait::earliest)
-                .unwrap_or_else(riffdb_storage_api::WriteAdmissionWait::unrequested);
-            port.begin_deferred_command_epoch_within(&observed_by_writer(wait, lifecycle))
-                .and_then(DeferredCommandEpoch::begin_empty_batch)
+            match open_group_epoch_per_member(
+                port,
+                lifecycle,
+                &mut evaluated,
+                &mut completed,
+                |member| member.write_admission_wait(),
+            ) {
+                Ok(Some(empty)) => Ok(empty),
+                Ok(None) => return completed.into(),
+                Err(error) => Err(error),
+            }
         } else {
             port.begin_empty_batch()
         };
         let empty = match opened {
             Ok(empty) => empty,
             Err(error) => {
-                let mut evaluated = std::collections::VecDeque::from(evaluated);
                 let (first_index, first) = evaluated
                     .pop_front()
                     .expect("compatible command group is nonempty");
@@ -5018,7 +5111,7 @@ where
             evaluation_elapsed,
             evaluation_started,
             empty,
-            std::collections::VecDeque::from(evaluated),
+            evaluated,
         )
         .await;
         return match outcome {
