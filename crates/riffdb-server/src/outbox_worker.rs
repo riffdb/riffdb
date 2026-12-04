@@ -1306,11 +1306,7 @@ fn run(
             OutboxRecoveryResult::Ready { recovered, .. } => recovered,
             OutboxRecoveryResult::Degraded { error, .. } => {
                 health.destination_ready(false);
-                let locator_warming = matches!(
-                    error,
-                    riffdb_outbox::OutboxWorkerError::Storage(ref s)
-                        if s.kind() == riffdb_storage_api::StorageErrorKind::Unavailable
-                );
+                let locator_warming = recovery_is_warming(&error);
                 if !locator_warming {
                     tracing::warn!(error = ?error, "local outbox recovery degraded");
                     initial_pass.notify();
@@ -1498,11 +1494,7 @@ fn run_webhook(
             OutboxRecoveryResult::Ready { recovered, .. } => recovered,
             OutboxRecoveryResult::Degraded { error, .. } => {
                 health.destination_ready(false);
-                let locator_warming = matches!(
-                    error,
-                    riffdb_outbox::OutboxWorkerError::Storage(ref s)
-                        if s.kind() == riffdb_storage_api::StorageErrorKind::Unavailable
-                );
+                let locator_warming = recovery_is_warming(&error);
                 if !locator_warming {
                     tracing::warn!(error = ?error, "webhook outbox recovery degraded");
                     initial_pass.notify();
@@ -1679,6 +1671,45 @@ pub(crate) fn format_archive_stages(values: [[u64; 3]; 3]) -> String {
         let _ = write!(line, "\t{label}={count},{sum},{maximum}");
     }
     line
+}
+
+/// Whether a degraded outbox recovery is waiting for storage to warm, and is
+/// retried at once without a warning. A refusal for storage capacity is not:
+/// it is warned about and retried with the ordinary backoff (`ADR-0420`
+/// decision 8).
+fn recovery_is_warming(error: &riffdb_outbox::OutboxWorkerError) -> bool {
+    matches!(
+        error,
+        riffdb_outbox::OutboxWorkerError::Storage(storage)
+            if storage.kind() == riffdb_storage_api::StorageErrorKind::Unavailable
+                && storage.capacity_refusal().is_none()
+    )
+}
+
+#[cfg(test)]
+mod recovery_warming_tests {
+    use riffdb_storage_api::{StorageCapacityRefusal, StorageError, StorageErrorKind};
+
+    /// Storage refusing a recovery for capacity is no warm-up: the worker
+    /// warns and backs off rather than retrying every 10 ms (`ADR-0420`
+    /// decision 8).
+    // req: TXN-042
+    #[test]
+    fn a_capacity_refusal_is_not_a_storage_warm_up() {
+        let warming = riffdb_outbox::OutboxWorkerError::Storage(StorageError::new(
+            StorageErrorKind::Unavailable,
+            None,
+        ));
+        assert!(super::recovery_is_warming(&warming));
+        for reason in [
+            StorageCapacityRefusal::OverlayCeiling,
+            StorageCapacityRefusal::StorageExhausted,
+        ] {
+            let refused =
+                riffdb_outbox::OutboxWorkerError::Storage(StorageError::capacity_refused(reason));
+            assert!(!super::recovery_is_warming(&refused));
+        }
+    }
 }
 
 #[cfg(test)]

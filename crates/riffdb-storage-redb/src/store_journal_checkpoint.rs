@@ -377,7 +377,7 @@ impl SharedRedb {
     > {
         let _lease = self.mutation_gate.acquire()?;
         if self.write_fenced.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(storage_error(StorageErrorKind::Unavailable));
+            return Err(self.fenced_write_refusal());
         }
         self.publish_pending_journal_prefix()?;
         self.checkpoint_published_journal_suffix_for_barrier()?;

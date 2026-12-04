@@ -255,3 +255,85 @@ fn an_in_lease_drain_keeps_the_extent_frame_count() {
     append_audits(&mut ports, next, 1);
     assert_eq!(extent_frames(&ports), frames + 1);
 }
+
+/// A frame whose extent must rotate waits for the in-flight checkpoint to
+/// install off the writer lease only until its request deadline, then is
+/// refused before durability as overload (`ADR-0420` decision 8): a held
+/// checkpoint never holds the write past its deadline. Once the checkpoint
+/// installs, writes are admitted again and nothing is fenced.
+// req: TXN-042, REC-001
+#[cfg(feature = "test-fixtures")]
+#[test]
+fn a_rotation_wait_ends_at_the_request_deadline() {
+    use crate::hooks::RedbCheckpointTestPoint;
+    use riffdb_storage_api::{
+        StorageCapacityRefusal, WRITE_ADMISSION_REFUSAL_LEAD, WriteAdmissionWait,
+    };
+
+    type Begin = fn(&RedbOperationalPorts, &WriteAdmissionWait) -> Result<(), StorageError>;
+
+    let (controller, schedule) = crate::RedbTestController::checkpoint_schedule();
+    let (_scope, mut ports, _) =
+        crate::changelog_v3_control_tests::fixture_with_controller(controller);
+    append_audits(&mut ports, 1, 4);
+    schedule.arm(RedbCheckpointTestPoint::BeforeMaterialization);
+    {
+        let _lease = ports.shared.mutation_gate.acquire().unwrap();
+        assert_eq!(
+            ports
+                .shared
+                .start_async_checkpoint_for_direct_write()
+                .unwrap(),
+            journal_runtime::CheckpointStart::Started
+        );
+    }
+    schedule.wait(RedbCheckpointTestPoint::BeforeMaterialization);
+    // The next frame must rotate, which it cannot until the held checkpoint
+    // installs.
+    ports
+        .shared
+        .journal_runtime
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .reanchor_required = true;
+
+    let refused = |begin: Begin| {
+        let writer = RedbOperationalPorts {
+            shared: Arc::clone(&ports.shared),
+        };
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let deadline =
+            Instant::now() + WRITE_ADMISSION_REFUSAL_LEAD + std::time::Duration::from_millis(100);
+        let thread = std::thread::spawn(move || {
+            let result = begin(&writer, &WriteAdmissionWait::until(deadline));
+            let _ = sender.send((
+                result.map_err(|error| error.capacity_refusal()),
+                Instant::now(),
+            ));
+        });
+        // A watchdog, not synchronization: an unbounded wait never answers.
+        let Ok((result, answered)) = receiver.recv_timeout(std::time::Duration::from_secs(20))
+        else {
+            schedule.release(RedbCheckpointTestPoint::BeforeMaterialization);
+            thread.join().unwrap();
+            panic!("the rotation wait outlived its request deadline");
+        };
+        thread.join().unwrap();
+        assert_eq!(result, Err(Some(StorageCapacityRefusal::OverlayCeiling)));
+        assert!(answered >= deadline - WRITE_ADMISSION_REFUSAL_LEAD);
+    };
+    refused(|ports, wait| ports.begin_deferred_epoch_within(wait).map(drop));
+    refused(|ports, wait| {
+        ports
+            .begin_deferred_service_audit_write_within(wait)
+            .map(drop)
+    });
+
+    // The released checkpoint installs; the rotation proceeds and writes are
+    // admitted.
+    schedule.release(RedbCheckpointTestPoint::BeforeMaterialization);
+    append_audits(&mut ports, 5, 1);
+    assert!(!ports.shared.write_fenced.load(Ordering::Acquire));
+}

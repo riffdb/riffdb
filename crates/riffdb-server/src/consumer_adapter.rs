@@ -449,6 +449,13 @@ const fn mutation_result(result: EventConsumerTransitionResultV1) -> EventConsum
 }
 
 fn map_storage(error: riffdb_storage_api::StorageError) -> EventConsumerPortError {
+    // A refusal before durability for storage capacity keeps its cause
+    // (`ADR-0420` decision 8); an uncertain commit stays uncertain.
+    if let Some(reason) = error.capacity_refusal()
+        && error.kind() == StorageErrorKind::Unavailable
+    {
+        return EventConsumerPortError::StorageCapacity(reason);
+    }
     match error.kind() {
         StorageErrorKind::Unavailable | StorageErrorKind::LimitExceeded => {
             EventConsumerPortError::Unavailable
@@ -466,5 +473,31 @@ fn map_query_execution(
             EventConsumerPortError::Unavailable
         }
         _ => EventConsumerPortError::Integrity,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use riffdb_storage_api::{StorageCapacityRefusal, StorageError};
+
+    use super::*;
+
+    /// A consumer transition storage refuses for capacity keeps its cause
+    /// through the port: never the bare `Unavailable` the service answers as
+    /// `StorageUnavailable` (`ADR-0420` decision 8).
+    // req: TXN-042
+    #[test]
+    fn a_capacity_refusal_keeps_its_cause_through_the_consumer_port() {
+        for reason in [
+            StorageCapacityRefusal::OverlayCeiling,
+            StorageCapacityRefusal::StorageExhausted,
+        ] {
+            let mapped = map_storage(StorageError::capacity_refused(reason));
+            assert_eq!(mapped, EventConsumerPortError::StorageCapacity(reason));
+        }
+        assert_eq!(
+            map_storage(StorageError::new(StorageErrorKind::Unavailable, None)),
+            EventConsumerPortError::Unavailable
+        );
     }
 }

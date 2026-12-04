@@ -31,8 +31,9 @@ impl<'a> OutboxWrite<'a> {
     ) -> Result<Self, StorageError> {
         ports.refuse_transition_on_follower()?;
         let (access, sequenced) = if ports.standard_writer_journal_enabled() {
-            // Under Standard there is no direct fallback: a fenced or not yet
-            // open journal refuses the transition `Unavailable`.
+            // Under Standard there is no direct fallback: a fenced store
+            // refuses the transition with the fence's cause (`ADR-0420`
+            // decision 8), a not yet open journal `Unavailable`.
             let access = ports.begin_deferred_service_audit_write()?;
             let sequenced = access.sequenced_view()?;
             (access, Some(sequenced))

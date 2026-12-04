@@ -44903,7 +44903,24 @@ work_packages:
       storage_capacity_refusals_are_typed_and_logged,
       exhausted_storage_at_a_direct_commit_is_a_capacity_refusal,
       exhausted_storage_at_a_hardened_commit_is_a_capacity_refusal and
-      storage_capacity_refusals_keep_exact_wire_identity pass.
+      storage_capacity_refusals_keep_exact_wire_identity pass. Rebased onto WP-1012 (31c7500d6);
+      the admission wait uses WP-1012's CheckpointCompletion::wait_until, and WP-1012's paths were
+      re-checked for a refusal that drops its capacity cause. RED first on the rebased code, GREEN
+      after: a_rotation_wait_ends_at_the_request_deadline held the materializing checkpoint and
+      required a rotation, and the deferred epoch did not answer within a 20 s watchdog of its
+      125 ms deadline (GREEN: the epoch and the deferred service-audit write each refuse
+      OverlayCeiling at the deadline, and admit once the checkpoint installs, unfenced);
+      a_capacity_refusal_keeps_its_cause_through_the_consumer_port saw the server's consumer port
+      map both capacity refusals to bare Unavailable, which the service answers RDB-STORAGE-0101
+      (GREEN: EventConsumerPortError::StorageCapacity, answered with the typed refusal and
+      reported to RDB-LOG-0311); a_capacity_refusal_is_not_a_storage_warm_up saw the outbox
+      worker treat a capacity refusal of its recovery as storage warming, retried every 10 ms
+      without a warning (GREEN: the ordinary warning and 1 s backoff). Through a real daemon,
+      a_consumer_acknowledgement_under_a_capacity_fence_is_a_capacity_refusal leases a stream
+      event, exhausts storage at a checkpoint, and acknowledges: RDB-CAPACITY-0102, health
+      unchanged. It passed its refusal assertion on the unpatched code too, because the
+      acknowledgement's audit start is refused for capacity before the consumer port runs; it
+      is a regression guard, and the port gap is proven by the unit test above.
     decisions_taken:
     - Locator memory pool exhaustion (Budget::admit) is StorageCapacityExhausted, since retrying cannot
       succeed and retaining less is the remedy.
@@ -44948,6 +44965,34 @@ work_packages:
     - plan scope edit approved by the coordinator under delegated authority -
       templates/generators/typescript/client.ts.j2 and examples/** were added to allowed_paths for
       the TypeScript registry row and its regenerated clients.
+    - Provisional - a frame whose extent must rotate waits for the in-flight checkpoint with the
+      same deadline-bounded wait as the overlay admission (await_checkpoint_for_admission), in
+      the deferred epoch and the deferred maintenance and service-audit writes, and is refused
+      OverlayCeiling (RDB-CAPACITY-0101, retry_later) when it ends; the closed reason set has no
+      rotation member, and the pressure is the same in-flight checkpoint. The eight-wait bound
+      (MAX_ROTATION_CHECKPOINT_WAITS) still refuses Unavailable.
+    - Provisional - EventConsumerPortError gains StorageCapacity(reason): the server's consumer
+      port keeps a capacity refusal before durability, and the service answers it with the typed
+      refusal and reports it to RDB-LOG-0311. An uncertain commit with a capacity cause stays
+      OutcomeUnknown, as for commands.
+    - Provisional - an outbox recovery refused for storage capacity is not storage warming: the
+      worker warns and retries after 1 s, and the outbox component reports degraded as for any
+      recovery failure. Delivery state is internal; no public outbox write exists to refuse.
+    - Provisional - the remaining write sites that refused a fenced store as bare Unavailable now
+      refuse with the fence's cause: WP-1012's source journal write and source reclamation turn,
+      the follower acknowledgement hold write, the migration-witness barrier and the online
+      backup checkpoint pin. Follower mode, a non-Standard profile and source-mode admission keep
+      Unavailable, as do replication source reads (bootstrap custody, source usage census) that
+      refuse a fenced store, since decision 8 names writes.
+    - WP-1012's offline status view needs no change: it writes only to an in-memory view, which
+      refuses LimitExceeded when it outgrows its bound; no device capacity is involved.
+    hazards:
+    - Writes with no request deadline that wait for a checkpoint directly (the attributed
+      direct-write path without a WriteAdmissionWait, and the source reclamation turn) still
+      wait unbounded for its completion, as before this package.
+    - The acknowledgement test cannot reach the consumer port's capacity mapping through a daemon
+      while the audit start is refused first; WP-1018 moves the acknowledgement's audit pair into
+      its consumer frame, after which the daemon test exercises the port directly.
 
 - id: WP-1017
   name: Event consumers acknowledge a batch of leases in one request on every surface

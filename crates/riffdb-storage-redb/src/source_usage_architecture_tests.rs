@@ -873,9 +873,11 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // capacity cause and fenced writes refuse with it; no table recipe
         // changed. Renewed for the WP-1016 review: an overlay admission waits
         // off the lease until its request deadline and every fence names its
-        // cause; no table recipe changed.
+        // cause; no table recipe changed. Renewed for the WP-1016 rebase onto
+        // WP-1012: a rotation's wait for the in-flight checkpoint ends with
+        // the request deadline too; no table recipe changed.
         "store.rs",
-        "d2a84c774a3c3f8bbc6b25c8511a698be9453412709c017cef6962c70ff39f42",
+        "e5a7286cffc1c60f10c1a9791eaff832f2f43e2a91b6d4b277660781cee12c02",
     ),
     (
         // Renewed for WP-978 (ADR-0399): `SourceCreation::LegacyFixture`,

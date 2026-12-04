@@ -897,6 +897,10 @@ pub enum EventConsumerLeaseValidation {
 pub enum EventConsumerPortError {
     /// Bounded durable operation was unavailable.
     Unavailable,
+    /// Storage refused the transition before durability for capacity
+    /// (`ADR-0420` decision 8): answered with its typed refusal, never as
+    /// `StorageUnavailable`.
+    StorageCapacity(crate::StorageCapacityRefusal),
     /// Durable commit status could not be distinguished from rollback.
     OutcomeUnknown,
     /// Exact identity or durable semantic evidence disagreed.
@@ -1457,6 +1461,9 @@ async fn inspect_consumer(
         Ok(Err(EventConsumerPortError::OutcomeUnknown)) => {
             Err(PublicError::outcome_unknown().into())
         }
+        Ok(Err(EventConsumerPortError::StorageCapacity(reason))) => {
+            Err(service.storage_capacity_refusal(reason).into())
+        }
         Ok(Err(EventConsumerPortError::Unavailable)) | Err(PortDriverStopped) => {
             Err(PublicError::storage_unavailable().into())
         }
@@ -1790,6 +1797,9 @@ async fn submit_consumer_mutation(
         Ok(Err(EventConsumerPortError::OutcomeUnknown)) => {
             Err(PublicError::outcome_unknown().into())
         }
+        Ok(Err(EventConsumerPortError::StorageCapacity(reason))) => {
+            Err(service.storage_capacity_refusal(reason).into())
+        }
         Ok(Err(EventConsumerPortError::Unavailable)) | Err(PortDriverStopped) => {
             Err(PublicError::storage_unavailable().into())
         }
@@ -1857,6 +1867,9 @@ async fn submit_protected_consumer_lease(
         Ok(Ok(response)) => Ok(response),
         Ok(Err(EventConsumerPortError::OutcomeUnknown)) => {
             Err(PublicError::outcome_unknown().into())
+        }
+        Ok(Err(EventConsumerPortError::StorageCapacity(reason))) => {
+            Err(service.storage_capacity_refusal(reason).into())
         }
         Ok(Err(EventConsumerPortError::Unavailable)) | Err(PortDriverStopped) => {
             Err(PublicError::storage_unavailable().into())
@@ -1929,6 +1942,9 @@ async fn submit_protected_consumer_resolution(
         Ok(Ok(response)) => Ok(response),
         Ok(Err(EventConsumerPortError::OutcomeUnknown)) => {
             Err(PublicError::outcome_unknown().into())
+        }
+        Ok(Err(EventConsumerPortError::StorageCapacity(reason))) => {
+            Err(service.storage_capacity_refusal(reason).into())
         }
         Ok(Err(EventConsumerPortError::Unavailable)) | Err(PortDriverStopped) => {
             Err(PublicError::storage_unavailable().into())

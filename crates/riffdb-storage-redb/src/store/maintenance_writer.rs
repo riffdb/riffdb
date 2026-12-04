@@ -891,9 +891,10 @@ impl SharedRedb {
             crate::composite_view::RedbCompositeReadView,
         >,
     ) -> Result<RedbWriteAccess, StorageError> {
-        if self.write_fenced.load(Ordering::Acquire)
-            || self.is_follower_mode()
-            || self.application_commit_profile != RedbCommitProfile::Standard
+        if self.write_fenced.load(Ordering::Acquire) {
+            return Err(self.fenced_write_refusal());
+        }
+        if self.is_follower_mode() || self.application_commit_profile != RedbCommitProfile::Standard
         {
             return Err(storage_error(StorageErrorKind::Unavailable));
         }

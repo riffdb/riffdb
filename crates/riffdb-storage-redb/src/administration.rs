@@ -1075,7 +1075,7 @@ impl RedbOperationalPorts {
             .write_fenced
             .load(std::sync::atomic::Ordering::Acquire)
         {
-            return Err(storage_error(StorageErrorKind::Unavailable));
+            return Err(self.shared.fenced_write_refusal());
         }
         self.shared.publish_pending_journal_prefix()?;
         self.shared

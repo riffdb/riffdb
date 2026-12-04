@@ -30,7 +30,10 @@ impl SharedRedb {
     }
 
     pub(super) fn prepare_online_source_root(self: &Arc<Self>) -> Result<Readiness, StorageError> {
-        if self.write_fenced.load(Ordering::Acquire) || self.is_follower_mode() {
+        if self.write_fenced.load(Ordering::Acquire) {
+            return Err(self.fenced_write_refusal());
+        }
+        if self.is_follower_mode() {
             return Err(storage_error(StorageErrorKind::Unavailable));
         }
         // Check before capturing a root: that operation can otherwise wait for

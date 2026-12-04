@@ -47,7 +47,10 @@ impl ReplicationSourceControl {
             return Err(Refusal::InvalidPosition);
         }
         self.prepared_acknowledgement = None;
-        if self.shared.write_fenced.load(Ordering::Acquire) || self.shared.is_follower_mode() {
+        if self.shared.write_fenced.load(Ordering::Acquire) {
+            return Err(self.shared.fenced_write_refusal().into());
+        }
+        if self.shared.is_follower_mode() {
             return Err(storage_error(StorageErrorKind::Unavailable).into());
         }
         self.rebase_carried_hold_advance()?;

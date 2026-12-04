@@ -200,6 +200,375 @@ async fn exhausted_storage_at_a_hardened_commit_is_a_capacity_refusal() -> TestR
     restart_and_verify(&mut database, &acknowledged).await
 }
 
+/// An event-consumer acknowledgement is a journaled transition (`ADR-0418`),
+/// not a command. One that meets the write fence exhausted storage set is
+/// refused for capacity like any write, never as `StorageUnavailable`, and
+/// the daemon stays ready.
+// req: TXN-042, REC-001
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_consumer_acknowledgement_under_a_capacity_fence_is_a_capacity_refusal() -> TestResult<()>
+{
+    let mut database = Database::new("storage-capacity-consumer", Profile::Standard)?;
+    let exhausted_arm = database.root.join("storage-exhausted.arm");
+    let daemon = Daemon::spawn(
+        &database,
+        &[
+            (STORAGE_EXHAUSTED_ARM, path_str(&exhausted_arm)?),
+            (SCHEDULED_CHECKPOINT_TRANSITIONS, SCHEDULED_TRANSITIONS),
+        ],
+    )?;
+    let address = daemon.address()?;
+    database
+        .bootstrap_and_deploy_source(address, consumer::STREAMABLE_BUDGET_CONTRACT)
+        .await?;
+    let root = database.authenticated()?;
+    let mut client = connect(address).await?;
+    let mut ordinal = 0;
+    consumer::create_budget(&mut client, &root).await?;
+    while ordinal < 4 {
+        consumer::allocate(&mut client, &root, ordinal)
+            .await?
+            .map_err(|codes| failure(format!("allocation {ordinal} refused: {codes:?}")))?;
+        ordinal += 1;
+    }
+    let consumer = consumer::capability(&mut client, &root).await?;
+    let leased = consumer::pull(&consumer, &mut client).await?;
+    let first = leased
+        .into_iter()
+        .next()
+        .ok_or_else(|| failure("the consumer leased no event"))?;
+
+    // The stream's outbox has no destination here, so the daemon reports
+    // degraded before any refusal; the refusal must not change it.
+    let before = health_status(address, &root).await?;
+    // Exhausted storage: a scheduled checkpoint's redb commit fails as a
+    // full device reports it and fences writes with that cause.
+    std::fs::write(&exhausted_arm, b"armed")?;
+    let mut refused = None;
+    while refused.is_none() {
+        if ordinal >= MAX_WRITES_BEFORE_REFUSAL {
+            return Err(failure("no allocation was refused on exhausted storage"));
+        }
+        refused = consumer::allocate(&mut client, &root, ordinal).await?.err();
+        ordinal += 1;
+    }
+    let after = consumer::allocate(&mut client, &root, ordinal)
+        .await?
+        .err()
+        .ok_or_else(|| failure("an allocation committed after a capacity refusal"))?;
+    assert_refusals(&[after], &[STORAGE_CAPACITY_EXHAUSTED])?;
+
+    let acknowledgement = consumer::acknowledge(&consumer, &mut client, first).await?;
+    assert_refusals(&[acknowledgement], &[STORAGE_CAPACITY_EXHAUSTED])
+        .map_err(|error| failure(format!("{error}; daemon: {}", daemon.tail())))?;
+    let after = health_status(address, &root).await?;
+    if after != before {
+        return Err(failure(format!(
+            "a capacity refusal changed health from {before:?} to {after:?}"
+        )));
+    }
+    drop(daemon);
+    std::fs::remove_file(&exhausted_arm)?;
+    Ok(())
+}
+
+/// The streamable budget contract, its event stream and one consumer of it.
+mod consumer {
+    use riffdb_client_rust::generated::GeneratedCommand;
+    use riffdb_client_rust::generated::legal_spend::{
+        AllocateBudget, Amount, CONTRACT_LINEAGE, CreateBudget,
+    };
+    use riffdb_client_rust::{
+        BearerCredential, CallMetadata, RiffDbClient, generate_capability_id,
+    };
+    use riffdb_proto::v1;
+
+    use super::support::*;
+
+    pub(super) const STREAMABLE_BUDGET_CONTRACT: &str =
+        include_str!("../grpc/fixtures/budget_streamable.riff");
+    const STREAM_MODULE: &str = include_str!("../grpc/fixtures/budget_allocations.riffr");
+    const STREAM_OPERATION: &str = "BudgetAllocations";
+    const NAME: &str = "capacity-consumer";
+    const ORGANIZATION: [u8; 16] = [0x5c; 16];
+    const LEASE_SECONDS: u64 = 30;
+
+    pub(super) struct Consumer {
+        module_hash: Vec<u8>,
+        metadata: CallMetadata,
+    }
+
+    pub(super) struct Leased {
+        event_id: v1::EventId,
+        token: Vec<u8>,
+        history_incarnation: u64,
+    }
+
+    pub(super) async fn create_budget(
+        client: &mut RiffDbClient,
+        root: &CallMetadata,
+    ) -> TestResult<()> {
+        let command = CreateBudget {
+            idempotency_key: "capacity-consumer-budget".to_owned(),
+            organization_id: ORGANIZATION,
+            fiscal_year: 2027,
+            approved_amount: Amount::from_minor_units(1_000_000_000)
+                .ok_or_else(|| failure("the approval does not fit"))?,
+        };
+        execute(client, &command, root)
+            .await?
+            .map(drop)
+            .map_err(|codes| failure(format!("the budget was refused: {codes:?}")))
+    }
+
+    /// One allocation: its commit sequence, or the refusal's SDK codes.
+    pub(super) async fn allocate(
+        client: &mut RiffDbClient,
+        root: &CallMetadata,
+        ordinal: u64,
+    ) -> TestResult<Result<u64, Vec<String>>> {
+        let mut matter_id = [0x4f_u8; 16];
+        matter_id[8..].copy_from_slice(&ordinal.to_be_bytes());
+        let command = AllocateBudget {
+            idempotency_key: format!("capacity-consumer-allocation-{ordinal}"),
+            organization_id: ORGANIZATION,
+            fiscal_year: 2027,
+            matter_id,
+            amount: Amount::from_minor_units(100)
+                .ok_or_else(|| failure("the amount does not fit"))?,
+        };
+        execute(client, &command, root).await
+    }
+
+    /// Executes a generated command without decoding its outcome: the
+    /// streamable contract numbers its outcome types apart from the
+    /// generated budget contract.
+    async fn execute(
+        client: &mut RiffDbClient,
+        command: &impl GeneratedCommand,
+        metadata: &CallMetadata,
+    ) -> TestResult<Result<u64, Vec<String>>> {
+        let command = command
+            .idempotent_command()
+            .map_err(|error| failure(format!("command shape: {error:?}")))?;
+        let response = tokio::time::timeout(
+            RPC_TIMEOUT,
+            client.execute_with_retry(&command, one_attempt(), metadata),
+        )
+        .await
+        .map_err(|_| failure("a command was neither committed nor refused"))?;
+        match response {
+            Ok(response)
+                if response.status
+                    == v1::execute_command_response::CompletionStatus::Committed as i32 =>
+            {
+                Ok(Ok(response.commit_sequence))
+            }
+            Ok(response) => Err(failure(format!(
+                "a command completed as {}",
+                response.status
+            ))),
+            Err(error) => Ok(Err(super::client_codes(&error))),
+        }
+    }
+
+    fn selection(consumer: &Consumer) -> v1::EventConsumerSelection {
+        v1::EventConsumerSelection {
+            reactive_module_hash: consumer.module_hash.clone(),
+            operation_name: STREAM_OPERATION.to_owned(),
+            parameters: vec![v1::EventConsumerParameter {
+                name: "organization_id".to_owned(),
+                value: Some(v1::Value {
+                    kind: Some(v1::value::Kind::UuidValue(ORGANIZATION.to_vec())),
+                }),
+            }],
+            consumer_name: NAME.to_owned(),
+        }
+    }
+
+    /// Publishes the stream module and mints a capability that may consume
+    /// its stream.
+    pub(super) async fn capability(
+        client: &mut RiffDbClient,
+        root: &CallMetadata,
+    ) -> TestResult<Consumer> {
+        // Redeploying the active source names the active contract.
+        let redeployment = rpc(
+            "contract redeployment",
+            client.deploy_contract(
+                v1::DeployContractRequest {
+                    request_id: request_id()?,
+                    source: STREAMABLE_BUDGET_CONTRACT.to_owned(),
+                    expected_active_version: None,
+                    expected_active_bundle_hash: Vec::new(),
+                    expected_candidate_bundle_hash: Vec::new(),
+                    retire_serving_versions_before: None,
+                },
+                root,
+            ),
+        )
+        .await?;
+        let Some(v1::deploy_contract_response::Result::AlreadyActive(active)) = redeployment.result
+        else {
+            return Err(failure("the redeployment did not name the active contract"));
+        };
+        let publication = rpc(
+            "stream module publication",
+            client.deploy_reactive_module(
+                riffdb_client_rust::app_v1::DeployReactiveModuleRequest {
+                    contract: Some(riffdb_client_rust::app_v1::ContractSelector {
+                        lineage: active.contract_lineage,
+                        version: active.contract_version,
+                        bundle_hash: active.bundle_hash,
+                    }),
+                    source: STREAM_MODULE.to_owned(),
+                    query_module_hashes: Vec::new(),
+                    request_id: request_id()?,
+                },
+                root,
+            ),
+        )
+        .await?;
+        let module_hash = publication
+            .module
+            .ok_or_else(|| failure("the stream module was not published"))?
+            .module_hash;
+        use v1::capability_permission::Permission;
+        let operation = v1::ReactiveOperationPermission {
+            contract_lineage: CONTRACT_LINEAGE.to_owned(),
+            reactive_module_hash: module_hash.clone(),
+            operation_name: STREAM_OPERATION.to_owned(),
+        };
+        let created = rpc(
+            "consumer capability",
+            client.create_capability(
+                v1::CreateCapabilityRequest {
+                    request_id: request_id()?,
+                    mode: v1::CapabilityCreateMode::Normal as i32,
+                    capability_id: generate_capability_id()?.into_bytes().to_vec(),
+                    principal_id: NAME.to_owned(),
+                    actor_kind: v1::ActorKind::Human as i32,
+                    requested_lifetime_seconds: CAPABILITY_LIFETIME_SECONDS,
+                    audiences: vec![AUDIENCE.to_owned()],
+                    grant: Some(v1::CapabilityGrant {
+                        tenant_scope: Some(v1::TenantScope {
+                            scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),
+                        }),
+                        partition_scope: Some(v1::PartitionScope {
+                            scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
+                        }),
+                        permissions: vec![
+                            v1::CapabilityPermission {
+                                permission: Some(Permission::ReadHealth(v1::Unit {})),
+                            },
+                            v1::CapabilityPermission {
+                                permission: Some(Permission::ConsumeEventStream(operation)),
+                            },
+                        ],
+                        field_visibility: vec![v1::EntityFieldVisibility {
+                            contract_lineage: CONTRACT_LINEAGE.to_owned(),
+                            entity_type_id: 1,
+                            field_ids: vec![1, 2, 3, 4, 5],
+                            secret_field_ids: Vec::new(),
+                        }],
+                        max_scan_rows: 100,
+                        ..Default::default()
+                    }),
+                },
+                root,
+            ),
+        )
+        .await?;
+        let Some(v1::create_capability_response::Result::Normal(result)) = created.result else {
+            return Err(failure(
+                "the consumer capability used the wrong result family",
+            ));
+        };
+        let Some(v1::normal_create_capability_result::Result::Created(created)) = result.result
+        else {
+            return Err(failure("the consumer capability was not created"));
+        };
+        Ok(Consumer {
+            module_hash,
+            metadata: CallMetadata::authenticated(BearerCredential::new(&created.token)?),
+        })
+    }
+
+    /// Leases the stream's first events.
+    pub(super) async fn pull(
+        consumer: &Consumer,
+        client: &mut RiffDbClient,
+    ) -> TestResult<Vec<Leased>> {
+        let response = rpc(
+            "consumer pull",
+            client.consume_event_stream(
+                v1::ConsumeEventStreamRequest {
+                    request_id: request_id()?,
+                    selection: Some(selection(consumer)),
+                    batch_limit: 4,
+                    in_flight_limit: 4,
+                    lease_seconds: LEASE_SECONDS,
+                    maximum_wait_nanos: 0,
+                    progress_cursor: Vec::new(),
+                },
+                &consumer.metadata,
+            ),
+        )
+        .await?;
+        let incarnation = response
+            .status
+            .as_ref()
+            .map_or(0, |status| status.history_incarnation);
+        response
+            .events
+            .into_iter()
+            .map(|consumed| {
+                let event = consumed
+                    .event
+                    .ok_or_else(|| failure("a consumed event has no body"))?;
+                Ok(Leased {
+                    event_id: event
+                        .event_id
+                        .ok_or_else(|| failure("a consumed event has no id"))?,
+                    token: consumed.lease_token,
+                    history_incarnation: event.history_incarnation.max(incarnation),
+                })
+            })
+            .collect()
+    }
+
+    /// Acknowledges `leased`; returns the refusal's SDK codes. An
+    /// acknowledgement that is applied is a failure.
+    pub(super) async fn acknowledge(
+        consumer: &Consumer,
+        client: &mut RiffDbClient,
+        leased: Leased,
+    ) -> TestResult<Vec<String>> {
+        let answer = tokio::time::timeout(
+            RPC_TIMEOUT,
+            client.acknowledge_event_stream(
+                v1::AcknowledgeEventStreamRequest {
+                    request_id: request_id()?,
+                    selection: Some(selection(consumer)),
+                    event_id: Some(leased.event_id),
+                    lease_token: leased.token,
+                    history_incarnation: leased.history_incarnation,
+                },
+                &consumer.metadata,
+            ),
+        )
+        .await
+        .map_err(|_| failure("the acknowledgement was neither applied nor refused"))?;
+        match answer {
+            Ok(response) => Err(failure(format!(
+                "an acknowledgement answered {} on exhausted storage",
+                response.result
+            ))),
+            Err(error) => Ok(super::client_codes(&error)),
+        }
+    }
+}
+
 /// Acknowledged writes are untouched: a restart without the fixture replays
 /// every one of them at its original sequence, and new writes commit.
 async fn restart_and_verify(
@@ -325,6 +694,20 @@ async fn create_capability(
 }
 
 async fn assert_ready(address: SocketAddr, metadata: &CallMetadata) -> TestResult<()> {
+    let status = health_status(address, metadata).await?;
+    if status.0 != v1::HealthStatus::Ready as i32 {
+        return Err(failure(format!(
+            "capacity refusals stopped readiness: {status:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// The daemon's overall health status and each component's, in order.
+async fn health_status(
+    address: SocketAddr,
+    metadata: &CallMetadata,
+) -> TestResult<(i32, Vec<(i32, i32)>)> {
     let mut client: RiffDbClient = connect(address).await?;
     let health = client
         .health(
@@ -337,12 +720,14 @@ async fn assert_ready(address: SocketAddr, metadata: &CallMetadata) -> TestResul
     let Some(v1::health_response::Result::Authenticated(health)) = health.result else {
         return Err(failure("authenticated health"));
     };
-    if health.status != v1::HealthStatus::Ready as i32 {
-        return Err(failure(format!(
-            "capacity refusals stopped readiness: {health:?}"
-        )));
-    }
-    Ok(())
+    Ok((
+        health.status,
+        health
+            .components
+            .iter()
+            .map(|component| (component.component, component.status))
+            .collect(),
+    ))
 }
 
 /// The registry codes an SDK caller can read from a refusal: the

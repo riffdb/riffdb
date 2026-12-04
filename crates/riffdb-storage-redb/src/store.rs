@@ -4107,14 +4107,16 @@ impl RedbOperationalPorts {
                 .drain_pending_prefix_for_checkpoint_if_needed()?;
             self.shared.poll_async_checkpoint_locked(false)?;
             // A full extent rotates only once the in-flight checkpoint
-            // installs; its frame waits off the lease (ADR-0417 decision 3).
+            // installs; its frame waits off the lease (ADR-0417 decision 3)
+            // until `wait` ends, and is then refused as overload (ADR-0420
+            // decision 8).
             if let Some(completion) = self.shared.rotation_wait_for_checkpoint()? {
                 drop(lease);
                 checkpoint_waits += 1;
                 if checkpoint_waits > MAX_ROTATION_CHECKPOINT_WAITS {
                     return Err(storage_error(StorageErrorKind::Unavailable));
                 }
-                let _ = completion.poll(true);
+                await_checkpoint_for_admission(&completion, wait)?;
                 continue;
             }
             self.shared.maybe_start_async_checkpoint()?;
@@ -4254,14 +4256,15 @@ impl RedbOperationalPorts {
             self.shared.poll_async_checkpoint_locked(false)?;
             // A full extent rotates only once the in-flight checkpoint
             // installs; the frame waits off the lease and retries, a bounded
-            // number of times (ADR-0417 decision 3).
+            // number of times (ADR-0417 decision 3), each wait ending with
+            // `wait` as overload (ADR-0420 decision 8).
             if let Some(completion) = self.shared.rotation_wait_for_checkpoint()? {
                 drop(lease);
                 checkpoint_waits += 1;
                 if checkpoint_waits > MAX_ROTATION_CHECKPOINT_WAITS {
                     return Err(storage_error(StorageErrorKind::Unavailable));
                 }
-                let _ = completion.poll(true);
+                await_checkpoint_for_admission(&completion, wait)?;
                 continue;
             }
             self.shared.maybe_start_async_checkpoint()?;
