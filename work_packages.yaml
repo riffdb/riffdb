@@ -39024,8 +39024,7 @@ work_packages:
       ./scripts/acceptance --wp WP-971 at 56274ee44 passes 21 of 24 steps (nextest 1,193 of
       1,194); the three failures are the known missing-tsc ones outside this package
       (zero_downtime_evolution, the handbook's TypeScript recipes, check-generated's TypeScript
-      syntax step). check-requirement-coverage (880 of 880 claimed once
-      a6559b6c3 tags CPC-018), check-adr-obligations (357 of 357 proven), and
+      syntax step). check-requirement-coverage, check-adr-obligations, and
       check-acceptance-commits pass.
     decisions_taken:
       - The local gate has no control plane (ADR-0387 is unmerged), so profile A runs a
@@ -43190,8 +43189,7 @@ work_packages:
       follower_scalar_and_vector_views_match_primary_after_advance_and_restart passes.
       ./scripts/acceptance --wp WP-1004 at the review-round head, rebased on 7e953c0b3, ran 17
       steps; 14 pass, including check-allowed-paths, fmt, clippy -D warnings over the 7 touched
-      and dependent crates, check-requirement-coverage (880 of 880 claimed once
-      a6559b6c3 tags CPC-018), check-adr-obligations (357 of 357 proven),
+      and dependent crates, check-requirement-coverage, check-adr-obligations,
       check-acceptance-commits, version topology, and the file-size, panic and print guards.
       nextest ran 2454 tests with 3 failures: zero_downtime_evolution (tsc not installed), and
       history_oracle_accepts_a_clean_two_node_history and
