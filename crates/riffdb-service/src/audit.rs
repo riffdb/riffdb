@@ -1109,6 +1109,12 @@ mod tests {
                     | ServiceOperationV1::PromoteFollower
             ) {
                 follower_targets()
+            } else if operation == ServiceOperationV1::ChangeCluster {
+                ServiceAuditTargetsV1::new([ServiceAuditTargetV1::ClusterChange(
+                    riffdb_types::ClusterChangeAuditTargetV1::new(8, 2, 0, false)
+                        .expect("a switchover target"),
+                )])
+                .expect("one target")
             } else {
                 ServiceAuditTargetsV1::empty()
             },

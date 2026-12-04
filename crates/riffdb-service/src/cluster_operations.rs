@@ -195,6 +195,43 @@ pub enum ClusterChange {
     SwitchoverTo(NonZeroU64),
 }
 
+/// The audit target naming `change` (ADR-0387 Amendment 6 item 1): its
+/// `ChangeClusterRequest` field number, the node it names, `replace`'s
+/// learner and `promote`'s `accept_loss`; cluster status names none.
+fn cluster_audit_targets(
+    service: &RiffDbServiceInner,
+    change: Option<&ClusterChange>,
+) -> ServiceResult<ServiceAuditTargetsV1> {
+    let Some(change) = change else {
+        return Ok(ServiceAuditTargetsV1::empty());
+    };
+    let (arm, node, second, accept_loss) = match change {
+        ClusterChange::AddLearner { .. } => (2, 0, 0, false),
+        ClusterChange::PromoteLearner(node) => (3, node.get(), 0, false),
+        ClusterChange::RemoveMember(node) => (4, node.get(), 0, false),
+        ClusterChange::ReplaceVoter { voter, learner } => (5, voter.get(), learner.get(), false),
+        ClusterChange::SetPolicy(_) => (6, 0, 0, false),
+        ClusterChange::Initialize(_) => (7, 0, 0, false),
+        ClusterChange::SwitchoverTo(node) => (8, node.get(), 0, false),
+        ClusterChange::RebootstrapMember(node) => (9, node.get(), 0, false),
+        ClusterChange::Promote {
+            target,
+            accept_loss,
+        } => (10, target.get(), 0, *accept_loss),
+    };
+    riffdb_types::ClusterChangeAuditTargetV1::new(arm, node, second, accept_loss)
+        .ok()
+        .and_then(|target| {
+            ServiceAuditTargetsV1::new([riffdb_types::ServiceAuditTargetV1::ClusterChange(target)])
+                .ok()
+        })
+        .ok_or_else(|| {
+            service
+                .maintenance_internal_failure(MaintenanceInternalDefect::ProofMismatch)
+                .into()
+        })
+}
+
 /// A checked `ChangeCluster` request.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ChangeClusterRequest {
@@ -391,12 +428,12 @@ impl RiffDbService {
         } else {
             ServiceOperationV1::GetClusterStatus
         };
-        let status = change.is_none();
+        let checked = change.clone();
         let admitted = self.spawn_follower_unaudited_operation(
             context.control().fork(),
             operation,
             ingress,
-            async move { authorize_follower_promotion(service, context, status).await },
+            async move { authorize_follower_promotion(service, context, checked.as_ref()).await },
         );
         Box::pin(async move {
             let port = match admitted.await? {
@@ -445,8 +482,9 @@ pub(crate) enum ClusterPromotionAdmission {
 async fn authorize_follower_promotion(
     service: Arc<RiffDbServiceInner>,
     context: RequestContext,
-    status: bool,
+    change: Option<&ClusterChange>,
 ) -> ServiceResult<ClusterPromotionAdmission> {
+    let status = change.is_none();
     if context.control().is_cancelled() {
         return Err(ServiceFailure::Cancelled);
     }
@@ -464,12 +502,9 @@ async fn authorize_follower_promotion(
             AuditClass::ControlPlaneMutation,
         )
     };
+    let targets = cluster_audit_targets(&service, change)?;
     let begun = service
-        .begin_follower_unaudited_invocation(
-            &context,
-            policy.clone(),
-            ServiceAuditTargetsV1::empty(),
-        )
+        .begin_follower_unaudited_invocation(&context, policy.clone(), targets)
         .await?;
     validate_authorization(&service, begun.initial_authorization(), &policy, class)?;
     let Some(port) = service
@@ -522,18 +557,17 @@ async fn run(
         Some(ClusterChange::RebootstrapMember(_) | ClusterChange::SwitchoverTo(_))
     );
     let switchover = matches!(change, Some(ClusterChange::SwitchoverTo(_)));
+    // ADR-0387 Amendment 6: the audit names the change, so a replay matches
+    // its `Started` row only under the same change, and a reused
+    // `request_id` with another change is refused `IDEMPOTENCY_KEY_REUSE`.
+    let targets = cluster_audit_targets(&service, change.as_ref())?;
     let begun = if replayable {
         service
-            .begin_replayable_invocation(&context, policy.clone(), ServiceAuditTargetsV1::empty())
+            .begin_replayable_invocation(&context, policy.clone(), targets)
             .await?
     } else {
         service
-            .begin_invocation(
-                &context,
-                policy.clone(),
-                ServiceAuditTargetsV1::empty(),
-                AuditScope::Intrinsic,
-            )
+            .begin_invocation(&context, policy.clone(), targets, AuditScope::Intrinsic)
             .await?
     };
     let mutation = change.is_some();

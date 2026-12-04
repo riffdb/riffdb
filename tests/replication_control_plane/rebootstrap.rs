@@ -427,7 +427,7 @@ async fn a_rebootstrap_permission_survives_a_primary_kill_and_is_consumed_once()
 /// that is not the designated primary refuses it: a follower answers
 /// `FollowerMode`, as for every arm but `cluster promote` (ADR-0387
 /// Amendment 3 item 6). RED: the arm does not exist.
-// req: CPC-011
+// req: CPC-011, CPC-013
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn follower_rebootstrap_is_refused_for_application_roles_and_served_only_by_the_leader() {
     let deadline = Instant::now() + 4 * GROUP_TIMEOUT;
@@ -516,7 +516,7 @@ async fn rebootstrap_answer(
 /// replayed under a request id whose permission names another node is
 /// refused `IDEMPOTENCY_KEY_REUSE`, never answered as done, and grants
 /// nothing. RED: the replay answered the other node's permission as done.
-// req: CPC-011
+// req: CPC-011, CPC-013
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reused_rebootstrap_request_id_for_another_member_is_refused() {
     let deadline = Instant::now() + 4 * GROUP_TIMEOUT;

@@ -676,3 +676,75 @@ async fn a_switchover_whose_transfer_fails_reverts_and_the_primary_resumes() {
     voters.stop(1);
     voters.stop(2);
 }
+
+/// ADR-0387 Amendment 6 item 6: a switchover's request id reused, on the
+/// target that continued its history, for a switchover to another node is
+/// refused `IDEMPOTENCY_KEY_REUSE`, writes nothing, and leaves the target
+/// designated; the same request id and target still answers done. RED: the
+/// reused id replayed the first switchover's `Started` row and ran a new
+/// switchover to node 3 under it, answered `TARGET_BEHIND`.
+// req: CPC-013
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reused_switchover_request_id_with_another_target_is_refused() {
+    let deadline = Instant::now() + 10 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare_with(0xad, true).await;
+    voters.form(&[], deadline).await;
+    let written = released_on(&voters, 1, 0xad, deadline)
+        .await
+        .commit_sequence
+        .unwrap();
+    super::deposed::applied_by_both(&voters, written, deadline).await;
+    let request = loop {
+        let request = fresh_request_id();
+        let answer = switchover(&voters, 1, 2, request.clone()).await;
+        if !matches!(answer, Ok(Err(v1::ClusterRefusal::TargetBehind))) {
+            assert_eq!(
+                answer
+                    .expect("the primary answers")
+                    .expect("the switchover is served")
+                    .designated_node_id,
+                2
+            );
+            break request;
+        }
+        assert!(Instant::now() < deadline, "node 2 never caught up");
+    };
+    let (target, _) = primary_among(&voters, &[2], deadline).await;
+    assert_eq!(target, 2);
+    // Asked on the target under the same request id, naming node 3.
+    let reused = loop {
+        let answer = switchover(&voters, 2, 3, request.clone()).await;
+        let transient = matches!(
+            &answer,
+            Err(error) if error.public_error().is_some_and(|public| matches!(
+                public.kind(),
+                riffdb_errors::PublicErrorKind::StorageUnavailable
+                    | riffdb_errors::PublicErrorKind::Overloaded
+            ))
+        );
+        if !transient {
+            break answer;
+        }
+        assert!(Instant::now() < deadline, "node 2 never served");
+    };
+    let refused = reused.expect_err("a reused request id for another target is refused");
+    assert_eq!(
+        refused.public_error().map(|error| error.kind()),
+        Some(riffdb_errors::PublicErrorKind::IdempotencyKeyReuse),
+        "{refused:?}"
+    );
+    let (still, status) = primary_among(&voters, &[2, 3], deadline).await;
+    assert_eq!((still, status.designated_node_id), (2, 2));
+    // The same request id and target is the original switchover's replay.
+    assert_eq!(
+        switchover(&voters, 2, 2, request)
+            .await
+            .expect("node 2 answers")
+            .expect("the replay answers done")
+            .designated_node_id,
+        2
+    );
+    voters.stop(3);
+    voters.stop(1);
+    voters.stop(2);
+}

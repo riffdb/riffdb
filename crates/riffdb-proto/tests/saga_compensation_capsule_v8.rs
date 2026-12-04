@@ -17,14 +17,14 @@ fn compensation_successors_have_distinct_compact_identities_and_freeze_their_pre
             "StoredCommandCapsuleV7",
             54,
             "60e4309b8e6fb1d82d3a561c68e84ae2ccaac9dd32071aa55b7553b2b9f649e4",
-            "5fb6c52e2bb9dcef8b101ca108b6175aac77b94952c5d724284ab898e26e062a",
+            "d92b574f523ef06b55c7f304dda404e8dc7a715042905c0c71cb2d637b6a7400",
         ),
         (
             "StoredCommandSegmentV7",
             "StoredCommandSegmentV6",
             55,
             "88bdb1e78b982d5a422d464d0a1c650f59c637f349388dae61a8bfc6b487ded7",
-            "da23246a339ec62becdde822f43cf9e61a0561b13bab531b0e7967c814939ed0",
+            "8c866a0c4b9358957d1837f29b3a0bc1c0ae0fa50bc3146072db2e8bc0988703",
         ),
     ] {
         let new = format!("riffdb.storage.v1.{new}");
@@ -51,6 +51,6 @@ fn the_saga_audit_record_is_registered_at_its_own_compact_identity() {
     assert_eq!((record.compact_tag(), record.schema_revision()), (22, 5));
     assert_eq!(
         hex(record.schema_hash().as_bytes()),
-        "888a38707d67600ae74ad801bf3389fd2de2bbef429abb6bda9ef5a65861b9f7"
+        "5d790ccec01b03916067d95b3ae64add4b0b762fea881b2ffd402bccfdf5bf94"
     );
 }

@@ -155,7 +155,8 @@ pub(super) fn target_to_proto_v2(
         ServiceAuditTargetV1::Capability(id) => Target::CapabilityId(id.as_bytes().to_vec()),
         ServiceAuditTargetV1::ReplicationFollower(_)
         | ServiceAuditTargetV1::SagaCompensation(_)
-        | ServiceAuditTargetV1::SagaAbandon(_) => {
+        | ServiceAuditTargetV1::SagaAbandon(_)
+        | ServiceAuditTargetV1::ClusterChange(_) => {
             return Err(DurableCodecError::invariant());
         }
         ServiceAuditTargetV1::EventConsumer {
@@ -223,7 +224,8 @@ fn target_to_proto_v1(
         ServiceAuditTargetV1::EventConsumer { .. }
         | ServiceAuditTargetV1::ReplicationFollower(_)
         | ServiceAuditTargetV1::SagaCompensation(_)
-        | ServiceAuditTargetV1::SagaAbandon(_) => {
+        | ServiceAuditTargetV1::SagaAbandon(_)
+        | ServiceAuditTargetV1::ClusterChange(_) => {
             return Err(DurableCodecError::invariant());
         }
     };
@@ -377,9 +379,10 @@ pub fn encode_service_audit_record_current(
         .targets()
         .as_slice()
         .iter()
-        .any(super::is_saga_audit_target)
+        .any(super::is_v5_audit_target)
     {
-        // Saga targets exist only on catalog V3 stores (`ADR-0381`).
+        // Saga targets exist only on catalog V3 stores (`ADR-0381`); a
+        // cluster-change target on any store (`ADR-0387` Amendment 6).
         super::encode_service_audit_record_v5(value)
     } else if value.ingress() == ServiceIngressKindV1::RestHttp {
         super::encode_service_audit_record_v4(value)

@@ -689,7 +689,7 @@ fn storage_source_import_and_type_inventory_is_exact() {
             .iter()
             .map(|file| file.message_type.len())
             .sum::<usize>(),
-        245,
+        246,
         "exact top-level semantic messages, StoredEnvelope and registry support"
     );
     assert_eq!(
@@ -1922,6 +1922,7 @@ fn closed_oneof_and_enum_registries_are_exact() {
                     ("replication_follower", 11),
                     ("saga_compensation", 12),
                     ("saga_abandon", 13),
+                    ("cluster_change", 14),
                 ],
             ),
             (

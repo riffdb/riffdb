@@ -398,7 +398,9 @@ follower. While the hand-off is recorded and not yet reverted,
 `cluster status` and a switchover retry are still served. A member that opens
 the former primary's history at a position past the hand-off is refused
 `history_diverged`. The command is replayable by its request id;
-a retry once the target is designated returns its status unchanged.
+a retry once the target is designated returns its status unchanged, and a
+request id reused with another target, or for any other cluster change, is
+refused as idempotency-key reuse (`RDB-COMMAND-0101`) with nothing written.
 
 Run it with the same administrative authority as every cluster change.
 Application roles are refused, and a member that is not the designated

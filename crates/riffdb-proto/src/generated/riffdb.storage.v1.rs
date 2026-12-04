@@ -5096,6 +5096,17 @@ impl ServiceIngressKindV2 {
         }
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ClusterChangeAuditTargetV1 {
+    #[prost(uint32, tag = "1")]
+    pub arm: u32,
+    #[prost(uint64, tag = "2")]
+    pub node_id: u64,
+    #[prost(uint64, tag = "3")]
+    pub second_node_id: u64,
+    #[prost(bool, tag = "4")]
+    pub accept_loss: bool,
+}
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct SagaCompensationAuditTargetV1 {
     #[prost(bytes = "vec", tag = "1")]
@@ -5120,7 +5131,7 @@ pub struct SagaAbandonAuditTargetV1 {
 pub struct ServiceAuditTargetV4 {
     #[prost(
         oneof = "service_audit_target_v4::Target",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14"
     )]
     pub target: ::core::option::Option<service_audit_target_v4::Target>,
 }
@@ -5154,6 +5165,8 @@ pub mod service_audit_target_v4 {
         SagaCompensation(super::SagaCompensationAuditTargetV1),
         #[prost(message, tag = "13")]
         SagaAbandon(super::SagaAbandonAuditTargetV1),
+        #[prost(message, tag = "14")]
+        ClusterChange(super::ClusterChangeAuditTargetV1),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]

@@ -8,6 +8,17 @@ import "riffdb/storage/v1/service_audit_v2.proto";
 import "riffdb/storage/v1/service_audit_v3.proto";
 import "riffdb/storage/v1/service_audit_v4.proto";
 
+// The change a `ChangeCluster` audit names (ADR-0387 Amendment 6 item 1):
+// the `ChangeClusterRequest` field number of the change, the node it names
+// (zero for `add_learner`, `set_policy` and `initialize`), `replace_voter`'s
+// learner (else zero) and `promote`'s `accept_loss`.
+message ClusterChangeAuditTargetV1 {
+  uint32 arm = 1;
+  uint64 node_id = 2;
+  uint64 second_node_id = 3;
+  bool accept_loss = 4;
+}
+
 // A compensating saga step that ran under the pinned grant of the named
 // capability and revision (ADR-0381 decision 10).
 message SagaCompensationAuditTargetV1 {
@@ -39,11 +50,13 @@ message ServiceAuditTargetV4 {
     ReplicationFollowerAuditTargetV3 replication_follower = 11;
     SagaCompensationAuditTargetV1 saga_compensation = 12;
     SagaAbandonAuditTargetV1 saga_abandon = 13;
+    ClusterChangeAuditTargetV1 cluster_change = 14;
   }
 }
 
 // Written only for a record carrying a saga target, which only a catalog V3
-// store produces (ADR-0381 decisions 9 and 10).
+// store produces (ADR-0381 decisions 9 and 10), or a cluster-change target
+// (ADR-0387 Amendment 6).
 message ServiceAuditRecordV5 {
   uint64 administration_sequence = 1;
   bytes request_id = 2;

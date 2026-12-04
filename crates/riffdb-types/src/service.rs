@@ -531,6 +531,81 @@ pub enum ServiceAuditLinkV1 {
     },
 }
 
+/// The change a `ChangeCluster` audit names (`ADR-0387` Amendment 6 item
+/// 1), so a reused `request_id` with another change matches no `Started`
+/// row.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ClusterChangeAuditTargetV1 {
+    arm: u32,
+    node_id: u64,
+    second_node_id: u64,
+    accept_loss: bool,
+}
+
+/// The `ChangeClusterRequest` arms, by field number.
+const CLUSTER_CHANGE_ARMS: std::ops::RangeInclusive<u32> = 2..=10;
+/// `replace_voter`, the one arm with a second node.
+const CLUSTER_CHANGE_REPLACE_ARM: u32 = 5;
+/// `promote`, the one arm that accepts loss.
+const CLUSTER_CHANGE_PROMOTE_ARM: u32 = 10;
+
+/// A cluster-change audit target outside its arm's shape.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ClusterChangeAuditTargetError;
+
+impl ClusterChangeAuditTargetV1 {
+    /// Checks the arm and the fields it may set: `arm` is a
+    /// `ChangeClusterRequest` field number in 2..=10, only `replace_voter`
+    /// (5) names a second node and only `promote` (10) accepts loss.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClusterChangeAuditTargetError`] for any other shape.
+    pub fn new(
+        arm: u32,
+        node_id: u64,
+        second_node_id: u64,
+        accept_loss: bool,
+    ) -> Result<Self, ClusterChangeAuditTargetError> {
+        if !CLUSTER_CHANGE_ARMS.contains(&arm)
+            || (second_node_id != 0 && arm != CLUSTER_CHANGE_REPLACE_ARM)
+            || (accept_loss && arm != CLUSTER_CHANGE_PROMOTE_ARM)
+        {
+            return Err(ClusterChangeAuditTargetError);
+        }
+        Ok(Self {
+            arm,
+            node_id,
+            second_node_id,
+            accept_loss,
+        })
+    }
+
+    /// The `ChangeClusterRequest` field number of the change.
+    #[must_use]
+    pub const fn arm(&self) -> u32 {
+        self.arm
+    }
+
+    /// The node the arm names, or zero.
+    #[must_use]
+    pub const fn node_id(&self) -> u64 {
+        self.node_id
+    }
+
+    /// `replace_voter`'s learner, else zero.
+    #[must_use]
+    pub const fn second_node_id(&self) -> u64 {
+        self.second_node_id
+    }
+
+    /// Whether a `promote` accepts loss.
+    #[must_use]
+    pub const fn accept_loss(&self) -> bool {
+        self.accept_loss
+    }
+}
+
 /// A bounded stable object reference addressed by a service invocation.
 #[derive(Clone, Eq, Hash, PartialEq)]
 pub enum ServiceAuditTargetV1 {
@@ -595,6 +670,8 @@ pub enum ServiceAuditTargetV1 {
     SagaCompensation(crate::SagaCompensationAuditTargetV1),
     /// An operator abandon of a stuck saga (`ADR-0381` decision 9).
     SagaAbandon(crate::SagaAbandonAuditTargetV1),
+    /// The change of a `ChangeCluster` request (`ADR-0387` Amendment 6).
+    ClusterChange(ClusterChangeAuditTargetV1),
 }
 
 impl ServiceAuditTargetV1 {
@@ -615,6 +692,7 @@ impl ServiceAuditTargetV1 {
             Self::ReplicationFollower(_) => 0x0b,
             Self::SagaCompensation(_) => 0x0c,
             Self::SagaAbandon(_) => 0x0d,
+            Self::ClusterChange(_) => 0x0e,
         }
     }
 
@@ -673,6 +751,12 @@ impl ServiceAuditTargetV1 {
                 key.extend_from_slice(target.saga_id().as_bytes());
                 // One abandon per saga: the saga identity alone is its key.
             }
+            Self::ClusterChange(target) => {
+                key.extend_from_slice(&target.arm().to_be_bytes());
+                key.extend_from_slice(&target.node_id().to_be_bytes());
+                key.extend_from_slice(&target.second_node_id().to_be_bytes());
+                key.push(u8::from(target.accept_loss()));
+            }
             Self::EventConsumer {
                 lineage,
                 module_hash,
@@ -707,6 +791,7 @@ impl fmt::Debug for ServiceAuditTargetV1 {
             Self::ReplicationFollower(_) => "ReplicationFollower",
             Self::SagaCompensation(_) => "SagaCompensation",
             Self::SagaAbandon(_) => "SagaAbandon",
+            Self::ClusterChange(_) => "ClusterChange",
         };
         write!(formatter, "ServiceAuditTargetV1::{variant}([REDACTED])")
     }
@@ -771,10 +856,12 @@ impl ServiceAuditTargetsV1 {
             // retired promotion it binds is the store's own, recorded in the
             // external acknowledgement (`ADR-0379` decision 11).
             ServiceOperationV1::AcknowledgePromotionReceiptLoss => self.is_empty(),
-            // A cluster operation names members by node id in its request, not
-            // as audit targets: the control plane's own log records them.
-            ServiceOperationV1::GetClusterStatus | ServiceOperationV1::ChangeCluster => {
-                self.is_empty()
+            // Cluster status names nothing; a cluster change names exactly its
+            // change, so a reused `request_id` with another change matches no
+            // `Started` row (`ADR-0387` Amendment 6 items 1 and 2).
+            ServiceOperationV1::GetClusterStatus => self.is_empty(),
+            ServiceOperationV1::ChangeCluster => {
+                matches!(self.as_slice(), [ServiceAuditTargetV1::ClusterChange(_)])
             }
             _ => true,
         }

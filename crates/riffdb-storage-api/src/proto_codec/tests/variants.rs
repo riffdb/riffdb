@@ -721,6 +721,11 @@ fn service_audit_with(
                 .unwrap(),
             )])
             .unwrap()
+        } else if operation == ServiceOperationV1::ChangeCluster {
+            ServiceAuditTargetsV1::new([riffdb_types::ServiceAuditTargetV1::ClusterChange(
+                riffdb_types::ClusterChangeAuditTargetV1::new(8, 2, 0, false).unwrap(),
+            )])
+            .unwrap()
         } else {
             ServiceAuditTargetsV1::empty()
         },
@@ -743,6 +748,13 @@ fn every_service_operation_round_trips() {
             (
                 encode_service_audit_record_v3 as fn(&StoredServiceAuditRecordV1) -> _,
                 decode_service_audit_record_v3 as fn(&[u8]) -> _,
+            )
+        } else if operation == ServiceOperationV1::ChangeCluster {
+            // A cluster change names its change, which only V5 carries
+            // (ADR-0387 Amendment 6).
+            (
+                encode_service_audit_record_v5 as fn(&StoredServiceAuditRecordV1) -> _,
+                decode_service_audit_record_v5 as fn(&[u8]) -> _,
             )
         } else {
             (
