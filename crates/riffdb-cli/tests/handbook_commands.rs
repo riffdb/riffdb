@@ -134,3 +134,9 @@ fn local_outbox_archive_page_names_only_existing_commands() {
     let rejected = rejected_commands("operations/LOCAL-OUTBOX-ARCHIVE.md");
     assert!(rejected.is_empty(), "{rejected:#?}");
 }
+
+#[test]
+fn postgresql_comparison_tutorial_names_only_existing_commands() {
+    let rejected = rejected_commands("tutorials/POSTGRESQL-COMPARISON.md");
+    assert!(rejected.is_empty(), "{rejected:#?}");
+}

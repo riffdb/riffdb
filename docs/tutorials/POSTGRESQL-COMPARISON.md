@@ -70,7 +70,7 @@ already hurts, and let RiffDB own that workflow's facts end-to-end.
 | **Primary workload** | Users, organizations, billing plans, settings, broad CRUD, and ad-hoc BI reporting / multi-table SQL joins | High-contention quotas, credit/budget reservations, seat/inventory claims, approval state machines, and agent-executed workflows |
 | **Identity boundary** | Owns user authentication, sessions, and primary `tenant_id` / `user_id` UUIDs | Accepts your application's existing `tenant_id` and `user_id` UUIDs as typed command inputs and principal facts (no RiffDB userland auth required) |
 | **Write path** | Application-assembled SQL (`INSERT`/`UPDATE`) across arbitrary tables | Compiled, idempotent commands (`ReserveQuota`, `ReleaseQuota`, `ApproveRequest`) with closed outcomes and atomic events/outbox |
-| **Cross-system sync** | Reads RiffDB outcomes synchronously from the command return value, or consumes RiffDB outbox/changelog events asynchronously | Never performs a distributed two-phase commit with PostgreSQL; emits durable outbox webhooks (`[maintenance.outbox]` `http_webhook`) or `riffdb changelog export` |
+| **Cross-system sync** | Reads RiffDB outcomes synchronously from the command return value, or consumes RiffDB outbox/changelog events asynchronously | Never performs a distributed two-phase commit with PostgreSQL; emits durable outbox webhooks (`[maintenance.outbox]` `http_webhook`) or exports with `riffdb export start` |
 
 ### 2. Worked Pilot: Moving API Quota & Credit Reservations to RiffDB Without Dual Writes
 
@@ -159,8 +159,8 @@ contract QuotaPilot version 1 {
      idempotency key. Neither database writes to the other during the request.
 4. **Exporting back to PostgreSQL or a warehouse (Pillar exit path):**
    - If your analytics warehouse or billing dashboard in PostgreSQL needs a copy
-     of RiffDB state or history, use `riffdb changelog export` (see
-     [Upgrade and Removal](../upgrade-removal.md)) or configure
+     of RiffDB state or history, use `riffdb export start` (see
+     [Symbolic Application Export](../operations/APPLICATION-EXPORT.md)) or configure
      `[maintenance.outbox]` `http_webhook` delivery in `riffdbd.toml` to push
      committed outbox records to your service. You never lose data portability.
 
