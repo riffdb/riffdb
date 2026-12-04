@@ -62,7 +62,8 @@ intentionally retained destination separately from reclaimable source history.
 
 ## Live delivery counts
 
-The primary's `riffdb server stats` response reports
+The primary's `AdminService.Stats` response (the Rust client's `stats` call;
+the CLI has no statistics command) reports
 `pending_outbox_deliveries` from the existing commit-coupled undelivered index.
 It requires a global capability with `read_statistics`. The count includes
 initial pending events, scheduled retries, active deliveries and dead letters;

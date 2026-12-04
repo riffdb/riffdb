@@ -128,3 +128,9 @@ fn agent_application_quickstart_names_only_existing_commands() {
     let rejected = rejected_commands("getting-started/AGENT-APPLICATION-QUICKSTART.md");
     assert!(rejected.is_empty(), "{rejected:#?}");
 }
+
+#[test]
+fn local_outbox_archive_page_names_only_existing_commands() {
+    let rejected = rejected_commands("operations/LOCAL-OUTBOX-ARCHIVE.md");
+    assert!(rejected.is_empty(), "{rejected:#?}");
+}
