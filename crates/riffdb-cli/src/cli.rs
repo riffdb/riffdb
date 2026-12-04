@@ -240,8 +240,10 @@ pub(crate) enum TopLevel {
         command: FollowerCommand,
     },
     /// Operator only: the control plane's membership and replicated policy
-    /// (ADR-0387 decision 12). Every change is audited and served by the
-    /// control-plane leader; none names an epoch, term, vote or designation.
+    /// (ADR-0387 decision 12). Every change is served by the control-plane
+    /// leader and audited, except `promote` on a leader whose database is a
+    /// follower, which records the operator on its promotion receipt instead;
+    /// none names an epoch, term or vote.
     Cluster {
         #[command(subcommand)]
         command: ClusterCommand,

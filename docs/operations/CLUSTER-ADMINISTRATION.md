@@ -286,6 +286,37 @@ transfers to the most advanced voter that reports in its term, and with none
 it keeps its term and asks again. So a node whose database does not serve
 never becomes leader, and terms move only when a leader really fails.
 
+## Designating a primary by hand
+
+When the cluster cannot designate a primary on its own, for example because
+automatic failover is off or the lost primary acknowledged writes under local
+acknowledgement, the leader leaves the designation to an operator. Run
+`cluster promote` on the control-plane leader:
+
+```bash
+riffdb cluster promote --target 2
+riffdb cluster promote --target 2 --accept-loss
+```
+
+The target must be a voter, and its frontier must rank highest among the
+reports of a live majority of every voter configuration. A leader that is not
+the target hands leadership to it and answers `cluster_not_leader`: run the
+command again on the target. When the designation could discard writes a
+primary acknowledged under local acknowledgement, it is refused with
+`cluster_loss_not_accepted` until you repeat it with `--accept-loss`. The
+designation then records the accepted loss.
+
+On the leader, whose database is still a follower, `cluster promote` is the
+only `ChangeCluster` change served. It needs the same administrative
+authority as every cluster change, and it appends no service audit there.
+The promotion's own receipt in the store names your principal and the gRPC
+ingress. Every other change, and `cluster status`, answers `follower_mode`
+on a follower.
+
+Once a primary is designated in the term, a repeat for the same target
+returns the status unchanged, and any other target is refused with
+`cluster_designated`. A refused promotion writes nothing.
+
 ## Changing the policy
 
 ```bash
@@ -316,6 +347,10 @@ The policy cannot change while a membership change is in progress.
 | `cluster_invalid_policy` | The policy is malformed, such as quorum mode with a count of 0. |
 | `cluster_already_initialised` | `cluster init` on a node that already holds a control store. |
 | `cluster_no_designee` | `cluster status --join-file` while no primary is designated; retry once one is. |
+| `cluster_designated` | A primary is already designated in this term. |
+| `cluster_no_majority` | Frontier reports from a majority of every voter configuration could not be collected; nothing was written. |
+| `cluster_target_not_frontier` | Another voter's frontier ranks above the target's; nothing was written. |
+| `cluster_loss_not_accepted` | The promotion could lose writes acknowledged under local acknowledgement; repeat with `--accept-loss`. |
 
 A change that runs out of time or loses its connection has an unknown
 outcome. Read `riffdb cluster status` before you retry it.
