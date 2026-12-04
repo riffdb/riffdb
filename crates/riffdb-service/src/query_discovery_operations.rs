@@ -1175,7 +1175,7 @@ async fn query_projection(
         .begin_invocation(&context, policy_request, targets, AuditScope::StandardRead)
         .await?;
     let Some(protected_event_projection) =
-        crate::symbolic_query::event_projection_has_protected_policy_anchor(
+        crate::symbolic_query::event_projection_withheld_from_row_policy(
             contract,
             request.projection_id(),
         )

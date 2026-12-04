@@ -80,6 +80,14 @@ request predicates, scan charging, limits, grouping, aggregates, or ranking.
 The operation refuses a candidate set above the fixed 100,000-row admission
 ceiling; it never post-filters or returns a partial aggregate.
 
+Event projections have no such admission provider. An event projection
+aggregates every retained source event, including events with no
+`policy_anchor` and events whose anchored row is gone, which no current row
+governs. A row-policy caller is therefore refused every event projection with
+`AuthorizationDenied`, through a named `source projected` query or the raw
+`QueryProjection` RPC, whether or not the source event is anchored. Callers
+without row policy read event projections unchanged.
+
 Event replay/tail, durable streams, contextual trigger delivery and reactions,
 consumer status, protected opaque seek, and acknowledgement now consume the
 same current anchor authority. Filtering occurs before visible limits, leases,

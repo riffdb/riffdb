@@ -2314,9 +2314,19 @@ fn normal_capability_metadata(response: v1::CreateCapabilityResponse) -> TestRes
     )?))
 }
 
-// req: SEC-001, PRJ-002
+/// ADR-0116 keeps events that no current entity row governs "unavailable to
+/// ordinary protected consumers", and ADR-0111 Amendment 1 makes a protected
+/// projected read deny or fail closed before projection execution rather than
+/// return a post-filtered aggregate. No policy-safe event-projection provider
+/// exists, so a row-policy reader is refused every event projection, anchored
+/// (`Totals`) or not (`PublicTotals`), through both the named projected-table
+/// query and the raw `QueryProjection` RPC. Here `PublicTotals` aggregates an
+/// unanchored event emitted for another owner's hidden document. A principal
+/// without row policy still reads the same projection on both paths.
+// req: SEC-001, PRJ-002, RAP-006, RAP-007, RAP-008
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_protected_projection_cannot_return_globally_aggregated_events() -> TestResult<()> {
+async fn a_row_policy_reader_cannot_read_an_event_projection_of_unanchored_events() -> TestResult<()>
+{
     use riffdb_client_rust::{
         ApplicationCommand, ApplicationContract, ApplicationUuid, ApplicationValue, NamedQuery,
         QueryOptions, StableApplicationClient,
@@ -2406,6 +2416,16 @@ query PublicTotalsForOrg($org_id: Document.org_id) {
         .iter()
         .find(|command| command.name() == "CreateDocument")
         .expect("CreateDocument command");
+    let projection_id = |name: &str| {
+        bundle
+            .projections()
+            .iter()
+            .find(|projection| projection.name() == name)
+            .map(|projection| projection.projection_id().get())
+            .expect("declared projection")
+    };
+    let totals_projection = projection_id("Totals");
+    let public_projection = projection_id("PublicTotals");
     let module = client
         .deploy_query_module(
             app_v1::DeployQueryModuleRequest {
@@ -2541,30 +2561,40 @@ query PublicTotalsForOrg($org_id: Document.org_id) {
         partition_scope: Some(v1::PartitionScope {
             scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
         }),
-        permissions: [
-            Permission::ExecuteNamedQuery(v1::NamedQueryPermission {
-                contract_lineage: lineage.clone(),
-                query_module_hash: module_hash.to_vec(),
-                query_name: "TotalsForOrg".to_owned(),
-            }),
-            Permission::ExecuteNamedQuery(v1::NamedQueryPermission {
-                contract_lineage: lineage.clone(),
-                query_module_hash: module_hash.to_vec(),
-                query_name: "PublicTotalsForOrg".to_owned(),
-            }),
-            Permission::ApplicationRoleIdentity(reader_role.clone()),
-        ]
-        .into_iter()
-        .map(|permission| v1::CapabilityPermission {
-            permission: Some(permission),
-        })
-        .collect(),
+        permissions: riffdb_client_rust::canonicalize_capability_permissions(
+            [
+                Permission::ExecuteNamedQuery(v1::NamedQueryPermission {
+                    contract_lineage: lineage.clone(),
+                    query_module_hash: module_hash.to_vec(),
+                    query_name: "TotalsForOrg".to_owned(),
+                }),
+                Permission::ExecuteNamedQuery(v1::NamedQueryPermission {
+                    contract_lineage: lineage.clone(),
+                    query_module_hash: module_hash.to_vec(),
+                    query_name: "PublicTotalsForOrg".to_owned(),
+                }),
+                Permission::QueryProjection(v1::LineageScopedStableId {
+                    contract_lineage: lineage.clone(),
+                    stable_id: totals_projection,
+                }),
+                Permission::QueryProjection(v1::LineageScopedStableId {
+                    contract_lineage: lineage.clone(),
+                    stable_id: public_projection,
+                }),
+                Permission::ApplicationRoleIdentity(reader_role.clone()),
+            ]
+            .into_iter()
+            .map(|permission| v1::CapabilityPermission {
+                permission: Some(permission),
+            })
+            .collect(),
+        )?,
         max_scan_rows: 100,
         row_policy: Some(v1::CapabilityRowPolicyGrant {
             application_role_hash: reader_role,
             principal_facts: vec![],
             policies: vec![v1::CapabilityRowPolicyBinding {
-                contract_lineage: lineage,
+                contract_lineage: lineage.clone(),
                 policy_name: "Ownership".to_owned(),
                 entity_type_id: entity.id().get(),
                 operations: vec![v1::CapabilityRowPolicyOperation::Read as i32],
@@ -2588,18 +2618,82 @@ query PublicTotalsForOrg($org_id: Document.org_id) {
         )
         .await?;
     let reader = normal_capability_metadata(created)?;
-    let public_query = NamedQuery::new(
-        ApplicationContract::Active,
-        "PublicTotalsForOrg",
-        Some(module_hash),
-        BTreeMap::from([("org_id".into(), org.clone())]),
-        None,
-    )?
-    .with_options(QueryOptions::new().read_after_commit(head))?;
+    let unrestricted_grant = v1::CapabilityGrant {
+        tenant_scope: Some(v1::TenantScope {
+            scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),
+        }),
+        partition_scope: Some(v1::PartitionScope {
+            scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
+        }),
+        permissions: riffdb_client_rust::canonicalize_capability_permissions(
+            [
+                Permission::ExecuteNamedQuery(v1::NamedQueryPermission {
+                    contract_lineage: lineage.clone(),
+                    query_module_hash: module_hash.to_vec(),
+                    query_name: "PublicTotalsForOrg".to_owned(),
+                }),
+                Permission::QueryProjection(v1::LineageScopedStableId {
+                    contract_lineage: lineage.clone(),
+                    stable_id: public_projection,
+                }),
+            ]
+            .into_iter()
+            .map(|permission| v1::CapabilityPermission {
+                permission: Some(permission),
+            })
+            .collect(),
+        )?,
+        max_scan_rows: 100,
+        ..Default::default()
+    };
+    let created_unrestricted = client
+        .create_capability(
+            v1::CreateCapabilityRequest {
+                request_id: fresh_request_id_bytes()?,
+                mode: v1::CapabilityCreateMode::Normal as i32,
+                capability_id: generate_capability_id()?.as_bytes().to_vec(),
+                principal_id: "018f0000-0000-7000-8000-000000000105".to_owned(),
+                actor_kind: v1::ActorKind::Service as i32,
+                requested_lifetime_seconds: 3600,
+                audiences: vec![AUDIENCE.to_owned()],
+                grant: Some(unrestricted_grant),
+            },
+            &admin,
+        )
+        .await?;
+    let unrestricted = normal_capability_metadata(created_unrestricted)?;
+    let named = |query_name: &str| -> TestResult<NamedQuery> {
+        Ok(NamedQuery::new(
+            ApplicationContract::Active,
+            query_name,
+            Some(module_hash),
+            BTreeMap::from([("org_id".into(), org.clone())]),
+            None,
+        )?
+        .with_options(QueryOptions::new().read_after_commit(head))?)
+    };
+    let raw = |projection: u32| -> TestResult<v1::QueryProjectionRequest> {
+        Ok(v1::QueryProjectionRequest {
+            request_id: fresh_request_id_bytes()?,
+            contract: Some(v1::ContractSelection {
+                selection: Some(v1::contract_selection::Selection::Active(v1::Unit {})),
+            }),
+            projection_id: projection,
+            leading_components: Vec::new(),
+            required_sequence: Some(head),
+            wait_nanos: 2_000_000_000,
+            page: Some(v1::PageRequest {
+                limit: Some(16),
+                cursor: None,
+            }),
+        })
+    };
+
+    // A principal without row policy keeps reading the unanchored projection.
     let public_result = stable
-        .execute_named_query(public_query, &reader)
+        .execute_named_query(named("PublicTotalsForOrg")?, &unrestricted)
         .await
-        .expect("unprotected event projection must stay readable");
+        .expect("a principal without row policy reads an unanchored event projection");
     assert_eq!(public_result.outcome.as_str(), "Found");
     let totals = public_result
         .fields
@@ -2611,28 +2705,61 @@ query PublicTotalsForOrg($org_id: Document.org_id) {
         totals.records[0].fields.get("value"),
         Some(&ApplicationValue::I64(7))
     );
-    let protected_query = NamedQuery::new(
-        ApplicationContract::Active,
-        "TotalsForOrg",
-        Some(module_hash),
-        BTreeMap::from([("org_id".into(), org)]),
-        None,
-    )?
-    .with_options(QueryOptions::new().read_after_commit(head))?;
-    let error = stable
-        .execute_named_query(protected_query, &reader)
-        .await
-        .expect_err("row-policy subject must not receive a global event aggregate");
-    let riffdb_client_rust::ApplicationClientError::Client(
-        riffdb_client_rust::ClientError::Application(error),
-    ) = error
-    else {
-        panic!("expected application policy refusal, got {error:?}");
-    };
+    let mut ready_rows = None;
+    for _ in 0..64 {
+        let response = client
+            .query_projection(raw(public_projection)?, &unrestricted)
+            .await?;
+        match response.result {
+            Some(v1::query_projection_response::Result::Ready(ready)) => {
+                ready_rows = Some(ready.data.map_or(0, |page| page.items.len()));
+                break;
+            }
+            Some(
+                v1::query_projection_response::Result::Degraded(_)
+                | v1::query_projection_response::Result::WaitTimedOut(_),
+            ) => {}
+            other => panic!("unexpected projection response {other:?}"),
+        }
+    }
     assert_eq!(
-        error.code(),
-        riffdb_errors::ApplicationErrorCode::AuthorizationDenied
+        ready_rows,
+        Some(1),
+        "a principal without row policy reads the raw unanchored projection"
     );
+
+    // A row-policy reader is refused every event projection on both paths.
+    for (name, projection) in [
+        ("PublicTotals", public_projection),
+        ("Totals", totals_projection),
+    ] {
+        let error = client
+            .query_projection(raw(projection)?, &reader)
+            .await
+            .expect_err("a row-policy reader must not receive a raw event projection");
+        assert_eq!(
+            error.public_error().map(|error| error.kind()),
+            Some(PublicErrorKind::AuthorizationDenied),
+            "{name}: expected an authorization refusal, got {error:?}"
+        );
+    }
+    for query_name in ["PublicTotalsForOrg", "TotalsForOrg"] {
+        let error = stable
+            .execute_named_query(named(query_name)?, &reader)
+            .await
+            .expect_err("a row-policy reader must not receive an event aggregate");
+        let riffdb_client_rust::ApplicationClientError::Client(
+            riffdb_client_rust::ClientError::Application(error),
+        ) = error
+        else {
+            panic!("{query_name}: expected application policy refusal, got {error:?}");
+        };
+        assert_eq!(
+            error.code(),
+            riffdb_errors::ApplicationErrorCode::AuthorizationDenied,
+            "{query_name}"
+        );
+    }
     process.shutdown_cleanly()?;
     Ok(())
 }

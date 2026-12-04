@@ -758,6 +758,15 @@ are not part of the `v0.2.5` artifacts.
   degraded or unregistered sources, bound overruns and exhausted provider
   capacity. Callers that matched `RDB-QUERY-0102` to detect a warming
   provider should match `RDB-PROJECTION-0103`. See `docs/reference/ERRORS.md`.
+- **A row-policy caller is refused every event projection (ADR-0116,
+  ADR-0111 Amendment 1).** A caller whose capability carries row policy
+  could read, through a named `source projected` query, an event projection
+  whose source event declares no `policy_anchor`. The aggregate could include
+  events emitted for rows the caller cannot see. The named query now returns
+  `AuthorizationDenied` for any event projection, anchored or not, as the raw
+  `QueryProjection` RPC already did, until a policy-safe event-projection
+  provider exists. Callers without row policy are unchanged. No wire, storage
+  or contract change. See `docs/riffql/LANGUAGE.md`.
 
 ## Product Binaries
 

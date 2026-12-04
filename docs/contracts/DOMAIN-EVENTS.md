@@ -55,6 +55,11 @@ Events without `partition_by` remain valid sources for projections and outbox
 delivery, but the application event catalog marks them as unavailable for
 replay and streaming.
 
+An event projection cannot apply per-event current-row policy to its
+aggregate, so a row-policy-protected role is refused every event projection
+with `AuthorizationDenied`, whether or not its source event declares a
+`policy_anchor`. See [Row policies](../security/ROW-POLICIES.md).
+
 Outbox delivery remains retryable after commit. If a delivery attempt fails or
 its completion races with a status change, the dispatcher retains its position
 before the interrupted item. Remaining items in that page are available on the

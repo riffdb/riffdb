@@ -4269,7 +4269,7 @@ async fn execute_projected_table_named_query(
         .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
     let protected_event_projection = match &source {
         riffdb_query_ir::ProjectedTableSourceV1::Event { projection_id, .. } => {
-            match event_projection_has_protected_policy_anchor(bundle.bundle(), *projection_id) {
+            match event_projection_withheld_from_row_policy(bundle.bundle(), *projection_id) {
                 Some(protected) => protected,
                 None => {
                     let failure =
@@ -4565,7 +4565,22 @@ pub(crate) fn resolve_static_or_param_value(
     }
 }
 
-pub(crate) fn event_projection_has_protected_policy_anchor(
+/// Whether an event projection is withheld from a caller under row policy.
+///
+/// Returns `None` when the bundle does not declare the projection or its
+/// source event, which is a proof mismatch for the caller.
+///
+/// An event projection aggregates every retained source event, and no
+/// policy-safe event-projection provider admits those events against current
+/// rows. ADR-0116 keeps events that no current entity row governs (unanchored
+/// events, predecessor records without an anchor, and events whose anchored row
+/// is gone) unavailable to ordinary protected consumers, and ADR-0111
+/// Amendment 1 requires a protected projected read to deny or fail closed
+/// before projection execution instead of returning a post-filtered or partial
+/// aggregate. Every declared event projection is therefore withheld from a
+/// row-policy caller, whether or not its source event declares a
+/// `policy_anchor`; a caller without row policy is unaffected.
+pub(crate) fn event_projection_withheld_from_row_policy(
     bundle: &riffdb_contract_ir::ContractBundle,
     projection_id: riffdb_types::ProjectionId,
 ) -> Option<bool> {
@@ -4573,21 +4588,12 @@ pub(crate) fn event_projection_has_protected_policy_anchor(
         .projections()
         .iter()
         .find(|projection| projection.projection_id() == projection_id)?;
-    let source_event = bundle
+    bundle
         .schema()
         .events()
         .iter()
-        .find(|event| event.id() == projection.source_event())?;
-    let Some(anchor) = source_event.policy_anchor() else {
-        return Some(false);
-    };
-    Some(
-        bundle
-            .row_policies()
-            .policies()
-            .iter()
-            .any(|policy| policy.entity() == anchor.source_entity()),
-    )
+        .any(|event| event.id() == projection.source_event())
+        .then_some(true)
 }
 
 #[allow(clippy::too_many_arguments)]
