@@ -182,6 +182,8 @@ async fn start_inner(
     maintenance_storage: crate::maintenance_adapter::SharedMaintenanceStorage,
     (mut settled, rounds): (Option<DeposedSettled>, ProbeRounds),
 ) -> Result<Option<RunningFollowerGeneration>, DaemonError> {
+    #[cfg(feature = "test-fixtures")]
+    crate::control_plane_host::fixture::arm_crossing_hold();
     let source = database.follower().ok_or(DaemonError::Config(
         ServerConfigError::InvalidFollowerConfiguration,
     ))?;
@@ -664,7 +666,11 @@ pub(super) async fn open_managed_with_maintenance(
     {
         // A suffix discard killed after its store re-attached, in place or
         // by its swap: the intent is removed and the follower reopens
-        // (ADR-0410 Amendment 10 decision 5).
+        // (ADR-0410 Amendment 10 decision 5). A crossing a receiver asked
+        // for before the kill is not attempted here, so it is cleared: left
+        // requested, it would let a later stop pass a genuine
+        // `FOREIGN_LINEAGE` as a crossing's clean end.
+        let _ = crate::control_plane_host::take_fork_crossing();
         remove_suffix_intent(&path, &source.database).await?;
         if let Some(maint) = maintenance_storage
             && let Some(local) = local_follower_history(maint).await?

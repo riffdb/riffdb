@@ -3438,8 +3438,9 @@ pub(crate) mod fixture {
         }
     }
 
-    /// Whether the file named by the environment variable `name` exists.
-    /// Raised once the daemon begins stopping a follower generation.
+    /// Raised once the daemon begins stopping a follower generation, and
+    /// lowered when the next one starts, so a later generation's crossing
+    /// in the same process is held again.
     static CROSSING_STOPPED: AtomicBool = AtomicBool::new(false);
 
     /// Releases a held `Fork` crossing: the daemon is stopping its follower
@@ -3448,6 +3449,13 @@ pub(crate) mod fixture {
         CROSSING_STOPPED.store(true, Ordering::Release);
     }
 
+    /// A follower generation starts: a crossing it holds stays held until
+    /// its own stop or the file's removal.
+    pub(crate) fn arm_crossing_hold() {
+        CROSSING_STOPPED.store(false, Ordering::Release);
+    }
+
+    /// Whether the file named by the environment variable `name` exists.
     fn held(name: &str) -> bool {
         std::env::var_os(name).is_some_and(|path| PathBuf::from(path).exists())
     }
