@@ -9,6 +9,15 @@ use riffdb_types::{
 use std::sync::Arc;
 
 pub(crate) fn capsule(sequence: CommitSequence) -> StoredCommandCapsuleV2 {
+    capsule_with_started_audit(sequence, sequence.get() * 2 - 1)
+}
+
+/// The same capsule whose started and terminal audits take administration
+/// sequences `started` and `started + 1`.
+pub(crate) fn capsule_with_started_audit(
+    sequence: CommitSequence,
+    started: u64,
+) -> StoredCommandCapsuleV2 {
     let (commit, _) = command_graph_at(sequence, 1);
     let mut partition = PartitionKeyBuilder::new(AggregateTypeId::first());
     partition.push_u64(1).unwrap();
@@ -68,7 +77,7 @@ pub(crate) fn capsule(sequence: CommitSequence) -> StoredCommandCapsuleV2 {
     );
     let audit = |offset, phase, link| {
         StoredServiceAuditRecordV1::from_stored_parts(
-            AdministrationSequence::new(sequence.get() * 2 - offset).unwrap(),
+            AdministrationSequence::new(started + 1 - offset).unwrap(),
             commit.admission_request_id(),
             timestamp(42),
             ServiceOperationV1::ExecuteCommand,
@@ -376,4 +385,73 @@ fn newest_private_command_segment_keeps_non_tail_audit_records_resolvable() {
         Arc::new(staged),
         staged_encoded,
     );
+}
+
+/// ADR-0420 Amendment 1, follower side: a received status put replaces the
+/// pending-outbox row its prior status names. When that row is missing the
+/// receipt is refused as typed corruption and nothing is repaired.
+// req: REP-002, STO-031
+#[test]
+fn a_received_status_put_without_its_prior_pending_row_is_refused() {
+    use AuthoritativeMutationV3 as M;
+    use AuthoritativeNamespaceV1 as N;
+    let (_path, ports) = operational("follower-status-missing-pending");
+    let command = capsule(CommitSequence::first());
+    let (_, encoded) = segment(vec![command.clone()], None);
+    let key = encode_application_sequence_key(CommitSequence::first());
+    apply(
+        &ports,
+        vec![M::put(N::Commits, &key, None, encoded.as_bytes()).unwrap()],
+    );
+    let event = command.events()[0].event_id();
+    let event_key = crate::keys::encode_event_key(event);
+    let pending_key =
+        crate::outbox_pending::encode_key(crate::outbox_pending::STATE_PENDING, &event_key);
+    let read = ports.shared.database.begin_read().unwrap();
+    assert!(
+        read.open_table(crate::layout::OUTBOX_PENDING)
+            .unwrap()
+            .get(pending_key.as_slice())
+            .unwrap()
+            .is_some(),
+        "the received segment derives its event's pending row"
+    );
+    drop(read);
+
+    // Plant the defect: the derived row is gone.
+    let write = ports.shared.database.begin_write().unwrap();
+    write
+        .open_table(crate::layout::OUTBOX_PENDING)
+        .unwrap()
+        .remove(pending_key.as_slice())
+        .unwrap()
+        .unwrap();
+    write.commit().unwrap();
+
+    let delivering = crate::codec::encode_outbox_status_v1(&StoredOutboxStatusV1::delivering(
+        event,
+        std::num::NonZeroU32::MIN,
+        OutboxDestinationIdV1::new("fixture-destination").unwrap(),
+        timestamp(1),
+        timestamp(61),
+    ))
+    .unwrap();
+    let mutation = M::put(N::OutboxStatus, &event_key, None, delivering.as_bytes()).unwrap();
+    let write = ports.shared.database.begin_write().unwrap();
+    crate::changelog_v3_write::check_predecessor(&write, &mutation).unwrap();
+    let error = crate::changelog_v3_write::apply_mutation(&write, &mutation).unwrap_err();
+    assert_eq!(error.kind(), StorageErrorKind::CorruptData);
+    drop(write);
+
+    // Nothing was repaired: no row exists in any state.
+    let read = ports.shared.database.begin_read().unwrap();
+    let table = read.open_table(crate::layout::OUTBOX_PENDING).unwrap();
+    for state in crate::outbox_pending::STATES {
+        assert!(
+            table
+                .get(crate::outbox_pending::encode_key(state, &event_key).as_slice())
+                .unwrap()
+                .is_none()
+        );
+    }
 }

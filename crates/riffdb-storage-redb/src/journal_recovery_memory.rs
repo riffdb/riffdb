@@ -287,17 +287,22 @@ mod tests {
         payload: usize,
     ) -> JournalFrame {
         let sequence = CommitSequence::new(ordinal).unwrap();
-        JournalFrame::new(
+        // Each frame's segment names its own sequence and administration
+        // frontier, as a written command's does.
+        let administration = crate::command_locators::fixture_terminal_administration;
+        JournalFrame::command(
             database_id,
-            sequence,
-            sequence,
+            CommitSequence::new(ordinal - 1),
+            Some(sequence),
+            CommitSequence::new(ordinal - 1).map(administration),
+            Some(administration(sequence)),
             1,
             previous,
             vec![
                 JournalMutation::put(
                     JournalTable::Commits,
                     crate::keys::encode_application_sequence_key(sequence),
-                    crate::command_locators::fixture_commit_value(),
+                    crate::command_locators::fixture_commit_value_at(sequence),
                 )
                 .unwrap(),
                 JournalMutation::put(

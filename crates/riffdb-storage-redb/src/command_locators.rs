@@ -297,8 +297,40 @@ pub(crate) fn delete_segment_rows(
 /// otherwise opaque: every COMMITS insert derives its locator rows.
 #[cfg(test)]
 pub(crate) fn fixture_commit_value() -> Vec<u8> {
+    fixture_commit_value_at(CommitSequence::first())
+}
+
+/// The same one-command segment whose first sequence is `sequence`, so a
+/// frame covering `sequence` carries a segment that names its own key.
+#[cfg(test)]
+pub(crate) fn fixture_commit_value_at(sequence: CommitSequence) -> Vec<u8> {
     use crate::derived::follower_indexes::{capsule, segment};
-    let (_, encoded) = segment(vec![capsule(CommitSequence::first())], None);
+    let (_, encoded) = segment(vec![capsule(sequence)], None);
+    encoded.as_bytes().to_vec()
+}
+
+/// The administration frontier the segment of [`fixture_commit_value_at`]
+/// names: its command's terminal audit sequence.
+#[cfg(test)]
+pub(crate) fn fixture_terminal_administration(
+    sequence: CommitSequence,
+) -> riffdb_types::AdministrationSequence {
+    crate::derived::follower_indexes::capsule(sequence)
+        .base()
+        .terminal_audit()
+        .administration_sequence()
+}
+
+/// A one-command segment at `sequence` whose two audits follow the
+/// administration frontier `after`, as a command committed there would.
+#[cfg(test)]
+pub(crate) fn fixture_commit_value_after(
+    sequence: CommitSequence,
+    after: Option<riffdb_types::AdministrationSequence>,
+) -> Vec<u8> {
+    use crate::derived::follower_indexes::{capsule_with_started_audit, segment};
+    let started = after.map_or(0, riffdb_types::AdministrationSequence::get) + 1;
+    let (_, encoded) = segment(vec![capsule_with_started_audit(sequence, started)], None);
     encoded.as_bytes().to_vec()
 }
 

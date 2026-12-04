@@ -356,7 +356,12 @@ fn journal_recovery_verifies_original_v3_overlap_after_a_later_direct_overwrite(
         .unwrap()
         .insert(
             2_u64.to_be_bytes().as_slice(),
-            b"later-opaque-commit".as_slice(),
+            // A later command segment, after the source's two audits.
+            crate::command_locators::fixture_commit_value_after(
+                riffdb_types::CommitSequence::new(2).unwrap(),
+                source.covered_administration_sequence(),
+            )
+            .as_slice(),
         )
         .unwrap();
     direct
@@ -367,6 +372,24 @@ fn journal_recovery_verifies_original_v3_overlap_after_a_later_direct_overwrite(
             encode_application_sequence_allocator_v1(ApplicationSequenceAllocator::Next(
                 riffdb_types::CommitSequence::new(3).unwrap(),
             ))
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+    // The later segment's two audits follow the source's.
+    direct
+        .open_table(META)
+        .unwrap()
+        .insert(
+            crate::layout::META_ADMINISTRATION_SEQUENCE,
+            riffdb_storage_api::proto_codec::encode_administration_sequence_allocator_v1(
+                riffdb_storage_api::AdministrationSequenceAllocator::next(
+                    AdministrationSequence::new(
+                        source.covered_administration_sequence().unwrap().get() + 3,
+                    )
+                    .unwrap(),
+                ),
+            )
             .unwrap()
             .as_bytes(),
         )
@@ -629,6 +652,22 @@ fn command_source(
     let predecessor = history.tail().frontier();
     let sequence =
         CommitSequence::new(predecessor.application().map_or(0, CommitSequence::get) + 1).unwrap();
+    // The segment names its own terminal audit, so the frame advances the
+    // administration frontier and allocator to it.
+    let administration = AdministrationSequence::new(
+        predecessor
+            .administration()
+            .map_or(0, AdministrationSequence::get)
+            + 2,
+    )
+    .unwrap();
+    let administration_allocator = |next: AdministrationSequence| {
+        riffdb_storage_api::proto_codec::encode_administration_sequence_allocator_v1(
+            riffdb_storage_api::AdministrationSequenceAllocator::next(next),
+        )
+        .unwrap()
+        .into_bytes()
+    };
     let entity = match (before, after) {
         (None, Some(value)) => {
             JournalMutation::put(JournalTable::Entities, b"key".to_vec(), value.to_vec())
@@ -650,17 +689,35 @@ fn command_source(
         predecessor.application(),
         Some(sequence),
         predecessor.administration(),
-        predecessor.administration(),
+        Some(administration),
         1,
         [0x42; 32],
         vec![
             JournalMutation::put(
                 JournalTable::Commits,
                 sequence.get().to_be_bytes(),
-                crate::command_locators::fixture_commit_value(),
+                crate::command_locators::fixture_commit_value_after(
+                    sequence,
+                    predecessor.administration(),
+                ),
             )
             .unwrap(),
             entity,
+            JournalMutation::replace(
+                JournalTable::Meta,
+                crate::layout::META_ADMINISTRATION_SEQUENCE.as_bytes(),
+                &administration_allocator(
+                    predecessor
+                        .administration()
+                        .map_or(
+                            Some(AdministrationSequence::first()),
+                            AdministrationSequence::checked_next,
+                        )
+                        .unwrap(),
+                ),
+                administration_allocator(administration.checked_next().unwrap()),
+            )
+            .unwrap(),
             JournalMutation::replace(
                 JournalTable::Meta,
                 META_APPLICATION_SEQUENCE.as_bytes(),

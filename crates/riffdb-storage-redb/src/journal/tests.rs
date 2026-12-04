@@ -213,10 +213,30 @@ fn create_database(path: &Path) -> Database {
 }
 
 fn recovery_frame(database_id: DatabaseId) -> JournalFrame {
-    JournalFrame::new(
+    recovery_frame_with_frontier(database_id, None)
+}
+
+/// The recovery frame whose administration frontier is the one its segment
+/// names, for tests that compare the materialized redb frontier with it.
+fn audited_recovery_frame(database_id: DatabaseId) -> JournalFrame {
+    recovery_frame_with_frontier(
         database_id,
-        sequence(1),
-        sequence(1),
+        Some(crate::command_locators::fixture_terminal_administration(
+            sequence(1),
+        )),
+    )
+}
+
+fn recovery_frame_with_frontier(
+    database_id: DatabaseId,
+    administration: Option<AdministrationSequence>,
+) -> JournalFrame {
+    JournalFrame::command(
+        database_id,
+        None,
+        Some(sequence(1)),
+        None,
+        administration,
         1,
         [0; HASH_BYTES],
         vec![
@@ -1537,7 +1557,7 @@ fn offline_journal_verification_requires_exact_materialization_without_replay_or
     let path = TestPath::new("offline-materialized-journal");
     let database = create_database(&path.0);
     let database_id = database_id(0x69);
-    let frame = recovery_frame(database_id);
+    let frame = audited_recovery_frame(database_id);
     let encoded = frame.encode().unwrap();
     write_recovery_journal(&path.0, database_id, &encoded, None);
     let journal = journal_path(&path.0);
@@ -1629,7 +1649,7 @@ fn frames_appended_after_an_anchor_are_retained_through_a_second_recovery() {
             JournalMutation::put(
                 JournalTable::Commits,
                 crate::keys::encode_application_sequence_key(sequence(2)).to_vec(),
-                crate::command_locators::fixture_commit_value(),
+                crate::command_locators::fixture_commit_value_at(sequence(2)),
             )
             .expect("commit mutation"),
             JournalMutation::put(JournalTable::Entities, vec![0x11], vec![0x21])
@@ -1770,7 +1790,7 @@ fn recovery_accepts_checkpoint_before_reclamation_only_after_exact_tail_verifica
     let database_path = TestPath::new("recovery-verify");
     let database = create_database(&database_path.0);
     let database_id = database_id(14);
-    let frame = recovery_frame(database_id);
+    let frame = audited_recovery_frame(database_id);
     let encoded = frame.encode().expect("encode frame");
     write_recovery_journal(&database_path.0, database_id, &encoded, None);
     replay_frames(&database, std::slice::from_ref(&frame), &[None]).expect("simulate checkpoint");
