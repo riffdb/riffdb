@@ -18,6 +18,7 @@ amends:
   - SPEC CPC-019 and CPC-029, ADR-0387 annex 4.6 step (2), Amendment 5 decision 2 for an open past the predecessor tail, the replication refusal enum by `REPLICATION_REFUSAL_TRUNCATE_SUFFIX` and `REPLICATION_REFUSAL_HISTORY_DIVERGED`, the replication administration record by `ACTION_DISCARD_SUFFIX` and `ACTION_PERMIT_ACCEPTED_LOSS`, SPEC CPC-011, and `ChangeClusterRequest` by `rebootstrap_member` (Amendment 8 decisions 1 to 10, proposed).
   - SPEC CPC-011, ADR-0353 decision 3 by a demotion conversion across a `Fork` anchor, and decision 3 and Amendment 8 decision 5 here by admitting a primary store as the store a rebuild replaces (Amendment 9 decisions 1 to 7, proposed).
   - SPEC CPC-011 and CPC-019, annex 4.6 step (4), Amendment 9 decisions 2 and 3, and Amendment 8 decision 5 by a conversion in place over a suffix of source-only frames after its receipt (Amendment 10 decisions 1 to 6, proposed).
+  - Amendment 8 decisions 10.1, 10.2 and 10.8 and ADR-0387 Amendment 4 item 2, by keeping a permission across its primary's `Continue` epoch step and a follower's `FOLLOWER_MODE` answer (Amendment 12 decisions 1 and 2, proposed).
 supersedes: []
 requirements: [CPC-011, CPC-012, CPC-018, CPC-029]
 packages: [WP-984]
@@ -1337,6 +1338,47 @@ designee holds identical rows at T, and drops only source-only state:
 `HISTORY`, `SOURCE_HOLDS`, `SourceOnly` meta, primary admission and the
 clean-close lifecycle row. The ADR-0353 switchover demotion is unchanged, and
 no SPEC text names the validated-prefix rows, so SPEC is unchanged.
+
+### Amendment 12: a permission survives its primary's restart, and a follower answers `FOLLOWER_MODE` (proposed)
+
+WP-984 found two conflicts in Amendment 8 decision 10 while proving it over
+real daemons.
+
+First, a kill of the designated primary always ends its term. Whether it
+leads again directly or through a transfer, it is designated by a `Continue`.
+That steps the store's epoch (ADR-0403 decision 3), and ADR-0387 Amendment 4
+item 2 requires every entry to name the row's own epoch. Read with decision
+10.2 ("a later designation moves the store's epoch past the one it
+records"), every restart lapses every permission. Decision 10.5 and the
+second proof in 10.8 require the opposite: a permission survives the
+primary's kill, a new request is refused `IN_PROGRESS`, and one permission
+and one receipt suffice.
+
+Second, decision 10.1 and the third proof in 10.8 have a member that does not
+lead answer `NOT_LEADER`. ADR-0387 Amendment 3 item 6 has a follower's
+service answer `FOLLOWER_MODE` for every arm but `promote` before
+authorization. A follower hosts no primary store, so it cannot audit an
+operator's call.
+
+1. **Continue keeps the permissions.** A `Continue` epoch step of the same
+   primary writes `Active` at the successor lineage with every outstanding
+   entry, each re-stamped to the new epoch, in the step's own transaction.
+   The permission record keeps the epoch it was granted at. Decision 10.2's
+   "a later designation" reads "a later `Fork` designation": a `Fork` mints
+   a new incarnation, and its designee's store has its own `Active` row with
+   no entries. Lapse on consumption and on leaving the membership is
+   unchanged.
+2. **Follower answer.** A member whose service is a follower answers
+   `FOLLOWER_MODE`, as for every arm but `promote` (ADR-0387 Amendment 3 item
+   6). `NOT_LEADER` is answered by a node whose service is a primary but that
+   does not lead, or does not lead at its own applied designation. The third
+   proof asserts `FOLLOWER_MODE` on a follower and `AUTHORIZATION_DENIED` for
+   an application principal on the primary.
+3. **Design tests.** Interface safety: no arm, field or refusal is added; an
+   operator's committed permission no longer disappears silently on a
+   primary restart. Scale: the step rewrites one row of at most
+   `MAX_CLUSTER_MEMBERS` entries, already bounded by the row's limit.
+4. **Package.** WP-984 implements this amendment within its allowed paths.
 
 ## Options considered
 
