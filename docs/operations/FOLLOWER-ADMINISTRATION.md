@@ -231,7 +231,7 @@ the replicated policy refuses to start with `RDB-CONFIG-0001`; set them to
 the policy or remove them. `quorum_ack_timeout_ms` stays a node setting
 (default 5000) and bounds each quorum release.
 
-A control plane governs exactly the one database it names: a configuration with any other database, or more than one, refuses start with `RDB-CONFIG-0001` before any control store is created. A database with a control store beside it refuses to start without its control plane; remove the node from the cluster with `riffdb cluster member remove` before deleting the control store.
+A control plane governs exactly the one database it names: a configuration with any other database, or more than one, refuses start with `RDB-CONFIG-0001` before any control store is created. A database with a control store beside it refuses to start without its control plane. This release ships no control-plane configuration and no cluster membership commands, so it cannot remove the node from its cluster: do not delete the control store by hand.
 
 `retire_follower` commits on the primary and then waits for the configured
 quorum acknowledgement like any other administrative write. If the quorum is
@@ -505,8 +505,9 @@ If a retired promotion's receipt is absent, the primary stays ready and
 a `promotion_receipt` component with status `degraded` and finding
 `promotion_receipt_missing`. The finding degrades the overall health status
 but never withdraws readiness: the commit coordinator, storage, and every
-other readiness component stay as they were, and `riffdb server readiness`
-does not treat it as a blocker.
+other readiness component stay as they were, and authenticated
+`riffdb server health` keeps reporting `readiness: true`: the finding is not a
+readiness blocker.
 
 There are two ways to clear the finding:
 

@@ -98,10 +98,33 @@ fn named_commands(markdown: &str) -> Vec<Named> {
     named
 }
 
+/// Every handbook page: each relative `.md` link target in `docs/SUMMARY.md`,
+/// which defines the public handbook.
+fn handbook_pages() -> Vec<String> {
+    let summary = page("SUMMARY.md");
+    let mut pages = Vec::new();
+    let mut rest = summary.as_str();
+    while let Some(start) = rest.find("](") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find(')') else { break };
+        let target = after[..end].split('#').next().unwrap_or_default();
+        if target.ends_with(".md") && !target.contains("://") && !pages.iter().any(|p| p == target)
+        {
+            pages.push(target.to_owned());
+        }
+        rest = &after[end + 1..];
+    }
+    pages
+}
+
 /// The `riffdb` invocations of `relative` that the shipped CLI rejects.
 fn rejected_commands(relative: &str) -> Vec<String> {
     let named = named_commands(&page(relative));
     assert!(!named.is_empty(), "{relative} names no riffdb command");
+    rejected_among(relative, named)
+}
+
+fn rejected_among(relative: &str, named: Vec<Named>) -> Vec<String> {
     let root = tempfile::TempDir::new().unwrap();
     named
         .into_iter()
@@ -128,6 +151,51 @@ fn rejected_commands(relative: &str) -> Vec<String> {
         .collect()
 }
 
+/// Commands a page names only to say they are not shipped in this release:
+/// the release's own `use_control_plane_promotion` refusal carries this
+/// remedy as its `fix`, and the error reference marks it not shipped. Each
+/// entry must still be named, so a stale entry fails.
+const NOT_SHIPPED: &[(&str, &str)] = &[("reference/ERRORS.md", "riffdb cluster promote --target")];
+
+#[test]
+fn every_handbook_page_names_only_existing_commands() {
+    let pages = handbook_pages();
+    assert!(
+        pages.len() > 50,
+        "SUMMARY.md lists too few pages: {pages:?}"
+    );
+    let mut checked = 0_usize;
+    let mut rejected = Vec::new();
+    let mut not_shipped_seen = Vec::new();
+    for relative in &pages {
+        let named: Vec<Named> = named_commands(&page(relative))
+            .into_iter()
+            .filter(|named| {
+                let excepted = NOT_SHIPPED.contains(&(relative.as_str(), named.line.as_str()));
+                if excepted {
+                    not_shipped_seen.push((relative.clone(), named.line.clone()));
+                }
+                !excepted
+            })
+            .collect();
+        if named.is_empty() {
+            continue;
+        }
+        checked += 1;
+        rejected.extend(rejected_among(relative, named));
+    }
+    assert!(checked > 10, "only {checked} handbook pages name a command");
+    assert!(rejected.is_empty(), "{rejected:#?}");
+    for (relative, line) in NOT_SHIPPED {
+        assert!(
+            not_shipped_seen
+                .iter()
+                .any(|(page, named)| page == relative && named == line),
+            "stale not-shipped exception {relative}: {line}"
+        );
+    }
+}
+
 #[test]
 fn agent_application_quickstart_names_only_existing_commands() {
     let rejected = rejected_commands("getting-started/AGENT-APPLICATION-QUICKSTART.md");
@@ -137,6 +205,12 @@ fn agent_application_quickstart_names_only_existing_commands() {
 #[test]
 fn local_outbox_archive_page_names_only_existing_commands() {
     let rejected = rejected_commands("operations/LOCAL-OUTBOX-ARCHIVE.md");
+    assert!(rejected.is_empty(), "{rejected:#?}");
+}
+
+#[test]
+fn follower_administration_page_names_only_existing_commands() {
+    let rejected = rejected_commands("operations/FOLLOWER-ADMINISTRATION.md");
     assert!(rejected.is_empty(), "{rejected:#?}");
 }
 

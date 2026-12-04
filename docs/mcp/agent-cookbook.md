@@ -130,13 +130,13 @@ service credential cannot be replayed against the hosted MCP HTTP endpoint. To
 connect to hosted `/mcp`, bind a credential for the `/mcp` audience:
 
 ```bash
-riffdb role bind \
-  --manifest riffdb.application.json \
-  --lock riffdb.application.lock.json \
+riffdb role bind riffdb.application.json \
   --role TodoAgent \
   --database todos \
+  --principal agent:todos-mcp \
+  --actor-kind agent \
   --audience https://127.0.0.1:17443/mcp \
-  --credential-out /run/secrets/todos-mcp.credential
+  --credential-output /run/secrets/todos-mcp.credential
 ```
 
 For clients that connect over stdio via `mcp-remote` (such as Kiro CLI, Claude
