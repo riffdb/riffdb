@@ -340,7 +340,7 @@ async fn real_riffdbd_restart_preserves_budget_and_bootstrap_replay() -> TestRes
     // Accepted WP-748 qualification: a V2 source declines CLEAN; per ADR-0260
     // it then takes the ADR-0182 bounded dirty path. Pin that census: the
     // closed mode complete_validation, no rebuild, and no population walk.
-    assert_readiness_path_population_census(&second_process, "none")?;
+    assert_readiness_path_rebuild_census(&second_process, "none")?;
     let mut second_client = connect(second_address).await?;
 
     assert_principal_less_liveness(&mut second_client).await?;
@@ -4728,7 +4728,7 @@ fn replayed_commit_sequences(page: &v1::EventPage) -> TestResult<Vec<u64>> {
 /// anything, so the assertion is exact and host-independent. No request or
 /// activation path rebuilds a population index (ADR-0420 decision 9), so the
 /// census carries no rebuild counter.
-fn assert_readiness_path_population_census(
+fn assert_readiness_path_rebuild_census(
     process: &ServerProcess,
     expected_walk: &str,
 ) -> TestResult<()> {
