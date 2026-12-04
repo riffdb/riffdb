@@ -40,7 +40,6 @@ use crate::keys::{
     decode_vector_health_observation_key, decode_vector_observation_key,
 };
 use crate::layout::{META_DATABASE_ID, META_HISTORY_INCARNATION, META_RECORD_REGISTRY};
-use crate::locator_memory::{LocatorAllocationClass, LocatorCharge, NativeLocatorPool};
 #[cfg(test)]
 use crate::store::RedbOperationalPorts;
 use crate::store::{read_administration_tail, read_commit_tail};
@@ -49,7 +48,6 @@ use crate::store::{read_administration_tail, read_commit_tail};
 pub(crate) struct RedbCompositeViewBuilder {
     changelog: crate::changelog_v3_cursor::ChangelogSuffix,
     root: crate::checkpoint_root::CheckpointRootOwner,
-    locator_descriptor: LocatorCharge,
     overlay: CompositeOverlayBuilder,
 }
 
@@ -71,9 +69,6 @@ impl RedbCompositeViewBuilder {
         let checkpoint = checkpoint_identity(&root, checkpoint_frame_hash)?;
         Ok(Self {
             changelog: crate::changelog_v3_cursor::ChangelogSuffix::from_checkpoint(&root)?,
-            locator_descriptor: RedbCompositeReadView::admit_descriptor(
-                LocatorAllocationClass::Ordinary,
-            )?,
             root,
             overlay: CompositeOverlayBuilder::new(checkpoint),
         })
@@ -111,9 +106,6 @@ impl RedbCompositeViewBuilder {
         Ok(Self {
             changelog: published.changelog.clone(),
             root: published.root.clone(),
-            locator_descriptor: RedbCompositeReadView::admit_descriptor(
-                LocatorAllocationClass::Ordinary,
-            )?,
             overlay: CompositeOverlayBuilder::from_published(&published.overlay),
         })
     }
@@ -130,7 +122,6 @@ impl RedbCompositeViewBuilder {
         RedbCompositeReadView {
             changelog: self.changelog,
             root: self.root,
-            locator_descriptor: self.locator_descriptor,
             overlay: self.overlay.freeze(),
             snapshot_head: OnceLock::new(),
             provider: riffdb_types::exact_provider_budget_v1::SharedPhysicalOwnershipCell::new(),
@@ -155,19 +146,16 @@ pub(crate) struct RedbCompositeReadView {
     provider: riffdb_types::exact_provider_budget_v1::SharedPhysicalOwnershipCell,
     decoded_cache: OnceLock<crate::checkpoint_root::SnapshotDecodedCache>,
     // Test-only numerical witness, never a semantic graph owner or authority.
-    // Its inline cell is included in admit_descriptor's actual Self layout;
+    // Its inline cell is included in DESCRIPTOR_BYTES's actual Self layout;
     // the external AtomicBool belongs to the test, like its barriers.
     #[cfg(test)]
     destruction_observer: OnceLock<CompositeDestructionObserver>,
-    // Last: native metadata remains admitted throughout data/cell destruction.
-    locator_descriptor: LocatorCharge,
 }
 
 /// Redb-rooted private mutation stage for one command subgroup.
 pub(crate) struct RedbCompositeMutationStage {
     changelog: crate::changelog_v3_cursor::ChangelogSuffix,
     root: crate::checkpoint_root::CheckpointRootOwner,
-    locator_descriptor: LocatorCharge,
     stage: CompositeMutationStage,
     /// Staged command segments by mutation index, with the summary their
     /// history stub carries (ADR-0263 Decision 4).
@@ -182,17 +170,9 @@ impl RedbCompositeMutationStage {
     pub(crate) fn from_published(
         published: &riffdb_types::OwnedCapacitySharedV1<RedbCompositeReadView>,
     ) -> Result<Self, StorageError> {
-        Self::from_published_with_class(published, LocatorAllocationClass::Ordinary)
-    }
-
-    pub(crate) fn from_published_with_class(
-        published: &riffdb_types::OwnedCapacitySharedV1<RedbCompositeReadView>,
-        class: LocatorAllocationClass,
-    ) -> Result<Self, StorageError> {
         Ok(Self {
             changelog: published.changelog.clone(),
             root: published.root.clone(),
-            locator_descriptor: RedbCompositeReadView::admit_descriptor(class)?,
             stage: CompositeMutationStage::new(&published.overlay),
             segments: Vec::new(),
         })
@@ -458,7 +438,6 @@ impl RedbCompositeMutationStage {
         Ok(RedbCompositeReadView {
             changelog: self.changelog,
             root: self.root,
-            locator_descriptor: self.locator_descriptor,
             overlay,
             snapshot_head: OnceLock::new(),
             provider: riffdb_types::exact_provider_budget_v1::SharedPhysicalOwnershipCell::new(),
@@ -507,7 +486,6 @@ impl RedbCompositeMutationStage {
             RedbCompositeReadView {
                 changelog: self.changelog,
                 root: self.root,
-                locator_descriptor: self.locator_descriptor,
                 overlay,
                 snapshot_head: OnceLock::new(),
                 provider: riffdb_types::exact_provider_budget_v1::SharedPhysicalOwnershipCell::new(
@@ -682,11 +660,10 @@ pub(crate) struct PreparedRedbCompositeRebase {
 }
 
 impl PreparedRedbCompositeRebase {
-    pub(crate) fn finish(self, locator_descriptor: LocatorCharge) -> RedbCompositeReadView {
+    pub(crate) fn finish(self) -> RedbCompositeReadView {
         RedbCompositeReadView {
             changelog: self.changelog,
             root: self.root,
-            locator_descriptor,
             overlay: self.overlay,
             snapshot_head: OnceLock::new(),
             provider: riffdb_types::exact_provider_budget_v1::SharedPhysicalOwnershipCell::new(),
@@ -741,12 +718,13 @@ impl RedbCompositeReadView {
             .prepare_provider_ownership_from(self.provider_metadata_bound()?, work, budget)
             .map_err(|_| storage_error(StorageErrorKind::Unavailable))
     }
+    /// The view's and one mutation stage's fixed inline metadata.
+    pub(crate) const DESCRIPTOR_BYTES: usize =
+        std::mem::size_of::<Self>() + std::mem::size_of::<RedbCompositeMutationStage>() + 128;
+
     fn provider_metadata_bound(&self) -> Result<u64, StorageError> {
-        self.locator_descriptor
-            .bytes()
-            .checked_add(128)
-            .and_then(|bytes| u64::try_from(bytes).ok())
-            .ok_or_else(|| storage_error(StorageErrorKind::LimitExceeded))
+        u64::try_from(Self::DESCRIPTOR_BYTES + 128)
+            .map_err(|_| storage_error(StorageErrorKind::LimitExceeded))
     }
     /// Cached native ownership retained by a provider pin, excluding locator
     /// generations which have their own shared provider accounting owners.
@@ -755,19 +733,11 @@ impl RedbCompositeReadView {
         let bytes = self
             .root
             .retained_history_custody_bound()
-            .checked_add(self.locator_descriptor.bytes())
+            .checked_add(Self::DESCRIPTOR_BYTES)
             .ok_or_else(|| storage_error(StorageErrorKind::LimitExceeded))?;
         u64::try_from(bytes).map_err(|_| storage_error(StorageErrorKind::LimitExceeded))
     }
 
-    pub(crate) fn admit_descriptor(
-        class: LocatorAllocationClass,
-    ) -> Result<LocatorCharge, StorageError> {
-        NativeLocatorPool::global().admit(
-            std::mem::size_of::<Self>() + std::mem::size_of::<RedbCompositeMutationStage>() + 128,
-            class,
-        )
-    }
     pub(crate) fn changelog_suffix(&self) -> &crate::changelog_v3_cursor::ChangelogSuffix {
         &self.changelog
     }

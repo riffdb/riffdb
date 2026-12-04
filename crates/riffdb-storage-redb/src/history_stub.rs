@@ -266,21 +266,16 @@ pub(crate) struct SnapshotHistoryResolver {
     database_id: DatabaseId,
     location: ExtentLocation,
     media: Arc<dyn JournalMedia>,
-    // Moves into queued retirement; path/media drop before numerical ownership.
+    // The provider bound of this custody: its own allocation and path copy.
+    retained_bytes: usize,
+    // Last: path/media drop before numerical ownership.
     provider: riffdb_types::exact_provider_budget_v1::SharedPhysicalOwnershipCell,
 }
-pub(crate) type SnapshotHistoryResolverRef =
-    crate::locator_memory::ChargedLocatorAllocation<SnapshotHistoryResolver>;
-impl crate::locator_memory::LocatorRetireContents for SnapshotHistoryResolver {
-    fn retire_one(&mut self) -> bool {
-        drop(std::mem::replace(
-            &mut self.location,
-            ExtentLocation::Database(PathBuf::new()),
-        ));
-        true
-    }
-}
+pub(crate) type SnapshotHistoryResolverRef = Arc<SnapshotHistoryResolver>;
 impl SnapshotHistoryResolver {
+    pub(crate) fn retained_charge_bound(&self) -> usize {
+        self.retained_bytes
+    }
     pub(crate) fn provider_metadata_cell(
         &self,
     ) -> &riffdb_types::exact_provider_budget_v1::SharedPhysicalOwnershipCell {
@@ -328,24 +323,19 @@ impl HistoryResolver {
         let path_bytes = match &self.location {
             ExtentLocation::Database(path) | ExtentLocation::Backup(path) => path.as_os_str().len(),
         };
-        let content_bytes = path_bytes
+        let retained_bytes = path_bytes
             .checked_mul(2)
             .and_then(|bytes| bytes.checked_add(256))
+            .and_then(|bytes| bytes.checked_add(std::mem::size_of::<SnapshotHistoryResolver>()))
+            .and_then(|bytes| bytes.checked_add(128))
             .ok_or_else(|| storage_error(StorageErrorKind::Unavailable))?;
-        crate::locator_memory::ChargedLocatorAllocation::try_new(
-            &crate::locator_memory::NativeLocatorPool::global(),
-            crate::locator_memory::LocatorAllocationClass::Ordinary,
-            content_bytes,
-            || {
-                Ok(SnapshotHistoryResolver {
-                    database_id: self.database_id,
-                    location: self.location.clone(),
-                    media: Arc::clone(&self.media),
-                    provider:
-                        riffdb_types::exact_provider_budget_v1::SharedPhysicalOwnershipCell::new(),
-                })
-            },
-        )
+        Ok(Arc::new(SnapshotHistoryResolver {
+            database_id: self.database_id,
+            location: self.location.clone(),
+            media: Arc::clone(&self.media),
+            retained_bytes,
+            provider: riffdb_types::exact_provider_budget_v1::SharedPhysicalOwnershipCell::new(),
+        }))
     }
 
     /// Registers the extents of an open store. Stubs are resolved through
@@ -1510,17 +1500,14 @@ mod tests {
         let first = CommitSequence::new(7).expect("sequence");
         let key = crate::keys::encode_application_sequence_key(first);
         let segment = b"segment bytes the frame carries".to_vec();
-        let mutations = crate::changelog_v3_cursor::SourceMutations::try_new(
-            vec![
-                riffdb_storage_api::CompositeMutationV1::put(
-                    riffdb_storage_api::CompositeTableV1::Commits,
-                    key.to_vec(),
-                    segment.clone(),
-                )
-                .expect("mutation"),
-            ],
-            crate::locator_memory::LocatorAllocationClass::Ordinary,
-        )
+        let mutations = crate::changelog_v3_cursor::SourceMutations::try_new(vec![
+            riffdb_storage_api::CompositeMutationV1::put(
+                riffdb_storage_api::CompositeTableV1::Commits,
+                key.to_vec(),
+                segment.clone(),
+            )
+            .expect("mutation"),
+        ])
         .unwrap();
         let frame_hash = [0x5a; 32];
         let stub = StubLocator {

@@ -901,7 +901,6 @@ mod tests {
                 .open_read_only(&path)
                 .unwrap(),
             crate::store::PRIMARY_REDB_CACHE_SIZE_BYTES,
-            crate::locator_memory::LocatorAllocationClass::Ordinary,
         )
         .unwrap();
         let root = CheckpointRootOwner::new(
@@ -986,7 +985,6 @@ mod tests {
                 .open_read_only(&path)
                 .unwrap(),
             crate::store::PRIMARY_REDB_CACHE_SIZE_BYTES,
-            crate::locator_memory::LocatorAllocationClass::Ordinary,
         )
         .unwrap();
         let root = CheckpointRootOwner::new(

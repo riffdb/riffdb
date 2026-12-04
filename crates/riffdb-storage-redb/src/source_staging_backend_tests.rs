@@ -1,6 +1,6 @@
 // req: STO-020, PRJ-004, END-008
 use super::*;
-use crate::{engine_owner::EngineOwner, locator_memory::LocatorAllocationClass};
+use crate::engine_owner::EngineOwner;
 use riffdb_types::exact_provider_budget_v1::PROJECTION_SOURCE_WORKING_MEMORY_BYTES;
 use std::fs::OpenOptions;
 
@@ -16,7 +16,7 @@ fn file(scope: &crate::test_path::ScopedDirectory, name: &str) -> File {
 #[test]
 fn staging_backend_rejects_one_over_and_overflow_before_any_file_change() {
     let scope = crate::test_path::ScopedDirectory::new("source-staging-growth");
-    let engine = EngineOwner::try_new((), 0, LocatorAllocationClass::Ordinary).unwrap();
+    let engine = EngineOwner::try_new((), 0).unwrap();
     let cancellation = Arc::new(AtomicBool::new(false));
     let owned_file = file(&scope, "stage.redb");
     let probe = owned_file.try_clone().unwrap();
@@ -47,7 +47,7 @@ fn staging_backend_rejects_one_over_and_overflow_before_any_file_change() {
 #[test]
 fn staging_backend_refuses_unadmitted_writes_and_nonempty_inherited_files() {
     let scope = crate::test_path::ScopedDirectory::new("source-staging-shape");
-    let engine = EngineOwner::try_new((), 0, LocatorAllocationClass::Ordinary).unwrap();
+    let engine = EngineOwner::try_new((), 0).unwrap();
     let cancellation = Arc::new(AtomicBool::new(false));
     let owned_file = file(&scope, "stage.redb");
     let probe = owned_file.try_clone().unwrap();
@@ -95,7 +95,7 @@ fn staging_backend_refuses_unadmitted_writes_and_nonempty_inherited_files() {
 #[test]
 fn staging_backend_uses_primary_ledger_and_releases_control_after_physical_drop() {
     let scope = crate::test_path::ScopedDirectory::new("source-staging-owner");
-    let engine = EngineOwner::try_new(Arc::new(()), 0, LocatorAllocationClass::Ordinary).unwrap();
+    let engine = EngineOwner::try_new(Arc::new(()), 0).unwrap();
     let budget = engine.source_working_budget().clone();
     let before = budget.observation().unwrap();
     let weak_engine = Arc::downgrade(&engine);
@@ -122,7 +122,7 @@ fn staging_backend_uses_primary_ledger_and_releases_control_after_physical_drop(
 #[test]
 fn staging_backend_control_refusal_allocates_no_file_bytes_or_fallback_ledger() {
     let scope = crate::test_path::ScopedDirectory::new("source-staging-memory-refusal");
-    let engine = EngineOwner::try_new((), 0, LocatorAllocationClass::Ordinary).unwrap();
+    let engine = EngineOwner::try_new((), 0).unwrap();
     let budget = engine.source_working_budget();
     let before = budget.observation().unwrap();
     let available = PROJECTION_SOURCE_WORKING_MEMORY_BYTES
@@ -150,7 +150,7 @@ fn staging_backend_control_refusal_allocates_no_file_bytes_or_fallback_ledger() 
 #[test]
 fn staging_backend_cancelled_io_refuses_without_preventing_actual_lock_release() {
     let scope = crate::test_path::ScopedDirectory::new("source-staging-cancel");
-    let engine = EngineOwner::try_new((), 0, LocatorAllocationClass::Ordinary).unwrap();
+    let engine = EngineOwner::try_new((), 0).unwrap();
     let cancellation = Arc::new(AtomicBool::new(false));
     let owned_file = file(&scope, "stage.redb");
     let probe = owned_file.try_clone().unwrap();

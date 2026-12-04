@@ -172,10 +172,8 @@ pub use store_identity_probe::{
 mod source_working_domain;
 #[doc(hidden)]
 pub use joined_maintenance_worker::RedbJoinedMaintenanceWorkerControl;
-pub use native_initial_dependency::{NativeDependencyCancellation, OwnedNativeDependencyWait};
 pub use source_execution_domain::SourceExecutionBootstrapV1;
 
-mod locator_memory;
 mod locator_source;
 mod maintenance;
 mod media;
@@ -186,6 +184,7 @@ mod primary_admission_roots;
 mod primary_fence_write;
 mod projection_replay;
 mod promotion_cutover;
+mod provider_family;
 #[cfg(feature = "test-fixtures")]
 mod switchover_forgery_fixture;
 mod vote_fence;
@@ -216,8 +215,6 @@ mod store;
 mod test_audit;
 #[cfg(test)]
 mod test_path;
-#[cfg(test)]
-mod test_process;
 
 /// Fixed-cardinality, redaction-safe process-generation command-frame census.
 ///

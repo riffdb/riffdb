@@ -292,15 +292,6 @@ fn bounded_source_origin_observer_requires_actual_current_engine_context_after_r
         );
         drop(pressure);
     }
-    let pool = crate::locator_memory::NativeLocatorPool::global();
-    let mut retired = false;
-    for _ in 0..256 {
-        if !pool.drain_retired_step() {
-            retired = true;
-            break;
-        }
-    }
-    assert!(retired);
     // The exact same durable database/controls do not transfer volatile engine
     // context. This is an origin component control, never a Source publication.
     let reopened = crate::RedbStore::open(&path).unwrap();

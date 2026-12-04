@@ -17,11 +17,7 @@ fn archive_engine_custody_keeps_actual_native_exclusion_without_shared_or_read_p
     store.initialize_database(id).unwrap();
     let ports = crate::startup::open_cleanly_for_test(store);
     let shared = Arc::downgrade(&ports.shared);
-    let engine = ports
-        .shared
-        .database
-        .admit_maintenance_weak_backing(&ports.shared.database)
-        .unwrap();
+    let engine = ports.shared.database.weak_observer(&ports.shared.database);
     let custody = ports.archive_job_engine_custody_v1();
     assert!(custody._engine.same_allocation(&ports.shared.database));
     drop(ports);

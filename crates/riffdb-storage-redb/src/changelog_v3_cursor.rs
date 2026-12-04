@@ -15,10 +15,7 @@ pub(crate) use source_capture::{
     validate_source_composite_suffix_v1,
 };
 
-use crate::locator_memory::{
-    ChargedLocatorAllocation, LocatorAllocationClass, LocatorRetireContents, NativeLocatorPool,
-    ProviderOnlyFamilyMember,
-};
+use crate::provider_family::{ProviderFamily, ProviderFamilyMember};
 use riffdb_storage_api::{
     AuthoritativeTransactionBindingV3, AuthoritativeTransactionV3, ChangelogAttributionV3,
     ChangelogCursorErrorV3, ChangelogHistoryPointV3, ChangelogHistoryStateV3, ChangelogLineageV3,
@@ -87,8 +84,8 @@ impl<T> Drop for SourceStrong<T> {
 #[derive(Clone)]
 pub(crate) struct SharedSourceMutations(SourceStrong<SourceMutationsHandle>);
 struct SourceMutationsHandle {
-    rows: ChargedLocatorAllocation<SourceMutations>,
-    // A weak resolver reference keeps only this charge, never the row payload.
+    rows: SourceMutations,
+    // A weak resolver reference keeps only this control, never the row payload.
     control: SourceControl,
 }
 pub(crate) struct WeakSourceMutations {
@@ -142,17 +139,12 @@ impl SharedSourceMutations {
     pub(crate) fn ptr_eq(first: &Self, second: &Self) -> bool {
         first.0.same_allocation(&second.0)
     }
-    fn retained_charge_bound(&self) -> usize {
-        self.0.rows.retained_charge_bound()
-    }
 }
 pub(crate) struct SourceMutations {
     rows: Vec<CompositeMutationV1>,
     payload_bytes: u64,
-    construction_pool: NativeLocatorPool,
-    class: LocatorAllocationClass,
-    // After rows: queued row retirement retains the full original byte owner.
-    provider: OnceLock<ProviderOnlyFamilyMember>,
+    // After rows: the provider bytes are released after the rows they cover.
+    provider: OnceLock<ProviderFamilyMember>,
 }
 impl AsRef<[CompositeMutationV1]> for SourceMutations {
     fn as_ref(&self) -> &[CompositeMutationV1] {
@@ -165,27 +157,13 @@ impl std::ops::Deref for SourceMutations {
         &self.rows
     }
 }
-impl LocatorRetireContents for SourceMutations {
-    fn retire_one(&mut self) -> bool {
-        self.rows.pop();
-        self.rows.is_empty()
-    }
-}
 impl SourceMutations {
+    /// The handle's own fixed wrapper, beyond the row payload it carries.
+    const WRAPPER_BYTES: usize = std::mem::size_of::<SourceMutationsHandle>() + 256;
+
     pub(crate) fn try_new(
         rows: Vec<CompositeMutationV1>,
-        class: LocatorAllocationClass,
     ) -> Result<SharedSourceMutations, StorageError> {
-        Self::try_new_in_pool(rows, NativeLocatorPool::global(), class)
-    }
-    pub(crate) fn try_new_in_pool(
-        rows: Vec<CompositeMutationV1>,
-        pool: NativeLocatorPool,
-        class: LocatorAllocationClass,
-    ) -> Result<SharedSourceMutations, StorageError> {
-        if pool.provider_family_identity() != 0 {
-            return Err(corrupt());
-        }
         let payload = rows.iter().try_fold(
             rows.capacity()
                 .checked_mul(std::mem::size_of::<CompositeMutationV1>())
@@ -205,23 +183,17 @@ impl SourceMutations {
             },
         )?;
         let payload_bytes = u64::try_from(payload).map_err(|_| limit())?;
-        // Only wrapper/retirement metadata is native. Original row/key/value
-        // capacities remain under their unchanged journal/provider ceilings.
-        let control = unbound_source_control(
-            &pool,
-            class,
-            std::mem::size_of::<SourceMutationsHandle>() + 64,
-        )?;
-        let rows = ChargedLocatorAllocation::try_new(&pool, class, 128, || {
-            Ok(Self {
+        // Original row/key/value capacities remain under their unchanged
+        // journal/provider ceilings; no native pool admits them.
+        let control = unbound_source_control(std::mem::size_of::<SourceMutationsHandle>() + 64);
+        let handle = SourceStrong::new(SourceMutationsHandle {
+            rows: Self {
                 rows,
                 payload_bytes,
-                construction_pool: pool.clone(),
-                class,
                 provider: OnceLock::new(),
-            })
-        })?;
-        let handle = SourceStrong::new(SourceMutationsHandle { rows, control });
+            },
+            control,
+        });
         handle
             .control
             .allocation
@@ -234,14 +206,11 @@ impl SourceMutations {
 }
 fn bind_mutations_family(
     mutations: &SharedSourceMutations,
-    pool: &NativeLocatorPool,
+    family: &ProviderFamily,
 ) -> Result<(), StorageError> {
-    if !mutations.construction_pool.shares_native_budget(pool) {
-        return Err(corrupt());
-    }
-    bind_control_family(&mutations.0.control, pool)?;
+    bind_control_family(&mutations.0.control, family)?;
     if let Some(member) = mutations.provider.get() {
-        return if member.same_provider_family(pool) {
+        return if member.same_family(family) {
             Ok(())
         } else {
             Err(corrupt())
@@ -249,15 +218,15 @@ fn bind_mutations_family(
     }
     let bytes = mutations
         .payload_bytes
-        .checked_add(mutations.retained_charge_bound() as u64)
+        .checked_add(SourceMutations::WRAPPER_BYTES as u64)
         .ok_or_else(limit)?;
-    let member = pool.register_external_provider_member(bytes)?;
+    let member = family.register_member(bytes)?;
     if let Err(member) = mutations.provider.set(member) {
-        let same = member.same_provider_family(pool)
+        let same = member.same_family(family)
             && mutations
                 .provider
                 .get()
-                .is_some_and(|current| current.same_provider_family(pool));
+                .is_some_and(|current| current.same_family(family));
         if !same {
             return Err(corrupt());
         }
@@ -266,7 +235,7 @@ fn bind_mutations_family(
 }
 
 // The self-weak reference keeps the represented Arc allocation physically live
-// until the queued control drops it, before releasing its numerical charge.
+// until the control drops it, before releasing its numerical charge.
 // It owns no data and cannot keep any strong Source/Node/buffer alive.
 enum SourceAllocationWeak {
     Source(Weak<Source>),
@@ -284,73 +253,65 @@ impl SourceAllocationWeak {
 }
 struct SourceAllocationControl {
     allocation: OnceLock<SourceAllocationWeak>,
-    provider: OnceLock<ProviderOnlyFamilyMember>,
+    // The represented allocation's bytes, plus this control's own allocation.
+    represented_bytes: usize,
+    // After allocation: the provider bytes are released after it.
+    provider: OnceLock<ProviderFamilyMember>,
 }
-impl LocatorRetireContents for SourceAllocationControl {
-    fn retire_one(&mut self) -> bool {
+impl Drop for SourceAllocationControl {
+    fn drop(&mut self) {
+        // Free the represented allocation before its provider bytes release.
         if let Some(allocation) = self.allocation.take() {
             allocation.release();
         }
-        true
     }
 }
-type SourceControl = ChargedLocatorAllocation<SourceAllocationControl>;
-fn unbound_source_control(
-    pool: &NativeLocatorPool,
-    class: LocatorAllocationClass,
-    represented: usize,
-) -> Result<SourceControl, StorageError> {
-    ChargedLocatorAllocation::try_new(pool, class, represented, || {
-        Ok(SourceAllocationControl {
-            allocation: OnceLock::new(),
-            provider: OnceLock::new(),
-        })
+type SourceControl = Arc<SourceAllocationControl>;
+fn unbound_source_control(represented: usize) -> SourceControl {
+    Arc::new(SourceAllocationControl {
+        allocation: OnceLock::new(),
+        represented_bytes: represented + std::mem::size_of::<SourceAllocationControl>() + 128,
+        provider: OnceLock::new(),
     })
 }
 fn bind_control_family(
     control: &SourceControl,
-    family: &NativeLocatorPool,
+    family: &ProviderFamily,
 ) -> Result<(), StorageError> {
     if let Some(member) = control.provider.get() {
-        return if member.same_provider_family(family) {
+        return if member.same_family(family) {
             Ok(())
         } else {
             Err(corrupt())
         };
     }
-    let bytes = u64::try_from(control.retained_charge_bound()).map_err(|_| limit())?;
-    let member = family.register_external_provider_member(bytes)?;
+    let bytes = u64::try_from(control.represented_bytes).map_err(|_| limit())?;
+    let member = family.register_member(bytes)?;
     if let Err(member) = control.provider.set(member)
-        && (!member.same_provider_family(family)
+        && (!member.same_family(family)
             || !control
                 .provider
                 .get()
-                .is_some_and(|current| current.same_provider_family(family)))
+                .is_some_and(|current| current.same_family(family)))
     {
         return Err(corrupt());
     }
     Ok(())
 }
 fn source_control(
-    pool: &NativeLocatorPool,
-    family: &NativeLocatorPool,
-    class: LocatorAllocationClass,
+    family: &ProviderFamily,
     represented: usize,
 ) -> Result<SourceControl, StorageError> {
-    let control = unbound_source_control(pool, class, represented)?;
+    let control = unbound_source_control(represented);
     bind_control_family(&control, family)?;
     Ok(control)
 }
 
-fn source_control_for_node(
-    pool: &NativeLocatorPool,
-    family: &NativeLocatorPool,
-    class: LocatorAllocationClass,
-) -> Result<SourceControl, StorageError> {
+fn source_control_for_node(family: &ProviderFamily) -> Result<SourceControl, StorageError> {
     let represented = std::mem::size_of::<SourceNode>()
         + 17 * std::mem::size_of::<SourceWeak<SourceNode>>()
         + 128;
-    source_control(pool, family, class, represented)
+    source_control(family, represented)
 }
 
 // The weak reference drops before its charge-only control. No control owns a
@@ -436,8 +397,7 @@ pub(crate) struct ChangelogSuffix {
     bytes: usize,
     // Cached retained source ownership; point/provider capture never walks it.
     ownership_bytes: usize,
-    provider_pool: Option<NativeLocatorPool>,
-    construction_pool: NativeLocatorPool,
+    provider_family: Option<ProviderFamily>,
 }
 
 impl ChangelogSuffix {
@@ -468,20 +428,13 @@ impl ChangelogSuffix {
         Option<&riffdb_types::exact_provider_budget_v1::PhysicalOwnershipFamily>,
         StorageError,
     > {
-        self.provider_pool
+        Ok(self
+            .provider_family
             .as_ref()
-            .map(|pool| pool.provider_accounting_family())
-            .transpose()
+            .map(ProviderFamily::accounting))
     }
 
     pub(crate) fn from_checkpoint(root: &CheckpointRoot) -> Result<Self, StorageError> {
-        Self::from_checkpoint_in_pool(root, NativeLocatorPool::global())
-    }
-
-    fn from_checkpoint_in_pool(
-        root: &CheckpointRoot,
-        construction_pool: NativeLocatorPool,
-    ) -> Result<Self, StorageError> {
         // Transitional routing only. A V3 cursor never serves an inactive view;
         // full startup owns receipted activation and the exact registry decision.
         let history = if crate::changelog_v3_journal::has_recovery_roots(root)? {
@@ -496,8 +449,7 @@ impl ChangelogSuffix {
             frames: 0,
             bytes: 0,
             ownership_bytes: 0,
-            provider_pool: None,
-            construction_pool,
+            provider_family: None,
         })
     }
 
@@ -514,20 +466,12 @@ impl ChangelogSuffix {
             }
             return Ok(());
         };
-        let family = match &self.provider_pool {
-            Some(pool) => (pool).clone(),
-            None => self
-                .construction_pool
-                .fresh_source_family(mutations.class)?,
+        let family = match &self.provider_family {
+            Some(family) => family.clone(),
+            None => ProviderFamily::fresh(),
         };
         bind_mutations_family(&mutations, &family)?;
-        let control = source_control(
-            &self.construction_pool,
-            &family,
-            mutations.class,
-            std::mem::size_of::<Source>() + 128,
-        )?;
-        let node_class = mutations.class;
+        let control = source_control(&family, std::mem::size_of::<Source>() + 128)?;
         let source = SourceStrong::new(Source {
             binding,
             attribution,
@@ -542,23 +486,18 @@ impl ChangelogSuffix {
             .allocation
             .set(SourceAllocationWeak::Source(Arc::downgrade(source.inner())))
             .map_err(|_| corrupt())?;
-        self.append_source_in_family(source, family, node_class)
+        self.append_source_in_family(source, family)
     }
 
-    fn append_source(
-        &mut self,
-        source: SourceStrong<Source>,
-        node_class: LocatorAllocationClass,
-    ) -> Result<(), StorageError> {
-        let family = self.provider_pool.as_ref().cloned().ok_or_else(corrupt)?;
-        self.append_source_in_family(source, family, node_class)
+    fn append_source(&mut self, source: SourceStrong<Source>) -> Result<(), StorageError> {
+        let family = self.provider_family.as_ref().cloned().ok_or_else(corrupt)?;
+        self.append_source_in_family(source, family)
     }
 
     fn append_source_in_family(
         &mut self,
         source: SourceStrong<Source>,
-        family: NativeLocatorPool,
-        node_class: LocatorAllocationClass,
+        family: ProviderFamily,
     ) -> Result<(), StorageError> {
         bind_mutations_family(&source.mutations, &family)?;
         let previous = self.history.ok_or_else(corrupt)?;
@@ -616,7 +555,7 @@ impl ChangelogSuffix {
             .ownership_bytes
             .checked_add(source_bytes)
             .ok_or_else(limit)?;
-        let control = source_control_for_node(&self.construction_pool, &family, node_class)?;
+        let control = source_control_for_node(&family)?;
         let mut ancestors = Vec::with_capacity(17);
         if let Some(predecessor) = self.head.as_ref() {
             ancestors.push(SourceWeak::new(predecessor, &predecessor.control));
@@ -641,7 +580,7 @@ impl ChangelogSuffix {
             .map_err(|_| corrupt())?;
         self.history = Some(successor_history);
         self.head = Some(node);
-        self.provider_pool = Some(family);
+        self.provider_family = Some(family);
         self.frames = frames;
         self.bytes = bytes;
         self.ownership_bytes = ownership_bytes;
@@ -672,18 +611,12 @@ impl ChangelogSuffix {
         if head.source.attribution != ChangelogAttributionV3::HistoryReclamation {
             return Err(corrupt());
         }
-        let family = self.provider_pool.as_ref().ok_or_else(corrupt)?;
-        let class = head.source.mutations.class;
+        let family = self.provider_family.as_ref().ok_or_else(corrupt)?;
         // Header custody includes self-weak owners, so replacement constructs
         // new private wrappers rather than mutating a possibly captured Arc.
-        // Both controls are admitted before either allocation or publication.
-        let source_control = source_control(
-            &self.construction_pool,
-            family,
-            class,
-            std::mem::size_of::<Source>() + 128,
-        )?;
-        let node_control = source_control_for_node(&self.construction_pool, family, class)?;
+        // Both controls are bound before either allocation or publication.
+        let source_control = source_control(family, std::mem::size_of::<Source>() + 128)?;
+        let node_control = source_control_for_node(family)?;
         let source = SourceStrong::new(Source {
             binding: head.source.binding,
             attribution: head.source.attribution,
@@ -892,7 +825,7 @@ impl ChangelogSuffix {
         covered: &Self,
         root: &CheckpointRoot,
     ) -> Result<Self, StorageError> {
-        let mut successor = Self::from_checkpoint_in_pool(root, self.construction_pool.clone())?;
+        let mut successor = Self::from_checkpoint(root)?;
         if successor.history != covered.history || self.checkpoint != covered.checkpoint {
             return Err(corrupt());
         }
@@ -914,13 +847,10 @@ impl ChangelogSuffix {
             head = node.predecessor.as_ref();
         }
         if !newer.is_empty() {
-            successor.provider_pool = self.provider_pool.clone();
+            successor.provider_family = self.provider_family.clone();
         }
         for source in newer.into_iter().rev() {
-            // Only native checkpoint installation calls this rebase. Original
-            // buffers/source wrappers keep their existing class; its new node
-            // metadata uses the already reserved maintenance progress domain.
-            successor.append_source(source, LocatorAllocationClass::Maintenance)?;
+            successor.append_source(source)?;
         }
         if successor.history != self.history {
             return Err(corrupt());

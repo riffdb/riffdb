@@ -137,8 +137,6 @@ struct TestControllerInner {
     selection_entries: AtomicU64,
     selection_max_entries: AtomicU64,
     audit_sequence_begin_reads: AtomicU64,
-    fresh_locator_history_fallback_scans: AtomicU64,
-    fresh_locator_history_fallback_rows: AtomicU64,
     #[cfg(test)]
     root_publication_schedule: Option<Arc<RootPublicationScheduleInner>>,
     #[cfg(feature = "test-fixtures")]
@@ -219,8 +217,6 @@ impl RedbTestController {
                 selection_entries: AtomicU64::new(0),
                 selection_max_entries: AtomicU64::new(0),
                 audit_sequence_begin_reads: AtomicU64::new(0),
-                fresh_locator_history_fallback_scans: AtomicU64::new(0),
-                fresh_locator_history_fallback_rows: AtomicU64::new(0),
                 #[cfg(test)]
                 root_publication_schedule: None,
                 #[cfg(feature = "test-fixtures")]
@@ -251,22 +247,6 @@ impl RedbTestController {
             .load(Ordering::Relaxed)
     }
 
-    /// Returns how many operational idempotency misses used history fallback.
-    #[must_use]
-    pub fn fresh_locator_history_fallback_scans(&self) -> u64 {
-        self.inner
-            .fresh_locator_history_fallback_scans
-            .load(Ordering::Relaxed)
-    }
-
-    /// Returns how many commit rows those history fallbacks covered in total.
-    #[must_use]
-    pub fn fresh_locator_history_fallback_rows(&self) -> u64 {
-        self.inner
-            .fresh_locator_history_fallback_rows
-            .load(Ordering::Relaxed)
-    }
-
     #[cfg(test)]
     pub(crate) fn pause_root_publication_after_engine_commit() -> (Self, RootPublicationSchedule) {
         let inner = Arc::new(RootPublicationScheduleInner {
@@ -286,8 +266,6 @@ impl RedbTestController {
                 selection_entries: AtomicU64::new(0),
                 selection_max_entries: AtomicU64::new(0),
                 audit_sequence_begin_reads: AtomicU64::new(0),
-                fresh_locator_history_fallback_scans: AtomicU64::new(0),
-                fresh_locator_history_fallback_rows: AtomicU64::new(0),
                 root_publication_schedule: Some(Arc::clone(&inner)),
                 #[cfg(feature = "test-fixtures")]
                 external_kill_barrier: None,
@@ -397,8 +375,6 @@ impl RedbTestController {
                 selection_entries: AtomicU64::new(0),
                 selection_max_entries: AtomicU64::new(0),
                 audit_sequence_begin_reads: AtomicU64::new(0),
-                fresh_locator_history_fallback_scans: AtomicU64::new(0),
-                fresh_locator_history_fallback_rows: AtomicU64::new(0),
                 #[cfg(test)]
                 root_publication_schedule: None,
                 external_kill_barrier: Some(marker.into()),
@@ -434,8 +410,6 @@ impl RedbTestController {
                 selection_entries: AtomicU64::new(0),
                 selection_max_entries: AtomicU64::new(0),
                 audit_sequence_begin_reads: AtomicU64::new(0),
-                fresh_locator_history_fallback_scans: AtomicU64::new(0),
-                fresh_locator_history_fallback_rows: AtomicU64::new(0),
                 #[cfg(test)]
                 root_publication_schedule: None,
                 external_kill_barrier: Some(marker.into()),
@@ -509,8 +483,6 @@ impl RedbTestController {
                 selection_entries: AtomicU64::new(0),
                 selection_max_entries: AtomicU64::new(0),
                 audit_sequence_begin_reads: AtomicU64::new(0),
-                fresh_locator_history_fallback_scans: AtomicU64::new(0),
-                fresh_locator_history_fallback_rows: AtomicU64::new(0),
                 #[cfg(test)]
                 root_publication_schedule: None,
                 #[cfg(feature = "test-fixtures")]

@@ -596,15 +596,6 @@ fn published_retention_preserves_thirty_two_provider_source_pins() {
     drop(original);
     drop(ports);
     drop(retained);
-    // Advance the real bounded reaper explicitly, without sleeps or relying on
-    // its scheduling. Each call retains the production 256-item work ceiling.
-    let pool = crate::locator_memory::NativeLocatorPool::global();
-    for _ in 0..4096 {
-        if budget.observation().unwrap().owned_bytes == 0 {
-            break;
-        }
-        pool.drain_retired_step();
-    }
     assert_eq!(budget.observation().unwrap().owned_bytes, 0);
 }
 

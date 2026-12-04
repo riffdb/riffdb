@@ -211,9 +211,6 @@ impl SourceQuotaValidationV1 {
             .map_err(|_| limit_exceeded())?
             .checked_add(size_of::<Vec<u8>>() as u64)
             .ok_or_else(limit_exceeded)?;
-        let _work = scan.shared.admit_source_maintenance_decode(
-            usize::try_from(bytes).map_err(|_| limit_exceeded())?,
-        )?;
         let mut prefix = Vec::new();
         prefix
             .try_reserve_exact(capacity)

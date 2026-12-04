@@ -101,13 +101,9 @@ rules apply. Invalid construction fails closed and affects authoritative health.
 Daemon Ready, pre-bootstrap health, recovery-only authority and the recovery
 timing limits retain their existing boundaries.
 
-Online retention reports `awaiting_native_dependency` while its exact current
-command directory is Pending. It admits no prune, prefix refresh, or dependent
-observation work in that state, and rechecks through its existing cancellable
-backoff. It never restarts construction to make retention progress. The native
-writer checks the current source again under its lease before admitting a prune;
-invalid construction and actual storage failures still stop the lane as
-`refused`. A Pending hold does not count as retention progress.
+Online retention never waits on the command directory: command locators are
+redb rows, complete at readiness, so the lane has no Pending state. Invalid
+storage and actual storage failures still stop the lane as `refused`.
 
 A retained-history read can overlap checkpoint rotation and journal sealing.
 RiffDB resolves the pinned generation across its existing journal names and makes

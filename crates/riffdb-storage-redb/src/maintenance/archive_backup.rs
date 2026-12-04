@@ -310,11 +310,7 @@ pub(in crate::maintenance) fn owned_read_only_database(
     riffdb_types::OwnedCapacitySharedV1<crate::engine_owner::EngineOwner<redb::ReadOnlyDatabase>>,
     StorageError,
 > {
-    crate::engine_owner::EngineOwner::try_new(
-        read_only_database(file)?,
-        READ_ONLY_CACHE_BYTES,
-        crate::locator_memory::LocatorAllocationClass::Maintenance,
-    )
+    crate::engine_owner::EngineOwner::try_new(read_only_database(file)?, READ_ONLY_CACHE_BYTES)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

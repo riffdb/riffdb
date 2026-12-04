@@ -6,9 +6,8 @@ fn provider_root_metadata_charge_survives_the_actual_final_tracked_weak_referenc
         RedbReadAccess::Current(root) | RedbReadAccess::Durable(root) => root.identity(),
         RedbReadAccess::Composite(_) => panic!("fixture must expose its physical checkpoint root"),
     };
-    // Retain the actual native registry, not a replacement accounting object.
-    // Its fixed native reservation covers residual allocations throughout this
-    // deliberately delayed weak cleanup, including after the store closes.
+    // Retain the actual native registry, not a replacement accounting object,
+    // through this deliberately delayed weak cleanup, even after the store closes.
     let tracking = store.shared.root_tracking_for_tests();
     let weak = {
         let roots = tracking.lock().unwrap();
@@ -28,12 +27,6 @@ fn provider_root_metadata_charge_survives_the_actual_final_tracked_weak_referenc
     assert!(budget.observation().unwrap().owned_bytes > 0);
     drop(snapshot);
     drop(store);
-    let pool = crate::locator_memory::NativeLocatorPool::global();
-    for _ in 0..4096 {
-        if !pool.drain_retired_step() {
-            break;
-        }
-    }
     assert!(
         weak.upgrade().is_none(),
         "weak custody must not keep the root or its engine alive"
@@ -47,22 +40,12 @@ fn provider_root_metadata_charge_survives_the_actual_final_tracked_weak_referenc
     );
     tracking.lock().unwrap().clear_for_tests();
     assert!(tracking.lock().unwrap().is_empty());
-    for _ in 0..4096 {
-        if !pool.drain_retired_step() {
-            break;
-        }
-    }
     assert_eq!(
         budget.observation().unwrap().owned_bytes,
         retained,
         "the separately retained native weak alias still owns the same physical allocation"
     );
     drop(weak);
-    for _ in 0..4096 {
-        if !pool.drain_retired_step() {
-            break;
-        }
-    }
     assert_eq!(budget.observation().unwrap().owned_bytes, 0);
     assert_eq!(budget.observation().unwrap().reserved_bytes, 0);
     drop(tracking);

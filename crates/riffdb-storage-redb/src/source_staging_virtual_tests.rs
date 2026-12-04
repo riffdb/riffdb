@@ -1,6 +1,5 @@
 // req: STO-020, PRJ-004, END-008
 use super::*;
-use crate::locator_memory::LocatorAllocationClass;
 use riffdb_types::exact_provider_budget_v1::PROJECTION_SOURCE_WORKING_MEMORY_BYTES;
 use std::{fs::OpenOptions, sync::atomic::Ordering};
 
@@ -30,7 +29,7 @@ fn file(scope: &crate::test_path::ScopedDirectory) -> File {
 #[test]
 fn virtual_staging_bounds_physical_writes_and_zeroes_unmapped_logical_tail() {
     let scope = crate::test_path::ScopedDirectory::new("source-virtual-tail");
-    let engine = EngineOwner::try_new((), 0, LocatorAllocationClass::Ordinary).unwrap();
+    let engine = EngineOwner::try_new((), 0).unwrap();
     let file = file(&scope);
     let probe = file.try_clone().unwrap();
     let backend =
@@ -72,7 +71,7 @@ fn virtual_staging_bounds_physical_writes_and_zeroes_unmapped_logical_tail() {
 #[test]
 fn virtual_staging_shrink_regrow_keeps_physical_prefix_and_erases_reused_bytes() {
     let scope = crate::test_path::ScopedDirectory::new("source-virtual-regrow");
-    let engine = EngineOwner::try_new((), 0, LocatorAllocationClass::Ordinary).unwrap();
+    let engine = EngineOwner::try_new((), 0).unwrap();
     let file = file(&scope);
     let probe = file.try_clone().unwrap();
     let backend =
@@ -101,7 +100,7 @@ fn virtual_staging_shrink_regrow_keeps_physical_prefix_and_erases_reused_bytes()
 #[test]
 fn virtual_staging_real_growth_lock_prevents_partial_length_publication_on_cancel() {
     let scope = crate::test_path::ScopedDirectory::new("source-virtual-cancel");
-    let engine = EngineOwner::try_new((), 0, LocatorAllocationClass::Ordinary).unwrap();
+    let engine = EngineOwner::try_new((), 0).unwrap();
     let cancellation = Arc::new(AtomicBool::new(false));
     let file = file(&scope);
     let probe = file.try_clone().unwrap();
@@ -143,7 +142,7 @@ fn virtual_staging_real_growth_lock_prevents_partial_length_publication_on_cance
 #[test]
 fn virtual_staging_uses_one_originating_ledger_and_control_outlives_close() {
     let scope = crate::test_path::ScopedDirectory::new("source-virtual-budget");
-    let engine = EngineOwner::try_new(Arc::new(()), 0, LocatorAllocationClass::Ordinary).unwrap();
+    let engine = EngineOwner::try_new(Arc::new(()), 0).unwrap();
     let budget = engine.source_working_budget().clone();
     let before = budget.observation().unwrap();
     let backend =
@@ -164,7 +163,7 @@ fn virtual_staging_uses_one_originating_ledger_and_control_outlives_close() {
 #[test]
 fn virtual_staging_budget_and_prefix_shape_refuse_before_file_mutation() {
     let scope = crate::test_path::ScopedDirectory::new("source-virtual-refuse");
-    let engine = EngineOwner::try_new((), 0, LocatorAllocationClass::Ordinary).unwrap();
+    let engine = EngineOwner::try_new((), 0).unwrap();
     let budget = engine.source_working_budget();
     let before = budget.observation().unwrap();
     let available = PROJECTION_SOURCE_WORKING_MEMORY_BYTES
@@ -196,7 +195,7 @@ fn virtual_staging_budget_and_prefix_shape_refuse_before_file_mutation() {
 #[test]
 fn virtual_staging_poison_refuses_io_but_preserves_native_lock_release() {
     let scope = crate::test_path::ScopedDirectory::new("source-virtual-poison");
-    let engine = EngineOwner::try_new((), 0, LocatorAllocationClass::Ordinary).unwrap();
+    let engine = EngineOwner::try_new((), 0).unwrap();
     let backend = Arc::new(
         SourceVirtualStagingBackend::new(file(&scope), Arc::new(AtomicBool::new(false)), &engine)
             .unwrap(),

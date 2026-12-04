@@ -113,7 +113,6 @@ fn live_checkpoint_materializes_the_original_v3_receipt_with_one_existing_commit
                 .iter()
                 .map(|m| m.composite().unwrap())
                 .collect::<Vec<_>>(),
-            crate::locator_memory::LocatorAllocationClass::Ordinary,
         )
         .unwrap(),
     };
@@ -510,7 +509,6 @@ fn chained_audit_batch_with_source_cut(
                     .iter()
                     .map(|m| m.composite().unwrap())
                     .collect::<Vec<_>>(),
-                crate::locator_memory::LocatorAllocationClass::Ordinary,
             )
             .unwrap(),
         });

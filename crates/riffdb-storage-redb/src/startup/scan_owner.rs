@@ -33,10 +33,6 @@ pub(super) trait EvidenceScanReadOwnerV1:
     EvidenceAuditReadOwnerV1 + sealed::ScanOwner
 {
     type Observation: Copy;
-    fn admit_source_maintenance_decode(
-        &self,
-        bytes: usize,
-    ) -> Result<crate::locator_memory::LocatorCharge, StorageError>;
     fn observe_source_origin_control(
         &self,
         transaction: &ReadTransaction,
@@ -100,12 +96,6 @@ impl EvidenceAuditReadOwnerV1 for Arc<SharedRedb> {
 
 impl EvidenceScanReadOwnerV1 for Arc<SharedRedb> {
     type Observation = u64;
-    fn admit_source_maintenance_decode(
-        &self,
-        bytes: usize,
-    ) -> Result<crate::locator_memory::LocatorCharge, StorageError> {
-        self.database.admit_maintenance_decode(bytes)
-    }
     fn observe_source_origin_control(
         &self,
         transaction: &ReadTransaction,

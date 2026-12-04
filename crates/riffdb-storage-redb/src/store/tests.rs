@@ -2,8 +2,6 @@ use std::num::NonZeroU16;
 
 use super::*;
 
-include!("async_checkpoint_retry_tests.rs");
-
 // These legacy migration fixtures stop at dormant open. Their terminal registry
 // is PRE_V3_REGISTRY; only a separate complete startup/catalog join activates V3.
 
@@ -521,12 +519,6 @@ fn install_completed_async_checkpoint(shared: &Arc<SharedRedb>) {
         .expect("checkpoint state lock") = Some(AsyncJournalCheckpoint {
         batch,
         covered_view,
-        locator_descriptor: Some(
-            crate::composite_view::RedbCompositeReadView::admit_descriptor(
-                crate::locator_memory::LocatorAllocationClass::Maintenance,
-            )
-            .unwrap(),
-        ),
         completion: None,
         result: Some(Ok(())),
         rotates: true,

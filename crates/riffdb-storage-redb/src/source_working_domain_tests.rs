@@ -51,12 +51,9 @@ fn actual_engine_checkpoint_captures_share_one_source_work_ledger() {
 }
 
 #[test]
-fn source_work_engine_ledger_refuses_at_64mib_and_does_not_borrow_native_or_provider_capacity() {
-    let pool = NativeLocatorPool::isolated_for_tests();
-    let first =
-        EngineOwner::try_new_in_pool((), 0, LocatorAllocationClass::Ordinary, &pool).unwrap();
-    let other =
-        EngineOwner::try_new_in_pool((), 0, LocatorAllocationClass::Ordinary, &pool).unwrap();
+fn source_work_engine_ledger_refuses_at_64mib_and_does_not_borrow_provider_capacity() {
+    let first = EngineOwner::try_new((), 0).unwrap();
+    let other = EngineOwner::try_new((), 0).unwrap();
     let source = first.source_working_budget().clone();
     let alias = first.source_working_budget().clone();
     let before = source.observation().unwrap();
@@ -64,23 +61,16 @@ fn source_work_engine_ledger_refuses_at_64mib_and_does_not_borrow_native_or_prov
         - before.fixed_owner_bytes
         - before.reserved_bytes
         - before.owned_bytes;
-    let native_bytes = pool.charged_bytes();
     let provider = ProviderBudget::new();
     let provider_before = provider.observation().unwrap();
     let full = source.reserve(available).unwrap();
     assert!(alias.reserve(1).is_err());
     assert!(source.reserve(available + 1).is_err());
     assert!(other.source_working_budget().reserve(1).is_ok());
-    assert_eq!(pool.charged_bytes(), native_bytes);
     assert_eq!(provider.observation().unwrap(), provider_before);
     drop(full);
-    let native_occupied = pool.exhaust_ordinary_for_tests();
-    assert!(
-        source.reserve(available).is_ok(),
-        "source allowance is not borrowed from the full native locator pool"
-    );
+    assert!(source.reserve(available).is_ok());
     assert_eq!(provider.observation().unwrap(), provider_before);
-    drop(native_occupied);
     assert_eq!(
         source.observation().unwrap().reserved_bytes,
         before.reserved_bytes
@@ -96,12 +86,7 @@ fn source_work_allocation_and_lineage_survive_engine_without_retaining_it() {
         }
     }
     let destroyed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let engine = EngineOwner::try_new(
-        ObservedEngine(destroyed.clone()),
-        0,
-        LocatorAllocationClass::Ordinary,
-    )
-    .unwrap();
+    let engine = EngineOwner::try_new(ObservedEngine(destroyed.clone()), 0).unwrap();
     let source: ProjectionSourceWorkingBudgetV1 = engine.source_working_budget().clone();
     let work = source
         .reserve(riffdb_types::OWNED_CAPACITY_INSPECTION_SCRATCH_BYTES_V1 + 1024 * 1024)
@@ -139,7 +124,7 @@ fn source_work_allocation_and_lineage_survive_engine_without_retaining_it() {
 
 #[test]
 fn provider_overlap_follows_source_accountant_after_engine_and_work_wrapper_release() {
-    let engine = EngineOwner::try_new((), 0, LocatorAllocationClass::Ordinary).unwrap();
+    let engine = EngineOwner::try_new((), 0).unwrap();
     let provider = ProviderBudget::new();
     {
         let _gate =
@@ -263,11 +248,8 @@ fn ordinary_pairing_inherits_only_its_primary_ledger_and_failed_binding_retires_
                 .store(true, std::sync::atomic::Ordering::Release);
         }
     }
-    let pool = NativeLocatorPool::isolated_for_tests();
-    let primary =
-        EngineOwner::try_new_in_pool((), 0, LocatorAllocationClass::Ordinary, &pool).unwrap();
-    let sibling =
-        EngineOwner::try_new_in_pool((), 0, LocatorAllocationClass::Ordinary, &pool).unwrap();
+    let primary = EngineOwner::try_new((), 0).unwrap();
+    let sibling = EngineOwner::try_new((), 0).unwrap();
     assert!(
         !primary
             .source_working_budget()
@@ -282,33 +264,7 @@ fn ordinary_pairing_inherits_only_its_primary_ledger_and_failed_binding_retires_
         "paired inline control is admitted before native construction"
     );
     assert!(sibling.source_working_budget().try_acquire_worker().is_ok());
-    let domain = primary.source_working_domain.try_share().unwrap();
-    let expected_floor = source.observation().unwrap().reserved_bytes;
-    assert!(expected_floor > with_pairing);
-    let observed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let pending = EngineOwnerConstruction {
-        database: ObservedNative {
-            source: source.clone(),
-            expected_floor,
-            observed: observed.clone(),
-        },
-        control: None,
-        source_working_domain: Some(domain),
-    };
-    let pressure = pool.exhaust_ordinary_for_tests();
-    assert_eq!(
-        EngineOwner::finish_construction(pending, 0, LocatorAllocationClass::Ordinary, &pool)
-            .err()
-            .unwrap()
-            .kind(),
-        StorageErrorKind::Unavailable
-    );
-    assert!(observed.load(std::sync::atomic::Ordering::Acquire));
-    assert_eq!(source.observation().unwrap().reserved_bytes, with_pairing);
-    drop(pressure);
-    let paired = pairing
-        .bind((), 0, LocatorAllocationClass::Ordinary)
-        .unwrap();
+    let paired = pairing.bind((), 0).unwrap();
     assert!(paired.source_working_budget().shares_owner_with(&source));
     let observed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     assert_eq!(
@@ -320,7 +276,6 @@ fn ordinary_pairing_inherits_only_its_primary_ledger_and_failed_binding_retires_
                     observed: observed.clone(),
                 },
                 0,
-                LocatorAllocationClass::Ordinary
             )
             .err()
             .unwrap()

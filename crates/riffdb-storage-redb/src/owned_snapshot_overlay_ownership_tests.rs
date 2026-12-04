@@ -10,15 +10,10 @@ fn separate_provider_sources_share_the_actual_overlay_allocation_owners() {
     assert!(overlay_bytes > 0);
     // Keep room for a complete new source and all currently billed non-overlay
     // state, but not a second charge for the already retained overlay payload.
-    let descriptor = crate::composite_view::RedbCompositeReadView::admit_descriptor(
-        LocatorAllocationClass::Ordinary,
-    )
-    .unwrap();
     let new_source_room = 32 * 1024
         + u64::try_from(root.retained_history_custody_bound()).unwrap()
-        + u64::try_from(descriptor.bytes()).unwrap()
+        + u64::try_from(crate::composite_view::RedbCompositeReadView::DESCRIPTOR_BYTES).unwrap()
         + u64::try_from(view.changelog_suffix().retained_ownership_bound()).unwrap();
-    drop(descriptor);
     let command = crate::command_authority::command_member_at_access(
         &snapshot.access,
         riffdb_types::CommitSequence::new(2).unwrap(),
@@ -59,13 +54,6 @@ fn separate_provider_sources_share_the_actual_overlay_allocation_owners() {
         Some(provenance)
     );
     drop(second);
-    let pool = crate::locator_memory::NativeLocatorPool::global();
-    for _ in 0..4096 {
-        if budget.observation().unwrap().owned_bytes == 0 {
-            break;
-        }
-        pool.drain_retired_step();
-    }
     assert_eq!(budget.observation().unwrap().owned_bytes, 0);
     assert_eq!(budget.observation().unwrap().reserved_bytes, 0);
 }

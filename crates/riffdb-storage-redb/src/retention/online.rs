@@ -48,10 +48,6 @@ pub enum OnlineRetentionHold {
     /// background checkpoint to materialize it rather than drain it under the
     /// writer gate; retry shortly.
     AwaitingCheckpoint,
-    /// Retained for lane-state compatibility. Command locators are durable
-    /// rows (ADR-0420), so no step waits on locator construction and this
-    /// hold is no longer produced.
-    AwaitingNativeDependency,
 }
 
 /// Microsecond phase durations of one online retention step (WP-811

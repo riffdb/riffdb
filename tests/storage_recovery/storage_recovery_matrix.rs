@@ -2657,11 +2657,6 @@ fn cold_fresh_database_publications_complete_without_history_scans() {
                 .expect("direct-inspection novel identity"),
             AdmissionLookupResultV1::NotFound
         );
-        assert_eq!(
-            controller.fresh_locator_history_fallback_scans(),
-            0,
-            "admission {ordinal} must use the exact public-prefix proof"
-        );
         let request = AdmissionRequestV1::new(fixture.candidates.clone(), &fixture.context)
             .expect("bounded admission request");
         assert_eq!(
@@ -2737,9 +2732,6 @@ fn cold_fresh_database_publications_complete_without_history_scans() {
         final_outcome.commit_sequence(),
         CommitSequence::new(PUBLICATIONS).expect("bounded final sequence")
     );
-    assert_eq!(ports.transient_index_rebuilds(), 0);
-    assert_eq!(ports.transient_index_commit_rows(), 0);
-    assert_eq!(controller.fresh_locator_history_fallback_scans(), 0);
 }
 
 fn protected_consumer_identity(seed: u8) -> EventConsumerIdentityV1 {
@@ -2989,7 +2981,6 @@ fn every_protected_consumer_mutation_path_preserves_armed_public_and_private_cov
         admit_audited_command(&ports, &after_selection).admission(),
         AdmissionResultV1::Created(_)
     ));
-    assert_eq!(controller.fresh_locator_history_fallback_scans(), 0);
 }
 
 // req: OUT-001, OUT-002, REC-004
@@ -4878,21 +4869,8 @@ fn a_committed_command_is_still_recognised_with_the_population_index_dormant() {
         ports.bounded_startup(),
         "the certified database must take the bounded path"
     );
-    assert_eq!(
-        ports.transient_index_rebuilds(),
-        0,
-        "the bounded handoff must not synchronously rebuild population indexes"
-    );
-    assert_eq!(ports.transient_index_commit_rows(), 0);
 
     complete_fixture_locators(&ports);
-    assert!(
-        ports
-            .initial_native_dependency()
-            .expect("completed fixture retains its bound current-source proof")
-            .is_none(),
-        "the exact background proof is complete before command admission"
-    );
 
     // Re-admit the same idempotency identity. Proceeding would mean the writer
     // believes this command was never admitted.
@@ -4907,12 +4885,6 @@ fn a_committed_command_is_still_recognised_with_the_population_index_dormant() {
     };
     assert_eq!(&outcome, fixture.records.stored_outcome());
     drop(prior);
-    assert_eq!(
-        ports.transient_index_rebuilds(),
-        0,
-        "admission must not synchronously rebuild the already completed captured source"
-    );
-    assert_eq!(ports.transient_index_commit_rows(), 0);
 }
 
 /// A write on a bounded (index-dormant) start must validate the administration
@@ -4934,7 +4906,6 @@ fn a_write_after_a_bounded_start_validates_the_command_owned_audit_tail() {
         ports.bounded_startup(),
         "the certified database must take the bounded path"
     );
-    assert_eq!(ports.transient_index_rebuilds(), 0);
 
     complete_fixture_locators(&ports);
 
@@ -5018,16 +4989,7 @@ fn a_missing_or_mismatched_locator_is_corruption_not_absence() {
 
     let ports = open_operational(RedbStore::open(&path.0).expect("bounded reopen"));
     assert!(ports.bounded_startup());
-    assert_eq!(ports.transient_index_rebuilds(), 0);
-    assert_eq!(ports.transient_index_commit_rows(), 0);
     complete_fixture_locators(&ports);
-    assert!(
-        ports
-            .initial_native_dependency()
-            .expect("completed fixture retains its bound current-source proof")
-            .is_none(),
-        "the exact background proof is complete before locator-dependent reads"
-    );
     assert_eq!(
         ports
             .read_stored_outcome(first.pending.identity())
@@ -5035,8 +4997,6 @@ fn a_missing_or_mismatched_locator_is_corruption_not_absence() {
             .as_ref(),
         Some(first.records.stored_outcome())
     );
-    assert_eq!(ports.transient_index_rebuilds(), 0);
-    assert_eq!(ports.transient_index_commit_rows(), 0);
     assert_eq!(
         ports
             .read_provenance(second.records.provenance().provenance_id())
@@ -5044,8 +5004,6 @@ fn a_missing_or_mismatched_locator_is_corruption_not_absence() {
             .as_ref(),
         Some(second.records.provenance())
     );
-    assert_eq!(ports.transient_index_rebuilds(), 0);
-    assert_eq!(ports.transient_index_commit_rows(), 0);
     drop(ports);
 
     // 2. A CommandLocator in IDEMPOTENCY or PROVENANCE whose target segment is
@@ -5133,7 +5091,6 @@ fn fresh_locator_miss_preserves_prior_identity_and_rejects_malformed_locators() 
     drop(ports);
     let ports = open_operational(RedbStore::open(&prior_path.0).expect("bounded reopen"));
     assert!(ports.bounded_startup());
-    assert_eq!(ports.transient_index_rebuilds(), 0);
     complete_fixture_locators(&ports);
     for fixture in [&first, &second] {
         let AdmissionLookupResultV1::Found(state) = ports

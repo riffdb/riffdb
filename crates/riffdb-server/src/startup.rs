@@ -87,13 +87,6 @@ impl CheckedRedbStartup {
         &self.catalog_history
     }
 
-    pub(crate) fn wait_for_locator_ready(&self) -> Result<(), RedbStartupError> {
-        if let Some(waiter) = self.operational_ports.initial_native_dependency()? {
-            waiter.wait()?;
-        }
-        Ok(())
-    }
-
     pub(crate) const fn lifecycle(&self) -> ValidatedStartupLifecycle {
         self.lifecycle
     }

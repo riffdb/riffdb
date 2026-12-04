@@ -145,27 +145,15 @@ fn source(
             .iter()
             .map(|m| m.composite().unwrap())
             .collect::<Vec<_>>(),
-        LocatorAllocationClass::Ordinary,
     )
     .unwrap();
     (frame, receipt, mutations)
 }
 
 fn test_source_control(represented: usize) -> SourceControl {
-    let infrastructure = NativeLocatorPool::global();
-    static FAMILY: OnceLock<NativeLocatorPool> = OnceLock::new();
-    let family = FAMILY.get_or_init(|| {
-        infrastructure
-            .fresh_source_family(LocatorAllocationClass::Ordinary)
-            .unwrap()
-    });
-    source_control(
-        &infrastructure,
-        family,
-        LocatorAllocationClass::Ordinary,
-        represented,
-    )
-    .unwrap()
+    static FAMILY: OnceLock<crate::provider_family::ProviderFamily> = OnceLock::new();
+    let family = FAMILY.get_or_init(crate::provider_family::ProviderFamily::fresh);
+    source_control(family, represented).unwrap()
 }
 
 fn cursor(
@@ -530,11 +518,7 @@ fn receipt_source_bounds_refuse_before_linking_or_advancing_the_private_tail() {
     let history = anchor.advance(&receipt).unwrap();
     let encoded = frame.encode().unwrap().as_bytes().len();
     for fault in 0..4 {
-        let mutations = SourceMutations::try_new(
-            mutations.iter().cloned().collect(),
-            LocatorAllocationClass::Ordinary,
-        )
-        .unwrap();
+        let mutations = SourceMutations::try_new(mutations.iter().cloned().collect()).unwrap();
         let mut suffix = ChangelogSuffix::from_checkpoint(&root).unwrap();
         if fault == 0 {
             suffix.frames = MAX_JOURNAL_SUFFIX_TRANSITIONS;
@@ -999,8 +983,7 @@ fn native_source_point_receipts_keep_full_frame_checks_without_round_trip_serial
         frames: 0,
         bytes: 0,
         ownership_bytes: 0,
-        provider_pool: None,
-        construction_pool: NativeLocatorPool::global(),
+        provider_family: None,
     };
     crate::history_stub::RECEIPT_SERIALIZATIONS.with(|count| count.set(0));
     assert_eq!(&*point.receipt(sequence, None).unwrap().unwrap(), &expected);
@@ -1034,42 +1017,15 @@ fn native_source_point_receipts_keep_full_frame_checks_without_round_trip_serial
 
 // req: OQ-040, TXN-042, STO-032, REC-001
 #[test]
-fn suffix_original_payload_metadata_is_admitted_and_weak_node_keeps_its_control() {
+fn suffix_original_payload_enters_the_provider_family_and_weak_node_keeps_its_control() {
     let (_scope, store, anchor) = fixture();
     let root = crate::checkpoint_root::CheckpointRootOwner::new(
         CheckpointRoot::new(store.shared.database.begin_read().unwrap(), 1).unwrap(),
     );
-    let pool = NativeLocatorPool::isolated_for_tests();
-    let mut suffix = ChangelogSuffix::from_checkpoint_in_pool(&root, (pool).clone()).unwrap();
-    let drain = |pool: &NativeLocatorPool| {
-        for _ in 0..4096 {
-            if !pool.drain_retired_step() {
-                return;
-            }
-        }
-        panic!("bounded source retirement did not drain");
-    };
-    // Preallocate one bounded descriptor chunk, whose process infrastructure
-    // intentionally remains charged independently of individual source owners.
-    drop(
-        SourceMutations::try_new_in_pool(
-            Vec::new(),
-            (pool).clone(),
-            LocatorAllocationClass::Ordinary,
-        )
-        .unwrap(),
-    );
-    drain(&pool);
-    let before = pool.charged_bytes();
+    let mut suffix = ChangelogSuffix::from_checkpoint(&root).unwrap();
     let first_payload = vec![0x61; 1024 * 1024];
     let second_payload = vec![0x62; 1024 * 1024];
     let (first, receipt, mutations) = source(anchor, None, Some(&first_payload));
-    let mutations = SourceMutations::try_new_in_pool(
-        mutations.iter().cloned().collect(),
-        (pool).clone(),
-        LocatorAllocationClass::Ordinary,
-    )
-    .unwrap();
     let history = anchor.advance(&receipt).unwrap();
     suffix
         .append(
@@ -1080,12 +1036,6 @@ fn suffix_original_payload_metadata_is_admitted_and_weak_node_keeps_its_control(
         )
         .unwrap();
     let (second, receipt, mutations) = source(history, Some(&first_payload), Some(&second_payload));
-    let mutations = SourceMutations::try_new_in_pool(
-        mutations.iter().cloned().collect(),
-        (pool).clone(),
-        LocatorAllocationClass::Ordinary,
-    )
-    .unwrap();
     let history = history.advance(&receipt).unwrap();
     suffix
         .append(
@@ -1099,12 +1049,12 @@ fn suffix_original_payload_metadata_is_admitted_and_weak_node_keeps_its_control(
     let checkpoint_buffer = suffix.head.as_ref().unwrap().source.mutations.clone();
     let budget = riffdb_types::exact_provider_budget_v1::ProviderBudget::new();
     {
-        let family = suffix.provider_pool.as_ref().unwrap();
-        let mut guard = family.lock_provider_family().unwrap();
+        let family = suffix.provider_family.as_ref().unwrap();
+        let mut guard = family.accounting().lock().unwrap();
         let needed = guard.provider_ownership_needed(&budget).unwrap();
         assert!(
             needed >= 2 * 1024 * 1024,
-            "original payload bytes enter only provider ownership"
+            "original payload bytes enter provider ownership"
         );
         let mut work = budget.reserve(needed.checked_add(1).unwrap()).unwrap();
         guard
@@ -1118,39 +1068,18 @@ fn suffix_original_payload_metadata_is_admitted_and_weak_node_keeps_its_control(
         );
     }
     assert!(retained_weak.upgrade().is_some());
-    drain(&pool);
-    let metadata_bytes = pool
-        .charged_bytes()
-        .checked_sub(before)
-        .expect("source construction must keep its admitted controls");
-    assert!(
-        metadata_bytes > 0,
-        "original source/payload/node ownership controls must be admitted before publication"
-    );
-    assert!(
-        metadata_bytes < first_payload.len(),
-        "the existing native ceiling covers controls, not raw suffix payload bytes"
-    );
     drop(suffix);
-    drain(&pool);
     assert!(
         budget.observation().unwrap().owned_bytes >= second_payload.len() as u64,
         "checkpoint ownership keeps the original shared mutation buffer charged after receipt owners retire"
     );
     drop(checkpoint_buffer);
-    drain(&pool);
     assert!(retained_weak.upgrade().is_none());
     assert!(
-        pool.charged_bytes() > before,
-        "a weak-retained node allocation must keep its physical control charge"
+        budget.observation().unwrap().owned_bytes > 0,
+        "a weak-retained node allocation keeps its provider control charge"
     );
     drop(retained_weak);
-    drain(&pool);
-    assert_eq!(
-        pool.charged_bytes(),
-        before,
-        "all new controls release after their actual last owners"
-    );
     assert_eq!(budget.observation().unwrap().owned_bytes, 0);
     assert_eq!(budget.observation().unwrap().reserved_bytes, 0);
     drop(first);
@@ -1159,25 +1088,18 @@ fn suffix_original_payload_metadata_is_admitted_and_weak_node_keeps_its_control(
 
 // req: OQ-040, STO-032, REC-001
 #[test]
-fn checkpoint_source_rebase_uses_maintenance_metadata_when_ordinary_is_full() {
+fn checkpoint_source_rebase_shares_the_original_mutation_buffers() {
     let (_scope, store, anchor) = fixture();
     let root = crate::checkpoint_root::CheckpointRootOwner::new(
         CheckpointRoot::new(store.shared.database.begin_read().unwrap(), 1).unwrap(),
     );
-    let pool = NativeLocatorPool::isolated_for_tests();
-    let mut suffix = ChangelogSuffix::from_checkpoint_in_pool(&root, (pool).clone()).unwrap();
+    let mut suffix = ChangelogSuffix::from_checkpoint(&root).unwrap();
     let mut history = anchor;
     let mut first = None;
     let mut covered = None;
     let mut expected = Vec::new();
     for prior in [None, Some(b"same".as_slice())] {
         let (frame, receipt, mutations) = source(history, prior, Some(b"same"));
-        let mutations = SourceMutations::try_new_in_pool(
-            mutations.iter().cloned().collect(),
-            (pool).clone(),
-            LocatorAllocationClass::Ordinary,
-        )
-        .unwrap();
         history = history.advance(&receipt).unwrap();
         suffix
             .append(
@@ -1199,18 +1121,9 @@ fn checkpoint_source_rebase_uses_maintenance_metadata_when_ordinary_is_full() {
     let checkpoint = crate::checkpoint_root::CheckpointRootOwner::new(
         CheckpointRoot::new(store.shared.database.begin_read().unwrap(), 2).unwrap(),
     );
-    let held = pool.exhaust_ordinary_for_tests();
-    assert!(
-        SourceMutations::try_new_in_pool(
-            Vec::new(),
-            (pool).clone(),
-            LocatorAllocationClass::Ordinary
-        )
-        .is_err()
-    );
     let rebased = suffix
         .rebase_after(&covered.unwrap(), &checkpoint)
-        .expect("checkpoint copies only new node metadata from the maintenance reserve");
+        .expect("checkpoint rebase copies only new node metadata");
     assert_eq!(rebased.frames, 1);
     assert!(SharedSourceMutations::ptr_eq(
         &suffix.head.as_ref().unwrap().source.mutations,
@@ -1224,7 +1137,6 @@ fn checkpoint_source_rebase_uses_maintenance_metadata_when_ordinary_is_full() {
         );
     }
     assert!(old.next_receipt().unwrap().is_none());
-    drop(held);
 }
 
 /// WP-984 review I4: an open of a switchover anchor's own incarnation past

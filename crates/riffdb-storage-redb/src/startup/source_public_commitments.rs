@@ -5,11 +5,9 @@ use super::*;
 mod quota;
 use quota::SourceQuotaValidationV1;
 
-/// Data Box is destroyed and deallocated before its actual maintenance charge.
 /// Kept before the Core's shared owner; no new Arc/engine/self-reference exists.
 pub(in crate::startup) struct AdmittedSourceValidationV1 {
     data: Box<SourceValidationStateV1>,
-    _work: LocatorCharge,
 }
 struct SourceValidationStateV1 {
     kernel: Option<SourceCommitmentKernelV1>,
@@ -135,16 +133,6 @@ impl AdmittedSourceValidationV1 {
         {
             return Err(invariant());
         }
-        let maximum = owned_allocation_capacity_bound_v1(
-            size_of::<SourceValidationStateV1>(),
-            align_of::<SourceValidationStateV1>(),
-        )
-        .map_err(|_| limit_exceeded())?
-        .checked_add(size_of::<Self>() as u64)
-        .ok_or_else(limit_exceeded)?;
-        let work = scan.shared.admit_source_maintenance_decode(
-            usize::try_from(maximum).map_err(|_| limit_exceeded())?,
-        )?;
         let data = Box::new(SourceValidationStateV1 {
             kernel: None,
             completed: None,
@@ -160,7 +148,7 @@ impl AdmittedSourceValidationV1 {
             done: false,
             refused: false,
         });
-        Ok(Self { data, _work: work })
+        Ok(Self { data })
     }
 }
 impl SourceValidationStateV1 {

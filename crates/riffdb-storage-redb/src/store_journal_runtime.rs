@@ -803,14 +803,8 @@ impl SharedRedb {
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
         let overlay_charge = covered_view.overlay().charged_bytes();
-        // Reserve the rebased view's descriptor before changing journal names
-        // or committing the checkpoint.
-        let locator_descriptor = crate::composite_view::RedbCompositeReadView::admit_descriptor(
-            crate::locator_memory::LocatorAllocationClass::Maintenance,
-        )?;
         let prepared = PreparedCheckpoint {
             covered_view,
-            locator_descriptor,
             overlay_charge,
             checkpoint_triggers,
         };
@@ -1045,7 +1039,6 @@ impl SharedRedb {
     ) -> Result<CheckpointStart, StorageError> {
         let PreparedCheckpoint {
             covered_view,
-            locator_descriptor,
             overlay_charge,
             checkpoint_triggers,
         } = prepared;
@@ -1054,7 +1047,6 @@ impl SharedRedb {
         **checkpoint_guard = Some(AsyncJournalCheckpoint {
             batch: batch.clone(),
             covered_view,
-            locator_descriptor: Some(locator_descriptor),
             completion: Some(receiver),
             result: None,
             rotates: cut.is_none(),
@@ -1146,7 +1138,6 @@ impl SharedRedb {
 /// What a checkpoint start prepared before choosing in place or rotation.
 struct PreparedCheckpoint {
     covered_view: OwnedCapacitySharedV1<RedbCompositeReadView>,
-    locator_descriptor: crate::locator_memory::LocatorCharge,
     overlay_charge: usize,
     checkpoint_triggers: [bool; 4],
 }

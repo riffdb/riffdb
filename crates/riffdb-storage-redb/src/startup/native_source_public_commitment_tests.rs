@@ -10,18 +10,6 @@ fn public_full_scrub_rejects_false_source_commitment_after_real_runtime_positive
     // test-only canonical Source graph with a deliberately false root was added.
     // It never claims a legitimate allocated/published checkpoint.
     drop(session);
-    let pool = crate::locator_memory::NativeLocatorPool::global();
-    let mut retired = false;
-    for _ in 0..256 {
-        if !pool.drain_retired_step() {
-            retired = true;
-            break;
-        }
-    }
-    assert!(
-        retired,
-        "retained scan engine must retire before public reopening"
-    );
     let result = RedbOfflineIntegrityScrub::from_inputs(&_root.join("db.redb"), inputs()).run();
     // Closed safe kinds only: no native error text, paths, keys or payloads.
     eprintln!(
@@ -159,52 +147,35 @@ fn public_source_component_advances_one_unit_and_refuses_unproved_source_end() {
 // req: PRJ-004, STO-020, REC-001
 #[test]
 fn public_source_component_cancellation_releases_its_actual_maintenance_graph() {
-    crate::test_process::in_own_process(
-        module_path!(),
-        "public_source_component_cancellation_releases_its_actual_maintenance_graph",
-        || {
-            let Fixture {
-                mut session, _root, ..
-            } = fixture(Corruption::None);
-            let cursor = advance_to_component(&mut session);
-            let pool = crate::locator_memory::NativeLocatorPool::global();
-            let before = pool.charged_bytes();
-            let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            session.scan.set_cancellation(cancelled.clone());
-            let mut next = cursor;
-            // Four origin controls, AllocatorKV, RootEnd, then actual Object DTO.
-            for _ in 0..7 {
-                next = one_component_unit(&mut session, next, 256);
-            }
-            assert!(
-                pool.charged_bytes() > before,
-                "Box and decoded descriptor charged before construction"
-            );
-            cancelled.store(true, std::sync::atomic::Ordering::Release);
-            assert_eq!(
-                session
-                    .scan
-                    .read_structural_evidence(next, EvidencePageLimit::new(256).unwrap())
-                    .unwrap_err()
-                    .kind(),
-                StorageErrorKind::Unavailable
-            );
-            assert!(session.scan.source_components.is_none());
-            assert_eq!(
-                pool.charged_bytes(),
-                before,
-                "all Source aliases/Box drop before their existing-family charge"
-            );
-            assert_eq!(
-                session
-                    .scan
-                    .read_structural_evidence(next, EvidencePageLimit::new(1).unwrap())
-                    .unwrap_err()
-                    .kind(),
-                StorageErrorKind::Unavailable,
-                "cancellation cannot mint a resumable component"
-            );
-        },
+    let Fixture {
+        mut session, _root, ..
+    } = fixture(Corruption::None);
+    let cursor = advance_to_component(&mut session);
+    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    session.scan.set_cancellation(cancelled.clone());
+    let mut next = cursor;
+    // Four origin controls, AllocatorKV, RootEnd, then actual Object DTO.
+    for _ in 0..7 {
+        next = one_component_unit(&mut session, next, 256);
+    }
+    cancelled.store(true, std::sync::atomic::Ordering::Release);
+    assert_eq!(
+        session
+            .scan
+            .read_structural_evidence(next, EvidencePageLimit::new(256).unwrap())
+            .unwrap_err()
+            .kind(),
+        StorageErrorKind::Unavailable
+    );
+    assert!(session.scan.source_components.is_none());
+    assert_eq!(
+        session
+            .scan
+            .read_structural_evidence(next, EvidencePageLimit::new(1).unwrap())
+            .unwrap_err()
+            .kind(),
+        StorageErrorKind::Unavailable,
+        "cancellation cannot mint a resumable component"
     );
 }
 
@@ -307,18 +278,6 @@ fn public_full_scrub_rejects_unselected_published_object_after_real_runtime_posi
     // Published object has no selected Root. No valid publication is fabricated.
     let Fixture { session, _root, .. } = fixture_with_public_scrub_control(Corruption::None, true);
     drop(session);
-    let pool = crate::locator_memory::NativeLocatorPool::global();
-    let mut retired = false;
-    for _ in 0..256 {
-        if !pool.drain_retired_step() {
-            retired = true;
-            break;
-        }
-    }
-    assert!(
-        retired,
-        "join actual engine retirement before public reopening"
-    );
     let result = RedbOfflineIntegrityScrub::from_inputs(&_root.join("db.redb"), inputs()).run();
     eprintln!(
         "public_source_reciprocal_root_observed_error_kind={:?}",
@@ -340,15 +299,6 @@ fn public_full_scrub_rejects_two_copying_candidates_after_real_runtime_positive_
         ..
     } = copy_progress::public_copy_fixture_with_real_positive(0);
     drop(session);
-    let pool = crate::locator_memory::NativeLocatorPool::global();
-    let mut retired = false;
-    for _ in 0..256 {
-        if !pool.drain_retired_step() {
-            retired = true;
-            break;
-        }
-    }
-    assert!(retired);
     let path = _root.join("db.redb");
     let store = RedbStore::open(&path).unwrap();
     let (object, maintenance) = {
@@ -419,14 +369,6 @@ fn public_full_scrub_rejects_two_copying_candidates_after_real_runtime_positive_
         .unwrap();
     write.commit().unwrap();
     drop(store);
-    let mut retired = false;
-    for _ in 0..256 {
-        if !pool.drain_retired_step() {
-            retired = true;
-            break;
-        }
-    }
-    assert!(retired);
     let result = RedbOfflineIntegrityScrub::from_inputs(&path, inputs()).run();
     eprintln!(
         "public_source_two_candidates_observed_error_kind={:?}",
@@ -448,15 +390,6 @@ fn public_full_scrub_rejects_wrong_source_origin_after_real_runtime_positive_con
         ..
     } = fixture_with_public_scrub_control(Corruption::None, true);
     drop(session);
-    let pool = crate::locator_memory::NativeLocatorPool::global();
-    let mut retired = false;
-    for _ in 0..256 {
-        if !pool.drain_retired_step() {
-            retired = true;
-            break;
-        }
-    }
-    assert!(retired);
     let path = _root.join("db.redb");
     let store = RedbStore::open(&path).unwrap();
     let encoded = {
@@ -495,14 +428,6 @@ fn public_full_scrub_rejects_wrong_source_origin_after_real_runtime_positive_con
         .unwrap();
     write.commit().unwrap();
     drop(store);
-    let mut retired = false;
-    for _ in 0..256 {
-        if !pool.drain_retired_step() {
-            retired = true;
-            break;
-        }
-    }
-    assert!(retired);
     let result = RedbOfflineIntegrityScrub::from_inputs(&path, inputs()).run();
     eprintln!(
         "public_source_wrong_origin_observed_error_kind={:?}",

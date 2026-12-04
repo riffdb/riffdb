@@ -644,9 +644,7 @@ impl RedbStore {
                 },
             )
             .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
-        // Reserve dead-weak allocation headroom and its retirement slot
-        // before the tracking vector or shared store owner is allocated.
-        let extent_roots = RootTracking::try_new()?;
+        let extent_roots = RootTracking::new();
         let store = Self {
             shared: Arc::new(SharedRedb {
                 extent_roots,
@@ -660,22 +658,9 @@ impl RedbStore {
                     Some(domain) => EngineOwner::try_new_configured(
                         database,
                         PRIMARY_REDB_CACHE_SIZE_BYTES,
-                        if open_mode.is_private_validation() {
-                            LocatorAllocationClass::Maintenance
-                        } else {
-                            LocatorAllocationClass::Ordinary
-                        },
                         domain,
                     )?,
-                    None => EngineOwner::try_new(
-                        database,
-                        PRIMARY_REDB_CACHE_SIZE_BYTES,
-                        if open_mode.is_private_validation() {
-                            LocatorAllocationClass::Maintenance
-                        } else {
-                            LocatorAllocationClass::Ordinary
-                        },
-                    )?,
+                    None => EngineOwner::try_new(database, PRIMARY_REDB_CACHE_SIZE_BYTES)?,
                 },
                 checkpoint_rewrite,
                 evidence,

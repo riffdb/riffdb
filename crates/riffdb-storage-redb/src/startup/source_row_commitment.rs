@@ -2,7 +2,6 @@
 //! This produces no publication capability or complete-Source evidence end.
 #![cfg_attr(not(test), allow(dead_code))]
 use super::*;
-use crate::locator_memory::LocatorCharge;
 use riffdb_storage_api::proto_codec::{
     decode_projection_source_maintenance_with_caller_scratch_v1,
     decode_projection_source_object_with_caller_scratch_v1,
@@ -93,7 +92,6 @@ impl<O: EvidenceScanReadOwnerV1> Drop for SourceCopyProgressVisitorV1<'_, O> {
 /// engine, resolver, ledger or current-root substitution can be supplied.
 pub(super) struct SourceRowCommitmentVisitorV1<'scan, O: EvidenceScanReadOwnerV1> {
     kernel: SourceCommitmentKernelV1,
-    _control: LocatorCharge,
     scan: &'scan EvidenceScanCoreV1<O>,
 }
 struct SourceCommitmentKernelV1 {
@@ -123,8 +121,6 @@ struct SourceCommitmentKernelV1 {
     replayed_rows: u32,
     replayed_native_bytes: u64,
     replayed_semantic_bytes: u64,
-    // Data/ranges physically drop before their numerical charges.
-    _replay_work: Option<LocatorCharge>,
 }
 impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
     pub(super) fn begin_source_row_commitment_visit_v1(
@@ -150,12 +146,8 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
         if self.validation_read.is_none() || locator.database_id() != self.database_id {
             return Err(invariant());
         }
-        let control = self
-            .shared
-            .admit_source_maintenance_decode(size_of::<SourceRowCommitmentVisitorV1<'_, O>>())?;
         Ok(SourceRowCommitmentVisitorV1 {
             kernel: SourceCommitmentKernelV1::new(locator, mode),
-            _control: control,
             scan: self,
         })
     }
@@ -196,7 +188,6 @@ impl SourceCommitmentKernelV1 {
             replayed_rows: 0,
             replayed_native_bytes: 0,
             replayed_semantic_bytes: 0,
-            _replay_work: None,
         }
     }
     pub(super) const fn position(&self) -> u64 {
@@ -337,20 +328,14 @@ impl SourceCommitmentKernelV1 {
         if expected.value().descriptor() != self.descriptor()? {
             return Err(corrupt());
         }
-        let bound =
-            ProjectionSourceMaintenanceV1::initial_work_bound_v1().map_err(|_| corrupt())?;
-        let work = scan.shared.admit_source_maintenance_decode(
-            usize::try_from(bound).map_err(|_| limit_exceeded())?,
-        )?;
+        // The value's own initial-work bound refuses an oversized descriptor.
+        ProjectionSourceMaintenanceV1::initial_work_bound_v1().map_err(|_| corrupt())?;
         let computed = ProjectionSourceMaintenanceV1::initial(
             self.descriptor()?.clone(),
             expected.value().expected_prior_root().cloned(),
         )
         .map_err(|_| corrupt())?;
-        self.computed_progress = Some(AdmittedProgressV1 {
-            value: computed,
-            _work: work,
-        });
+        self.computed_progress = Some(AdmittedProgressV1 { value: computed });
         self.maintenance_native_bytes = add_native(0, key.as_slice(), value.value())?;
         self.expected_progress = Some(expected);
         self.range = self.open_prefix(scan)?;
@@ -402,7 +387,7 @@ impl SourceCommitmentKernelV1 {
             inspect_projection_source_row_caller_decode_v1,
             decode_projection_source_row_with_caller_scratch_v1,
         )?;
-        let _key = self.checked_key(scan, key.value(), row.value())?;
+        let _key = self.checked_key(key.value(), row.value())?;
         self.measured_rows = self.measured_rows.checked_add(1).ok_or_else(corrupt)?;
         self.measured_native_bytes =
             add_native(self.measured_native_bytes, key.value(), value.value())?;
@@ -463,8 +448,6 @@ impl SourceCommitmentKernelV1 {
         let scratch_bytes =
             owned_allocation_capacity_bound_v1(self.maximum_scratch, align_of::<u8>())
                 .map_err(|_| limit_exceeded())?;
-        let maximum = usize::try_from(scratch_bytes).map_err(|_| limit_exceeded())?;
-        let work = scan.shared.admit_source_maintenance_decode(maximum)?;
         let mut scratch = Vec::new();
         scratch
             .try_reserve_exact(self.maximum_scratch)
@@ -489,7 +472,6 @@ impl SourceCommitmentKernelV1 {
         .map_err(|_| corrupt())?;
         self.scratch = scratch;
         self.row_root = Some(row_root);
-        self._replay_work = Some(work);
         self.range = self.open_prefix(scan)?;
         self.phase = Phase::Replay;
         Ok(())
@@ -510,7 +492,7 @@ impl SourceCommitmentKernelV1 {
             inspect_projection_source_row_caller_decode_v1,
             decode_projection_source_row_with_caller_scratch_v1,
         )?;
-        let order = self.checked_key(scan, key.value(), row.value())?;
+        let order = self.checked_key(key.value(), row.value())?;
         self.replayed_rows = self.replayed_rows.checked_add(1).ok_or_else(corrupt)?;
         self.replayed_native_bytes =
             add_native(self.replayed_native_bytes, key.value(), value.value())?;
@@ -526,20 +508,18 @@ impl SourceCommitmentKernelV1 {
         }
         if self.mode == Mode::CopyingProgress {
             let before = self.computed_progress.as_ref().ok_or_else(invariant)?;
-            let bound = before
+            // The step's own work bound refuses an oversized copy step.
+            before
                 .value
                 .copy_step_work_bound_v1()
                 .map_err(|_| corrupt())?;
-            let work = scan.shared.admit_source_maintenance_decode(
-                usize::try_from(bound).map_err(|_| limit_exceeded())?,
-            )?;
             // One complete borrowed key/value pair, with the old owner retained
             // until the sole semantic copy-step owner has produced its successor.
             let value = before
                 .value
                 .after_copy_step(&before.value, &[(key.value(), value.value())])
                 .map_err(|_| corrupt())?;
-            self.computed_progress = Some(AdmittedProgressV1 { value, _work: work });
+            self.computed_progress = Some(AdmittedProgressV1 { value });
         }
         Ok(None)
     }
@@ -587,9 +567,8 @@ impl SourceCommitmentKernelV1 {
         }
         Ok(completion)
     }
-    fn checked_key<O: EvidenceScanReadOwnerV1>(
+    fn checked_key(
         &self,
-        scan: &EvidenceScanCoreV1<O>,
         key: &[u8],
         row: &ProjectionSourceRowV1,
     ) -> Result<AdmittedOrderKeyV1, StorageError> {
@@ -600,12 +579,9 @@ impl SourceCommitmentKernelV1 {
         {
             return Err(corrupt());
         }
-        let maximum =
-            ProjectionSourceRowV1::stored_parts_work_bound_v1(row.group_values(), row.measures())
-                .map_err(|_| corrupt())?;
-        let work = scan.shared.admit_source_maintenance_decode(
-            usize::try_from(maximum).map_err(|_| limit_exceeded())?,
-        )?;
+        // The row's own stored-parts bound refuses an oversized key build.
+        ProjectionSourceRowV1::stored_parts_work_bound_v1(row.group_values(), row.measures())
+            .map_err(|_| corrupt())?;
         let mut builder =
             ProjectionGroupKeyBuilder::new(row.identity().clone(), ProjectionGeneration::first());
         for value in row.group_values() {
@@ -616,14 +592,13 @@ impl SourceCommitmentKernelV1 {
         let value = builder.finish().map_err(|_| corrupt())?;
         crate::source_keys::check_source_row_key(key, self.locator, &value)
             .map_err(|_| corrupt())?;
-        Ok(AdmittedOrderKeyV1 { value, _work: work })
+        Ok(AdmittedOrderKeyV1 { value })
     }
     fn release_replay_graphs(&mut self) {
         self.range = None;
         self.row_root = None;
         self.scratch = Vec::new();
         self.computed_progress = None;
-        self._replay_work = None;
     }
     fn release_graphs(&mut self) {
         self.release_replay_graphs();
@@ -671,14 +646,12 @@ impl<O: EvidenceScanReadOwnerV1> Drop for SourceRowCommitmentVisitorV1<'_, O> {
 }
 struct AdmittedProgressV1 {
     value: ProjectionSourceMaintenanceV1,
-    _work: LocatorCharge,
 }
 impl Drop for AdmittedProgressV1 {
     fn drop(&mut self) {}
 }
 struct AdmittedOrderKeyV1 {
     value: ProjectionGroupKey,
-    _work: LocatorCharge,
 }
 impl Drop for AdmittedOrderKeyV1 {
     fn drop(&mut self) {}

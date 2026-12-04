@@ -147,14 +147,6 @@ pub(crate) fn record_graph_rest(started: Instant) {
         .fetch_add(whole.saturating_sub(named), Ordering::Relaxed);
 }
 
-/// Transient population-index rebuilds observed before readiness, and the
-/// `COMMITS` rows they walked.
-///
-/// Carried on the same line as the stage timings because the two together are
-/// the whole answer to "why was a bounded start slow?": a nonzero rebuild count
-/// beside a long stage names both the cost and the code path that paid it.
-static TRANSIENT_REBUILDS: AtomicU64 = AtomicU64::new(0);
-static TRANSIENT_COMMIT_ROWS: AtomicU64 = AtomicU64::new(0);
 static COLUMNAR_COLD_SOURCES: AtomicU64 = AtomicU64::new(0);
 static COLUMNAR_ACTIVATIONS: AtomicU64 = AtomicU64::new(0);
 static COLUMNAR_POPULATION_PASSES: AtomicU64 = AtomicU64::new(0);
@@ -174,55 +166,19 @@ pub(crate) fn record_bounded_population_walk(bounded: bool) {
     BOUNDED_POPULATION_WALK.store(bounded, Ordering::Relaxed);
 }
 
-const fn population_walk_label(bounded: bool, transient_commit_rows: u64) -> &'static str {
-    // `none` is a proof classification, not an inference from one zero counter:
-    // only the ADR-0182 bounded dirty path excludes the complete evidence
-    // plan, and the independent transient counter excludes a derived COMMITS
-    // rebuild. Every other state reports the conservative closed value. The
-    // bounded dirty path reports mode=complete_validation with walk=none: the
-    // mode names the path, the walk class names the proof.
-    if bounded && transient_commit_rows == 0 {
-        "none"
-    } else {
-        "observed"
-    }
+const fn population_walk_label(bounded: bool) -> &'static str {
+    // `none` is a proof classification: only the ADR-0182 bounded dirty path
+    // excludes the complete evidence plan, and no request or activation path
+    // rebuilds a population index (ADR-0420 decision 9). Every other state
+    // reports the conservative closed value. The bounded dirty path reports
+    // mode=complete_validation with walk=none: the mode names the path, the
+    // walk class names the proof.
+    if bounded { "none" } else { "observed" }
 }
 
 /// Records the startup evidence session's peak recovery-owned bytes.
 pub(crate) fn record_recovery_owned_bytes(bytes: u64) {
     RECOVERY_OWNED_BYTES.store(bytes, Ordering::Relaxed);
-}
-
-type TransientIndexSource = Box<dyn Fn() -> Option<(u64, u64)> + Send + Sync>;
-
-/// The storage whose transient-index census the readiness line re-reads.
-static TRANSIENT_SOURCE: std::sync::Mutex<Option<TransientIndexSource>> =
-    std::sync::Mutex::new(None);
-
-/// Binds the storage whose transient-index census the readiness line reads.
-/// The line re-reads it when formatted, so a rebuild that any startup
-/// consumer performs before readiness is published is counted, not only one
-/// performed before the census point inside the graph build.
-pub(crate) fn bind_transient_index_source(source: TransientIndexSource) {
-    if let Ok(mut slot) = TRANSIENT_SOURCE.lock() {
-        *slot = Some(source);
-    }
-}
-
-fn refresh_transient_index_census() {
-    let observed = TRANSIENT_SOURCE
-        .lock()
-        .ok()
-        .and_then(|slot| slot.as_ref().and_then(|source| source()));
-    if let Some((rebuilds, commit_rows)) = observed {
-        record_transient_index_rebuilds(rebuilds, commit_rows);
-    }
-}
-
-/// Records the transient-index rebuild census observed at graph build.
-pub(crate) fn record_transient_index_rebuilds(rebuilds: u64, commit_rows: u64) {
-    TRANSIENT_REBUILDS.store(rebuilds, Ordering::Relaxed);
-    TRANSIENT_COMMIT_ROWS.store(commit_rows, Ordering::Relaxed);
 }
 
 /// Records the bounded columnar lifecycle state at graph readiness.
@@ -262,7 +218,6 @@ pub(crate) fn format_v1_line() -> String {
     if let Some(started) = PROCESS_START.get() {
         record(StartupStage::ProcessToReady, *started);
     }
-    refresh_transient_index_census();
     let mut line = String::from("riffdb-startup-stages-v1");
     line.push_str("\tmode=");
     line.push_str(STARTUP_MODE);
@@ -276,12 +231,9 @@ pub(crate) fn format_v1_line() -> String {
                 .to_string(),
         );
     }
-    line.push_str("\ttransient_index_rebuilds=");
-    line.push_str(&TRANSIENT_REBUILDS.load(Ordering::Relaxed).to_string());
     line.push_str("\tpopulation_table_walk=");
     line.push_str(population_walk_label(
         BOUNDED_POPULATION_WALK.load(Ordering::Relaxed),
-        TRANSIENT_COMMIT_ROWS.load(Ordering::Relaxed),
     ));
     line.push_str("\trecovery_owned_bytes=");
     line.push_str(&RECOVERY_OWNED_BYTES.load(Ordering::Relaxed).to_string());
@@ -321,15 +273,14 @@ mod tests {
                 stage.as_str()
             );
         }
-        assert!(line.contains("\ttransient_index_rebuilds=0"));
+        assert!(!line.contains("transient_index_rebuilds="));
         assert!(
             line.contains("\tpopulation_table_walk=none")
                 || line.contains("\tpopulation_table_walk=observed")
         );
         assert!(!line.contains("transient_index_commit_rows="));
-        assert_eq!(population_walk_label(true, 0), "none");
-        assert_eq!(population_walk_label(true, 1), "observed");
-        assert_eq!(population_walk_label(false, 0), "observed");
+        assert_eq!(population_walk_label(true), "none");
+        assert_eq!(population_walk_label(false), "observed");
         assert!(line.contains("\tcolumnar_cold_sources="));
         assert!(line.contains("\tcolumnar_activations="));
         assert!(line.contains("\tcolumnar_population_passes="));

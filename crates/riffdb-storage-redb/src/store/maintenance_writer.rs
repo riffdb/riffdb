@@ -488,19 +488,8 @@ impl RedbWriteAccess {
                     previous_hash,
                     frame_hash,
                 )?;
-            let source_class = if matches!(
-                kind,
-                riffdb_storage_api::CompositeFrameKindV1::RetentionPrune
-                    | riffdb_storage_api::CompositeFrameKindV1::SourceReclamation
-            ) {
-                crate::locator_memory::LocatorAllocationClass::Maintenance
-            } else {
-                crate::locator_memory::LocatorAllocationClass::Ordinary
-            };
-            let checkpoint_mutations = crate::changelog_v3_cursor::SourceMutations::try_new(
-                checkpoint_mutations,
-                source_class,
-            )?;
+            let checkpoint_mutations =
+                crate::changelog_v3_cursor::SourceMutations::try_new(checkpoint_mutations)?;
             composite_successor.append_changelog_source(
                 changelog_successor,
                 attribution,
@@ -874,10 +863,8 @@ impl SharedRedb {
         }
         // The source owner supplied its ordinarily granted FIFO lease and exact
         // acknowledged pin. No checkpoint polling, headroom drain or lane creation.
-        let stage = crate::composite_view::RedbCompositeMutationStage::from_published_with_class(
-            &predecessor,
-            LocatorAllocationClass::Maintenance,
-        )?;
+        let stage =
+            crate::composite_view::RedbCompositeMutationStage::from_published(&predecessor)?;
         Ok(RedbWriteAccess {
             shared: Arc::clone(self),
             transaction: None,

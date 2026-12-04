@@ -1055,12 +1055,5 @@ fn online_staged_restore_verifies_while_ready_and_cuts_over_atomically() {
         MaintenanceTerminalReceipt::V3(ref r)
             if r.current_phase() == OfflineMaintenanceReceiptPhaseV1::Succeeded
     ));
-    let (.., operational_ports) = startup.into_parts();
-    assert!(
-        operational_ports
-            .initial_native_dependency()
-            .unwrap()
-            .is_none(),
-        "restored database publishes LocatorCapability::Complete immediately at startup readiness"
-    );
+    drop(startup);
 }

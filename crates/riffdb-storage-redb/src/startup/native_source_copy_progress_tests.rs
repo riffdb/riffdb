@@ -26,169 +26,141 @@ struct CopyFixture {
 // req: PRJ-004, STO-020, REC-001
 #[test]
 fn source_copy_progress_visits_initial_partial_and_complete_with_explicit_maintenance_load() {
-    crate::test_process::in_own_process(
-        module_path!(),
-        "source_copy_progress_visits_initial_partial_and_complete_with_explicit_maintenance_load",
-        || {
-            for copied in [0, 2, 3] {
-                for granted in [1, 256] {
-                    let CopyFixture {
-                        fixture,
-                        rows,
-                        bytes,
-                        rolling,
-                    } = copy_fixture(copied, ProgressCorruption::None);
-                    let pool = crate::locator_memory::NativeLocatorPool::global();
-                    let before = pool.charged_bytes();
-                    let source = fixture
-                        .session
-                        .scan
-                        .shared
-                        .database
-                        .source_working_budget()
-                        .clone();
-                    let observation = source.observation().unwrap();
-                    let remaining = riffdb_types::PROJECTION_SOURCE_WORKING_MEMORY_BYTES
-                        - observation.fixed_owner_bytes
-                        - observation.owned_bytes
-                        - observation.reserved_bytes;
-                    let pressure = source.reserve(remaining).unwrap();
-                    let saturated = source.observation().unwrap();
-                    let mut visitor = fixture
-                        .session
-                        .scan
-                        .begin_source_copy_progress_visit_v1(fixture.locator)
-                        .unwrap();
-                    assert!(pool.charged_bytes() > before);
-                    let mut visits = 0;
-                    loop {
-                        let position = visitor.position();
-                        let physical = visitor.physical_visits();
-                        let result = visitor
-                            .step(EvidencePageLimit::new(granted).unwrap())
-                            .unwrap();
-                        visits += 1;
-                        assert_eq!(visitor.position() - position, 1);
-                        assert_eq!(visitor.physical_visits() - physical, 1);
-                        assert_eq!(source.observation().unwrap(), saturated);
-                        if let Some(progress) = result {
-                            assert_eq!(progress.copied_rows(), rows);
-                            assert_eq!(progress.copied_canonical_row_bytes(), bytes);
-                            assert_eq!(progress.rolling_hash(), rolling);
-                            assert_eq!(
-                                progress.complete_row_root(),
-                                if copied == 3 {
-                                    Some(fixture.expected)
-                                } else {
-                                    None
-                                }
-                            );
-                            break;
-                        }
-                        assert!(visits < 16);
-                    }
-                    // ObjectLoad, MaintenanceLoad, N Measure rows, MeasureEnd,
-                    // N Replay rows, ReplayEnd: every control/end is a real visit.
-                    assert_eq!(visits, 4 + 2 * copied);
-                    assert_eq!(visitor.position(), u64::from(visits));
-                    drop(visitor);
-                    assert_eq!(pool.charged_bytes(), before);
-                    drop(pressure);
-                }
-            }
-        },
-    );
-}
-
-// req: PRJ-004, STO-020, REC-001
-#[test]
-fn source_copy_progress_refuses_wrong_progress_missing_control_and_unimplemented_deletion() {
-    crate::test_process::in_own_process(
-        module_path!(),
-        "source_copy_progress_refuses_wrong_progress_missing_control_and_unimplemented_deletion",
-        || {
-            for corruption in [
-                ProgressCorruption::Hash,
-                ProgressCorruption::Count,
-                ProgressCorruption::Bytes,
-                ProgressCorruption::LastKey,
-                ProgressCorruption::Value,
-                ProgressCorruption::Missing,
-                ProgressCorruption::Deleting,
-            ] {
-                let CopyFixture { fixture, .. } = copy_fixture(2, corruption);
-                let pool = crate::locator_memory::NativeLocatorPool::global();
-                let before = pool.charged_bytes();
-                let mut visitor = fixture
-                    .session
-                    .scan
-                    .begin_source_copy_progress_visit_v1(fixture.locator)
-                    .unwrap();
-                let mut refused = false;
-                for _ in 0..16 {
-                    match visitor.step(EvidencePageLimit::new(256).unwrap()) {
-                        Err(error) => {
-                            assert_eq!(
-                                error.kind(),
-                                if matches!(corruption, ProgressCorruption::Deleting) {
-                                    StorageErrorKind::Unavailable
-                                } else {
-                                    StorageErrorKind::CorruptData
-                                }
-                            );
-                            refused = true;
-                            break;
-                        }
-                        Ok(None) => {}
-                        Ok(Some(_)) => panic!("bad progress cannot complete"),
-                    }
-                }
-                assert!(refused);
-                drop(visitor);
-                assert_eq!(pool.charged_bytes(), before);
-            }
-        },
-    );
-}
-
-// req: PRJ-004, STO-020, REC-001
-#[test]
-fn source_copy_progress_cancellation_releases_expected_and_computed_progress() {
-    crate::test_process::in_own_process(
-        module_path!(),
-        "source_copy_progress_cancellation_releases_expected_and_computed_progress",
-        || {
-            let CopyFixture { mut fixture, .. } = copy_fixture(2, ProgressCorruption::None);
-            let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            fixture.session.scan.cancellation = Some(cancelled.clone());
-            let pool = crate::locator_memory::NativeLocatorPool::global();
-            let before = pool.charged_bytes();
+    for copied in [0, 2, 3] {
+        for granted in [1, 256] {
+            let CopyFixture {
+                fixture,
+                rows,
+                bytes,
+                rolling,
+            } = copy_fixture(copied, ProgressCorruption::None);
+            let source = fixture
+                .session
+                .scan
+                .shared
+                .database
+                .source_working_budget()
+                .clone();
+            let observation = source.observation().unwrap();
+            let remaining = riffdb_types::PROJECTION_SOURCE_WORKING_MEMORY_BYTES
+                - observation.fixed_owner_bytes
+                - observation.owned_bytes
+                - observation.reserved_bytes;
+            let pressure = source.reserve(remaining).unwrap();
+            let saturated = source.observation().unwrap();
             let mut visitor = fixture
                 .session
                 .scan
                 .begin_source_copy_progress_visit_v1(fixture.locator)
                 .unwrap();
-            // Cancel after ObjectLoad, MaintenanceLoad, measurement and first replay.
-            for _ in 0..6 {
-                assert!(
-                    visitor
-                        .step(EvidencePageLimit::new(1).unwrap())
-                        .unwrap()
-                        .is_none()
-                );
+            let mut visits = 0;
+            loop {
+                let position = visitor.position();
+                let physical = visitor.physical_visits();
+                let result = visitor
+                    .step(EvidencePageLimit::new(granted).unwrap())
+                    .unwrap();
+                visits += 1;
+                assert_eq!(visitor.position() - position, 1);
+                assert_eq!(visitor.physical_visits() - physical, 1);
+                assert_eq!(source.observation().unwrap(), saturated);
+                if let Some(progress) = result {
+                    assert_eq!(progress.copied_rows(), rows);
+                    assert_eq!(progress.copied_canonical_row_bytes(), bytes);
+                    assert_eq!(progress.rolling_hash(), rolling);
+                    assert_eq!(
+                        progress.complete_row_root(),
+                        if copied == 3 {
+                            Some(fixture.expected)
+                        } else {
+                            None
+                        }
+                    );
+                    break;
+                }
+                assert!(visits < 16);
             }
-            cancelled.store(true, std::sync::atomic::Ordering::Release);
-            assert_eq!(
-                visitor
-                    .step(EvidencePageLimit::new(1).unwrap())
-                    .unwrap_err()
-                    .kind(),
-                StorageErrorKind::Unavailable
-            );
+            // ObjectLoad, MaintenanceLoad, N Measure rows, MeasureEnd,
+            // N Replay rows, ReplayEnd: every control/end is a real visit.
+            assert_eq!(visits, 4 + 2 * copied);
+            assert_eq!(visitor.position(), u64::from(visits));
             drop(visitor);
-            assert_eq!(pool.charged_bytes(), before);
-        },
+            drop(pressure);
+        }
+    }
+}
+
+// req: PRJ-004, STO-020, REC-001
+#[test]
+fn source_copy_progress_refuses_wrong_progress_missing_control_and_unimplemented_deletion() {
+    for corruption in [
+        ProgressCorruption::Hash,
+        ProgressCorruption::Count,
+        ProgressCorruption::Bytes,
+        ProgressCorruption::LastKey,
+        ProgressCorruption::Value,
+        ProgressCorruption::Missing,
+        ProgressCorruption::Deleting,
+    ] {
+        let CopyFixture { fixture, .. } = copy_fixture(2, corruption);
+        let mut visitor = fixture
+            .session
+            .scan
+            .begin_source_copy_progress_visit_v1(fixture.locator)
+            .unwrap();
+        let mut refused = false;
+        for _ in 0..16 {
+            match visitor.step(EvidencePageLimit::new(256).unwrap()) {
+                Err(error) => {
+                    assert_eq!(
+                        error.kind(),
+                        if matches!(corruption, ProgressCorruption::Deleting) {
+                            StorageErrorKind::Unavailable
+                        } else {
+                            StorageErrorKind::CorruptData
+                        }
+                    );
+                    refused = true;
+                    break;
+                }
+                Ok(None) => {}
+                Ok(Some(_)) => panic!("bad progress cannot complete"),
+            }
+        }
+        assert!(refused);
+        drop(visitor);
+    }
+}
+
+// req: PRJ-004, STO-020, REC-001
+#[test]
+fn source_copy_progress_cancellation_releases_expected_and_computed_progress() {
+    let CopyFixture { mut fixture, .. } = copy_fixture(2, ProgressCorruption::None);
+    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    fixture.session.scan.cancellation = Some(cancelled.clone());
+    let mut visitor = fixture
+        .session
+        .scan
+        .begin_source_copy_progress_visit_v1(fixture.locator)
+        .unwrap();
+    // Cancel after ObjectLoad, MaintenanceLoad, measurement and first replay.
+    for _ in 0..6 {
+        assert!(
+            visitor
+                .step(EvidencePageLimit::new(1).unwrap())
+                .unwrap()
+                .is_none()
+        );
+    }
+    cancelled.store(true, std::sync::atomic::Ordering::Release);
+    assert_eq!(
+        visitor
+            .step(EvidencePageLimit::new(1).unwrap())
+            .unwrap_err()
+            .kind(),
+        StorageErrorKind::Unavailable
     );
+    drop(visitor);
 }
 
 fn copy_fixture(copied: u32, corruption: ProgressCorruption) -> CopyFixture {
@@ -206,15 +178,6 @@ fn copy_fixture_with_public_control(
         _root,
     } = fixture_with_public_scrub_control(Corruption::None, public_before_injection);
     drop(session);
-    let mut retired = false;
-    let pool = crate::locator_memory::NativeLocatorPool::global();
-    for _ in 0..256 {
-        if !pool.drain_retired_step() {
-            retired = true;
-            break;
-        }
-    }
-    assert!(retired);
     let store = RedbStore::open(_root.join("db.redb")).unwrap();
     let read = store.shared.database.begin_read().unwrap();
     let object_table = read

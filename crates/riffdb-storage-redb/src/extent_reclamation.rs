@@ -592,9 +592,10 @@ mod tests {
         let successor = shared.capture_checkpoint_root().unwrap();
         assert_eq!(
             shared.extent_roots.lock().unwrap().len(),
-            MAX_EXTENT_READ_ROOTS - crate::locator_memory::LOCATOR_RETIRE_QUOTA + 1
+            MAX_EXTENT_READ_ROOTS - crate::store::locator_root_tracking::ROOT_CLEANUP_QUOTA + 1
         );
-        for _ in 0..MAX_EXTENT_READ_ROOTS / crate::locator_memory::LOCATOR_RETIRE_QUOTA {
+        for _ in 0..MAX_EXTENT_READ_ROOTS / crate::store::locator_root_tracking::ROOT_CLEANUP_QUOTA
+        {
             assert!(successor.same_allocation(&shared.capture_checkpoint_root().unwrap()));
         }
         assert_eq!(shared.extent_roots.lock().unwrap().len(), 1);

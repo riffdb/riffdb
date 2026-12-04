@@ -51,7 +51,6 @@ mod hibernation;
 mod hosted_mcp;
 mod http_ingress;
 mod identifiers;
-mod initial_native_dependency;
 mod installation_adapter;
 mod inventory_reload;
 mod lifecycle;

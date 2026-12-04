@@ -83,7 +83,6 @@ use crate::exact_text_adapter::{
     ExactTextWorkerStartError, RunningExactTextWorker,
 };
 use crate::identifiers::{ProductionIdentifierSources, ServerRequestIdSource};
-use crate::initial_native_dependency::ServerInitialNativeDependencyPort;
 use crate::installation_adapter::ServerApplicationInstallationCoordinator;
 use crate::lifecycle::{LifecycleInstallError, ProductionLifecycleRoute};
 use crate::lifecycle_service::LifecycleApplicationService;
@@ -518,12 +517,7 @@ impl ProductionGraphBuilder {
         // refused withdrawal fails start-up retryably; nothing is served.
         if lifecycle.online_execution_enabled() {
             maintenance
-                .withdraw_proposed_before_serving(&storage.shared_read_ports(), || {
-                    match storage.initial_native_dependency()? {
-                        Some(locator) => locator.wait(),
-                        None => Ok(()),
-                    }
-                })
+                .withdraw_proposed_before_serving(&storage.shared_read_ports())
                 .map_err(|_| ProductionGraphBuildError::ProposedWithdrawal)?;
         }
         let consumer_recovery_time = clocks
@@ -533,22 +527,7 @@ impl ProductionGraphBuilder {
             crate::startup_census::StartupStage::ConsumerRecovery,
             || {
                 let incarnation = retained_metadata.history_incarnation();
-                match recover_event_consumers(&mut storage, consumer_recovery_time, incarnation) {
-                    // A Standard consumer transition is journaled and is
-                    // refused `Unavailable` until the store's initial native
-                    // source is ready (`ADR-0418` decision 8). Only a start
-                    // with a consumer to recover waits for it; then the
-                    // recovery runs once more.
-                    Err(error)
-                        if error.kind() == riffdb_storage_api::StorageErrorKind::Unavailable =>
-                    {
-                        if let Some(dependency) = storage.initial_native_dependency()? {
-                            dependency.wait()?;
-                        }
-                        recover_event_consumers(&mut storage, consumer_recovery_time, incarnation)
-                    }
-                    outcome => outcome,
-                }
+                recover_event_consumers(&mut storage, consumer_recovery_time, incarnation)
             },
         )
         .map_err(|_| ProductionGraphBuildError::CurrentView)?;
@@ -581,16 +560,6 @@ impl ProductionGraphBuilder {
             crate::startup_census::StartupStage::OutboxRecovery,
             outbox_recovery_started,
         );
-        // Read AFTER outbox recovery: that was the first derived read a bounded
-        // start performed, and therefore the first thing that could warm the
-        // population caches the bounded path deliberately left cold. Kept as a
-        // census so a future readiness-path caller that reintroduces the
-        // rebuild is visible on the readiness line rather than only in wall
-        // clock.
-        storage.record_transient_index_census();
-        crate::startup_census::bind_transient_index_source(Box::new(
-            storage.transient_index_census_reader(),
-        ));
         if outbox_destination.is_some()
             && crate::outbox_worker::RunningLocalOutbox::has_retained_maintenance_archive()
         {
@@ -1107,10 +1076,6 @@ impl ProductionGraphBuilder {
             cursor_tokens,
             cursor_clock,
         )
-        .with_initial_native_dependency(Arc::new(ServerInitialNativeDependencyPort::new(
-            storage.clone(),
-            &blocking,
-        )))
         .with_query_executor(Arc::new(storage.query_executor()))
         .with_contextual_causation(
             riffdb_service::ContextualCausationTokenCodec::from_provider(Arc::clone(

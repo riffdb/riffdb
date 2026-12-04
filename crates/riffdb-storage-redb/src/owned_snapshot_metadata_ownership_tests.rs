@@ -1,7 +1,6 @@
 // req: OQ-040, STO-032, TXN-042
 
-// A subprocess isolates actual global native retirement from other unit tests.
-// Explicit bounded queue drains synchronize destruction; no sleeps or retries.
+// A subprocess isolates these provider-budget observations from other unit tests.
 fn metadata_isolated_child(test_name: &str) -> bool {
     const CHILD: &str = "RIFFDB_SHARED_METADATA_CHILD";
     if std::env::var(CHILD).as_deref() == Ok(test_name) {
@@ -23,16 +22,6 @@ fn metadata_isolated_child(test_name: &str) -> bool {
         "isolated metadata ownership test failed: {status}"
     );
     false
-}
-
-fn drain_metadata_retirement() {
-    let pool = crate::locator_memory::NativeLocatorPool::global();
-    for _ in 0..4096 {
-        if !pool.drain_retired_step() {
-            return;
-        }
-    }
-    panic!("bounded metadata physical retirement did not finish");
 }
 
 #[test]
@@ -79,15 +68,14 @@ fn separate_sources_share_actual_resolver_and_view_metadata_owners() {
     drop(second);
     drop(root);
     drop(store);
-    drain_metadata_retirement();
     assert_eq!(budget.observation().unwrap().owned_bytes, 0);
     assert_eq!(budget.observation().unwrap().reserved_bytes, 0);
 }
 
 #[test]
-fn resolver_only_alias_keeps_its_actual_metadata_charge_until_queued_retirement() {
+fn resolver_only_alias_keeps_its_actual_metadata_charge_until_its_final_drop() {
     if !metadata_isolated_child(
-        "resolver_only_alias_keeps_its_actual_metadata_charge_until_queued_retirement",
+        "resolver_only_alias_keeps_its_actual_metadata_charge_until_its_final_drop",
     ) {
         return;
     }
@@ -102,13 +90,11 @@ fn resolver_only_alias_keeps_its_actual_metadata_charge_until_queued_retirement(
     drop(source);
     drop(root);
     drop(store);
-    drain_metadata_retirement();
     assert!(
         budget.observation().unwrap().owned_bytes >= physical_bound,
         "a resolver alias must retain its own metadata ownership after all source and engine owners disappear"
     );
     drop(resolver);
-    drain_metadata_retirement();
     assert_eq!(budget.observation().unwrap().owned_bytes, 0);
     assert_eq!(budget.observation().unwrap().reserved_bytes, 0);
 }
@@ -134,7 +120,6 @@ fn root_only_alias_keeps_lazy_table_handle_ownership_after_source_capsules_drop(
         .unwrap();
     drop(source);
     drop(store);
-    drain_metadata_retirement();
     assert!(
         root.meta_table()
             .unwrap()
@@ -148,7 +133,6 @@ fn root_only_alias_keeps_lazy_table_handle_ownership_after_source_capsules_drop(
         "the actual root owns its bounded lazy table handles separately from source capsules and engine owners"
     );
     drop(root);
-    drain_metadata_retirement();
     assert_eq!(budget.observation().unwrap().owned_bytes, 0);
     assert_eq!(budget.observation().unwrap().reserved_bytes, 0);
 }

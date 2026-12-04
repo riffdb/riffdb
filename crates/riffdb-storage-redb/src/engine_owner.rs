@@ -6,24 +6,19 @@ use riffdb_types::exact_provider_budget_v1::{
     PreparedSharedPhysicalOwnership, ProviderBudget, Reservation, SharedPhysicalOwnershipCell,
 };
 
-use crate::locator_memory::{LocatorAllocationClass, LocatorCharge, NativeLocatorPool};
-
 pub(crate) struct EngineOwner<T> {
     // Destroy the actual engine/cache before its final numerical ownership.
     database: T,
     cache_bytes: usize,
-    // Fixed source context data drops before the enclosing native control charge.
     native_origin_context: crate::native_source_fresh::OriginContextCellV1,
-    _control: LocatorCharge,
     provider: SharedPhysicalOwnershipCell,
     source_working_domain: crate::source_working_domain::SourceWorkingDomain,
 }
 
 // Own every partially constructed field so all failure paths retire the
-// actual native database before either numerical domain or control allowance.
+// actual native database before its numerical domain.
 struct EngineOwnerConstruction<T> {
     database: T,
-    control: Option<LocatorCharge>,
     source_working_domain: Option<crate::source_working_domain::SourceWorkingDomain>,
 }
 
@@ -40,21 +35,14 @@ impl<T> OrdinaryPairedEngineConstructionV1<'_, T> {
         &mut self,
         database: U,
         cache_bytes: usize,
-        class: LocatorAllocationClass,
     ) -> Result<riffdb_types::OwnedCapacitySharedV1<EngineOwner<U>>, StorageError> {
         let mut pending = EngineOwnerConstruction {
             database,
-            control: None,
             source_working_domain: None,
         };
         pending.source_working_domain =
             Some(self.source_working_domain.take().ok_or_else(unavailable)?);
-        EngineOwner::<U>::finish_construction(
-            pending,
-            cache_bytes,
-            class,
-            &NativeLocatorPool::global(),
-        )
+        EngineOwner::<U>::finish_construction(pending, cache_bytes)
     }
 }
 
@@ -62,76 +50,48 @@ impl<T> EngineOwner<T> {
     pub(crate) fn try_new(
         database: T,
         cache_bytes: usize,
-        class: LocatorAllocationClass,
     ) -> Result<riffdb_types::OwnedCapacitySharedV1<Self>, StorageError> {
-        Self::try_new_in_pool(database, cache_bytes, class, &NativeLocatorPool::global())
-    }
-
-    fn try_new_in_pool(
-        database: T,
-        cache_bytes: usize,
-        class: LocatorAllocationClass,
-        pool: &NativeLocatorPool,
-    ) -> Result<riffdb_types::OwnedCapacitySharedV1<Self>, StorageError> {
-        Self::try_new_in_pool_with_source_domain(database, cache_bytes, class, pool, None)
+        Self::finish_construction(
+            EngineOwnerConstruction {
+                database,
+                source_working_domain: None,
+            },
+            cache_bytes,
+        )
     }
 
     pub(crate) fn try_new_configured(
         database: T,
         cache_bytes: usize,
-        class: LocatorAllocationClass,
         source_working_domain: crate::source_working_domain::SourceWorkingDomain,
-    ) -> Result<riffdb_types::OwnedCapacitySharedV1<Self>, StorageError> {
-        Self::try_new_in_pool_with_source_domain(
-            database,
-            cache_bytes,
-            class,
-            &NativeLocatorPool::global(),
-            Some(source_working_domain),
-        )
-    }
-    fn try_new_in_pool_with_source_domain(
-        database: T,
-        cache_bytes: usize,
-        class: LocatorAllocationClass,
-        pool: &NativeLocatorPool,
-        source_working_domain: Option<crate::source_working_domain::SourceWorkingDomain>,
     ) -> Result<riffdb_types::OwnedCapacitySharedV1<Self>, StorageError> {
         Self::finish_construction(
             EngineOwnerConstruction {
                 database,
-                control: None,
-                source_working_domain,
+                source_working_domain: Some(source_working_domain),
             },
             cache_bytes,
-            class,
-            pool,
         )
     }
 
     fn finish_construction(
         mut pending: EngineOwnerConstruction<T>,
         cache_bytes: usize,
-        class: LocatorAllocationClass,
-        pool: &NativeLocatorPool,
     ) -> Result<riffdb_types::OwnedCapacitySharedV1<Self>, StorageError> {
-        pending.control = Some(pool.admit(std::mem::size_of::<Self>() + 128, class)?);
         if pending.source_working_domain.is_none() {
             pending.source_working_domain =
                 Some(crate::source_working_domain::SourceWorkingDomain::try_new()?);
         }
-        // Check the entire construction before moving any native/control field.
+        // Check the entire construction before moving any native field.
         // Successful transfer is infallible; failure destroys the intact owner.
         match pending {
             EngineOwnerConstruction {
                 database,
-                control: Some(control),
                 source_working_domain: Some(source_working_domain),
             } => Ok(riffdb_types::OwnedCapacitySharedV1::new(Self {
                 database,
                 cache_bytes,
                 native_origin_context: crate::native_source_fresh::OriginContextCellV1::new(),
-                _control: control,
                 provider: SharedPhysicalOwnershipCell::new(),
                 source_working_domain,
             })),
@@ -179,15 +139,6 @@ impl<T> EngineOwner<T> {
         &self.database
     }
 
-    /// Bounded maintenance decode work shares the actual engine control pool.
-    /// It does not consume Source-worker capacity or create a new native pool.
-    pub(crate) fn admit_maintenance_decode(
-        &self,
-        bytes: usize,
-    ) -> Result<LocatorCharge, StorageError> {
-        self._control.admit_maintenance(bytes)
-    }
-
     #[cfg(test)]
     pub(crate) fn provider_charge_bytes(&self) -> u64 {
         let own = self.provider.owned_bytes().unwrap();
@@ -204,8 +155,9 @@ impl<T> EngineOwner<T> {
     }
 
     fn provider_bound(&self) -> Result<u64, StorageError> {
+        // The owner's own fixed control allocation plus its shared cache.
         self.cache_bytes
-            .checked_add(self._control.bytes())
+            .checked_add(std::mem::size_of::<Self>() + 128)
             .and_then(|bytes| bytes.checked_add(128))
             .and_then(|bytes| u64::try_from(bytes).ok())
             .ok_or_else(unavailable)
@@ -336,10 +288,6 @@ fn unavailable() -> StorageError {
 }
 
 #[cfg(test)]
-#[path = "engine_owner_maintenance_decode_tests.rs"]
-mod maintenance_decode_tests;
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use riffdb_types::exact_provider_budget_v1::EXACT_PROVIDER_BUDGET_BYTES;
@@ -384,8 +332,7 @@ mod tests {
             dropped: Arc::clone(&dropped),
         };
         let capacity = cache.bytes.capacity();
-        let engine =
-            EngineOwner::try_new(cache, capacity, LocatorAllocationClass::Ordinary).unwrap();
+        let engine = EngineOwner::try_new(cache, capacity).unwrap();
         admit(&engine, &budget).unwrap();
         let charged = budget.observation().unwrap().owned_bytes;
         let alias = (engine).clone();
@@ -402,8 +349,7 @@ mod tests {
     // req: OQ-040, TXN-042, STO-032
     #[test]
     fn engine_cache_failed_admission_leaves_no_binding_and_live_foreign_binding_refuses() {
-        let engine =
-            EngineOwner::try_new((), 128 * 1024, LocatorAllocationClass::Ordinary).unwrap();
+        let engine = EngineOwner::try_new((), 128 * 1024).unwrap();
         let first = ProviderBudget::new();
         let occupied = first
             .reserve(
@@ -432,8 +378,7 @@ mod tests {
     // req: OQ-040, TXN-042, STO-032
     #[test]
     fn cancelled_private_engine_plan_releases_bytes_without_attaching_a_graph() {
-        let engine =
-            EngineOwner::try_new((), 128 * 1024, LocatorAllocationClass::Ordinary).unwrap();
+        let engine = EngineOwner::try_new((), 128 * 1024).unwrap();
         let first = ProviderBudget::new();
         {
             let _gate = crate::owned_snapshot::provider_ownership::native_provider_admission_gate()
@@ -453,29 +398,6 @@ mod tests {
         assert_eq!(first.observation().unwrap().owned_bytes, 0);
         drop(engine);
         assert_eq!(later_graph.observation().unwrap().owned_bytes, 0);
-    }
-
-    // req: OQ-040, TXN-042, STO-032
-    #[test]
-    fn maintenance_engine_control_uses_reserved_headroom_without_relaxing_ordinary_open() {
-        let pool = NativeLocatorPool::isolated_for_tests();
-        let occupied = pool.exhaust_ordinary_for_tests();
-        assert_eq!(
-            EngineOwner::try_new_in_pool((), 0, LocatorAllocationClass::Ordinary, &pool)
-                .err()
-                .unwrap()
-                .kind(),
-            StorageErrorKind::Unavailable
-        );
-        let before = pool.charged_bytes();
-        let maintenance =
-            EngineOwner::try_new_in_pool((), 0, LocatorAllocationClass::Maintenance, &pool)
-                .unwrap();
-        assert!(pool.charged_bytes() > before);
-        assert!(pool.charged_bytes() <= crate::locator_memory::LOCATOR_TOTAL_BYTES);
-        drop(maintenance);
-        assert_eq!(pool.charged_bytes(), before);
-        drop(occupied);
     }
 }
 

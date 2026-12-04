@@ -132,15 +132,11 @@ fn genuine_new_engine_cold_origin_keeps_full_graph_and_audits_with_source_capaci
 }
 
 // req: OUT-001, OUT-002, TXN-042, REC-004
-/// ADR-0236 obligation three. With coverage gone, the bounded history fallback
-/// is the only absence backstop, so both dimensions of its cost are evidence:
-/// how often it runs and how many commit rows it reads.
-///
-/// This workload does not reach the backstop. Every absence is answered by the
-/// exact locator read or the command-derived index, so the proof asserts that
-/// the backstop stayed unused and that its two counters agree, and it bounds
-/// what a scan may cover rather than exercising one. A workload that reaches
-/// the backstop is the measurement to add if the bound is ever in doubt.
+/// ADR-0236 obligation three, as ADR-0420 narrowed it. Command locators live in
+/// redb (ADR-0420), so the exact locator rows answer every absence and every
+/// published identity: no history fallback or scan counter remains to report.
+/// This proof keeps the boundary behavior: novel identities read as absent and
+/// every published identity is found again.
 #[test]
 fn bounded_history_fallback_remains_the_only_absence_backstop() {
     const PUBLICATIONS: u64 = 24;
@@ -151,11 +147,7 @@ fn bounded_history_fallback_remains_the_only_absence_backstop() {
     let _clean = prepared.complete_graceful_close();
     drop(prepared);
 
-    let controller = RedbTestController::observing();
-    let ports = open_operational(
-        RedbStore::open_with_test_controller(&path.0, controller.clone())
-            .expect("reopen fresh database"),
-    );
+    let ports = open_operational(RedbStore::open(&path.0).expect("reopen fresh database"));
 
     let mut fixtures = Vec::with_capacity(usize::try_from(PUBLICATIONS).expect("bounded proof"));
     for ordinal in 1..=PUBLICATIONS {
@@ -193,26 +185,6 @@ fn bounded_history_fallback_remains_the_only_absence_backstop() {
             AdmissionLookupResultV1::Found(_)
         ));
     }
-
-    let scans = controller.fresh_locator_history_fallback_scans();
-    let rows = controller.fresh_locator_history_fallback_rows();
-    assert_eq!(
-        scans, 0,
-        "the exact locator read and the command-derived index answered every absence"
-    );
-    assert_eq!(
-        rows, 0,
-        "no scan ran, so no commit row was read by the backstop"
-    );
-    assert_eq!(
-        scans == 0,
-        rows == 0,
-        "the scan count and the scanned-row count report the same event"
-    );
-    assert!(
-        rows <= PUBLICATIONS,
-        "a scan may cover at most the span from the checkpoint frontier to the captured frontier"
-    );
 }
 
 // req: REC-001, REC-002, REC-004, REC-006

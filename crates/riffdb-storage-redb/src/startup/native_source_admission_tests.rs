@@ -386,8 +386,7 @@ fn pruned_v2_startup_uses_registry_completion_without_population_walk() {
         .finish(structural, historical)
         .expect("pruned current-format store must remain operational");
     let (_, _, _, dormant) = opened.into_parts();
-    let ports = dormant.into_operational_after_catalog_validation().unwrap();
-    assert_eq!(ports.transient_index_rebuilds(), 0);
+    dormant.into_operational_after_catalog_validation().unwrap();
 }
 
 // req: STO-030, STO-031, STO-032, REC-001, LOG-001

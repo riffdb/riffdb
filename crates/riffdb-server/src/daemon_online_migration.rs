@@ -859,18 +859,14 @@ pub(crate) async fn execute_single_db_online_cutover(
     let open_res = tokio::task::spawn_blocking(move || {
         publish_activated_cutover(&storage_for_pub, operation_id)
             .map_err(|()| DaemonError::MaintenanceDriver)?;
-        let startup = open_redb_startup_with_extent_profile(
+        open_redb_startup_with_extent_profile(
             db_config.database_path(),
             startup_inputs,
             &db_ids,
             commit_profile,
             db_config.limits().extent_profile(),
         )
-        .map_err(DaemonError::Startup)?;
-        startup
-            .wait_for_locator_ready()
-            .map_err(DaemonError::Startup)?;
-        Ok(startup)
+        .map_err(DaemonError::Startup)
     })
     .await
     .map_err(|_| {
@@ -1359,18 +1355,14 @@ pub(crate) async fn execute_multi_db_online_cutover(
     let open_res = tokio::task::spawn_blocking(move || {
         publish_activated_cutover(&storage_for_pub, operation_id)
             .map_err(|()| DaemonError::MaintenanceDriver)?;
-        let startup = open_redb_startup_with_extent_profile(
+        open_redb_startup_with_extent_profile(
             db_config.database_path(),
             startup_inputs,
             &db_ids,
             commit_profile,
             db_config.limits().extent_profile(),
         )
-        .map_err(DaemonError::Startup)?;
-        startup
-            .wait_for_locator_ready()
-            .map_err(DaemonError::Startup)?;
-        Ok(startup)
+        .map_err(DaemonError::Startup)
     })
     .await
     .map_err(|_| {

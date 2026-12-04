@@ -56,13 +56,6 @@ fn archive_readonly_snapshot_admits_its_actual_cache_capacity() {
     assert!(budget.observation().unwrap().owned_bytes >= 64 * 1024 * 1024);
     drop(snapshot);
     drop(engine);
-    let pool = crate::locator_memory::NativeLocatorPool::global();
-    for _ in 0..4096 {
-        if budget.observation().unwrap().owned_bytes == 0 {
-            break;
-        }
-        pool.drain_retired_step();
-    }
     assert_eq!(budget.observation().unwrap().owned_bytes, 0);
 }
 

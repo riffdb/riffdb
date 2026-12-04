@@ -100,14 +100,12 @@ fn inspect_record<O: EvidenceScanReadOwnerV1>(
             if locator != row.locator() || locator.database_id() != database {
                 return mismatch();
             }
-            let work = riffdb_storage_api::ProjectionSourceRowV1::stored_parts_work_bound_v1(
+            // The row's own stored-parts bound refuses an oversized key build.
+            riffdb_storage_api::ProjectionSourceRowV1::stored_parts_work_bound_v1(
                 row.group_values(),
                 row.measures(),
             )
             .map_err(|_| limit_exceeded())?;
-            let _key_work = owner.admit_source_maintenance_decode(
-                usize::try_from(work).map_err(|_| limit_exceeded())?,
-            )?;
             let mut group = ProjectionGroupKeyBuilder::new(
                 row.identity().clone(),
                 ProjectionGeneration::first(),

@@ -1,7 +1,7 @@
-//! Actual-engine maintenance admission for Source scan bytes and decoded values.
-//! No Source worker ledger or per-scan provider budget is constructed here.
+//! Bounded Source scan bytes and decoded values. Each value is bounded by its
+//! own input and canonical decode plan; no Source worker ledger, per-scan
+//! provider budget or native pool is constructed here.
 use super::*;
-use crate::locator_memory::LocatorCharge;
 use riffdb_storage_api::proto_codec::{
     ProjectionSourceCallerDecodeWorkV1, ProjectionSourceRecordDecodeErrorV1,
 };
@@ -16,8 +16,8 @@ pub(super) struct RawStructuralRowV1 {
     index: u64,
     key: Vec<u8>,
     value: Vec<u8>,
-    // Data is physically destroyed before the exact underlying pool charge.
-    _source_work: Option<LocatorCharge>,
+    // A Source-phase copy, which never leaves through the audit path.
+    source: bool,
 }
 impl RawStructuralRowV1 {
     pub(super) fn existing(phase: usize, index: u64, key: Vec<u8>, value: Vec<u8>) -> Self {
@@ -26,11 +26,12 @@ impl RawStructuralRowV1 {
             index,
             key,
             value,
-            _source_work: None,
+            source: false,
         }
     }
     pub(super) fn source<O: EvidenceScanReadOwnerV1>(
-        owner: &O,
+        // Only a closed scan owner may construct a Source row.
+        _owner: &O,
         phase: usize,
         index: u64,
         key: &[u8],
@@ -51,14 +52,11 @@ impl RawStructuralRowV1 {
             .map_err(|_| limit_exceeded())?;
         let value_bytes = owned_allocation_capacity_bound_v1(value.len(), align_of::<u8>())
             .map_err(|_| limit_exceeded())?;
-        let maximum = key_bytes
+        key_bytes
             .checked_add(value_bytes)
+            .and_then(|bytes| usize::try_from(bytes).ok())
+            .and_then(|bytes| bytes.checked_add(size_of::<Self>()))
             .ok_or_else(limit_exceeded)?;
-        let maximum = usize::try_from(maximum)
-            .ok()
-            .and_then(|b| b.checked_add(size_of::<Self>()))
-            .ok_or_else(limit_exceeded)?;
-        let work = owner.admit_source_maintenance_decode(maximum)?;
         let mut key_copy = Vec::new();
         key_copy
             .try_reserve_exact(key.len())
@@ -74,15 +72,15 @@ impl RawStructuralRowV1 {
             index,
             key: key_copy,
             value: value_copy,
-            _source_work: Some(work),
+            source: true,
         })
     }
     // The existing audit parallel path only owns old uncharged raw records.
-    // Charged Source values cannot leave their closed data-before-charge owner.
+    // Source values cannot leave their closed owner.
     pub(super) fn into_existing_parts(
         mut self,
     ) -> Result<(usize, u64, Vec<u8>, Vec<u8>), StorageError> {
-        if self.phase >= source_validation::FIRST_PHASE || self._source_work.is_some() {
+        if self.phase >= source_validation::FIRST_PHASE || self.source {
             return Err(invariant());
         }
         Ok((
@@ -103,7 +101,6 @@ impl Drop for RawStructuralRowV1 {
 pub(super) struct MaintenanceDecodedSourceV1<T> {
     value: riffdb_storage_api::EncodedPageItem<T>,
     _scratch: Vec<u8>,
-    _work: LocatorCharge,
 }
 impl<T> MaintenanceDecodedSourceV1<T> {
     pub(super) fn value(&self) -> &T {
@@ -116,7 +113,8 @@ impl<T> Drop for MaintenanceDecodedSourceV1<T> {
 
 #[allow(clippy::type_complexity)]
 pub(super) fn decode<T: InspectOwnedCapacityV1, O: EvidenceScanReadOwnerV1>(
-    owner: &O,
+    // Only a closed scan owner may decode a Source value.
+    _owner: &O,
     encoded: &[u8],
     inspect: fn(
         &[u8],
@@ -138,16 +136,14 @@ pub(super) fn decode<T: InspectOwnedCapacityV1, O: EvidenceScanReadOwnerV1>(
     // The existing canonical decode plan already includes the full census
     // allowance. Check the Types-owned fixed metadata/control quote fits that
     // allowance before constructing any census buffer or decoded graph.
-    if OwnedCapacityInspectionScratchV1::<LocatorCharge>::construction_upper_bound()
+    if OwnedCapacityInspectionScratchV1::<()>::construction_upper_bound()
         .map_err(|_| limit_exceeded())?
         > OWNED_CAPACITY_INSPECTION_SCRATCH_BYTES_V1
     {
         return Err(limit_exceeded());
     }
-    let work = owner.admit_source_maintenance_decode(maximum)?;
-    let mut census =
-        OwnedCapacityInspectionScratchV1::try_new(work).map_err(|_| limit_exceeded())?;
-    // The same reservation predates scratch, generated DTOs, semantic values,
+    let mut census = OwnedCapacityInspectionScratchV1::try_new(()).map_err(|_| limit_exceeded())?;
+    // The plan's bound covers scratch, generated DTOs, semantic values,
     // mapper temporary buffers and the existing exhaustive capacity inspector.
     let mut scratch = Vec::new();
     scratch
@@ -174,13 +170,10 @@ pub(super) fn decode<T: InspectOwnedCapacityV1, O: EvidenceScanReadOwnerV1>(
         return Err(limit_exceeded());
     }
     drop(observed);
-    // Report metadata has physically retired before extracting the original
-    // actual Maintenance charge into the closed data-before-control result.
-    let work = census.into_control();
+    drop(census);
     Ok(MaintenanceDecodedSourceV1 {
         value,
         _scratch: scratch,
-        _work: work,
     })
 }
 pub(super) fn decode_error(error: ProjectionSourceRecordDecodeErrorV1) -> StorageError {

@@ -340,7 +340,7 @@ async fn real_riffdbd_restart_preserves_budget_and_bootstrap_replay() -> TestRes
     // Accepted WP-748 qualification: a V2 source declines CLEAN; per ADR-0260
     // it then takes the ADR-0182 bounded dirty path. Pin that census: the
     // closed mode complete_validation, no rebuild, and no population walk.
-    assert_readiness_path_rebuild_census(&second_process, 0, "none")?;
+    assert_readiness_path_population_census(&second_process, "none")?;
     let mut second_client = connect(second_address).await?;
 
     assert_principal_less_liveness(&mut second_client).await?;
@@ -4722,13 +4722,14 @@ fn replayed_commit_sequences(page: &v1::EventPage) -> TestResult<Vec<u64>> {
         .collect()
 }
 
-/// Pins how many transient population-index rebuilds the readiness path performs.
+/// Pins the readiness path's population-walk class.
 ///
 /// Reads the child's own `riffdb-startup-stages-v1` census rather than timing
-/// anything, so the assertion is exact and host-independent.
-fn assert_readiness_path_rebuild_census(
+/// anything, so the assertion is exact and host-independent. No request or
+/// activation path rebuilds a population index (ADR-0420 decision 9), so the
+/// census carries no rebuild counter.
+fn assert_readiness_path_population_census(
     process: &ServerProcess,
-    expected: u64,
     expected_walk: &str,
 ) -> TestResult<()> {
     let census = process.startup_census()?;
@@ -4741,17 +4742,6 @@ fn assert_readiness_path_rebuild_census(
             "graceful V2 daemon restart selected mode={mode}, expected complete_validation"
         )));
     }
-    let rebuilds = census
-        .split('\t')
-        .find_map(|field| field.strip_prefix("transient_index_rebuilds="))
-        .ok_or_else(|| test_failure("startup census omitted transient_index_rebuilds"))?;
-    if rebuilds != expected.to_string() {
-        return Err(test_failure(format!(
-            "readiness path performed {rebuilds} transient population-index \
-             rebuild(s), expected {expected}. Each one walks every command \
-             segment before the ready line. Census: {census}"
-        )));
-    }
     let population_walk = census
         .split('\t')
         .find_map(|field| field.strip_prefix("population_table_walk="))
@@ -4761,7 +4751,9 @@ fn assert_readiness_path_rebuild_census(
             "readiness path reported population_table_walk={population_walk}, expected {expected_walk}"
         )));
     }
-    if census.contains("transient_index_commit_rows=") {
+    if census.contains("transient_index_commit_rows=")
+        || census.contains("transient_index_rebuilds=")
+    {
         return Err(test_failure(
             "startup census exposed a population table row count",
         ));

@@ -1,6 +1,5 @@
 // req: STO-020, PRJ-004, END-008
 use super::*;
-use crate::locator_memory::LocatorAllocationClass;
 
 #[test]
 fn ext4_staging_indirect_prefix_envelope_includes_all_pointer_levels_before_growth() {
@@ -74,7 +73,7 @@ fn ext4_staging_unsupported_geometry_overflow_and_initial_charge_refuse_before_i
 #[test]
 fn ext4_staging_worker_claim_and_control_refusal_precede_directory_or_inode_changes() {
     let scope = crate::test_path::ScopedDirectory::new_on_disk("source-disk-refusal");
-    let engine = EngineOwner::try_new((), 0, LocatorAllocationClass::Ordinary).unwrap();
+    let engine = EngineOwner::try_new((), 0).unwrap();
     let budget = engine.source_working_budget();
     let before = budget.observation().unwrap();
     let cancellation = Arc::new(AtomicBool::new(false));
@@ -125,7 +124,7 @@ fn ext4_staging_preallocates_full_admitted_prefix_and_removes_exact_private_cust
         EXT4_MAGIC,
         "qualification must select actual ext4 disk scratch, not a RAM-backed test root"
     );
-    let engine = EngineOwner::try_new((), 0, LocatorAllocationClass::Ordinary).unwrap();
+    let engine = EngineOwner::try_new((), 0).unwrap();
     let budget = engine.source_working_budget();
     let before = budget.observation().unwrap();
     let mut job = SourceStagingDiskJob::new(&engine, Arc::new(AtomicBool::new(false))).unwrap();
@@ -180,7 +179,7 @@ fn ext4_staging_cancellation_after_actual_first_block_releases_partial_inode_and
     let scope = crate::test_path::ScopedDirectory::new_on_disk("source-disk-partial-cancel");
     let parent = scope.join("owned-parent");
     std::fs::create_dir(&parent).unwrap();
-    let engine = EngineOwner::try_new((), 0, LocatorAllocationClass::Ordinary).unwrap();
+    let engine = EngineOwner::try_new((), 0).unwrap();
     let budget = engine.source_working_budget();
     let before = budget.observation().unwrap();
     let mut job = SourceStagingDiskJob::new(&engine, Arc::new(AtomicBool::new(false))).unwrap();

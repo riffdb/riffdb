@@ -2318,7 +2318,7 @@ fn v3_receipt_cursor_has_no_writer_or_journal_io_capability() {
     assert!(source.contains("root: crate::checkpoint_root::CheckpointRootOwner"));
     assert!(source.contains("mutations: SharedSourceMutations"));
     assert!(source.contains("struct SharedSourceMutations(SourceStrong<SourceMutationsHandle>)"));
-    assert!(source.contains("rows: ChargedLocatorAllocation<SourceMutations>"));
+    assert!(source.contains("rows: SourceMutations,"));
     assert!(source.contains("impl AsRef<[CompositeMutationV1]> for SharedSourceMutations"));
     assert!(!source.contains("Arc<[CompositeMutationV1]>"));
     let weak = without_whitespace(&source)

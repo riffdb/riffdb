@@ -89,7 +89,6 @@ fn online_retention_prunes_whole_segments_through_the_ordered_writer() {
             .has_undelivered_outbox()
             .expect("read the pending-outbox rows")
     );
-    let rebuilds = ports.transient_index_rebuilds();
     let retain = sequences(2 * GROUP);
 
     // A budget smaller than one whole segment removes that segment alone
@@ -152,11 +151,6 @@ fn online_retention_prunes_whole_segments_through_the_ordered_writer() {
     assert_found(
         &ports,
         &fixtures[usize::try_from(2 * GROUP).expect("index")],
-    );
-    assert_eq!(
-        ports.transient_index_rebuilds(),
-        rebuilds,
-        "the step rebuilds no index"
     );
     // The writer keeps serving: a new command commits above the watermark.
     commit_command_fixture(&ports, &command_fixture_at(GROUP * GROUPS + 1));

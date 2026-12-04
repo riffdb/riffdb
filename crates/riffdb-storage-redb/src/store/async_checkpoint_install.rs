@@ -65,7 +65,7 @@ impl SharedRedb {
                 return Err(storage_error(StorageErrorKind::InvariantViolation));
             }
             // Capacity refusal while preparing the exact rebase leaves the
-            // completed I/O result and its original descriptor retryable.
+            // completed I/O result retryable.
             let prepared = current.prepare_rebase_after(&covered_view, root, batch.last_hash)?;
             let mut private = self
                 .private_composite_frontier
@@ -86,14 +86,7 @@ impl SharedRedb {
                 let publication = publication
                     .as_ref()
                     .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
-                // All ordinary fallible preparation has finished. Move the
-                // single admitted descriptor only into this publication owner.
-                let descriptor = checkpoint
-                    .as_mut()
-                    .and_then(|state| state.locator_descriptor.take())
-                    .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
-                let successor =
-                    riffdb_types::OwnedCapacitySharedV1::new(prepared.finish(descriptor));
+                let successor = riffdb_types::OwnedCapacitySharedV1::new(prepared.finish());
                 publication.publish_rebased(&current, successor.clone())?;
                 publication_began = true;
                 successor

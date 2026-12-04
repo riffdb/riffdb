@@ -20,12 +20,8 @@ pub(crate) fn native_provider_admission_gate()
 }
 
 pub(crate) struct ProviderSnapshotOwnership {
-    // The final retirement ticket also retains this fixed source charge.
     // Actual engine owners separately share each physical cache charge.
     _source: SharedOwnershipCharge,
-    // Last: queued native descriptors retain the numerical source charge until
-    // bounded retirement has released their actual physical allocations.
-    _retirement: crate::locator_memory::LocatorOwner,
 }
 
 impl ProviderSnapshotOwnership {
@@ -61,13 +57,6 @@ impl ProviderSnapshotOwnership {
         // Only this newly allocated source capsule is unique. Actual engines,
         // cached root handles, extent custody and views own shared attachments.
         let allowance: u64 = 32 * 1024;
-        // Reserve final-release ownership before attaching any provider charge.
-        // This uses the existing native owner quota and allocation-free queue.
-        let retirement = crate::locator_memory::LocatorOwner::try_new_with_bytes(
-            &crate::locator_memory::NativeLocatorPool::global(),
-            crate::locator_memory::LocatorAllocationClass::Ordinary,
-            std::mem::size_of::<ProviderSnapshotOwnership>() + 64,
-        )?;
         let _admission = native_provider_admission_gate()?;
         // Two closed sharing domains at most: original receipt sources and the
         // composite overlay. Each admission consults cached physical counters.
@@ -191,13 +180,10 @@ impl ProviderSnapshotOwnership {
         let source = work
             .commit()
             .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
-        retirement.attach_provider_charge(source.clone())?;
         // Allocate the complete source owner before the first visible cut.
         // Every remaining operation only transfers already prepared ownership.
-        let ownership = riffdb_types::OwnedCapacitySharedV1::new(ProviderSnapshotOwnership {
-            _source: source,
-            _retirement: retirement,
-        });
+        let ownership =
+            riffdb_types::OwnedCapacitySharedV1::new(ProviderSnapshotOwnership { _source: source });
         for plan in family_plans.into_iter().flatten() {
             plan.commit();
         }
@@ -253,7 +239,6 @@ mod tests {
     include!("owned_snapshot_metadata_ownership_tests.rs");
     include!("owned_snapshot_root_weak_tests.rs");
     use super::*;
-    use crate::locator_memory::LocatorAllocationClass;
     use riffdb_storage_api::OwnedSnapshotReader;
     use riffdb_types::exact_provider_budget_v1::EXACT_PROVIDER_BUDGET_BYTES;
 
@@ -487,13 +472,6 @@ mod tests {
         );
         assert!(budget.observation().unwrap().owned_bytes > 0);
         drop(second);
-        let pool = crate::locator_memory::NativeLocatorPool::global();
-        for _ in 0..4096 {
-            if budget.observation().unwrap().owned_bytes == 0 {
-                break;
-            }
-            pool.drain_retired_step();
-        }
         assert_eq!(budget.observation().unwrap().owned_bytes, 0);
         assert_eq!(budget.observation().unwrap().reserved_bytes, 0);
     }
@@ -541,51 +519,5 @@ mod tests {
         assert_eq!(budget.observation().unwrap().owned_bytes, 0);
         drop(occupied);
         assert_eq!(budget.observation().unwrap().reserved_bytes, 0);
-    }
-
-    // req: OQ-040, TXN-042
-    #[test]
-    fn provider_source_charge_survives_bounded_native_descriptor_retirement() {
-        use crate::locator_memory::{
-            ChargedLocatorAllocation, LocatorOwner, LocatorRetireContents, NativeLocatorPool,
-        };
-        struct DeferredSource {
-            remaining: usize,
-        }
-        impl LocatorRetireContents for DeferredSource {
-            fn retire_one(&mut self) -> bool {
-                self.remaining = self.remaining.saturating_sub(1);
-                self.remaining == 0
-            }
-        }
-        let pool = NativeLocatorPool::isolated_for_tests();
-        let native = ChargedLocatorAllocation::try_new(
-            &pool,
-            LocatorAllocationClass::Ordinary,
-            2048,
-            || Ok(DeferredSource { remaining: 513 }),
-        )
-        .unwrap();
-        let budget = ProviderBudget::new();
-        let source = budget.reserve(512).unwrap().commit().unwrap();
-        let retirement = LocatorOwner::try_new(&pool, LocatorAllocationClass::Ordinary).unwrap();
-        retirement.attach_provider_charge(source.clone()).unwrap();
-        let ownership = ProviderSnapshotOwnership {
-            _source: source,
-            _retirement: retirement,
-        };
-        drop(native);
-        drop(ownership);
-        assert_eq!(budget.observation().unwrap().owned_bytes, 512);
-        assert!(pool.drain_retired_step());
-        assert_eq!(
-            budget.observation().unwrap().owned_bytes,
-            512,
-            "final source release cannot uncharge physical descriptors still in bounded retirement"
-        );
-        for _ in 0..8 {
-            pool.drain_retired_step();
-        }
-        assert_eq!(budget.observation().unwrap().owned_bytes, 0);
     }
 }

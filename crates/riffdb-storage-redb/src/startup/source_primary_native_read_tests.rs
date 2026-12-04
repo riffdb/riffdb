@@ -203,11 +203,7 @@ fn actual_primary_context_requires_closed_backend_provenance_and_preserves_ordin
 fn actual_primary_context_forgotten_children_retain_same_base_engine_after_outer_ports_close() {
     for kind in [0_u8, 1, 2, 3] {
         let (root, ports, _) = fixture();
-        let weak_engine = ports
-            .shared
-            .database
-            .admit_maintenance_weak_backing(&ports.shared.database)
-            .unwrap();
+        let weak_engine = ports.shared.database.weak_observer(&ports.shared.database);
         let weak_shared = std::sync::Arc::downgrade(&ports.shared);
         let budget = ports.shared.database.source_working_budget().clone();
         let prefix = ports.capture_original_prefix_retention().unwrap();
@@ -292,11 +288,7 @@ fn actual_primary_context_forgotten_children_retain_same_base_engine_after_outer
 #[test]
 fn actual_primary_context_normal_drop_releases_new_charge_and_final_base_engine() {
     let (root, ports, _) = fixture();
-    let weak_engine = ports
-        .shared
-        .database
-        .admit_maintenance_weak_backing(&ports.shared.database)
-        .unwrap();
+    let weak_engine = ports.shared.database.weak_observer(&ports.shared.database);
     let budget = ports.shared.database.source_working_budget().clone();
     let prefix = ports.capture_original_prefix_retention().unwrap();
     let context = OriginalSourceReadContext::admit(&ports).unwrap();

@@ -202,7 +202,6 @@ use crate::layout::{
     PROJECTION_FRONTIER, PROJECTION_STATE, TABLE_NAMES, VALIDATED_PREFIX_ENTITY_HEADS,
     VECTOR_PROJECTION_CONTROLS,
 };
-use crate::locator_memory::LocatorAllocationClass;
 use crate::media::{DynStorageBackend, JournalMedia, RealJournalMedia, RedbStorageMedia};
 
 /// Fixed redb page-cache budget for the derived sidecar.
@@ -496,9 +495,8 @@ pub(crate) const CUTOVER_SEAL_PROPOSED: u8 = 1;
 pub(crate) const CUTOVER_SEAL_ACTIVATING: u8 = 2;
 
 pub(crate) struct SharedRedb {
-    /// Charged tracking headroom survives dead weak pins, and its final release
-    /// retires at most one weak allocation per queued cleanup item.
-    extent_roots: crate::locator_memory::ChargedLocatorAllocation<RootTracking>,
+    /// Weak pins of read roots, bounded by `MAX_EXTENT_READ_ROOTS`.
+    extent_roots: Arc<RootTracking>,
     extent_scrubs: std::sync::atomic::AtomicUsize,
     extent_cursor: Mutex<extent_reclamation::Cursor>,
     pub(crate) derived_source_pins: Arc<crate::derived_source_pin::DerivedSourcePins>,
@@ -782,11 +780,9 @@ impl SharedRedb {
         }
         let mut pairing = self.database.begin_ordinary_derived_construction()?;
         let opened = RedbStore::open_derived_database(&self.path, self.derived_in_memory)?;
-        let _ = self.derived.set(pairing.bind(
-            opened,
-            REDB_CACHE_SIZE_BYTES,
-            self.engine_allocation_class(),
-        )?);
+        let _ = self
+            .derived
+            .set(pairing.bind(opened, REDB_CACHE_SIZE_BYTES)?);
         self.derived
             .get()
             .map(|owner| owner.database())
@@ -827,11 +823,7 @@ impl SharedRedb {
             if self.empty_derived.get().is_none() {
                 let mut pairing = self.database.begin_ordinary_derived_construction()?;
                 let database = RedbStore::open_derived_database(Path::new("empty-derived"), true)?;
-                let owner = pairing.bind(
-                    database,
-                    REDB_CACHE_SIZE_BYTES,
-                    self.engine_allocation_class(),
-                )?;
+                let owner = pairing.bind(database, REDB_CACHE_SIZE_BYTES)?;
                 let _ = self.empty_derived.set(owner);
             }
             self.empty_derived
@@ -841,23 +833,11 @@ impl SharedRedb {
         } else {
             let mut pairing = self.database.begin_ordinary_derived_construction()?;
             let database = RedbStore::open_derived_database(&self.path, self.derived_in_memory)?;
-            let owner = pairing.bind(
-                database,
-                REDB_CACHE_SIZE_BYTES,
-                self.engine_allocation_class(),
-            )?;
+            let owner = pairing.bind(database, REDB_CACHE_SIZE_BYTES)?;
             let _ = self.derived.set(owner.clone());
             owner
         };
         Ok(engine)
-    }
-
-    fn engine_allocation_class(&self) -> LocatorAllocationClass {
-        if self.open_mode.is_private_validation() {
-            LocatorAllocationClass::Maintenance
-        } else {
-            LocatorAllocationClass::Ordinary
-        }
     }
 
     pub(crate) fn before_test_commit(
@@ -1563,9 +1543,7 @@ impl SharedRedb {
     }
 
     #[cfg(test)]
-    pub(crate) fn root_tracking_for_tests(
-        &self,
-    ) -> crate::locator_memory::ChargedLocatorAllocation<RootTracking> {
+    pub(crate) fn root_tracking_for_tests(&self) -> Arc<RootTracking> {
         self.extent_roots.clone()
     }
 
@@ -2126,7 +2104,6 @@ struct JournalCheckpointBatch {
 struct AsyncJournalCheckpoint {
     batch: JournalCheckpointBatch,
     covered_view: OwnedCapacitySharedV1<RedbCompositeReadView>,
-    locator_descriptor: Option<crate::locator_memory::LocatorCharge>,
     completion: Option<Arc<CheckpointCompletion>>,
     result: Option<Result<(), StorageError>>,
     /// Whether this checkpoint rotated the active extent, so its install
@@ -3385,24 +3362,6 @@ impl RedbOperationalPorts {
         self.shared.outbox_delivering_proven_absent()
     }
 
-    /// Synchronous population-index rebuilds performed on startup/read paths.
-    ///
-    /// Always zero: activation and request paths never scan population
-    /// authority (ADR-0420 decision 9), and outbox enumeration reads durable
-    /// `OUTBOX_PENDING` ranges, so nothing is ever rebuilt (Amendment 1).
-    #[doc(hidden)]
-    #[must_use]
-    pub fn transient_index_rebuilds(&self) -> u64 {
-        0
-    }
-
-    /// `COMMITS` rows walked by synchronous population-index rebuilds: zero.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn transient_index_commit_rows(&self) -> u64 {
-        0
-    }
-
     /// Per-reason counts of ignored validated-prefix checkpoints on this database.
     #[doc(hidden)]
     #[must_use]
@@ -4002,11 +3961,9 @@ impl RedbOperationalPorts {
         }
         drop(frontier);
         let composite_predecessor = self.shared.capture_or_initialize_composite_view()?;
-        let composite_stage =
-            crate::composite_view::RedbCompositeMutationStage::from_published_with_class(
-                &composite_predecessor,
-                LocatorAllocationClass::Maintenance,
-            )?;
+        let composite_stage = crate::composite_view::RedbCompositeMutationStage::from_published(
+            &composite_predecessor,
+        )?;
         timing.drain_us = elapsed_us(acquired, Instant::now());
         Ok(RedbWriteAccess {
             shared: Arc::clone(&self.shared),
@@ -4972,10 +4929,8 @@ impl RedbDurabilityEpoch {
                         previous_hash,
                         frame_hash,
                     )?;
-                let checkpoint_mutations = crate::changelog_v3_cursor::SourceMutations::try_new(
-                    checkpoint_mutations,
-                    LocatorAllocationClass::Ordinary,
-                )?;
+                let checkpoint_mutations =
+                    crate::changelog_v3_cursor::SourceMutations::try_new(checkpoint_mutations)?;
                 self.shared.note_pending_frame(
                     runtime.database_id,
                     frame_hash,
@@ -5791,16 +5746,8 @@ impl SharedRedb {
             self.fence_writes(None);
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
-        let class = if decoded.kind() == crate::journal::JournalFrameKind::Command {
-            LocatorAllocationClass::Ordinary
-        } else {
-            LocatorAllocationClass::Maintenance
-        };
         let mut stage =
-            crate::composite_view::RedbCompositeMutationStage::from_published_with_class(
-                predecessor,
-                class,
-            )?;
+            crate::composite_view::RedbCompositeMutationStage::from_published(predecessor)?;
         for mutation in decoded.mutations() {
             if decoded.kind() == crate::journal::JournalFrameKind::RetentionPrune {
                 stage.apply_prune(mutation)?;

@@ -568,9 +568,7 @@ closed online retention state (`riffdb_online_retention_state` /
 (`riffdb_online_retention_fence` / `online_retention_fence`), completed step
 count (`riffdb_online_retention_steps_total`), pruned sequence count
 (`riffdb_online_retention_sequences_total`), and latest watermark sequence
-(`riffdb_online_retention_watermark_sequence`). While the native locator directory
-is pending, telemetry reports `fenced` with binding `none`; the detailed lane
-census reports `awaiting_native_dependency` and no pruning progress. The shutdown release census line
+(`riffdb_online_retention_watermark_sequence`). The shutdown release census line
 also records its state after graph teardown has joined the lane, the name of the
 fence that last held it, and its final step and sequence counts. An enabled lane
 normally ends as `cancelled`; a refused lane remains `refused`, and a configured
