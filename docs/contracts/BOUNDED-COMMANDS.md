@@ -235,7 +235,11 @@ with no children at all. A command whose own
 write set exceeds the 16 MiB staged-write cap fails with the non-retryable `ResourceLimit` error
 and writes nothing, since no retry can fit. The cap applies to a conservative encoded bound computed
 before any sequence is assigned, in which each prior image a mutation replaces or deletes counts
-twice, so a write set can be refused below 16 MiB of actual records. Group or storage capacity
+twice, so a write set can be refused below 16 MiB of actual records. A cascade child the caller's
+row policy hides is not counted there, nor in the evaluated-command or staged-write sizes; instead
+every cascade relationship counts its declared maximum plus one deletes, each at the child entity's
+largest key, index entries and vector evidence, against the write-set and staged-write sizes and
+the vector-evidence target limit, whether or not the parent has children. Group or storage capacity
 pressure from other commands still answers the retryable `StorageUnavailable`. All expanded
 effects, the typed outcome, events, provenance, idempotency record, and commit record are one atomic
 command result. A crash or retry can expose only the complete persisted result or complete absence;

@@ -73,6 +73,14 @@ obligations:
     package: WP-1022
     proof: hidden_cascade_children_never_tip_a_count_bound
     says: 'Amendment 6: a cascade reserves its declared maximum against the count bounds, so a visible delete padded to the largest read-target count, and to the largest index-delta count, that still deletes with no hidden child gives the same answer with 0, 1 and 12 hidden children, and one more refuses all three with ResourceLimit.'
+  - id: OBL-0424-16
+    package: WP-1022
+    proof: hidden_cascade_children_never_tip_the_write_bound
+    says: 'Amendment 7: a held hidden child''s prior image is charged in no write bound and each cascade relationship reserves maximum + 1 key-only deletes, so a visible delete padded to the largest write that still deletes with no hidden child gives the same answer with 1 and 12 hidden children of 1-byte and large bodies, and one more byte answers ResourceLimit for each.'
+  - id: OBL-0424-17
+    package: WP-1022
+    proof: hidden_cascade_vector_evidence_never_tips_a_bound
+    says: 'Amendment 7: a held hidden child''s evidence delete transition and evidence read targets are charged in no bound and each relationship reserves its maximum + 1 times its vector productions, so at the write margin and at the evidence read-target margin hidden children with and without evidence give the same answer as none.'
 review_triggers:
   - A runtime evaluation, outcome, event, execution failure or diagnostic of a command can depend on a protected row before decision 1 has authorized its observation.
   - A hidden row is answered other than by its binding's declared absence outcome, or, for an initialized binding or a root-validation read, other than by AuthorizationDenied with nothing persisted.

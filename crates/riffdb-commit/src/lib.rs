@@ -149,9 +149,6 @@ pub use writer_census::{
 
 #[cfg(feature = "test-fixtures")]
 #[doc(hidden)]
-pub use command_observation_policy::{
-    cascade_reads_for_test, changed_observation_rechecks_for_test,
-    hidden_cascade_high_water_for_test,
-};
+pub use command_observation_policy::changed_observation_rechecks_for_test;
 #[doc(hidden)]
 pub mod source_checkpoint;

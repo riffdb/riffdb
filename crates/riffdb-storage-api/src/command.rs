@@ -970,7 +970,10 @@ impl<'snapshot> EvaluatedCommandBuilder<'snapshot> {
         )?;
         let next = self
             .semantic_bytes
-            .checked_add(mutation.semantic_bytes()?)
+            .checked_add(charged_mutation_semantic_bytes(
+                &self.snapshot.hidden_cascade_targets(),
+                &mutation,
+            )?)
             .ok_or(StorageValueError::SizeOverflow)?;
         if next > self.budget.maximum_semantic_bytes {
             return Err(StorageValueError::LimitExceeded);
@@ -1567,9 +1570,10 @@ fn evaluated_semantic_bytes(
     outcome: &DeclaredOutcome,
 ) -> Result<usize, StorageValueError> {
     let mut total = evaluated_fixed_semantic_bytes(plan, request, dependencies)?;
+    let hidden = request.hidden_cascade_targets();
     for mutation in mutations {
         total = total
-            .checked_add(mutation.semantic_bytes()?)
+            .checked_add(charged_mutation_semantic_bytes(&hidden, mutation)?)
             .ok_or(StorageValueError::SizeOverflow)?;
     }
     for write in embedding_writes {
@@ -1585,6 +1589,19 @@ fn evaluated_semantic_bytes(
     total
         .checked_add(outcome.semantic_bytes()?)
         .ok_or(StorageValueError::SizeOverflow)
+}
+
+/// A mutation's evaluated-command charge. A held hidden cascade
+/// predecessor's delete is charged nothing: its prior image is bounded by the
+/// cascade's declared maximum, never by this bound (ADR-0424 Amendment 7).
+fn charged_mutation_semantic_bytes(
+    hidden: &[&EntityTarget],
+    mutation: &EntityMutation,
+) -> Result<usize, StorageValueError> {
+    if mutation.is_delete() && hidden.contains(&mutation.target()) {
+        return Ok(0);
+    }
+    mutation.semantic_bytes()
 }
 
 fn evaluated_fixed_semantic_bytes(

@@ -45958,15 +45958,10 @@ work_packages:
       decision taken in the read view, and each with a visible-row control that still answers
       ResourceLimit. Amendment 2 in the same file:
       a_hidden_occupied_create_row_answers_its_duplicate_outcome_whatever_its_size and
-      hidden_cascade_children_never_change_a_visible_delete_answer (OBL-0424-11 and 12), with
-      an_over_bound_hidden_cascade_answers_its_refusal_and_holds_at_most_the_write_bound and
-      other_writes_and_hidden_children_over_the_write_bound_answer_the_cascade_refusal for the
-      coordinator's write-bound conditions, all four RED at b3080bb53 (ResourceLimit for the create
-      and the visible delete, InternalDefect for both over-bound deletes) and GREEN with the
-      amendment. a_cascade_refusal_rests_on_the_read_set_it_is_validated_against proves the
-      staging refusal is answered from its own attempt's one cascade read, RED at ebb07e754 with two
-      reads (the earlier retry carried a forced cut-off into a fresh read), and that a shrink queued
-      behind the refused delete commits after it. Amendment 4 (OBL-0424-13):
+      hidden_cascade_children_never_change_a_visible_delete_answer (OBL-0424-11 and 12), RED at
+      b3080bb53 (ResourceLimit for the create and the visible delete) and GREEN with the amendment.
+      The Amendment 2 write-bound refusal proofs were replaced by Amendment 7's (below).
+      Amendment 4 (OBL-0424-13):
       a_hidden_child_the_principal_may_not_delete_answers_the_cascade_refusal, RED at cdbf193f1
       with AuthorizationDenied for the undeletable hidden child, GREEN with the cascade refusal,
       and a deletable hidden child deleted with its parent. Amendment 5 (OBL-0424-14):
@@ -45979,6 +45974,24 @@ work_packages:
       at the index-delta margin (4,095) where none deleted the folder, GREEN with the margins at the
       reserve (4,077 reads, 4,079 deltas), the same answer for 0, 1 and 12 hidden children at each,
       and ResourceLimit for all three one past it.
+      Amendment 7 (OBL-0424-16 and 17), over an album fixture whose cascade has Photo children with
+      a vector production, Sticker children without one and always-visible 1 MB Poster children:
+      hidden_cascade_children_never_tip_the_write_bound, RED at 3a8000eec with the cascade refusal
+      (TooManyChildren) for 12 hidden 300 KB children at the write margin where none deleted the
+      album, GREEN with the same answer for 1 and 12 hidden children of 1 byte and 300 KB at the
+      margin (AlbumDeleted) and one visible byte past it (ResourceLimit);
+      hidden_cascade_vector_evidence_never_tips_a_bound, RED at 3a8000eec with the cascade refusal
+      for 12 hidden children at the write margin, GREEN with the same answer for 1 and 12 hidden
+      photos and stickers at the write margin and one byte past it, and beside generated
+      DeleteAlbumBesideTags contracts at the evidence read-target margin (127 tags of 32
+      productions and 19 labels of one, 4,083 visible targets plus the 13-target reserve) and one
+      and 13 targets past it (ResourceLimit). In the same file
+      hidden_cascade_children_within_the_maximum_delete_whatever_their_size (16 hidden 1 MB
+      children delete the folder, 17 answer TooManyPages) and
+      only_visible_writes_past_the_write_bound_answer_resource_limit, both RED at 3a8000eec with
+      TooManyPages. a_vector_child_cascade_beside_a_later_vector_binding_deletes, RED with
+      InternalDefect and the coordinator stopped for a visible and a hidden photo child deleted
+      beside a Label binding, GREEN with both deletes committed (see decisions_taken).
       a_childless_cascade_beside_other_mutations_commits (DEL-010), RED with the coordinator stopped
       after a childless cascade delete beside a create that sorts first, GREEN with both deletes
       committed.
@@ -46069,7 +46082,7 @@ work_packages:
       transaction-current state and the catalog's lineage-null charge. Its policy-read fields are
       retained for the recheck only under a row-policy context, since without one the decision
       cannot change.
-    - (Amendment 2, coordinator ruling 3) The read view cuts off per binding. When the semantic
+    - (superseded by Amendment 7) The read view cuts off per binding. When the semantic
       bytes of the predecessors read so far pass the staged write bound, the most recent binding
       holding a hidden predecessor is cut off, its held prior images are released to their
       versions, its unread predecessors are answered absent with no dependency and never read,
@@ -46078,7 +46091,7 @@ work_packages:
       collection graph bound (16 MiB of declared value bytes) keeps this cut-off from triggering
       for any contract today, so it bounds held memory rather than deciding answers; the two
       checks below decide them.
-    - (Amendment 2, coordinator ruling 4) The only answer a hidden size can change is the cascade
+    - (superseded by Amendment 7) The only answer a hidden size can change is the cascade
       refusal, which item 4 accepts as an inference. A caller who can delete can bound a hidden
       subtree's aggregate size by varying the visible children. When the runtime's
       evaluated-command bound refuses a write set holding a hidden predecessor, the runtime
@@ -46140,6 +46153,28 @@ work_packages:
       CapacityUnavailable. The per-command sizing is the only producer of
       ExceedsAcceptedAggregateCap, so it maps to the non-retryable ResourceLimit with no stop, fence
       or write; BatchFull keeps StorageUnavailable.
+    - (Amendment 7) A held hidden cascade predecessor's delete charges no prior image in the
+      evaluated-command bound (charged_mutation_semantic_bytes), the redb staged semantic charge
+      (staged_image_len) or the sequence-free write-set sizing
+      (command_write_set_upper_bound_with_cascade_reserve_v1), and its evidence delete transition,
+      read targets and index deletes are withheld there. In their place each delete binding's
+      cascade relationship reserves maximum plus one key-only deletes of its child, namely the row delete
+      and chain head at the child's maximum key bytes, one index delete per index at that index's
+      maximum key bytes, one epoch per index, the read-dependency, provenance and commit
+      references, and per vector production the maximum observation charge and its prefix keys.
+      The derivation also checks non-hidden vector targets plus each relationship's maximum plus
+      one times its productions against the 4,096 bound and answers ResourceLimit. The sizing
+      refuses as Integrity any withheld item that is not a delete of a reserved entity within its
+      key bytes or that exceeds the reserve. Visible children are charged as before. The read
+      view's byte cut-off and the runtime and commit-crate cascade-refusal reruns are removed; the
+      cascade refusal remains for more children than the maximum and for Amendment 4. A failure
+      outcome reserves nothing.
+    - (Amendment 7, found by its proofs) An existing defect is fixed. Vector evidence read targets
+      were built in mutation order, and a cascade's children follow the command's bindings, so a
+      child with a vector production whose entity orders before a vector-bearing binding's failed
+      VectorEvidenceReadRequestV1's canonical-order check as InternalDefect and stopped the
+      coordinator, for visible children as well as hidden ones. The targets are now sorted before
+      the request is built.
     - (journaled_outbox_crash) Its retry case failed on a loaded machine. The first retry backoff is
       about 1 s and the six kill steps run about 270 ms apart, so under load an earlier event's
       second retry reached the armed kill before the new event's first, and the oracle looked for
@@ -46155,16 +46190,19 @@ work_packages:
       included, for the commit-time recheck, outside the 16 MiB snapshot charge. That memory is
       bounded by the plan's binding and root-validation target count times the declared sizes of
       the fields the policy reads; a policy that reads a large declared field raises that bound.
-    - A held hidden cascade predecessor keeps its prior image outside the read-state charge for
-      its delete record. The cut-off bounds those bytes at the staged write bound per command, and
-      the collection graph bound keeps them lower today.
+    - A held hidden cascade predecessor keeps its prior image in memory, outside the read-state
+      and write charges, for its delete record (Amendment 7). Those bytes are bounded by each
+      relationship's maximum plus one times the child's maximum encoded row size, which the
+      compiler's 16 MiB collection graph bound already counts; the read view no longer cuts off.
     - Cascade discovery entries and hidden cascade predecessors are outside the read-state charge
       (Amendment 5). They stay bounded by each relationship's declared maximum plus one and DEL-004's
       256 cascade instances; the count bounds charge them at that reserve (Amendment 6).
     - Found while building the Amendment 6 proof, and not investigated, a bulk cascade delete of
       one folder beside 256 top-level creates fails to compile with InvalidIr spanning the created
       entity's aggregate name, while 255 creates compile. Which bound applies, and whether the
-      diagnostic should be a located BoundExceeded, is unverified.
+      diagnostic should be a located BoundExceeded, is unverified. Building the Amendment 7 proof,
+      a delete of another aggregate's root beside one folder's cascade also failed to compile with
+      InvalidIr spanning the command name; the proof pads with visible cascade children instead.
 - id: WP-1023
   name: Indexed selection chooses only among candidates the principal's Update policy admits
   tier: guarantee

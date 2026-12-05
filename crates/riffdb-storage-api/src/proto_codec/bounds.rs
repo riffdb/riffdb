@@ -408,6 +408,315 @@ pub fn command_write_set_upper_bound_with_vector_evidence_v1(
     index_epochs: &[IndexEpochAdvanceV1],
     vector_evidence: &[VectorEvidenceTransitionPlanV1],
 ) -> Result<EncodedWriteSetUpperBoundResultV1, DurableCodecError> {
+    command_write_set_upper_bound_with_cascade_reserve_v1(
+        intent,
+        index_entries,
+        index_epochs,
+        vector_evidence,
+        CascadeWithholdingV1::NONE,
+    )
+}
+
+/// One cascade relationship's children, reserved at its declared maximum in
+/// place of the children discovered (ADR-0424 Amendment 7).
+///
+/// Every value comes from the plan and the schema: `maximum + 1` children,
+/// the child entity's maximum primary-key bytes, each of its indexes' maximum
+/// entry-key bytes and epoch target, and its vector productions. None
+/// depends on a child the caller's policy hides.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CascadeDeleteReserveV1 {
+    children: usize,
+    entity_type: riffdb_types::EntityTypeId,
+    key_bytes: usize,
+    index_key_bytes: Vec<usize>,
+    index_epochs: Vec<crate::PartitionIndexTarget>,
+    vector_productions: usize,
+    partition_key_bytes: usize,
+}
+
+impl CascadeDeleteReserveV1 {
+    /// Describes one relationship's reserved children.
+    #[must_use]
+    pub const fn new(
+        children: usize,
+        entity_type: riffdb_types::EntityTypeId,
+        key_bytes: usize,
+        index_key_bytes: Vec<usize>,
+        index_epochs: Vec<crate::PartitionIndexTarget>,
+        vector_productions: usize,
+        partition_key_bytes: usize,
+    ) -> Self {
+        Self {
+            children,
+            entity_type,
+            key_bytes,
+            index_key_bytes,
+            index_epochs,
+            vector_productions,
+            partition_key_bytes,
+        }
+    }
+}
+
+/// A command's held hidden cascade children, withheld from its write-set
+/// sizing, and each relationship's reserve, charged in every case
+/// (ADR-0424 Amendment 7).
+///
+/// `withheld_index_entries` marks the index deletes the held hidden children
+/// derived, in `index_entries` order. With no reserve, nothing is withheld.
+#[derive(Clone, Copy, Debug)]
+pub struct CascadeWithholdingV1<'a> {
+    reserve: &'a [CascadeDeleteReserveV1],
+    withheld_index_entries: &'a [bool],
+}
+
+impl<'a> CascadeWithholdingV1<'a> {
+    /// No cascade reserve: every write is charged where it is discovered.
+    pub const NONE: Self = Self {
+        reserve: &[],
+        withheld_index_entries: &[],
+    };
+
+    /// Withholds a command's cascade children in favor of `reserve`.
+    #[must_use]
+    pub const fn new(
+        reserve: &'a [CascadeDeleteReserveV1],
+        withheld_index_entries: &'a [bool],
+    ) -> Self {
+        Self {
+            reserve,
+            withheld_index_entries,
+        }
+    }
+}
+
+/// Which records the cascade children stage, each checked against the
+/// reserve that replaces it, so the reservation still dominates every final
+/// encoding.
+struct WithheldWrites {
+    mutations: Vec<bool>,
+    entries: Vec<bool>,
+    epochs: Vec<bool>,
+    vectors: Vec<bool>,
+}
+
+impl WithheldWrites {
+    fn check(
+        intent: &CommitIntent,
+        index_entries: &[IndexEntryMutationV1],
+        index_epochs: &[IndexEpochAdvanceV1],
+        vector_evidence: &[VectorEvidenceTransitionPlanV1],
+        withholding: CascadeWithholdingV1<'_>,
+    ) -> Result<Self, DurableCodecError> {
+        let mutations = intent.evaluated().mutations();
+        if withholding.reserve.is_empty() {
+            if withholding
+                .withheld_index_entries
+                .iter()
+                .any(|withheld| *withheld)
+            {
+                return Err(DurableCodecError::invariant());
+            }
+            return Ok(Self {
+                mutations: vec![false; mutations.len()],
+                entries: vec![false; index_entries.len()],
+                epochs: vec![false; index_epochs.len()],
+                vectors: vec![false; vector_evidence.len()],
+            });
+        }
+        if withholding.withheld_index_entries.len() != index_entries.len() {
+            return Err(DurableCodecError::invariant());
+        }
+        // Only a held hidden child is withheld; a visible child is charged
+        // where it is discovered, and the reserve covers it again.
+        let cascade: std::collections::BTreeSet<&crate::EntityTarget> = intent
+            .evaluated()
+            .validation_request()
+            .hidden_cascade_targets()
+            .into_iter()
+            .collect();
+        let reserve = withholding.reserve;
+        let (mut children, mut deltas, mut productions) = (0usize, 0usize, 0usize);
+        for relationship in reserve {
+            children = children
+                .checked_add(relationship.children)
+                .ok_or_else(DurableCodecError::invariant)?;
+            deltas = relationship
+                .children
+                .checked_mul(relationship.index_key_bytes.len())
+                .and_then(|value| deltas.checked_add(value))
+                .ok_or_else(DurableCodecError::invariant)?;
+            productions = relationship
+                .children
+                .checked_mul(relationship.vector_productions)
+                .and_then(|value| productions.checked_add(value))
+                .ok_or_else(DurableCodecError::invariant)?;
+        }
+        let key_bytes = reserve
+            .iter()
+            .map(|relationship| relationship.key_bytes)
+            .max()
+            .unwrap_or(0);
+        let index_key_bytes = reserve
+            .iter()
+            .flat_map(|relationship| relationship.index_key_bytes.iter().copied())
+            .max()
+            .unwrap_or(0);
+        let partition_key_bytes = reserve
+            .iter()
+            .map(|relationship| relationship.partition_key_bytes)
+            .max()
+            .unwrap_or(0);
+        let reserved_child = |target: &crate::EntityTarget| {
+            reserve.iter().any(|relationship| {
+                relationship.entity_type == target.entity_type_id()
+                    && target.key().as_bytes().len() <= relationship.key_bytes
+            })
+        };
+
+        let mut withheld_mutations = Vec::with_capacity(mutations.len());
+        for mutation in mutations {
+            let withheld = cascade.contains(mutation.target());
+            if withheld && (!mutation.is_delete() || !reserved_child(mutation.target())) {
+                return Err(DurableCodecError::invariant());
+            }
+            withheld_mutations.push(withheld);
+        }
+        let entries = withholding.withheld_index_entries.to_vec();
+        for (entry, withheld) in index_entries.iter().zip(&entries) {
+            if *withheld
+                && (!matches!(entry, IndexEntryMutationV1::Delete(_))
+                    || entry.key().as_bytes().len() > index_key_bytes)
+            {
+                return Err(DurableCodecError::invariant());
+            }
+        }
+        let mut epochs = Vec::with_capacity(index_epochs.len());
+        for advance in index_epochs {
+            epochs.push(reserve.iter().any(|relationship| {
+                relationship
+                    .index_epochs
+                    .contains(advance.post_image().target())
+            }));
+        }
+        let mut vectors = Vec::with_capacity(vector_evidence.len());
+        for transition in vector_evidence {
+            let withheld = cascade.contains(transition.target());
+            if withheld
+                && (!reserved_child(transition.target())
+                    || transition
+                        .observation_target()
+                        .partition_key()
+                        .as_bytes()
+                        .len()
+                        > partition_key_bytes
+                    || transition.observation_target().lineage().as_bytes().len()
+                        > riffdb_types::MAX_CONTRACT_LINEAGE_BYTES)
+            {
+                return Err(DurableCodecError::invariant());
+            }
+            vectors.push(withheld);
+        }
+        let count = |marks: &[bool]| marks.iter().filter(|withheld| **withheld).count();
+        if count(&withheld_mutations) > children
+            || count(&entries) > deltas
+            || count(&vectors) > productions
+            || key_bytes == 0
+        {
+            return Err(DurableCodecError::invariant());
+        }
+        Ok(Self {
+            mutations: withheld_mutations,
+            entries,
+            epochs,
+            vectors,
+        })
+    }
+}
+
+/// Sizing lengths of one reserved child of a relationship, each at its
+/// maximum, so the reserve dominates whatever a child stages.
+struct ReservedChild {
+    target_len: usize,
+    dependency_len: usize,
+}
+
+impl ReservedChild {
+    fn new(relationship: &CascadeDeleteReserveV1) -> Self {
+        use riffdb_proto::storage::v1 as wire;
+        use wire::expected_entity_state_v1::State;
+        use wire::stored_read_dependency_v1::Dependency;
+        let target = wire::EntityTargetV1 {
+            entity_type_id: relationship.entity_type.get(),
+            entity_key: vec![0; relationship.key_bytes],
+        };
+        let target_len = target.encoded_len();
+        let dependency_len = wire::StoredReadDependenciesV1 {
+            dependencies: vec![wire::StoredReadDependencyV1 {
+                dependency: Some(Dependency::EntityObservation(
+                    wire::EntityReadDependencyV1 {
+                        target: Some(target),
+                        expected: Some(wire::ExpectedEntityStateV1 {
+                            state: Some(State::PresentEntityVersion(MAXIMUM_WIDTH_U64)),
+                        }),
+                    },
+                )),
+            }],
+        }
+        .encoded_len();
+        Self {
+            target_len,
+            dependency_len,
+        }
+    }
+}
+
+fn repeat_reserved(
+    reserve: &[CascadeDeleteReserveV1],
+    each: impl Fn(&CascadeDeleteReserveV1) -> Result<usize, DurableCodecError>,
+) -> impl Iterator<Item = Result<usize, DurableCodecError>> {
+    reserve.iter().flat_map(move |relationship| {
+        let len = each(relationship);
+        std::iter::repeat_n(len, relationship.children)
+    })
+}
+
+/// Computes a conservative sequence-free reservation with a command's held
+/// hidden cascade children withheld and each relationship's reserve charged
+/// (ADR-0424 Amendment 7): the visible writes plus a reserve fixed by the
+/// plan and the schema, so no child the caller's policy hides moves it.
+pub fn command_write_set_upper_bound_with_cascade_reserve_v1(
+    intent: &CommitIntent,
+    index_entries: &[IndexEntryMutationV1],
+    index_epochs: &[IndexEpochAdvanceV1],
+    vector_evidence: &[VectorEvidenceTransitionPlanV1],
+    withholding: CascadeWithholdingV1<'_>,
+) -> Result<EncodedWriteSetUpperBoundResultV1, DurableCodecError> {
+    let withheld = WithheldWrites::check(
+        intent,
+        index_entries,
+        index_epochs,
+        vector_evidence,
+        withholding,
+    )?;
+    let reserve = withholding.reserve;
+    let charged_mutations = || {
+        intent
+            .evaluated()
+            .mutations()
+            .iter()
+            .zip(&withheld.mutations)
+            .filter(|(_, withheld)| !**withheld)
+            .map(|(mutation, _)| mutation)
+    };
+    let charged_vectors = || {
+        vector_evidence
+            .iter()
+            .zip(&withheld.vectors)
+            .filter(|(_, withheld)| !**withheld)
+            .map(|(transition, _)| transition)
+    };
     let evaluated = intent.evaluated();
     let pending = intent.pending();
     let plan = evaluated.plan();
@@ -422,7 +731,30 @@ pub fn command_write_set_upper_bound_with_vector_evidence_v1(
     let logical_time_len = timestamp_to_proto(pending.logical_time().timestamp()).encoded_len();
     let claims_len = claims_to_proto(pending.provenance_claims()).encoded_len();
     let declared_outcome_len = sizing_declared_outcome_len(evaluated.outcome())?;
-    let read_dependencies_len = dependencies_to_proto(&read_dependencies).encoded_len();
+    let mut read_dependencies_wire = dependencies_to_proto(&read_dependencies);
+    if !reserve.is_empty() {
+        use riffdb_proto::storage::v1::stored_read_dependency_v1::Dependency;
+        let withheld_targets: std::collections::BTreeSet<(u32, &[u8])> =
+            withheld_mutation_targets(intent, &withheld.mutations)
+                .map(|target| (target.entity_type_id().get(), target.key().as_bytes()))
+                .collect();
+        read_dependencies_wire.dependencies.retain(|dependency| {
+            !matches!(
+                &dependency.dependency,
+                Some(Dependency::EntityObservation(observation))
+                    if observation.target.as_ref().is_some_and(|target| {
+                        withheld_targets
+                            .contains(&(target.entity_type_id, target.entity_key.as_slice()))
+                    })
+            )
+        });
+    }
+    let read_dependencies_len = sum_sizes(
+        std::iter::once(Ok(read_dependencies_wire.encoded_len()))
+            .chain(repeat_reserved(reserve, |relationship| {
+                Ok(ReservedChild::new(relationship).dependency_len)
+            })),
+    )?;
     let admission_request_id_len = pending.admission_request_id().as_bytes().len();
     let canonical_input_hash_len = pending.canonical_input_hash().as_bytes().len();
     let partition_hash_len = intent.partition_hash().as_bytes().len();
@@ -469,10 +801,14 @@ pub fn command_write_set_upper_bound_with_vector_evidence_v1(
             .conflict_hashes()
             .iter()
             .map(|hash| Ok(hash.as_bytes().len())),
-        evaluated
-            .mutations()
-            .iter()
-            .map(|mutation| sizing_affected_entity_len(mutation, MAXIMUM_WIDTH_U64)),
+        charged_mutations()
+            .map(|mutation| sizing_affected_entity_len(mutation, MAXIMUM_WIDTH_U64))
+            .chain(repeat_reserved(reserve, |relationship| {
+                sum_proto_fields([
+                    message_field_len(1, ReservedChild::new(relationship).target_len),
+                    varint_field_len(2, MAXIMUM_WIDTH_U64),
+                ])
+            })),
         (0..evaluated.event_intents().len()).map(|ordinal| {
             let ordinal = u32::try_from(ordinal).map_err(|_| DurableCodecError::invariant())?;
             Ok(sizing_event_id_len(ordinal))
@@ -503,9 +839,17 @@ pub fn command_write_set_upper_bound_with_vector_evidence_v1(
             .conflict_hashes()
             .iter()
             .map(|hash| Ok(hash.as_bytes().len())),
-        evaluated.mutations().iter().map(|mutation| {
-            conservative_entity_reference_payload_len(mutation.post_image().target())
-        }),
+        charged_mutations()
+            .map(|mutation| {
+                conservative_entity_reference_payload_len(mutation.post_image().target())
+            })
+            .chain(repeat_reserved(reserve, |relationship| {
+                sum_proto_fields([
+                    message_field_len(1, ReservedChild::new(relationship).target_len),
+                    varint_field_len(2, MAXIMUM_WIDTH_U64),
+                    bytes_field_len(3, SIZING_ENTITY_RECORD_HASH.len()),
+                ])
+            })),
         event_reference_lens(),
         (0..evaluated.event_intents().len()).map(|ordinal| {
             let ordinal = u32::try_from(ordinal).map_err(|_| DurableCodecError::invariant())?;
@@ -545,6 +889,17 @@ pub fn command_write_set_upper_bound_with_vector_evidence_v1(
         },
     ))?;
 
+    let reserved_productions = reserve
+        .iter()
+        .try_fold(0usize, |total, relationship| {
+            total.checked_add(
+                relationship
+                    .children
+                    .checked_mul(relationship.vector_productions)?,
+            )
+        })
+        .ok_or_else(DurableCodecError::invariant)?;
+    let epoch_binding_len = binding_to_proto(evaluated.post_image_schema_binding()).encoded_len();
     let mut raw = RawWriteClassBreakdownV1 {
         allocator: sizing_charge_len(
             super::metadata::APPLICATION,
@@ -553,15 +908,31 @@ pub fn command_write_set_upper_bound_with_vector_evidence_v1(
                 .ok_or_else(DurableCodecError::invariant)?,
         )?,
         pending_resolution: 0,
-        entities: sum_sizes(evaluated.mutations().iter().map(|mutation| {
+        entities: sum_sizes(charged_mutations().map(|mutation| {
             sizing_entity_len(mutation, schema_binding_len)
                 .and_then(|len| sizing_charge_len(ENTITY, len))
         }))?
-        .checked_add(sum_sizes(evaluated.mutations().iter().map(|mutation| {
-            sizing_chain_head_charge(mutation.post_image().target())
+        .checked_add(sum_sizes(charged_mutations().map(|mutation| {
+            sizing_chain_head_charge(
+                entity_target_to_proto(mutation.post_image().target()).encoded_len(),
+            )
         }))?)
         .ok_or_else(DurableCodecError::invariant)?
-        .checked_add(sum_sizes(vector_evidence.iter().map(|transition| {
+        .checked_add(sum_sizes(repeat_reserved(reserve, |relationship| {
+            let target_len = ReservedChild::new(relationship).target_len;
+            let entity = sum_proto_fields([
+                message_field_len(1, target_len),
+                varint_field_len(2, MAXIMUM_WIDTH_U64),
+                varint_field_len(3, MAXIMUM_WIDTH_U64),
+                message_field_len(4, schema_binding_len),
+                bytes_field_len(5, 0),
+            ])?;
+            sizing_charge_len(ENTITY, entity)?
+                .checked_add(sizing_chain_head_charge(target_len)?)
+                .ok_or_else(DurableCodecError::invariant)
+        }))?)
+        .ok_or_else(DurableCodecError::invariant)?
+        .checked_add(sum_sizes(charged_vectors().map(|transition| {
             match transition.materialize(
                 riffdb_types::CommitSequence::new(MAXIMUM_WIDTH_U64)
                     .expect("maximum nonzero commit sequence is valid"),
@@ -584,17 +955,20 @@ pub fn command_write_set_upper_bound_with_vector_evidence_v1(
         }))?)
         .and_then(|value| {
             value.checked_add(
-                vector_evidence
-                    .len()
+                charged_vectors()
+                    .count()
+                    .checked_add(reserved_productions)?
                     .checked_mul(maximum_vector_observation_charge().ok()?)?,
             )
         })
         .and_then(|value| {
-            value.checked_add(if vector_evidence.is_empty() {
-                0
-            } else {
-                maximum_vector_health_observation_charge().ok()?
-            })
+            value.checked_add(
+                if charged_vectors().next().is_none() && reserved_productions == 0 {
+                    0
+                } else {
+                    maximum_vector_health_observation_charge().ok()?
+                },
+            )
         })
         .ok_or_else(DurableCodecError::invariant)?,
         index_entries: sum_sizes(index_entries.iter().filter_map(|mutation| match mutation {
@@ -603,10 +977,27 @@ pub fn command_write_set_upper_bound_with_vector_evidence_v1(
                 sizing_index_entry_len(value).and_then(|len| sizing_charge_len(INDEX_ENTRY, len)),
             ),
         }))?,
-        index_epochs: sum_sizes(index_epochs.iter().map(|value| {
-            sizing_index_epoch_len(value.post_image())
-                .and_then(|len| sizing_charge_len(INDEX_EPOCH, len))
-        }))?,
+        index_epochs: sum_sizes(
+            index_epochs
+                .iter()
+                .zip(&withheld.epochs)
+                .filter(|(_, withheld)| !**withheld)
+                .map(|(value, _)| {
+                    sizing_index_epoch_len(value.post_image())
+                        .and_then(|len| sizing_charge_len(INDEX_EPOCH, len))
+                })
+                .chain(reserve.iter().flat_map(|relationship| {
+                    relationship.index_epochs.iter().map(|target| {
+                        sum_proto_fields([
+                            bytes_field_len(1, target.partition_key().as_bytes().len()),
+                            varint_field_len(2, target.index_id().get()),
+                            message_field_len(3, epoch_binding_len),
+                            varint_field_len(4, MAXIMUM_WIDTH_U64),
+                        ])
+                        .and_then(|len| sizing_charge_len(INDEX_EPOCH, len))
+                    })
+                })),
+        )?,
         outcome: sizing_charge_len(OUTCOME_V3, outcome_len)?,
         events: event_charge
             .checked_add(event_route_charge)
@@ -621,8 +1012,15 @@ pub fn command_write_set_upper_bound_with_vector_evidence_v1(
     // V7 retains complete independent command post-images inside authority.
     // Charge both the physical rows above and their nested copies before any
     // sequence is assigned. Deletes still carry their exact keys/preconditions.
-    let prefix =
-        command_prefix_payload_bound(intent, index_entries, index_epochs, vector_evidence, raw)?;
+    let prefix = command_prefix_payload_bound(
+        intent,
+        index_entries,
+        index_epochs,
+        vector_evidence,
+        &withheld,
+        reserve,
+        raw,
+    )?;
     raw.commit = raw
         .commit
         .checked_add(bytes_field_len(6, prefix)?)
@@ -630,14 +1028,14 @@ pub fn command_write_set_upper_bound_with_vector_evidence_v1(
     finish_upper_bound(raw)
 }
 
-fn sizing_chain_head_charge(target: &crate::EntityTarget) -> Result<usize, DurableCodecError> {
+fn sizing_chain_head_charge(target_len: usize) -> Result<usize, DurableCodecError> {
     let state = sum_proto_fields([
         varint_field_len(1, 2_u32),
         varint_field_len(2, MAXIMUM_WIDTH_U64),
         bytes_field_len(3, 32),
     ])?;
     let payload = sum_proto_fields([
-        message_field_len(1, entity_target_to_proto(target).encoded_len()),
+        message_field_len(1, target_len),
         varint_field_len(2, MAXIMUM_WIDTH_U64),
         message_field_len(3, state),
         varint_field_len(4, MAXIMUM_WIDTH_U64),
@@ -646,11 +1044,27 @@ fn sizing_chain_head_charge(target: &crate::EntityTarget) -> Result<usize, Durab
     sizing_charge_len("riffdb.storage.v1.StoredEntityChainHeadV1", payload)
 }
 
+fn withheld_mutation_targets<'a>(
+    intent: &'a CommitIntent,
+    withheld: &'a [bool],
+) -> impl Iterator<Item = &'a crate::EntityTarget> {
+    intent
+        .evaluated()
+        .mutations()
+        .iter()
+        .zip(withheld)
+        .filter(|(_, withheld)| **withheld)
+        .map(|(mutation, _)| mutation.target())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn command_prefix_payload_bound(
     intent: &CommitIntent,
     index_entries: &[IndexEntryMutationV1],
     index_epochs: &[IndexEpochAdvanceV1],
     vectors: &[VectorEvidenceTransitionPlanV1],
+    withheld: &WithheldWrites,
+    reserve: &[CascadeDeleteReserveV1],
     raw: RawWriteClassBreakdownV1,
 ) -> Result<usize, DurableCodecError> {
     let mut bytes = sum_sizes([
@@ -670,36 +1084,83 @@ fn command_prefix_payload_bound(
             .ok_or_else(DurableCodecError::invariant)?;
         Ok(())
     };
-    for mutation in intent.evaluated().mutations() {
+    for (mutation, _) in intent
+        .evaluated()
+        .mutations()
+        .iter()
+        .zip(&withheld.mutations)
+        .filter(|(_, withheld)| !**withheld)
+    {
         let key = mutation.post_image().target().key().as_bytes().len();
         add_key(key)?; // independent entity value or delete
         add_key(key)?; // delete-aware chain head
     }
-    for mutation in index_entries {
+    for (mutation, _) in index_entries
+        .iter()
+        .zip(&withheld.entries)
+        .filter(|(_, withheld)| !**withheld)
+    {
         add_key(mutation.key().as_bytes().len())?;
     }
-    for advance in index_epochs {
+    for (advance, _) in index_epochs
+        .iter()
+        .zip(&withheld.epochs)
+        .filter(|(_, withheld)| !**withheld)
+    {
         add_key(advance.post_image().target().to_key_bytes().len())?;
     }
-    for transition in vectors {
+    let mut add_vector_keys =
+        |entity_key: usize, lineage: usize, partition: usize| -> Result<(), DurableCodecError> {
+            // These fixed framing widths follow the physical vector key
+            // grammar. Include both partition and lineage health observation
+            // keys, even when the command changes only one entity's evidence.
+            let observation_key = sum_sizes([Ok(14), Ok(lineage), Ok(partition)])?;
+            add_key(
+                entity_key
+                    .checked_add(4)
+                    .ok_or_else(DurableCodecError::invariant)?,
+            )?;
+            add_key(sum_sizes([Ok(4), Ok(observation_key), Ok(entity_key)])?)?;
+            add_key(observation_key)?;
+            add_key(
+                lineage
+                    .checked_add(7)
+                    .ok_or_else(DurableCodecError::invariant)?,
+            )
+        };
+    for (transition, _) in vectors
+        .iter()
+        .zip(&withheld.vectors)
+        .filter(|(_, withheld)| !**withheld)
+    {
         let target = transition.observation_target();
-        let entity_key = transition.target().key().as_bytes().len();
-        // These fixed framing widths follow the physical vector key grammar.
-        // Include both partition and lineage health observation keys, even
-        // when the command changes only one entity's evidence.
-        let observation_key = sum_sizes([
-            Ok(14),
-            Ok(target.lineage().as_bytes().len()),
-            Ok(target.partition_key().as_bytes().len()),
-        ])?;
-        add_key(
-            entity_key
-                .checked_add(4)
-                .ok_or_else(DurableCodecError::invariant)?,
+        add_vector_keys(
+            transition.target().key().as_bytes().len(),
+            target.lineage().as_bytes().len(),
+            target.partition_key().as_bytes().len(),
         )?;
-        add_key(sum_sizes([Ok(4), Ok(observation_key), Ok(entity_key)])?)?;
-        add_key(observation_key)?;
-        add_key(7 + target.lineage().as_bytes().len())?;
+    }
+    // Each relationship's reserved children, at their maxima (ADR-0424
+    // Amendment 7).
+    let command_partition = intent.pending().partition_key().as_bytes().len();
+    for relationship in reserve {
+        let partition = relationship.partition_key_bytes.max(command_partition);
+        for _ in 0..relationship.children {
+            add_vector_keys_reserved(&mut add_vector_keys, relationship, partition)?;
+        }
+    }
+    drop(add_vector_keys);
+    for relationship in reserve {
+        for _ in 0..relationship.children {
+            add_key(relationship.key_bytes)?;
+            add_key(relationship.key_bytes)?;
+            for index_key in &relationship.index_key_bytes {
+                add_key(*index_key)?;
+            }
+        }
+        for target in &relationship.index_epochs {
+            add_key(target.to_key_bytes().len())?;
+        }
     }
     if matches!(
         intent.admission_expectation(),
@@ -721,6 +1182,21 @@ fn command_prefix_payload_bound(
         .checked_mul(per_item)
         .ok_or_else(DurableCodecError::invariant)?;
     Ok(bytes.max(count_reservation))
+}
+
+fn add_vector_keys_reserved(
+    add_vector_keys: &mut impl FnMut(usize, usize, usize) -> Result<(), DurableCodecError>,
+    relationship: &CascadeDeleteReserveV1,
+    partition: usize,
+) -> Result<(), DurableCodecError> {
+    for _ in 0..relationship.vector_productions {
+        add_vector_keys(
+            relationship.key_bytes,
+            riffdb_types::MAX_CONTRACT_LINEAGE_BYTES,
+            partition,
+        )?;
+    }
+    Ok(())
 }
 
 fn finish_upper_bound(

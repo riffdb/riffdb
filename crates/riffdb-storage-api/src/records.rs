@@ -846,15 +846,6 @@ impl CommittedEntityMutationV1 {
     pub const fn is_delete(&self) -> bool {
         matches!(self, Self::Delete { .. })
     }
-
-    fn semantic_bytes(&self) -> Result<usize, StorageValueError> {
-        committed_entity_semantic_bytes_from_len(
-            self.expected(),
-            self.target(),
-            self.checked_image().schema_binding(),
-            self.checked_image().fields_encoded_len(),
-        )
-    }
 }
 
 /// The immutable stored result used for equal-input replay.
@@ -3072,6 +3063,7 @@ impl AtomicCommandRecordSet {
 
         let semantic_classes = atomic_semantic_breakdown(
             expected_pending,
+            &evaluated.validation_request().hidden_cascade_targets(),
             &entities,
             index_entries,
             index_epochs,
@@ -3777,6 +3769,7 @@ fn projected_atomic_semantic_breakdown(
         } => ExpectedEntityState::Present(*expected_version),
     };
 
+    let hidden = evaluated.validation_request().hidden_cascade_targets();
     let entity_bytes = evaluated.mutations().iter().try_fold(
         0usize,
         |total, mutation| -> Result<usize, StorageValueError> {
@@ -3785,7 +3778,12 @@ fn projected_atomic_semantic_breakdown(
                     expected_for(mutation),
                     mutation.target(),
                     binding,
-                    mutation.post_image().fields_encoded_len(),
+                    staged_image_len(
+                        &hidden,
+                        mutation.target(),
+                        mutation.is_delete(),
+                        mutation.post_image().fields_encoded_len(),
+                    ),
                 )?)
                 .ok_or(StorageValueError::SizeOverflow)
         },
@@ -3904,8 +3902,26 @@ fn projected_atomic_semantic_breakdown(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// A mutation's staged image bytes: a held hidden cascade predecessor's
+/// delete stages no image and its prior image is charged in no write bound
+/// (ADR-0424 Amendment 7).
+fn staged_image_len(
+    hidden: &[&EntityTarget],
+    target: &EntityTarget,
+    is_delete: bool,
+    fields_encoded_len: usize,
+) -> usize {
+    if is_delete && hidden.contains(&target) {
+        0
+    } else {
+        fields_encoded_len
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn atomic_semantic_breakdown(
     expected_pending: &crate::StoredPendingAdmissionV1,
+    hidden: &[&EntityTarget],
     entities: &[CommittedEntityMutationV1],
     index_entries: &[IndexEntryMutationV1],
     index_epochs: &[IndexEpochAdvanceV1],
@@ -3918,7 +3934,17 @@ fn atomic_semantic_breakdown(
 ) -> Result<CommandWriteClassBreakdownV1, StorageValueError> {
     let entity_bytes = entities.iter().try_fold(4usize, |total, mutation| {
         total
-            .checked_add(mutation.semantic_bytes()?)
+            .checked_add(committed_entity_semantic_bytes_from_len(
+                mutation.expected(),
+                mutation.target(),
+                mutation.checked_image().schema_binding(),
+                staged_image_len(
+                    hidden,
+                    mutation.target(),
+                    mutation.is_delete(),
+                    mutation.checked_image().fields_encoded_len(),
+                ),
+            )?)
             .ok_or(StorageValueError::SizeOverflow)
     })?;
     let entity_bytes = vector_evidence

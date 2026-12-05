@@ -563,7 +563,7 @@ fn command_index_derivation_preserves_the_sealed_storage_progression_chain() {
         .find("let shape = match ValidatedCommandWriteSetShapeV1::new_with_vector_evidence(")
         .expect("sequence-free semantic shape validation");
     let codec_sizing = production
-        .find("command_write_set_upper_bound_with_vector_evidence_v1(")
+        .find("command_write_set_upper_bound_with_cascade_reserve_v1(")
         .expect("sequence-free codec sizing");
     let frozen_plan = production
         .find("CommandWriteSetPlanV1::from_validated_shape(shape, bound)")
@@ -1493,10 +1493,8 @@ fn command_driver_fences_every_late_unknown_and_owns_one_bounded_retry_loop() {
         })
         .map(|(body, _)| body)
         .expect("evaluated-command continuation");
-    // A cascade refusal reruns the same attempt on its own snapshot before
-    // any other reserve decision resolves (ADR-0424 Amendment 2 item 4).
-    assert!(evaluated.contains("CheckedReserveDecision::CascadeRefusal(rerun) => {"));
-    let capacity_refusal = "resolve_checked_reserve_decision(other, lifecycle)";
+    let capacity_refusal =
+        "resolve_checked_reserve_decision(indexed.reserve_capacity(), lifecycle)";
     assert!(evaluated.contains(capacity_refusal));
     assert!(
         evaluated

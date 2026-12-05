@@ -1003,30 +1003,6 @@ where
         )
     }
 
-    /// The delete binding slot whose hidden cascade predecessors answer
-    /// this command's cascade refusal when its write set cannot stage.
-    pub(super) fn hidden_cascade_slot(&self) -> Option<usize> {
-        self.attempt.hidden_cascade_slot()
-    }
-
-    /// Rolls back and evaluates the same attempt again on its own snapshot
-    /// with the binding at `slot` cut off (ADR-0424 Amendment 2 item 4).
-    pub(super) fn reject_for_cascade_refusal(
-        self,
-        slot: usize,
-    ) -> Option<crate::command_attempt::CascadeRefusalRerun<C::Prior>> {
-        let Self {
-            seal: _,
-            attempt,
-            candidate,
-            current,
-            mutation_positions,
-        } = self;
-        drop(current);
-        drop(mutation_positions);
-        attempt.reject_for_cascade_refusal(candidate, slot)
-    }
-
     pub(super) fn reserve_capacity(
         self,
         write_plan: CommandWriteSetPlanV1,

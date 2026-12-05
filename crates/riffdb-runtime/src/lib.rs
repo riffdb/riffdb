@@ -1475,37 +1475,21 @@ fn execute_collection_decision_command(
         DecisionCommonSuffix::Rejected(result) => return Ok(*result),
     };
     // The entity-mutation bound counts cascade children at the declared
-    // reserve, so its refusal depends only on visible mutations and never
-    // takes the hidden-child cascade refusal below (ADR-0424 Amendment 6).
+    // reserve (ADR-0424 Amendment 6), and a held hidden child's prior image
+    // is charged in no write bound (Amendment 7), so a bound passed here is
+    // `ResourceLimit` from visible inputs alone.
     if !riffdb_storage_api::mutations_within_budget(snapshot, &mutations, budget) {
         return Err(ExecutionFault::ResourceLimit);
     }
-    let hidden_cascade =
-        hidden_cascade_binding_index(snapshot, &facts, &delete_evidence, &mutations)?;
-    match (
-        finish_declared(
-            plan,
-            snapshot,
-            budget,
-            outcome,
-            mutations,
-            events,
-            embedding_writes,
-        ),
-        hidden_cascade,
-    ) {
-        (Err(ExecutionFault::ResourceLimit), Some(binding_index)) => cascade_binding_refusal(
-            bundle,
-            plan,
-            input,
-            snapshot,
-            context,
-            budget,
-            &mut evaluator,
-            binding_index,
-        ),
-        (result, _) => result,
-    }
+    finish_declared(
+        plan,
+        snapshot,
+        budget,
+        outcome,
+        mutations,
+        events,
+        embedding_writes,
+    )
 }
 
 fn validate_collection_decision_snapshot(
@@ -3435,112 +3419,21 @@ fn execute_collection_command(
     };
     let outcome = construct_outcome(outcome, &mut evaluator.batch(&values))?;
     // The entity-mutation bound counts cascade children at the declared
-    // reserve, so its refusal depends only on visible mutations and never
-    // takes the hidden-child cascade refusal below (ADR-0424 Amendment 6).
+    // reserve (ADR-0424 Amendment 6), and a held hidden child's prior image
+    // is charged in no write bound (Amendment 7), so a bound passed here is
+    // `ResourceLimit` from visible inputs alone.
     if !riffdb_storage_api::mutations_within_budget(snapshot, &mutations, budget) {
         return Err(ExecutionFault::ResourceLimit);
     }
-    let hidden_cascade =
-        hidden_cascade_binding_index(snapshot, &facts, &delete_evidence, &mutations)?;
-    match (
-        finish_declared(
-            plan,
-            snapshot,
-            budget,
-            outcome,
-            mutations,
-            events,
-            embedding_writes,
-        ),
-        hidden_cascade,
-    ) {
-        (Err(ExecutionFault::ResourceLimit), Some(binding_index)) => cascade_binding_refusal(
-            bundle,
-            plan,
-            input,
-            snapshot,
-            context,
-            budget,
-            &mut evaluator,
-            binding_index,
-        ),
-        (result, _) => result,
-    }
-}
-
-/// The plan index of the first delete binding, in binding order, whose
-/// deleted children include a predecessor the caller's policy hides
-/// (ADR-0424 Amendment 2 item 4). A write set past the staged write bound
-/// that holds one answers that binding's cascade refusal, never
-/// `ResourceLimit`, so no answer depends on a hidden row's size.
-fn hidden_cascade_binding_index(
-    snapshot: &ReadSnapshot,
-    facts: &BorrowedInputCommandFacts<'_>,
-    evidence: &CollectionDeleteEvidence,
-    mutations: &[EntityMutation],
-) -> Result<Option<usize>, ExecutionFault> {
-    let held = snapshot.held_cascade_positions();
-    if held.is_empty() {
-        return Ok(None);
-    }
-    let deleted = mutations
-        .iter()
-        .filter(|mutation| mutation.is_delete())
-        .map(EntityMutation::target)
-        .collect::<BTreeSet<_>>();
-    let Some(slot) = evidence
-        .child_positions_by_binding
-        .iter()
-        .position(|positions| {
-            positions.iter().any(|position| {
-                held.binary_search(position).is_ok()
-                    && snapshot
-                        .cascade_predecessors()
-                        .get(*position)
-                        .is_some_and(|child| deleted.contains(child.target()))
-            })
-        })
-    else {
-        return Ok(None);
-    };
-    facts
-        .binding_plan_indices()
-        .get(slot)
-        .map(|index| Some(*index as usize))
-        .ok_or(ExecutionFault::Integrity)
-}
-
-/// The declared cascade refusal of the delete binding at `binding_index`,
-/// built from the input alone and with no mutation, exactly as an
-/// over-maximum cascade answers.
-#[allow(clippy::too_many_arguments)]
-fn cascade_binding_refusal(
-    bundle: &ContractBundle,
-    plan: &CommandPlan,
-    input: &CanonicalRecord,
-    snapshot: &ReadSnapshot,
-    context: &TransactionContext,
-    budget: EvaluationBudget,
-    evaluator: &mut ExpressionEvaluator<'_>,
-    binding_index: usize,
-) -> Result<ExecutionResult, ExecutionFault> {
-    let binding = plan
-        .bindings()
-        .get(binding_index)
-        .ok_or(ExecutionFault::Integrity)?;
-    let failure = binding.cascade_failure().ok_or(ExecutionFault::Integrity)?;
-    let empty_records = vec![None; plan.bindings().len()];
-    let values = RuntimeValues {
-        schema: bundle.schema(),
+    finish_declared(
         plan,
-        input,
-        records: &empty_records,
-        roots: &[],
-        tx_time: context.tx_time(),
-        service_values: context.service_values(),
-    };
-    let outcome = construct_outcome(failure, &mut evaluator.batch(&values))?;
-    finish_declared(plan, snapshot, budget, outcome, vec![], vec![], vec![])
+        snapshot,
+        budget,
+        outcome,
+        mutations,
+        events,
+        embedding_writes,
+    )
 }
 
 /// Whether a create binding's key is occupied. An occupied row enters the
@@ -3923,8 +3816,8 @@ fn validate_collection_delete_evidence(
     if used_ranges.len() != snapshot.ranges().len() {
         return Err(ExecutionFault::Integrity);
     }
-    // A cascade the read view cut off at the staged write bound answers its
-    // declared refusal (ADR-0424 Amendment 2 item 4); its predecessors are
+    // A cascade the read view cut off for an undeletable hidden child answers
+    // its declared refusal (ADR-0424 Amendment 4); its predecessors are
     // withheld, so they carry no delete record.
     let mut withheld = BTreeSet::new();
     for slot in snapshot.cascade_cut_off_bindings() {

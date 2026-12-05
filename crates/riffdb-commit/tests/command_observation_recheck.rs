@@ -34,8 +34,7 @@ use riffdb_commit::{
     CommandIdempotencyInspector, CommandRequestControl, CommittedOutcomeDisposition,
     CoordinatorWorkloadCapacity, PostEvaluationAuthorizationError, PostEvaluationCommandAuthorizer,
     ProvenanceIdSource, ProvenanceIdSourceError, RunningCommandCoordinator, ServiceUuidV7Source,
-    ServiceUuidV7SourceError, cascade_reads_for_test, changed_observation_rechecks_for_test,
-    hidden_cascade_high_water_for_test,
+    ServiceUuidV7SourceError, changed_observation_rechecks_for_test,
 };
 use riffdb_conflict::{ConflictManagerConfig, ShardedConflictManager};
 use riffdb_contract_compiler::compile_contract_source;
@@ -520,10 +519,376 @@ contract ObservationRecheck version 1 {
     }
     return ShelfDeleted {}
   }
+  entity Album {
+    key (org_id: uuid, album_id: uuid)
+    field body: string<1000000>
+    delete_policy cascade {
+      relationship Photo.photo_album using Photo.by_album maximum 12
+      relationship Sticker.sticker_album using Sticker.by_album maximum 12
+      relationship Poster.poster_album using Poster.by_album maximum 6
+    }
+  }
+  entity Poster {
+    key (org_id: uuid, album_id: uuid, poster_id: uuid)
+    field body: string<1000000>
+    index by_album (org_id, album_id)
+    reference poster_album (org_id, album_id) -> Album(org_id, album_id)
+    delete_policy no_inbound
+  }
+  entity Sticker {
+    key (org_id: uuid, album_id: uuid, sticker_id: uuid)
+    field open: bool
+    field body: string<300000>
+    index by_album (org_id, album_id)
+    reference sticker_album (org_id, album_id) -> Album(org_id, album_id)
+    delete_policy no_inbound
+  }
+  entity Photo {
+    key (org_id: uuid, album_id: uuid, photo_id: uuid)
+    field open: bool
+    field title: string<64>
+    field body: string<10000>
+    index by_album (org_id, album_id)
+    reference photo_album (org_id, album_id) -> Album(org_id, album_id)
+    vector_field embedding(4, cosine, (title), staleness_slo 60,
+      model "embed-v1", current_version "2026-08-21",
+      replay_age_seconds 86400, replay_bytes 1073741824,
+      replay_backlog 100000)
+    delete_policy no_inbound
+  }
+  aggregate Albums {
+    root Album
+    child Photo
+    child Sticker
+    child Poster
+    partition_by org_id
+    conflict_key (org_id, album_id)
+  }
+  row policy PhotoAccess on Photo {
+    allow read when open == true
+    allow create when open == false || open == true
+    allow delete when open == false || open == true
+  }
+  row policy StickerAccess on Sticker {
+    allow read when open == true
+    allow create when open == false || open == true
+    allow delete when open == false || open == true
+  }
+  entity Tag {
+    key (org_id: uuid, tag_id: uuid)
+    field title: string<64>
+    field n: i64
+    vector_field v0(4, cosine, (title), staleness_slo 60,
+      model "embed-v1", current_version "2026-08-21",
+      replay_age_seconds 86400, replay_bytes 1073741824,
+      replay_backlog 100000)
+    vector_field v1(4, cosine, (title), staleness_slo 60,
+      model "embed-v1", current_version "2026-08-21",
+      replay_age_seconds 86400, replay_bytes 1073741824,
+      replay_backlog 100000)
+    vector_field v2(4, cosine, (title), staleness_slo 60,
+      model "embed-v1", current_version "2026-08-21",
+      replay_age_seconds 86400, replay_bytes 1073741824,
+      replay_backlog 100000)
+    vector_field v3(4, cosine, (title), staleness_slo 60,
+      model "embed-v1", current_version "2026-08-21",
+      replay_age_seconds 86400, replay_bytes 1073741824,
+      replay_backlog 100000)
+    vector_field v4(4, cosine, (title), staleness_slo 60,
+      model "embed-v1", current_version "2026-08-21",
+      replay_age_seconds 86400, replay_bytes 1073741824,
+      replay_backlog 100000)
+    vector_field v5(4, cosine, (title), staleness_slo 60,
+      model "embed-v1", current_version "2026-08-21",
+      replay_age_seconds 86400, replay_bytes 1073741824,
+      replay_backlog 100000)
+    vector_field v6(4, cosine, (title), staleness_slo 60,
+      model "embed-v1", current_version "2026-08-21",
+      replay_age_seconds 86400, replay_bytes 1073741824,
+      replay_backlog 100000)
+    vector_field v7(4, cosine, (title), staleness_slo 60,
+      model "embed-v1", current_version "2026-08-21",
+      replay_age_seconds 86400, replay_bytes 1073741824,
+      replay_backlog 100000)
+    vector_field v8(4, cosine, (title), staleness_slo 60,
+      model "embed-v1", current_version "2026-08-21",
+      replay_age_seconds 86400, replay_bytes 1073741824,
+      replay_backlog 100000)
+    vector_field v9(4, cosine, (title), staleness_slo 60,
+      model "embed-v1", current_version "2026-08-21",
+      replay_age_seconds 86400, replay_bytes 1073741824,
+      replay_backlog 100000)
+    vector_field v10(4, cosine, (title), staleness_slo 60,
+      model "embed-v1", current_version "2026-08-21",
+      replay_age_seconds 86400, replay_bytes 1073741824,
+      replay_backlog 100000)
+    vector_field v11(4, cosine, (title), staleness_slo 60,
+      model "embed-v1", current_version "2026-08-21",
+      replay_age_seconds 86400, replay_bytes 1073741824,
+      replay_backlog 100000)
+    vector_field v12(4, cosine, (title), staleness_slo 60,
+      model "embed-v1", current_version "2026-08-21",
+      replay_age_seconds 86400, replay_bytes 1073741824,
+      replay_backlog 100000)
+    vector_field v13(4, cosine, (title), staleness_slo 60,
+      model "embed-v1", current_version "2026-08-21",
+      replay_age_seconds 86400, replay_bytes 1073741824,
+      replay_backlog 100000)
+    vector_field v14(4, cosine, (title), staleness_slo 60,
+      model "embed-v1", current_version "2026-08-21",
+      replay_age_seconds 86400, replay_bytes 1073741824,
+      replay_backlog 100000)
+    vector_field v15(4, cosine, (title), staleness_slo 60,
+      model "embed-v1", current_version "2026-08-21",
+      replay_age_seconds 86400, replay_bytes 1073741824,
+      replay_backlog 100000)
+    vector_field v16(4, cosine, (title), staleness_slo 60,
+      model "embed-v1", current_version "2026-08-21",
+      replay_age_seconds 86400, replay_bytes 1073741824,
+      replay_backlog 100000)
+    vector_field v17(4, cosine, (title), staleness_slo 60,
+      model "embed-v1", current_version "2026-08-21",
+      replay_age_seconds 86400, replay_bytes 1073741824,
+      replay_backlog 100000)
+    vector_field v18(4, cosine, (title), staleness_slo 60,
+      model "embed-v1", current_version "2026-08-21",
+      replay_age_seconds 86400, replay_bytes 1073741824,
+      replay_backlog 100000)
+    vector_field v19(4, cosine, (title), staleness_slo 60,
+      model "embed-v1", current_version "2026-08-21",
+      replay_age_seconds 86400, replay_bytes 1073741824,
+      replay_backlog 100000)
+    vector_field v20(4, cosine, (title), staleness_slo 60,
+      model "embed-v1", current_version "2026-08-21",
+      replay_age_seconds 86400, replay_bytes 1073741824,
+      replay_backlog 100000)
+    vector_field v21(4, cosine, (title), staleness_slo 60,
+      model "embed-v1", current_version "2026-08-21",
+      replay_age_seconds 86400, replay_bytes 1073741824,
+      replay_backlog 100000)
+    vector_field v22(4, cosine, (title), staleness_slo 60,
+      model "embed-v1", current_version "2026-08-21",
+      replay_age_seconds 86400, replay_bytes 1073741824,
+      replay_backlog 100000)
+    vector_field v23(4, cosine, (title), staleness_slo 60,
+      model "embed-v1", current_version "2026-08-21",
+      replay_age_seconds 86400, replay_bytes 1073741824,
+      replay_backlog 100000)
+    vector_field v24(4, cosine, (title), staleness_slo 60,
+      model "embed-v1", current_version "2026-08-21",
+      replay_age_seconds 86400, replay_bytes 1073741824,
+      replay_backlog 100000)
+    vector_field v25(4, cosine, (title), staleness_slo 60,
+      model "embed-v1", current_version "2026-08-21",
+      replay_age_seconds 86400, replay_bytes 1073741824,
+      replay_backlog 100000)
+    vector_field v26(4, cosine, (title), staleness_slo 60,
+      model "embed-v1", current_version "2026-08-21",
+      replay_age_seconds 86400, replay_bytes 1073741824,
+      replay_backlog 100000)
+    vector_field v27(4, cosine, (title), staleness_slo 60,
+      model "embed-v1", current_version "2026-08-21",
+      replay_age_seconds 86400, replay_bytes 1073741824,
+      replay_backlog 100000)
+    vector_field v28(4, cosine, (title), staleness_slo 60,
+      model "embed-v1", current_version "2026-08-21",
+      replay_age_seconds 86400, replay_bytes 1073741824,
+      replay_backlog 100000)
+    vector_field v29(4, cosine, (title), staleness_slo 60,
+      model "embed-v1", current_version "2026-08-21",
+      replay_age_seconds 86400, replay_bytes 1073741824,
+      replay_backlog 100000)
+    vector_field v30(4, cosine, (title), staleness_slo 60,
+      model "embed-v1", current_version "2026-08-21",
+      replay_age_seconds 86400, replay_bytes 1073741824,
+      replay_backlog 100000)
+    vector_field v31(4, cosine, (title), staleness_slo 60,
+      model "embed-v1", current_version "2026-08-21",
+      replay_age_seconds 86400, replay_bytes 1073741824,
+      replay_backlog 100000)
+  }
+  aggregate Tags {
+    root Tag
+    partition_by org_id
+    conflict_key (org_id, tag_id)
+  }
+  entity Label {
+    key (org_id: uuid, label_id: uuid)
+    field title: string<64>
+    field n: i64
+    vector_field v0(4, cosine, (title), staleness_slo 60,
+      model "embed-v1", current_version "2026-08-21",
+      replay_age_seconds 86400, replay_bytes 1073741824,
+      replay_backlog 100000)
+  }
+  aggregate Labels {
+    root Label
+    partition_by org_id
+    conflict_key (org_id, label_id)
+  }
+  command CreateAlbum {
+    input request_key: string<128>
+    input org_id: uuid
+    input album_id: uuid
+    input body: string<1000000>
+    idempotency_key request_key
+    create Album(org_id, album_id) as album else AlbumExists {}
+    set album.body = body
+    return AlbumCreated {}
+  }
+  command CreatePhoto {
+    input request_key: string<128>
+    input org_id: uuid
+    input album_id: uuid
+    input photo_id: uuid
+    input open: bool
+    input body: string<10000>
+    input embedding: vector<4>
+    input model: string<256>
+    input model_version: string<256>
+    idempotency_key request_key
+    read Album(org_id, album_id) as album else AlbumMissing {}
+    create Photo(org_id, album_id, photo_id) as photo else PhotoExists {}
+    set photo.open = open
+    set photo.title = "t"
+    set photo.body = body
+    embed photo.embedding = embedding
+      from (model, model_version)
+    return PhotoCreated {}
+  }
+  command CreateSticker {
+    input request_key: string<128>
+    input org_id: uuid
+    input album_id: uuid
+    input sticker_id: uuid
+    input open: bool
+    input body: string<300000>
+    idempotency_key request_key
+    read Album(org_id, album_id) as album else AlbumMissing {}
+    create Sticker(org_id, album_id, sticker_id) as sticker else StickerExists {}
+    set sticker.open = open
+    set sticker.body = body
+    return StickerCreated {}
+  }
+  command CreatePoster {
+    input request_key: string<128>
+    input org_id: uuid
+    input album_id: uuid
+    input poster_id: uuid
+    input body: string<1000000>
+    idempotency_key request_key
+    read Album(org_id, album_id) as album else AlbumMissing {}
+    create Poster(org_id, album_id, poster_id) as poster else PosterExists {}
+    set poster.body = body
+    return PosterCreated {}
+  }
+  bulk command DeleteAlbum {
+    input request_key: string<128>
+    input org_id: uuid
+    input album_ids: list<uuid, 1..1>
+    idempotency_key request_key
+    for album_id in album_ids {
+      delete Album(org_id, album_id) as album else AlbumMissing {}
+        cascade TooManyChildren {}
+    }
+    return AlbumDeleted {}
+  }
+  command CreateTag {
+    input request_key: string<128>
+    input org_id: uuid
+    input tag_id: uuid
+    input embedding: vector<4>
+    input model: string<256>
+    input model_version: string<256>
+    idempotency_key request_key
+    create Tag(org_id, tag_id) as tag else TagExists {}
+    set tag.title = "t"
+    set tag.n = 0
+    embed tag.v0 = embedding
+      from (model, model_version)
+    embed tag.v1 = embedding
+      from (model, model_version)
+    embed tag.v2 = embedding
+      from (model, model_version)
+    embed tag.v3 = embedding
+      from (model, model_version)
+    embed tag.v4 = embedding
+      from (model, model_version)
+    embed tag.v5 = embedding
+      from (model, model_version)
+    embed tag.v6 = embedding
+      from (model, model_version)
+    embed tag.v7 = embedding
+      from (model, model_version)
+    embed tag.v8 = embedding
+      from (model, model_version)
+    embed tag.v9 = embedding
+      from (model, model_version)
+    embed tag.v10 = embedding
+      from (model, model_version)
+    embed tag.v11 = embedding
+      from (model, model_version)
+    embed tag.v12 = embedding
+      from (model, model_version)
+    embed tag.v13 = embedding
+      from (model, model_version)
+    embed tag.v14 = embedding
+      from (model, model_version)
+    embed tag.v15 = embedding
+      from (model, model_version)
+    embed tag.v16 = embedding
+      from (model, model_version)
+    embed tag.v17 = embedding
+      from (model, model_version)
+    embed tag.v18 = embedding
+      from (model, model_version)
+    embed tag.v19 = embedding
+      from (model, model_version)
+    embed tag.v20 = embedding
+      from (model, model_version)
+    embed tag.v21 = embedding
+      from (model, model_version)
+    embed tag.v22 = embedding
+      from (model, model_version)
+    embed tag.v23 = embedding
+      from (model, model_version)
+    embed tag.v24 = embedding
+      from (model, model_version)
+    embed tag.v25 = embedding
+      from (model, model_version)
+    embed tag.v26 = embedding
+      from (model, model_version)
+    embed tag.v27 = embedding
+      from (model, model_version)
+    embed tag.v28 = embedding
+      from (model, model_version)
+    embed tag.v29 = embedding
+      from (model, model_version)
+    embed tag.v30 = embedding
+      from (model, model_version)
+    embed tag.v31 = embedding
+      from (model, model_version)
+    return TagCreated {}
+  }
+  command CreateLabel {
+    input request_key: string<128>
+    input org_id: uuid
+    input label_id: uuid
+    input embedding: vector<4>
+    input model: string<256>
+    input model_version: string<256>
+    idempotency_key request_key
+    create Label(org_id, label_id) as label else LabelExists {}
+    set label.title = "t"
+    set label.n = 0
+    embed label.v0 = embedding
+      from (model, model_version)
+    return LabelCreated {}
+  }
 }
 "#;
 
-const COMMANDS: [&str; 18] = [
+const COMMANDS: [&str; 25] = [
     "CreateVault",
     "CreateBig",
     "ReadAll",
@@ -542,6 +907,13 @@ const COMMANDS: [&str; 18] = [
     "CreateShelf",
     "CreateShelfCard",
     "DeleteShelf",
+    "CreateAlbum",
+    "CreatePhoto",
+    "CreateSticker",
+    "CreatePoster",
+    "DeleteAlbum",
+    "CreateTag",
+    "CreateLabel",
 ];
 
 struct RecheckDatabase {
@@ -1147,6 +1519,29 @@ fn principal_grant(bundle: &ValidatedContractBundle) -> CapabilityGrantV1 {
         .find(|entity| entity.name() == "Page")
         .expect("Page entity")
         .id();
+    let entity = |name: &str| {
+        bundle
+            .bundle()
+            .schema()
+            .entities()
+            .iter()
+            .find(|entity| entity.name() == name)
+            .unwrap_or_else(|| panic!("{name} entity"))
+            .id()
+    };
+    let album_children = ["Photo", "Sticker"].map(|name| {
+        CapabilityRowPolicyBindingV1::new(
+            lineage.clone(),
+            RowPolicyName::new(format!("{name}Access")).expect("policy"),
+            entity(name),
+            vec![
+                CapabilityRowPolicyOperationV1::Read,
+                CapabilityRowPolicyOperationV1::Create,
+                CapabilityRowPolicyOperationV1::Delete,
+            ],
+        )
+        .expect("row policy binding")
+    });
     CapabilityGrantV1::new(
         TenantScope::Global,
         PartitionScopeV1::All,
@@ -1205,7 +1600,10 @@ fn principal_grant(bundle: &ValidatedContractBundle) -> CapabilityGrantV1 {
                     ],
                 )
                 .expect("row policy binding"),
-            ],
+            ]
+            .into_iter()
+            .chain(album_children)
+            .collect(),
         )
         .expect("row policy grant"),
     )
@@ -1868,9 +2266,8 @@ fn hidden_cascade_children_never_change_a_visible_delete_answer() {
     let small = harness.delete_folders(&[0x72]);
     assert_eq!(small, "FolderDeleted");
     // The command's twelve visible 1 MB reads and the five hidden 1 MB
-    // children together exceed the 16 MiB read-state bound, while the
-    // children's delete records fit the write bound: hidden children that
-    // were still charged as read would stop the delete at the bound.
+    // children together exceed the 16 MiB read-state bound: hidden children
+    // that were still charged as read would stop the delete at the bound.
     assert_eq!(
         harness.delete_folders(&[0x71]),
         small,
@@ -1878,75 +2275,47 @@ fn hidden_cascade_children_never_change_a_visible_delete_answer() {
     );
 }
 
-// req: RAP-007, RAP-011
-#[test]
-fn an_over_bound_hidden_cascade_answers_its_refusal_and_holds_at_most_the_write_bound() {
-    let harness = Harness::new("hidden-cut-off", 0x56);
-    let megabyte = "p".repeat(MEGABYTE);
-    harness.create_bigs(12, "b");
-    // Sixteen hidden 1 MB children: their delete records alone pass the
-    // evaluated command bound, which a smaller row set would fit.
-    harness.create_folder(0x73, "f", 16, false, &megabyte);
-    assert_eq!(harness.delete_folders(&[0x73]), "TooManyPages");
-    let held = hidden_cascade_high_water_for_test(harness.capability());
-    assert!(
-        held > 0 && held <= riffdb_storage_api::MAX_STAGED_WRITE_BYTES,
-        "the read held {held} bytes of hidden children, past the staged write bound"
-    );
-
-    // Nine hidden 1 MB children fit the evaluated bound, but their delete
-    // records cannot stage within the staged write bound: the delete
-    // answers its cascade refusal, not a storage failure.
-    harness.create_folder(0x74, "f", 9, false, &megabyte);
-    assert_eq!(harness.delete_folders(&[0x74]), "TooManyPages");
-    // A child read before the refusal shrinks ahead of a delete evaluated
-    // against the larger child: the shrink commits first, the delete's read
-    // set holds that child's version, so it is evaluated again and, with the
-    // children now within the bound, deletes.
-    let [held, replayed, shrunk, deleted] = harness.execute_queued_behind_held_writer(
-        harness.holder(0x14),
-        harness.prepare(
-            "ShrinkPage",
-            vec![
-                ("org_id", CanonicalValue::Uuid(ORG)),
-                ("folder_id", CanonicalValue::Uuid([0x74; 16])),
-                ("page_id", CanonicalValue::Uuid([0; 16])),
-            ],
-        ),
-        harness.delete_folders_preparation(&[0x74]),
-    );
-    assert_holder_and_replay(&harness, &held, &replayed);
-    assert_eq!(
-        harness.database.outcome_name("ShrinkPage", &shrunk),
-        "PageShrunk"
-    );
-    assert!(committed_sequence(&shrunk) < committed_sequence(&deleted));
-    assert_eq!(
-        harness.database.outcome_name("DeleteFolder", &deleted),
-        "FolderDeleted",
-        "a change to a hidden child read before the refusal must reevaluate the delete"
-    );
-}
-
 // req: RAP-007
 #[test]
-fn other_writes_and_hidden_children_over_the_write_bound_answer_the_cascade_refusal() {
+fn hidden_cascade_children_within_the_maximum_delete_whatever_their_size() {
+    let harness = Harness::new("hidden-within-maximum", 0x56);
+    let megabyte = "p".repeat(MEGABYTE);
+    harness.create_bigs(12, "b");
+    // Sixteen hidden 1 MB children, the declared maximum: a hidden child's
+    // prior image is charged in no write bound, so they delete as small
+    // ones do (ADR-0424 Amendment 7).
+    harness.create_folder(0x73, "f", 16, false, &megabyte);
+    harness.create_folder(0x74, "f", 16, false, "p");
+    assert_eq!(harness.delete_folders(&[0x74]), "FolderDeleted");
+    assert_eq!(harness.delete_folders(&[0x73]), "FolderDeleted");
+    // One more than the maximum answers the cascade refusal, whatever the
+    // children hold (DEL-007).
+    harness.create_folder(0x75, "f", 17, false, &megabyte);
+    harness.create_folder(0x76, "f", 17, false, "p");
+    assert_eq!(harness.delete_folders(&[0x75]), "TooManyPages");
+    assert_eq!(harness.delete_folders(&[0x76]), "TooManyPages");
+}
+
+// req: RAP-007, TXN-041
+#[test]
+fn only_visible_writes_past_the_write_bound_answer_resource_limit() {
     let harness = Harness::new("hidden-staging", 0x57);
     let megabyte = "p".repeat(MEGABYTE);
     let folder_body = "f".repeat(700_000);
     harness.create_bigs(12, "b");
-    // Fifteen hidden 1 MB children fit the evaluated command bound on their
-    // own; the parent's own 700 KB delete record takes the command past it.
+    // Fifteen hidden 1 MB children beside the parent's own 700 KB delete
+    // record: the hidden children are charged in no write bound, so the
+    // delete answers as it does with small children.
     harness.create_folder(0x75, &folder_body, 15, false, &megabyte);
     harness.create_folder(0x76, &folder_body, 15, false, "p");
     assert_eq!(harness.delete_folders(&[0x76]), "FolderDeleted");
     assert_eq!(
         harness.delete_folders(&[0x75]),
-        "TooManyPages",
-        "a write set past the bound with hidden children answers the cascade refusal"
+        "FolderDeleted",
+        "hidden children's size must not change the answer"
     );
-    // Visible children are unchanged: past the bound they still stop the
-    // delete with ResourceLimit.
+    // Visible children are charged: past the bound they stop the delete
+    // with ResourceLimit, never the cascade refusal.
     harness.create_folder(0x77, &folder_body, 15, true, &megabyte);
     let visible = harness.delete_folders(&[0x77]);
     assert!(
@@ -1987,64 +2356,6 @@ fn a_write_set_over_the_cap_on_its_own_answers_resource_limit() {
         sequence_after.get(),
         sequence_before.get() + 1,
         "the refused delete assigned no sequence"
-    );
-}
-
-// req: RAP-007, RAP-011
-#[test]
-fn a_cascade_refusal_rests_on_the_read_set_it_is_validated_against() {
-    let harness = Harness::new("refusal-read-set", 0x59);
-    let megabyte = "p".repeat(MEGABYTE);
-    harness.create_bigs(12, "b");
-    // Nine hidden 1 MB children fit the evaluated bound, but their delete
-    // records cannot stage: the delete answers its cascade refusal from the
-    // one read set its attempt took, never from a later attempt's read
-    // carrying a cut-off decided on an earlier one.
-    harness.create_folder(0x79, "f", 9, false, &megabyte);
-    let before = cascade_reads_for_test(harness.capability());
-    assert_eq!(harness.delete_folders(&[0x79]), "TooManyPages");
-    assert_eq!(
-        cascade_reads_for_test(harness.capability()) - before,
-        1,
-        "the refusal must rest on its own attempt's read set"
-    );
-
-    // The delete is staged first, against nine large children, and cannot
-    // stage; the shrink of one of them is queued behind it. The refusal is
-    // validated against the read set it was decided on, so it commits ahead
-    // of the shrink; it can never commit after a shrink that changed it.
-    harness.create_folder(0x7a, "f", 9, false, &megabyte);
-    let before = cascade_reads_for_test(harness.capability());
-    let [held, replayed, deleted, shrunk] = harness.execute_queued_behind_held_writer(
-        harness.holder(0x16),
-        harness.delete_folders_preparation(&[0x7a]),
-        harness.prepare(
-            "ShrinkPage",
-            vec![
-                ("org_id", CanonicalValue::Uuid(ORG)),
-                ("folder_id", CanonicalValue::Uuid([0x7a; 16])),
-                ("page_id", CanonicalValue::Uuid([0; 16])),
-            ],
-        ),
-    );
-    assert_holder_and_replay(&harness, &held, &replayed);
-    assert_eq!(
-        harness.database.outcome_name("ShrinkPage", &shrunk),
-        "PageShrunk"
-    );
-    assert_eq!(
-        outcome_or_failure(&harness, "DeleteFolder", &deleted),
-        "TooManyPages",
-        "the delete staged first answers its refusal from its own read set"
-    );
-    assert!(
-        committed_sequence(&deleted) < committed_sequence(&shrunk),
-        "a refusal decided before the shrink must not commit after it"
-    );
-    assert_eq!(
-        cascade_reads_for_test(harness.capability()) - before,
-        1,
-        "the refusal must rest on its own attempt's read set"
     );
 }
 
@@ -2496,4 +2807,400 @@ fn a_childless_cascade_beside_other_mutations_commits() {
         padded_deletes(WIDE_INDEXES.len() + 1, &[0, 0], true),
         ["FolderDeleted", "FolderDeleted"]
     );
+}
+
+/// The album fixture's cascade children: `Photo` carries vector evidence,
+/// `Sticker` none, and `Poster`s are always visible.
+#[derive(Clone, Copy)]
+enum AlbumChild {
+    Photo,
+    Sticker,
+    Poster,
+}
+
+/// Children of one kind, all visible or all hidden, each holding `body`.
+#[derive(Clone, Copy)]
+struct Children<'a> {
+    kind: AlbumChild,
+    count: u8,
+    open: bool,
+    body: &'a str,
+}
+
+impl<'a> Children<'a> {
+    const NONE: Self = Self::hidden(AlbumChild::Sticker, 0, "");
+
+    const fn hidden(kind: AlbumChild, count: u8, body: &'a str) -> Self {
+        Self {
+            kind,
+            count,
+            open: false,
+            body,
+        }
+    }
+
+    const fn visible(kind: AlbumChild, count: u8, body: &'a str) -> Self {
+        Self {
+            kind,
+            count,
+            open: true,
+            body,
+        }
+    }
+}
+
+/// Album deletes in one database: each creates a fresh album with the given
+/// children and deletes it, through `DeleteAlbum` or a generated command.
+struct Albums {
+    harness: Harness,
+    command: &'static str,
+    next: std::cell::Cell<u8>,
+}
+
+impl Albums {
+    fn new(label: &str, seed: u8) -> Self {
+        Self {
+            harness: Harness::new(label, seed),
+            command: "DeleteAlbum",
+            next: std::cell::Cell::new(0x10),
+        }
+    }
+
+    fn with_generated(label: &str, seed: u8, name: &'static str, source: &str) -> Self {
+        Self {
+            harness: Harness::with_generated(label, seed, name, source),
+            command: name,
+            next: std::cell::Cell::new(0x10),
+        }
+    }
+
+    fn create_child(&self, album: u8, child: AlbumChild, ordinal: u8, open: bool, body: &str) {
+        let id = |byte: u8| {
+            let mut id = [album; 16];
+            id[0] = byte;
+            id[1] = ordinal;
+            CanonicalValue::Uuid(id)
+        };
+        let common = |key: &'static str, byte: u8| {
+            vec![
+                ("org_id", CanonicalValue::Uuid(ORG)),
+                ("album_id", CanonicalValue::Uuid([album; 16])),
+                (key, id(byte)),
+                ("body", CanonicalValue::string(body).expect("body")),
+            ]
+        };
+        match child {
+            AlbumChild::Photo => {
+                let mut fields = common("photo_id", 0xa0);
+                fields.push(("open", CanonicalValue::Bool(open)));
+                fields.extend(embedding_fields());
+                self.harness
+                    .expect_outcome("CreatePhoto", fields, "PhotoCreated");
+            }
+            AlbumChild::Sticker => {
+                let mut fields = common("sticker_id", 0xb0);
+                fields.push(("open", CanonicalValue::Bool(open)));
+                self.harness
+                    .expect_outcome("CreateSticker", fields, "StickerCreated");
+            }
+            AlbumChild::Poster => {
+                self.harness.expect_outcome(
+                    "CreatePoster",
+                    common("poster_id", 0xc0),
+                    "PosterCreated",
+                );
+            }
+        }
+    }
+
+    /// Deletes a fresh album whose body is `body` bytes, with `posters`
+    /// visible 1 MB posters and `children`; `extra` adds the generated
+    /// command's inputs.
+    fn delete(
+        &self,
+        body: usize,
+        posters: u8,
+        children: Children<'_>,
+        extra: &[(&'static str, CanonicalValue)],
+    ) -> String {
+        let album = self.next.get();
+        self.next.set(album + 1);
+        let harness = &self.harness;
+        harness.expect_outcome(
+            "CreateAlbum",
+            vec![
+                ("org_id", CanonicalValue::Uuid(ORG)),
+                ("album_id", CanonicalValue::Uuid([album; 16])),
+                (
+                    "body",
+                    CanonicalValue::string("a".repeat(body)).expect("body"),
+                ),
+            ],
+            "AlbumCreated",
+        );
+        let poster = "p".repeat(MEGABYTE);
+        for ordinal in 0..posters {
+            self.create_child(album, AlbumChild::Poster, ordinal, true, &poster);
+        }
+        for ordinal in 0..children.count {
+            self.create_child(album, children.kind, ordinal, children.open, children.body);
+        }
+        let mut fields = vec![
+            ("org_id", CanonicalValue::Uuid(ORG)),
+            (
+                "album_ids",
+                CanonicalValue::list(vec![CanonicalValue::Uuid([album; 16])]).expect("ids"),
+            ),
+        ];
+        fields.extend(extra.iter().cloned());
+        match harness.execute(harness.prepare(self.command, fields)) {
+            Ok(result) => outcome_or_failure(harness, self.command, &result),
+            Err(error) => format!("{error:?}"),
+        }
+    }
+
+    /// The largest album body, at most 1 MB, whose delete beside `posters`
+    /// visible posters and no hidden child still deletes, by bisection.
+    fn write_margin(&self, posters: u8) -> usize {
+        let none = Children::NONE;
+        let (mut fits, mut over) = (1_usize, MEGABYTE);
+        assert_eq!(self.delete(fits, posters, none, &[]), "AlbumDeleted");
+        if self.delete(over, posters, none, &[]) == "AlbumDeleted" {
+            return over;
+        }
+        while over - fits > 1 {
+            let middle = fits + (over - fits) / 2;
+            if self.delete(middle, posters, none, &[]) == "AlbumDeleted" {
+                fits = middle;
+            } else {
+                over = middle;
+            }
+        }
+        fits
+    }
+}
+
+fn embedding_fields() -> [(&'static str, CanonicalValue); 3] {
+    [
+        (
+            "embedding",
+            CanonicalValue::Vector(
+                riffdb_types::CanonicalVector::new(vec![1.0, 0.0, 0.0, 0.0]).expect("vector"),
+            ),
+        ),
+        ("model", CanonicalValue::string("embed-v1").expect("model")),
+        (
+            "model_version",
+            CanonicalValue::string("2026-08-21").expect("version"),
+        ),
+    ]
+}
+
+/// Visible posters that bring an album delete's write set to within a
+/// padded album body of the 16 MiB cap.
+const MARGIN_POSTERS: u8 = 6;
+
+/// Asserts that every `hidden` case answers as no hidden child does at the
+/// write margin and one visible byte past it, then that those answers are a
+/// delete and `ResourceLimit`.
+fn assert_write_margin_answers(albums: &Albums, hidden: &[Children<'_>]) {
+    let fits = albums.write_margin(MARGIN_POSTERS);
+    for body in [fits, fits + 1] {
+        let visible = albums.delete(body, MARGIN_POSTERS, Children::NONE, &[]);
+        for children in hidden {
+            let (count, size) = (children.count, children.body.len());
+            assert_eq!(
+                albums.delete(body, MARGIN_POSTERS, *children, &[]),
+                visible,
+                "{count} hidden children of {size} bytes changed the answer to an album \
+                 body of {body} bytes"
+            );
+        }
+        if body == fits {
+            assert_eq!(visible, "AlbumDeleted");
+        } else {
+            assert!(visible.contains("ResourceLimit"), "{visible}");
+        }
+    }
+}
+
+/// ADR-0424 Amendment 7: a held hidden child's prior image is charged in no
+/// write bound, and each cascade relationship reserves its declared maximum
+/// of key-only deletes in every case. At the write-set margin and one visible
+/// byte past it, one and twelve hidden children, of one byte or 300 KB, give
+/// the answer no hidden child gives: a delete, then `ResourceLimit`.
+// req: RAP-007, TXN-041
+#[test]
+fn hidden_cascade_children_never_tip_the_write_bound() {
+    let albums = Albums::new("hidden-write-bound", 0x7e);
+    let large = "h".repeat(300_000);
+    let hidden = [
+        (1, "h"),
+        (1, large.as_str()),
+        (12, "h"),
+        (12, large.as_str()),
+    ]
+    .map(|(count, body)| Children::hidden(AlbumChild::Sticker, count, body));
+    assert_write_margin_answers(&albums, &hidden);
+}
+
+/// An album delete beside `tags` mutated `Tag` rows of 32 vector productions
+/// each and `labels` `Label` rows of one, whose evidence targets bring the
+/// command to within one of the 4,096 target bound.
+fn delete_album_beside_tags_source(tags: usize, labels: usize) -> String {
+    let mut source = String::from(
+        "  bulk command DeleteAlbumBesideTags {\n    input request_key: string<128>\n    \
+         input org_id: uuid\n    input album_ids: list<uuid, 1..1>\n",
+    );
+    for tag in 0..tags {
+        source.push_str(&format!("    input tag{tag}: uuid\n"));
+    }
+    for label in 0..labels {
+        source.push_str(&format!("    input label{label}: uuid\n"));
+    }
+    source.push_str("    idempotency_key request_key\n");
+    for tag in 0..tags {
+        source.push_str(&format!(
+            "    mutate Tag(org_id, tag{tag}) as touched_tag{tag} else TagMissing {{}}\n"
+        ));
+    }
+    for label in 0..labels {
+        source.push_str(&format!(
+            "    mutate Label(org_id, label{label}) as touched_label{label} else LabelMissing {{}}\n"
+        ));
+    }
+    source.push_str(
+        "    for album_id in album_ids {\n      delete Album(org_id, album_id) as album \
+         else AlbumMissing {}\n        cascade TooManyChildren {}\n    }\n",
+    );
+    for tag in 0..tags {
+        source.push_str(&format!("    overwrite touched_tag{tag}.n = 1\n"));
+    }
+    for label in 0..labels {
+        source.push_str(&format!("    overwrite touched_label{label}.n = 1\n"));
+    }
+    source.push_str("    return AlbumDeleted {}\n  }\n");
+    source
+}
+
+/// Vector productions of each `Tag` in the fixture.
+const TAG_PRODUCTIONS: usize = 32;
+
+/// Answers of album deletes beside `labels` labels at the evidence target
+/// margin, for no hidden child and for each `hidden` case.
+fn target_margin_deletes(labels: usize, hidden: &[(AlbumChild, u8)]) -> Vec<String> {
+    // Every relationship's `maximum + 1` children are reserved: twelve plus
+    // one photos of one production each.
+    let reserved = 13;
+    let tags = (riffdb_storage_api::MAX_VALIDATION_TARGETS - reserved) / TAG_PRODUCTIONS;
+    let albums = Albums::with_generated(
+        &format!("hidden-evidence-targets-{labels}"),
+        0x7c,
+        "DeleteAlbumBesideTags",
+        &delete_album_beside_tags_source(tags, labels),
+    );
+    let mut extra = Vec::new();
+    for (name, command, count) in [("tag", "CreateTag", tags), ("label", "CreateLabel", labels)] {
+        for ordinal in 0..count {
+            let mut id = [0x7c; 16];
+            id[0] = if name == "tag" { 0xd0 } else { 0xe0 };
+            id[1..3].copy_from_slice(&(ordinal as u16).to_be_bytes());
+            let mut fields = vec![
+                ("org_id", CanonicalValue::Uuid(ORG)),
+                (input_name(format!("{name}_id")), CanonicalValue::Uuid(id)),
+            ];
+            fields.extend(embedding_fields());
+            albums.harness.expect_outcome(
+                command,
+                fields,
+                if name == "tag" {
+                    "TagCreated"
+                } else {
+                    "LabelCreated"
+                },
+            );
+            extra.push((
+                input_name(format!("{name}{ordinal}")),
+                CanonicalValue::Uuid(id),
+            ));
+        }
+    }
+    std::iter::once((AlbumChild::Sticker, 0))
+        .chain(hidden.iter().copied())
+        .map(|(kind, count)| albums.delete(1, 0, Children::hidden(kind, count, "h"), &extra))
+        .collect()
+}
+
+/// ADR-0424 Amendment 7: a held hidden child's vector evidence transition
+/// is charged in no write bound and its evidence read targets in no target
+/// bound; each relationship reserves its maximum in every case. Photos carry
+/// evidence and stickers none. At the write margin, at the evidence target
+/// margin, and one and thirteen targets past it, hidden children with and
+/// without evidence give the answer no hidden child gives: a delete at each
+/// margin and `ResourceLimit` past it.
+// req: RAP-007, TXN-041
+#[test]
+fn hidden_cascade_vector_evidence_never_tips_a_bound() {
+    let hidden = [
+        (AlbumChild::Photo, 1),
+        (AlbumChild::Photo, 12),
+        (AlbumChild::Sticker, 1),
+        (AlbumChild::Sticker, 12),
+    ];
+    let albums = Albums::new("hidden-evidence-write", 0x7d);
+    assert_write_margin_answers(
+        &albums,
+        &hidden.map(|(kind, count)| Children::hidden(kind, count, "h")),
+    );
+
+    // Tags fill the target bound to within the labels: the reserve plus the
+    // visible targets is exactly 4,096 with `fit` labels.
+    let fit = riffdb_storage_api::MAX_VALIDATION_TARGETS
+        - 13
+        - (riffdb_storage_api::MAX_VALIDATION_TARGETS - 13) / TAG_PRODUCTIONS * TAG_PRODUCTIONS;
+    for labels in [fit, fit + 1, fit + 13] {
+        let answers = target_margin_deletes(labels, &hidden);
+        let (visible, hidden_answers) = answers.split_first().expect("answers");
+        assert!(
+            hidden_answers.iter().all(|answer| answer == visible),
+            "hidden children changed the answer beside {labels} labels: {answers:?}"
+        );
+        if labels == fit {
+            assert_eq!(visible, "AlbumDeleted");
+        } else {
+            assert!(visible.contains("ResourceLimit"), "{visible}");
+        }
+    }
+}
+
+/// A cascade's children follow the command's own bindings in its mutations.
+/// A child whose entity type orders before a vector-bearing binding's must
+/// still read its vector evidence in canonical target order: the delete
+/// commits rather than failing as an internal defect.
+// req: TXN-041
+#[test]
+fn a_vector_child_cascade_beside_a_later_vector_binding_deletes() {
+    let albums = Albums::with_generated(
+        "vector-child-order",
+        0x7b,
+        "DeleteAlbumBesideTags",
+        &delete_album_beside_tags_source(0, 1),
+    );
+    let mut id = [0x7b; 16];
+    id[0] = 0xe0;
+    let mut fields = vec![
+        ("org_id", CanonicalValue::Uuid(ORG)),
+        ("label_id", CanonicalValue::Uuid(id)),
+    ];
+    fields.extend(embedding_fields());
+    albums
+        .harness
+        .expect_outcome("CreateLabel", fields, "LabelCreated");
+    let label = [("label0", CanonicalValue::Uuid(id))];
+    for children in [
+        Children::visible(AlbumChild::Photo, 1, "h"),
+        Children::hidden(AlbumChild::Photo, 1, "h"),
+    ] {
+        assert_eq!(albums.delete(1, 0, children, &label), "AlbumDeleted");
+    }
 }

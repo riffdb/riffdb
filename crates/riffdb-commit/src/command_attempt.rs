@@ -619,13 +619,6 @@ impl PostApplyCommandEvidence {
     }
 }
 
-/// A candidate rolled back for its cascade refusal, with the same attempt
-/// evaluated again on its own snapshot with that cascade cut off.
-pub(super) struct CascadeRefusalRerun<P> {
-    pub(super) prior: P,
-    pub(super) resolution: Result<CommandAttemptResolution, CommandAttemptError>,
-}
-
 impl fmt::Debug for PostApplyCommandEvidence {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("PostApplyCommandEvidence([REDACTED])")
@@ -635,92 +628,6 @@ impl fmt::Debug for PostApplyCommandEvidence {
 impl ProvenanceBoundCommandAttempt {
     pub(super) const fn commit_intent(&self) -> &CommitIntent {
         &self.intent
-    }
-
-    /// The first delete binding slot, in binding order, not yet cut off,
-    /// whose deleted children include a predecessor the caller's policy
-    /// hides (ADR-0424 Amendment 2 item 4).
-    pub(super) fn hidden_cascade_slot(&self) -> Option<usize> {
-        let state = &self.attempt.state;
-        let snapshot = self.attempt.materialized_snapshot().snapshot();
-        let held = snapshot.held_cascade_positions();
-        if held.is_empty() {
-            return None;
-        }
-        let deleted = self
-            .attempt
-            .evaluated
-            .mutations()
-            .iter()
-            .filter(|mutation| mutation.is_delete())
-            .map(riffdb_storage_api::EntityMutation::target)
-            .collect::<std::collections::BTreeSet<_>>();
-        state
-            .cascade_groups
-            .iter()
-            .filter(|group| {
-                snapshot
-                    .cascade_cut_off_bindings()
-                    .binary_search(&group.slot)
-                    .is_err()
-            })
-            .find(|group| {
-                held.iter().any(|position| {
-                    group.positions.contains(position)
-                        && snapshot
-                            .cascade_predecessors()
-                            .get(*position)
-                            .is_some_and(|child| deleted.contains(child.target()))
-                })
-            })
-            .map(|group| group.slot)
-    }
-
-    /// Rolls back a candidate whose write set cannot stage while it holds a
-    /// hidden cascade predecessor, and evaluates the command again on this
-    /// attempt's own snapshot with the binding at `slot` cut off: its held
-    /// predecessors are released to their versions, which stay read
-    /// dependencies, so the binding answers its cascade refusal from the
-    /// read set the new candidate is validated against (ADR-0424 Amendment 2
-    /// item 4). The rerun is the same attempt; nothing carries to another.
-    pub(super) fn reject_for_cascade_refusal<C>(
-        self,
-        candidate: C,
-        slot: usize,
-    ) -> Option<CascadeRefusalRerun<C::Prior>>
-    where
-        C: riffdb_storage_api::CommandCandidateAwaitingCapacity,
-    {
-        let abandoned = candidate.reject(CandidateValidationRejection::DependencyChanged);
-        let (prior, storage_intent) = abandoned.into_parts();
-        let Self { attempt, intent } = self;
-        if *storage_intent != intent {
-            return None;
-        }
-        drop(storage_intent);
-        drop(intent);
-        let EvaluatedCommandAttempt {
-            state,
-            lease,
-            snapshot,
-            evaluated,
-            prepared_body,
-        } = attempt;
-        drop(prepared_body);
-        drop(evaluated);
-        let cut_off = state
-            .cascade_groups
-            .iter()
-            .find(|group| group.slot == slot)
-            .map(|group| riffdb_storage_api::SnapshotCascadeCutOff {
-                binding: group.slot,
-                positions: group.positions.clone(),
-            })?;
-        let snapshot = snapshot.with_cascade_cut_off(&cut_off).ok()?;
-        Some(CascadeRefusalRerun {
-            prior,
-            resolution: evaluate_materialized_snapshot(state, lease, snapshot),
-        })
     }
 
     /// Produces the one narrow clone transferred into storage candidate admission.

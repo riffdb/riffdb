@@ -205,15 +205,18 @@ are not part of the `v0.2.5` artifacts.
     limits, every cascade counts at its declared maximum plus one children,
     so padding visible reads or writes cannot count hidden children, and a
     cascade delete past one of those limits answers `ResourceLimit` even when
-    the parent has no children (ADR-0424 Amendment 6). If deleting hidden
-    children would pass the command's write limit, the delete takes the
-    cascade's declared refusal and writes nothing, instead of `ResourceLimit`
-    or `StorageUnavailable` (ADR-0424 Amendment 2). That refusal is the only
-    answer hidden children can change: a caller who can delete can bound a
-    hidden subtree's aggregate size by varying the visible children, and
-    since the refusal over a cascade's declared maximum counts hidden
-    children too, a caller who can create visible children can learn a
-    hidden count up to that maximum.
+    the parent has no children (ADR-0424 Amendment 6). A hidden child's
+    stored image no longer counts against the evaluated-command, write-set or
+    staged-write limits. Against the write-set and staged-write limits, and
+    the vector-evidence target limit, every cascade counts its declared
+    maximum plus one key-only deletes at the child entity's largest key,
+    index entries and evidence, so a delete past a write limit answers
+    `ResourceLimit` from its visible writes alone, whatever the hidden
+    children hold (ADR-0424 Amendment 7). Hidden children no longer turn a
+    write limit into the cascade's declared refusal, and a caller can no
+    longer bound a hidden subtree's size. Since the refusal over a cascade's
+    declared maximum counts hidden children, a caller who can create visible
+    children can still learn a hidden count up to that maximum.
   - A cascade child hidden from the principal that it may not delete now
     takes the cascade's declared refusal, with nothing written, instead of
     `AuthorizationDenied`, which disclosed that a hidden child existed
@@ -221,6 +224,11 @@ are not part of the `v0.2.5` artifacts.
   - Fix: a cascade delete that finds no children, beside other writes, no
     longer fails as an `InternalDefect` that stops the commit coordinator;
     its writes take the canonical order and commit.
+  - Fix: a cascade delete whose child entity has a vector field, beside a
+    write to another entity with one that it sorts before, no longer fails
+    as an `InternalDefect`
+    that stops the commit coordinator; the vector evidence is read in
+    canonical order and the delete commits.
   - Fix: a `bulk` cascade delete whose evaluation ends in `ResourceLimit` now
     records and returns that execution failure instead of stopping as an
     `InternalDefect`.

@@ -29,19 +29,19 @@ use riffdb_contract_ir::{
 #[cfg(test)]
 use riffdb_storage_api::command_write_set_upper_bound_v1;
 use riffdb_storage_api::{
-    AffectedEpochCurrentState, AffectedIndexEpochTargets, CommandCandidateAffectedEpochRead,
-    CommandCandidateAwaitingCapacity, CommandCandidateAwaitingValidation,
-    CommandCandidateCapacityReserved, CommandCandidateSequenceAssigned, CommandWriteSetPlanV1,
-    CommitIntent, DurableCodecError, EncodedWriteSetUpperBound, EncodedWriteSetUpperBoundResultV1,
-    EntityMutation, EntityObservation, EntityTarget, EvaluatedCommand,
-    IdempotencyLookupCandidatesV1, IndexEntryMutationV1, IndexEpochAdvanceError,
-    IndexEpochAdvanceV1, IndexRangePrefixBuilder, IndexRangeTarget,
-    MAX_AFFECTED_INDEX_EPOCH_TARGETS, MAX_COMMAND_READ_TARGETS, MAX_INDEX_DELTAS,
+    AffectedEpochCurrentState, AffectedIndexEpochTargets, CascadeDeleteReserveV1,
+    CascadeWithholdingV1, CommandCandidateAffectedEpochRead, CommandCandidateAwaitingCapacity,
+    CommandCandidateAwaitingValidation, CommandCandidateCapacityReserved,
+    CommandCandidateSequenceAssigned, CommandWriteSetPlanV1, CommitIntent, DurableCodecError,
+    EncodedWriteSetUpperBound, EncodedWriteSetUpperBoundResultV1, EntityMutation,
+    EntityObservation, EntityTarget, EvaluatedCommand, IdempotencyLookupCandidatesV1,
+    IndexEntryMutationV1, IndexEpochAdvanceError, IndexEpochAdvanceV1, IndexRangePrefixBuilder,
+    IndexRangeTarget, MAX_AFFECTED_INDEX_EPOCH_TARGETS, MAX_COMMAND_READ_TARGETS, MAX_INDEX_DELTAS,
     MAX_INDEX_VALIDATION_POSITIONS, MAX_INDEX_WORK_UNITS, MAX_READ_SNAPSHOT_BYTES,
     PartitionIndexTarget, ReadSnapshot, SnapshotRequest, StorageError, StoredEntityRecordV1,
     StoredIndexEntryV2, TransactionCurrentState, UniqueIndexTarget, UniqueOccupancyKind,
     ValidatedCommandWriteSetShapeV1, VectorEvidenceReadRequestV1, VectorEvidenceReadTargetV1,
-    VectorEvidenceTransitionPlanV1, command_write_set_upper_bound_with_vector_evidence_v1,
+    VectorEvidenceTransitionPlanV1, command_write_set_upper_bound_with_cascade_reserve_v1,
 };
 use riffdb_types::{
     CanonicalRecord, CanonicalValue, EntityVersion, FieldId, IndexEntryKey, PartitionKey,
@@ -636,7 +636,11 @@ where
     let active_bundle = checked.resolved().active_bundle();
     let schema = active_bundle.bundle().schema();
     let mut targets = Vec::new();
+    let hidden = evaluated.validation_request().hidden_cascade_targets();
+    let reserved = evaluated.validation_request().cascade_reserve() != 0;
+    let mut charged = 0usize;
     for mutation in evaluated.mutations() {
+        let withheld = reserved && hidden.contains(&mutation.target());
         for production in schema
             .vector_production_specs()
             .iter()
@@ -646,8 +650,37 @@ where
                 mutation.target().clone(),
                 production.field(),
             ));
+            if !withheld {
+                charged += 1;
+            }
         }
     }
+    // A held hidden child's evidence targets are withheld and each cascade
+    // relationship's maximum reserved, so a passed bound is a resource
+    // limit no hidden child decides (ADR-0424 Amendment 7).
+    if reserved {
+        for (limit, child, _) in cascade_relationships(
+            checked.resolved(),
+            checked.attempt().input_facts(),
+            checked.attempt().commit_intent().pending().partition_key(),
+        )? {
+            let productions = schema
+                .vector_production_specs()
+                .iter()
+                .filter(|spec| spec.entity() == child.id())
+                .count();
+            charged = limit
+                .checked_mul(productions)
+                .and_then(|value| charged.checked_add(value))
+                .ok_or_else(CommandIndexError::internal_defect)?;
+        }
+        if charged > riffdb_storage_api::MAX_VALIDATION_TARGETS {
+            return Err(CommandIndexError::resource_limit());
+        }
+    }
+    // A cascade's children follow the command's bindings in its mutations,
+    // so the targets are read in canonical order, not mutation order.
+    targets.sort_unstable();
     let request = VectorEvidenceReadRequestV1::new(targets)
         .map_err(|_| CommandIndexError::internal_defect())?;
     if request.targets().is_empty() {
@@ -891,11 +924,6 @@ pub(super) enum CheckedReserveDecision<P, C> {
         prior: P,
         retry: Box<PendingCommandAttempts>,
     },
-    /// The write set cannot stage while a cascade holds a hidden
-    /// predecessor: the candidate is rolled back to `prior` and the same
-    /// attempt evaluated again on its own snapshot with that cascade cut off
-    /// (ADR-0424 Amendment 2 item 4).
-    CascadeRefusal(Box<crate::command_attempt::CascadeRefusalRerun<P>>),
     ProvenanceIdCollision,
     EpochExhausted,
     StorageFailure(StorageError),
@@ -928,6 +956,46 @@ fn classify_sequence_free_write_set_sizing(
     }
 }
 
+/// The reserve of a command's cascade relationships and the index deletes
+/// its held hidden cascade children derived, marked in `entries` order; none
+/// for a command without a cascade reserve (ADR-0424 Amendments 6 and 7).
+fn cascade_withholding<S>(
+    checked: &CheckedValidatedCommand<S>,
+    entries: &[IndexEntryMutationV1],
+) -> Result<(Vec<CascadeDeleteReserveV1>, Vec<bool>), CommandIndexError> {
+    let evaluated = checked.evaluated();
+    // A failure outcome, the cascade refusal among them, writes no mutation
+    // and so withholds and reserves nothing.
+    if evaluated.validation_request().cascade_reserve() == 0 || evaluated.mutations().is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let partition = checked.attempt().commit_intent().pending().partition_key();
+    let reserve = cascade_write_reserve(
+        checked.resolved(),
+        checked.attempt().input_facts(),
+        partition,
+    )?;
+    let hidden = evaluated.validation_request().hidden_cascade_targets();
+    let deletes: BTreeSet<IndexEntryKey> = cascade_predecessor_index_deletes(
+        checked.resolved(),
+        evaluated,
+        checked.current(),
+        partition,
+    )?
+    .into_iter()
+    .filter(|(_, _, target)| hidden.contains(target))
+    .map(|(key, _, _)| key)
+    .collect();
+    let withheld: Vec<bool> = entries
+        .iter()
+        .map(|entry| matches!(entry, IndexEntryMutationV1::Delete(key) if deletes.contains(key)))
+        .collect();
+    if withheld.iter().filter(|withheld| **withheld).count() != deletes.len() {
+        return Err(CommandIndexError::internal_defect());
+    }
+    Ok((reserve, withheld))
+}
+
 fn prepare_sequence_free_write_set(
     intent: &CommitIntent,
     affected_targets: AffectedIndexEpochTargets,
@@ -935,6 +1003,7 @@ fn prepare_sequence_free_write_set(
     index_entries: Vec<IndexEntryMutationV1>,
     index_epochs: Vec<IndexEpochAdvanceV1>,
     vector_evidence: Vec<VectorEvidenceTransitionPlanV1>,
+    withholding: CascadeWithholdingV1<'_>,
 ) -> SequenceFreeWriteSetPreparation {
     let shape = match ValidatedCommandWriteSetShapeV1::new_with_vector_evidence(
         intent,
@@ -948,11 +1017,12 @@ fn prepare_sequence_free_write_set(
         Err(_) => return SequenceFreeWriteSetPreparation::Integrity,
     };
     match classify_sequence_free_write_set_sizing(
-        command_write_set_upper_bound_with_vector_evidence_v1(
+        command_write_set_upper_bound_with_cascade_reserve_v1(
             shape.intent(),
             shape.index_entries(),
             shape.index_epochs(),
             shape.vector_evidence(),
+            withholding,
         ),
     ) {
         SequenceFreeWriteSetSizing::Fits(bound) => SequenceFreeWriteSetPreparation::Ready(
@@ -1017,6 +1087,13 @@ where
             };
             epoch_advances.push(advance);
         }
+        // A cascade's children are withheld from the sizing and charged at
+        // each relationship's reserve (ADR-0424 Amendment 7).
+        let Ok((reserve, withheld_entries)) = cascade_withholding(&checked, &entry_mutations)
+        else {
+            drop(checked);
+            return CheckedReserveDecision::Integrity;
+        };
         let write_plan = match prepare_sequence_free_write_set(
             checked.attempt().commit_intent(),
             affected_targets.clone(),
@@ -1024,15 +1101,10 @@ where
             entry_mutations.clone(),
             epoch_advances,
             vector_evidence.clone(),
+            CascadeWithholdingV1::new(&reserve, &withheld_entries),
         ) {
             SequenceFreeWriteSetPreparation::Ready(write_plan) => *write_plan,
             SequenceFreeWriteSetPreparation::CapacityUnavailable => {
-                if let Some(slot) = checked.hidden_cascade_slot() {
-                    return match checked.reject_for_cascade_refusal(slot) {
-                        Some(rerun) => CheckedReserveDecision::CascadeRefusal(Box::new(rerun)),
-                        None => CheckedReserveDecision::Integrity,
-                    };
-                }
                 drop(checked);
                 return CheckedReserveDecision::OwnWriteSetExceedsCap;
             }
@@ -1482,14 +1554,44 @@ fn cascade_index_reserve(
     facts: &riffdb_invariant::CommandTargetFacts,
     command_partition: &PartitionKey,
 ) -> Result<CascadeIndexReserve, CommandIndexError> {
-    let plan = resolved.plan();
-    let schema = resolved.bundle().bundle().schema();
     let mut reserve = CascadeIndexReserve::default();
     let add = |total: usize, value: usize| {
         total
             .checked_add(value)
             .ok_or_else(CommandIndexError::internal_defect)
     };
+    for (limit, child, partition) in cascade_relationships(resolved, facts, command_partition)? {
+        let indexes = child.indexes().len();
+        let target_bytes = partition
+            .as_bytes()
+            .len()
+            .checked_add(INDEX_RANGE_TARGET_FIXED_BYTES_V1)
+            .and_then(|bytes| bytes.checked_add(MAX_INDEX_EPOCH_POSITION_BYTES_V1))
+            .and_then(|bytes| bytes.checked_mul(indexes))
+            .ok_or_else(CommandIndexError::internal_defect)?;
+        reserve.targets = add(reserve.targets, limit)?;
+        reserve.deltas = add(
+            reserve.deltas,
+            limit
+                .checked_mul(indexes)
+                .ok_or_else(CommandIndexError::internal_defect)?,
+        )?;
+        reserve.generation_targets = add(reserve.generation_targets, indexes)?;
+        reserve.generation_bytes = add(reserve.generation_bytes, target_bytes)?;
+    }
+    Ok(reserve)
+}
+
+/// Every delete binding's cascade relationships: `maximum + 1`, the child
+/// entity and the partition its index entries are stored under.
+fn cascade_relationships<'a>(
+    resolved: &'a ResolvedExecutablePlan,
+    facts: &riffdb_invariant::CommandTargetFacts,
+    command_partition: &PartitionKey,
+) -> Result<Vec<(usize, &'a riffdb_contract_ir::EntitySchema, PartitionKey)>, CommandIndexError> {
+    let plan = resolved.plan();
+    let schema = resolved.bundle().bundle().schema();
+    let mut relationships = Vec::new();
     for plan_index in facts.binding_plan_indices() {
         let binding = plan
             .bindings()
@@ -1503,17 +1605,19 @@ fn cascade_index_reserve(
             .iter()
             .find(|check| check.binding() == binding.id())
             .ok_or_else(CommandIndexError::internal_defect)?;
-        let DeleteCheckModeV1::Cascade { relationships } = check.mode() else {
+        let DeleteCheckModeV1::Cascade {
+            relationships: cascade,
+        } = check.mode()
+        else {
             continue;
         };
-        for relationship in relationships {
+        for relationship in cascade {
             let limit = usize::from(relationship.maximum())
                 .checked_add(1)
                 .ok_or_else(CommandIndexError::internal_defect)?;
             let child = schema
                 .entity(relationship.source_entity())
                 .ok_or_else(CommandIndexError::internal_defect)?;
-            let indexes = child.indexes().len();
             let partition = owning_partition_key(
                 schema,
                 command_partition,
@@ -1521,25 +1625,10 @@ fn cascade_index_reserve(
                     .aggregate_for_entity(child.id())
                     .ok_or_else(CommandIndexError::internal_defect)?,
             )?;
-            let target_bytes = partition
-                .as_bytes()
-                .len()
-                .checked_add(INDEX_RANGE_TARGET_FIXED_BYTES_V1)
-                .and_then(|bytes| bytes.checked_add(MAX_INDEX_EPOCH_POSITION_BYTES_V1))
-                .and_then(|bytes| bytes.checked_mul(indexes))
-                .ok_or_else(CommandIndexError::internal_defect)?;
-            reserve.targets = add(reserve.targets, limit)?;
-            reserve.deltas = add(
-                reserve.deltas,
-                limit
-                    .checked_mul(indexes)
-                    .ok_or_else(CommandIndexError::internal_defect)?,
-            )?;
-            reserve.generation_targets = add(reserve.generation_targets, indexes)?;
-            reserve.generation_bytes = add(reserve.generation_bytes, target_bytes)?;
+            relationships.push((limit, child, partition));
         }
     }
-    Ok(reserve)
+    Ok(relationships)
 }
 
 impl IndexDerivationBuilder {
@@ -2199,51 +2288,11 @@ fn derive_grammar_v1_indexes(
         }
     }
     builder.deriving_cascade = builder.reserved;
-    for (target, observation) in request
-        .cascade_targets()
-        .iter()
-        .zip(current.cascade_predecessors())
+    for (key, generation, _) in
+        cascade_predecessor_index_deletes(resolved, evaluated, current, command_partition)?
     {
-        let EntityObservation::Present(record) = observation else {
-            return Err(CommandIndexError::internal_defect());
-        };
-        let mutation = evaluated
-            .mutations()
-            .iter()
-            .find(|mutation| mutation.target() == target)
-            .ok_or_else(CommandIndexError::internal_defect)?;
-        if !mutation.is_delete() {
-            return Err(CommandIndexError::internal_defect());
-        }
-        let entity = bundle
-            .schema()
-            .entity(target.entity_type_id())
-            .ok_or_else(CommandIndexError::internal_defect)?;
-        let normalized_cascade = match resolved.forward_shim() {
-            Some(shim) => Some(
-                shim.normalize_stored_record_to_active(active_validated, record)
-                    .map_err(|_| CommandIndexError::internal_defect())?,
-            ),
-            None => None,
-        };
-        let cascade_fields = normalized_cascade
-            .as_ref()
-            .map_or_else(|| record.fields(), StoredEntityRecordV1::fields);
-        let owner_aggregate = bundle
-            .schema()
-            .aggregate_for_entity(entity.id())
-            .ok_or_else(CommandIndexError::internal_defect)?;
-        let owner_partition =
-            owning_partition_key(bundle.schema(), command_partition, owner_aggregate)?;
-        for index in entity.indexes() {
-            let old_values = index_values(index, cascade_fields)?;
-            let old_key = index
-                .key_schema()
-                .encode_index(&old_values, target.key().clone())
-                .map_err(|_| CommandIndexError::internal_defect())?;
-            builder.push_entry(IndexEntryMutationV1::Delete(old_key))?;
-            insert_generation(index, &old_values, &owner_partition, &mut builder)?;
-        }
+        builder.push_entry(IndexEntryMutationV1::Delete(key))?;
+        builder.insert_target(generation)?;
     }
     builder.finish()
 }
@@ -2319,12 +2368,116 @@ fn covered_values(
         .map_err(|_| CommandIndexError::internal_defect())
 }
 
-fn insert_generation(
+/// Every cascade predecessor's index deletes, each with the index-epoch
+/// target it advances and the predecessor it deletes, in cascade target
+/// order.
+fn cascade_predecessor_index_deletes<'a>(
+    resolved: &ResolvedExecutablePlan,
+    evaluated: &'a EvaluatedCommand,
+    current: &TransactionCurrentState,
+    command_partition: &PartitionKey,
+) -> Result<Vec<(IndexEntryKey, PartitionIndexTarget, &'a EntityTarget)>, CommandIndexError> {
+    let active_validated = resolved.active_bundle();
+    let bundle = active_validated.bundle();
+    let mut deletes = Vec::new();
+    for (target, observation) in evaluated
+        .validation_request()
+        .cascade_targets()
+        .iter()
+        .zip(current.cascade_predecessors())
+    {
+        let EntityObservation::Present(record) = observation else {
+            return Err(CommandIndexError::internal_defect());
+        };
+        let mutation = evaluated
+            .mutations()
+            .iter()
+            .find(|mutation| mutation.target() == target)
+            .ok_or_else(CommandIndexError::internal_defect)?;
+        if !mutation.is_delete() {
+            return Err(CommandIndexError::internal_defect());
+        }
+        let entity = bundle
+            .schema()
+            .entity(target.entity_type_id())
+            .ok_or_else(CommandIndexError::internal_defect)?;
+        let normalized_cascade = match resolved.forward_shim() {
+            Some(shim) => Some(
+                shim.normalize_stored_record_to_active(active_validated, record)
+                    .map_err(|_| CommandIndexError::internal_defect())?,
+            ),
+            None => None,
+        };
+        let cascade_fields = normalized_cascade
+            .as_ref()
+            .map_or_else(|| record.fields(), StoredEntityRecordV1::fields);
+        let owner_aggregate = bundle
+            .schema()
+            .aggregate_for_entity(entity.id())
+            .ok_or_else(CommandIndexError::internal_defect)?;
+        let owner_partition =
+            owning_partition_key(bundle.schema(), command_partition, owner_aggregate)?;
+        for index in entity.indexes() {
+            let old_values = index_values(index, cascade_fields)?;
+            let old_key = index
+                .key_schema()
+                .encode_index(&old_values, target.key().clone())
+                .map_err(|_| CommandIndexError::internal_defect())?;
+            deletes.push((
+                old_key,
+                generation_target(index, &old_values, &owner_partition)?,
+                target,
+            ));
+        }
+    }
+    Ok(deletes)
+}
+
+/// The cascade children a command's delete bindings may stage, reserved at
+/// each relationship's declared maximum from the plan, the schema and the
+/// submitted roots alone (ADR-0424 Amendment 7).
+fn cascade_write_reserve(
+    resolved: &ResolvedExecutablePlan,
+    facts: &riffdb_invariant::CommandTargetFacts,
+    command_partition: &PartitionKey,
+) -> Result<Vec<CascadeDeleteReserveV1>, CommandIndexError> {
+    let schema = resolved.active_bundle().bundle().schema();
+    let mut reserve = Vec::new();
+    for (limit, child, partition) in cascade_relationships(resolved, facts, command_partition)? {
+        let child = schema
+            .entity(child.id())
+            .ok_or_else(CommandIndexError::internal_defect)?;
+        let productions = schema
+            .vector_production_specs()
+            .iter()
+            .filter(|spec| spec.entity() == child.id())
+            .count();
+        reserve.push(CascadeDeleteReserveV1::new(
+            limit,
+            child.id(),
+            child.primary_key().maximum_encoded_bytes(),
+            child
+                .indexes()
+                .iter()
+                .map(|index| index.key_schema().maximum_encoded_bytes())
+                .collect(),
+            child
+                .indexes()
+                .iter()
+                .map(|index| PartitionIndexTarget::new(partition.clone(), index.id()))
+                .collect(),
+            productions,
+            partition.as_bytes().len(),
+        ));
+    }
+    Ok(reserve)
+}
+
+fn generation_target(
     index: &IndexSchema,
     values: &[CanonicalValue],
     partition: &PartitionKey,
-    builder: &mut IndexDerivationBuilder,
-) -> Result<(), CommandIndexError> {
+) -> Result<PartitionIndexTarget, CommandIndexError> {
     if values.len() != index.key_schema().components().len() {
         return Err(CommandIndexError::internal_defect());
     }
@@ -2340,7 +2493,16 @@ fn insert_generation(
     if storage.index_id() != ir_prefix.index_id() || storage.as_bytes() != ir_prefix.as_bytes() {
         return Err(CommandIndexError::internal_defect());
     }
-    builder.insert_target(PartitionIndexTarget::new(partition.clone(), index.id()))
+    Ok(PartitionIndexTarget::new(partition.clone(), index.id()))
+}
+
+fn insert_generation(
+    index: &IndexSchema,
+    values: &[CanonicalValue],
+    partition: &PartitionKey,
+    builder: &mut IndexDerivationBuilder,
+) -> Result<(), CommandIndexError> {
+    builder.insert_target(generation_target(index, values, partition)?)
 }
 
 fn push_storage_prefix_component(
@@ -3133,6 +3295,7 @@ contract DeleteRestrict version 1 {
             entries,
             Vec::new(),
             Vec::new(),
+            CascadeWithholdingV1::NONE,
         )
     }
 

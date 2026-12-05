@@ -19,11 +19,10 @@ use riffdb_contract_ir::{
 };
 use riffdb_policy::AuthorizedCommandRowPolicyContextV1;
 use riffdb_storage_api::{
-    EntityObservationPosition, IndexRangeTarget, MAX_STAGED_WRITE_BYTES, SnapshotCascadeCutOff,
-    SnapshotCascadeDecision, SnapshotObservationDecider, SnapshotPolicyEvidence, SnapshotRequest,
-    SnapshotRowVisibility, StorageError, StorageErrorKind, StoredEntityRecordV1,
-    TransactionCurrentPolicyLookupV1, TransactionCurrentPolicyRequestV1,
-    TransactionCurrentPolicyStateV1,
+    EntityObservationPosition, IndexRangeTarget, SnapshotCascadeCutOff, SnapshotCascadeDecision,
+    SnapshotObservationDecider, SnapshotPolicyEvidence, SnapshotRequest, SnapshotRowVisibility,
+    StorageError, StorageErrorKind, StoredEntityRecordV1, TransactionCurrentPolicyLookupV1,
+    TransactionCurrentPolicyRequestV1, TransactionCurrentPolicyStateV1,
 };
 use riffdb_types::{CanonicalRecord, CapabilityRowPolicyOperationV1, EntityTypeId, PartitionKey};
 
@@ -453,8 +452,6 @@ pub(crate) struct ObservationDecider<'a> {
     /// target order; empty for a read that continues no discovery.
     cascade_groups: &'a [CascadeGroup],
     cascade: Vec<CascadeGroupState>,
-    cascade_bytes: usize,
-    held_hidden_bytes: usize,
     positions: Option<CommandPolicyPositions>,
     entries: Vec<ObservationEntry>,
     unread_ranges: Vec<IndexRangeTarget>,
@@ -463,12 +460,11 @@ pub(crate) struct ObservationDecider<'a> {
     discovery_changed: bool,
 }
 
-/// The real delete records one cascade binding's predecessors stage so far
-/// (ADR-0424 Amendment 2 item 4).
+/// Whether an undeletable hidden child cut off one cascade binding
+/// (ADR-0424 Amendment 4). Held prior images are bounded by the declared
+/// maxima, never by a byte cut-off (ADR-0424 Amendment 7).
 #[derive(Clone, Copy, Default)]
 struct CascadeGroupState {
-    bytes: usize,
-    hidden_bytes: usize,
     cut: bool,
 }
 
@@ -542,8 +538,6 @@ impl<'a> ObservationDecider<'a> {
             shown_deletes,
             cascade_groups: &[],
             cascade: Vec::new(),
-            cascade_bytes: 0,
-            held_hidden_bytes: 0,
             positions: None,
             entries: Vec::new(),
             unread_ranges: Vec::new(),
@@ -570,15 +564,6 @@ impl<'a> ObservationDecider<'a> {
     /// The decisions of the finished read. Decided cascade predecessors are
     /// rechecked like any protected observation.
     pub(crate) fn into_read(self) -> ObservationRead {
-        #[cfg(feature = "test-fixtures")]
-        if let (Some(context), false) = (self.context, self.cascade_groups.is_empty()) {
-            count_cascade_read(
-                context
-                    .internal_authority()
-                    .internal_principal()
-                    .capability_id(),
-            );
-        }
         let verdict = if !self.binds_protected && self.entries.is_empty() {
             ObservationVerdict::Proceed(ObservationDecisions::default())
         } else if self.refused {
@@ -660,8 +645,6 @@ impl SnapshotObservationDecider for ObservationDecider<'_> {
         self.refused = false;
         self.discovery_changed = false;
         self.cascade = vec![CascadeGroupState::default(); self.cascade_groups.len()];
-        self.cascade_bytes = 0;
-        self.held_hidden_bytes = 0;
         if !self.binds_protected || !self.require_capability {
             return Ok(());
         }
@@ -783,7 +766,6 @@ impl SnapshotObservationDecider for ObservationDecider<'_> {
         &mut self,
         index: usize,
         record: &StoredEntityRecordV1,
-        semantic_bytes: usize,
         evidence: &mut dyn SnapshotPolicyEvidence,
     ) -> Result<SnapshotCascadeDecision, StorageError> {
         let group = self
@@ -845,69 +827,19 @@ impl SnapshotObservationDecider for ObservationDecider<'_> {
         } else {
             (false, true)
         };
-        // Item 4: every predecessor stages a real delete record. When the
-        // records staged so far pass the staged write bound, the most recent
-        // binding that holds a hidden predecessor is cut off and answers its
-        // cascade refusal, releasing its held prior images; later bindings
-        // continue under the same bound. Visible-only cascades stay with the
-        // read-state and staging bounds.
+        // Amendment 7: a held hidden prior image is charged in no write bound
+        // and cuts off nothing; it is bounded by the cascade's declared
+        // maximum. Only an undeletable hidden child cuts off its binding
+        // (Amendment 4).
         let state = self.cascade.get_mut(group).ok_or_else(invariant)?;
-        state.bytes = state
-            .bytes
-            .checked_add(semantic_bytes)
-            .ok_or_else(invariant)?;
-        if hidden {
-            state.hidden_bytes = state
-                .hidden_bytes
-                .checked_add(semantic_bytes)
-                .ok_or_else(invariant)?;
-            self.held_hidden_bytes = self
-                .held_hidden_bytes
-                .checked_add(semantic_bytes)
-                .ok_or_else(invariant)?;
-        }
-        self.cascade_bytes = self
-            .cascade_bytes
-            .checked_add(semantic_bytes)
-            .ok_or_else(invariant)?;
         let mut cut_offs = Vec::new();
-        if !deletable && !self.cascade[group].cut {
-            let state = &mut self.cascade[group];
+        if !deletable && !state.cut {
             state.cut = true;
-            self.cascade_bytes -= state.bytes;
-            self.held_hidden_bytes -= state.hidden_bytes;
             let group = &self.cascade_groups[group];
             cut_offs.push(SnapshotCascadeCutOff {
                 binding: group.slot,
                 positions: group.positions.clone(),
             });
-        }
-        while self.cascade_bytes > MAX_STAGED_WRITE_BYTES {
-            let Some(cut) = (0..=group).rev().find(|candidate| {
-                let state = &self.cascade[*candidate];
-                state.hidden_bytes > 0 && !state.cut
-            }) else {
-                break;
-            };
-            let state = &mut self.cascade[cut];
-            state.cut = true;
-            self.cascade_bytes -= state.bytes;
-            self.held_hidden_bytes -= state.hidden_bytes;
-            let group = &self.cascade_groups[cut];
-            cut_offs.push(SnapshotCascadeCutOff {
-                binding: group.slot,
-                positions: group.positions.clone(),
-            });
-        }
-        #[cfg(feature = "test-fixtures")]
-        if let Some(context) = self.context {
-            record_hidden_cascade_high_water(
-                context
-                    .internal_authority()
-                    .internal_principal()
-                    .capability_id(),
-                self.held_hidden_bytes,
-            );
         }
         Ok(SnapshotCascadeDecision {
             visibility: if hidden {
@@ -1081,75 +1013,6 @@ pub fn changed_observation_rechecks_for_test(capability: riffdb_types::Capabilit
         .iter()
         .find(|(candidate, _)| *candidate == capability)
         .map_or(0, |(_, count)| *count)
-}
-
-#[cfg(feature = "test-fixtures")]
-static CASCADE_READS: std::sync::Mutex<Vec<(riffdb_types::CapabilityId, u64)>> =
-    std::sync::Mutex::new(Vec::new());
-
-#[cfg(feature = "test-fixtures")]
-fn count_cascade_read(capability: riffdb_types::CapabilityId) {
-    let mut counts = CASCADE_READS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match counts
-        .iter_mut()
-        .find(|(candidate, _)| *candidate == capability)
-    {
-        Some((_, count)) => *count += 1,
-        None => counts.push((capability, 1)),
-    }
-}
-
-/// Count of decided cascade predecessor reads under `capability`. Each
-/// attempt of a delete reads its cascade once, so this is fixture-only
-/// evidence of how many read sets a command's answer was decided across;
-/// keyed by capability so tests running on other threads never share a
-/// count.
-#[cfg(feature = "test-fixtures")]
-#[doc(hidden)]
-#[must_use]
-pub fn cascade_reads_for_test(capability: riffdb_types::CapabilityId) -> u64 {
-    CASCADE_READS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .iter()
-        .find(|(candidate, _)| *candidate == capability)
-        .map_or(0, |(_, count)| *count)
-}
-
-#[cfg(feature = "test-fixtures")]
-static HIDDEN_CASCADE_HIGH_WATER: std::sync::Mutex<Vec<(riffdb_types::CapabilityId, usize)>> =
-    std::sync::Mutex::new(Vec::new());
-
-#[cfg(feature = "test-fixtures")]
-fn record_hidden_cascade_high_water(capability: riffdb_types::CapabilityId, bytes: usize) {
-    let mut marks = HIDDEN_CASCADE_HIGH_WATER
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match marks
-        .iter_mut()
-        .find(|(candidate, _)| *candidate == capability)
-    {
-        Some((_, mark)) => *mark = (*mark).max(bytes),
-        None => marks.push((capability, bytes)),
-    }
-}
-
-/// The most bytes of hidden cascade predecessors any read under
-/// `capability` held for their delete records at once (ADR-0424
-/// Amendment 2). Fixture-only evidence of the cut-off, keyed by capability
-/// so tests running on other threads never share a value.
-#[cfg(feature = "test-fixtures")]
-#[doc(hidden)]
-#[must_use]
-pub fn hidden_cascade_high_water_for_test(capability: riffdb_types::CapabilityId) -> usize {
-    HIDDEN_CASCADE_HIGH_WATER
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .iter()
-        .find(|(candidate, _)| *candidate == capability)
-        .map_or(0, |(_, bytes)| *bytes)
 }
 
 /// Decides a scripted test snapshot's present rows as a storage read view

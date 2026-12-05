@@ -126,18 +126,23 @@ of it counts against the command's read-state size. Against the count limits
 work) every cascade counts at its declared maximum plus one children, whether
 or not the parent has any, so padding the visible reads or writes up to a
 limit cannot reveal a hidden child. A delete past a count limit answers
-`ResourceLimit` even with no children. Those parts stay bounded by the
-cascade's declared maximum and the contract's graph bound. If deleting the children would take the command past
-its write limit while any of them is hidden, the delete takes the cascade's
-declared refusal, the same outcome as too many children, and writes nothing. It
-never answers `ResourceLimit` or a storage failure there. The cascade refusal
-is the only answer hidden children can change, and it is an accepted
-inference: a caller who can delete can bound a hidden subtree's aggregate size
-by varying the visible children and watching for the refusal. The refusal over
-the declared maximum counts hidden children too, so a caller who can create
-and delete visible children can learn a hidden count up to that maximum. It
-still never learns which children are hidden or their fields. A cascade
-whose children are all visible keeps its existing limits. A hidden child the
+`ResourceLimit` even with no children. A hidden child's stored image is not
+counted against the command's write limits either: the evaluated-command size,
+the write-set size and the staged-write size. Against the write-set and
+staged-write sizes every cascade instead counts its declared maximum plus one
+deletes, each at the largest key, index entries and vector evidence its child
+entity can have, whether or not the parent has any children. A delete records
+only keys, never the deleted image, so this covers what the hidden children
+write. A delete whose visible writes plus that reserve pass a write limit
+answers `ResourceLimit` with nothing written, whatever the hidden children
+hold. The same reserve counts each child's vector evidence against the
+command's target limit. Hidden children stay bounded by the cascade's
+declared maximum, their images by that maximum times the child's largest row,
+and the contract's graph bound. The refusal over the declared maximum counts
+hidden children, so a caller who can create and delete visible children can
+learn a hidden count up to that maximum. That is the only inference hidden
+children allow: the caller never learns which children are hidden, their
+fields or their size. A hidden child the
 principal may not delete also takes the cascade's declared refusal, never
 `AuthorizationDenied`; a visible child it may not delete is still refused with
 `AuthorizationDenied`.
