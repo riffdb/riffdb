@@ -324,6 +324,39 @@ and stepping the padding down reads the exact hidden count without deleting anyt
    delete's reads to the largest size that still deletes with no hidden child, and the same
    delete with 1 and with 12 hidden children at that margin gives the same answer.
 
+### Amendment 6: a cascade reserves its declared maximum against the count bounds (proposed)
+
+Amendment 5 left the per-command count bounds counting discovered children. The read-target and
+read-dependency counts (4,096 each) count every discovered child, so a caller who pads visible
+targets to just under 4,096 sees no hidden child delete and one answer `ResourceLimit`. Deleting a
+child also derives index work the compiler does not bound for cascades: its static proof adds each
+relationship's maximum to the validation-target count (65,535) but adds no child index deltas, no
+entity mutations, and runtime checks those positions against 4,096, not 65,535. A child therefore
+also counts against the entity-mutation bound (4,096), the index-delta bound (4,096), the index
+work-unit and validation-position bounds, and the affected index-epoch targets and their state
+bytes. The first child of a relationship adds its index-epoch targets, so even presence shows.
+
+1. **Reserve.** At admission, a request's cascade discovery reserves its worst case, computed from
+   the plan, the schema and the submitted roots alone: for each cascade range with entry limit
+   `maximum + 1` over child entity `C`, `maximum + 1` read targets, read dependencies and entity
+   mutations, and the index entry deltas, work units, validation positions, affected index-epoch
+   targets and state bytes that deleting `maximum + 1` rows of `C` derives at most. Each bound is
+   checked against the visible count plus the reserve, in place of the children actually
+   discovered, so every answer depends only on visible targets and declared maxima.
+2. **Correction to Amendment 5 item 1.** For these counts the children are not outside the bound:
+   they are charged at the declared maximum, inside it. Amendment 5 stands for the read-state bytes.
+   Its item 2 also over-states the bound: discovery reads `maximum + 1` per relationship and root,
+   which can pass DEL-004's 256; the reserve uses that exact figure.
+3. **Consequence.** A cascade delete whose visible counts plus its reserve exceed a bound answers
+   `ResourceLimit`, writing nothing, even when the parent has no children. A cascade with few
+   visible targets is unaffected.
+4. **Stored formats unchanged.** Every structural cap stays 4,096 or as today; the reserve keeps the
+   actual counts within them. No storage key, record or envelope changes.
+5. **Proof.** At the commit crate's public boundary under group durability, RED before WP-1022
+   lands this amendment: `hidden_cascade_children_never_tip_a_count_bound` pads a visible delete to
+   the largest read-target count that still deletes with no hidden child, and does the same at the
+   index-delta bound; at each margin 0, 1 and 12 hidden children give the same answer.
+
 ## Options considered
 
 1. **Refuse the whole command on any hidden row:** no masking and no retry, but `AuthorizationDenied`
