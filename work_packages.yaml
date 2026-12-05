@@ -45686,3 +45686,41 @@ work_packages:
     interface_safety: No option, flag or request field can raise or skip an expression depth bound, and no source reaches a panic or abort in a front end.
     scale: Expression trees and every recursion over them are bounded by 32 levels, tracked in constant work per operator while parsing.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-12-05'
+    requirements_satisfied: [RQL-001, RQL-005, CMP-010, CMP-011, CMP-012]
+    evidence: >-
+      In crates/riffdb-cli/tests/language_front_end_regressions.rs, each RED test was run against
+      unpatched code first and then un-ignored in its fix commit (OBL-0426-1 to 7):
+      index_option_after_unknown_field_is_a_diagnostic_not_a_panic and
+      contract_explain_reports_unknown_index_field_instead_of_aborting (panic at hir.rs, explain
+      exit 101, now RDB-C004), reference_arity_mismatch_is_a_diagnostic_not_a_panic (panic at
+      schema_lowering.rs, now RDB-C018),
+      expression_at_the_parser_nesting_limit_is_not_an_internal_invariant (internal RDB-C023, now
+      RDB-S006 under the one depth rule), string_literal_control_escapes_survive_canonical_formatting
+      (canonical-text RDB-QS diagnostic, now compiles),
+      literal_type_mismatch_points_at_the_literal (0..0, now the literal, matching
+      fixtures/riffql/literal-type-mismatch.snapshot) and
+      long_predicate_operator_chain_is_refused_not_a_stack_overflow (child aborted with a stack
+      overflow, now refused). riffdbd_refuses_an_over_deep_riffql_expression_and_stays_up
+      (OBL-0426-8) runs a real riffdbd: with the RiffQL parser reverted, query check lost the
+      transport as the daemon aborted; patched, query check answers RDB-QS006, module deploy
+      RDB-QUERY-0101, and the daemon keeps serving. Independent review then found three more
+      front-end gaps, each fixed RED first: a migration require chain aborted
+      riffdb application check (long_migration_require_chain_is_refused_not_a_stack_overflow,
+      now RDB-S006 in the migration file); row-policy expressions still counted a leaf as zero
+      and parentheses as one (row_policy_expression_depth_counts_like_contract_ir); and a folded
+      -9223372036854775808 counted two parser levels for one IR constant
+      (folded_i64_minimum_counts_one_level_like_its_ir_constant). ADR-0426 Amendment 1, accepted
+      2026-12-05, records the row-policy boundary and the decimal-context limit of the fold; its
+      decimal case found an IR depth refusal inside a command reported at the command name, now
+      located at the expression (RED at CreateBudget, GREEN at the value, in the same test). A
+      canonical-form mismatch on module deploy is a contained internal failure, not
+      RDB-QUERY-0101 (catalog unit test).
+      contract_explain_locates_a_diagnostic_at_its_path_line_and_column proves explain locations.
+      Deep-input tests run on a 2 MiB thread or a re-executed child. ./scripts/acceptance --wp
+      WP-1024 passed 22 of 23 steps; nextest ran 8019 tests with 8012 passed, and the 5 failures
+      and 2 timeouts, all in server, replication and release-fixture suites this package does
+      not touch, passed when re-run alone. ./scripts/check-generated passes at every commit of the
+      package.
