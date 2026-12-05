@@ -25,6 +25,8 @@ const ORDERED_PER_ROUND: u64 = 320;
 const LOWERED_SCHEDULED_TRANSITIONS: u64 = 512;
 const COMMITS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("commits");
 const COMMAND_LOCATORS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("command_locators");
+/// Allocations, each emitting one event no destination delivers.
+const ALLOCATIONS: u64 = 64;
 /// Kind byte of a provenance row: exactly one per command.
 const PROVENANCE_KIND: u8 = 2;
 
@@ -117,6 +119,92 @@ async fn crash_at(point: &str) -> TestResult<()> {
             return Err(failure(format!(
                 "reopen {reopen}: a clean close left acknowledged commands past the \
                  materialized tail {materialized}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The segments the database's checkpoints wrote with the rows their writer
+/// derived, per the derivation evidence.
+fn writer_row_segments(database: &Database) -> TestResult<u64> {
+    Ok(database
+        .derivation_evidence()?
+        .iter()
+        .filter_map(|line| line.strip_prefix("checkpoint_segments writer_rows="))
+        .filter_map(|rest| rest.split(' ').next()?.parse::<u64>().ok())
+        .sum())
+}
+
+// req: TXN-042, REC-001
+/// ADR-0420 Amendment 3: a same-process checkpoint writes the locator rows
+/// its writer derived from each segment's manifest, and they are exactly the
+/// rows of the segment: one provenance row per command tiling the sequence
+/// space, every row naming a present segment, and every acknowledged
+/// command's retry resolving from its own idempotency row after a reopen
+/// that re-derives nothing for them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_checkpoint_writes_exactly_the_rows_its_writer_derived() -> TestResult<()> {
+    let mut database = Database::new("locator-writer-rows", Profile::Standard)?;
+    let daemon = database.spawn_with_scheduled_transitions(LOWERED_SCHEDULED_TRANSITIONS)?;
+    let address = daemon.address()?;
+    database.bootstrap_and_deploy(address).await?;
+    let mut acknowledged = Vec::new();
+    while writer_row_segments(&database)? == 0 {
+        if database.next_command >= MAX_LOAD_COMMANDS {
+            return Err(failure("no checkpoint wrote the rows its writer derived"));
+        }
+        acknowledged.extend(database.write(address, ORDERED_PER_ROUND, false).await?);
+    }
+    daemon.shutdown()?;
+    let materialized = locators_match_commits(&database.database, "after the checkpoint")?;
+    if materialized == 0 {
+        return Err(failure("the checkpoint materialized no command"));
+    }
+    let daemon = database.spawn(None)?;
+    let address = daemon.address()?;
+    database.verify_recovered(address, &acknowledged).await?;
+    daemon.shutdown()?;
+    Ok(())
+}
+
+/// Lines of the database's derivation evidence that began a count of the
+/// whole undelivered outbox backlog.
+fn backlog_counts(database: &Database) -> TestResult<usize> {
+    Ok(database
+        .derivation_evidence()?
+        .iter()
+        .filter(|line| line.as_str() == "outbox_backlog_count")
+        .count())
+}
+
+// req: REC-005
+/// ADR-0420 Amendment 1 item 6: startup does no history-proportional outbox
+/// work. With no outbox destination every event stays undelivered, so the
+/// backlog grows with history; a restart reaches readiness, and closes,
+/// without counting it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn readiness_after_a_restart_walks_no_outbox_backlog() -> TestResult<()> {
+    let mut database = Database::new("outbox-backlog-readiness", Profile::Standard)?;
+    let daemon = database.spawn(None)?;
+    let address = daemon.address()?;
+    database.bootstrap_and_deploy(address).await?;
+    database.write(address, WRITERS as u64, false).await?;
+    let allocated = database.allocate(address, ALLOCATIONS).await?;
+    if allocated.len() != usize::try_from(ALLOCATIONS)? {
+        return Err(failure("every allocation must commit an undelivered event"));
+    }
+    daemon.shutdown()?;
+    let before = backlog_counts(&database)?;
+    for restart in 1..=2 {
+        let daemon = database.spawn(None)?;
+        daemon.address()?;
+        daemon.shutdown()?;
+        let after = backlog_counts(&database)?;
+        if after != before {
+            return Err(failure(format!(
+                "restart {restart}: {} outbox backlog count(s) between start and close",
+                after - before
             )));
         }
     }

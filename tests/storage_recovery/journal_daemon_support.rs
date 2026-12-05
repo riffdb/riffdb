@@ -48,6 +48,8 @@ pub(crate) const SCHEDULED_CHECKPOINT_TRANSITIONS: &str =
     "RIFFDB_TEST_SCHEDULED_CHECKPOINT_TRANSITIONS";
 /// The file an armed in-place kill point names itself in before aborting.
 pub(crate) const KILL_MARKER: &str = "RIFFDB_TEST_KILL_MARKER";
+/// Every spawned daemon appends its derived-row evidence here (test fixtures).
+pub(crate) const DERIVATION_EVIDENCE: &str = "RIFFDB_TEST_DERIVATION_EVIDENCE";
 pub(crate) const MAX_RETAINED_LINES: usize = 4_096;
 pub(crate) const PROCESS_START_TIMEOUT: Duration = Duration::from_secs(120);
 pub(crate) const PROCESS_STOP_TIMEOUT: Duration = Duration::from_secs(120);
@@ -318,6 +320,17 @@ impl Database {
     pub(crate) fn spawn_with_scheduled_transitions(&self, transitions: u64) -> TestResult<Daemon> {
         let transitions = transitions.to_string();
         Daemon::spawn(self, &[(SCHEDULED_CHECKPOINT_TRANSITIONS, &transitions)])
+    }
+
+    /// The derived-row evidence every daemon of this database appended: one
+    /// line per checkpoint that wrote locator rows and per outbox backlog
+    /// count, in order. Absent means none.
+    pub(crate) fn derivation_evidence(&self) -> TestResult<Vec<String>> {
+        match std::fs::read_to_string(self.root.join("derivation-evidence.log")) {
+            Ok(text) => Ok(text.lines().map(str::to_owned).collect()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Where an armed in-place kill point writes `<point>:<trigger>` just
@@ -1263,6 +1276,7 @@ impl Daemon {
             .env_remove(IN_PLACE_ANCHOR_FAILPOINT)
             .env_remove(SCHEDULED_CHECKPOINT_TRANSITIONS)
             .env_remove(KILL_MARKER)
+            .env(DERIVATION_EVIDENCE, root.join("derivation-evidence.log"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

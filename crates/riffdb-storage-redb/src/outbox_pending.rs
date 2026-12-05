@@ -384,6 +384,7 @@ pub(crate) fn undelivered_page(
 /// The number of undelivered events in `access`: a paged count of states 1
 /// to 3, proportional to the backlog.
 pub(crate) fn undelivered_count(access: &RedbReadAccess) -> Result<u64, StorageError> {
+    crate::derivation_evidence::outbox_backlog_count();
     let mut count = 0_u64;
     for state in STATES {
         let end = [state + 1];

@@ -48,6 +48,8 @@ impl SharedRedb {
         let mut command_count = 0_usize;
         let mut audit_count = 0_usize;
         let mut encoded_bytes = 0_usize;
+        // Segments written with the writer's rows and decoded ones (Amendment 3).
+        let mut segment_rows_by_source = [0_usize; 2];
         // The batch is one redb transaction: no state between two of its frames
         // is durable or visible. The physical roots, including the terminal
         // receipt the history index resolves, are therefore validated in full
@@ -227,6 +229,7 @@ impl SharedRedb {
                     // written in this transaction. A segment this writer
                     // built carries the rows it derived from its manifest;
                     // any other is decoded from the frame's canonical bytes.
+                    segment_rows_by_source[usize::from(staged_rows.is_none())] += 1;
                     if let Some(rows) = staged_rows {
                         crate::journal::apply_commits_stub_with_rows(
                             &transaction,
@@ -364,6 +367,10 @@ impl SharedRedb {
         for outcome in carried.committed_now(&self.hold_advance_offers) {
             crate::source_turn_evidence::hold_advance(&outcome.hold, "checkpoint");
         }
+        crate::derivation_evidence::checkpoint_segments(
+            segment_rows_by_source[0],
+            segment_rows_by_source[1],
+        );
         #[cfg(test)]
         crate::changelog_v3_journal::recovery_crash_edge("checkpoint-committed");
         Ok(())
