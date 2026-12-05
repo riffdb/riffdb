@@ -851,8 +851,9 @@ async fn recovery_restore_authorizes_before_staging_and_hides_missing_backup_nam
 
 // A restore that names a backup the root does not hold (an operator typo), or
 // a retired name, is refused before any receipt as the non-retryable
-// validation failure. It must leave the live database able to take later
-// backups and to restart.
+// validation failure, whether it restores the backup alone or replays an
+// archive onto it. Neither drains the database: the same connection keeps
+// answering, and the live database still takes later backups and restarts.
 // req: REC-001
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ready_restore_of_a_missing_backup_name_keeps_backups_and_restart_working() -> TestResult<()>
@@ -867,6 +868,13 @@ async fn ready_restore_of_a_missing_backup_name_keeps_backups_and_restart_workin
     // A typo is refused before any receipt as the non-retryable validation
     // failure; no operation exists for it afterwards.
     refuse_restore_without_receipt(
+        &mut client,
+        &authenticated,
+        BackupNameV1::new("no-such-backup")?,
+        riffdb_errors::ValidationCode::NotFound,
+    )
+    .await?;
+    refuse_archive_restore_without_receipt(
         &mut client,
         &authenticated,
         BackupNameV1::new("no-such-backup")?,
@@ -904,6 +912,13 @@ async fn ready_restore_of_a_missing_backup_name_keeps_backups_and_restart_workin
         return Err(test_failure("the backup was not retired"));
     }
     refuse_restore_without_receipt(
+        &mut client,
+        &authenticated,
+        retired.clone(),
+        riffdb_errors::ValidationCode::Retired,
+    )
+    .await?;
+    refuse_archive_restore_without_receipt(
         &mut client,
         &authenticated,
         retired,
@@ -1097,6 +1112,39 @@ async fn refuse_restore_without_receipt(
     .map_err(|_| test_failure("RestoreOfflineBackup of an unusable name timed out"))?;
     expect_name_refusal("RestoreOfflineBackup", answer.map(drop), cause)?;
     expect_no_receipt(client, restore.operation_id(), authenticated).await
+}
+
+/// Starts an archive restore onto `backup_name` and asserts the same
+/// non-retryable validation refusal at `backup_name` (field 3 of
+/// `RestoreArchivedBackupRequest`), with no operation receipt written.
+async fn refuse_archive_restore_without_receipt(
+    client: &mut RiffDbClient,
+    authenticated: &CallMetadata,
+    backup_name: BackupNameV1,
+    cause: riffdb_errors::ValidationCode,
+) -> TestResult<()> {
+    let operation_id = generate_offline_maintenance_operation_id()?;
+    let answer =
+        timeout(
+            RPC_TIMEOUT,
+            client.restore_archived_backup(
+                v1::RestoreArchivedBackupRequest {
+                    request_id: fresh_request_id_bytes()?,
+                    operation_id: operation_id.into_bytes().to_vec(),
+                    backup_name: backup_name.as_str().to_owned(),
+                    replacement_confirmation:
+                        v1::OfflineMaintenanceReplacementConfirmation::AllowReplaceNonemptyTarget
+                            as i32,
+                    archive_name: "nightly-archive".to_owned(),
+                    stop_at_sequence: None,
+                },
+                authenticated,
+            ),
+        )
+        .await
+        .map_err(|_| test_failure("RestoreArchivedBackup of an unusable name timed out"))?;
+    expect_name_refusal("RestoreArchivedBackup", answer.map(drop), cause)?;
+    expect_no_receipt(client, operation_id, authenticated).await
 }
 
 /// Asserts the ADR-0050 backup-name refusal: the non-retryable validation

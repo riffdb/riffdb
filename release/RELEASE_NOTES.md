@@ -986,7 +986,10 @@ are not part of the `v0.2.5` artifacts.
   (`RDB-LOG-0004`, `CorruptData`, `receipt_reconciliation`). The restore is now
   refused before any receipt is written, as the non-retryable
   `validation_failed` (`not_found` or `retired`), and the database keeps
-  serving. A store that an earlier build left with such a failed restore receipt opens
+  serving. An archive restore (`riffdb storage restore --archive`) of such a
+  name wrote its receipt and drained the database to offline before failing
+  closed; it is now refused the same way, with no receipt and no drain. A
+  store that an earlier build left with such a failed restore receipt opens
   again: a failed-closed restore that resolved no backup manifest binds no
   artifact, so startup no longer requires its backup. See
   `docs/backup-restore.md`.

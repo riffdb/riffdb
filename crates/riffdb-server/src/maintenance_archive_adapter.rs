@@ -142,6 +142,26 @@ fn admit_candidate(
             if !controller.lifecycle.maintenance_start_available() {
                 return Err(OfflineMaintenanceStartPortError::Unavailable);
             }
+            // ADR-0050 amendment decision 3: a backup name with no published
+            // backup, or a retired one, is refused before any receipt or
+            // drain, exactly as for an ordinary restore.
+            if let Some(refusal) = storage
+                .ordinary_ref()
+                .backup_name_refusal(
+                    riffdb_types::OfflineMaintenanceOperationKind::RestoreBackup,
+                    candidate.backup_name(),
+                )
+                .map_err(|e| {
+                    map_start_read_error(
+                        controller,
+                        id,
+                        riffdb_types::OfflineMaintenanceOperationKind::RestoreBackup,
+                        e,
+                    )
+                })?
+            {
+                return Err(backup_name_refused(refusal));
+            }
             match storage
                 .create_or_read_archive_receipt(&candidate)
                 .map_err(|e| {

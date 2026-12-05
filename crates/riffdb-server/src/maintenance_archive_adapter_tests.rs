@@ -48,6 +48,9 @@ fn controller() -> (
     let (storage, _) =
         RedbMaintenanceStorage::open(dir.path().join("database.redb"), dir.path().join("backups"))
             .unwrap();
+    // The candidate's backup name holds a published entry, so admission
+    // passes the name check (ADR-0050 amendment decision 3).
+    std::fs::create_dir(dir.path().join("backups").join("backup")).unwrap();
     let (sender, receiver) = maintenance_trigger_channel();
     let controller = MaintenanceController::new(
         shared_maintenance_storage(storage),
@@ -208,6 +211,33 @@ async fn archive_admission_persists_before_trigger_and_exact_retry_has_one_drive
             .unwrap()
             .unwrap(),
         stored
+    );
+}
+
+// ADR-0050 amendment decision 3: an archive restore onto a name with no
+// published backup is refused for its name before any receipt or trigger.
+#[test]
+fn archive_admission_of_an_unpublished_backup_name_is_refused_before_a_receipt() {
+    let (dir, controller, mut receiver) = controller();
+    std::fs::remove_dir(dir.path().join("backups").join("backup")).unwrap();
+    let (request, receipt) = candidate(4, "archive");
+    assert_eq!(
+        admit_candidate(&controller, request, receipt, credential()),
+        Err(OfflineMaintenanceStartPortError::BackupNameRefused(
+            riffdb_service::OfflineMaintenanceBackupNameRefusal::NotFound
+        ))
+    );
+    assert!(receiver.try_recv().is_err());
+    assert!(
+        controller
+            .storage
+            .write()
+            .unwrap()
+            .ordinary_mut()
+            .unwrap()
+            .read_archive_receipt(id(4))
+            .unwrap()
+            .is_none()
     );
 }
 

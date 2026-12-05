@@ -271,7 +271,8 @@ caller, grant authority, satisfy an approval, or prove the backup is safe.
 
 On a ready database, a restore whose name holds no published backup (a
 mistyped name, or one never created) or names a retired backup is refused
-before any receipt is written, as the non-retryable `validation_failed`
+before any receipt is written and before the database drains, whether it is a
+`backup restore` or an archive restore (`storage restore --archive`), as the non-retryable `validation_failed`
 with the cause `not_found` or `retired`. Nothing durable records the refused request, and the
 database keeps serving, taking backups and restarting. Check the name and
 start a new restore. A restore receipt that failed closed before it resolved
@@ -555,6 +556,10 @@ ordinary restore when the archive RPC is unavailable.
 
 Accepted and uncertain output contains the maintenance operation ID. Poll it
 using `backup operation`; rerunning `storage restore` generates a new ID.
+A backup name with no published backup, or a retired one, is refused before
+any receipt or drain as `validation_failed` with the cause `not_found` or
+`retired`, exactly as for `backup restore`; `backup operation` finds no
+receipt for its operation ID.
 Archive status includes `archive_restore.archive_name`, the requested stop,
 and, once resolved, `backup_application_frontier` and `restored_frontier`.
 The latter has independent application and administration positions. An absent
