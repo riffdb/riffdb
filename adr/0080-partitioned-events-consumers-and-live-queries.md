@@ -12,8 +12,8 @@
 - **WP-416 reactive-module clarification accepted:** 2026-08-02
 - **WP-417 durable-consumer clarification accepted:** 2026-08-02
 - **WP-420 contextual-subscription clarification accepted:** 2026-08-03
-- **Causation-token capability binding amendment:** Proposed 2026-12-05;
-  direction chosen by the maintainer in session, exact text not yet accepted
+- **Causation-token capability binding amendment:** Accepted 2026-12-05;
+  maintainer, in session: exact text accepted as it stands at 969b680bc
 
 ## Context
 
@@ -338,7 +338,7 @@ the exact `ConsumeContextualSubscription` permission. Reaction additionally
 requires the exact target command permission; contextual authority never
 implies standalone stream, query, or command authority.
 
-### Proposed amendment: the causation token binds the capability that pulled the item
+### Amendment: the causation token binds the capability that pulled the item
 
 The WP-420 clarification binds the causation token to the "principal and
 capability revision". That wording is ambiguous, and the implementation reads
