@@ -4273,7 +4273,7 @@ alone exceeded the accepted 16 MiB aggregate cap. The commit candidate maps only
 that origin-specific case to `CapacityUnavailable` and the existing public
 `StorageUnavailable`: Pending stays byte-identical, no sequence or graph is
 written, readiness remains true, and the coordinator is neither stopped nor
-fenced. (Proposed, ADR-0039 Amendment 1: when the result sizes one command's
+fenced. (ADR-0039 Amendment 1: when the result sizes one command's
 own frozen write plan, which no retry can shrink, the executor instead answers
 the non-retryable `ResourceLimit` with the same guarantees. Group or batch
 capacity, storage capacity refusals and any multi-command producer keep

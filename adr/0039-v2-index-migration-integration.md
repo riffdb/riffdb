@@ -19,6 +19,7 @@
 - **Exact text accepted:** 2026-07-22
 - **Accepted:** 2026-07-22
 - **Acceptance reference:** `21a8cfb`
+- **Amendment 1 accepted:** maintainer, in session, 2026-12-05: exact text accepted as it stands at 6ec212f2e.
 - **Requires:** ADR-0004, ADR-0006, ADR-0007, ADR-0011, ADR-0016,
   ADR-0022, ADR-0023, ADR-0030, ADR-0035, and ADR-0038
 - **Amends:** ADR-0004 pre-sequence capacity reservation,
@@ -697,9 +698,9 @@ decision authorizes only the exact interfaces and package reconciliation stated
 here; it waives no dependency, acceptance command, or later human-review
 trigger.
 
-## Amendment 1 — a write set over the cap on its own is a resource limit (Proposed 2026-12-05)
+## Amendment 1 — a write set over the cap on its own is a resource limit (accepted 2026-12-05; exact text accepted in session at 6ec212f2e)
 
-- **Status:** Proposed. Implementation waits for acceptance of this exact text.
+- **Status:** Accepted 2026-12-05. Exact text accepted in session at 6ec212f2e.
 - **Amends:** the capacity-result mapping in Decision and SPEC Section 9.6.
 - **Package:** WP-1022 implements it after acceptance.
 
