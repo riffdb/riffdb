@@ -616,3 +616,75 @@ with `StorageUnavailable`, holding 3612.2 MiB at its last sample.
 | wp1015 sustained | about 2,100,000 | 60, 32, 33 | 42120, 42492, 44044 | 63, 64, 75 |
 | main small | 20,000 | 795, 1337, 1178 | 138176, 137700, 137832 | 759881, 1301989, 1152643 |
 | main sustained (failed run) | about 630,000 | 37877, 35964, 35940 | 3087736, 3351096, 3415904 | 34573137, 35932697, 35906843 |
+
+## Fifth run
+
+The gate ran a fifth time on 2026-12-05 from 20:07 to 21:20 UTC on C3D:
+c3d-standard-8, 8 vCPU, AMD EPYC 9B14. It compared wp1015 `c8cabb412` against
+main `e8accb508`. wp1015 now sorts each checkpoint batch's locator rows and
+inserts them once. Its writer resolves the segment it seeded without a shape
+scan. Before this run, the host's trim, scrub, log rotation, package and
+tmpfiles timers, unattended upgrades and snap refresh were disabled. Before the
+device-counter and perf phases, a check confirmed that only the certificate and
+login-cache timers remained, no snap change was in progress, no container ran
+and the load average was below 0.5. It passed both times, at loads of 0.36 and
+0.33. Main's spread fell to between 0.4% and 2.4%.
+
+**Verdict: every throughput criterion fails.** Standard c32 is 5.0% below main,
+against a 1.2% spread, and Hardened c32 is 5.2% below. WP-1015 stays
+`awaiting_performance_gate`. Amendment 7 to ADR-0420 is proposed for the
+Standard cost.
+
+| Criterion | main median [min to max] | wp1015 median [min to max] | main spread | Delta | Result |
+|---|---:|---:|---:|---:|---|
+| Standard c32 docs/s | 6351 [6316 to 6393] | 6032 [6008 to 6195] | 1.2% | -5.0% | Fail |
+| Standard c32 p50 ms | 4.76 | 4.74 | 1.1% | -0.4% | Pass |
+| Standard c32 p99 ms | 7.60 | 7.64 | 2.2% | +0.5% | Pass |
+| Standard c1 docs/s | 775 [765 to 783] | 756 [752 to 764] | 2.3% | -2.5% | Fail |
+| Standard c1 p50 ms | 1.27 | 1.30 | 2.4% | +2.4% | Pass |
+| Standard c1 p99 ms | 1.66 | 1.72 | 9.6% | +3.6% | Pass |
+| Hardened c32 docs/s | 2387 [2379 to 2388] | 2264 [2229 to 2271] | 0.4% | -5.2% | Fail |
+| Hardened c32 p50 ms | 13.64 | 14.23 | 3.4% | +4.3% | Fail |
+| Hardened c32 p99 ms | 20.24 | 21.56 | 0.9% | +6.5% | Fail |
+| Hardened c1 docs/s | 310 [306 to 312] | 292 [289 to 298] | 1.9% | -5.8% | Fail |
+| Hardened c1 p50 ms | 3.18 | 3.34 | 2.2% | +5.0% | Fail |
+| Hardened c1 p99 ms | 4.18 | 4.33 | 8.6% | +3.6% | Pass |
+
+The table shows medians of five interleaved pairs. Reported metrics, wp1015
+against main:
+
+| Mode | Writer busy µs/doc | Commit µs/doc | Final apply µs/doc |
+|---|---|---|---|
+| Standard c32 | 139.1 vs 136.6 | 145.8 vs 134.2 | 43.4 vs 28.6 |
+| Standard c1 | 391.6 vs 377.5 | 700.8 vs 675.7 | 121.0 vs 62.6 |
+| Hardened c32 | 364.7 vs 342.6 | 221.7 vs 226.9 | none |
+| Hardened c1 | 2999.7 vs 2787.9 | 2598.9 vs 2435.8 | none |
+
+Device counters at Standard c32, 100,000 documents, two pairs:
+
+| Build | Device writes | Bytes written | Device write time |
+|---|---:|---:|---:|
+| main | 24,109 and 23,901 | 2.04 GB | 48.7 s and 49.0 s |
+| wp1015 | 24,881 and 25,036 | 2.02 GB | 64.0 s and 65.2 s |
+
+wp1015 wrote equal bytes but took 31% more device time.
+
+Checkpoint materialization at 300,000 documents took 19,954 to 20,168 ms over
+22 checkpoints, against 21,354 to 21,544 ms in the fourth run. Main took 11,119
+to 11,526 ms over 16.
+
+The wp1015 daemon ran 2,100,000 documents and exited 0 at 5247 docs/s, with
+p50 5.00 ms and p99 12.46 ms. Its RSS was 498.5 MiB at 100,000 documents,
+538.0 MiB at 500,000 and 553.5 MiB at 2,000,000, a ratio of 1.029. main failed
+again at about 627,000 documents, holding 3740 MiB.
+
+| Store | Readiness ms (three reopens) |
+|---|---|
+| wp1015 small | 32, 32, 32 |
+| wp1015 sustained | 46, 32, 33 |
+| main small | 796, 1338, 1242 |
+| main sustained (failed run) | 37625, 36150, 35734 |
+
+The Hardened writer still spends about 22 µs per document more than main. In
+the last local profile, the main remaining cost is the locator point reads,
+which open their tables inside the write transaction.
