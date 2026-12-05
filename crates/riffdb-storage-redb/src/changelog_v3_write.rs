@@ -362,6 +362,35 @@ impl CapturedImmediateWrite {
         &self,
         mutation: &crate::journal::JournalMutation,
     ) -> Result<(), StorageError> {
+        self.capture_journal_mutation(mutation)?;
+        crate::journal::apply_mutation(&self.transaction, mutation)
+            .map_err(|_| self.capture.refuse(StorageErrorKind::CorruptData))?;
+        if mutation.table() == crate::journal::JournalTable::Commits && mutation.value().is_some() {
+            crate::derivation_evidence::direct_segment(false);
+        }
+        Ok(())
+    }
+
+    /// As [`Self::apply_journal_mutation`] for a command segment this
+    /// transaction's writer built, writing the locator rows it derived from
+    /// the segment's manifest instead of decoding the segment again.
+    pub(crate) fn apply_command_segment(
+        &self,
+        mutation: &crate::journal::JournalMutation,
+        rows: &[crate::command_locators::LocatorRow],
+    ) -> Result<(), StorageError> {
+        self.capture_journal_mutation(mutation)?;
+        crate::journal::apply_commits_put_with_rows(&self.transaction, mutation, rows)
+            .map_err(|_| self.capture.refuse(StorageErrorKind::CorruptData))?;
+        crate::derivation_evidence::direct_segment(true);
+        Ok(())
+    }
+
+    /// Records the mutation's exact transaction-current before image.
+    fn capture_journal_mutation(
+        &self,
+        mutation: &crate::journal::JournalMutation,
+    ) -> Result<(), StorageError> {
         // Borrow before-images from the engine; capture checks bounds before
         // retaining any bytes. Do not allocate a copy of an untrusted row.
         let capture = || -> Result<(), StorageError> {
@@ -399,9 +428,7 @@ impl CapturedImmediateWrite {
                     .map_err(precommit_storage_error)
             }
         };
-        capture().map_err(|error| self.capture.refuse(error.kind()))?;
-        crate::journal::apply_mutation(&self.transaction, mutation)
-            .map_err(|_| self.capture.refuse(StorageErrorKind::CorruptData))
+        capture().map_err(|error| self.capture.refuse(error.kind()))
     }
 }
 

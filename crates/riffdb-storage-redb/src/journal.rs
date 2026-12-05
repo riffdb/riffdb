@@ -7488,6 +7488,29 @@ pub(crate) fn apply_commits_stub_with_rows(
     )
 }
 
+/// Inserts a command segment the writer of this transaction built, with the
+/// locator rows it derived from that segment's manifest (ADR-0420 decision 2
+/// and Amendment 4): a Hardened or direct-lane commit of the writer's own
+/// segment. Every received, recovered or replayed segment derives through
+/// [`apply_mutation`], which decodes and checks the canonical bytes.
+pub(crate) fn apply_commits_put_with_rows(
+    transaction: &redb::WriteTransaction,
+    mutation: &JournalMutation,
+    rows: &[crate::command_locators::LocatorRow],
+) -> Result<(), JournalIoError> {
+    if mutation.table() != JournalTable::Commits || mutation.value().is_none() {
+        return Err(JournalIoError::Corrupt);
+    }
+    apply_byte_mutation_with_canonical(
+        transaction,
+        COMMITS,
+        mutation.key(),
+        mutation.value(),
+        Some(SegmentRowsSource::Derived(rows)),
+        mutation.expected_hash(),
+    )
+}
+
 /// Where a fresh COMMITS row's locator rows come from: its canonical segment
 /// bytes, decoded and checked here, or the rows the writer already derived.
 #[derive(Clone, Copy)]

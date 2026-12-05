@@ -4345,15 +4345,15 @@ impl RedbWriteAccess {
         )
         .map_err(journal_storage_error)?;
         self.record_command_mutation(&mutation)?;
+        let rows: crate::composite_view::StagedLocatorRows = Arc::from(locator_rows);
         if let Some(transaction) = self.transaction.as_ref() {
-            transaction.apply_journal_mutation(&mutation)?;
+            transaction.apply_command_segment(&mutation, &rows)?;
         }
         if let Some(stage) = self.composite_stage.as_ref() {
             let mut stage = stage
                 .try_borrow_mut()
                 .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
             stage.apply_with_proven_current(&mutation, None)?;
-            let rows: crate::composite_view::StagedLocatorRows = Arc::from(locator_rows);
             stage.note_staged_segment(summary, Arc::clone(&rows));
             stage.stage_locator_rows(&rows)?;
         }

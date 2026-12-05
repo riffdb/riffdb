@@ -15,6 +15,20 @@ pub(crate) fn checkpoint_segments(_writer_rows: usize, _decoded: usize) {
     }
 }
 
+/// A direct (Hardened or direct-lane) commit wrote a command segment, with
+/// the rows its writer derived or by decoding the segment again.
+pub(crate) fn direct_segment(_writer_rows: bool) {
+    #[cfg(feature = "test-fixtures")]
+    note(format_args!(
+        "direct_segment {}",
+        if _writer_rows {
+            "writer_rows"
+        } else {
+            "decoded"
+        }
+    ));
+}
+
 /// A count of the whole undelivered outbox backlog began.
 pub(crate) fn outbox_backlog_count() {
     #[cfg(feature = "test-fixtures")]

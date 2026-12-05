@@ -794,8 +794,13 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // Renewed for WP-1015 (ADR-0420 Amendment 1): a received status put
         // passes its before-image so a missing prior OUTBOX_PENDING row is
         // refused as corruption. No source-table recipe changed.
+        // Renewed for WP-1015 (ADR-0420 Amendment 4): a direct commit of the
+        // writer's own segment applies the rows it derived, after the same
+        // before-image capture, now one shared helper; it opens only the
+        // COMMITS and engine-derived tables the decoding path already did.
+        // No source-table recipe changed.
         "changelog_v3_write.rs",
-        "f184b4830cc959132c650b3e3b314563caf8f04579c5b76fd38b17a6b175f696",
+        "97127c873dc878c548dea532f991e4e5ff3a153a41419bc76140b94ed3114392",
     ),
     (
         // Renewed for WP-998 (ADR-0399): `BYTE_TABLES` is now compiled only
@@ -928,9 +933,11 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // table recipe changed. Renewed for the WP-1015 gate fix: a staged
         // command segment keeps the locator rows the writer derived, for its
         // checkpoint to write without decoding the segment again; no table
-        // recipe changed.
+        // recipe changed. Renewed for ADR-0420 Amendment 4: a direct commit
+        // passes the writer's derived rows with its segment instead of
+        // decoding it; no table recipe changed.
         "store.rs",
-        "c57ff59c0a977302c137686ef62e81a1403079d9d2e85aa6a20bca8bd851b926",
+        "c607106790213196cdf4c27987a1f9c818051dd3f5f998c8b037d52de41f1a2b",
     ),
     (
         // Renewed for WP-978 (ADR-0399): `SourceCreation::LegacyFixture`,

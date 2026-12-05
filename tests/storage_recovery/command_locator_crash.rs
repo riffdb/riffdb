@@ -168,6 +168,41 @@ async fn a_checkpoint_writes_exactly_the_rows_its_writer_derived() -> TestResult
     Ok(())
 }
 
+// req: TXN-042, REC-001
+/// ADR-0420 Amendment 4: a Hardened commit writes the locator rows its
+/// writer derived from each segment's manifest instead of decoding the
+/// segment it just built, and they are exactly the rows of the segment, so
+/// every acknowledged command's retry resolves from its own row after a
+/// reopen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hardened_commit_writes_exactly_the_rows_its_writer_derived() -> TestResult<()> {
+    let mut database = Database::hardened("locator-hardened-writer-rows")?;
+    let daemon = database.spawn(None)?;
+    let address = daemon.address()?;
+    database.bootstrap_and_deploy(address).await?;
+    let acknowledged = database.write(address, ORDERED_PER_ROUND, false).await?;
+    daemon.shutdown()?;
+    let evidence = database.derivation_evidence()?;
+    let count = |line: &str| evidence.iter().filter(|seen| seen.as_str() == line).count();
+    let decoded = count("direct_segment decoded");
+    if decoded != 0 {
+        return Err(failure(format!(
+            "the Hardened writer decoded {decoded} segment(s) it had just built"
+        )));
+    }
+    if count("direct_segment writer_rows") == 0 {
+        return Err(failure("no Hardened commit wrote its writer's rows"));
+    }
+    if locators_match_commits(&database.database, "after Hardened commits")? == 0 {
+        return Err(failure("the Hardened commits wrote no command"));
+    }
+    let daemon = database.spawn(None)?;
+    let address = daemon.address()?;
+    database.verify_recovered(address, &acknowledged).await?;
+    daemon.shutdown()?;
+    Ok(())
+}
+
 /// Lines of the database's derivation evidence that began a count of the
 /// whole undelivered outbox backlog.
 fn backlog_counts(database: &Database) -> TestResult<usize> {
