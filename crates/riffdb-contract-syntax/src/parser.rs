@@ -751,6 +751,10 @@ fn bounded_expression(
 }
 
 /// Temporary bounded parser value for the closed row-policy expression grammar.
+///
+/// `depth` follows the one contract rule of [`ParsedExpression`]: a leaf is
+/// one level, `!`, a comparison, `in`, `is null` and `exists` each add one, and
+/// parentheses add none.
 pub(crate) struct ParsedRowPolicyExpression {
     syntax: Spanned<RowPolicyExpression>,
     depth: usize,
@@ -767,7 +771,7 @@ pub(crate) fn row_policy_literal(literal: Spanned<Literal>) -> ParsedRowPolicyEx
     let outer = literal.span;
     ParsedRowPolicyExpression {
         syntax: Spanned::new(RowPolicyExpression::Literal(literal), outer),
-        depth: 0,
+        depth: 1,
         nodes: 2,
     }
 }
@@ -777,7 +781,7 @@ pub(crate) fn row_policy_path(path: Spanned<Path>) -> ParsedRowPolicyExpression 
     let nodes = path.value.segments.len().saturating_add(2);
     ParsedRowPolicyExpression {
         syntax: Spanned::new(RowPolicyExpression::Path(path), outer),
-        depth: 0,
+        depth: 1,
         nodes,
     }
 }
@@ -791,7 +795,7 @@ pub(crate) fn row_policy_parenthesized(
             RowPolicyExpression::Parenthesized(Box::new(expression.syntax)),
             outer,
         ),
-        expression.depth.saturating_add(1),
+        expression.depth,
         expression.nodes.saturating_add(1),
     )
 }

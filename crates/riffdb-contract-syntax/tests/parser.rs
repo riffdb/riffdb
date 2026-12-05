@@ -1855,3 +1855,43 @@ contract RevealSyntax version 1 {
     assert_eq!(field.reveals.len(), 1);
     assert_eq!(field.reveals[0].value.segments[1].value, "digest");
 }
+
+fn row_policy_contract(predicate: &str) -> String {
+    ROW_POLICY_SURFACE.replacen(
+        "allow create when owner_id == principal.id",
+        &format!("allow create when {predicate}"),
+        1,
+    )
+}
+
+/// Row-policy expressions follow the one contract depth rule (ADR-0426
+/// decision 3): a leaf is one level, each operator one more, parentheses
+/// none. A comparison is two levels, so a chain of 31 comparisons is exactly
+/// 32 levels and one more crosses the bound, while parentheses never add a
+/// level. Row policies used to count a leaf as no level and each pair of
+/// parentheses as one.
+// req: CMP-010
+#[test]
+fn row_policy_expression_depth_counts_like_contract_ir() {
+    let comparisons = |terms: usize| vec!["owner_id == principal.id"; terms].join(" && ");
+    let refused = |predicate: &str| {
+        let diagnostics =
+            parse_contract(&row_policy_contract(predicate)).expect_err("33 levels must fail");
+        assert_eq!(
+            diagnostics.as_slice()[0].code(),
+            SyntaxDiagnosticCode::NestingLimit
+        );
+    };
+
+    assert!(parse_contract(&row_policy_contract(&comparisons(31))).is_ok());
+    refused(&comparisons(32));
+
+    // 25 parentheses around a 12-comparison chain stay 13 levels.
+    let parenthesized = format!("{}{}{}", "(".repeat(25), comparisons(12), ")".repeat(25));
+    assert!(parse_contract(&row_policy_contract(&parenthesized)).is_ok());
+
+    // Negation is an operator: 30 negations of a comparison are 32 levels.
+    let negated = |count: usize| format!("{}(owner_id == principal.id)", "!".repeat(count));
+    assert!(parse_contract(&row_policy_contract(&negated(30))).is_ok());
+    refused(&negated(31));
+}
