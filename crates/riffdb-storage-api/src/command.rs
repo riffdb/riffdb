@@ -1604,15 +1604,59 @@ fn charged_mutation_semantic_bytes(
     mutation.semantic_bytes()
 }
 
+/// The evaluated command's plan, read targets and dependencies. A held
+/// hidden cascade predecessor's target and its version dependency are
+/// withheld, and the cascade reserve charged in their place at each
+/// relationship's maximum child key (ADR-0424 Amendment 7), so the answer
+/// depends only on visible rows and the declared maxima.
 fn evaluated_fixed_semantic_bytes(
     plan: &ExecutablePlanRef,
     request: &ValidationReadRequest,
     dependencies: &ReadDependencies,
 ) -> Result<usize, StorageValueError> {
+    let mut withheld = 0usize;
+    let reserved = if request.cascade_reserve() == 0 {
+        0
+    } else {
+        let visible = request
+            .binding_targets()
+            .iter()
+            .chain(request.root_validation_targets())
+            .collect::<std::collections::BTreeSet<_>>();
+        for target in request.hidden_cascade_targets() {
+            withheld = withheld
+                .checked_add(target.semantic_bytes()?)
+                .ok_or(StorageValueError::SizeOverflow)?;
+            if !visible.contains(target)
+                && let Some(expected) = dependencies.entity_expectation(target)
+            {
+                withheld = withheld
+                    .checked_add(
+                        crate::ReadDependency::EntityObservation {
+                            target: target.clone(),
+                            expected,
+                        }
+                        .semantic_bytes()?,
+                    )
+                    .ok_or(StorageValueError::SizeOverflow)?;
+            }
+        }
+        // Each reserved child: its read target (key and 8) and a present
+        // version dependency (its target, a tag, and 1 + 8).
+        request
+            .cascade_reserve_key_bytes()
+            .checked_mul(2)
+            .and_then(|keys| {
+                keys.checked_add(request.cascade_reserve().checked_mul(8 + 8 + 1 + 1 + 8)?)
+            })
+            .ok_or(StorageValueError::SizeOverflow)?
+    };
     plan.semantic_bytes()
         .and_then(|value| value.checked_add(request.semantic_bytes().ok()?))
         .and_then(|value| value.checked_add(dependencies.semantic_bytes().ok()?))
         .and_then(|value| value.checked_add(4 + 4 + 4))
+        .and_then(|value| value.checked_sub(withheld))
+        .and_then(|value| value.checked_add(reserved))
         .ok_or(StorageValueError::SizeOverflow)
 }
 

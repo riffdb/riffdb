@@ -622,7 +622,7 @@ impl ReadDependency {
         }
     }
 
-    fn semantic_bytes(&self) -> Result<usize, StorageValueError> {
+    pub(crate) fn semantic_bytes(&self) -> Result<usize, StorageValueError> {
         match self {
             Self::EntityObservation { target, expected } => {
                 let expected_bytes = match expected {
@@ -1003,6 +1003,10 @@ pub struct SnapshotRequest {
     /// cascade children reserved against the read-target and dependency
     /// counts in place of those discovered (ADR-0424 Amendment 6).
     cascade_reserve: usize,
+    /// Each discovery range's entry limit times its child's maximum key
+    /// bytes, summed: the key bytes the reserve charges in place of the
+    /// held hidden children's keys (ADR-0424 Amendment 7).
+    cascade_reserve_key_bytes: usize,
     indexed_selection: Option<IndexedSelectionRequest>,
 }
 
@@ -1092,6 +1096,7 @@ impl SnapshotRequest {
             range_entry_limits,
             discovery_ranges: Vec::new(),
             cascade_reserve: 0,
+            cascade_reserve_key_bytes: 0,
             indexed_selection: None,
         })
     }
@@ -1105,6 +1110,10 @@ impl SnapshotRequest {
     /// dependency counts in place of the children discovered (ADR-0424
     /// Amendment 6).
     ///
+    /// Each target carries its child entity's maximum encoded key bytes; the
+    /// reserve charges the evaluated-command bound at those keys in place of
+    /// the held hidden children's (ADR-0424 Amendment 7).
+    ///
     /// # Errors
     ///
     /// Returns `IdentityMismatch` for a target that is not one of this
@@ -1113,33 +1122,46 @@ impl SnapshotRequest {
     /// reserve.
     pub fn with_cascade_discovery_ranges(
         mut self,
-        targets: &[IndexRangeTarget],
+        targets: &[(IndexRangeTarget, usize)],
     ) -> Result<Self, StorageValueError> {
         if !self.discovery_ranges.is_empty() || self.indexed_selection.is_some() {
             return Err(StorageValueError::IdentityMismatch);
         }
         let mut positions = targets
             .iter()
-            .map(|target| {
+            .map(|(target, key_bytes)| {
                 self.range_targets
                     .binary_search(target)
+                    .map(|position| (position, *key_bytes))
                     .map_err(|_| StorageValueError::IdentityMismatch)
             })
             .collect::<Result<Vec<_>, _>>()?;
         positions.sort_unstable();
-        if positions.windows(2).any(|pair| pair[0] == pair[1]) {
+        if positions.windows(2).any(|pair| pair[0].0 == pair[1].0) {
             return Err(StorageValueError::Duplicate);
         }
-        let reserve = positions.iter().try_fold(0usize, |total, position| {
-            total
-                .checked_add(self.range_entry_limits[*position])
-                .ok_or(StorageValueError::SizeOverflow)
-        })?;
+        let (reserve, key_bytes) = positions
+            .iter()
+            .try_fold(
+                (0usize, 0usize),
+                |(children, keys), (position, key_bytes)| {
+                    let limit = self.range_entry_limits[*position];
+                    Some((
+                        children.checked_add(limit)?,
+                        keys.checked_add(limit.checked_mul(*key_bytes)?)?,
+                    ))
+                },
+            )
+            .ok_or(StorageValueError::SizeOverflow)?;
         if self.cascade_targets.len() > reserve {
             return Err(StorageValueError::LimitExceeded);
         }
-        self.discovery_ranges = positions;
+        self.discovery_ranges = positions
+            .into_iter()
+            .map(|(position, _)| position)
+            .collect();
         self.cascade_reserve = reserve;
+        self.cascade_reserve_key_bytes = key_bytes;
         Ok(self)
     }
 
@@ -1258,6 +1280,8 @@ struct CascadeWithholding {
     discovery_ranges: Vec<usize>,
     /// The request's cascade reserve (ADR-0424 Amendment 6).
     reserve: usize,
+    /// The reserve's summed maximum child key bytes (ADR-0424 Amendment 7).
+    reserve_key_bytes: usize,
 }
 
 impl CascadeWithholding {
@@ -1265,6 +1289,7 @@ impl CascadeWithholding {
         Self {
             discovery_ranges: request.discovery_ranges.clone(),
             reserve: request.cascade_reserve,
+            reserve_key_bytes: request.cascade_reserve_key_bytes,
             ..Self::default()
         }
     }
@@ -2269,6 +2294,7 @@ impl ReadSnapshot {
             held_cascade: self.cascade_withholding.held.clone(),
             unread_cascade: self.cascade_withholding.unread.clone(),
             cascade_reserve: self.cascade_withholding.reserve,
+            cascade_reserve_key_bytes: self.cascade_withholding.reserve_key_bytes,
         }
     }
 }
@@ -2403,6 +2429,7 @@ pub struct ValidationReadRequest {
     held_cascade: Vec<usize>,
     unread_cascade: Vec<usize>,
     cascade_reserve: usize,
+    cascade_reserve_key_bytes: usize,
 }
 
 impl ValidationReadRequest {
@@ -2490,6 +2517,12 @@ impl ValidationReadRequest {
             &self.cascade_targets,
             &self.range_targets,
         )
+    }
+
+    /// The reserve's summed maximum child key bytes, charged in place of the
+    /// held hidden children's keys (ADR-0424 Amendment 7).
+    pub(crate) const fn cascade_reserve_key_bytes(&self) -> usize {
+        self.cascade_reserve_key_bytes
     }
 }
 
@@ -3785,7 +3818,7 @@ mod builder_tests {
             .expect("cascade discovery request");
             if discovery {
                 request = request
-                    .with_cascade_discovery_ranges(std::slice::from_ref(&range))
+                    .with_cascade_discovery_ranges(&[(range.clone(), 16)])
                     .expect("discovery range");
             }
             let mut snapshot = ReadSnapshotBuilder::new(&request, None).expect("builder");
@@ -3833,7 +3866,10 @@ mod builder_tests {
         assert_eq!(
             request
                 .clone()
-                .with_cascade_discovery_ranges(&[range_target(IndexId::new(9).expect("index"))])
+                .with_cascade_discovery_ranges(&[(
+                    range_target(IndexId::new(9).expect("index")),
+                    16
+                )])
                 .err(),
             Some(StorageValueError::IdentityMismatch),
             "only the request's own ranges are discovery"

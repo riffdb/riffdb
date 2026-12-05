@@ -239,7 +239,7 @@ fn sequence_free_semantic_shape_is_the_single_plan_validation_authority() {
         "validate_affected_epoch_coverage(",
         "validate_post_image_bindings(",
         "validate_vector_evidence_plans(intent, &vector_evidence)?;",
-        "projected_atomic_semantic_breakdown(\n            intent,\n            &index_entries,\n            &index_epochs,\n            &vector_evidence,\n        )?",
+        "projected_atomic_semantic_breakdown(\n            intent,\n            &index_entries,\n            &index_epochs,\n            &vector_evidence,\n            &cascade_semantics,\n        )?",
         "let shape = ValidatedCommandWriteSetShapeV1::new(",
         "Ok(Self::from_validated_shape(shape, encoded_upper_bound))",
         "pub fn from_validated_shape(",

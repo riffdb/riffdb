@@ -127,11 +127,12 @@ work) every cascade counts at its declared maximum plus one children, whether
 or not the parent has any, so padding the visible reads or writes up to a
 limit cannot reveal a hidden child. A delete past a count limit answers
 `ResourceLimit` even with no children. A hidden child's stored image is not
-counted against the command's write limits either: the evaluated-command size,
-the write-set size and the staged-write size. Against the write-set and
-staged-write sizes every cascade instead counts its declared maximum plus one
-deletes, each at the largest key, index entries and vector evidence its child
-entity can have, whether or not the parent has any children. A delete records
+counted against the command's write limits either, nor is its key or read
+dependency: the evaluated-command size, the write-set size and the
+staged-write size. Against those sizes every cascade instead counts its
+declared maximum plus one deletes, each at the largest key, read dependency,
+index entries and vector evidence its child entity can have, whether or not
+the parent has any children. A delete records
 only keys, never the deleted image, so this covers what the hidden children
 write. A delete whose visible writes plus that reserve pass a write limit
 answers `ResourceLimit` with nothing written, whatever the hidden children
@@ -140,12 +141,12 @@ command's target limit. Hidden children stay bounded by the cascade's
 declared maximum, their images by that maximum times the child's largest row,
 and the contract's graph bound. The refusal over the declared maximum counts
 hidden children, so a caller who can create and delete visible children can
-learn a hidden count up to that maximum. That is the only inference hidden
-children allow: the caller never learns which children are hidden, their
-fields or their size. A hidden child the
-principal may not delete also takes the cascade's declared refusal, never
-`AuthorizationDenied`; a visible child it may not delete is still refused with
-`AuthorizationDenied`.
+learn a hidden count up to that maximum. A hidden child the principal may not
+delete also takes the cascade's declared refusal, never `AuthorizationDenied`,
+so the refusal can also show that such a child exists; a visible child it may
+not delete is still refused with `AuthorizationDenied`. Both are occupancy
+inferences from the cascade refusal. The caller never learns which children
+are hidden, their fields, their versions or their size.
 
 Commands may still learn that a key is occupied: from a `create` binding's
 duplicate outcome, an initialized binding's refusal, a unique conflict, a

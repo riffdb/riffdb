@@ -2435,6 +2435,8 @@ pub struct ValidatedCommandWriteSetShapeV1 {
     index_entries: Vec<IndexEntryMutationV1>,
     index_epochs: Vec<IndexEpochAdvanceV1>,
     vector_evidence: Vec<VectorEvidenceTransitionPlanV1>,
+    withholding: crate::CascadeWithholdingV1,
+    cascade_semantics: CascadeSemanticChargeV1,
     semantic_classes: CommandWriteClassBreakdownV1,
 }
 
@@ -2466,6 +2468,34 @@ impl ValidatedCommandWriteSetShapeV1 {
         index_epochs: Vec<IndexEpochAdvanceV1>,
         vector_evidence: Vec<VectorEvidenceTransitionPlanV1>,
     ) -> Result<Self, StorageValueError> {
+        Self::new_with_cascade_reserve(
+            intent,
+            affected_targets,
+            affected_current,
+            index_entries,
+            index_epochs,
+            vector_evidence,
+            crate::CascadeWithholdingV1::none(),
+        )
+    }
+
+    /// Validates a complete sequence-free shape whose held hidden cascade
+    /// children are withheld from its semantic charge and each cascade
+    /// relationship's reserve charged in their place (ADR-0424 Amendment 7).
+    ///
+    /// # Errors
+    ///
+    /// Returns `LimitExceeded` when the visible writes plus the reserve pass
+    /// a staged write bound, and another error for a malformed shape.
+    pub fn new_with_cascade_reserve(
+        intent: &CommitIntent,
+        affected_targets: AffectedIndexEpochTargets,
+        affected_current: AffectedEpochCurrentState,
+        index_entries: Vec<IndexEntryMutationV1>,
+        index_epochs: Vec<IndexEpochAdvanceV1>,
+        vector_evidence: Vec<VectorEvidenceTransitionPlanV1>,
+        withholding: crate::CascadeWithholdingV1,
+    ) -> Result<Self, StorageValueError> {
         let validation = intent.evaluated().validation_request();
         let validation_target_count = validation
             .binding_targets()
@@ -2496,11 +2526,19 @@ impl ValidatedCommandWriteSetShapeV1 {
             &index_epochs,
         )?;
         validate_vector_evidence_plans(intent, &vector_evidence)?;
+        let cascade_semantics = CascadeSemanticChargeV1::new(
+            intent,
+            &index_entries,
+            &index_epochs,
+            &vector_evidence,
+            &withholding,
+        )?;
         let semantic_classes = projected_atomic_semantic_breakdown(
             intent,
             &index_entries,
             &index_epochs,
             &vector_evidence,
+            &cascade_semantics,
         )?;
         Ok(Self {
             intent: intent.clone(),
@@ -2509,6 +2547,8 @@ impl ValidatedCommandWriteSetShapeV1 {
             index_entries,
             index_epochs,
             vector_evidence,
+            withholding,
+            cascade_semantics,
             semantic_classes,
         })
     }
@@ -2517,6 +2557,13 @@ impl ValidatedCommandWriteSetShapeV1 {
     #[must_use]
     pub const fn intent(&self) -> &CommitIntent {
         &self.intent
+    }
+
+    /// Borrows the held hidden cascade children withheld from this shape's
+    /// charges and the reserve charged in their place.
+    #[must_use]
+    pub const fn cascade_withholding(&self) -> &crate::CascadeWithholdingV1 {
+        &self.withholding
     }
 
     /// Borrows the canonical affected prefix set.
@@ -2571,6 +2618,7 @@ struct CommandWriteSetPlanInnerV1 {
     index_entries: Vec<IndexEntryMutationV1>,
     index_epochs: Vec<IndexEpochAdvanceV1>,
     vector_evidence: Vec<VectorEvidenceTransitionPlanV1>,
+    cascade_semantics: CascadeSemanticChargeV1,
     charge: CommandWriteSetChargeV1,
 }
 
@@ -2638,6 +2686,8 @@ impl CommandWriteSetPlanV1 {
             index_entries,
             index_epochs,
             vector_evidence,
+            withholding: _,
+            cascade_semantics,
             semantic_classes: _,
         } = shape;
         Self(Arc::new(CommandWriteSetPlanInnerV1 {
@@ -2647,6 +2697,7 @@ impl CommandWriteSetPlanV1 {
             index_entries,
             index_epochs,
             vector_evidence,
+            cascade_semantics,
             charge,
         }))
     }
@@ -3064,6 +3115,7 @@ impl AtomicCommandRecordSet {
         let semantic_classes = atomic_semantic_breakdown(
             expected_pending,
             &evaluated.validation_request().hidden_cascade_targets(),
+            &write_plan.0.cascade_semantics,
             &entities,
             index_entries,
             index_epochs,
@@ -3755,6 +3807,7 @@ fn projected_atomic_semantic_breakdown(
     index_entries: &[IndexEntryMutationV1],
     index_epochs: &[IndexEpochAdvanceV1],
     vector_evidence: &[VectorEvidenceTransitionPlanV1],
+    cascade: &CascadeSemanticChargeV1,
 ) -> Result<CommandWriteClassBreakdownV1, StorageValueError> {
     let pending = intent.pending();
     let evaluated = intent.evaluated();
@@ -3870,25 +3923,31 @@ fn projected_atomic_semantic_breakdown(
         // the maximum assigned sequence transitions the state to Exhausted.
         9,
         pending.semantic_bytes()?,
-        entity_bytes
-            .checked_add(
-                vector_evidence
-                    .iter()
-                    .try_fold(0usize, |total, transition| {
-                        total
-                            .checked_add(transition.semantic_bytes()?)
-                            .ok_or(StorageValueError::SizeOverflow)
-                    })?,
-            )
-            .ok_or(StorageValueError::SizeOverflow)?
-            .checked_add(4)
-            .ok_or(StorageValueError::SizeOverflow)?,
-        index_bytes
-            .checked_add(4)
-            .ok_or(StorageValueError::SizeOverflow)?,
-        epoch_bytes
-            .checked_add(4)
-            .ok_or(StorageValueError::SizeOverflow)?,
+        cascade.entities.charge(
+            entity_bytes
+                .checked_add(
+                    vector_evidence
+                        .iter()
+                        .try_fold(0usize, |total, transition| {
+                            total
+                                .checked_add(transition.semantic_bytes()?)
+                                .ok_or(StorageValueError::SizeOverflow)
+                        })?,
+                )
+                .ok_or(StorageValueError::SizeOverflow)?
+                .checked_add(4)
+                .ok_or(StorageValueError::SizeOverflow)?,
+        )?,
+        cascade.index_entries.charge(
+            index_bytes
+                .checked_add(4)
+                .ok_or(StorageValueError::SizeOverflow)?,
+        )?,
+        cascade.index_epochs.charge(
+            epoch_bytes
+                .checked_add(4)
+                .ok_or(StorageValueError::SizeOverflow)?,
+        )?,
         outcome_bytes,
         event_bytes
             .checked_add(4)
@@ -3896,12 +3955,11 @@ fn projected_atomic_semantic_breakdown(
         event_bytes
             .checked_add(4)
             .ok_or(StorageValueError::SizeOverflow)?,
-        provenance_bytes,
-        commit_bytes,
+        cascade.provenance.charge(provenance_bytes)?,
+        cascade.commit.charge(commit_bytes)?,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 /// A mutation's staged image bytes: a held hidden cascade predecessor's
 /// delete stages no image and its prior image is charged in no write bound
 /// (ADR-0424 Amendment 7).
@@ -3922,6 +3980,7 @@ fn staged_image_len(
 fn atomic_semantic_breakdown(
     expected_pending: &crate::StoredPendingAdmissionV1,
     hidden: &[&EntityTarget],
+    cascade: &CascadeSemanticChargeV1,
     entities: &[CommittedEntityMutationV1],
     index_entries: &[IndexEntryMutationV1],
     index_epochs: &[IndexEpochAdvanceV1],
@@ -3977,15 +4036,207 @@ fn atomic_semantic_breakdown(
     CommandWriteClassBreakdownV1::new(
         9,
         expected_pending.semantic_bytes()?,
-        entity_bytes,
-        index_bytes,
-        epoch_bytes,
+        cascade.entities.charge(entity_bytes)?,
+        cascade.index_entries.charge(index_bytes)?,
+        cascade.index_epochs.charge(epoch_bytes)?,
         outcome.semantic_bytes()?,
         event_bytes,
         outbox_bytes,
-        provenance.semantic_bytes()?,
-        commit.semantic_bytes()?,
+        cascade.provenance.charge(provenance.semantic_bytes()?)?,
+        cascade.commit.charge(commit.semantic_bytes()?)?,
     )
+}
+
+/// One semantic class's held hidden cascade bytes, withheld, and its
+/// relationships' reserve, charged in their place (ADR-0424 Amendment 7).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct WithheldClassCharge {
+    withheld: usize,
+    reserved: usize,
+}
+
+impl WithheldClassCharge {
+    fn charge(self, actual: usize) -> Result<usize, StorageValueError> {
+        actual
+            .checked_sub(self.withheld)
+            .ok_or(StorageValueError::InvalidShape)?
+            .checked_add(self.reserved)
+            .ok_or(StorageValueError::SizeOverflow)
+    }
+
+    fn withhold(&mut self, bytes: usize) -> Result<(), StorageValueError> {
+        self.withheld = self
+            .withheld
+            .checked_add(bytes)
+            .ok_or(StorageValueError::SizeOverflow)?;
+        Ok(())
+    }
+
+    fn reserve(&mut self, count: usize, each: usize) -> Result<(), StorageValueError> {
+        self.reserved = count
+            .checked_mul(each)
+            .and_then(|bytes| self.reserved.checked_add(bytes))
+            .ok_or(StorageValueError::SizeOverflow)?;
+        Ok(())
+    }
+}
+
+/// A command's semantic charge for its held hidden cascade children: what
+/// each class withholds and what each relationship's reserve charges in its
+/// place, fixed before any sequence so the staged charge equals it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct CascadeSemanticChargeV1 {
+    entities: WithheldClassCharge,
+    index_entries: WithheldClassCharge,
+    index_epochs: WithheldClassCharge,
+    provenance: WithheldClassCharge,
+    commit: WithheldClassCharge,
+}
+
+impl CascadeSemanticChargeV1 {
+    fn new(
+        intent: &CommitIntent,
+        index_entries: &[IndexEntryMutationV1],
+        index_epochs: &[IndexEpochAdvanceV1],
+        vector_evidence: &[VectorEvidenceTransitionPlanV1],
+        withholding: &crate::CascadeWithholdingV1,
+    ) -> Result<Self, StorageValueError> {
+        let mut charge = Self::default();
+        let reserve = withholding.reserve();
+        if reserve.is_empty() {
+            return Ok(charge);
+        }
+        let withheld = crate::proto_codec::bounds::WithheldWrites::check(
+            intent,
+            index_entries,
+            index_epochs,
+            vector_evidence,
+            withholding,
+        )?;
+        let evaluated = intent.evaluated();
+        let binding = evaluated.post_image_schema_binding();
+        let hidden = evaluated.validation_request().hidden_cascade_targets();
+        for (mutation, _) in evaluated
+            .mutations()
+            .iter()
+            .zip(&withheld.mutations)
+            .filter(|(_, withheld)| **withheld)
+        {
+            let target = mutation.target();
+            charge
+                .entities
+                .withhold(committed_entity_semantic_bytes_from_len(
+                    ExpectedEntityState::Present(EntityVersion::first()),
+                    target,
+                    binding,
+                    staged_image_len(&hidden, target, mutation.is_delete(), 0),
+                )?)?;
+            charge.provenance.withhold(
+                target
+                    .semantic_bytes()?
+                    .checked_add(8)
+                    .ok_or(StorageValueError::SizeOverflow)?,
+            )?;
+        }
+        for (transition, _) in vector_evidence
+            .iter()
+            .zip(&withheld.vectors)
+            .filter(|(_, withheld)| **withheld)
+        {
+            charge.entities.withhold(transition.semantic_bytes()?)?;
+        }
+        for (entry, _) in index_entries
+            .iter()
+            .zip(&withheld.entries)
+            .filter(|(_, withheld)| **withheld)
+        {
+            charge.index_entries.withhold(entry.semantic_bytes()?)?;
+        }
+        for (advance, _) in index_epochs
+            .iter()
+            .zip(&withheld.epochs)
+            .filter(|(_, withheld)| **withheld)
+        {
+            charge.index_epochs.withhold(advance.semantic_bytes()?)?;
+        }
+        for dependency in evaluated.read_dependencies().as_slice() {
+            if let crate::ReadDependency::EntityObservation { target, expected } = dependency
+                && hidden.contains(&target)
+            {
+                charge.commit.withhold(read_dependency_semantic_bytes(
+                    target.key().as_bytes().len(),
+                    matches!(expected, ExpectedEntityState::Present(_)),
+                )?)?;
+            }
+        }
+
+        let binding_bytes = binding.semantic_bytes()?;
+        for relationship in reserve {
+            let children = relationship.children;
+            let target_bytes = relationship
+                .key_bytes
+                .checked_add(4 + 4)
+                .ok_or(StorageValueError::SizeOverflow)?;
+            // A key-only delete: its expected version, target, versions,
+            // binding and an empty image.
+            let entity = (1usize + 8)
+                .checked_add(target_bytes)
+                .and_then(|value| value.checked_add(8 + 8))
+                .and_then(|value| value.checked_add(binding_bytes))
+                .and_then(|value| value.checked_add(framed_bytes(0).ok()?))
+                .ok_or(StorageValueError::SizeOverflow)?;
+            charge.entities.reserve(children, entity)?;
+            // One evidence delete per production.
+            charge.entities.reserve(
+                children
+                    .checked_mul(relationship.vector_productions)
+                    .ok_or(StorageValueError::SizeOverflow)?,
+                target_bytes
+                    .checked_add(4 + 1)
+                    .ok_or(StorageValueError::SizeOverflow)?,
+            )?;
+            for index_key in &relationship.index_key_bytes {
+                charge.index_entries.reserve(
+                    children,
+                    framed_bytes(*index_key)?
+                        .checked_add(1)
+                        .ok_or(StorageValueError::SizeOverflow)?,
+                )?;
+            }
+            for target in &relationship.index_epochs {
+                charge.index_epochs.reserve(
+                    1,
+                    target
+                        .semantic_bytes()?
+                        .checked_add(binding_bytes)
+                        .and_then(|value| value.checked_add(8 + 1 + 8))
+                        .ok_or(StorageValueError::SizeOverflow)?,
+                )?;
+            }
+            charge.provenance.reserve(
+                children,
+                target_bytes
+                    .checked_add(8)
+                    .ok_or(StorageValueError::SizeOverflow)?,
+            )?;
+            charge.commit.reserve(
+                children,
+                read_dependency_semantic_bytes(relationship.key_bytes, true)?,
+            )?;
+        }
+        Ok(charge)
+    }
+}
+
+/// One entity read dependency's semantic bytes: its target, tag and expected
+/// state.
+fn read_dependency_semantic_bytes(
+    key_bytes: usize,
+    present: bool,
+) -> Result<usize, StorageValueError> {
+    key_bytes
+        .checked_add(4 + 4 + 1 + if present { 1 + 8 } else { 1 })
+        .ok_or(StorageValueError::SizeOverflow)
 }
 
 macro_rules! redacted_debug {

@@ -6,7 +6,7 @@ mod application_installation;
 mod audit;
 mod audit_v3;
 mod audit_v5;
-mod bounds;
+pub(crate) mod bounds;
 mod capability;
 mod catalog;
 mod changelog;

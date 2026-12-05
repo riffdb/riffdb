@@ -3204,3 +3204,107 @@ fn a_vector_child_cascade_beside_a_later_vector_binding_deletes() {
         assert_eq!(albums.delete(1, 0, children, &label), "AlbumDeleted");
     }
 }
+
+/// A command emitting six events of one `pad`, beside a shelf delete (a
+/// cascade of up to four cards) or a plain shelf create.
+fn padded_events_source(create: bool) -> String {
+    let mut source = String::from(
+        "  event Padded {\n    partition_by (org_id)\n    org_id: uuid\n    \
+         pad: string<1000000>\n  }\n",
+    );
+    source.push_str(if create {
+        "  command ShelfWithEvents {\n"
+    } else {
+        "  bulk command ShelfWithEvents {\n"
+    });
+    source.push_str(
+        "    input request_key: string<128>\n    input org_id: uuid\n    \
+         input shelf_ids: list<uuid, 1..1>\n",
+    );
+    if create {
+        source.push_str("    input shelf_id: uuid\n");
+    }
+    source.push_str("    input pad: string<1000000>\n    idempotency_key request_key\n");
+    if create {
+        source.push_str("    create Shelf(org_id, shelf_id) as shelf else ShelfExists {}\n");
+    } else {
+        source.push_str(
+            "    for shelf_id in shelf_ids {\n      delete Shelf(org_id, shelf_id) as shelf \
+             else ShelfMissing {}\n        cascade TooManyCards {}\n    }\n",
+        );
+    }
+    for _ in 0..6 {
+        source.push_str("    emit Padded { org_id: org_id, pad: pad }\n");
+    }
+    source.push_str("    return ShelfDeleted {}\n  }\n");
+    source
+}
+
+/// Runs the padded-event command once over a fresh store holding shelf
+/// `0x10` with `hidden` hidden deletable cards, then a plain shelf create,
+/// and returns both answers.
+fn padded_events_answers(label: &str, create: bool, hidden: u8, pad: usize) -> (String, String) {
+    let harness = Harness::with_generated(
+        label,
+        0x60,
+        "ShelfWithEvents",
+        &padded_events_source(create),
+    );
+    let org = || ("org_id", CanonicalValue::Uuid(ORG));
+    let shelf = |id: u8| ("shelf_id", CanonicalValue::Uuid([id; 16]));
+    harness.expect_outcome("CreateShelf", vec![org(), shelf(0x10)], "ShelfCreated");
+    for card in 0..hidden {
+        harness.expect_outcome(
+            "CreateShelfCard",
+            vec![
+                org(),
+                shelf(0x10),
+                ("card_id", CanonicalValue::Uuid([card + 1; 16])),
+                ("open", CanonicalValue::Bool(false)),
+                ("removable", CanonicalValue::Bool(true)),
+            ],
+            "CardCreated",
+        );
+    }
+    let mut fields = vec![
+        org(),
+        (
+            "shelf_ids",
+            CanonicalValue::list(vec![CanonicalValue::Uuid([0x10; 16])]).expect("shelf ids"),
+        ),
+        ("pad", CanonicalValue::string("e".repeat(pad)).expect("pad")),
+    ];
+    if create {
+        fields.push(shelf(0x77));
+    }
+    let answer = match harness.execute(harness.prepare("ShelfWithEvents", fields)) {
+        Ok(result) => outcome_or_failure(&harness, "ShelfWithEvents", &result),
+        Err(error) => format!("{error:?}"),
+    };
+    let following = match harness.execute(harness.prepare("CreateShelf", vec![org(), shelf(0x20)]))
+    {
+        Ok(result) => outcome_or_failure(&harness, "CreateShelf", &result),
+        Err(error) => format!("{error:?}"),
+    };
+    (answer, following)
+}
+
+/// A command with no hidden row whose visible events pass the semantic
+/// staged-write bound is the command's own overflow: it answers
+/// `ResourceLimit` with nothing written, and the coordinator keeps serving,
+/// so the next command commits (ADR-0039 Amendment 1, ADR-0424 Amendment 7).
+// req: TXN-041
+#[test]
+fn a_visible_event_overflow_answers_resource_limit_and_the_coordinator_keeps_serving() {
+    for create in [true, false] {
+        for pad in [950_000, 1_000_000] {
+            let (answer, following) =
+                padded_events_answers("visible-event-overflow", create, 0, pad);
+            assert!(
+                answer.contains("ResourceLimit"),
+                "pad {pad} (create {create}) answered {answer}"
+            );
+            assert_eq!(following, "ShelfCreated", "pad {pad} (create {create})");
+        }
+    }
+}

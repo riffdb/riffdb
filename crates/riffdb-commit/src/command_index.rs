@@ -3,7 +3,7 @@
 //! This module is deliberately sealed until the coordinator carries the exact
 //! validated command attempt into derivation by construction.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use riffdb_catalog::ResolvedExecutablePlan;
 use riffdb_contract_ir::{
@@ -320,12 +320,13 @@ pub(super) fn derive_delete_ranges(
 pub(super) fn derive_cascade_discovery_ranges(
     resolved: &ResolvedExecutablePlan,
     facts: &riffdb_invariant::CommandTargetFacts,
-) -> Result<Vec<IndexRangeTarget>, CommandIndexError> {
+) -> Result<Vec<(IndexRangeTarget, usize)>, CommandIndexError> {
     derive_delete_ranges_with_kind(resolved, facts).map(|ranges| {
         ranges
             .into_iter()
-            .filter(|(_, _, cascade)| *cascade)
-            .map(|(target, _, _)| target)
+            .filter_map(|(target, _, child_key_bytes)| {
+                child_key_bytes.map(|key_bytes| (target, key_bytes))
+            })
             .collect()
     })
 }
@@ -333,7 +334,7 @@ pub(super) fn derive_cascade_discovery_ranges(
 fn derive_delete_ranges_with_kind(
     resolved: &ResolvedExecutablePlan,
     facts: &riffdb_invariant::CommandTargetFacts,
-) -> Result<Vec<(IndexRangeTarget, u16, bool)>, CommandIndexError> {
+) -> Result<Vec<(IndexRangeTarget, u16, Option<usize>)>, CommandIndexError> {
     let plan = resolved.plan();
     if facts.binding_plan_indices().len() != facts.binding_entity_keys().len() {
         return Err(CommandIndexError::internal_defect());
@@ -384,14 +385,14 @@ pub(super) fn delete_binding_ranges(
     })
 }
 
-/// [`delete_binding_ranges`], each range marked whether it is a cascade
-/// relationship's discovery range.
+/// [`delete_binding_ranges`], each cascade relationship's discovery range
+/// marked with its child entity's maximum encoded key bytes.
 fn delete_binding_ranges_with_kind(
     resolved: &ResolvedExecutablePlan,
     partition_key: &PartitionKey,
     plan_index: usize,
     key: &riffdb_types::EntityKey,
-) -> Result<Vec<(IndexRangeTarget, u16, bool)>, CommandIndexError> {
+) -> Result<Vec<(IndexRangeTarget, u16, Option<usize>)>, CommandIndexError> {
     let plan = resolved.plan();
     let schema = resolved.bundle().bundle().schema();
     let binding = plan
@@ -411,19 +412,24 @@ fn delete_binding_ranges_with_kind(
         DeleteCheckModeV1::Restrict {
             source_entity,
             index_id,
-        } => vec![(source_entity, index_id, 1, false)],
+        } => vec![(source_entity, index_id, 1, None)],
         DeleteCheckModeV1::Cascade { relationships } => relationships
             .into_iter()
             .map(|relationship| {
                 relationship
                     .maximum()
                     .checked_add(1)
-                    .map(|limit| {
+                    .zip(
+                        schema
+                            .entity(relationship.source_entity())
+                            .map(|child| child.primary_key().maximum_encoded_bytes()),
+                    )
+                    .map(|(limit, key_bytes)| {
                         (
                             relationship.source_entity(),
                             relationship.index_id(),
                             limit,
-                            true,
+                            Some(key_bytes),
                         )
                     })
                     .ok_or_else(CommandIndexError::internal_defect)
@@ -436,9 +442,9 @@ fn delete_binding_ranges_with_kind(
         .map_err(|_| CommandIndexError::internal_defect())?;
     specifications
         .into_iter()
-        .map(|(source_entity, index_id, entry_limit, cascade)| {
+        .map(|(source_entity, index_id, entry_limit, child_key_bytes)| {
             derive_delete_range_target(schema, partition_key, source_entity, index_id, &values)
-                .map(|target| (target, entry_limit, cascade))
+                .map(|target| (target, entry_limit, child_key_bytes))
         })
         .collect()
 }
@@ -962,12 +968,12 @@ fn classify_sequence_free_write_set_sizing(
 fn cascade_withholding<S>(
     checked: &CheckedValidatedCommand<S>,
     entries: &[IndexEntryMutationV1],
-) -> Result<(Vec<CascadeDeleteReserveV1>, Vec<bool>), CommandIndexError> {
+) -> Result<CascadeWithholdingV1, CommandIndexError> {
     let evaluated = checked.evaluated();
     // A failure outcome, the cascade refusal among them, writes no mutation
     // and so withholds and reserves nothing.
     if evaluated.validation_request().cascade_reserve() == 0 || evaluated.mutations().is_empty() {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(CascadeWithholdingV1::none());
     }
     let partition = checked.attempt().commit_intent().pending().partition_key();
     let reserve = cascade_write_reserve(
@@ -976,24 +982,47 @@ fn cascade_withholding<S>(
         partition,
     )?;
     let hidden = evaluated.validation_request().hidden_cascade_targets();
-    let deletes: BTreeSet<IndexEntryKey> = cascade_predecessor_index_deletes(
+    // Each held hidden child's index delete is charged to the relationship
+    // that reserves its entity and index.
+    let mut deletes = BTreeMap::new();
+    for (key, generation, target) in cascade_predecessor_index_deletes(
         checked.resolved(),
         evaluated,
         checked.current(),
         partition,
-    )?
-    .into_iter()
-    .filter(|(_, _, target)| hidden.contains(target))
-    .map(|(key, _, _)| key)
-    .collect();
-    let withheld: Vec<bool> = entries
+    )? {
+        if !hidden.contains(&target) {
+            continue;
+        }
+        let slot = reserve
+            .iter()
+            .enumerate()
+            .find_map(|(relationship, reserved)| {
+                (reserved.entity_type() == target.entity_type_id())
+                    .then(|| {
+                        reserved
+                            .index_ids()
+                            .position(|index| index == generation.index_id())
+                            .map(|index| (relationship, index))
+                    })
+                    .flatten()
+            })
+            .ok_or_else(CommandIndexError::internal_defect)?;
+        if deletes.insert(key, slot).is_some() {
+            return Err(CommandIndexError::internal_defect());
+        }
+    }
+    let withheld: Vec<Option<(usize, usize)>> = entries
         .iter()
-        .map(|entry| matches!(entry, IndexEntryMutationV1::Delete(key) if deletes.contains(key)))
+        .map(|entry| match entry {
+            IndexEntryMutationV1::Delete(key) => deletes.get(key).copied(),
+            IndexEntryMutationV1::Put(_) => None,
+        })
         .collect();
-    if withheld.iter().filter(|withheld| **withheld).count() != deletes.len() {
+    if withheld.iter().flatten().count() != deletes.len() {
         return Err(CommandIndexError::internal_defect());
     }
-    Ok((reserve, withheld))
+    Ok(CascadeWithholdingV1::new(reserve, withheld))
 }
 
 fn prepare_sequence_free_write_set(
@@ -1003,17 +1032,23 @@ fn prepare_sequence_free_write_set(
     index_entries: Vec<IndexEntryMutationV1>,
     index_epochs: Vec<IndexEpochAdvanceV1>,
     vector_evidence: Vec<VectorEvidenceTransitionPlanV1>,
-    withholding: CascadeWithholdingV1<'_>,
+    withholding: CascadeWithholdingV1,
 ) -> SequenceFreeWriteSetPreparation {
-    let shape = match ValidatedCommandWriteSetShapeV1::new_with_vector_evidence(
+    let shape = match ValidatedCommandWriteSetShapeV1::new_with_cascade_reserve(
         intent,
         affected_targets,
         affected_current,
         index_entries,
         index_epochs,
         vector_evidence,
+        withholding,
     ) {
         Ok(shape) => shape,
+        // A visible write set past a staged bound is the command's own
+        // overflow, refused as its own capacity before any sequence.
+        Err(riffdb_storage_api::StorageValueError::LimitExceeded) => {
+            return SequenceFreeWriteSetPreparation::CapacityUnavailable;
+        }
         Err(_) => return SequenceFreeWriteSetPreparation::Integrity,
     };
     match classify_sequence_free_write_set_sizing(
@@ -1022,7 +1057,7 @@ fn prepare_sequence_free_write_set(
             shape.index_entries(),
             shape.index_epochs(),
             shape.vector_evidence(),
-            withholding,
+            shape.cascade_withholding(),
         ),
     ) {
         SequenceFreeWriteSetSizing::Fits(bound) => SequenceFreeWriteSetPreparation::Ready(
@@ -1089,8 +1124,7 @@ where
         }
         // A cascade's children are withheld from the sizing and charged at
         // each relationship's reserve (ADR-0424 Amendment 7).
-        let Ok((reserve, withheld_entries)) = cascade_withholding(&checked, &entry_mutations)
-        else {
+        let Ok(withholding) = cascade_withholding(&checked, &entry_mutations) else {
             drop(checked);
             return CheckedReserveDecision::Integrity;
         };
@@ -1101,7 +1135,7 @@ where
             entry_mutations.clone(),
             epoch_advances,
             vector_evidence.clone(),
-            CascadeWithholdingV1::new(&reserve, &withheld_entries),
+            withholding,
         ) {
             SequenceFreeWriteSetPreparation::Ready(write_plan) => *write_plan,
             SequenceFreeWriteSetPreparation::CapacityUnavailable => {
@@ -3295,12 +3329,15 @@ contract DeleteRestrict version 1 {
             entries,
             Vec::new(),
             Vec::new(),
-            CascadeWithholdingV1::NONE,
+            CascadeWithholdingV1::none(),
         )
     }
 
+    // A visible write set past the semantic staged bound is the command's
+    // own overflow: ResourceLimit before any sequence, never an integrity
+    // stop (ADR-0424 Amendment 7).
     #[test]
-    fn semantic_aggregate_failure_preempts_encoded_capacity_classification() {
+    fn semantic_aggregate_failure_is_the_commands_own_capacity_overflow() {
         const CANONICAL_RECORD_OVERHEAD: usize = 16;
 
         let fixture = fixture("CreateRow", "semantic-over", ([0x21; 16], "new", 10), None);
@@ -3322,7 +3359,7 @@ contract DeleteRestrict version 1 {
         ));
         assert!(matches!(
             prepare_synthetic_write_set(&fixture, entries),
-            SequenceFreeWriteSetPreparation::Integrity
+            SequenceFreeWriteSetPreparation::CapacityUnavailable
         ));
         assert_eq!(fixture.intent.pending(), &pending_before);
     }

@@ -12,7 +12,7 @@ use riffdb_types::{CanonicalRecord, CanonicalValue};
 use crate::{
     AtomicCommandRecordSet, CommandWriteClassBreakdownV1, CommitIntent, DurabilityMode,
     DurableKeySchemaBindingV1, EncodedWriteSetUpperBound, EntityMutation, IndexEntryMutationV1,
-    IndexEpochAdvanceV1, MAX_STAGED_WRITE_BYTES, StoredReadDependenciesV1,
+    IndexEpochAdvanceV1, MAX_STAGED_WRITE_BYTES, StorageValueError, StoredReadDependenciesV1,
     VectorEvidenceIndexEntryV1, VectorEvidenceMutationV1, VectorEvidenceTransitionPlanV1,
 };
 
@@ -413,7 +413,7 @@ pub fn command_write_set_upper_bound_with_vector_evidence_v1(
         index_entries,
         index_epochs,
         vector_evidence,
-        CascadeWithholdingV1::NONE,
+        &CascadeWithholdingV1::none(),
     )
 }
 
@@ -426,16 +426,29 @@ pub fn command_write_set_upper_bound_with_vector_evidence_v1(
 /// depends on a child the caller's policy hides.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CascadeDeleteReserveV1 {
-    children: usize,
-    entity_type: riffdb_types::EntityTypeId,
-    key_bytes: usize,
-    index_key_bytes: Vec<usize>,
-    index_epochs: Vec<crate::PartitionIndexTarget>,
-    vector_productions: usize,
-    partition_key_bytes: usize,
+    pub(crate) children: usize,
+    pub(crate) entity_type: riffdb_types::EntityTypeId,
+    pub(crate) key_bytes: usize,
+    pub(crate) index_key_bytes: Vec<usize>,
+    pub(crate) index_epochs: Vec<crate::PartitionIndexTarget>,
+    pub(crate) vector_productions: usize,
+    pub(crate) partition_key_bytes: usize,
 }
 
 impl CascadeDeleteReserveV1 {
+    /// The reserved child entity.
+    #[must_use]
+    pub const fn entity_type(&self) -> riffdb_types::EntityTypeId {
+        self.entity_type
+    }
+
+    /// The child's indexes, in the order of their reserved key bytes.
+    pub fn index_ids(&self) -> impl Iterator<Item = riffdb_types::IndexId> + '_ {
+        self.index_epochs
+            .iter()
+            .map(crate::PartitionIndexTarget::index_id)
+    }
+
     /// Describes one relationship's reserved children.
     #[must_use]
     pub const fn new(
@@ -460,63 +473,80 @@ impl CascadeDeleteReserveV1 {
 }
 
 /// A command's held hidden cascade children, withheld from its write-set
-/// sizing, and each relationship's reserve, charged in every case
-/// (ADR-0424 Amendment 7).
+/// sizing and its semantic charge, and each relationship's reserve, charged
+/// in every case (ADR-0424 Amendment 7).
 ///
-/// `withheld_index_entries` marks the index deletes the held hidden children
-/// derived, in `index_entries` order. With no reserve, nothing is withheld.
-#[derive(Clone, Copy, Debug)]
-pub struct CascadeWithholdingV1<'a> {
-    reserve: &'a [CascadeDeleteReserveV1],
-    withheld_index_entries: &'a [bool],
+/// `withheld_index_entries` marks, in `index_entries` order, each index
+/// delete a held hidden child derived with the relationship and the position
+/// of its index in that relationship's reserve. With no reserve, nothing is
+/// withheld.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CascadeWithholdingV1 {
+    reserve: Vec<CascadeDeleteReserveV1>,
+    withheld_index_entries: Vec<Option<(usize, usize)>>,
 }
 
-impl<'a> CascadeWithholdingV1<'a> {
+impl CascadeWithholdingV1 {
     /// No cascade reserve: every write is charged where it is discovered.
-    pub const NONE: Self = Self {
-        reserve: &[],
-        withheld_index_entries: &[],
-    };
+    #[must_use]
+    pub const fn none() -> Self {
+        Self {
+            reserve: Vec::new(),
+            withheld_index_entries: Vec::new(),
+        }
+    }
 
-    /// Withholds a command's cascade children in favor of `reserve`.
+    /// Withholds a command's held hidden cascade children in favor of
+    /// `reserve`.
     #[must_use]
     pub const fn new(
-        reserve: &'a [CascadeDeleteReserveV1],
-        withheld_index_entries: &'a [bool],
+        reserve: Vec<CascadeDeleteReserveV1>,
+        withheld_index_entries: Vec<Option<(usize, usize)>>,
     ) -> Self {
         Self {
             reserve,
             withheld_index_entries,
         }
     }
+
+    pub(crate) fn reserve(&self) -> &[CascadeDeleteReserveV1] {
+        &self.reserve
+    }
 }
 
-/// Which records the cascade children stage, each checked against the
-/// reserve that replaces it, so the reservation still dominates every final
-/// encoding.
-struct WithheldWrites {
-    mutations: Vec<bool>,
-    entries: Vec<bool>,
-    epochs: Vec<bool>,
-    vectors: Vec<bool>,
+/// Which records the held hidden cascade children stage, each checked
+/// against its own relationship's reserve, so the reservation still
+/// dominates every final encoding.
+pub(crate) struct WithheldWrites {
+    pub(crate) mutations: Vec<bool>,
+    pub(crate) entries: Vec<bool>,
+    pub(crate) epochs: Vec<bool>,
+    pub(crate) vectors: Vec<bool>,
 }
 
 impl WithheldWrites {
-    fn check(
+    /// Marks the held hidden children's writes. Each withheld write must be
+    /// one its own relationship reserves: a delete of the relationship's
+    /// child entity within its maximum key bytes, an index delete within
+    /// that index's maximum key bytes, and an evidence delete of one of its
+    /// productions, and no relationship's withheld writes may exceed its
+    /// reserve.
+    pub(crate) fn check(
         intent: &CommitIntent,
         index_entries: &[IndexEntryMutationV1],
         index_epochs: &[IndexEpochAdvanceV1],
         vector_evidence: &[VectorEvidenceTransitionPlanV1],
-        withholding: CascadeWithholdingV1<'_>,
-    ) -> Result<Self, DurableCodecError> {
+        withholding: &CascadeWithholdingV1,
+    ) -> Result<Self, StorageValueError> {
         let mutations = intent.evaluated().mutations();
-        if withholding.reserve.is_empty() {
+        let reserve = withholding.reserve.as_slice();
+        if reserve.is_empty() {
             if withholding
                 .withheld_index_entries
                 .iter()
-                .any(|withheld| *withheld)
+                .any(Option::is_some)
             {
-                return Err(DurableCodecError::invariant());
+                return Err(StorageValueError::InvalidShape);
             }
             return Ok(Self {
                 mutations: vec![false; mutations.len()],
@@ -526,71 +556,86 @@ impl WithheldWrites {
             });
         }
         if withholding.withheld_index_entries.len() != index_entries.len() {
-            return Err(DurableCodecError::invariant());
+            return Err(StorageValueError::InvalidShape);
         }
         // Only a held hidden child is withheld; a visible child is charged
         // where it is discovered, and the reserve covers it again.
-        let cascade: std::collections::BTreeSet<&crate::EntityTarget> = intent
+        let hidden: std::collections::BTreeSet<&crate::EntityTarget> = intent
             .evaluated()
             .validation_request()
             .hidden_cascade_targets()
             .into_iter()
             .collect();
-        let reserve = withholding.reserve;
-        let (mut children, mut deltas, mut productions) = (0usize, 0usize, 0usize);
-        for relationship in reserve {
-            children = children
-                .checked_add(relationship.children)
-                .ok_or_else(DurableCodecError::invariant)?;
-            deltas = relationship
-                .children
-                .checked_mul(relationship.index_key_bytes.len())
-                .and_then(|value| deltas.checked_add(value))
-                .ok_or_else(DurableCodecError::invariant)?;
-            productions = relationship
-                .children
-                .checked_mul(relationship.vector_productions)
-                .and_then(|value| productions.checked_add(value))
-                .ok_or_else(DurableCodecError::invariant)?;
-        }
-        let key_bytes = reserve
-            .iter()
-            .map(|relationship| relationship.key_bytes)
-            .max()
-            .unwrap_or(0);
-        let index_key_bytes = reserve
-            .iter()
-            .flat_map(|relationship| relationship.index_key_bytes.iter().copied())
-            .max()
-            .unwrap_or(0);
-        let partition_key_bytes = reserve
-            .iter()
-            .map(|relationship| relationship.partition_key_bytes)
-            .max()
-            .unwrap_or(0);
-        let reserved_child = |target: &crate::EntityTarget| {
-            reserve.iter().any(|relationship| {
-                relationship.entity_type == target.entity_type_id()
-                    && target.key().as_bytes().len() <= relationship.key_bytes
-            })
+        // Relationships over one child entity share its children and its
+        // key bound; each pool is charged at their summed reserve.
+        let pool = |entity: riffdb_types::EntityTypeId| {
+            reserve
+                .iter()
+                .filter(|relationship| relationship.entity_type == entity)
+                .try_fold(
+                    (0usize, 0usize, None),
+                    |(children, productions, key), relationship| {
+                        Some((
+                            children.checked_add(relationship.children)?,
+                            productions.checked_add(
+                                relationship
+                                    .children
+                                    .checked_mul(relationship.vector_productions)?,
+                            )?,
+                            Some(relationship.key_bytes.min(key.unwrap_or(usize::MAX))),
+                        ))
+                    },
+                )
         };
-
+        let mut children_used = std::collections::BTreeMap::new();
         let mut withheld_mutations = Vec::with_capacity(mutations.len());
         for mutation in mutations {
-            let withheld = cascade.contains(mutation.target());
-            if withheld && (!mutation.is_delete() || !reserved_child(mutation.target())) {
-                return Err(DurableCodecError::invariant());
+            let target = mutation.target();
+            let withheld = hidden.contains(target);
+            if withheld {
+                let (children, _, key) =
+                    pool(target.entity_type_id()).ok_or(StorageValueError::SizeOverflow)?;
+                let used = children_used
+                    .entry(target.entity_type_id())
+                    .or_insert(0usize);
+                *used += 1;
+                if !mutation.is_delete()
+                    || key.is_none_or(|key| target.key().as_bytes().len() > key)
+                    || *used > children
+                {
+                    return Err(StorageValueError::InvalidShape);
+                }
             }
             withheld_mutations.push(withheld);
         }
-        let entries = withholding.withheld_index_entries.to_vec();
-        for (entry, withheld) in index_entries.iter().zip(&entries) {
-            if *withheld
-                && (!matches!(entry, IndexEntryMutationV1::Delete(_))
-                    || entry.key().as_bytes().len() > index_key_bytes)
-            {
-                return Err(DurableCodecError::invariant());
+        let mut entries_used = std::collections::BTreeMap::new();
+        let mut entries = Vec::with_capacity(index_entries.len());
+        for (entry, slot) in index_entries
+            .iter()
+            .zip(&withholding.withheld_index_entries)
+        {
+            if let Some((relationship, index)) = *slot {
+                let reserved = reserve
+                    .get(relationship)
+                    .ok_or(StorageValueError::InvalidShape)?;
+                let key_bytes = reserved
+                    .index_key_bytes
+                    .get(index)
+                    .ok_or(StorageValueError::InvalidShape)?;
+                let (children, _, _) =
+                    pool(reserved.entity_type).ok_or(StorageValueError::SizeOverflow)?;
+                let used = entries_used
+                    .entry((reserved.entity_type, index))
+                    .or_insert(0usize);
+                *used += 1;
+                if !matches!(entry, IndexEntryMutationV1::Delete(_))
+                    || entry.key().as_bytes().len() > *key_bytes
+                    || *used > children
+                {
+                    return Err(StorageValueError::InvalidShape);
+                }
             }
+            entries.push(slot.is_some());
         }
         let mut epochs = Vec::with_capacity(index_epochs.len());
         for advance in index_epochs {
@@ -600,31 +645,39 @@ impl WithheldWrites {
                     .contains(advance.post_image().target())
             }));
         }
+        let mut productions_used = std::collections::BTreeMap::new();
         let mut vectors = Vec::with_capacity(vector_evidence.len());
         for transition in vector_evidence {
-            let withheld = cascade.contains(transition.target());
-            if withheld
-                && (!reserved_child(transition.target())
+            let target = transition.target();
+            let withheld = hidden.contains(target);
+            if withheld {
+                let (_, productions, key) =
+                    pool(target.entity_type_id()).ok_or(StorageValueError::SizeOverflow)?;
+                let partition_bytes = reserve
+                    .iter()
+                    .filter(|relationship| relationship.entity_type == target.entity_type_id())
+                    .map(|relationship| relationship.partition_key_bytes)
+                    .min()
+                    .unwrap_or(0);
+                let used = productions_used
+                    .entry(target.entity_type_id())
+                    .or_insert(0usize);
+                *used += 1;
+                if key.is_none_or(|key| target.key().as_bytes().len() > key)
+                    || *used > productions
                     || transition
                         .observation_target()
                         .partition_key()
                         .as_bytes()
                         .len()
-                        > partition_key_bytes
+                        > partition_bytes
                     || transition.observation_target().lineage().as_bytes().len()
-                        > riffdb_types::MAX_CONTRACT_LINEAGE_BYTES)
-            {
-                return Err(DurableCodecError::invariant());
+                        > riffdb_types::MAX_CONTRACT_LINEAGE_BYTES
+                {
+                    return Err(StorageValueError::InvalidShape);
+                }
             }
             vectors.push(withheld);
-        }
-        let count = |marks: &[bool]| marks.iter().filter(|withheld| **withheld).count();
-        if count(&withheld_mutations) > children
-            || count(&entries) > deltas
-            || count(&vectors) > productions
-            || key_bytes == 0
-        {
-            return Err(DurableCodecError::invariant());
         }
         Ok(Self {
             mutations: withheld_mutations,
@@ -691,7 +744,7 @@ pub fn command_write_set_upper_bound_with_cascade_reserve_v1(
     index_entries: &[IndexEntryMutationV1],
     index_epochs: &[IndexEpochAdvanceV1],
     vector_evidence: &[VectorEvidenceTransitionPlanV1],
-    withholding: CascadeWithholdingV1<'_>,
+    withholding: &CascadeWithholdingV1,
 ) -> Result<EncodedWriteSetUpperBoundResultV1, DurableCodecError> {
     let withheld = WithheldWrites::check(
         intent,
@@ -699,8 +752,9 @@ pub fn command_write_set_upper_bound_with_cascade_reserve_v1(
         index_epochs,
         vector_evidence,
         withholding,
-    )?;
-    let reserve = withholding.reserve;
+    )
+    .map_err(|_| DurableCodecError::invariant())?;
+    let reserve = withholding.reserve.as_slice();
     let charged_mutations = || {
         intent
             .evaluated()

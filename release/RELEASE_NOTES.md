@@ -207,16 +207,24 @@ are not part of the `v0.2.5` artifacts.
     cascade delete past one of those limits answers `ResourceLimit` even when
     the parent has no children (ADR-0424 Amendment 6). A hidden child's
     stored image no longer counts against the evaluated-command, write-set or
-    staged-write limits. Against the write-set and staged-write limits, and
-    the vector-evidence target limit, every cascade counts its declared
-    maximum plus one key-only deletes at the child entity's largest key,
-    index entries and evidence, so a delete past a write limit answers
+    staged-write limits, and its key and read dependency no longer count
+    against the evaluated-command limit. Against those limits, and the
+    vector-evidence target limit, every cascade counts its declared maximum
+    plus one key-only deletes at the child entity's largest key, read
+    dependency, index entries and evidence, so a delete past a write limit answers
     `ResourceLimit` from its visible writes alone, whatever the hidden
     children hold (ADR-0424 Amendment 7). Hidden children no longer turn a
     write limit into the cascade's declared refusal, and a caller can no
     longer bound a hidden subtree's size. Since the refusal over a cascade's
     declared maximum counts hidden children, a caller who can create visible
-    children can still learn a hidden count up to that maximum.
+    children can still learn a hidden count up to that maximum, and the same
+    refusal for an undeletable hidden child (below) shows that one exists.
+    Neither discloses which children are hidden, their fields or their size.
+  - Fix: a command whose visible writes pass a staged-write bound before any
+    sequence, such as a command emitting large events, now answers
+    `ResourceLimit` with nothing written instead of failing as an
+    `InternalDefect` that stopped the commit coordinator; the coordinator
+    keeps serving later commands.
   - A cascade child hidden from the principal that it may not delete now
     takes the cascade's declared refusal, with nothing written, instead of
     `AuthorizationDenied`, which disclosed that a hidden child existed
