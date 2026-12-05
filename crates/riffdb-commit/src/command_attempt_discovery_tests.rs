@@ -31,6 +31,7 @@ contract DiscoveryVisibility version 1 {
   entity Doc {
     key (org_id: uuid, doc_id: uuid)
     field open: bool
+    field body: string<4096>
     delete_policy cascade {
       relationship Note.note_doc using Note.by_doc maximum 4
     }
@@ -55,7 +56,7 @@ contract DiscoveryVisibility version 1 {
   bulk command DeleteDoc {
     input request_key: string<128>
     input org_id: uuid
-    input doc_ids: list<uuid, 1..1>
+    input doc_ids: list<uuid, 1..2>
     idempotency_key request_key
     for doc_id in doc_ids {
       delete Doc(org_id, doc_id) as doc else Missing {}
@@ -67,8 +68,8 @@ contract DiscoveryVisibility version 1 {
 "#;
 
 const ORG: [u8; 16] = [0x41; 16];
-const DOC: [u8; 16] = [0x42; 16];
-const NOTE: [u8; 16] = [0x43; 16];
+/// Document and note ids.
+const DOCS: [([u8; 16], [u8; 16]); 2] = [([0x42; 16], [0x43; 16]), ([0x44; 16], [0x45; 16])];
 
 struct FixedAuthorizationClock(Timestamp);
 
@@ -97,14 +98,16 @@ impl World {
     }
 }
 
-struct NoEvidence;
+/// Evidence whose every relationship probe matches more entries than the
+/// evidence bound, as a probe prefix shared by more than 4,096 rows does.
+struct OverWideEvidence;
 
-impl SnapshotPolicyEvidence for NoEvidence {
+impl SnapshotPolicyEvidence for OverWideEvidence {
     fn read_policy_evidence(
         &mut self,
         _: &TransactionCurrentPolicyRequestV1,
     ) -> Result<TransactionCurrentPolicyStateV1, StorageError> {
-        Err(StorageError::new(StorageErrorKind::InvariantViolation, None))
+        Err(StorageError::new(StorageErrorKind::LimitExceeded, None))
     }
 }
 
@@ -129,14 +132,14 @@ impl WorldReader {
         self.calls.set(call + 1);
         let world = self.worlds.get(call).expect("scheduled world");
         if let Some(decider) = decider.as_mut() {
-            decider.begin(request)?;
+            decider.begin(request, &mut OverWideEvidence)?;
         }
         let mut builder = ReadSnapshotBuilder::new(request, None).map_err(invalid)?;
         for (index, target) in request.binding_targets().iter().enumerate() {
             let observation = world.observe(target);
             let hidden = match (decider.as_mut(), &observation) {
                 (Some(decider), EntityObservation::Present(record)) => {
-                    decider.decide(EntityObservationPosition::Binding(index), record, &mut NoEvidence)?
+                    decider.decide(EntityObservationPosition::Binding(index), record, &mut OverWideEvidence)?
                         == SnapshotRowVisibility::Hidden
                 }
                 _ => false,
@@ -173,7 +176,7 @@ impl WorldReader {
             range.finish().map_err(invalid)?;
         }
         if let Some(decider) = decider.as_mut() {
-            decider.finish(&mut NoEvidence)?;
+            decider.finish(&mut OverWideEvidence)?;
         }
         builder.finish().map_err(invalid)
     }
@@ -198,13 +201,20 @@ impl SnapshotReader for WorldReader {
 struct DiscoveryFixture {
     bundle: ValidatedContractBundle,
     state: Option<PendingCommandAttempts>,
-    open: World,
-    closed: World,
+    /// Per document: its row while open, its row while closed, its note
+    /// and the note's `by_doc` entry.
+    documents: Vec<[StoredEntityRecordV1; 3]>,
+    entries: Vec<IndexRangeEntry>,
 }
 
 impl DiscoveryFixture {
-    fn new() -> Self {
-        let compiled = compile_contract_source(DISCOVERY_SOURCE).expect("discovery contract");
+    /// A `DeleteDoc` over the first `count` documents of [`DOCS`].
+    fn new(count: usize) -> Self {
+        Self::with_source(count, DISCOVERY_SOURCE)
+    }
+
+    fn with_source(count: usize, source: &str) -> Self {
+        let compiled = compile_contract_source(source).expect("discovery contract");
         let bundle = ValidatedContractBundle::from_compiler_bundle(compiled).expect("bundle");
         let plan = bundle
             .bundle()
@@ -225,6 +235,7 @@ impl DiscoveryFixture {
             bundles: vec![stored],
         };
         let resolved = resolve_executable_plan(&repository, &reference).expect("resolved");
+        let documents = &DOCS[..count];
         let input = input_record(
             plan.input().record(),
             [
@@ -236,8 +247,13 @@ impl DiscoveryFixture {
                 (
                     "doc_ids",
                     CanonicalValue::List(
-                        riffdb_types::CanonicalList::new(vec![CanonicalValue::Uuid(DOC)])
-                            .expect("doc list"),
+                        riffdb_types::CanonicalList::new(
+                            documents
+                                .iter()
+                                .map(|(doc, _)| CanonicalValue::Uuid(*doc))
+                                .collect(),
+                        )
+                        .expect("doc list"),
                     ),
                 ),
             ],
@@ -257,77 +273,100 @@ impl DiscoveryFixture {
                 .expect("fixture entity")
         };
         let binding = DurableKeySchemaBindingV1::from_plan(request.plan());
-        let note_binding = binding.clone();
         let doc_entity = entity("Doc");
-        let doc = |open: bool| {
-            let record = input_record(
-                doc_entity.record(),
-                [
-                    ("org_id", CanonicalValue::Uuid(ORG)),
-                    ("doc_id", CanonicalValue::Uuid(DOC)),
-                    ("open", CanonicalValue::Bool(open)),
-                ],
-            );
-            StoredEntityRecordV1::new(
-                request.binding_targets()[0].clone(),
-                EntityVersion::first(),
-                bundle.contract_version(),
-                binding.clone(),
-                record,
-            )
-            .expect("doc row")
-        };
         let note_entity = entity("Note");
-        let note_record = input_record(
-            note_entity.record(),
-            [
-                ("org_id", CanonicalValue::Uuid(ORG)),
-                ("doc_id", CanonicalValue::Uuid(DOC)),
-                ("note_id", CanonicalValue::Uuid(NOTE)),
-                ("body", CanonicalValue::string("note").expect("body")),
-            ],
-        );
-        let note_key = note_entity
-            .primary_key()
-            .encode_entity(&[
-                CanonicalValue::Uuid(ORG),
-                CanonicalValue::Uuid(DOC),
-                CanonicalValue::Uuid(NOTE),
-            ])
-            .expect("note key");
         let index = note_entity
             .indexes()
             .iter()
             .find(|index| index.name() == "by_doc")
             .expect("by_doc");
-        let values = riffdb_contract_ir::encode_operational_index_values_v1(index, &note_record)
-            .expect("index values");
-        let entry = IndexRangeEntry::new(
-            index.id(),
-            index
-                .key_schema()
-                .encode_index(&values, note_key.clone())
-                .expect("entry key"),
-            CanonicalRecord::new(vec![]).expect("cover"),
-        )
-        .expect("entry");
-        let note = StoredEntityRecordV1::new(
-            EntityTarget::new(note_entity.id(), note_key).expect("note target"),
-            EntityVersion::first(),
-            bundle.contract_version(),
-            note_binding,
-            note_record,
-        )
-        .expect("note row");
-        let world = |open: bool| World {
-            rows: vec![doc(open), note.clone()],
-            entries: vec![entry.clone()],
+        let stored = |entity: &riffdb_contract_ir::EntitySchema,
+                      key: Vec<CanonicalValue>,
+                      record: CanonicalRecord| {
+            let key = entity.primary_key().encode_entity(&key).expect("key");
+            StoredEntityRecordV1::new(
+                EntityTarget::new(entity.id(), key).expect("target"),
+                EntityVersion::first(),
+                bundle.contract_version(),
+                binding.clone(),
+                record,
+            )
+            .expect("row")
         };
+        let mut rows = Vec::new();
+        let mut entries = Vec::new();
+        for (doc, note) in documents {
+            let doc_key = vec![CanonicalValue::Uuid(ORG), CanonicalValue::Uuid(*doc)];
+            let doc_row = |open: bool| {
+                stored(
+                    doc_entity,
+                    doc_key.clone(),
+                    input_record(
+                        doc_entity.record(),
+                        [
+                            ("org_id", CanonicalValue::Uuid(ORG)),
+                            ("doc_id", CanonicalValue::Uuid(*doc)),
+                            ("open", CanonicalValue::Bool(open)),
+                            (
+                                "body",
+                                CanonicalValue::string("d".repeat(4096)).expect("body"),
+                            ),
+                        ],
+                    ),
+                )
+            };
+            let note_record = input_record(
+                note_entity.record(),
+                [
+                    ("org_id", CanonicalValue::Uuid(ORG)),
+                    ("doc_id", CanonicalValue::Uuid(*doc)),
+                    ("note_id", CanonicalValue::Uuid(*note)),
+                    ("body", CanonicalValue::string("note").expect("body")),
+                ],
+            );
+            let note_row = stored(
+                note_entity,
+                vec![
+                    CanonicalValue::Uuid(ORG),
+                    CanonicalValue::Uuid(*doc),
+                    CanonicalValue::Uuid(*note),
+                ],
+                note_record.clone(),
+            );
+            let values = riffdb_contract_ir::encode_operational_index_values_v1(index, &note_record)
+                .expect("index values");
+            entries.push(
+                IndexRangeEntry::new(
+                    index.id(),
+                    index
+                        .key_schema()
+                        .encode_index(&values, note_row.target().key().clone())
+                        .expect("entry key"),
+                    CanonicalRecord::new(vec![]).expect("cover"),
+                )
+                .expect("entry"),
+            );
+            rows.push([doc_row(true), doc_row(false), note_row]);
+        }
         Self {
-            open: world(true),
-            closed: world(false),
             bundle,
             state: Some(state),
+            documents: rows,
+            entries,
+        }
+    }
+
+    /// The committed state with each document open or closed.
+    fn world(&self, open: &[bool]) -> World {
+        assert_eq!(open.len(), self.documents.len());
+        let mut rows = Vec::new();
+        for ([opened, closed, note], open) in self.documents.iter().zip(open) {
+            rows.push(if *open { opened.clone() } else { closed.clone() });
+            rows.push(note.clone());
+        }
+        World {
+            rows,
+            entries: self.entries.clone(),
         }
     }
 
@@ -480,8 +519,8 @@ impl DiscoveryFixture {
 
 #[test]
 fn a_shown_delete_reads_its_cascade_predecessors_and_deletes() {
-    let fixture = DiscoveryFixture::new();
-    let worlds = vec![fixture.open.clone(), fixture.open.clone()];
+    let fixture = DiscoveryFixture::new(1);
+    let worlds = vec![fixture.world(&[true]), fixture.world(&[true])];
     let (fixture, result, calls) = fixture.run(worlds);
     let Ok(CommandAttemptResolution::Evaluated(attempt)) = result else {
         panic!("a visible delete evaluates: {result:?}");
@@ -493,11 +532,11 @@ fn a_shown_delete_reads_its_cascade_predecessors_and_deletes() {
 
 #[test]
 fn a_cascade_reread_that_hides_a_shown_delete_evaluates_the_command_again() {
-    let fixture = DiscoveryFixture::new();
+    let fixture = DiscoveryFixture::new(1);
     let worlds = vec![
-        fixture.open.clone(),
-        fixture.closed.clone(),
-        fixture.closed.clone(),
+        fixture.world(&[true]),
+        fixture.world(&[false]),
+        fixture.world(&[false]),
     ];
     let (fixture, result, calls) = fixture.run(worlds);
     let Ok(CommandAttemptResolution::Evaluated(attempt)) = result else {
@@ -515,10 +554,39 @@ fn a_cascade_reread_that_hides_a_shown_delete_evaluates_the_command_again() {
 }
 
 #[test]
+fn a_cascade_reread_that_shows_a_hidden_delete_evaluates_the_command_again() {
+    // The first document is visible throughout, so discovery asks for its
+    // note; the second is hidden at discovery and visible at the reread,
+    // whose request does not hold that document's note.
+    let fixture = DiscoveryFixture::new(2);
+    let worlds = vec![
+        fixture.world(&[true, false]),
+        fixture.world(&[true, true]),
+        fixture.world(&[true, true]),
+        fixture.world(&[true, true]),
+    ];
+    let (fixture, result, calls) = fixture.run(worlds);
+    let Ok(CommandAttemptResolution::Evaluated(attempt)) = result else {
+        panic!("a changed decision evaluates again, never an integrity stop: {result:?}");
+    };
+    assert_eq!(
+        calls, 4,
+        "discovery, the changed reread, a fresh discovery and its predecessor read"
+    );
+    assert_eq!(fixture.outcome_name(&attempt), "Deleted");
+    assert_eq!(
+        attempt.evaluated().mutations().len(),
+        4,
+        "both documents and both notes are deleted"
+    );
+    assert_eq!(attempt.state.completed_attempts, 2);
+}
+
+#[test]
 fn a_visibility_that_keeps_changing_exhausts_the_attempt_budget() {
-    let fixture = DiscoveryFixture::new();
+    let fixture = DiscoveryFixture::new(1);
     let worlds = (0..MAX_COMMAND_EVALUATION_ATTEMPTS_V1)
-        .flat_map(|_| [fixture.open.clone(), fixture.closed.clone()])
+        .flat_map(|_| [fixture.world(&[true]), fixture.world(&[false])])
         .collect();
     let (_, result, calls) = fixture.run(worlds);
     assert!(
@@ -526,4 +594,135 @@ fn a_visibility_that_keeps_changing_exhausts_the_attempt_budget() {
         "a visibility that changes on every attempt exhausts the budget: {result:?}"
     );
     assert_eq!(calls, 2 * MAX_COMMAND_EVALUATION_ATTEMPTS_V1);
+}
+
+// A relationship probe that matches more entries than the evidence bound
+// proves nothing for a present row, exactly as no probe runs for a missing
+// key: both answer the missing-key outcome, never a storage limit.
+#[test]
+fn an_over_wide_relationship_probe_answers_as_a_missing_key() {
+    let source = DISCOVERY_SOURCE.replace(
+        "allow read when open == true\n    allow delete when open == true",
+        "allow read when exists Note.by_doc(org_id, doc_id)\n    allow delete when exists Note.by_doc(org_id, doc_id)",
+    );
+    assert_ne!(source, DISCOVERY_SOURCE);
+    let fixture = DiscoveryFixture::with_source(1, &source);
+    let worlds = vec![fixture.world(&[true])];
+    let (fixture, result, calls) = fixture.run(worlds);
+    let Ok(CommandAttemptResolution::Evaluated(present)) = result else {
+        panic!("an unprovable row is hidden, never a limit: {result:?}");
+    };
+    assert_eq!(calls, 1, "a hidden delete reads no cascade predecessors");
+    assert_eq!(fixture.outcome_name(&present), "Missing");
+
+    let fixture = DiscoveryFixture::with_source(1, &source);
+    let missing = World {
+        rows: Vec::new(),
+        entries: Vec::new(),
+    };
+    let (fixture, result, _) = fixture.run(vec![missing]);
+    let Ok(CommandAttemptResolution::Evaluated(absent)) = result else {
+        panic!("a missing key evaluates: {result:?}");
+    };
+    assert_eq!(fixture.outcome_name(&absent), "Missing");
+    assert_eq!(
+        present.evaluated().outcome(),
+        absent.evaluated().outcome(),
+        "the unprovable row and the missing key answer alike"
+    );
+}
+
+/// A read view whose stored capability is gone and whose rows then exceed
+/// the read-state bound.
+struct StaleCapabilityOverLimitReader;
+
+struct MissingCapability;
+
+impl SnapshotPolicyEvidence for MissingCapability {
+    fn read_policy_evidence(
+        &mut self,
+        request: &TransactionCurrentPolicyRequestV1,
+    ) -> Result<TransactionCurrentPolicyStateV1, StorageError> {
+        TransactionCurrentPolicyStateV1::new(request, None, vec![false; request.lookups().len()])
+            .map_err(invalid)
+    }
+}
+
+impl SnapshotReader for StaleCapabilityOverLimitReader {
+    fn read_snapshot(&self, _: SnapshotRequest) -> Result<ReadSnapshot, StorageError> {
+        Err(StorageError::new(StorageErrorKind::InvariantViolation, None))
+    }
+
+    fn read_decided_snapshot_group(
+        &self,
+        requests: Vec<(SnapshotRequest, Option<&mut dyn SnapshotObservationDecider>)>,
+    ) -> Result<Vec<ReadSnapshot>, StorageError> {
+        for (request, decider) in requests {
+            decider
+                .expect("a protected read is decided")
+                .begin(&request, &mut MissingCapability)?;
+        }
+        Err(StorageError::new(StorageErrorKind::LimitExceeded, None))
+    }
+}
+
+// ADR-0424 decision 5: the read-only lane proves the stored capability before
+// any row is read, so a stale capability answers AuthorizationDenied even
+// when the rows would then exceed the read-state bound.
+#[test]
+fn a_read_only_lane_refuses_a_stale_capability_before_any_read_limit() {
+    let mut fixture = DiscoveryFixture::new(1);
+    let state = fixture.state.take().expect("fixture state");
+    let result = crate::read_only_execution::read_protected_snapshot(
+        &StaleCapabilityOverLimitReader,
+        &state.resolved_plan,
+        state.row_policy.as_ref(),
+        state.snapshot_request.clone(),
+    );
+    assert!(
+        matches!(
+            result,
+            Err(crate::read_only_execution::ProtectedReadError::Refused)
+        ),
+        "a stale capability is refused before any storage limit answers"
+    );
+}
+
+// A decision retains only the fields its policy reads, never the row.
+#[test]
+fn a_decision_retains_only_the_fields_its_policy_reads() {
+    let mut fixture = DiscoveryFixture::new(1);
+    let state = fixture.state.take().expect("fixture state");
+    let row = fixture.documents[0][0].clone();
+    let mut decider = observation_decider(&state, None);
+    decider
+        .begin(&state.snapshot_request, &mut OverWideEvidence)
+        .expect("begin");
+    assert_eq!(
+        decider
+            .decide(EntityObservationPosition::Binding(0), &row, &mut OverWideEvidence)
+            .expect("decide"),
+        SnapshotRowVisibility::Visible
+    );
+    let crate::command_observation_policy::ObservationVerdict::Proceed(decisions) =
+        decider.into_read().verdict
+    else {
+        panic!("a visible row proceeds");
+    };
+    let doc = fixture
+        .bundle
+        .bundle()
+        .schema()
+        .entities()
+        .iter()
+        .find(|entity| entity.name() == "Doc")
+        .expect("Doc");
+    let open = doc
+        .record()
+        .fields()
+        .iter()
+        .find(|field| field.name() == "open")
+        .expect("open")
+        .id();
+    assert_eq!(decisions.retained_fields_for_test(), vec![vec![open]]);
 }

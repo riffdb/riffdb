@@ -45996,18 +45996,37 @@ work_packages:
     - (provisional, Amendment 1) The transaction-current read charges a hidden row as absent and
       keeps only its version; TransactionCurrentState::read_dependencies supplies that version to
       the dependency comparison.
-    - (c1, Amendment 1) A published-lane cascade reread that finds hidden a delete binding its
-      discovery showed is a visibility change between two reads. It stops the read before any
-      predecessor is charged, spends the attempt as a changed decision (decision 4, the
-      DependencyChanged budget) and evaluates again from a fresh discovery; a visibility that
-      changes on every attempt ends RetryBudgetExhausted. The writer-private lane reads both in one
-      transaction, so the same signal there is an Integrity defect. Proven in
-      crates/riffdb-commit/src/command_attempt_discovery_tests.rs (RED with the old Unavailable
-      answer).
+    - (c1, Amendment 1) A published-lane cascade reread that decides a delete binding
+      differently from its discovery, hidden after shown or shown after hidden, is a visibility
+      change between two reads. It stops the read before any predecessor is charged, spends the
+      attempt as a changed decision (decision 4, the DependencyChanged budget) and evaluates again
+      from a fresh discovery; a visibility that changes on every attempt ends
+      RetryBudgetExhausted. The writer-private lane reads both in one transaction, so the same
+      signal there is an Integrity defect. Proven in
+      crates/riffdb-commit/src/command_attempt_discovery_tests.rs, each direction RED first (the
+      former Unavailable answer; the runtime cascade Integrity stop).
+    - (review fix) A decision retains only the fields its entity's row policy reads, not the row,
+      and the read-only lane, which has no recheck, retains nothing
+      (a_decision_retains_only_the_fields_its_policy_reads).
+    - (review fix) A relationship probe that matches more entries than the evidence bound
+      (LimitExceeded) proves nothing. The row is decided as denied, at evaluation and at the
+      recheck, so a present row answers exactly as a missing key, which runs no probe
+      (an_over_wide_relationship_probe_answers_as_a_missing_key).
+    - (review fix) The read-only lane proves the stored capability in SnapshotObservationDecider::begin,
+      before any row is read, so a stale capability answers AuthorizationDenied before any read
+      limit (a_read_only_lane_refuses_a_stale_capability_before_any_read_limit).
+    - (review fix) The fixture-only changed-recheck counter is keyed by capability, and each
+      command_observation_recheck test runs under its own capability, so threaded cargo test runs
+      never share a count. OBL-0424-2 also reads the commit record. Its outcome is the released
+      absence outcome, with no affected entity, no event and no hidden field.
     hazards:
-    - The decider retains the policy-relevant fields of each protected row, hidden ones included,
-      for the commit-time recheck; that memory is bounded by the plan's target count and the record
-      size limit, not by the 16 MiB snapshot charge.
+    - A protected decision retains the policy-read fields of each protected row, hidden ones
+      included, for the commit-time recheck, outside the 16 MiB snapshot charge. That memory is
+      bounded by the plan's binding and root-validation target count times the declared sizes of
+      the fields the policy reads; a policy that reads a large declared field raises that bound.
+    - ADR-0424 Amendment 2 (proposed) is pending. A create binding's occupied row and a visible delete's
+      hidden cascade predecessors are still charged at full size until it is accepted and
+      implemented.
 - id: WP-1023
   name: Indexed selection chooses only among candidates the principal's Update policy admits
   tier: guarantee

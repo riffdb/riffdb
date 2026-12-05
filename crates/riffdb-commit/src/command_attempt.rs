@@ -1432,7 +1432,7 @@ impl AcquiredCommandAttempt {
             .collect::<Vec<_>>();
         let mut deciders = attempts
             .iter()
-            .map(|attempt| observation_decider(&attempt.state, &[]))
+            .map(|attempt| observation_decider(&attempt.state, None))
             .collect::<Vec<_>>();
         let result = snapshots.read_decided_snapshot_group(
             requests
@@ -1462,7 +1462,7 @@ impl AcquiredCommandAttempt {
 
 fn observation_decider<'a>(
     state: &'a PendingCommandAttempts,
-    shown_deletes: &'a [usize],
+    shown_deletes: Option<&'a [usize]>,
 ) -> crate::command_observation_policy::ObservationDecider<'a> {
     crate::command_observation_policy::ObservationDecider::for_mutation(
         &state.resolved_plan,
@@ -1485,16 +1485,14 @@ fn decided_read<F>(
 where
     F: FnOnce(Option<&mut dyn SnapshotObservationDecider>) -> Result<ReadSnapshot, StorageError>,
 {
-    let shown = if continues_discovery {
+    let shown = continues_discovery.then(|| {
         state
             .observation_read
             .as_ref()
             .map(|read| read.shown_deletes.clone())
             .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    let mut decider = observation_decider(state, &shown);
+    });
+    let mut decider = observation_decider(state, shown.as_deref());
     let snapshot = if decider.decides() {
         read(Some(&mut decider))
     } else {

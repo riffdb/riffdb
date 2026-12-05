@@ -302,6 +302,9 @@ const COMMANDS: [&str; 9] = [
 ];
 
 struct RecheckDatabase {
+    /// Each test's own capability, so fixture-only counters keyed by
+    /// capability never mix tests running on other threads.
+    capability_seed: u8,
     path: PathBuf,
     checked_bundle: ValidatedContractBundle,
     plans: BTreeMap<&'static str, ResolvedExecutablePlan>,
@@ -310,7 +313,7 @@ struct RecheckDatabase {
 }
 
 impl RecheckDatabase {
-    fn create(label: &str) -> Self {
+    fn create(label: &str, capability_seed: u8) -> Self {
         let scratch = ScratchDir::new(&format!("observation-recheck-{label}")).expect("scratch");
         let path = scratch.join("recheck.redb");
         let checked_bundle = ValidatedContractBundle::from_compiler_bundle(
@@ -326,7 +329,7 @@ impl RecheckDatabase {
         // The verifier matches the stored capability record, so the
         // principal's capability is persisted exactly as it authenticates.
         let bootstrap = CapabilityBootstrapIntentV1::new(
-            authorization_fixture(&checked_bundle)
+            authorization_fixture(&checked_bundle, capability_seed)
                 .authenticated_principal()
                 .capability_id(),
             CapabilityRequestedRecordV1::new(
@@ -348,7 +351,7 @@ impl RecheckDatabase {
                 timestamp(100),
                 ServiceIngressKindV1::Grpc,
                 ServiceAuditTargetsV1::new([ServiceAuditTargetV1::Capability(
-                    authorization_fixture(&checked_bundle)
+                    authorization_fixture(&checked_bundle, capability_seed)
                         .authenticated_principal()
                         .capability_id(),
                 )])
@@ -404,6 +407,7 @@ impl RecheckDatabase {
             .collect();
         drop(ports);
         Self {
+            capability_seed,
             path,
             checked_bundle,
             plans,
@@ -478,6 +482,7 @@ impl RecheckDatabase {
         let request_id =
             request_id_from_counter(self.request_counter.fetch_add(1, Ordering::Relaxed));
         let authorize = CommandAuthorizer {
+            capability_seed: self.capability_seed,
             bundle: self.checked_bundle.clone(),
             command,
             partition: facts.partition_key().clone(),
@@ -502,7 +507,7 @@ impl RecheckDatabase {
         .expect("command preparation")
         .with_audited_lifecycle(Box::new(StartedCommandAuditInput::new(
             request_id,
-            authorization_fixture(&self.checked_bundle)
+            authorization_fixture(&self.checked_bundle, self.capability_seed)
                 .authenticated_principal()
                 .capability_id(),
         )))
@@ -526,8 +531,14 @@ struct Harness {
 }
 
 impl Harness {
-    fn new(label: &str) -> Self {
-        let database = RecheckDatabase::create(label);
+    fn capability(&self) -> CapabilityId {
+        authorization_fixture(&self.database.checked_bundle, self.database.capability_seed)
+            .authenticated_principal()
+            .capability_id()
+    }
+
+    fn new(label: &str, capability_seed: u8) -> Self {
+        let database = RecheckDatabase::create(label, capability_seed);
         let (controller, pauses) = RedbTestController::checkpoint_schedule();
         let ports = database.open_with_controller(controller);
         let reads = ports.shared_ports();
@@ -748,7 +759,7 @@ fn returned_secret(result: &CommandExecutionResult) -> Option<String> {
 #[test]
 fn a_visibility_change_before_commit_reevaluates_the_command() {
     const DOCUMENT: u8 = 0x11;
-    let harness = Harness::new("visibility-change");
+    let harness = Harness::new("visibility-change", 0x51);
     harness.create_document(DOCUMENT);
 
     // Without a grant the unpublished row is hidden: MarkDocumentSeen
@@ -765,7 +776,7 @@ fn a_visibility_change_before_commit_reevaluates_the_command() {
     // was evaluated while the row was hidden; its read set (the Document
     // version and the Marker's absence) is unchanged by the grant, so only
     // the recheck can see that the row became visible before commit.
-    let rechecks = changed_observation_rechecks_for_test();
+    let rechecks = changed_observation_rechecks_for_test(harness.capability());
     let [held, replayed, granted, seen] = harness.execute_queued_behind_held_writer(
         harness.holder(0x12),
         harness.grant("GrantDocument", DOCUMENT),
@@ -784,7 +795,7 @@ fn a_visibility_change_before_commit_reevaluates_the_command() {
     );
     assert_eq!(returned_secret(&seen).as_deref(), Some(SECRET));
     assert_eq!(
-        changed_observation_rechecks_for_test(),
+        changed_observation_rechecks_for_test(harness.capability()),
         rechecks + 1,
         "the verifier found the changed decision once and the command reevaluated"
     );
@@ -792,7 +803,7 @@ fn a_visibility_change_before_commit_reevaluates_the_command() {
     // The reverse: a revocation staged ahead of a read that was evaluated
     // while the row was visible. Releasing the secret would disclose a row
     // the principal could no longer read when the command committed.
-    let rechecks = changed_observation_rechecks_for_test();
+    let rechecks = changed_observation_rechecks_for_test(harness.capability());
     let [held, replayed, revoked, after] = harness.execute_queued_behind_held_writer(
         harness.holder(0x13),
         harness.grant("RevokeDocument", DOCUMENT),
@@ -811,7 +822,7 @@ fn a_visibility_change_before_commit_reevaluates_the_command() {
     );
     assert_eq!(returned_secret(&after), None);
     assert_eq!(
-        changed_observation_rechecks_for_test(),
+        changed_observation_rechecks_for_test(harness.capability()),
         rechecks + 1,
         "the verifier found the changed decision once and the command reevaluated"
     );
@@ -889,20 +900,27 @@ fn principal_grant(bundle: &ValidatedContractBundle) -> CapabilityGrantV1 {
     .expect("row policy capability grant")
 }
 
-fn authorization_fixture(bundle: &ValidatedContractBundle) -> AuthorizationFixture {
-    AuthorizationFixture::new(AuthorizationFixtureConfig::new(
-        database_id(),
-        environment(),
-        ActorId::new(PRINCIPAL).expect("principal"),
-        ActorKind::Human,
-        Audience::new(AUDIENCE).expect("audience"),
-        AuthorizationFixtureTimes::new(timestamp(100), timestamp(300), timestamp(150)),
-        principal_grant(bundle),
-    ))
+fn authorization_fixture(
+    bundle: &ValidatedContractBundle,
+    capability_seed: u8,
+) -> AuthorizationFixture {
+    AuthorizationFixture::new(
+        AuthorizationFixtureConfig::new(
+            database_id(),
+            environment(),
+            ActorId::new(PRINCIPAL).expect("principal"),
+            ActorKind::Human,
+            Audience::new(AUDIENCE).expect("audience"),
+            AuthorizationFixtureTimes::new(timestamp(100), timestamp(300), timestamp(150)),
+            principal_grant(bundle),
+        )
+        .with_capability_seed(capability_seed),
+    )
     .expect("authorization fixture")
 }
 
 struct CommandAuthorizer {
+    capability_seed: u8,
     bundle: ValidatedContractBundle,
     command: &'static str,
     partition: riffdb_types::PartitionKey,
@@ -917,7 +935,7 @@ impl PostEvaluationCommandAuthorizer for CommandAuthorizer {
             .iter()
             .find(|plan| plan.name() == self.command)
             .expect("fixture command");
-        let fixture = authorization_fixture(&self.bundle);
+        let fixture = authorization_fixture(&self.bundle, self.capability_seed);
         let resolver = fixture.current_capability_resolver();
         let decision = CurrentAuthorizer::new(
             &resolver,
@@ -1215,7 +1233,7 @@ fn a_hidden_delete_row_answers_absent_whatever_its_cascade_holds() {
     // Enough children that their bytes alone exceed the 16 MiB command
     // read-state bound: the delete of a visible parent stops at the bound.
     const NOTES: u8 = 255;
-    let harness = Harness::new("hidden-cascade");
+    let harness = Harness::new("hidden-cascade", 0x52);
     harness.create_document(DOCUMENT);
     let granted = harness
         .execute(harness.grant("GrantDocument", DOCUMENT))
@@ -1288,7 +1306,7 @@ fn a_hidden_delete_row_answers_absent_whatever_its_cascade_holds() {
 // req: RAP-007
 #[test]
 fn a_hidden_read_row_answers_absent_whatever_its_size() {
-    let harness = Harness::new("hidden-size");
+    let harness = Harness::new("hidden-size", 0x53);
     let blob = "b".repeat(1_000_000);
     // 0x41 is closed, so the principal's Read policy hides it; 0x42 is open.
     for (vault, open) in [(0x41u8, false), (0x42u8, true)] {

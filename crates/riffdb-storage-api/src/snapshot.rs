@@ -2805,12 +2805,18 @@ pub trait SnapshotPolicyEvidence {
 /// is read, so it is not a transaction callback.
 pub trait SnapshotObservationDecider {
     /// Starts one read of exactly `request` (after any indexed-selection
-    /// resolution), before any row is decided.
+    /// resolution), before any row is read or decided. A decider that proves
+    /// the stored capability reads it here, in the same view, so no later
+    /// read failure answers before that proof.
     ///
     /// # Errors
     ///
     /// Returns an error when the request does not match the caller's plan.
-    fn begin(&mut self, request: &SnapshotRequest) -> Result<(), StorageError>;
+    fn begin(
+        &mut self,
+        request: &SnapshotRequest,
+        evidence: &mut dyn SnapshotPolicyEvidence,
+    ) -> Result<(), StorageError>;
 
     /// Decides one present binding or root-validation row, in request order.
     ///

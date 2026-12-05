@@ -1136,7 +1136,7 @@ fn read_transaction_local_snapshot(
             epoch
         };
         if let Some(decider) = decider.as_mut() {
-            decider.begin(&resolved)?;
+            decider.begin(&resolved, &mut evidence)?;
         }
         let mut snapshot =
             ReadSnapshotBuilder::new(&resolved, observed_through).map_err(materialization_value)?;
@@ -1182,7 +1182,7 @@ fn read_transaction_local_snapshot(
         return Ok(snapshot);
     }
     if let Some(decider) = decider.as_mut() {
-        decider.begin(&request)?;
+        decider.begin(&request, &mut evidence)?;
     }
     let mut snapshot =
         ReadSnapshotBuilder::new(&request, observed_through).map_err(materialization_value)?;

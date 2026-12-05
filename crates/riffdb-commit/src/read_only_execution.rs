@@ -330,7 +330,7 @@ where
     finish_runtime_execution(snapshot.resolved_plan().reference().clone(), execution)
 }
 
-enum ProtectedReadError {
+pub(crate) enum ProtectedReadError {
     Storage(StorageError),
     Refused,
     Integrity,
@@ -339,7 +339,7 @@ enum ProtectedReadError {
 /// Reads the rows and decides each protected one, with the stored
 /// capability record and the policy's relationship evidence, in one read view
 /// (ADR-0424 decisions 1, 2 and 5, Amendment 1). The one view is the proof.
-fn read_protected_snapshot<R>(
+pub(crate) fn read_protected_snapshot<R>(
     snapshots: &R,
     resolved_plan: &ResolvedExecutablePlan,
     row_policy: Option<&riffdb_policy::AuthorizedCommandRowPolicyContextV1>,
@@ -350,15 +350,15 @@ where
 {
     use crate::command_observation_policy::{ObservationDecider, ObservationVerdict};
     let mut decider = ObservationDecider::for_read_only(resolved_plan, row_policy);
-    let snapshot = snapshots
-        .read_decided_snapshot_group(vec![(request, Some(&mut decider))])
-        .map_err(ProtectedReadError::Storage)?
-        .pop()
-        .ok_or(ProtectedReadError::Integrity)?;
-    match decider.into_read().verdict {
-        ObservationVerdict::Refused => Err(ProtectedReadError::Refused),
-        ObservationVerdict::Proceed(_) => Ok(snapshot),
+    let read = snapshots.read_decided_snapshot_group(vec![(request, Some(&mut decider))]);
+    // The capability was proven before any row was read, so a refusal
+    // answers before any read failure such as a read-state limit.
+    if matches!(decider.into_read().verdict, ObservationVerdict::Refused) {
+        return Err(ProtectedReadError::Refused);
     }
+    read.map_err(ProtectedReadError::Storage)?
+        .pop()
+        .ok_or(ProtectedReadError::Integrity)
 }
 
 fn finish_runtime_execution(

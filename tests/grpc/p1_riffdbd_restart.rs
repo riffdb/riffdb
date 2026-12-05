@@ -3194,6 +3194,41 @@ impl CommandPolicyFixture {
 
     /// A capability for the outsider that may invoke `commands` with every
     /// `ItemAccess` operation and Read over `Document`.
+    /// A capability that may read commit records and nothing else.
+    async fn commit_reader(&mut self) -> TestResult<CallMetadata> {
+        let created = self
+            .client
+            .create_capability(
+                v1::CreateCapabilityRequest {
+                    request_id: fresh_request_id_bytes()?,
+                    mode: v1::CapabilityCreateMode::Normal as i32,
+                    capability_id: generate_capability_id()?.as_bytes().to_vec(),
+                    principal_id: "command-policy-commit-reader".to_owned(),
+                    actor_kind: v1::ActorKind::Service as i32,
+                    requested_lifetime_seconds: 3600,
+                    audiences: vec![AUDIENCE.to_owned()],
+                    grant: Some(v1::CapabilityGrant {
+                        tenant_scope: Some(v1::TenantScope {
+                            scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),
+                        }),
+                        partition_scope: Some(v1::PartitionScope {
+                            scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
+                        }),
+                        permissions: vec![v1::CapabilityPermission {
+                            permission: Some(v1::capability_permission::Permission::ReadCommit(
+                                v1::Unit {},
+                            )),
+                        }],
+                        max_scan_rows: 100,
+                        ..Default::default()
+                    }),
+                },
+                &self.admin,
+            )
+            .await?;
+        normal_capability_metadata(created)
+    }
+
     async fn outsider(&mut self, commands: &[&str]) -> TestResult<CallMetadata> {
         row_policy_capability(
             &mut self.client,
@@ -3388,7 +3423,38 @@ async fn a_mutating_command_does_not_return_a_row_its_read_policy_hides() -> Tes
             ],
         )
         .await??;
+    // The commit record carries the provenance of the released outcome: the
+    // outcome itself and the entities it mutated, here none.
+    let sequence = marked
+        .commit_sequence
+        .ok_or("the absence outcome is committed")?;
+    let reader = fixture.commit_reader().await?;
+    let commit = fixture
+        .client
+        .get_commit(
+            v1::GetCommitRequest {
+                request_id: fresh_request_id_bytes()?,
+                commit_sequence: sequence,
+                observed_history_incarnation: None,
+            },
+            &reader,
+        )
+        .await?;
     fixture.process.shutdown_cleanly()?;
+    let Some(v1::get_commit_response::Result::Found(commit)) = commit.result else {
+        return Err("the absence outcome's commit is recorded".into());
+    };
+    let recorded = commit
+        .outcome
+        .as_ref()
+        .ok_or("the commit records its outcome")?;
+    assert_eq!(recorded.outcome_name, "Missing");
+    assert!(
+        commit.affected_entities.is_empty(),
+        "provenance lists no mutated entity for the absence outcome"
+    );
+    assert!(commit.events.is_empty());
+    assert!(!format!("{commit:?}").contains(COMMAND_READ_POLICY_SECRET));
     assert_answered_missing(&marked, "mutating command read binding");
     assert!(!marked.replayed);
     assert_answered_missing(&replayed, "replayed mutating command");

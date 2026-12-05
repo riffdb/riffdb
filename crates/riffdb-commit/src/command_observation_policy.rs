@@ -13,7 +13,10 @@
 //! and the transaction-current verifier re-proves every decision.
 
 use riffdb_catalog::{CommandPolicyObservationV1, CommandPolicyPositions, ResolvedExecutablePlan};
-use riffdb_contract_ir::{BindingMode, RowPolicyExpressionNodeV1, RowPolicyOperationV1};
+use riffdb_contract_ir::{
+    BindingMode, RowPolicyExpressionNodeV1, RowPolicyOperandV1, RowPolicyOperationV1,
+    RowPolicyValueSourceV1,
+};
 use riffdb_policy::AuthorizedCommandRowPolicyContextV1;
 use riffdb_storage_api::{
     EntityObservationPosition, IndexRangeTarget, SnapshotObservationDecider,
@@ -58,6 +61,24 @@ struct ObservationEntry {
 pub(crate) struct ObservationDecisions {
     entries: Vec<ObservationEntry>,
     binds_protected: bool,
+}
+
+#[cfg(test)]
+impl ObservationDecisions {
+    /// The field ids each retained entry holds, in entry order.
+    pub(crate) fn retained_fields_for_test(&self) -> Vec<Vec<riffdb_types::FieldId>> {
+        self.entries
+            .iter()
+            .map(|entry| {
+                entry
+                    .fields
+                    .fields()
+                    .iter()
+                    .map(|(field, _)| *field)
+                    .collect()
+            })
+            .collect()
+    }
 }
 
 impl std::fmt::Debug for ObservationDecisions {
@@ -245,9 +266,50 @@ fn select_entry(
         entity: observation.entity_type(),
         operation,
         answer,
-        fields: observation.fields().clone(),
+        fields: policy_fields(resolved, observation.entity_type(), observation.fields())?,
         outcome: ObservationOutcome::Visible,
     }))
+}
+
+/// The row restricted to the fields the entity's row policy reads, which is
+/// all a decision (and its recheck) evaluates. The retained bytes per entry
+/// are therefore bounded by the declared sizes of the policy's operand
+/// fields, never by the rest of the row.
+fn policy_fields(
+    resolved: &ResolvedExecutablePlan,
+    entity: EntityTypeId,
+    row: &CanonicalRecord,
+) -> Result<CanonicalRecord, ()> {
+    let mut referenced = Vec::new();
+    for policy in resolved
+        .bundle()
+        .bundle()
+        .row_policies()
+        .policies()
+        .iter()
+        .filter(|policy| policy.entity() == entity)
+    {
+        for node in policy.rules().iter().flat_map(|rule| rule.nodes()) {
+            let operands: &[RowPolicyOperandV1] = match node {
+                RowPolicyExpressionNodeV1::Operand(operand) => std::slice::from_ref(operand),
+                RowPolicyExpressionNodeV1::IndexedExists { arguments, .. } => arguments,
+                _ => &[],
+            };
+            for operand in operands {
+                if let RowPolicyValueSourceV1::RowField(field) = operand.source() {
+                    referenced.push(*field);
+                }
+            }
+        }
+    }
+    CanonicalRecord::new(
+        row.fields()
+            .iter()
+            .filter(|(field, _)| referenced.contains(field))
+            .cloned()
+            .collect(),
+    )
+    .map_err(|_| ())
 }
 
 /// Lookups of one entry: its operation's, then Read's when a denial of a
@@ -368,13 +430,14 @@ pub(crate) struct ObservationDecider<'a> {
     partition: Option<&'a PartitionKey>,
     require_capability: bool,
     binds_protected: bool,
-    shown_deletes: &'a [usize],
+    /// The delete bindings the attempt's cascade discovery showed, when this
+    /// read continues that discovery; `None` for a first read.
+    shown_deletes: Option<&'a [usize]>,
     positions: Option<CommandPolicyPositions>,
     entries: Vec<ObservationEntry>,
     unread_ranges: Vec<IndexRangeTarget>,
     shown_now: Vec<usize>,
     refused: bool,
-    capability_checked: bool,
     discovery_changed: bool,
 }
 
@@ -382,23 +445,25 @@ pub(crate) struct ObservationDecider<'a> {
 pub(crate) struct ObservationRead {
     pub(crate) verdict: ObservationVerdict,
     /// Delete bindings this read showed, so a later read of the same attempt
-    /// that hides one fails rather than reading under a stale decision.
+    /// can tell whether its discovery still holds.
     pub(crate) shown_deletes: Vec<usize>,
-    /// This read hid a delete binding the attempt's cascade discovery showed:
-    /// a visibility change between the two reads, which the attempt answers
-    /// as a changed decision (ADR-0424 decision 4) by evaluating again.
+    /// This read decided a delete binding differently from the attempt's
+    /// cascade discovery: a visibility change between the two reads, which
+    /// the attempt answers as a changed decision (ADR-0424 decision 4) by
+    /// evaluating again.
     pub(crate) discovery_changed: bool,
 }
 
 impl<'a> ObservationDecider<'a> {
-    /// A mutation's decider. `shown_deletes` are the delete bindings an
-    /// earlier read of the same attempt showed (its cascade discovery).
+    /// A mutation's decider. `shown_deletes` is `Some` when this read
+    /// continues a cascade discovery of the same attempt, with the delete
+    /// bindings that discovery showed.
     pub(crate) fn for_mutation(
         resolved: &'a ResolvedExecutablePlan,
         context: Option<&'a AuthorizedCommandRowPolicyContextV1>,
         input: &'a CanonicalRecord,
         partition: &'a PartitionKey,
-        shown_deletes: &'a [usize],
+        shown_deletes: Option<&'a [usize]>,
     ) -> Self {
         Self::new(
             resolved,
@@ -411,12 +476,13 @@ impl<'a> ObservationDecider<'a> {
     }
 
     /// The read-only lane's decider, which also proves the stored capability
-    /// in the same read view (decision 5).
+    /// in the same read view before any row is read (decision 5). The lane
+    /// keeps no read set and no recheck, so it retains no row.
     pub(crate) fn for_read_only(
         resolved: &'a ResolvedExecutablePlan,
         context: Option<&'a AuthorizedCommandRowPolicyContextV1>,
     ) -> Self {
-        Self::new(resolved, context, None, None, true, &[])
+        Self::new(resolved, context, None, None, true, None)
     }
 
     fn new(
@@ -425,7 +491,7 @@ impl<'a> ObservationDecider<'a> {
         input: Option<&'a CanonicalRecord>,
         partition: Option<&'a PartitionKey>,
         require_capability: bool,
-        shown_deletes: &'a [usize],
+        shown_deletes: Option<&'a [usize]>,
     ) -> Self {
         Self {
             resolved,
@@ -440,7 +506,6 @@ impl<'a> ObservationDecider<'a> {
             unread_ranges: Vec::new(),
             shown_now: Vec::new(),
             refused: false,
-            capability_checked: false,
             discovery_changed: false,
         }
     }
@@ -469,8 +534,15 @@ impl<'a> ObservationDecider<'a> {
         }
     }
 
+    /// A read that continues a discovery and decides a delete binding
+    /// differently from it stops before any dependent read.
+    fn changed_discovery(&mut self) -> Result<SnapshotRowVisibility, StorageError> {
+        self.discovery_changed = true;
+        Err(StorageError::new(StorageErrorKind::Unavailable, None))
+    }
+
     fn outcome(
-        &mut self,
+        &self,
         entry: &ObservationEntry,
         evidence: &mut dyn SnapshotPolicyEvidence,
     ) -> Result<ObservationOutcome, StorageError> {
@@ -481,26 +553,17 @@ impl<'a> ObservationDecider<'a> {
         };
         let entries = std::slice::from_ref(entry);
         let request = policy_request(context, entries).map_err(|()| invariant())?;
-        let state = if self.require_capability || !request.lookups().is_empty() {
-            Some(evidence.read_policy_evidence(&request)?)
+        let relationships = if request.lookups().is_empty() {
+            Vec::new()
         } else {
-            None
-        };
-        if self.require_capability {
-            self.capability_checked = true;
-            if !state
-                .as_ref()
-                .and_then(TransactionCurrentPolicyStateV1::capability)
-                .is_some_and(|capability| capability_matches_policy_context(context, capability))
-            {
-                return Ok(ObservationOutcome::Refused);
+            match read_entry_evidence(evidence, &request)? {
+                Some(state) => state.relationship_exists().to_vec(),
+                // An over-wide relationship probe proves nothing, exactly as
+                // it proves nothing for a missing key: the row is denied.
+                None => return Ok(denied_outcome(entry)),
             }
-        }
-        let relationships = state.as_ref().map_or(
-            &[][..],
-            TransactionCurrentPolicyStateV1::relationship_exists,
-        );
-        decide(context, entries, relationships)
+        };
+        decide(context, entries, &relationships)
             .map_err(|()| invariant())?
             .pop()
             .ok_or_else(invariant)
@@ -508,7 +571,11 @@ impl<'a> ObservationDecider<'a> {
 }
 
 impl SnapshotObservationDecider for ObservationDecider<'_> {
-    fn begin(&mut self, request: &SnapshotRequest) -> Result<(), StorageError> {
+    fn begin(
+        &mut self,
+        request: &SnapshotRequest,
+        evidence: &mut dyn SnapshotPolicyEvidence,
+    ) -> Result<(), StorageError> {
         self.positions = if self.binds_protected {
             Some(
                 self.resolved
@@ -522,8 +589,25 @@ impl SnapshotObservationDecider for ObservationDecider<'_> {
         self.unread_ranges.clear();
         self.shown_now.clear();
         self.refused = false;
-        self.capability_checked = false;
         self.discovery_changed = false;
+        if !self.binds_protected || !self.require_capability {
+            return Ok(());
+        }
+        // The read-only lane proves the stored capability in this view before
+        // reading any row, so no later read failure answers before the proof
+        // (decision 5).
+        let Some(context) = self.context else {
+            self.refused = true;
+            return Ok(());
+        };
+        let request = policy_request(context, &[]).map_err(|()| invariant())?;
+        let state = evidence.read_policy_evidence(&request)?;
+        if !state
+            .capability()
+            .is_some_and(|capability| capability_matches_policy_context(context, capability))
+        {
+            self.refused = true;
+        }
         Ok(())
     }
 
@@ -549,7 +633,6 @@ impl SnapshotObservationDecider for ObservationDecider<'_> {
         let outcome = self.outcome(&entry, evidence)?;
         entry.outcome = outcome;
         self.refused |= outcome == ObservationOutcome::Refused;
-        self.entries.push(entry);
         if let EntityObservationPosition::Binding(index) = position
             && self
                 .resolved
@@ -558,15 +641,18 @@ impl SnapshotObservationDecider for ObservationDecider<'_> {
                 .get(plan_index)
                 .is_some_and(|binding| binding.mode() == BindingMode::Delete)
         {
+            let shown_before = self.shown_deletes.map(|shown| shown.contains(&index));
             if outcome == ObservationOutcome::Visible {
+                if shown_before == Some(false) {
+                    // Discovery hid this row, so its children are not among
+                    // the predecessors this read was asked for.
+                    return self.changed_discovery();
+                }
                 self.shown_now.push(index);
-            } else if self.shown_deletes.contains(&index) {
-                // The row was shown to this attempt's cascade discovery in an
-                // earlier view and is hidden now: its predecessors were read
-                // under the earlier decision, so this read stops here and the
-                // attempt treats the change as a changed decision.
-                self.discovery_changed = true;
-                return Err(StorageError::new(StorageErrorKind::Unavailable, None));
+            } else if shown_before == Some(true) {
+                // Discovery showed this row and read its predecessors under
+                // that decision; this read cannot stand.
+                return self.changed_discovery();
             } else {
                 let partition = self.partition.ok_or_else(invariant)?;
                 let ranges = crate::command_index::delete_binding_ranges(
@@ -580,6 +666,11 @@ impl SnapshotObservationDecider for ObservationDecider<'_> {
                     .extend(ranges.into_iter().map(|(target, _)| target));
             }
         }
+        // The read-only lane has no recheck, so it retains no row; the
+        // mutating lanes retain only the fields the policy reads.
+        if !self.require_capability {
+            self.entries.push(entry);
+        }
         Ok(match outcome {
             ObservationOutcome::Visible => SnapshotRowVisibility::Visible,
             ObservationOutcome::Hidden | ObservationOutcome::Refused => {
@@ -592,26 +683,30 @@ impl SnapshotObservationDecider for ObservationDecider<'_> {
         !self.unread_ranges.contains(target)
     }
 
-    fn finish(&mut self, evidence: &mut dyn SnapshotPolicyEvidence) -> Result<(), StorageError> {
-        if !self.binds_protected || !self.require_capability || self.capability_checked {
-            return Ok(());
-        }
-        // The read-only lane proves the stored capability in this view even
-        // when no protected row was present (decision 5).
-        let Some(context) = self.context else {
-            self.refused = true;
-            return Ok(());
-        };
-        let request = policy_request(context, &[]).map_err(|()| invariant())?;
-        let state = evidence.read_policy_evidence(&request)?;
-        self.capability_checked = true;
-        if !state
-            .capability()
-            .is_some_and(|capability| capability_matches_policy_context(context, capability))
-        {
-            self.refused = true;
-        }
+    fn finish(&mut self, _evidence: &mut dyn SnapshotPolicyEvidence) -> Result<(), StorageError> {
         Ok(())
+    }
+}
+
+/// Reads one entry's relationship evidence; `None` when a probe matches more
+/// entries than the evidence bound, which proves nothing.
+fn read_entry_evidence(
+    evidence: &mut dyn SnapshotPolicyEvidence,
+    request: &TransactionCurrentPolicyRequestV1,
+) -> Result<Option<TransactionCurrentPolicyStateV1>, StorageError> {
+    match evidence.read_policy_evidence(request) {
+        Ok(state) => Ok(Some(state)),
+        Err(error) if error.kind() == StorageErrorKind::LimitExceeded => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// The answer for an entry whose authority cannot be proven: its operation
+/// denies and the principal is not shown to read it.
+const fn denied_outcome(entry: &ObservationEntry) -> ObservationOutcome {
+    match entry.answer {
+        DenialAnswer::Absent | DenialAnswer::AbsentUnlessReadable => ObservationOutcome::Hidden,
+        DenialAnswer::Refuse => ObservationOutcome::Refused,
     }
 }
 
@@ -626,7 +721,7 @@ fn invariant() -> StorageError {
 pub(crate) fn recheck_observations(
     context: Option<&AuthorizedCommandRowPolicyContextV1>,
     decisions: &ObservationDecisions,
-    read: impl FnOnce(
+    mut read: impl FnMut(
         &TransactionCurrentPolicyRequestV1,
     ) -> Result<TransactionCurrentPolicyStateV1, StorageError>,
 ) -> Result<ObservationRecheck, StorageError> {
@@ -636,24 +731,48 @@ pub(crate) fn recheck_observations(
     let Some(context) = context else {
         return Ok(ObservationRecheck::Denied);
     };
-    let Ok(request) = policy_request(context, &decisions.entries) else {
-        return Err(StorageError::new(
-            riffdb_storage_api::StorageErrorKind::InvariantViolation,
-            None,
-        ));
+    let request = policy_request(context, &decisions.entries).map_err(|()| invariant())?;
+    let (state, whole) = match read(&request) {
+        Ok(state) => (state, true),
+        // One probe matches more entries than the evidence bound. Read the
+        // capability alone and each entry's evidence alone, deciding the
+        // over-wide entry exactly as the read view did.
+        Err(error) if error.kind() == StorageErrorKind::LimitExceeded => (
+            read(&policy_request(context, &[]).map_err(|()| invariant())?)?,
+            false,
+        ),
+        Err(error) => return Err(error),
     };
-    let state = read(&request)?;
     if !state
         .capability()
         .is_some_and(|capability| capability_matches_policy_context(context, capability))
     {
         return Ok(ObservationRecheck::Denied);
     }
-    let Ok(outcomes) = decide(context, &decisions.entries, state.relationship_exists()) else {
-        return Err(StorageError::new(
-            riffdb_storage_api::StorageErrorKind::InvariantViolation,
-            None,
-        ));
+    let outcomes = if whole {
+        decide(context, &decisions.entries, state.relationship_exists())
+            .map_err(|()| invariant())?
+    } else {
+        let mut outcomes = Vec::with_capacity(decisions.entries.len());
+        for entry in &decisions.entries {
+            let entries = std::slice::from_ref(entry);
+            let request = policy_request(context, entries).map_err(|()| invariant())?;
+            let relationships = if request.lookups().is_empty() {
+                Some(Vec::new())
+            } else {
+                let mut reader = RecheckEvidence(&mut read);
+                read_entry_evidence(&mut reader, &request)?
+                    .map(|state| state.relationship_exists().to_vec())
+            };
+            outcomes.push(match relationships {
+                Some(relationships) => decide(context, entries, &relationships)
+                    .map_err(|()| invariant())?
+                    .pop()
+                    .ok_or_else(invariant)?,
+                None => denied_outcome(entry),
+            });
+        }
+        outcomes
     };
     if decisions
         .entries
@@ -662,23 +781,66 @@ pub(crate) fn recheck_observations(
         .any(|(entry, outcome)| entry.outcome != outcome)
     {
         #[cfg(feature = "test-fixtures")]
-        CHANGED_RECHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        count_changed_recheck(
+            context
+                .internal_authority()
+                .internal_principal()
+                .capability_id(),
+        );
         return Ok(ObservationRecheck::Changed);
     }
     Ok(ObservationRecheck::Unchanged)
 }
 
-#[cfg(feature = "test-fixtures")]
-static CHANGED_RECHECKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The verifier's evidence reader as the read view's closed evidence trait.
+struct RecheckEvidence<'a, F>(&'a mut F);
 
-/// Process-wide count of observation rechecks that found a changed decision
-/// and sent the command back to reevaluate. Fixture-only evidence that the
-/// verifier, not a later evaluation, produced an answer.
+impl<F> SnapshotPolicyEvidence for RecheckEvidence<'_, F>
+where
+    F: FnMut(
+        &TransactionCurrentPolicyRequestV1,
+    ) -> Result<TransactionCurrentPolicyStateV1, StorageError>,
+{
+    fn read_policy_evidence(
+        &mut self,
+        request: &TransactionCurrentPolicyRequestV1,
+    ) -> Result<TransactionCurrentPolicyStateV1, StorageError> {
+        (self.0)(request)
+    }
+}
+
+#[cfg(feature = "test-fixtures")]
+static CHANGED_RECHECKS: std::sync::Mutex<Vec<(riffdb_types::CapabilityId, u64)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(feature = "test-fixtures")]
+fn count_changed_recheck(capability: riffdb_types::CapabilityId) {
+    let mut counts = CHANGED_RECHECKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match counts
+        .iter_mut()
+        .find(|(candidate, _)| *candidate == capability)
+    {
+        Some((_, count)) => *count += 1,
+        None => counts.push((capability, 1)),
+    }
+}
+
+/// Count of observation rechecks under `capability` that found a changed
+/// decision and sent the command back to reevaluate. Fixture-only evidence
+/// that the verifier, not a later evaluation, produced an answer; keyed by
+/// capability so tests running on other threads never share a count.
 #[cfg(feature = "test-fixtures")]
 #[doc(hidden)]
 #[must_use]
-pub fn changed_observation_rechecks_for_test() -> u64 {
-    CHANGED_RECHECKS.load(std::sync::atomic::Ordering::Relaxed)
+pub fn changed_observation_rechecks_for_test(capability: riffdb_types::CapabilityId) -> u64 {
+    CHANGED_RECHECKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|(candidate, _)| *candidate == capability)
+        .map_or(0, |(_, count)| *count)
 }
 
 /// Decides a scripted test snapshot's present rows as a storage read view
@@ -710,7 +872,7 @@ pub(crate) fn decide_scripted_snapshot(
     } else {
         request.clone()
     };
-    decider.begin(&concrete)?;
+    decider.begin(&concrete, &mut NoEvidence)?;
     let bindings = snapshot
         .bindings()
         .iter()
