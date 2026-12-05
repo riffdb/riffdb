@@ -399,14 +399,30 @@ fn a_graceful_close_waits_out_a_background_fold_pass() {
     let keys = (first..first + 4)
         .map(|sequence| commit_segment(&ports, sequence))
         .collect::<Vec<_>>();
-    // Start a pass while this test holds the lease, so it is in flight when
-    // the close begins.
-    let lease = ports.shared.mutation_gate.acquire().unwrap();
+    // A background pass upgrades its reference to the store and holds it at
+    // the hook, before it folds, while the close runs.
     rows.set_limits_for_test(1, usize::MAX, usize::MAX);
+    rows.arm_hold();
     rows.request_fold();
-    rows.await_fold_pass().unwrap();
-    drop(lease);
-    ports.write_clean_close_lifecycle().unwrap();
+    rows.await_holding().unwrap();
+    std::thread::scope(|scope| {
+        let close = scope.spawn(|| {
+            let closed = ports.write_clean_close_lifecycle().map(drop);
+            let held = rows.holding();
+            rows.note_close_returned();
+            (closed, held)
+        });
+        // The close folds every row under the lease, then waits for the pass
+        // that holds the store; only then does the test release the pass.
+        let waited = rows.await_idle_waiter_or_close().unwrap();
+        rows.release_hold();
+        let (closed, held_at_return) = close.join().unwrap();
+        closed.unwrap();
+        assert!(
+            waited && !held_at_return,
+            "the close returned while a fold pass held the store"
+        );
+    });
     assert_eq!(std::sync::Arc::strong_count(&ports.shared), handles);
     assert!(rows.current().unwrap().is_empty());
     assert_eq!(watermark(&ports), Some(first + 3));

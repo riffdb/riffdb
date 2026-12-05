@@ -760,6 +760,18 @@ struct FoldState {
     waiting_writers: usize,
     /// The background thread holds the store for a fold pass.
     active: bool,
+    /// Test hook: a pass that upgrades its store holds it here while set.
+    #[cfg(test)]
+    hold: bool,
+    /// Test hook: a pass holds the store at the hook.
+    #[cfg(test)]
+    holding: bool,
+    /// Test hook: closes waiting for a pass to release the store.
+    #[cfg(test)]
+    idle_waiters: usize,
+    /// Test hook: a close the test runs returned.
+    #[cfg(test)]
+    close_returned: bool,
 }
 
 /// The fold's wake-up and writer-wait coordination. The background thread
@@ -931,6 +943,11 @@ impl DeferredRows {
     pub(crate) fn await_fold_idle(&self) -> Result<(), StorageError> {
         let started = Instant::now();
         let mut state = self.signal.state.lock().map_err(|_| invariant())?;
+        #[cfg(test)]
+        if state.active {
+            state.idle_waiters += 1;
+            self.signal.changed.notify_all();
+        }
         while state.active {
             let Some(remaining) = WRITER_WAIT_LIMIT.checked_sub(started.elapsed()) else {
                 return Err(storage_error(StorageErrorKind::Unavailable));
@@ -943,15 +960,61 @@ impl DeferredRows {
         Ok(())
     }
 
-    /// Blocks until the background thread starts a fold pass
-    /// (deterministic tests).
+    /// Arms the hold: the next pass holds the store, after it upgrades its
+    /// reference and before it folds, until [`Self::release_hold`].
     #[cfg(test)]
-    pub(crate) fn await_fold_pass(&self) -> Result<(), StorageError> {
+    pub(crate) fn arm_hold(&self) {
+        if let Ok(mut state) = self.signal.state.lock() {
+            state.hold = true;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn release_hold(&self) {
+        if let Ok(mut state) = self.signal.state.lock() {
+            state.hold = false;
+        }
+        self.signal.changed.notify_all();
+    }
+
+    /// Blocks until a pass holds the store at the hook.
+    #[cfg(test)]
+    pub(crate) fn await_holding(&self) -> Result<(), StorageError> {
         let mut state = self.signal.state.lock().map_err(|_| invariant())?;
-        while !state.active {
+        while !state.holding {
             state = self.signal.changed.wait(state).map_err(|_| invariant())?;
         }
         Ok(())
+    }
+
+    /// Whether a pass holds the store at the hook.
+    #[cfg(test)]
+    pub(crate) fn holding(&self) -> bool {
+        self.signal.state.lock().is_ok_and(|state| state.holding)
+    }
+
+    /// Records that the close a test runs returned.
+    #[cfg(test)]
+    pub(crate) fn note_close_returned(&self) {
+        if let Ok(mut state) = self.signal.state.lock() {
+            state.close_returned = true;
+        }
+        self.signal.changed.notify_all();
+    }
+
+    /// Blocks until a close waits for the pass (true) or returns (false).
+    #[cfg(test)]
+    pub(crate) fn await_idle_waiter_or_close(&self) -> Result<bool, StorageError> {
+        let mut state = self.signal.state.lock().map_err(|_| invariant())?;
+        loop {
+            if state.idle_waiters > 0 {
+                return Ok(true);
+            }
+            if state.close_returned {
+                return Ok(false);
+            }
+            state = self.signal.changed.wait(state).map_err(|_| invariant())?;
+        }
     }
 
     /// Writers currently waiting for the fold.
@@ -1019,6 +1082,27 @@ impl FoldSignal {
         }
     }
 
+    /// Test hook: holds the upgraded store while the hold is armed.
+    #[cfg(test)]
+    fn hold_point(&self) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if !state.hold {
+            return;
+        }
+        state.holding = true;
+        self.changed.notify_all();
+        while state.hold {
+            state = match self.changed.wait(state) {
+                Ok(state) => state,
+                Err(_) => return,
+            };
+        }
+        state.holding = false;
+        self.changed.notify_all();
+    }
+
     /// The background thread released the store after a fold pass.
     fn finish_pass(&self) {
         if let Ok(mut state) = self.state.lock() {
@@ -1044,6 +1128,8 @@ pub(crate) fn spawn_fold_thread(
                     signal.finish_pass();
                     return;
                 };
+                #[cfg(test)]
+                signal.hold_point();
                 while shared.deferred_rows.needs_fold().unwrap_or(false) {
                     if shared.fold_deferred_rows_once().is_err() {
                         break;

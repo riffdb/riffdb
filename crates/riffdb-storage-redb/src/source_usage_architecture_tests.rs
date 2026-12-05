@@ -962,8 +962,11 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // pinned separately (`store/deferred_fold.rs`); a graceful close
         // waits, after its lease, for the fold to hold the store for no pass.
         // No table recipe changed.
+        // Renewed after rebasing WP-1015 onto main e8accb508: main's not-a-store
+        // preflight refusal and WP-1015's deferred-rows close wait merge; no
+        // table recipe changed.
         "store.rs",
-        "fe4e6f70604431d029d1b36b92d62a2303fcfdf2c1b8d41732b5a47204a81711",
+        "3277bfd07d50bfc84d7d1bc377509d388ed0627262ff7ef7b999ab80039fe3aa",
     ),
     (
         // Admitted for WP-1015 (ADR-0420 Amendments 5 and 6): the fold's
@@ -971,8 +974,10 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // COMMAND_LOCATORS and OUTBOX_PENDING rows, refusing a differing prior
         // row, and `write_watermark` only the engine-derived `META` fold
         // watermark key; neither opens a Source table.
+        // Renewed for the close-wait test hooks (ADR-0420 Amendment 6):
+        // cfg(test) hold and close-waiter state only; no table recipe changed.
         "deferred_rows.rs",
-        "7dc4246c1eeb25bff237c4ecb17d1813c5d3fd282f38d137006c7874262cbc17",
+        "01a7c97ce02f2479561de7c5a914030ff813bf55b0478a12e6f8741d7f61d0f5",
     ),
     (
         // Renewed for WP-978 (ADR-0399): `SourceCreation::LegacyFixture`,
