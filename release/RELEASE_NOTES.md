@@ -954,6 +954,30 @@ are not part of the `v0.2.5` artifacts.
   next acknowledgement. Streams without a member's hold keep their rules on
   the application listener. See
   `docs/operations/CONTROL-PLANE-CONFIGURATION.md`.
+- **Breaking: an expression is at most 32 levels deep in every language
+  (ADR-0426).** A leaf (literal, path, parameter) is one level, each operator,
+  `is null`, `exists` or `when` guard adds one, and parentheses add none, so at
+  most 31 comparisons can be joined by `&&` or `||`. RiffQL had no depth bound,
+  and a long enough `&&` chain aborted `riffdbd`; reactive predicates were
+  bounded only by node count (about 1,000 levels); a migration `require` chain
+  aborted the CLI. A deeper RiffQL expression is now refused with `RDB-QS006`,
+  a reactive predicate with `RDB-RS001`, and a contract, row-policy or
+  migration expression with `RDB-S006`. A query module deployed with a
+  deeper expression fails to recompile on upgrade, so redeploy it first with
+  the long equality chain rewritten as one membership test,
+  `field in $set` with a `Set<...>` parameter, or split the query. A row policy
+  with exactly 32 unparenthesized operator levels, accepted before, is also
+  refused; parentheses no longer count against the bound.
+- **Language front ends refuse malformed source with located diagnostics
+  (ADR-0426).** Two contract shapes that panicked the compiler (an index option
+  after an unknown index field, and a `reference` whose field lists differ in
+  length) are `RDB-C004` and `RDB-C018`; a contract expression IR refuses for
+  depth is `RDB-C020` (`expression_nesting`), never internal `RDB-C023`. The
+  RiffQL formatter spells `\b` and `\f` so every valid string survives module
+  compilation, and a canonical form that does not reproduce its query is the
+  compiler defect `RDB-QM011`. `RDB-QP001` points at the mistyped literal,
+  `riffdb contract explain` reports `path:line:column`, and each bound of
+  `list<T, a..b>` has its own span.
 
 ## Product Binaries
 
