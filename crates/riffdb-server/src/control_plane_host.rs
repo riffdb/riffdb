@@ -3531,6 +3531,11 @@ pub(crate) mod fixture {
     /// observation is installed (a follower may reach its open first), then
     /// `attach-released` on the file's removal; it gives up after four
     /// minutes, so a lost release cannot hold a daemon forever.
+    ///
+    /// A file whose content is [`ATTACH_RELEASE_ONE`] releases only the open
+    /// it holds: the follower empties the file before it proceeds, so its
+    /// next attaching open is held again, with no window in which an open
+    /// can pass unheld.
     pub(crate) async fn hold_attach_open() {
         if !held("RIFFDB_TEST_ATTACH_HOLD") {
             return;
@@ -3542,12 +3547,27 @@ pub(crate) mod fixture {
                 observe("attach-held");
                 reported = true;
             }
-            if !held("RIFFDB_TEST_ATTACH_HOLD") {
+            if !held("RIFFDB_TEST_ATTACH_HOLD") || release_one_attach_open() {
                 break;
             }
             tick.tick().await;
         }
         observe("attach-released");
+    }
+
+    /// The content of an attach hold file that releases one held open.
+    const ATTACH_RELEASE_ONE: &[u8] = b"release-one";
+
+    /// Whether the attach hold file asks to release one open; if so, re-arms
+    /// it (empties it) so the next open is held.
+    fn release_one_attach_open() -> bool {
+        let Some(path) = std::env::var_os("RIFFDB_TEST_ATTACH_HOLD") else {
+            return false;
+        };
+        if std::fs::read(&path).ok().as_deref() != Some(ATTACH_RELEASE_ONE) {
+            return false;
+        }
+        std::fs::write(&path, b"").is_ok()
     }
 
     static RESTART_DONE: AtomicBool = AtomicBool::new(false);

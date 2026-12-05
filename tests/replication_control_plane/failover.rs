@@ -2315,15 +2315,15 @@ async fn a_joiner_restarted_after_tailing_across_a_step_with_its_attachment_pend
     }
     std::fs::remove_file(&transfer).unwrap();
     assert!(!released_on(&voters, 1, 0x7d, deadline).await.replayed);
-    // Released, node 2 tails across the step without acknowledging; its
-    // next open, the attaching one, is held again before it is sent.
-    std::fs::remove_file(&hold).unwrap();
+    // Released for one open, node 2 tails across the step without
+    // acknowledging; the fixture re-arms the hold before that open proceeds,
+    // so its next open, the attaching one, is held again before it is sent.
+    std::fs::write(&hold, b"release-one").unwrap();
     expect_line(
         voters.node(2),
         &format!("{OBSERVED}\tattach-released"),
         deadline,
     );
-    std::fs::write(&hold, b"").unwrap();
     expect_line(
         voters.node(2),
         &format!("{OBSERVED}\tattach-held"),
@@ -2511,9 +2511,10 @@ async fn a_member_with_its_attachment_pending_crosses_a_fork_and_restarts_its_fo
     let head = released_on(&voters, 1, 0x7d, deadline).await;
     assert!(!head.replayed);
     let head = head.commit_sequence.expect("a committed write");
-    // Released, node 2 tails across the step to the primary's head without
-    // acknowledging; its next open, the attaching one, is held again.
-    std::fs::remove_file(&hold).unwrap();
+    // Released for one open, node 2 tails across the step to the primary's
+    // head without acknowledging; the fixture re-arms the hold before that
+    // open proceeds, so its next open, the attaching one, is held again.
+    std::fs::write(&hold, b"release-one").unwrap();
     expect_line(
         voters.node(2),
         &format!("{OBSERVED}\tattach-released"),
@@ -2521,7 +2522,6 @@ async fn a_member_with_its_attachment_pending_crosses_a_fork_and_restarts_its_fo
     );
     applied_through(&voters, 2, head, deadline).await;
     applied_through(&voters, 3, head, deadline).await;
-    std::fs::write(&hold, b"").unwrap();
     expect_line(
         voters.node(2),
         &format!("{OBSERVED}\tattach-held"),
