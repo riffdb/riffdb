@@ -45720,7 +45720,19 @@ work_packages:
       RDB-QUERY-0101 (catalog unit test).
       contract_explain_locates_a_diagnostic_at_its_path_line_and_column proves explain locations.
       Deep-input tests run on a 2 MiB thread or a re-executed child. ./scripts/acceptance --wp
-      WP-1024 passed 22 of 23 steps; nextest ran 8019 tests with 8012 passed, and the 5 failures
-      and 2 timeouts, all in server, replication and release-fixture suites this package does
-      not touch, passed when re-run alone. ./scripts/check-generated passes at every commit of the
-      package.
+      WP-1024 passed 22 of 23 steps. The failing step was cargo nextest run --profile ci over the
+      reverse-dependent crates: 8019 tests, 8012 passed, 5 failed and 2 timed out, all under
+      shared-host load in suites this package does not touch. Failed:
+      riffdb-server::journaled_transitions an_ordered_writer_seldom_waits_behind_a_transition_only_sync;
+      riffdb-replication::designation_driver a_leadership_blip_under_quorum_failover_keeps_the_incarnation
+      and survivors_on_an_older_anchor_designate_the_higher_pair_through_the_chain;
+      riffdb-server::journaled_outbox_crash journaled_transition_crash_at_each_step_applies_exactly_once;
+      riffdb-server::replication_control_plane
+      hold_persistence::a_registration_at_a_fork_anchor_counts_toward_no_release. Timed out:
+      riffdb-server::replication_control_plane
+      acknowledgement::quorum_releases_every_write_while_the_source_reclaims_history;
+      riffdb-testkit-server::release_format_compatibility
+      checked_release_manifest_and_fixture_inventory_are_current. Each of the last six passed
+      when re-run alone; the journaled_transitions latency test passed alone on the preceding run
+      and is under separate flake triage. ./scripts/check-generated passes at every commit of
+      the package.
