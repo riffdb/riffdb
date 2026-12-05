@@ -225,7 +225,11 @@ async fn a_member_bootstrap_waits_for_its_registration_and_writes_nothing_before
 /// process has seen its registrar do. Node 2, registered and bootstrapped,
 /// reconnects from the moment the primary restarts and is never refused as
 /// not a member: until the restarted primary's first registration round
-/// ends it is answered as unavailable, then served.
+/// ends it is answered as unavailable, then served. This is a regression
+/// guard, not a reproduction: the window in which the earlier in-memory gate
+/// refused a registered member was not observable here, because the storage
+/// gate answers Unavailable first. With the restarted primary's registrar
+/// held, all 1032 opens were refused as unavailable and none as not a member.
 // req: CPC-024
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_registered_member_is_never_refused_as_not_a_member_across_a_primary_restart() {
