@@ -389,6 +389,13 @@ impl SharedRedb {
     }
 }
 
+/// A segment's history stub, with the locator rows its writer derived when
+/// this process staged it.
+type SegmentStub<'frame> = (
+    Vec<u8>,
+    Option<&'frame [crate::command_locators::LocatorRow]>,
+);
+
 /// The history stub for a command segment the frame inserts, with the
 /// locator rows its writer derived when this process staged it, or `None` for
 /// any other mutation (and for a COMMITS change that is not a fresh insert,
@@ -397,13 +404,7 @@ fn segment_stub<'frame>(
     frame: &'frame super::ValidatedCheckpointFrame,
     index: usize,
     mutation: &riffdb_storage_api::CompositeMutationV1,
-) -> Result<
-    Option<(
-        Vec<u8>,
-        Option<&'frame [crate::command_locators::LocatorRow]>,
-    )>,
-    StorageError,
-> {
+) -> Result<Option<SegmentStub<'frame>>, StorageError> {
     let (riffdb_storage_api::CompositeTableV1::Commits, Some(value), None) =
         (mutation.table(), mutation.value(), mutation.expected_hash())
     else {

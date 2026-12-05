@@ -3675,7 +3675,12 @@ mod tests {
             fresh.observation().unwrap(),
         );
         assert_eq!(
-            (retained.enabled, retained.cut, retained.uncovered, retained.covered),
+            (
+                retained.enabled,
+                retained.cut,
+                retained.uncovered,
+                retained.covered
+            ),
             (fresh.enabled, fresh.cut, fresh.uncovered, fresh.covered),
             "a released plan leaves exactly the accounting of per-insertion plans"
         );
@@ -3714,7 +3719,11 @@ mod tests {
         assert!(foreign.members.is_empty());
         assert_eq!(other.observation().unwrap(), before);
         // The stage's plan follows the key's family instead.
-        assert!(staged_node_plan(&mut plan, &family).family.same_family(&family));
+        assert!(
+            staged_node_plan(&mut plan, &family)
+                .family
+                .same_family(&family)
+        );
     }
 
     #[test]
