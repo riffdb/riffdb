@@ -214,6 +214,10 @@ row, transition, or relationship observation that does not match the compiled
 policy plan is a defect, not a policy decision: the request fails with
 `InternalDefect` rather than silently hiding or refusing the row.
 
+A capability whose row-policy grant has no read binding for a protected entity
+that a query or vector inspection reads is refused with `AuthorizationDenied`,
+the same answer as any other missing permission.
+
 Upgrade note: the row-policy evaluator corrects an earlier defect that denied direct Boolean
 predicates even though they compiled. Such policies now apply their declared
 true/false result and may admit rows that the defective evaluator denied.

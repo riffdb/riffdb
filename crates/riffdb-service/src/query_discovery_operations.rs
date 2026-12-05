@@ -582,7 +582,7 @@ async fn inspect_vector_state(
     };
     let row_policy =
         resolve_authorized_vector_inspection_row_policy_context(&initial, contract, entity.id())
-            .map_err(|_| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
+            .map_err(|error| service.row_policy_resolution_failure(OPERATION, error))?;
     if protected != row_policy.is_some() || counts_requested == row_policy.is_some() {
         let failure = service.internal_failure(OPERATION, InternalDefect::ProofMismatch);
         return Err(finish_failure(&service, &context, &begun, failure).await);

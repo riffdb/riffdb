@@ -3934,6 +3934,109 @@ async fn vector_policy_principal(
     normal_capability_metadata(created)
 }
 
+/// A `VECTOR_POLICY_SOURCE` principal whose row-policy grant binds
+/// `OwnerOnly` for create and update but not read, and which may run the
+/// projected nearest query and inspect the vector field's state.
+async fn vector_policy_principal_without_read_binding(
+    client: &mut RiffDbClient,
+    admin: &CallMetadata,
+    module_hash: [u8; 32],
+) -> TestResult<CallMetadata> {
+    use v1::capability_permission::Permission;
+
+    let bundle = compile_contract_source(VECTOR_POLICY_SOURCE)?;
+    let lineage = bundle.lineage().as_str().to_owned();
+    let entity = &bundle.schema().entities()[0];
+    let role = vec![0x73; 32];
+    let mut field_ids: Vec<u32> = entity
+        .record()
+        .fields()
+        .iter()
+        .map(|field| field.id().get())
+        .collect();
+    field_ids.sort_unstable();
+    let embedding = entity
+        .record()
+        .fields()
+        .iter()
+        .find(|field| field.name() == "embedding")
+        .ok_or_else(|| test_failure("embedding field"))?
+        .id()
+        .get();
+    let grant = v1::CapabilityGrant {
+        tenant_scope: Some(v1::TenantScope {
+            scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),
+        }),
+        partition_scope: Some(v1::PartitionScope {
+            scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
+        }),
+        permissions: [
+            Permission::ReadEntity(v1::LineageScopedStableId {
+                contract_lineage: lineage.clone(),
+                stable_id: entity.id().get(),
+            }),
+            Permission::ExecuteNamedQuery(v1::NamedQueryPermission {
+                contract_lineage: lineage.clone(),
+                query_module_hash: module_hash.to_vec(),
+                query_name: "SimilarDocuments".to_owned(),
+            }),
+            Permission::ApplicationRoleIdentity(role.clone()),
+            Permission::InspectVectorState(v1::Unit {}),
+        ]
+        .into_iter()
+        .map(|permission| v1::CapabilityPermission {
+            permission: Some(permission),
+        })
+        .collect(),
+        field_visibility: vec![v1::EntityFieldVisibility {
+            contract_lineage: lineage.clone(),
+            entity_type_id: entity.id().get(),
+            field_ids,
+            secret_field_ids: vec![],
+        }],
+        max_scan_rows: 1000,
+        row_policy: Some(v1::CapabilityRowPolicyGrant {
+            application_role_hash: role.clone(),
+            principal_facts: vec![],
+            policies: vec![v1::CapabilityRowPolicyBinding {
+                contract_lineage: lineage.clone(),
+                policy_name: "OwnerOnly".to_owned(),
+                entity_type_id: entity.id().get(),
+                operations: vec![
+                    v1::CapabilityRowPolicyOperation::Create as i32,
+                    v1::CapabilityRowPolicyOperation::Update as i32,
+                ],
+            }],
+        }),
+        vector_inspection: Some(v1::CapabilityVectorInspectionGrant {
+            application_role_hash: role,
+            targets: vec![v1::CapabilityVectorInspectionTarget {
+                contract_lineage: lineage,
+                entity_type_id: entity.id().get(),
+                field_id: embedding,
+                allow_counts: false,
+            }],
+        }),
+        ..Default::default()
+    };
+    let created = client
+        .create_capability(
+            v1::CreateCapabilityRequest {
+                request_id: fresh_request_id_bytes()?,
+                mode: v1::CapabilityCreateMode::Normal as i32,
+                capability_id: generate_capability_id()?.as_bytes().to_vec(),
+                principal_id: VECTOR_POLICY_ALICE.to_owned(),
+                actor_kind: v1::ActorKind::Service as i32,
+                requested_lifetime_seconds: 3600,
+                audiences: vec![AUDIENCE.to_owned()],
+                grant: Some(grant),
+            },
+            admin,
+        )
+        .await?;
+    normal_capability_metadata(created)
+}
+
 /// Runs `command` of `VECTOR_POLICY_SOURCE` on document `document` with
 /// `extra` input and returns its commit.
 async fn vector_policy_command(
@@ -4097,6 +4200,115 @@ async fn vector_policy_nearest(
 
 /// RAP-006/RAP-007 over the real daemon: a row-policy principal's projected
 /// nearest read is gated on the embedding staleness of the rows it may see.
+/// A capability whose row-policy grant has no read binding for a protected
+/// entity is refused by policy: the projected nearest query and the vector
+/// state inspection both answer an authorization refusal, the same answer
+/// as for any other missing permission, never an internal defect.
+// req: RAP-005, RAP-006, RAP-013
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_capability_without_a_read_binding_is_refused_by_policy_not_an_internal_defect()
+-> TestResult<()> {
+    use riffdb_client_rust::{
+        ApplicationContract, ApplicationUuid, ApplicationValue, StableApplicationClient,
+        VectorStateInspection, VectorStateInspectionKind,
+    };
+    use riffdb_errors::ApplicationErrorCode;
+
+    let temporary = TemporaryDirectory::new()?;
+    let (mut process, _, mut client, admin) =
+        bootstrap_contract_process(&temporary, VECTOR_POLICY_SOURCE).await?;
+    let bundle = compile_contract_source(VECTOR_POLICY_SOURCE)?;
+    let module = client
+        .deploy_query_module(
+            app_v1::DeployQueryModuleRequest {
+                request_id: fresh_request_id_bytes()?,
+                contract: Some(app_v1::ContractSelector {
+                    lineage: bundle.lineage().as_str().to_owned(),
+                    version: 1,
+                    bundle_hash: bundle.bundle_hash().as_bytes().to_vec(),
+                }),
+                module_name: "vector_policy".into(),
+                module_version: 1,
+                queries: vec![app_v1::NamedQuerySource {
+                    name: "SimilarDocuments".into(),
+                    source: VECTOR_POLICY_QUERY.into(),
+                }],
+                expected_active: Some(
+                    app_v1::deploy_query_module_request::ExpectedActive::AbsentActive(true),
+                ),
+            },
+            &admin,
+        )
+        .await?;
+    let module_hash: [u8; 32] = module
+        .module
+        .ok_or_else(|| test_failure("module descriptor"))?
+        .module_hash
+        .try_into()
+        .map_err(|_| test_failure("module hash width"))?;
+    let alice =
+        vector_policy_principal(&mut client, &admin, module_hash, VECTOR_POLICY_ALICE).await?;
+    let unbound =
+        vector_policy_principal_without_read_binding(&mut client, &admin, module_hash).await?;
+
+    // Columnar source admission is startup-fixed: restart so the vector
+    // projection source is admitted before any read.
+    drop(client);
+    process.shutdown_cleanly()?;
+    let mut process = ServerProcess::spawn(
+        &temporary.path().join("riffdb.redb"),
+        &temporary.path().join("capability.keys"),
+        &temporary.path().join("idempotency.keys"),
+    )?;
+    let address = process.wait_for_ready_address()?;
+    let mut stable =
+        StableApplicationClient::connect(Endpoint::from_shared(format!("http://{address}"))?)
+            .await?;
+
+    let commit = vector_policy_create(
+        &mut stable,
+        &alice,
+        VECTOR_POLICY_ALICE,
+        0x01,
+        [1.0, 0.0, 0.0, 0.0],
+    )
+    .await?;
+    // The same principal holding a read binding reads its own document.
+    assert_eq!(
+        vector_policy_nearest(&mut stable, &alice, module_hash, commit).await,
+        Ok(vec![[0x01; 16]])
+    );
+    assert_eq!(
+        vector_policy_nearest(&mut stable, &unbound, module_hash, commit).await,
+        Err(Some(ApplicationErrorCode::AuthorizationDenied)),
+        "a named query over a protected entity without a read binding"
+    );
+    let inspection = stable
+        .inspect_vector_state(
+            VectorStateInspection::new(
+                ApplicationContract::Active,
+                "Document",
+                "embedding",
+                ApplicationValue::Uuid(ApplicationUuid::from_bytes(VECTOR_POLICY_ORGANIZATION)),
+                VectorStateInspectionKind::Stale,
+                10,
+            ),
+            &unbound,
+        )
+        .await;
+    assert_eq!(
+        inspection
+            .as_ref()
+            .err()
+            .and_then(|error| error.semantic_error().map(|semantic| semantic.code())),
+        Some(ApplicationErrorCode::AuthorizationDenied),
+        "a vector inspection of a protected entity without a read binding: {inspection:?}"
+    );
+    drop(stable);
+    process.shutdown_cleanly()?;
+    Ok(())
+}
+
 /// Another principal's hidden source writes that are not yet re-embedded, in
 /// the same organization, neither refuse it nor change its answer, while the writer,
 /// who can see them, is still refused under the same declared threshold.

@@ -806,7 +806,7 @@ async fn establish_live_query(
         &authorization,
         prepared.catalog.bundle().bundle(),
     )
-    .map_err(|_| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
+    .map_err(|error| service.row_policy_resolution_failure(OPERATION, error))?;
     let executor = service
         .providers
         .query_executor

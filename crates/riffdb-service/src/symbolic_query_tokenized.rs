@@ -211,7 +211,7 @@ pub(super) async fn execute_tokenized_named_query(
         .transpose()?;
     let row_policy =
         resolve_authorized_query_row_policy_context(&execution_authorization, bundle.bundle())
-            .map_err(|_| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?
+            .map_err(|error| service.row_policy_resolution_failure(OPERATION, error))?
             .map(riffdb_types::OwnedCapacitySharedV1::new);
     let row_policy_identity =
         match row_policy.as_deref() {
@@ -346,7 +346,7 @@ pub(super) async fn execute_tokenized_named_query(
         .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
     let release_row_policy =
         resolve_authorized_query_row_policy_context(&release_authorization, bundle.bundle())
-            .map_err(|_| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
+            .map_err(|error| service.row_policy_resolution_failure(OPERATION, error))?;
     let release_row_policy_identity =
         match release_row_policy.as_ref() {
             Some(policy) => Some(policy.internal_capability_identity().ok_or_else(|| {

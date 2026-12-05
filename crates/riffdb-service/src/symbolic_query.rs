@@ -3748,7 +3748,7 @@ async fn execute_projected_vector_named_query(
     };
     let row_policy =
         resolve_authorized_query_row_policy_context(&execution_authorization, bundle.bundle())
-            .map_err(|_| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?
+            .map_err(|error| service.row_policy_resolution_failure(OPERATION, error))?
             .map(riffdb_types::OwnedCapacitySharedV1::new);
     let policy_shape = execution_authorization.application_role_hash();
     let row_policy_identity = row_policy
@@ -3975,7 +3975,7 @@ async fn execute_projected_vector_named_query(
         .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
     let release_policy =
         resolve_authorized_query_row_policy_context(&release_authorization, bundle.bundle())
-            .map_err(|_| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
+            .map_err(|error| service.row_policy_resolution_failure(OPERATION, error))?;
     let release_policy_identity = release_policy
         .as_ref()
         .map(|policy| {
@@ -4337,7 +4337,7 @@ async fn execute_projected_table_named_query(
         };
     let row_policy =
         resolve_authorized_query_row_policy_context(&execution_authorization, bundle.bundle())
-            .map_err(|_| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?
+            .map_err(|error| service.row_policy_resolution_failure(OPERATION, error))?
             .map(Arc::new);
     let policy_shape = execution_authorization.application_role_hash();
     let row_policy_identity = row_policy
@@ -4490,7 +4490,7 @@ async fn execute_projected_table_named_query(
         .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
     let release_policy =
         resolve_authorized_query_row_policy_context(&release_authorization, bundle.bundle())
-            .map_err(|_| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
+            .map_err(|error| service.row_policy_resolution_failure(OPERATION, error))?;
     let release_policy_identity = release_policy
         .as_ref()
         .map(|policy| {
@@ -5170,7 +5170,7 @@ async fn execute_exact_predicate_named_query(
                 .transpose()?);
     let row_policy =
         resolve_authorized_query_row_policy_context(&execution_authorization, bundle.bundle())
-            .map_err(|_| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?
+            .map_err(|error| service.row_policy_resolution_failure(OPERATION, error))?
             .map(riffdb_types::OwnedCapacitySharedV1::new);
     let row_policy_identity = row_policy
         .as_deref()
@@ -5265,7 +5265,7 @@ async fn execute_exact_predicate_named_query(
         .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
     let release_row_policy =
         resolve_authorized_query_row_policy_context(&release_authorization, bundle.bundle())
-            .map_err(|_| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
+            .map_err(|error| service.row_policy_resolution_failure(OPERATION, error))?;
     let release_row_policy_identity = release_row_policy
         .as_ref()
         .map(|policy| {
@@ -5664,7 +5664,7 @@ async fn execute_exact_named_query(
     // count, rank, or ordinal state; public execution never post-filters.
     let row_policy =
         resolve_authorized_query_row_policy_context(&execution_authorization, bundle.bundle())
-            .map_err(|_| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?
+            .map_err(|error| service.row_policy_resolution_failure(OPERATION, error))?
             .map(riffdb_types::OwnedCapacitySharedV1::new);
     let row_policy_identity =
         match row_policy.as_deref() {
@@ -5759,7 +5759,7 @@ async fn execute_exact_named_query(
         .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
     let release_row_policy =
         resolve_authorized_query_row_policy_context(&release_authorization, bundle.bundle())
-            .map_err(|_| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
+            .map_err(|error| service.row_policy_resolution_failure(OPERATION, error))?;
     let release_row_policy_identity =
         match release_row_policy.as_ref() {
             Some(policy) => Some(policy.internal_capability_identity().ok_or_else(|| {
@@ -6323,9 +6323,8 @@ pub(crate) async fn execute_reimport_observation(
     let authorization = authorization
         .into_query_execution(target)
         .map_err(|_| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
-    let row_policy =
-        resolve_authorized_query_row_policy_context(&authorization, bundle.bundle())
-            .map_err(|_| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
+    let row_policy = resolve_authorized_query_row_policy_context(&authorization, bundle.bundle())
+        .map_err(|error| service.row_policy_resolution_failure(OPERATION, error))?;
     let executor = service
         .providers
         .query_executor
@@ -7163,7 +7162,7 @@ async fn execute_compiled_query(
     };
     let row_policy =
         resolve_authorized_query_row_policy_context(&execution_authorization, bundle.bundle())
-            .map_err(|_| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?
+            .map_err(|error| service.row_policy_resolution_failure(OPERATION, error))?
             .map(riffdb_types::OwnedCapacitySharedV1::new);
     service
         .providers

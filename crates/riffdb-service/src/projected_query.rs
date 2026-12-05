@@ -653,7 +653,7 @@ async fn execute_projected_query(
         .ok_or_else(|| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
     let row_policy =
         resolve_authorized_query_row_policy_context(&execution_authorization, bundle.bundle())
-            .map_err(|_| service.internal_failure(OPERATION, InternalDefect::ProofMismatch))?;
+            .map_err(|error| service.row_policy_resolution_failure(OPERATION, error))?;
 
     // The declared row bound must bound what the caller actually receives.
     // On unordered grouped queries (`order.is_empty()`), clamping

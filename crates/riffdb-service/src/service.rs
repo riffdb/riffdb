@@ -1229,6 +1229,30 @@ impl RiffDbServiceInner {
         )
     }
 
+    /// Answers a failure to resolve a query's row-policy context. A protected
+    /// entity the capability holds no read binding for is that capability's
+    /// policy outcome, refused like any other missing permission; every other
+    /// resolution failure is a defect.
+    pub(crate) fn row_policy_resolution_failure(
+        &self,
+        operation: ServiceOperationV1,
+        error: riffdb_policy::QueryRowPolicyContextErrorV1,
+    ) -> ServiceFailure {
+        use riffdb_policy::QueryRowPolicyContextErrorV1 as Error;
+        match error {
+            Error::MissingReadBinding => self
+                .authorization_denied_for_policy_code_only(
+                    riffdb_policy::PolicyCode::MissingPermission,
+                )
+                .into(),
+            Error::StaleOrInconsistentAuthority
+            | Error::InvalidRelationshipPlan
+            | Error::InvalidProjectedCandidateSet => {
+                self.internal_failure(operation, crate::InternalDefect::ProofMismatch)
+            }
+        }
+    }
+
     pub(crate) fn maintenance_internal_failure(
         &self,
         defect: MaintenanceInternalDefect,
