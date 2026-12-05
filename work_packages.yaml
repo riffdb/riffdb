@@ -45912,6 +45912,7 @@ work_packages:
   - crates/riffdb-service/**
   - crates/riffdb-server/**
   - crates/riffdb-query-module/**
+  - crates/riffdb-runtime/**
   - tests/**
   - docs/**
   - release/RELEASE_NOTES.md
