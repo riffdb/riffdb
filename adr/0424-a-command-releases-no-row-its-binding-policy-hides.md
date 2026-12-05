@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-12-04
 accepted: "2026-12-04"
-acceptance: 'maintainer, in session, 2026-12-04: exact text accepted as it stands at ae6bb8f48, with occupancy accepted as the bounded inference for commands (decision 7); Amendment 1 accepted in session, 2026-12-05, exact text as it stands at 571895651'
+acceptance: 'maintainer, in session, 2026-12-04: exact text accepted as it stands at ae6bb8f48, with occupancy accepted as the bounded inference for commands (decision 7); Amendment 1 accepted in session, 2026-12-05, exact text as it stands at 571895651; Amendment 2 accepted in session, 2026-12-05, exact text as it stands at b53d97e26'
 requires: [ADR-0111, ADR-0153, ADR-0003, ADR-0005, ADR-0026, ADR-0059]
 amends:
   - ADR-0111 "Writes prove current-row and successor-row authority", by making the transaction-current verifier also prove the authority under which each present protected row was observed, and by answering a row that authority hides with its binding's declared absence outcome (decisions 1 to 4).
@@ -179,6 +179,40 @@ disclosing existence and size.
    lands this amendment: `a_hidden_read_row_answers_absent_whatever_its_size` and
    `a_hidden_delete_row_answers_absent_whatever_its_cascade_holds` give the missing-key outcome for
    the hidden row, and the same command over a visible row still answers `ResourceLimit`.
+
+### Amendment 2: every hidden row a command reads is charged as absent (accepted 2026-12-05)
+
+Amendment 1 charges a hidden binding as absent, but two reads still charge a hidden row's bytes.
+A `create` binding over an occupied key reads and charges the whole row, so a large row answers
+`ResourceLimit` where a small one answers the duplicate outcome. A visible `delete` parent's cascade
+predecessors are read and charged whatever their own policy hides. Both disclose size.
+
+1. **Rule.** A row a command reads and the principal may not Read is charged in the command read
+   state exactly as an absent observation of its target. Its real version stays a dependency
+   outside the charge (Amendment 1 item 2). Occupancy (decision 7) remains the only accepted
+   inference, and indexed selection stays with WP-1023.
+2. **Create.** A `create` binding's occupied row enters the snapshot as occupancy: its key and
+   retained version, charged as absent, with no fields. This holds whether or not the row is
+   protected, because a create never reads the occupied row's fields. The binding takes its
+   duplicate outcome as today, and no policy decision or coverage change is needed.
+3. **Cascade predecessors.** Each present predecessor of a protected entity is decided by Read in
+   the read view (Amendment 1 item 1). A predecessor whose entity's policy the grant does not
+   name is hidden. A hidden predecessor is charged as absent. Its prior image, which the cascade
+   delete still needs, is held outside the read-state charge. It is bounded by the staged write
+   bound that its delete record counts against.
+4. **Write bound.** A cascade whose real delete records exceed the staged write bound answers the
+   cascade's declared refusal, never `ResourceLimit`. Decision 7 already accepts a cascade
+   refusal as an occupancy inference: it shows that predecessors exist, never which ones or their
+   fields. Visible predecessors are unchanged.
+5. **Recheck unchanged.** Decision 4 re-proves each predecessor decision in the write
+   transaction. A changed decision rolls back and reevaluates.
+6. **Proof.** Each proof runs at the commit crate's public boundary under group durability and is
+   RED before WP-1022 lands this amendment:
+   - `a_hidden_occupied_create_row_answers_its_duplicate_outcome_whatever_its_size`: a create over
+     a hidden 1 MB row beside sixteen visible 1 MB reads answers the duplicate outcome, as it does
+     over a small row.
+   - `hidden_cascade_children_never_change_a_visible_delete_answer`: a visible parent whose hidden
+     children exceed the read-state bound answers as it does with small hidden children.
 
 ## Options considered
 
