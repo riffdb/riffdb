@@ -3,15 +3,15 @@
 //! WP-420 contextual causation, retry identity, and crash-recovery acceptance.
 
 use riffdb_service::{
-    ContextualCausationClaimsV1, ContextualCausationKey, ContextualCausationToken,
+    ContextualCausationClaimsV2, ContextualCausationKey, ContextualCausationToken,
     ContextualCausationTokenCodec, ExecuteCommandRequest, ReactionIdempotencyValue, SourceName,
     SubmittedField, SubmittedFieldIdentity, SubmittedRecord, SubmittedValue,
     bind_reaction_idempotency_fixture, derive_reaction_idempotency,
 };
 use riffdb_types::{
-    ActorId, CommandId, ContractVersion, DatabaseId, EventConsumerName, EventDeliveryAttempt,
-    EventId, EventLeaseToken, QueryParameterHash, ReactiveModuleHash, ReactiveOperationHash,
-    ReactiveOperationName, RequestId, Timestamp,
+    ActorId, CapabilityId, CommandId, ContractVersion, DatabaseId, EventConsumerName,
+    EventDeliveryAttempt, EventId, EventLeaseToken, QueryParameterHash, ReactiveModuleHash,
+    ReactiveOperationHash, ReactiveOperationName, RequestId, Timestamp,
 };
 
 fn uuid_bytes(fill: u8) -> [u8; 16] {
@@ -21,7 +21,7 @@ fn uuid_bytes(fill: u8) -> [u8; 16] {
     bytes
 }
 
-fn claims(command_id: CommandId) -> ContextualCausationClaimsV1 {
+fn claims(command_id: CommandId) -> ContextualCausationClaimsV2 {
     claims_for_attempt(command_id, 2, 0x05)
 }
 
@@ -29,8 +29,8 @@ fn claims_for_attempt(
     command_id: CommandId,
     attempt: u8,
     lease_token: u8,
-) -> ContextualCausationClaimsV1 {
-    ContextualCausationClaimsV1::new(
+) -> ContextualCausationClaimsV2 {
+    ContextualCausationClaimsV2::new(
         DatabaseId::from_bytes(uuid_bytes(0x01)).expect("database"),
         7,
         ReactiveModuleHash::from_bytes([0x02; 32]),
@@ -42,6 +42,7 @@ fn claims_for_attempt(
         EventDeliveryAttempt::new(attempt).expect("attempt"),
         EventLeaseToken::from_bytes([lease_token; 32]),
         ActorId::new("agent:test").expect("principal"),
+        CapabilityId::from_bytes(uuid_bytes(0x08)).expect("capability"),
         9_u64.try_into().expect("revision"),
         command_id,
         Timestamp::new(1_900_000_000, 0).expect("expiry"),

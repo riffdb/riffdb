@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 
 use riffdb_client_rust::{
-    ApplicationClientError, ApplicationCommand, ApplicationEventConsumer,
+    ApplicationClientError, ApplicationCommand, ApplicationCommandResult, ApplicationEventConsumer,
     ApplicationReactiveOperation, ApplicationUuid, ApplicationValue, EventConsumerOptions,
     StableApplicationClient,
 };
@@ -239,12 +239,22 @@ async fn create_capability_token(
     admin: &CallMetadata,
     grant: v1::CapabilityGrant,
 ) -> TestResult<String> {
+    Ok(issue_capability(client, admin, grant).await?.1)
+}
+
+/// Issues an ordinary capability and returns its identity and bearer token.
+async fn issue_capability(
+    client: &mut RiffDbClient,
+    admin: &CallMetadata,
+    grant: v1::CapabilityGrant,
+) -> TestResult<(Vec<u8>, String)> {
+    let capability_id = generate_capability_id()?.as_bytes().to_vec();
     let response = client
         .create_capability(
             v1::CreateCapabilityRequest {
                 request_id: fresh_request_id_bytes()?,
                 mode: v1::CapabilityCreateMode::Normal as i32,
-                capability_id: generate_capability_id()?.as_bytes().to_vec(),
+                capability_id: capability_id.clone(),
                 principal_id: OWNER.to_owned(),
                 actor_kind: v1::ActorKind::Service as i32,
                 requested_lifetime_seconds: 3600,
@@ -260,7 +270,7 @@ async fn create_capability_token(
     let Some(v1::normal_create_capability_result::Result::Created(created)) = result.result else {
         return Err(test_failure("expected an issued capability"));
     };
-    Ok(created.token)
+    Ok((capability_id, created.token))
 }
 
 fn create_document(request_key: &str, document: u8) -> TestResult<ApplicationCommand> {
@@ -1743,5 +1753,176 @@ async fn a_protected_page_reports_the_last_released_position() -> TestResult<()>
     drop(stable);
     drop(client);
     process.shutdown_cleanly()?;
+    Ok(())
+}
+
+/// ADR-0080, "the causation token binds the capability that pulled the
+/// item": a reaction is admitted only under the capability that pulled the
+/// item, at the revision it had then. A sibling capability of the same
+/// principal with every permission is refused, a revoked pulling capability
+/// is refused, and the pulling capability reacts once: its retry replays the
+/// same commit.
+// req: CTX-005
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_causation_token_admits_only_the_capability_that_pulled_the_item() -> TestResult<()> {
+    let temporary = TemporaryDirectory::new()?;
+    let Deployed {
+        mut process,
+        address,
+        mut client,
+        admin,
+        fixture,
+    } = deploy(&temporary).await?;
+    let (pulling_id, pulling) =
+        issue_capability(&mut client, &admin, grant(&fixture, 0x51, Bindings::Full)?).await?;
+    let pulling = CallMetadata::authenticated(BearerCredential::new(&pulling)?);
+    let sibling = capability(&mut client, &admin, &fixture, 0x51, Bindings::Full).await?;
+    let mut stable =
+        StableApplicationClient::connect(Endpoint::from_shared(format!("http://{address}"))?)
+            .await?;
+    let mut answers: Vec<(&str, String)> = Vec::new();
+    let answer = |result: Result<ApplicationCommandResult, ApplicationClientError>| match result {
+        Ok(result) => format!(
+            "{} replayed={}",
+            result.outcome.as_deref().unwrap_or("no outcome"),
+            result.replayed
+        ),
+        Err(ApplicationClientError::Client(ClientError::Application(error))) => format!(
+            "{:?} {:?}",
+            error.code(),
+            error.context().authorization_diagnostic()
+        ),
+        Err(ApplicationClientError::Client(ClientError::Public(error))) => {
+            format!("{:?} {:?}", error.kind(), error.authorization_diagnostic())
+        }
+        Err(other) => format!("{other:?}"),
+    };
+
+    let reacting = consumer(&fixture, "TriageDocument", "binding-worker")?;
+    let pull = async |stable: &mut StableApplicationClient,
+                      request_key: &str,
+                      document: u8|
+           -> TestResult<riffdb_client_rust::ApplicationContextualReaction> {
+        let written = stable
+            .execute_command(
+                create_owned_document(request_key, document, OWNER)?,
+                one_attempt(),
+                &pulling,
+            )
+            .await
+            .map_err(|error| test_failure(format!("write {request_key}: {error:?}")))?;
+        assert_eq!(written.outcome.as_deref(), Some("Created"));
+        let batch = stable
+            .consume_contextual_subscription(&reacting, 0, &pulling)
+            .await
+            .map_err(|error| test_failure(format!("contextual pull: {error:?}")))?;
+        let [item] = batch.items.as_slice() else {
+            return Err(test_failure(format!("one contextual item: {batch:?}")));
+        };
+        item.available_reactions
+            .iter()
+            .find(|reaction| reaction.name == "redo")
+            .cloned()
+            .ok_or_else(|| test_failure(format!("an available reaction: {item:?}")))
+    };
+
+    let first = pull(&mut stable, "first", 0x01).await?;
+    answers.push((
+        "a sibling capability with every permission",
+        answer(
+            stable
+                .execute_contextual_reaction(
+                    &reacting,
+                    &first,
+                    create_owned_document("sibling-reaction", 0x11, OWNER)?,
+                    &sibling,
+                )
+                .await,
+        ),
+    ));
+    for label in ["the pulling capability", "the pulling capability, retried"] {
+        answers.push((
+            label,
+            answer(
+                stable
+                    .execute_contextual_reaction(
+                        &reacting,
+                        &first,
+                        create_owned_document("pulling-reaction", 0x12, OWNER)?,
+                        &pulling,
+                    )
+                    .await,
+            ),
+        ));
+    }
+
+    let second = pull(&mut stable, "second", 0x02).await?;
+    client
+        .revoke_capability(
+            v1::RevokeCapabilityRequest {
+                request_id: fresh_request_id_bytes()?,
+                capability_id: pulling_id,
+                reason: v1::RevocationReason::Requested as i32,
+            },
+            &admin,
+        )
+        .await?;
+    answers.push((
+        "the pulling capability, revoked",
+        answer(
+            stable
+                .execute_contextual_reaction(
+                    &reacting,
+                    &second,
+                    create_owned_document("revoked-reaction", 0x13, OWNER)?,
+                    &pulling,
+                )
+                .await,
+        ),
+    ));
+    answers.push((
+        "a sibling capability after the pulling one was revoked",
+        answer(
+            stable
+                .execute_contextual_reaction(
+                    &reacting,
+                    &second,
+                    create_owned_document("orphaned-reaction", 0x14, OWNER)?,
+                    &sibling,
+                )
+                .await,
+        ),
+    ));
+
+    drop(stable);
+    drop(client);
+    process.shutdown_cleanly()?;
+    assert_eq!(
+        answers,
+        vec![
+            (
+                "a sibling capability with every permission",
+                "AuthorizationDenied None".to_owned()
+            ),
+            (
+                "the pulling capability",
+                "Created replayed=false".to_owned()
+            ),
+            (
+                "the pulling capability, retried",
+                "Created replayed=true".to_owned()
+            ),
+            (
+                "the pulling capability, revoked",
+                "AuthorizationDenied None".to_owned()
+            ),
+            (
+                "a sibling capability after the pulling one was revoked",
+                "AuthorizationDenied None".to_owned()
+            ),
+        ],
+        "only the pulling capability reacts, once; the daemon withholds denial \
+         diagnostics by default"
+    );
     Ok(())
 }

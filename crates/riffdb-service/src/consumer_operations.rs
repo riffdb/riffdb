@@ -44,7 +44,7 @@ use crate::wait::{ControlledWaitError, wait_with_control};
 use crate::{
     AuthoritativeCommitNotification, AuthoritativeCommitSubscriptionRequest,
     AvailableContextualReaction, CommitNotificationSource, ConsumeContextualSubscriptionResult,
-    ContextualCausationClaimsV1, ContextualHydration, ContextualWorkItem, ExecuteCommandResult,
+    ContextualCausationClaimsV2, ContextualHydration, ContextualWorkItem, ExecuteCommandResult,
     ExecuteContextualReactionRequest, InternalDefect, PageLimit, PortAdmissionError,
     PortDriverStopped, QueryParameters, ReactionIdempotencyValue, RequestContext, RiffDbService,
     RiffDbServiceInner, ServiceAuditTargetMap, ServiceDtoError, ServiceFailure, ServiceFuture,
@@ -2993,7 +2993,7 @@ fn filter_contextual_reactions(
             }
             Err(_) => return Err(PublicError::storage_unavailable().into()),
         }
-        let claims = ContextualCausationClaimsV1::new(
+        let claims = ContextualCausationClaimsV2::new(
             service.identity.database_id(),
             service.identity.history_incarnation(),
             prepared.selection.module_hash(),
@@ -3005,6 +3005,7 @@ fn filter_contextual_reactions(
             delivery.attempt(),
             delivery.token(),
             context.principal().principal_id().clone(),
+            context.principal().capability_id(),
             context.principal().capability_revision(),
             reaction.internal_command_id(),
             delivery.expires_at(),
@@ -3141,9 +3142,17 @@ pub(crate) async fn execute_contextual_reaction_operation(
                 InternalDefect::ProofMismatch,
             )
         })?;
-    let claims = codec
-        .open(&token)
-        .map_err(|_| PublicError::authorization_denied())?;
+    let claims = codec.open(&token).map_err(|_| {
+        // ADR-0080 amendment, decision 4: an authentic token of an earlier
+        // version is refused like a token of another capability.
+        if codec.is_authentic_earlier_version(&token) {
+            service.authorization_denied_for_policy_code_only(
+                riffdb_policy::PolicyCode::InactiveOrStaleCapability,
+            )
+        } else {
+            PublicError::authorization_denied()
+        }
+    })?;
     let prepared = prepare_consumer(
         &service,
         &context,
@@ -3159,9 +3168,19 @@ pub(crate) async fn execute_contextual_reaction_operation(
         || claims.parameter_hash() != prepared.parameter_hash
         || claims.consumer_name() != prepared.selection.consumer_name()
         || claims.principal_id() != context.principal().principal_id()
-        || claims.capability_revision() != context.principal().capability_revision()
     {
         return Err(PublicError::authorization_denied().into());
+    }
+    // ADR-0080 amendment: only the capability that pulled the item, at the
+    // revision it had then, may react to it.
+    if claims.capability_id() != context.principal().capability_id()
+        || claims.capability_revision() != context.principal().capability_revision()
+    {
+        return Err(service
+            .authorization_denied_for_policy_code_only(
+                riffdb_policy::PolicyCode::InactiveOrStaleCapability,
+            )
+            .into());
     }
     let riffdb_query_module::ReactiveOperationPlanV1::Subscription { reactions, .. } =
         prepared.operation.plan()
@@ -3315,7 +3334,7 @@ pub(crate) async fn execute_contextual_reaction_operation(
 }
 
 pub(crate) fn bind_reaction_idempotency(
-    claims: &ContextualCausationClaimsV1,
+    claims: &ContextualCausationClaimsV2,
     reaction_name: &str,
     command: &riffdb_contract_ir::CommandPlan,
     request: crate::ExecuteCommandRequest,

@@ -14,7 +14,7 @@ use std::time::Duration;
 use riffdb_query_executor::QueryResultValue;
 
 use riffdb_types::{
-    ActorId, CommandId, CommitSequence, DatabaseId, DigestKeyId, EventConsumerName,
+    ActorId, CapabilityId, CommandId, CommitSequence, DatabaseId, DigestKeyId, EventConsumerName,
     EventDeliveryAttempt, EventId, EventLeaseToken, HashDomain, KeyedHashDomain,
     QueryParameterHash, ReactiveModuleHash, ReactiveOperationHash, ReactiveOperationName,
     RequestId, Timestamp, hash, keyed_hash_secret,
@@ -479,13 +479,15 @@ impl ContextualSubscriptionApplication for RiffDbService {
 
 /// Maximum encoded causation-token bytes.
 pub const MAX_CONTEXTUAL_CAUSATION_TOKEN_BYTES: usize = 1_024;
-const CAUSATION_VERSION_V1: u8 = 1;
+/// Version 2 binds the capability that pulled the item by its identity as
+/// well as its revision (ADR-0080 amendment); version 1 tokens are refused.
+const CAUSATION_VERSION_V2: u8 = 2;
 const CAUSATION_KEY_ID: u32 = 1;
 const CAUSATION_MAC_BYTES: usize = 32;
 
 /// Complete server-validated causal binding for one leased contextual event.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ContextualCausationClaimsV1 {
+pub struct ContextualCausationClaimsV2 {
     database_id: DatabaseId,
     history_incarnation: u64,
     module_hash: ReactiveModuleHash,
@@ -497,13 +499,14 @@ pub struct ContextualCausationClaimsV1 {
     attempt: EventDeliveryAttempt,
     lease_token: EventLeaseToken,
     principal_id: ActorId,
+    capability_id: CapabilityId,
     capability_revision: NonZeroU64,
     command_id: CommandId,
     expires_at: Timestamp,
     root_request_id: RequestId,
 }
 
-impl ContextualCausationClaimsV1 {
+impl ContextualCausationClaimsV2 {
     /// Constructs one complete nonempty causal binding.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -518,6 +521,7 @@ impl ContextualCausationClaimsV1 {
         attempt: EventDeliveryAttempt,
         lease_token: EventLeaseToken,
         principal_id: ActorId,
+        capability_id: CapabilityId,
         capability_revision: NonZeroU64,
         command_id: CommandId,
         expires_at: Timestamp,
@@ -538,6 +542,7 @@ impl ContextualCausationClaimsV1 {
             attempt,
             lease_token,
             principal_id,
+            capability_id,
             capability_revision,
             command_id,
             expires_at,
@@ -600,7 +605,12 @@ impl ContextualCausationClaimsV1 {
     pub const fn principal_id(&self) -> &ActorId {
         &self.principal_id
     }
-    /// Capability revision observed for delivery.
+    /// The capability that pulled the item.
+    #[must_use]
+    pub const fn capability_id(&self) -> CapabilityId {
+        self.capability_id
+    }
+    /// That capability's revision when it pulled the item.
     #[must_use]
     pub const fn capability_revision(&self) -> NonZeroU64 {
         self.capability_revision
@@ -713,7 +723,7 @@ impl ContextualCausationTokenCodec {
     /// Authenticates one canonical claims transcript.
     pub fn seal(
         &self,
-        claims: &ContextualCausationClaimsV1,
+        claims: &ContextualCausationClaimsV2,
     ) -> Result<ContextualCausationToken, ContextualCausationError> {
         let mut bytes = encode_claims(claims)?;
         let mac = self.0.seal_mac(&bytes);
@@ -721,11 +731,29 @@ impl ContextualCausationTokenCodec {
         ContextualCausationToken::checked(bytes)
     }
 
+    /// Whether `token` is authentic but of an earlier causation token
+    /// version. Such a token is never decoded; it is refused as a stale
+    /// capability binding (ADR-0080 amendment, decision 4).
+    #[must_use]
+    pub fn is_authentic_earlier_version(&self, token: &ContextualCausationToken) -> bool {
+        let Some(split) = token.0.len().checked_sub(CAUSATION_MAC_BYTES) else {
+            return false;
+        };
+        let (payload, supplied) = token.0.split_at(split);
+        let Ok(supplied) = <&[u8; 32]>::try_from(supplied) else {
+            return false;
+        };
+        self.0.verifies_mac(payload, supplied)
+            && payload
+                .first()
+                .is_some_and(|version| *version < CAUSATION_VERSION_V2)
+    }
+
     /// Verifies authentication before decoding any claims for use.
     pub fn open(
         &self,
         token: &ContextualCausationToken,
-    ) -> Result<ContextualCausationClaimsV1, ContextualCausationError> {
+    ) -> Result<ContextualCausationClaimsV2, ContextualCausationError> {
         let split = token
             .0
             .len()
@@ -751,7 +779,7 @@ pub enum ReactionIdempotencyValue {
 
 /// Derives the retry-stable reaction identity frozen by ADR-0080.
 pub fn derive_reaction_idempotency(
-    claims: &ContextualCausationClaimsV1,
+    claims: &ContextualCausationClaimsV2,
     reaction_name: &str,
     uuid_input: bool,
 ) -> Result<ReactionIdempotencyValue, ContextualCausationError> {
@@ -774,7 +802,7 @@ pub fn derive_reaction_idempotency(
 
 pub(crate) fn derive_reaction_request_id(
     parent: RequestId,
-    claims: &ContextualCausationClaimsV1,
+    claims: &ContextualCausationClaimsV2,
     reaction_name: &str,
 ) -> Result<RequestId, ContextualCausationError> {
     let digest = reaction_identity_digest(claims, reaction_name)?;
@@ -802,7 +830,7 @@ pub(crate) fn derive_reaction_request_id(
 }
 
 fn reaction_identity_digest(
-    claims: &ContextualCausationClaimsV1,
+    claims: &ContextualCausationClaimsV2,
     reaction_name: &str,
 ) -> Result<[u8; 32], ContextualCausationError> {
     if reaction_name.is_empty() || reaction_name.len() > 256 {
@@ -821,7 +849,7 @@ fn reaction_identity_digest(
 /// Applies the contextual reaction identity through the production binder.
 #[cfg(feature = "test-fixtures")]
 pub fn bind_reaction_idempotency_fixture(
-    claims: &ContextualCausationClaimsV1,
+    claims: &ContextualCausationClaimsV2,
     reaction_name: &str,
     command: &riffdb_contract_ir::CommandPlan,
     request: ExecuteCommandRequest,
@@ -865,10 +893,10 @@ fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
 }
 
 fn encode_claims(
-    claims: &ContextualCausationClaimsV1,
+    claims: &ContextualCausationClaimsV2,
 ) -> Result<Vec<u8>, ContextualCausationError> {
     let mut bytes = Vec::new();
-    bytes.push(CAUSATION_VERSION_V1);
+    bytes.push(CAUSATION_VERSION_V2);
     bytes.extend_from_slice(claims.database_id.as_bytes());
     bytes.extend_from_slice(&claims.history_incarnation.to_be_bytes());
     bytes.extend_from_slice(claims.module_hash.as_bytes());
@@ -881,6 +909,7 @@ fn encode_claims(
     bytes.push(claims.attempt.get());
     bytes.extend_from_slice(claims.lease_token.as_bytes());
     push_bytes(&mut bytes, claims.principal_id.as_str().as_bytes())?;
+    bytes.extend_from_slice(claims.capability_id.as_bytes());
     bytes.extend_from_slice(&claims.capability_revision.get().to_be_bytes());
     bytes.extend_from_slice(&claims.command_id.to_be_bytes());
     bytes.extend_from_slice(&claims.expires_at.seconds().to_be_bytes());
@@ -891,9 +920,9 @@ fn encode_claims(
         .ok_or(ContextualCausationError)
 }
 
-fn decode_claims(payload: &[u8]) -> Result<ContextualCausationClaimsV1, ContextualCausationError> {
+fn decode_claims(payload: &[u8]) -> Result<ContextualCausationClaimsV2, ContextualCausationError> {
     let mut cursor = Decoder::new(payload);
-    if cursor.u8()? != CAUSATION_VERSION_V1 {
+    if cursor.u8()? != CAUSATION_VERSION_V2 {
         return Err(ContextualCausationError);
     }
     let database_id =
@@ -911,6 +940,8 @@ fn decode_claims(payload: &[u8]) -> Result<ContextualCausationClaimsV1, Contextu
     let attempt = EventDeliveryAttempt::new(cursor.u8()?).ok_or(ContextualCausationError)?;
     let lease_token = EventLeaseToken::from_bytes(cursor.array()?);
     let principal_id = ActorId::new(cursor.string()?).map_err(|_| ContextualCausationError)?;
+    let capability_id =
+        CapabilityId::from_bytes(cursor.array()?).map_err(|_| ContextualCausationError)?;
     let capability_revision = NonZeroU64::new(cursor.u64()?).ok_or(ContextualCausationError)?;
     let command_id = CommandId::new(cursor.u32()?).ok_or(ContextualCausationError)?;
     let expires_at =
@@ -920,7 +951,7 @@ fn decode_claims(payload: &[u8]) -> Result<ContextualCausationClaimsV1, Contextu
     if !cursor.is_empty() {
         return Err(ContextualCausationError);
     }
-    ContextualCausationClaimsV1::new(
+    ContextualCausationClaimsV2::new(
         database_id,
         history_incarnation,
         module_hash,
@@ -932,6 +963,7 @@ fn decode_claims(payload: &[u8]) -> Result<ContextualCausationClaimsV1, Contextu
         attempt,
         lease_token,
         principal_id,
+        capability_id,
         capability_revision,
         command_id,
         expires_at,
@@ -984,5 +1016,74 @@ impl<'a> Decoder<'a> {
     fn string(&mut self) -> Result<String, ContextualCausationError> {
         let length = usize::from(u16::from_be_bytes(self.array()?));
         String::from_utf8(self.take(length)?.to_vec()).map_err(|_| ContextualCausationError)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn uuid_bytes(fill: u8) -> [u8; 16] {
+        let mut bytes = [fill; 16];
+        bytes[6] = 0x70 | (fill & 0x0f);
+        bytes[8] = 0x80 | (fill & 0x3f);
+        bytes
+    }
+
+    fn claims() -> ContextualCausationClaimsV2 {
+        ContextualCausationClaimsV2::new(
+            DatabaseId::from_bytes(uuid_bytes(0x01)).expect("database"),
+            7,
+            ReactiveModuleHash::from_bytes([0x02; 32]),
+            ReactiveOperationHash::from_bytes([0x03; 32]),
+            ReactiveOperationName::new("TriageTicket").expect("operation"),
+            QueryParameterHash::from_bytes([0x04; 32]),
+            EventConsumerName::new("triage-worker").expect("consumer"),
+            EventId::new(42_u64.try_into().expect("sequence"), 1),
+            EventDeliveryAttempt::new(1).expect("attempt"),
+            EventLeaseToken::from_bytes([0x05; 32]),
+            ActorId::new("agent:test").expect("principal"),
+            CapabilityId::from_bytes(uuid_bytes(0x08)).expect("capability"),
+            NonZeroU64::new(9).expect("revision"),
+            CommandId::new(3).expect("command"),
+            Timestamp::new(1_900_000_000, 0).expect("expiry"),
+            RequestId::from_bytes(uuid_bytes(0x07)).expect("request"),
+        )
+        .expect("causation claims")
+    }
+
+    // req: CTX-005
+    #[test]
+    fn a_version_one_causation_token_is_refused_even_when_authentic() {
+        let codec =
+            ContextualCausationTokenCodec::new(ContextualCausationKey::from_bytes([0x11; 32]));
+        let claims = claims();
+        let sealed = codec.seal(&claims).expect("sealed token");
+        assert_eq!(codec.open(&sealed), Ok(claims.clone()), "version 2 opens");
+
+        // The version-1 layout: no capability identity, sealed with the
+        // current key, so only its version separates it from a valid token.
+        let mut payload = encode_claims(&claims).expect("payload");
+        let capability = claims.capability_id().as_bytes().to_vec();
+        let at = payload
+            .windows(capability.len())
+            .position(|window| window == capability.as_slice())
+            .expect("the capability identity is encoded");
+        payload.drain(at..at + capability.len());
+        payload[0] = 1;
+        let mac = codec.0.seal_mac(&payload);
+        payload.extend_from_slice(&mac);
+        let old = ContextualCausationToken::checked(payload).expect("bounded token");
+        assert_eq!(codec.open(&old), Err(ContextualCausationError));
+        assert!(codec.is_authentic_earlier_version(&old));
+        assert!(!codec.is_authentic_earlier_version(&sealed));
+        let mut forged = old.as_bytes().to_vec();
+        let last = forged.len() - 1;
+        forged[last] ^= 1;
+        let forged = ContextualCausationToken::checked(forged).expect("bounded token");
+        assert!(
+            !codec.is_authentic_earlier_version(&forged),
+            "an unauthentic token is never classified"
+        );
     }
 }

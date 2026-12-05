@@ -29,8 +29,16 @@ Reaction execution uses the ordinary application command service and commit
 coordinator. The contextual permission is not command authority. Before a new
 commit, RiffDB reauthorizes the target command and verifies the token's
 database, history incarnation, reactive identity, canonical parameter and
-consumer identity, event and lease attempt, principal and capability revision,
-target command, and expiry against durable lease truth.
+consumer identity, event and lease attempt, principal, the capability that
+pulled the item and its revision, target command, and expiry against durable
+lease truth.
+
+A causation token works only for the capability that pulled the item. Another
+capability of the same principal is refused with `AuthorizationDenied`, even
+when it holds every permission the reaction needs; it must pull the item
+itself to receive its own token. Revoking the pulling capability makes every
+token it holds unusable; the item is redelivered when its lease expires.
+Tokens issued before this binding are refused: pull the item again.
 
 For a protected role, lease truth alone is insufficient. Immediately before a
 reaction command begins, the storage safe point also reloads the exact current

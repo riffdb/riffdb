@@ -1401,13 +1401,13 @@ subscription identity, event ID, target command, and declared reaction name.
 P8 support is limited to one direct UUID or bounded-string idempotency input.
 
 `CTX-005` Before a new reaction commit, the service MUST validate causation
-token, live lease, history incarnation, database, partition, principal, and
-target command. A reaction whose lease is no longer live, or whose token has
-expired, MUST run replay-only: the exact prior outcome stored under its
-token-bound key for the same principal, capability lineage, and command MAY be
-returned; a key held by another lineage is a complete idempotency-key-reuse
-answer, subject to the ordinary stored-fact checks, and a new command MUST NOT
-be admitted.
+token, live lease, history incarnation, database, partition, principal, the
+capability that pulled the item and its revision, and target command. A
+reaction whose lease is no longer live, or whose token has expired, MUST run
+replay-only: the exact prior outcome stored under its token-bound key for the
+same principal, capability lineage, and command MAY be returned; a key held by
+another lineage is a complete idempotency-key-reuse answer, subject to the
+ordinary stored-fact checks, and a new command MUST NOT be admitted.
 
 `CTX-006` Reaction provenance MUST persist the causing event and inherited root
 request correlation atomically with the command. Normal event delivery MUST
