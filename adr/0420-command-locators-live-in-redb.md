@@ -55,6 +55,10 @@ obligations:
     package: WP-1015
     proof: a_checkpoint_writes_exactly_the_rows_its_writer_derived
     says: Amendment 3 item 3.
+  - id: OBL-0420-11
+    package: WP-1015
+    proof: a_hardened_commit_writes_exactly_the_rows_its_writer_derived
+    says: Amendment 4 item 3.
 review_triggers:
   - A locator answer, including absence, comes from anything other than the reader's own composite view, or a cache entry answers absence.
   - A command's locator rows can become durable in a different redb transaction or journal frame from the command, or a frame carries a derived locator put.
@@ -266,6 +270,29 @@ rebuild the rows the writer had already derived from the same manifest (decision
    a checkpoint that wrote its writer's rows leaves one provenance row per command tiling the
    sequence space and no row naming a missing segment, and every acknowledged command's retry
    resolves from its own row after a reopen. No durable shape, frame or interface changes.
+
+### Amendment 4: a direct commit applies its writer's derived rows (proposed)
+
+The second C3D gate run passed every gated Standard metric, but Hardened at 32 clients lost
+41.1% of its throughput, with writer busy per document up 85.5%. With no frame, a Hardened or
+direct-lane commit writes its segment on the writer, and local counters put most of the loss
+in decoding that segment again inside the commit transaction, only to rebuild the rows the
+writer had derived from the same manifest moments before (decision 3).
+
+1. **Direct commit.** A Hardened or direct-lane commit of a segment this process's writer
+   built writes the locator and pending-outbox rows that writer derived from the segment's
+   manifest, in the same redb transaction as its `COMMITS` row. Decision 2's transaction rule
+   and its corruption check on a differing prior value are unchanged.
+2. **Unchanged.** Amendment 3 item 2 stands: recovery, bounded-startup replay, receipts,
+   followers, restore, archive and every segment the writer did not build derive the rows
+   from the segment's canonical bytes.
+3. **Equivalence.** The rows come from the derivation Amendment 3 item 3 pins.
+   OBL-0420-11 (owner WP-1015, proof
+   `a_hardened_commit_writes_exactly_the_rows_its_writer_derived`): through a real Hardened
+   daemon, no commit decodes a segment its writer built, the rows written leave one
+   provenance row per command tiling the sequence space and no row naming a missing segment,
+   and every acknowledged command's retry resolves from its own row after a reopen. No
+   durable shape, frame or interface changes.
 
 ## Options considered
 
