@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-12-03
 accepted: "2026-12-03"
-acceptance: 'maintainer, in session, 2026-12-03: exact text accepted as it stands at cc23a321e; Amendment 1 accepted in session, 2026-12-04, exact text as it stands at 69d0dc8e6; Amendment 2 accepted in session, 2026-12-04, exact text as it stands at f3a527f6b; Amendment 3 accepted in session, 2026-12-05, exact text as it stands at cdc9b62d4'
+acceptance: 'maintainer, in session, 2026-12-03: exact text accepted as it stands at cc23a321e; Amendment 1 accepted in session, 2026-12-04, exact text as it stands at 69d0dc8e6; Amendment 2 accepted in session, 2026-12-04, exact text as it stands at f3a527f6b; Amendment 3 accepted in session, 2026-12-05, exact text as it stands at cdc9b62d4; Amendment 4 accepted in session, 2026-12-05, exact text as it stands at 15616ff2f'
 requires: [ADR-0327, ADR-0244, ADR-0263, ADR-0335, ADR-0417, ADR-0418, ADR-0399, ADR-0182, ADR-0104, ADR-0165]
 amends:
   - ADR-0327 decisions 1 to 3 and 5 to 10, by replacing snapshot-owned in-memory locator generations and the process locator pool with redb rows read through each reader's composite view; OBL-0327-1 and OBL-0327-2 stand, OBL-0327-3 to 6 are withdrawn (decision 11).
@@ -271,7 +271,7 @@ rebuild the rows the writer had already derived from the same manifest (decision
    sequence space and no row naming a missing segment, and every acknowledged command's retry
    resolves from its own row after a reopen. No durable shape, frame or interface changes.
 
-### Amendment 4: a direct commit applies its writer's derived rows (proposed)
+### Amendment 4: a direct commit applies its writer's derived rows (accepted 2026-12-05)
 
 The second C3D gate run passed every gated Standard metric, but Hardened at 32 clients lost
 41.1% of its throughput, with writer busy per document up 85.5%. With no frame, a Hardened or
