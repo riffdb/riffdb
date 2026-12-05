@@ -245,3 +245,61 @@ was not reopened on an equivalent store. Naming the work inside `graph_rest` and
 reopening a main store of equal history are the next measurements.
 
 The gate is unchanged, and no run was repeated.
+
+## After the first run
+
+The run above is the first gate run, and it failed. Three changes followed.
+The gate scripts and the pass rule are unchanged, and the gate has not been
+rerun on C3D.
+
+1. **The writer keeps one overlay node plan per stage.** Branch counters on a
+   local workstation showed what the derived rows cost the writer. Each
+   PublishDocument stages 9 derived overlay puts (8 locator rows and 1
+   `OUTBOX_PENDING` row). Every overlay insert had built a worst-case node plan
+   and then dropped the members it did not use. Creating and dropping the plan
+   took about half of each insert's 1.4 to 1.6 µs. A stage now keeps one plan
+   and tops it up before each insert. Staging the derived rows fell from 14 to
+   16.6 µs/doc to 8.2 µs/doc, and ordinary inserts also got cheaper.
+2. **The checkpoint writes the rows the writer derived.** Of the checkpoint's
+   57.8 µs/doc, 24.6 µs/doc went to decoding each segment again to rebuild
+   rows the writer had already derived from the same manifest. A staged
+   segment now carries those rows to its checkpoint in the same process.
+   Recovery, receipts and replay still decode. Checkpoint materialization fell
+   to 35.6 µs/doc.
+3. **Startup asks only whether the outbox is empty.** The readiness growth was
+   the bounded-startup outbox health check. With no destination configured, it
+   counted every undelivered event. perf-surface configures no destination, so
+   its backlog equals its history. Startup and the hibernation idle check now
+   read one bounded page.
+
+Local before and after, on a shared workstation. These are not gate evidence.
+They use Standard, `base` variant and 50,000 documents at 32 clients, with
+four interleaved pairs:
+
+| Build | docs/s (median) | writer busy µs/doc (median) | final apply µs/doc (median) |
+|---|---:|---:|---:|
+| main | 4596 (4128 to 5166) | 95.3 | 19.4 |
+| before (gate branch with timing probes, 4 runs) | 4889 (4555 to 5040) | 103.2 | 38.5 |
+| after | 4894 (4595 to 5155) | 91.4 | 29.9 |
+
+The before runs were not interleaved with these, and their probes add a
+little writer time. On this host the before build's writer busy and final
+apply were clearly higher than main's, but its throughput gap was within the
+host's noise. Throughput on this host is not gate evidence either way.
+
+At 1 client (5,000 documents, two pairs), main ran at 510 and 504 docs/s and
+the fix at 515 and 492. Final apply per document is still higher than main's
+(about 30 against 19 µs/doc at 32 clients), but writer busy is not.
+
+Reopen readiness is now flat with history. Kept stores were reopened three
+times each:
+
+| Store | Commands | `graph_rest` µs | Readiness ms |
+|---|---:|---|---|
+| fix | 20,000 | 6332, 5542, 5774 | 48, 37, 35 |
+| fix | 300,000 | 6905, 5347, 5337 | 35, 36, 36 |
+| main | 20,000 | 10154, 6066, 6010 | 535, 617, 612 |
+| main | 300,000 | 8004, 9125, 20096 | 10562, 9472, 9376 |
+
+Main's `graph_rest` has no slope. Its readiness grows in port activation,
+where it builds the in-memory locators this package removes.
