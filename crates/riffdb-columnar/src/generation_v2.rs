@@ -913,6 +913,7 @@ impl ValidatedColumnarV2Generation {
             delta: BTreeMap::new(),
             segment_masked: std::collections::BTreeSet::new(),
             visible_frontier: frontier,
+            shares: crate::store::SnapshotShares::default(),
         });
         Ok(Self {
             root,

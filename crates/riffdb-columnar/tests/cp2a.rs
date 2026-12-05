@@ -901,4 +901,104 @@ fn keyset_pages_over_a_snapshot_and_its_org_slice_return_every_row_once() {
         ),
         Err(QueryError::PagePositionMismatch)
     );
+    let by_priority = ColumnarQueryRequest {
+        order: vec![OrderSpec {
+            field: priority,
+            direction: SortDirection::Asc,
+        }],
+        ..unordered
+    };
+    assert_eq!(
+        query_snapshot_page(
+            engine.definition(),
+            &snapshot,
+            &by_priority,
+            None,
+            Some(&position)
+        ),
+        Err(QueryError::PagePositionMismatch),
+        "a position from another order of the same length is refused"
+    );
+}
+
+/// Every reader of one published snapshot shares one org slice while any of
+/// them holds it, and reports the same retained parts, so many readers of a
+/// frontier keep and are charged for one copy of the org's delta. A later
+/// publication hands out its own slice.
+// req: QRY-002, OQ-070
+#[test]
+fn readers_of_one_snapshot_share_one_org_slice() {
+    let bundle = compile_bundle();
+    let definition = register_ticket_board(&bundle);
+    let mut engine = open_engine(definition, "cp2a-shared-slice");
+    let mut source = HistorySource::default();
+    let mut oracle = Oracle::default();
+    let org = uuid(0xc5);
+    let org_key = encode_org_scope_key(&CanonicalValue::Uuid(org)).expect("org");
+    for ticket in 1..=6 {
+        push_ticket_create(
+            &mut source,
+            &mut oracle,
+            &bundle,
+            ticket,
+            org,
+            ticket,
+            ticket % 3,
+            &format!("t{ticket:02}"),
+            1,
+        );
+    }
+    engine.apply_available(&source).expect("apply rows");
+    engine.checkpoint().expect("checkpoint rows into segments");
+    for ticket in 7..=9 {
+        push_ticket_create(
+            &mut source,
+            &mut oracle,
+            &bundle,
+            ticket,
+            org,
+            ticket,
+            ticket % 3,
+            &format!("t{ticket:02}"),
+            1,
+        );
+    }
+    engine.apply_available(&source).expect("apply delta rows");
+
+    let snapshot = engine.published_snapshot();
+    let first = snapshot.shared_org_slice(&org_key);
+    let second = snapshot.shared_org_slice(&org_key);
+    assert!(
+        std::sync::Arc::ptr_eq(&first, &second),
+        "one slice per org and frontier"
+    );
+    assert_eq!(first.retained_parts(), second.retained_parts());
+    let parts = first.retained_parts();
+    assert_eq!(
+        parts.len(),
+        1 + first.segments.len(),
+        "owned delta plus each segment"
+    );
+    assert!(parts.iter().all(|part| part.bytes() > 0));
+    assert_eq!(
+        parts[1..]
+            .iter()
+            .map(|part| part.identity())
+            .collect::<Vec<_>>(),
+        snapshot.retained_parts()[1..]
+            .iter()
+            .map(|part| part.identity())
+            .collect::<Vec<_>>(),
+        "the slice shares the snapshot's segments"
+    );
+
+    drop((first, second));
+    let after_release = snapshot.shared_org_slice(&org_key);
+    assert_eq!(after_release.visible_frontier, snapshot.visible_frontier);
+
+    push_ticket_create(&mut source, &mut oracle, &bundle, 10, org, 10, 1, "t10", 1);
+    engine.apply_available(&source).expect("apply a later row");
+    let later = engine.published_snapshot().shared_org_slice(&org_key);
+    assert!(!std::sync::Arc::ptr_eq(&later, &after_release));
+    assert_ne!(later.visible_frontier, after_release.visible_frontier);
 }

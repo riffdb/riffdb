@@ -526,14 +526,29 @@ holds that pinned snapshot and a position, not the matching rows:
 - When every predicate and the order are answered exactly by the projection,
   each page returns one page plus a probe row after the cursor's position,
   and the cursor never retains matched rows. The number of matching rows is
-  not limited by the page ceiling; each page's scan stays within the
-  projection's per-query scan budget.
+  not limited by the page ceiling. Every page still scans the organization's
+  partition of the projection, within its 100,000-row per-query scan budget:
+  an organization holding more rows than that fails every page as
+  `QueryUnavailable`.
 - When a predicate is only narrowed by the projection and re-checked by the
   executor (for example a strict `>` bound), each page re-reads the narrowed
   candidates and pages them in order. The 65,534-row ceiling bounds those
   candidates before the executor's re-check, so a query whose narrowed
   candidates exceed it fails closed as `ResponseTooLarge`, even when fewer
   rows would finally match.
+
+Every cursor over one publication of an organization's projection shares one
+pinned view of it. The rows that view keeps alive, including segments a later
+checkpoint has replaced, count once against the server's 64 MiB live-cursor
+budget however many cursors share them. When newer cursors need room, the
+oldest cursors are evicted and answer `CursorInvalid`; resubmit the query
+without its cursor to start again from the current publication.
+
+Under a row policy, every page re-admits the pinned view's rows and must reach
+the decision its first page reached for every row of the organization, not
+only the rows it returns. A grant or revocation that changes whether any of
+those rows is readable ends the cursor with `CursorInvalid`; the next first
+page reads under the new authority.
 
 On an event projection the cursor pages the single projection result its first
 request observed. A literal `take N` and a binding that feeds an `aggregate`

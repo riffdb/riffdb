@@ -2364,72 +2364,7 @@ impl AuditDatabase {
         .expect("validate budget contract");
         let mut ports = open_operational(store);
         if let Some(principal) = persisted_principal {
-            use riffdb_storage_api::{
-                BootstrapDigestCandidatesV1, BootstrapServiceAuditStartV1,
-                CapabilityBootstrapAdministrationRepository, CapabilityBootstrapIntentV1,
-                CapabilityBootstrapResult, CapabilityRequestedRecordV1,
-            };
-            let bootstrap_grant = CapabilityGrantV1::new(
-                TenantScope::Global,
-                PartitionScopeV1::All,
-                CapabilityPermissionsV1::new(vec![
-                    CapabilityPermissionV1::unparameterized(CapabilityPermissionKindV1::ReadHealth)
-                        .expect("read health permission"),
-                    CapabilityPermissionV1::unparameterized(
-                        CapabilityPermissionKindV1::AdministerCapabilities,
-                    )
-                    .expect("administer permission"),
-                    CapabilityPermissionV1::unparameterized(
-                        CapabilityPermissionKindV1::DeployContract,
-                    )
-                    .expect("deploy permission"),
-                ])
-                .expect("bootstrap permissions"),
-                Vec::new(),
-                NonZeroU16::new(100).expect("nonzero row limit"),
-                Vec::new(),
-            )
-            .expect("bootstrap grant");
-            let token_digest = riffdb_types::CapabilityTokenDigest::from_hmac_bytes(
-                riffdb_types::DigestKeyId::new(1).expect("digest key id"),
-                [0x5au8; 32],
-            );
-            let bootstrap_intent = CapabilityBootstrapIntentV1::new(
-                principal.capability_id(),
-                CapabilityRequestedRecordV1::new(
-                    database_id(),
-                    environment(),
-                    principal.principal_id().clone(),
-                    principal.actor_kind(),
-                    NonZeroU32::new(1_000).expect("nonzero lifetime"),
-                    vec![audience()],
-                    bootstrap_grant,
-                )
-                .expect("requested bootstrap record"),
-                BootstrapDigestCandidatesV1::new(vec![token_digest], token_digest)
-                    .expect("bootstrap digest candidates"),
-                timestamp(BASE_SECONDS),
-                timestamp(BASE_SECONDS + 1_000),
-                BootstrapServiceAuditStartV1::new(
-                    request_id(0x60),
-                    timestamp(BASE_SECONDS),
-                    ServiceIngressKindV1::Grpc,
-                    ServiceAuditTargetsV1::new([ServiceAuditTargetV1::Capability(
-                        principal.capability_id(),
-                    )])
-                    .expect("bootstrap target"),
-                    None,
-                )
-                .expect("bootstrap audit start"),
-            )
-            .expect("bootstrap intent");
-            let created = ports
-                .bootstrap_capability(&bootstrap_intent)
-                .expect("bootstrap harness policy capability");
-            assert!(matches!(
-                created,
-                CapabilityBootstrapResult::BootstrapCreated { .. }
-            ));
+            bootstrap_capability_record(&mut ports, principal, None);
         }
         let stored_bundle = checked_bundle.to_stored().expect("encode budget bundle");
         let activation = ports
@@ -3326,6 +3261,64 @@ impl HarnessPolicy {
         self.second_fixture
             .get()
             .expect("second principal installed")
+            .authenticated_principal()
+            .clone()
+    }
+
+    /// Installs a second principal whose identity is `subject` and whose
+    /// capability holds the harness base grant, `extra_permissions`, every
+    /// entity field, and a read, create and update binding for the
+    /// `row_policy` on `entity`.
+    pub(crate) fn install_row_policy_principal(
+        &self,
+        contract: &ContractBundle,
+        subject: [u8; 16],
+        row_policy: &str,
+        entity: riffdb_types::EntityTypeId,
+        extra_permissions: Vec<CapabilityPermissionV1>,
+    ) -> AuthenticatedPrincipal {
+        let (partition_scope, mut permissions) = self.second_principal_template.clone();
+        permissions.extend(extra_permissions);
+        permissions.push(CapabilityPermissionV1::ApplicationRoleIdentity(
+            ROW_POLICY_READER_ROLE,
+        ));
+        let field_visibility = contract
+            .schema()
+            .entities()
+            .iter()
+            .map(|entity| {
+                riffdb_types::EntityFieldVisibilityV1::new(
+                    contract.lineage().clone(),
+                    entity.id(),
+                    entity
+                        .record()
+                        .fields()
+                        .iter()
+                        .map(riffdb_contract_ir::FieldSchema::id)
+                        .collect(),
+                )
+                .expect("entity field visibility")
+            })
+            .collect();
+        let grant = CapabilityGrantV1::new(
+            TenantScope::Global,
+            partition_scope,
+            CapabilityPermissionsV1::new(permissions).expect("canonical permissions"),
+            field_visibility,
+            NonZeroU16::new(HARNESS_MAX_SCAN_ROWS).expect("nonzero row limit"),
+            Vec::new(),
+        )
+        .expect("bounded row-policy principal grant")
+        .with_row_policy(row_policy_reader_grant(contract, row_policy, entity))
+        .expect("row-policy capability grant");
+        let fixture = row_policy_reader_fixture(subject, grant);
+        assert!(
+            self.second_fixture.set(fixture).is_ok(),
+            "one second principal per harness"
+        );
+        self.second_fixture
+            .get()
+            .expect("row-policy principal installed")
             .authenticated_principal()
             .clone()
     }
@@ -6221,6 +6214,181 @@ fn timestamp(seconds: i64) -> Timestamp {
     Timestamp::new(seconds, 0).expect("canonical timestamp")
 }
 
+/// Persists `principal`'s capability as the database's bootstrap capability,
+/// before any catalog activates. Its grant administers capabilities and, with
+/// `row_policy`, carries that row-policy extension, which is all the commit
+/// path compares when it rechecks a protected write.
+fn bootstrap_capability_record(
+    ports: &mut RedbOperationalPorts,
+    principal: &AuthenticatedPrincipal,
+    row_policy: Option<riffdb_types::CapabilityRowPolicyGrantV1>,
+) {
+    use riffdb_storage_api::{
+        BootstrapDigestCandidatesV1, BootstrapServiceAuditStartV1,
+        CapabilityBootstrapAdministrationRepository, CapabilityBootstrapIntentV1,
+        CapabilityBootstrapResult, CapabilityRequestedRecordV1,
+    };
+    let mut permissions = vec![
+        CapabilityPermissionV1::unparameterized(CapabilityPermissionKindV1::ReadHealth)
+            .expect("read health permission"),
+        CapabilityPermissionV1::unparameterized(CapabilityPermissionKindV1::AdministerCapabilities)
+            .expect("administer permission"),
+        CapabilityPermissionV1::unparameterized(CapabilityPermissionKindV1::DeployContract)
+            .expect("deploy permission"),
+    ];
+    if let Some(row_policy) = &row_policy {
+        permissions.push(CapabilityPermissionV1::ApplicationRoleIdentity(
+            row_policy.application_role_hash(),
+        ));
+    }
+    let bootstrap_grant = CapabilityGrantV1::new(
+        TenantScope::Global,
+        PartitionScopeV1::All,
+        CapabilityPermissionsV1::new(permissions).expect("bootstrap permissions"),
+        Vec::new(),
+        NonZeroU16::new(100).expect("nonzero row limit"),
+        Vec::new(),
+    )
+    .expect("bootstrap grant");
+    let bootstrap_grant = match row_policy {
+        Some(row_policy) => bootstrap_grant
+            .with_row_policy(row_policy)
+            .expect("bootstrap row-policy grant"),
+        None => bootstrap_grant,
+    };
+    let token_digest = riffdb_types::CapabilityTokenDigest::from_hmac_bytes(
+        riffdb_types::DigestKeyId::new(1).expect("digest key id"),
+        [0x5au8; 32],
+    );
+    let bootstrap_intent = CapabilityBootstrapIntentV1::new(
+        principal.capability_id(),
+        CapabilityRequestedRecordV1::new(
+            database_id(),
+            environment(),
+            principal.principal_id().clone(),
+            principal.actor_kind(),
+            NonZeroU32::new(1_000).expect("nonzero lifetime"),
+            vec![audience()],
+            bootstrap_grant,
+        )
+        .expect("requested bootstrap record"),
+        BootstrapDigestCandidatesV1::new(vec![token_digest], token_digest)
+            .expect("bootstrap digest candidates"),
+        timestamp(BASE_SECONDS),
+        timestamp(BASE_SECONDS + 1_000),
+        BootstrapServiceAuditStartV1::new(
+            request_id(0x60),
+            timestamp(BASE_SECONDS),
+            ServiceIngressKindV1::Grpc,
+            ServiceAuditTargetsV1::new([ServiceAuditTargetV1::Capability(
+                principal.capability_id(),
+            )])
+            .expect("bootstrap target"),
+            None,
+        )
+        .expect("bootstrap audit start"),
+    )
+    .expect("bootstrap intent");
+    let created = ports
+        .bootstrap_capability(&bootstrap_intent)
+        .expect("bootstrap harness policy capability");
+    assert!(matches!(
+        created,
+        CapabilityBootstrapResult::BootstrapCreated { .. }
+    ));
+}
+
+/// A principal bound to one row policy, whose capability a board harness
+/// persists before its catalog activates.
+pub(crate) struct RowPolicyReader {
+    subject: [u8; 16],
+    row_policy: &'static str,
+    entity: &'static str,
+}
+
+impl RowPolicyReader {
+    fn entity_id(&self, contract: &ContractBundle) -> riffdb_types::EntityTypeId {
+        contract
+            .schema()
+            .entities()
+            .iter()
+            .find(|entity| entity.name() == self.entity)
+            .expect("row-policy entity")
+            .id()
+    }
+
+    fn grant(&self, contract: &ContractBundle) -> riffdb_types::CapabilityRowPolicyGrantV1 {
+        row_policy_reader_grant(contract, self.row_policy, self.entity_id(contract))
+    }
+}
+
+/// Application role every row-policy reader capability in this harness holds.
+const ROW_POLICY_READER_ROLE: riffdb_types::ApplicationRoleHash =
+    riffdb_types::ApplicationRoleHash::from_bytes([0x71; 32]);
+
+/// The row-policy extension of a reader bound to `row_policy` on `entity`:
+/// it may read, create and update the entity's rows under that policy.
+fn row_policy_reader_grant(
+    contract: &ContractBundle,
+    row_policy: &str,
+    entity: riffdb_types::EntityTypeId,
+) -> riffdb_types::CapabilityRowPolicyGrantV1 {
+    riffdb_types::CapabilityRowPolicyGrantV1::new(
+        ROW_POLICY_READER_ROLE,
+        riffdb_types::CapabilityPrincipalFactsV1::new(Vec::new()).expect("no facts"),
+        vec![
+            riffdb_types::CapabilityRowPolicyBindingV1::new(
+                contract.lineage().clone(),
+                riffdb_types::RowPolicyName::new(row_policy).expect("policy name"),
+                entity,
+                vec![
+                    riffdb_types::CapabilityRowPolicyOperationV1::Read,
+                    riffdb_types::CapabilityRowPolicyOperationV1::Create,
+                    riffdb_types::CapabilityRowPolicyOperationV1::Update,
+                ],
+            )
+            .expect("row-policy binding"),
+        ],
+    )
+    .expect("row-policy grant")
+}
+
+/// The authorization fixture of the row-policy reader `subject` under `grant`.
+fn row_policy_reader_fixture(subject: [u8; 16], grant: CapabilityGrantV1) -> AuthorizationFixture {
+    AuthorizationFixture::new(
+        AuthorizationFixtureConfig::new(
+            database_id(),
+            environment(),
+            ActorId::new(uuid_text(subject)).expect("bounded principal"),
+            ActorKind::Human,
+            audience(),
+            AuthorizationFixtureTimes::new(
+                timestamp(BASE_SECONDS),
+                timestamp(BASE_SECONDS + 1_000),
+                timestamp(BASE_SECONDS + 10),
+            ),
+            grant,
+        )
+        .with_capability_seed(0x23),
+    )
+    .expect("row-policy principal authorization fixture")
+}
+
+/// Hyphenated lower-hex text of a UUID, as a principal identity.
+fn uuid_text(bytes: [u8; 16]) -> String {
+    bytes
+        .iter()
+        .enumerate()
+        .fold(String::new(), |mut output, (index, byte)| {
+            if matches!(index, 4 | 6 | 8 | 10) {
+                output.push('-');
+            }
+            use std::fmt::Write as _;
+            write!(output, "{byte:02x}").expect("write UUID");
+            output
+        })
+}
+
 fn uuid_bytes(seed: u8) -> [u8; 16] {
     let mut bytes = [seed; 16];
     bytes[6] = 0x70 | (seed & 0x0f);
@@ -6360,6 +6528,37 @@ fn board_source_with_columnar_projection() -> String {
 /// Row limit of the harness capability grants.
 const HARNESS_MAX_SCAN_ROWS: u16 = 100;
 
+/// The columnar board plus an `AssignTicket` command and a row policy that
+/// lets a principal read every ticket assigned to it.
+fn board_source_with_assignee_access() -> String {
+    let source = board_source_with_columnar_projection();
+    let body = source
+        .trim_end()
+        .strip_suffix('}')
+        .expect("board contract closes with a brace");
+    format!(
+        "{body}
+  command AssignTicket {{
+    input idempotency_key: string<128>
+    input organization_id: uuid
+    input ticket_id: uuid
+    input assignee_id: uuid
+    idempotency_key idempotency_key
+    mutate Ticket(organization_id, ticket_id) as ticket else TicketMissing {{}}
+    overwrite ticket.assignee_id = assignee_id
+    return TicketAssigned {{}}
+  }}
+
+  row policy TicketAccess on Ticket {{
+    allow read when assignee_id == principal.id
+    allow create when true
+    allow update when true
+  }}
+}}
+"
+    )
+}
+
 /// The board contract plus a `Document` entity whose vector field declares an
 /// approximate tier above one admitted row per organization.
 fn board_source_with_vector_documents() -> String {
@@ -6483,7 +6682,10 @@ impl AuditDatabase {
     /// Board-contract twin of [`AuditDatabase::create`]; also resolves the
     /// `CreateNote` plan so irrelevant-entity commands run through the same
     /// real coordinator.
-    fn create_board(source: String) -> (Self, ResolvedExecutablePlan) {
+    fn create_board(
+        source: String,
+        persisted_reader: Option<&RowPolicyReader>,
+    ) -> (Self, ResolvedExecutablePlan) {
         let scope = new_database_scope();
         let path = scope.path().join("database.redb");
         let mut store = RedbStore::open(&path).expect("create board harness database");
@@ -6498,6 +6700,32 @@ impl AuditDatabase {
         )
         .expect("validate board contract");
         let mut ports = open_operational(store);
+        if let Some(reader) = persisted_reader {
+            let contract = checked_bundle.bundle();
+            let row_policy = reader.grant(contract);
+            let fixture = row_policy_reader_fixture(
+                reader.subject,
+                CapabilityGrantV1::new(
+                    TenantScope::Global,
+                    PartitionScopeV1::All,
+                    CapabilityPermissionsV1::new(vec![
+                        CapabilityPermissionV1::ApplicationRoleIdentity(ROW_POLICY_READER_ROLE),
+                    ])
+                    .expect("reader role"),
+                    Vec::new(),
+                    NonZeroU16::new(HARNESS_MAX_SCAN_ROWS).expect("nonzero row limit"),
+                    Vec::new(),
+                )
+                .expect("reader identity grant")
+                .with_row_policy(row_policy.clone())
+                .expect("reader row-policy grant"),
+            );
+            bootstrap_capability_record(
+                &mut ports,
+                fixture.authenticated_principal(),
+                Some(row_policy),
+            );
+        }
         let stored_bundle = checked_bundle.to_stored().expect("encode board bundle");
         let activation = ports
             .activate_catalog(&CatalogActivationIntentV1::new(
@@ -6869,7 +7097,7 @@ impl ServiceHarness {
     /// Board acceptance harness: real coordinator + real redb storage + real
     /// symbolic executor over that storage + real columnar apply + real policy.
     pub(crate) fn columnar_board() -> Self {
-        Self::compose_columnar_board(TICKETDESK_BOARD_SOURCE.to_owned(), None, None).0
+        Self::compose_columnar_board(TICKETDESK_BOARD_SOURCE.to_owned(), None, None, None).0
     }
 
     /// Board harness whose contract declares the board columnar projection
@@ -6883,8 +7111,47 @@ impl ServiceHarness {
             board_source_with_columnar_projection(),
             Some((query_name, query_source)),
             None,
+            None,
         );
         (harness, module_hash.expect("named board query module"))
+    }
+
+    /// Columnar board harness whose `Ticket` rows are readable only to the
+    /// principal they are assigned to, with one named query over the board.
+    ///
+    /// The reader `subject` holds the `TicketAccess` read, create and update
+    /// binding and may execute the named query. Its capability is persisted in
+    /// authoritative storage, as a protected write's final recheck requires.
+    pub(crate) fn columnar_board_named_query_with_assignee_access(
+        query_name: &str,
+        query_source: &str,
+        subject: [u8; 16],
+    ) -> (Self, riffdb_types::QueryModuleHash, AuthenticatedPrincipal) {
+        let reader = RowPolicyReader {
+            subject,
+            row_policy: "TicketAccess",
+            entity: "Ticket",
+        };
+        let (harness, module_hash) = Self::compose_columnar_board(
+            board_source_with_assignee_access(),
+            Some((query_name, query_source)),
+            None,
+            Some(&reader),
+        );
+        let module_hash = module_hash.expect("named board query module");
+        let bundle = harness.board_bundle().clone();
+        let principal = harness.policy.install_row_policy_principal(
+            &bundle,
+            subject,
+            reader.row_policy,
+            reader.entity_id(&bundle),
+            vec![CapabilityPermissionV1::ExecuteNamedQuery(
+                bundle.lineage().clone(),
+                module_hash,
+                riffdb_types::QueryOperationName::new(query_name).expect("query name"),
+            )],
+        );
+        (harness, module_hash, principal)
     }
 
     /// Board harness whose contract adds the approximate-capable
@@ -6899,6 +7166,7 @@ impl ServiceHarness {
             board_source_with_vector_documents(),
             Some((query_name, query_source)),
             Some(vector_projection),
+            None,
         );
         (harness, module_hash.expect("named vector query module"))
     }
@@ -6918,8 +7186,9 @@ impl ServiceHarness {
         source: String,
         named_query: Option<(&str, &str)>,
         vector_projection: Option<Arc<dyn riffdb_service::VectorProjectionPort>>,
+        persisted_reader: Option<&RowPolicyReader>,
     ) -> (Self, Option<riffdb_types::QueryModuleHash>) {
-        let (database, note_plan) = AuditDatabase::create_board(source);
+        let (database, note_plan) = AuditDatabase::create_board(source, persisted_reader);
         let mut named_permissions = Vec::new();
         let mut module_hash = None;
         let query_modules = named_query.map(|(query_name, query_source)| {
@@ -7174,6 +7443,41 @@ impl ServiceHarness {
             SubmittedRecord::try_from(input).expect("bounded ticket input"),
         )
         .expect("bounded ticket request")
+    }
+
+    /// One `AssignTicket` request that assigns a ticket to `assignee_id`.
+    pub(crate) fn assign_ticket_request(
+        &self,
+        caller_key: &str,
+        organization_id: [u8; 16],
+        ticket_id: [u8; 16],
+        assignee_id: [u8; 16],
+    ) -> ExecuteCommandRequest {
+        let command = "AssignTicket";
+        let bundle = self.board_bundle();
+        let plan = bundle
+            .commands()
+            .iter()
+            .find(|plan| plan.name() == command)
+            .expect("assign ticket plan");
+        let input = input_record(
+            plan.input().record(),
+            [
+                (
+                    "idempotency_key",
+                    CanonicalValue::string(caller_key).expect("bounded idempotency key"),
+                ),
+                ("organization_id", CanonicalValue::Uuid(organization_id)),
+                ("ticket_id", CanonicalValue::Uuid(ticket_id)),
+                ("assignee_id", CanonicalValue::Uuid(assignee_id)),
+            ],
+        );
+        ExecuteCommandRequest::new(
+            SourceName::new(command).expect("checked command name"),
+            Some(self.database.executable_plan.reference().contract_version()),
+            SubmittedRecord::try_from(input).expect("bounded assignment input"),
+        )
+        .expect("bounded assignment request")
     }
 
     /// One real CreateNote command request (irrelevant interleaved entity).

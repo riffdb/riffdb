@@ -783,7 +783,6 @@ fn prepare_embedded_document(
     .unwrap()
 }
 
-// req: REP-004, PRJ-005, PRJ-009, VEC-007, VEC-008, VEC-009, VEC-010
 /// Commits two embedded documents for `organization` into the database at
 /// `path`, with the follower-columnar contract active.
 async fn commit_two_embedded_documents(path: &std::path::Path, organization: [u8; 16]) {
@@ -906,6 +905,7 @@ fn warm_then_search_exactly(
     assert_eq!(exact.nearest().rows, approximate.nearest().rows);
 }
 
+// req: REP-004, PRJ-005, PRJ-009, VEC-007, VEC-008, VEC-009, VEC-010
 #[tokio::test]
 async fn follower_vector_projection_warms_and_reuses_ann_graph_cache() {
     use riffdb_service::{VectorProjectionPort, VectorProjectionPortError};
@@ -1026,6 +1026,7 @@ async fn follower_vector_projection_warms_and_reuses_ann_graph_cache() {
 
 /// The primary's vector provider answers an exact-search request by exact
 /// search even when its graph cache is warm (ADR-0229 decision 7).
+// req: VEC-009
 #[tokio::test]
 async fn primary_vector_projection_searches_exactly_past_a_warm_ann_graph_cache() {
     use riffdb_service::VectorProjectionPort;

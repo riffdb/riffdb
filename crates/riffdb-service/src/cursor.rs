@@ -289,8 +289,49 @@ struct CursorEntry<Principal, Lookup, State> {
     binding: CursorBinding<Principal, Lookup>,
     state: Arc<State>,
     retained_bytes: usize,
+    /// Memory the state keeps alive that other cursors may share, charged once
+    /// per part against the global budget.
+    shared: SharedRetention,
     created_at: CursorTick,
     expires_at: CursorTick,
+}
+
+/// Separately allocated parts a cursor's state keeps alive and may share with
+/// other cursors, such as the segments and delta of a pinned columnar
+/// snapshot. The registry charges each distinct part once against the global
+/// byte budget, however many cursors hold it (`P-12`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SharedRetention(Option<Arc<[riffdb_columnar::RetainedPart]>>);
+
+impl SharedRetention {
+    pub(crate) fn new(parts: Arc<[riffdb_columnar::RetainedPart]>) -> Self {
+        Self(Some(parts))
+    }
+
+    fn parts(&self) -> &[riffdb_columnar::RetainedPart] {
+        self.0.as_deref().unwrap_or_default()
+    }
+
+    /// Bytes of every part, counted once each.
+    pub(crate) fn bytes(&self) -> usize {
+        charged_bytes(std::iter::once((0, self)))
+    }
+}
+
+/// Total charge of `(private bytes, shared parts)` pairs: every private byte,
+/// plus each distinct shared part once.
+fn charged_bytes<'a>(entries: impl Iterator<Item = (usize, &'a SharedRetention)>) -> usize {
+    let mut parts = BTreeMap::new();
+    let mut total = 0_usize;
+    for (private, shared) in entries {
+        total = total.saturating_add(private);
+        for part in shared.parts() {
+            parts.entry(part.identity()).or_insert(part.bytes());
+        }
+    }
+    parts
+        .into_values()
+        .fold(total, |total, bytes| total.saturating_add(bytes))
 }
 
 struct CursorRegistryInner<Principal, Lookup, State> {
@@ -368,7 +409,7 @@ where
         Principal: Clone,
         Lookup: Clone,
     {
-        self.register_inner(binding, state, 0, false)
+        self.register_inner(binding, state, 0, SharedRetention::default(), false)
     }
 
     /// Registers checked state and records any prior live token for the same
@@ -385,20 +426,24 @@ where
         Principal: Clone,
         Lookup: Clone,
     {
-        self.register_inner(binding, state, 0, true)
+        self.register_inner(binding, state, 0, SharedRetention::default(), true)
     }
 
-    pub(crate) fn register_replacing_with_bytes(
+    /// Registers checked state whose private bytes count against its
+    /// principal's and the global budget, and whose shared parts count once
+    /// each against the global budget alone.
+    pub(crate) fn register_replacing_with_retention(
         &self,
         binding: CursorBinding<Principal, Lookup>,
         state: State,
         retained_bytes: usize,
+        shared: SharedRetention,
     ) -> Result<CursorRegistration<Principal, Lookup, State>, CursorUnavailable>
     where
         Principal: Clone,
         Lookup: Clone,
     {
-        self.register_inner(binding, state, retained_bytes, true)
+        self.register_inner(binding, state, retained_bytes, shared, true)
     }
 
     fn register_inner(
@@ -406,6 +451,7 @@ where
         binding: CursorBinding<Principal, Lookup>,
         state: State,
         retained_bytes: usize,
+        shared: SharedRetention,
         replace: bool,
     ) -> Result<CursorRegistration<Principal, Lookup, State>, CursorUnavailable>
     where
@@ -413,7 +459,7 @@ where
         Lookup: Clone,
     {
         if retained_bytes > MAX_LIVE_CURSOR_BYTES_PER_PRINCIPAL
-            || retained_bytes > MAX_LIVE_CURSOR_BYTES
+            || charged_bytes(std::iter::once((retained_bytes, &shared))) > MAX_LIVE_CURSOR_BYTES
         {
             return Err(CursorUnavailable);
         }
@@ -440,8 +486,13 @@ where
             } else {
                 None
             };
-            let evicted =
-                self.make_room(&mut inner, &binding.principal, supersedes, retained_bytes)?;
+            let evicted = self.make_room(
+                &mut inner,
+                &binding.principal,
+                supersedes,
+                retained_bytes,
+                &shared,
+            )?;
             let expires_at = now.checked_add(CURSOR_LIFETIME).ok_or(CursorUnavailable)?;
             let state = Arc::new(state);
             inner.entries.insert(
@@ -450,6 +501,7 @@ where
                     binding: binding.clone(),
                     state: Arc::clone(&state),
                     retained_bytes,
+                    shared: shared.clone(),
                     created_at: now,
                     expires_at,
                 },
@@ -525,10 +577,10 @@ where
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = self.clock.now().unwrap_or(CursorTick(0));
         let _ = inner.observe_and_purge(now);
-        let retained_bytes = inner
-            .entries
-            .get(&token)
-            .map_or(0, |entry| entry.retained_bytes);
+        let (retained_bytes, shared) = inner.entries.get(&token).map_or_else(
+            || (0, SharedRetention::default()),
+            |entry| (entry.retained_bytes, entry.shared.clone()),
+        );
         inner
             .entries
             .retain(|existing, entry| *existing == token || entry.binding != binding);
@@ -541,6 +593,7 @@ where
                 binding,
                 state,
                 retained_bytes,
+                shared,
                 created_at: now,
                 expires_at,
             },
@@ -566,13 +619,16 @@ where
     /// count limits and global/per-principal retained byte budgets (`P-12`).
     ///
     /// Entries listed in `retain` (the not-yet-superseded prior token for a
-    /// replace-or-insert registration) are never chosen for eviction.
+    /// replace-or-insert registration) are never chosen for eviction. Shared
+    /// parts count once each against the global budget, whichever cursors
+    /// hold them; a principal's budget counts only its private bytes.
     fn make_room(
         &self,
         inner: &mut CursorRegistryInner<Principal, Lookup, State>,
         principal: &Principal,
         retain: Option<CursorToken>,
         incoming_bytes: usize,
+        incoming_shared: &SharedRetention,
     ) -> Result<bool, CursorUnavailable> {
         let mut evicted = false;
         loop {
@@ -609,13 +665,20 @@ where
             evicted = true;
         }
         loop {
-            let (live, global_bytes, caller_oldest, global_oldest) = inner
+            let charged = charged_bytes(
+                inner
+                    .entries
+                    .values()
+                    .map(|entry| (entry.retained_bytes, &entry.shared))
+                    .chain(std::iter::once((incoming_bytes, incoming_shared))),
+            );
+            let (live, caller_oldest, global_oldest) = inner
                 .entries
                 .iter()
                 .filter(|(token, _)| Some(**token) != retain)
                 .fold(
-                    (0usize, 0usize, None, None),
-                    |(count, bytes, caller_oldest, global_oldest), (token, entry)| {
+                    (0usize, None, None),
+                    |(count, caller_oldest, global_oldest), (token, entry)| {
                         let caller_oldest = if &entry.binding.principal == principal {
                             match caller_oldest {
                                 Some((_, tick)) if tick <= entry.created_at => caller_oldest,
@@ -628,17 +691,11 @@ where
                             Some((_, tick)) if tick <= entry.created_at => global_oldest,
                             _ => Some((*token, entry.created_at)),
                         };
-                        (
-                            count + 1,
-                            bytes.saturating_add(entry.retained_bytes),
-                            caller_oldest,
-                            global_oldest,
-                        )
+                        (count + 1, caller_oldest, global_oldest)
                     },
                 );
             let count_exceeded = live >= MAX_LIVE_CURSORS;
-            let bytes_exceeded =
-                global_bytes.saturating_add(incoming_bytes) > MAX_LIVE_CURSOR_BYTES;
+            let bytes_exceeded = charged > MAX_LIVE_CURSOR_BYTES;
             if !count_exceeded && !bytes_exceeded {
                 break;
             }
@@ -1823,10 +1880,10 @@ impl RetainedColumnarPinV1 {
     /// Definition overhead charged per pin.
     const DEFINITION_BYTES: usize = 4_096;
 
+    /// Bytes this pin owns alone; the pinned snapshot's segments and delta
+    /// are shared parts, charged through [`Self::retention`].
     fn estimated_bytes(&self) -> usize {
-        self.snapshot
-            .owned_bytes_estimate()
-            .saturating_add(Self::DEFINITION_BYTES)
+        Self::DEFINITION_BYTES
             .saturating_add(
                 self.after
                     .as_ref()
@@ -1873,8 +1930,18 @@ impl ProjectedAdmissionBitmapV1 {
 }
 
 impl RetainedProjectedTableSnapshotV1 {
-    /// Conservative retained heap byte estimate for global/per-principal cursor
-    /// byte-budget enforcement (`P-12`).
+    /// Memory this cursor keeps alive that other cursors may share: the
+    /// pinned columnar snapshot's delta and each of its segments.
+    #[must_use]
+    pub(crate) fn retention(&self) -> SharedRetention {
+        self.columnar
+            .as_ref()
+            .map(|pin| SharedRetention::new(pin.snapshot.retained_parts()))
+            .unwrap_or_default()
+    }
+
+    /// Conservative estimate of the heap bytes this cursor owns alone, for
+    /// global and per-principal cursor byte-budget enforcement (`P-12`).
     #[must_use]
     pub(crate) fn estimated_bytes(&self) -> usize {
         let mut total = self.epoch_key.len().saturating_add(128);
@@ -2626,16 +2693,19 @@ impl ServiceCursorRegistries {
         lookup: QueryCursorLookup,
         state: TokenizedTextCursorState,
     ) -> Result<CursorPublicationGuard<'_>, CursorUnavailable> {
-        let retained_bytes = state
+        let (retained_bytes, shared) = state
             .projected_snapshot()
-            .map_or(0, |snapshot| snapshot.estimated_bytes());
-        let registration = self.registry.register_replacing_with_bytes(
+            .map_or((0, SharedRetention::default()), |snapshot| {
+                (snapshot.estimated_bytes(), snapshot.retention())
+            });
+        let registration = self.registry.register_replacing_with_retention(
             CursorBinding::new(
                 principal.clone(),
                 ServiceCursorLookup::TokenizedText(lookup),
             ),
             ServiceCursorState::TokenizedText(Arc::new(state)),
             retained_bytes,
+            shared,
         )?;
         Ok(self.publication_guard_exclusive(registration))
     }
@@ -3068,6 +3138,7 @@ mod tests {
                     binding: binding(ordinal as u16, 0),
                     state: Arc::new(state(0)),
                     retained_bytes: 0,
+                    shared: SharedRetention::default(),
                     created_at: CursorTick(0),
                     expires_at: CursorTick(u64::MAX),
                 },
@@ -3075,7 +3146,13 @@ mod tests {
         }
         assert!(
             registry
-                .make_room(&mut inner, &u16::MAX, Some(token(0)), 0)
+                .make_room(
+                    &mut inner,
+                    &u16::MAX,
+                    Some(token(0)),
+                    0,
+                    &SharedRetention::default(),
+                )
                 .unwrap()
         );
         assert!(inner.entries.contains_key(&token(0)));
@@ -4235,20 +4312,35 @@ mod tests {
         let half_limit = MAX_LIVE_CURSOR_BYTES_PER_PRINCIPAL / 2;
 
         let first = registry
-            .register_replacing_with_bytes(CursorBinding::new(1, 10), 1, half_limit)
+            .register_replacing_with_retention(
+                CursorBinding::new(1, 10),
+                1,
+                half_limit,
+                SharedRetention::default(),
+            )
             .expect("first cursor fits");
         assert!(!first.evicted());
         clock.set_tick(CursorTick(1_000));
 
         let second = registry
-            .register_replacing_with_bytes(CursorBinding::new(1, 20), 2, half_limit)
+            .register_replacing_with_retention(
+                CursorBinding::new(1, 20),
+                2,
+                half_limit,
+                SharedRetention::default(),
+            )
             .expect("second cursor fits exactly");
         assert!(!second.evicted());
         clock.set_tick(CursorTick(2_000));
 
         // Third cursor for same principal exceeds per-principal byte budget and evicts oldest.
         let third = registry
-            .register_replacing_with_bytes(CursorBinding::new(1, 30), 3, 1_024)
+            .register_replacing_with_retention(
+                CursorBinding::new(1, 30),
+                3,
+                1_024,
+                SharedRetention::default(),
+            )
             .expect("third cursor evicts oldest to fit byte budget");
         assert!(third.evicted());
         assert!(matches!(
@@ -4269,10 +4361,11 @@ mod tests {
         );
         // Oversized single cursor fails closed.
         assert!(matches!(
-            registry.register_replacing_with_bytes(
+            registry.register_replacing_with_retention(
                 CursorBinding::new(1, 40),
                 4,
                 MAX_LIVE_CURSOR_BYTES_PER_PRINCIPAL + 1,
+                SharedRetention::default()
             ),
             Err(CursorUnavailable)
         ));
@@ -4286,27 +4379,57 @@ mod tests {
         let per_principal = MAX_LIVE_CURSOR_BYTES_PER_PRINCIPAL;
         // Fill global byte budget (64 MiB): p1=16M, p2=16M, p3=16M, p5=12M, p4=2M+2M.
         let victim_other = registry
-            .register_replacing_with_bytes(CursorBinding::new(1, 1), 101, per_principal)
+            .register_replacing_with_retention(
+                CursorBinding::new(1, 1),
+                101,
+                per_principal,
+                SharedRetention::default(),
+            )
             .expect("p1 fits");
         clock.set_tick(CursorTick(1_000));
         let _p2 = registry
-            .register_replacing_with_bytes(CursorBinding::new(2, 1), 201, per_principal)
+            .register_replacing_with_retention(
+                CursorBinding::new(2, 1),
+                201,
+                per_principal,
+                SharedRetention::default(),
+            )
             .expect("p2 fits");
         clock.set_tick(CursorTick(2_000));
         let _p3 = registry
-            .register_replacing_with_bytes(CursorBinding::new(3, 1), 301, per_principal)
+            .register_replacing_with_retention(
+                CursorBinding::new(3, 1),
+                301,
+                per_principal,
+                SharedRetention::default(),
+            )
             .expect("p3 fits");
         clock.set_tick(CursorTick(3_000));
         let _p5 = registry
-            .register_replacing_with_bytes(CursorBinding::new(5, 1), 501, 12 * 1024 * 1024)
+            .register_replacing_with_retention(
+                CursorBinding::new(5, 1),
+                501,
+                12 * 1024 * 1024,
+                SharedRetention::default(),
+            )
             .expect("p5 fits");
         clock.set_tick(CursorTick(4_000));
         let p4_old = registry
-            .register_replacing_with_bytes(CursorBinding::new(4, 1), 401, 2 * 1024 * 1024)
+            .register_replacing_with_retention(
+                CursorBinding::new(4, 1),
+                401,
+                2 * 1024 * 1024,
+                SharedRetention::default(),
+            )
             .expect("p4 first fits");
         clock.set_tick(CursorTick(5_000));
         let _p4_mid = registry
-            .register_replacing_with_bytes(CursorBinding::new(4, 2), 402, 2 * 1024 * 1024)
+            .register_replacing_with_retention(
+                CursorBinding::new(4, 2),
+                402,
+                2 * 1024 * 1024,
+                SharedRetention::default(),
+            )
             .expect("p4 second fits");
         clock.set_tick(CursorTick(6_000));
 
@@ -4315,7 +4438,12 @@ mod tests {
         // principal 1's cursor is older globally, principal 4 must evict its own
         // oldest cursor first rather than principal 1's cursor.
         let p4_new = registry
-            .register_replacing_with_bytes(CursorBinding::new(4, 3), 403, 4096)
+            .register_replacing_with_retention(
+                CursorBinding::new(4, 3),
+                403,
+                4096,
+                SharedRetention::default(),
+            )
             .expect("p4 third succeeds by evicting p4's own cursor");
         assert!(p4_new.evicted());
         assert_eq!(
@@ -4327,6 +4455,133 @@ mod tests {
         assert!(matches!(
             registry.resolve(p4_old.token(), &CursorBinding::new(4, 1)),
             Err(CursorAccessError::InvalidCursor)
+        ));
+    }
+
+    /// Shared parts count once each against the global budget however many
+    /// cursors hold them, never against a principal's budget, and a new
+    /// distinct part evicts the oldest cursors until the global charge fits.
+    // req: QRY-002
+    #[test]
+    fn cursor_registry_charges_each_shared_part_once_against_the_global_budget() {
+        fn parts(segments: &[Arc<riffdb_columnar::ColumnarSnapshot>]) -> SharedRetention {
+            SharedRetention::new(
+                segments
+                    .iter()
+                    .flat_map(|snapshot| {
+                        snapshot
+                            .retained_parts()
+                            .iter()
+                            .copied()
+                            .collect::<Vec<_>>()
+                    })
+                    .collect(),
+            )
+        }
+        let clock = Arc::new(FixedClock::at(0));
+        let registry: CursorRegistry<u32, u32, u32, _, _> =
+            CursorRegistry::new(SequentialGenerator::new(), Arc::clone(&clock));
+        let snapshot = |rows: usize| {
+            let mut snapshot = riffdb_columnar::ColumnarSnapshot::empty();
+            let org = riffdb_columnar::OrgKey::from_encoded_bytes(vec![1]);
+            let delta = snapshot.delta.entry(org).or_default();
+            for row in 0..rows {
+                delta.insert(
+                    riffdb_columnar::PrimaryKeyBytes::from_entity_key_bytes(
+                        (row as u64).to_be_bytes().to_vec(),
+                    ),
+                    riffdb_columnar::LiveRow {
+                        entity_version: riffdb_types::EntityVersion::new(1).expect("version"),
+                        cells: vec![
+                            riffdb_types::CanonicalValue::string("x".repeat(200)).expect("cell"),
+                        ],
+                    },
+                );
+            }
+            Arc::new(snapshot)
+        };
+        // Each part charges a little over a third of the global budget.
+        let third = snapshot(80_000);
+        let bytes = parts(std::slice::from_ref(&third)).bytes();
+        assert!(bytes > MAX_LIVE_CURSOR_BYTES / 3 && bytes < MAX_LIVE_CURSOR_BYTES / 2);
+        assert!(bytes > MAX_LIVE_CURSOR_BYTES_PER_PRINCIPAL);
+
+        // Ten cursors of one principal share one part: one charge, no eviction,
+        // and the shared bytes never count against the principal.
+        let mut shared = Vec::new();
+        for lookup in 0..10 {
+            let registration = registry
+                .register_replacing_with_retention(
+                    CursorBinding::new(1, lookup),
+                    lookup,
+                    1_024,
+                    parts(std::slice::from_ref(&third)),
+                )
+                .expect("a shared part is charged once");
+            assert!(!registration.evicted());
+            shared.push(registration);
+            clock.set_tick(CursorTick(u64::from(lookup + 1) * 1_000));
+        }
+
+        // Two distinct parts more exceed the global budget: the oldest cursors
+        // holding the first part are evicted until the charge fits.
+        let second = snapshot(80_000);
+        let fits = registry
+            .register_replacing_with_retention(
+                CursorBinding::new(2, 0),
+                100,
+                1_024,
+                parts(std::slice::from_ref(&second)),
+            )
+            .expect("two parts fit");
+        assert!(!fits.evicted());
+        clock.set_tick(CursorTick(20_000));
+        let third_part = snapshot(80_000);
+        let evicting = registry
+            .register_replacing_with_retention(
+                CursorBinding::new(3, 0),
+                200,
+                1_024,
+                parts(std::slice::from_ref(&third_part)),
+            )
+            .expect("a third part evicts the oldest holders");
+        assert!(evicting.evicted());
+        for registration in &shared {
+            assert!(matches!(
+                registry.resolve(
+                    registration.token(),
+                    &CursorBinding::new(1, *registration.state)
+                ),
+                Err(CursorAccessError::InvalidCursor)
+            ));
+        }
+        assert_eq!(
+            *registry
+                .resolve(fits.token(), &CursorBinding::new(2, 0))
+                .expect("the second part's cursor stays"),
+            100
+        );
+        let inner = registry.inner.lock().expect("registry");
+        assert!(
+            charged_bytes(
+                inner
+                    .entries
+                    .values()
+                    .map(|entry| (entry.retained_bytes, &entry.shared))
+            ) <= MAX_LIVE_CURSOR_BYTES
+        );
+        drop(inner);
+
+        // A part larger than the global budget alone is refused.
+        let oversized = snapshot(250_000);
+        assert!(matches!(
+            registry.register_replacing_with_retention(
+                CursorBinding::new(4, 0),
+                300,
+                1_024,
+                parts(std::slice::from_ref(&oversized)),
+            ),
+            Err(CursorUnavailable)
         ));
     }
 }

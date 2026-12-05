@@ -2903,48 +2903,82 @@ fn seeded_title(index: u16) -> String {
 
 /// A board of `tickets` tickets in one project, checkpointed so its rows sit
 /// in immutable segments, as aged production rows do.
-async fn seeded_checkpointed_board(
+/// Seeds `tickets` open tickets into one project of a fresh board and waits
+/// until the board applied them; `checkpoint` then moves them from the
+/// in-memory delta into segments.
+async fn seeded_board(
     query_name: &str,
     query_source: &str,
     tickets: u16,
+    checkpoint: bool,
 ) -> (ServiceHarness, QueryModuleHash, [u8; 16], [u8; 16]) {
     let org = uuid(0x46);
     let project = uuid(0x58);
     let (harness, module_hash) =
         ServiceHarness::columnar_board_named_query(query_name, query_source);
-    let mut last = None;
-    for index in 0..tickets {
-        let request = harness.create_ticket_request(
-            &format!("seeded-{index}"),
-            org,
-            seeded_ticket(index),
-            project,
-            uuid(0x52),
-            uuid(0x53),
-            "Open",
-            &seeded_title(index),
-        );
-        let (context, _cancellation) = harness.numbered_context(index);
-        let result = harness
-            .service
-            .execute_command(context, request)
-            .await
-            .unwrap_or_else(|failure| {
-                panic!(
-                    "seeded ticket {index} commits: {:?}",
-                    failure.public_error()
-                )
-            });
-        let ExecuteCommandResult::Journaled(journaled) = result else {
-            panic!("board commands are journaled mutations");
-        };
-        last = Some(journaled.commit_sequence());
-    }
+    let last = seed_board_tickets(&harness, org, project, 0..tickets).await;
     harness
         .board_columnar()
-        .wait_until_applied(last.expect("seeded tickets"), Duration::from_secs(60));
-    harness.board_columnar().checkpoint();
+        .wait_until_applied(last, Duration::from_secs(120));
+    if checkpoint {
+        harness.board_columnar().checkpoint();
+    }
     (harness, module_hash, org, project)
+}
+
+/// Creates one open ticket per index in `project`, each under its own request
+/// number, and returns the last commit.
+async fn seed_board_tickets(
+    harness: &ServiceHarness,
+    org: [u8; 16],
+    project: [u8; 16],
+    indexes: std::ops::Range<u16>,
+) -> CommitSequence {
+    // A few commands in flight at once, within the harness workload capacity,
+    // so group commit batches a large seed's durability waits.
+    const IN_FLIGHT: u16 = 8;
+    let mut last = None;
+    let mut start = indexes.start;
+    while start < indexes.end {
+        let end = start.saturating_add(IN_FLIGHT).min(indexes.end);
+        let mut batch = tokio::task::JoinSet::new();
+        for index in start..end {
+            let request = harness.create_ticket_request(
+                &format!("seeded-{index}"),
+                org,
+                seeded_ticket(index),
+                project,
+                uuid(0x52),
+                uuid(0x53),
+                "Open",
+                &seeded_title(index),
+            );
+            let (context, cancellation) = harness.numbered_context(index);
+            let service = harness.service.clone();
+            batch.spawn(async move {
+                let _cancellation = cancellation;
+                let result = service
+                    .execute_command(context, request)
+                    .await
+                    .unwrap_or_else(|failure| {
+                        panic!(
+                            "seeded ticket {index} commits: {:?}",
+                            failure.public_error()
+                        )
+                    });
+                let ExecuteCommandResult::Journaled(journaled) = result else {
+                    panic!("board commands are journaled mutations");
+                };
+                journaled.commit_sequence()
+            });
+        }
+        while let Some(committed) = batch.join_next().await {
+            let committed = committed.expect("seeding task completes");
+            last = Some(last.map_or(committed, |prior: CommitSequence| prior.max(committed)));
+        }
+        start = end;
+    }
+    last.expect("seeded tickets")
 }
 
 fn board_page_request(
@@ -2981,19 +3015,29 @@ fn ticket_titles(result: &ExecuteSymbolicQueryResult) -> Vec<CanonicalValue> {
 
 /// A cursor over a runtime `Limit` keeps its position, not the matching rows:
 /// one principal holding many open page streams over a large exact query
-/// never pushes an earlier stream out of the cursor budget. Each page reads
-/// one page plus a probe from the snapshot its first page pinned. Each
-/// stream's `$from` lies below every title, so it matches every ticket and
-/// only makes the streams distinct cursors.
+/// never pushes an earlier stream out of the cursor budget, whether the rows
+/// sit in segments or still in the in-memory delta, which every stream of one
+/// frontier shares. Each stream's `$from` lies below every title, so it
+/// matches every ticket and only makes the streams distinct cursors.
 // req: QRY-002, OQ-070
 #[test]
 fn many_open_projected_page_streams_keep_their_cursors() {
-    run_async_threads(4, async move {
+    for checkpoint in [true, false] {
+        run_async_threads(4, many_open_page_streams(checkpoint));
+    }
+}
+
+async fn many_open_page_streams(checkpoint: bool) {
+    {
         const TICKETS: u16 = 1_000;
         const STREAMS: u8 = 48;
-        let (mut harness, module_hash, org, project) =
-            seeded_checkpointed_board("BoardTitleFromPages", BOARD_TITLE_FROM_PAGES_QUERY, TICKETS)
-                .await;
+        let (mut harness, module_hash, org, project) = seeded_board(
+            "BoardTitleFromPages",
+            BOARD_TITLE_FROM_PAGES_QUERY,
+            TICKETS,
+            checkpoint,
+        )
+        .await;
         let request = |stream: u8| {
             let from = CanonicalString::new(format!("!{stream:02}")).expect("bounded from");
             board_page_request(
@@ -3027,7 +3071,7 @@ fn many_open_projected_page_streams_keep_their_cursors() {
             .await
             .unwrap_or_else(|failure| {
                 panic!(
-                    "the oldest stream's cursor is still live: {:?}",
+                    "checkpoint {checkpoint}: the oldest stream's cursor is still live: {:?}",
                     failure
                         .public_error()
                         .and_then(|error| error.application_code_hint())
@@ -3037,6 +3081,74 @@ fn many_open_projected_page_streams_keep_their_cursors() {
             ticket_titles(&second),
             vec![CanonicalValue::string(seeded_title(1)).expect("title")]
         );
+        harness.stop_coordinator();
+    }
+}
+
+/// A small match pages normally in an organization whose unflushed delta is
+/// larger than one principal's cursor budget: the cursor shares the delta
+/// with the published snapshot and is never charged it against its principal.
+// req: QRY-002, OQ-070
+#[test]
+fn a_small_match_pages_over_a_delta_larger_than_the_principal_budget() {
+    run_async_threads(4, async move {
+        // About 540 estimated bytes a ticket: well past 16 MiB of delta.
+        const TICKETS: u16 = 34_000;
+        let (mut harness, module_hash, org, _) = seeded_board(
+            "BoardTitleFromPages",
+            BOARD_TITLE_FROM_PAGES_QUERY,
+            TICKETS,
+            false,
+        )
+        .await;
+        let small = uuid(0x5b);
+        let last = seed_board_tickets(&harness, org, small, TICKETS..TICKETS + 3).await;
+        harness
+            .board_columnar()
+            .wait_until_applied(last, Duration::from_secs(30));
+        let request = || {
+            board_page_request(
+                "BoardTitleFromPages",
+                module_hash,
+                org,
+                small,
+                &[
+                    (
+                        "from",
+                        SubmittedValue::String(CanonicalString::new("!").expect("from")),
+                    ),
+                    ("limit", SubmittedValue::U64(2)),
+                ],
+            )
+        };
+        let (context, _cancellation) = harness.context(0xe0);
+        let first = harness
+            .service
+            .execute_named_symbolic_query(context, request())
+            .await
+            .unwrap_or_else(|failure| {
+                panic!(
+                    "a three-row match is served over a large delta: {:?}",
+                    failure.public_error()
+                )
+            });
+        let (context, _cancellation) = harness.context(0xe1);
+        let second = harness
+            .service
+            .execute_named_symbolic_query(
+                context,
+                request().with_cursor(first.next_cursor().expect("three rows continue")),
+            )
+            .await
+            .expect("the continuation is served");
+        assert!(second.next_cursor().is_none());
+        let titles = |indexes: std::ops::Range<u16>| {
+            indexes
+                .map(|index| CanonicalValue::string(seeded_title(index)).expect("title"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ticket_titles(&first), titles(TICKETS..TICKETS + 2));
+        assert_eq!(ticket_titles(&second), titles(TICKETS + 2..TICKETS + 3));
         harness.stop_coordinator();
     });
 }
@@ -3383,4 +3495,292 @@ fn literal_take_and_aggregated_limit_are_single_results() {
             harness.stop_coordinator();
         });
     }
+}
+
+/// Cursors that pin superseded checkpoint generations are charged for the
+/// segments they keep alive: each checkpoint rewrites the organization's
+/// segment, and once the pinned generations exceed the global cursor budget
+/// the oldest cursors are evicted, so pinned retention stays bounded. The
+/// newest streams keep paging.
+// req: QRY-002, OQ-070
+#[test]
+fn cursors_pinning_many_checkpoint_generations_stay_within_the_global_budget() {
+    run_async_threads(4, async move {
+        // About 2 MiB of segment rows per generation; forty generations pin
+        // well past the 64 MiB global cursor budget.
+        const TICKETS: u16 = 4_000;
+        const GENERATIONS: u16 = 40;
+        let (mut harness, module_hash, org, project) = seeded_board(
+            "BoardTitleFromPages",
+            BOARD_TITLE_FROM_PAGES_QUERY,
+            TICKETS,
+            true,
+        )
+        .await;
+        let request = |generation: u16| {
+            let from = CanonicalString::new(format!("!{generation:02}")).expect("bounded from");
+            board_page_request(
+                "BoardTitleFromPages",
+                module_hash,
+                org,
+                project,
+                &[("from", SubmittedValue::String(from))],
+            )
+        };
+        let mut cursors = Vec::new();
+        for generation in 0..GENERATIONS {
+            let index = TICKETS + generation;
+            let last = seed_board_tickets(&harness, org, project, index..index + 1).await;
+            harness
+                .board_columnar()
+                .wait_until_applied(last, Duration::from_secs(30));
+            harness.board_columnar().checkpoint();
+            let (context, _cancellation) = harness.numbered_context(50_000 + generation);
+            let first = harness
+                .service
+                .execute_named_symbolic_query(context, request(generation))
+                .await
+                .unwrap_or_else(|failure| {
+                    panic!(
+                        "generation {generation} first page: {:?}",
+                        failure.public_error()
+                    )
+                });
+            cursors.push(first.next_cursor().expect("thousands of tickets continue"));
+        }
+
+        let mut live = Vec::new();
+        for (generation, cursor) in cursors.into_iter().enumerate() {
+            let generation = u16::try_from(generation).expect("few generations");
+            let (context, _cancellation) = harness.numbered_context(51_000 + generation);
+            match harness
+                .service
+                .execute_named_symbolic_query(context, request(generation).with_cursor(cursor))
+                .await
+            {
+                Ok(page) => {
+                    assert_eq!(
+                        ticket_titles(&page),
+                        vec![CanonicalValue::string(seeded_title(1)).expect("title")],
+                        "generation {generation} resumes its own snapshot"
+                    );
+                    live.push(generation);
+                }
+                Err(failure) => assert_eq!(
+                    failure
+                        .public_error()
+                        .and_then(|error| error.application_code_hint()),
+                    Some(ApplicationErrorCode::CursorInvalid),
+                    "generation {generation}: an evicted cursor is invalid"
+                ),
+            }
+        }
+        assert!(
+            !live.is_empty() && live.len() < usize::from(GENERATIONS),
+            "the budget evicts some pinned generations and keeps the newest: {live:?}"
+        );
+        let oldest_live = live[0];
+        assert_eq!(
+            live,
+            (oldest_live..GENERATIONS).collect::<Vec<_>>(),
+            "the oldest pinned generations are the ones evicted"
+        );
+        harness.stop_coordinator();
+    });
+}
+
+/// Runs one command as `principal` and returns its commit.
+async fn command_as(
+    harness: &ServiceHarness,
+    principal: &riffdb_auth::AuthenticatedPrincipal,
+    seed: u8,
+    request: riffdb_service::ExecuteCommandRequest,
+) -> CommitSequence {
+    let (context, _cancellation) = harness.context_as(
+        seed,
+        Instant::now() + Duration::from_secs(30),
+        principal.clone(),
+    );
+    let result = harness
+        .service
+        .execute_command(context, request)
+        .await
+        .unwrap_or_else(|failure| panic!("command {seed} commits: {:?}", failure.public_error()));
+    let ExecuteCommandResult::Journaled(journaled) = result else {
+        panic!("command {seed} is a journaled mutation");
+    };
+    journaled.commit_sequence()
+}
+
+/// Assigns one seeded ticket to `assignee`, as `principal`.
+async fn assign_ticket(
+    harness: &ServiceHarness,
+    principal: &riffdb_auth::AuthenticatedPrincipal,
+    seed: u8,
+    org: [u8; 16],
+    ticket: u16,
+    assignee: [u8; 16],
+) {
+    let request = harness.assign_ticket_request(
+        &format!("assign-{seed}"),
+        org,
+        seeded_ticket(ticket),
+        assignee,
+    );
+    command_as(harness, principal, seed, request).await;
+}
+
+/// Under a row policy, a projected cursor continues while every page reaches
+/// its first page's admission over the organization's pinned rows, and ends
+/// with `CursorInvalid` once a grant or a revocation between pages (here an
+/// assignment to or away from the reader) changes whether any of those rows
+/// is readable.
+// req: QRY-002, OQ-070
+#[test]
+fn row_policy_projected_pages_continue_only_under_their_first_admission() {
+    run_async_threads(4, async move {
+        let org = uuid(0x49);
+        let project = uuid(0x5c);
+        let subject = uuid(0x7a);
+        let other = uuid(0x7b);
+        let (mut harness, module_hash, reader) =
+            ServiceHarness::columnar_board_named_query_with_assignee_access(
+                "BoardTitlePages",
+                BOARD_TITLE_PAGES_QUERY,
+                subject,
+            );
+        // The reader files seven tickets and is assigned the first five.
+        let mut last = None;
+        for index in 0..7_u16 {
+            let request = harness.create_ticket_request(
+                &format!("policy-ticket-{index}"),
+                org,
+                seeded_ticket(index),
+                project,
+                subject,
+                if index < 5 { subject } else { other },
+                "Open",
+                &seeded_title(index),
+            );
+            let seed = 0x10 + u8::try_from(index).expect("few tickets");
+            last = Some(command_as(&harness, &reader, seed, request).await);
+        }
+        harness
+            .board_columnar()
+            .wait_until_applied(last.expect("tickets"), Duration::from_secs(30));
+
+        let request = || {
+            board_page_request(
+                "BoardTitlePages",
+                module_hash,
+                org,
+                project,
+                &[("limit", SubmittedValue::U64(2))],
+            )
+        };
+        let mut seed = 0xb0_u8;
+        let mut page = |named: NamedSymbolicQueryRequest| {
+            seed += 1;
+            let (context, _cancellation) = harness.context_as(
+                seed,
+                Instant::now() + Duration::from_secs(30),
+                reader.clone(),
+            );
+            let service = harness.service.clone();
+            async move { service.execute_named_symbolic_query(context, named).await }
+        };
+        let titles = |indexes: std::ops::Range<u16>| {
+            indexes
+                .map(|index| CanonicalValue::string(seeded_title(index)).expect("title"))
+                .collect::<Vec<_>>()
+        };
+
+        // The same admission on every page: the stream completes.
+        let mut pages = Vec::new();
+        let mut cursor = None;
+        loop {
+            let named = match cursor.take() {
+                Some(cursor) => request().with_cursor(cursor),
+                None => request(),
+            };
+            let result = page(named).await.unwrap_or_else(|failure| {
+                panic!(
+                    "an unchanged admission continues: {:?}",
+                    failure.public_error()
+                )
+            });
+            pages.push(ticket_titles(&result));
+            cursor = result.next_cursor();
+            if cursor.is_none() {
+                break;
+            }
+            assert!(pages.len() < 3, "five rows end on page three");
+        }
+        assert_eq!(pages, vec![titles(0..2), titles(2..4), titles(4..5)]);
+
+        // A write between pages that leaves every pinned row's readability
+        // alone keeps the cursor: a new ticket for someone else.
+        let first = page(request())
+            .await
+            .expect("first page before a new ticket");
+        let request_other = harness.create_ticket_request(
+            "policy-ticket-7",
+            org,
+            seeded_ticket(7),
+            project,
+            subject,
+            other,
+            "Open",
+            &seeded_title(7),
+        );
+        command_as(&harness, &reader, 0x2f, request_other).await;
+        let second = page(request().with_cursor(first.next_cursor().expect("rows continue")))
+            .await
+            .unwrap_or_else(|failure| {
+                panic!(
+                    "an unrelated write keeps the cursor: {:?}",
+                    failure.public_error()
+                )
+            });
+        assert_eq!(ticket_titles(&second), titles(2..4));
+
+        // A grant between pages admits a pinned row the first page refused.
+        let first = page(request())
+            .await
+            .expect("first page over five assigned tickets");
+        assert_eq!(ticket_titles(&first), titles(0..2));
+        assign_ticket(&harness, &reader, 0x30, org, 6, subject).await;
+        let failure = page(request().with_cursor(first.next_cursor().expect("rows continue")))
+            .await
+            .expect_err("a grant between pages ends the cursor");
+        assert_eq!(
+            failure
+                .public_error()
+                .and_then(|error| error.application_code_hint()),
+            Some(ApplicationErrorCode::CursorInvalid)
+        );
+
+        // A revocation between pages refuses a pinned row the first page
+        // admitted, though not one the next page would return.
+        let first = page(request())
+            .await
+            .expect("first page over six assigned tickets");
+        assert_eq!(ticket_titles(&first), titles(0..2));
+        assign_ticket(&harness, &reader, 0x31, org, 0, other).await;
+        let failure = page(request().with_cursor(first.next_cursor().expect("rows continue")))
+            .await
+            .expect_err("a revocation between pages ends the cursor");
+        assert_eq!(
+            failure
+                .public_error()
+                .and_then(|error| error.application_code_hint()),
+            Some(ApplicationErrorCode::CursorInvalid)
+        );
+        let fresh = page(request())
+            .await
+            .expect("a new first page reads under the revocation");
+        assert_eq!(ticket_titles(&fresh), titles(1..3));
+        drop(page);
+        harness.stop_coordinator();
+    });
 }

@@ -17,7 +17,9 @@ pub(super) struct ColumnarPageSnapshot<'a> {
 /// A query the provider answers exactly (every predicate pushed exactly, its
 /// whole order pushed, no aggregate) and whose limit is a runtime page size
 /// asks the provider for one page plus a probe row after the cursor's
-/// position, so a page costs its own size at any depth. Any other query reads
+/// position, so a page returns and retains only its own rows at any depth,
+/// though the provider still scans the org partition within its scan budget
+/// to find them. Any other query reads
 /// every candidate up to the scan ceiling, and the executor orders, filters
 /// and pages them. A continuation reads the same pinned snapshot and must
 /// reach the same row-policy admission its first page reached.

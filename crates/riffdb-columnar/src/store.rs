@@ -1,7 +1,7 @@
 //! In-memory delta, immutable segments, and merged read view (D3).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use riffdb_types::{
     CanonicalValue, EntityVersion, FieldId, FrontierPosition, encode_canonical_value,
@@ -117,6 +117,58 @@ pub struct Segment {
     pub(crate) pruning: Option<SegmentV2PruningIndex>,
 }
 
+/// One separately allocated part of the memory a reader keeps alive by
+/// holding a snapshot: an immutable segment, or the delta and masked keys a
+/// snapshot owns.
+///
+/// `identity` names the allocation, so readers that share a part can be
+/// charged for it once. It is meaningful only while the part is alive, which
+/// holding the snapshot that reported it guarantees.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetainedPart {
+    identity: usize,
+    bytes: usize,
+}
+
+impl RetainedPart {
+    /// The allocation this part is; equal for every reader sharing it.
+    #[must_use]
+    pub const fn identity(&self) -> usize {
+        self.identity
+    }
+
+    /// Conservative estimate of the part's heap bytes.
+    #[must_use]
+    pub const fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+/// Per-publication sharing state: the org slices readers took from this
+/// snapshot, and this snapshot's retained parts once computed.
+///
+/// A clone starts empty, since a cloned snapshot may be changed and must not
+/// hand out slices of the snapshot it was cloned from.
+#[derive(Default)]
+pub(crate) struct SnapshotShares {
+    slices: Mutex<BTreeMap<OrgKey, Weak<ColumnarSnapshot>>>,
+    retained: OnceLock<Arc<[RetainedPart]>>,
+}
+
+impl Clone for SnapshotShares {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl std::fmt::Debug for SnapshotShares {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SnapshotShares")
+            .finish_non_exhaustive()
+    }
+}
+
 /// Published queryable snapshot (atomic publication unit).
 #[derive(Clone, Debug)]
 pub struct ColumnarSnapshot {
@@ -129,6 +181,8 @@ pub struct ColumnarSnapshot {
     pub(crate) segment_masked: BTreeSet<PrimaryKeyBytes>,
     /// Visible frontier guaranteed by this snapshot.
     pub visible_frontier: FrontierPosition,
+    /// Org slices and retained parts shared by this snapshot's readers.
+    pub(crate) shares: SnapshotShares,
 }
 
 impl ColumnarSnapshot {
@@ -140,6 +194,7 @@ impl ColumnarSnapshot {
             delta: BTreeMap::new(),
             segment_masked: BTreeSet::new(),
             visible_frontier: FrontierPosition::BeforeFirst,
+            shares: SnapshotShares::default(),
         }
     }
 
@@ -335,7 +390,49 @@ impl ColumnarSnapshot {
             delta,
             segment_masked,
             visible_frontier: self.visible_frontier,
+            shares: SnapshotShares::default(),
         }
+    }
+
+    /// The one org slice every reader of this published snapshot shares.
+    ///
+    /// While any reader holds the slice for `org`, every later call returns
+    /// that same allocation, so many readers of one frontier keep a single
+    /// copy of the org's delta and masked keys. A snapshot must not be changed
+    /// once it is shared through an `Arc`.
+    #[must_use]
+    pub fn shared_org_slice(self: &Arc<Self>, org: &OrgKey) -> Arc<Self> {
+        let mut slices = self
+            .shares
+            .slices
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(slice) = slices.get(org).and_then(Weak::upgrade) {
+            return slice;
+        }
+        let slice = Arc::new(self.org_slice(org));
+        slices.retain(|_, slice| slice.strong_count() > 0);
+        slices.insert(org.clone(), Arc::downgrade(&slice));
+        slice
+    }
+
+    /// Every separately allocated part a holder of this snapshot keeps alive:
+    /// each segment, and the delta and masked keys this snapshot owns.
+    /// Computed once per snapshot allocation.
+    #[must_use]
+    pub fn retained_parts(self: &Arc<Self>) -> Arc<[RetainedPart]> {
+        Arc::clone(self.shares.retained.get_or_init(|| {
+            let owned = RetainedPart {
+                identity: Arc::as_ptr(self).addr(),
+                bytes: self.owned_bytes_estimate(),
+            };
+            std::iter::once(owned)
+                .chain(self.segments.iter().map(|segment| RetainedPart {
+                    identity: Arc::as_ptr(segment).addr(),
+                    bytes: segment.rows_bytes_estimate(),
+                }))
+                .collect()
+        }))
     }
 
     /// Conservative estimate of the heap bytes this snapshot owns outright:
@@ -344,26 +441,14 @@ impl ColumnarSnapshot {
     /// segment, so they are not counted.
     #[must_use]
     pub fn owned_bytes_estimate(&self) -> usize {
-        const ROW_OVERHEAD: usize = 64;
         const KEY_OVERHEAD: usize = 32;
         const SEGMENT_HANDLE: usize = 16;
         let mut total = self.segments.len().saturating_mul(SEGMENT_HANDLE);
         for (org, delta) in &self.delta {
             total = total
                 .saturating_add(org.as_bytes().len())
-                .saturating_add(KEY_OVERHEAD);
-            for (key, row) in delta {
-                total = total
-                    .saturating_add(key.as_bytes().len())
-                    .saturating_add(ROW_OVERHEAD);
-                for cell in &row.cells {
-                    total = total
-                        .saturating_add(
-                            riffdb_types::canonical_value_encoded_len(cell).unwrap_or(64),
-                        )
-                        .saturating_add(KEY_OVERHEAD);
-                }
-            }
+                .saturating_add(KEY_OVERHEAD)
+                .saturating_add(rows_bytes_estimate(delta));
         }
         for key in &self.segment_masked {
             total = total
@@ -372,6 +457,35 @@ impl ColumnarSnapshot {
         }
         total
     }
+}
+
+impl Segment {
+    /// Conservative estimate of the heap bytes this segment's rows hold.
+    #[must_use]
+    pub fn rows_bytes_estimate(&self) -> usize {
+        rows_bytes_estimate(&self.rows)
+            .saturating_add(self.id.file_name().len())
+            .saturating_add(self.org.as_bytes().len())
+            .saturating_add(128)
+    }
+}
+
+/// Conservative heap byte estimate of a key-ordered row map.
+fn rows_bytes_estimate(rows: &BTreeMap<PrimaryKeyBytes, LiveRow>) -> usize {
+    const ROW_OVERHEAD: usize = 64;
+    const CELL_OVERHEAD: usize = 32;
+    rows.iter().fold(0_usize, |total, (key, row)| {
+        row.cells.iter().fold(
+            total
+                .saturating_add(key.as_bytes().len())
+                .saturating_add(ROW_OVERHEAD),
+            |total, cell| {
+                total
+                    .saturating_add(riffdb_types::canonical_value_encoded_len(cell).unwrap_or(64))
+                    .saturating_add(CELL_OVERHEAD)
+            },
+        )
+    })
 }
 
 /// One row after merge (live only).
@@ -459,6 +573,7 @@ impl WorkingState {
             delta: self.delta.clone(),
             segment_masked: self.segment_masked.clone(),
             visible_frontier,
+            shares: SnapshotShares::default(),
         }
     }
 }

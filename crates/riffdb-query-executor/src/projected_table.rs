@@ -30,6 +30,11 @@ pub struct ProjectedTablePage {
     pub snapshot: QueryOwnedSnapshot,
     /// Whether ordered matches remain after this page.
     pub has_more: bool,
+    /// Candidate rows the query's predicates matched, before the offset and
+    /// the page limit applied.
+    pub matched: usize,
+    /// Index in the candidate rows of the last row this page returned.
+    pub last_returned: Option<usize>,
 }
 
 /// Executes one page of a compiled `source projected` query program over the
@@ -72,22 +77,23 @@ pub fn execute_projected_table_page_rows(
         return Err(QueryExecutionError::BoundExceeded);
     }
 
-    let mut matched_refs: Vec<&QueryRow> = Vec::new();
-    for row in candidate_rows {
+    let mut matched_refs: Vec<(usize, &QueryRow)> = Vec::new();
+    for (index, row) in candidate_rows.iter().enumerate() {
         if row.entity() != step.entity() {
             return Err(QueryExecutionError::BackendIntegrity);
         }
         if predicates_match_at_positions(row, &bound_predicates, None)? {
-            matched_refs.push(row);
+            matched_refs.push((index, row));
         }
     }
+    let matched = matched_refs.len();
 
     if let QueryAccessKind::Index {
         fields, direction, ..
     } = step.access()
     {
         let mut sort_err = None;
-        matched_refs.sort_by(|left, right| {
+        matched_refs.sort_by(|(_, left), (_, right)| {
             for field in fields {
                 let l_val = left.field(field).unwrap_or(&CanonicalValue::Null);
                 let r_val = right.field(field).unwrap_or(&CanonicalValue::Null);
@@ -122,7 +128,11 @@ pub fn execute_projected_table_page_rows(
     if has_more {
         matched_refs.truncate(limit_usize);
     }
-    let matched_rows: Vec<QueryRow> = matched_refs.into_iter().cloned().collect();
+    let last_returned = matched_refs.last().map(|(index, _)| *index);
+    let matched_rows: Vec<QueryRow> = matched_refs
+        .into_iter()
+        .map(|(_, row)| row.clone())
+        .collect();
     let intermediate_count =
         u64::try_from(matched_rows.len()).map_err(|_| QueryExecutionError::BoundExceeded)?;
     fuel.scans(intermediate_count)?;
@@ -149,6 +159,8 @@ pub fn execute_projected_table_page_rows(
         .map(|snapshot| ProjectedTablePage {
             snapshot,
             has_more: false,
+            matched,
+            last_returned,
         });
     }
 
@@ -284,5 +296,10 @@ pub fn execute_projected_table_page_rows(
             cache_pinned: false,
         },
     )
-    .map(|snapshot| ProjectedTablePage { snapshot, has_more })
+    .map(|snapshot| ProjectedTablePage {
+        snapshot,
+        has_more,
+        matched,
+        last_returned,
+    })
 }

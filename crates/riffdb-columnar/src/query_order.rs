@@ -62,9 +62,15 @@ fn term_value<'r>(term: &ResolvedOrder, row: &'r MatchedRow<'_>) -> &'r Canonica
     }
 }
 
-/// The position of `row` in `order`: its ordering values and its key.
-pub(super) fn position(order: &[ResolvedOrder], row: &MatchedRow<'_>) -> QueryRowPosition {
+/// The position of `row` in `order`, resolved from `terms`: the order's
+/// identity, the row's ordering values and its key.
+pub(super) fn position(
+    terms: &[OrderSpec],
+    order: &[ResolvedOrder],
+    row: &MatchedRow<'_>,
+) -> QueryRowPosition {
     QueryRowPosition {
+        terms: terms.to_vec(),
         order: order
             .iter()
             .map(|term| term_value(term, row).clone())

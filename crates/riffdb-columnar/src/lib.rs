@@ -145,8 +145,8 @@ pub use segment_v2::{
     SegmentV2PruningDecision, SegmentV2SegmentId,
 };
 pub use store::{
-    ColumnarSnapshot, LiveRow, MergedRow, OrgDelta, OrgKey, PrimaryKeyBytes, SegmentId,
-    encode_org_scope_key,
+    ColumnarSnapshot, LiveRow, MergedRow, OrgDelta, OrgKey, PrimaryKeyBytes, RetainedPart,
+    SegmentId, encode_org_scope_key,
 };
 #[doc(hidden)]
 pub use streaming_v2::{

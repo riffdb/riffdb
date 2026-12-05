@@ -433,6 +433,8 @@ pub struct ColumnarQueryRequest {
 /// over the same snapshot, so pages never repeat or skip a row.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct QueryRowPosition {
+    /// The order the position was taken under; a page resumes only under it.
+    terms: Vec<OrderSpec>,
     order: Vec<CanonicalValue>,
     key: PrimaryKeyBytes,
 }
@@ -442,7 +444,11 @@ impl QueryRowPosition {
     #[must_use]
     pub fn estimated_bytes(&self) -> usize {
         self.order.iter().fold(
-            self.key.as_bytes().len().saturating_add(64),
+            self.key
+                .as_bytes()
+                .len()
+                .saturating_add(64)
+                .saturating_add(self.terms.len().saturating_mul(16)),
             |total, value| {
                 total
                     .saturating_add(riffdb_types::canonical_value_encoded_len(value).unwrap_or(64))
@@ -1275,7 +1281,9 @@ fn execute_query_page(
     if let Some(agg) = &request.aggregate {
         validate_aggregate_field(definition, agg)?;
     }
-    if after.is_some_and(|after| after.order.len() != resolved_order.len()) {
+    if after.is_some_and(|after| {
+        after.terms != request.order || after.order.len() != resolved_order.len()
+    }) {
         return Err(QueryError::PagePositionMismatch);
     }
 
@@ -1378,7 +1386,7 @@ fn execute_query_page(
         positions.extend(
             matched
                 .iter()
-                .map(|row| row_order::position(&resolved_order, row)),
+                .map(|row| row_order::position(&request.order, &resolved_order, row)),
         );
     }
 

@@ -757,6 +757,12 @@ pub(crate) fn execute_projected_table_page<'a>(
         executor_offset,
     )
     .map_err(|error| execution_failure(service, OPERATION, error))?;
+    // A provider-resumed page is the executor's page: every row the provider
+    // returned matches its exact predicates. Anything else is a lower defect.
+    if positions.is_some_and(|positions| page.matched != positions.len()) {
+        return Err(service.internal_failure(OPERATION, InternalDefect::LowerIntegrity));
+    }
+    let last_returned = page.last_returned;
     let snapshot = page.snapshot;
 
     let mut returned = 0u32;
@@ -786,12 +792,14 @@ pub(crate) fn execute_projected_table_page<'a>(
                 let columnar = match fresh.columnar {
                     Some(page) => {
                         // The provider's page is the executor's page, so the
-                        // last row returned is the provider row at its index.
+                        // executor's last row is the provider row at the same
+                        // index, and its position is where the next page resumes.
                         let after = match &page.positions {
                             Some(positions) => Some(
                                 usize::try_from(returned)
                                     .ok()
                                     .and_then(|returned| returned.checked_sub(1))
+                                    .filter(|last| last_returned == Some(*last))
                                     .and_then(|last| positions.get(last))
                                     .cloned()
                                     .ok_or_else(|| {
@@ -803,10 +811,12 @@ pub(crate) fn execute_projected_table_page<'a>(
                             ),
                             None => None,
                         };
+                        // Every cursor over this publication shares one slice
+                        // of the org, charged once however many hold it.
                         let snapshot = if page.pinned {
                             page.snapshot
                         } else {
-                            Arc::new(page.snapshot.org_slice(&page.org))
+                            page.snapshot.shared_org_slice(&page.org)
                         };
                         Some(crate::cursor::RetainedColumnarPinV1 {
                             definition: page.definition,
@@ -830,9 +840,12 @@ pub(crate) fn execute_projected_table_page<'a>(
                 })
             }
         };
+        // The cursor's own bytes count against its principal; the pinned
+        // snapshot's shared parts count once each against the global budget.
         let bytes = retained_snapshot.estimated_bytes();
         if bytes > crate::cursor::MAX_LIVE_CURSOR_BYTES_PER_PRINCIPAL
-            || bytes > crate::cursor::MAX_LIVE_CURSOR_BYTES
+            || bytes.saturating_add(retained_snapshot.retention().bytes())
+                > crate::cursor::MAX_LIVE_CURSOR_BYTES
         {
             return Err(PublicError::command_execution_failed(
                 riffdb_types::ExecutionFailureCode::ResourceLimit,
