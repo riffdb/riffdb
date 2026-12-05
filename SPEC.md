@@ -11108,7 +11108,9 @@ behavior:
   MUST fail with a typed current/binary identity and safe supported action
   before changing any target byte. For a store whose markers the binary accepts,
   engine repair of allocator state before the catalog decision is not a change
-  of target bytes for this requirement or AFC-002.
+  of target bytes for this requirement or AFC-002. A file that is not a RiffDB
+  store MUST fail as `not_a_store`, with no current identity (current is
+  absent) and the safe action of creating a new database.
 - `AFC-004`: Within one alpha format epoch, a release pair MUST either preserve
   the database according to its manifest or refuse before mutation. Destructive
   reset is never an upgrade.
