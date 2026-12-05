@@ -353,3 +353,30 @@ fn a_binding_whose_input_is_not_a_string_or_uuid_is_refused() {
         );
     }
 }
+
+// ADR-0062 Amendment 2 decision 3: every driver SDK (TypeScript, Python, Go)
+// shows `code: message` from the host, so the host carries the no-active-
+// contract wording under RDB-CONTRACT-0101; a versioned mismatch keeps the
+// code's own message.
+#[test]
+fn a_contract_mismatch_without_an_active_contract_reaches_the_sdks_as_deploy_one() {
+    use riffdb_client_rust::{ClientError, PublicError};
+
+    let missing = riffdb_driver_host::classify_client_error(ClientError::Public(
+        PublicError::no_active_contract(),
+    ));
+    assert_eq!(missing.kind, "application");
+    let details = missing.details.expect("application details");
+    assert_eq!(details["code"], "RDB-CONTRACT-0101");
+    assert_eq!(details["message"], "no active contract; deploy one");
+    assert_eq!(details["recovery_action"], "refresh_contract");
+
+    let stale = riffdb_driver_host::classify_client_error(ClientError::Public(
+        PublicError::contract_mismatch(
+            riffdb_types::ContractVersion::new(4).expect("nonzero version"),
+        ),
+    ));
+    let details = stale.details.expect("application details");
+    assert_eq!(details["code"], "RDB-CONTRACT-0101");
+    assert_eq!(details["message"], "application contract does not match");
+}

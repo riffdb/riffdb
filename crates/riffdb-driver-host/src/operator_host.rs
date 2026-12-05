@@ -323,7 +323,7 @@ fn client_error(request_id: Option<String>, value: ClientError) -> OperatorDrive
             request_id,
             code: public.code().to_owned(),
             category: "public".to_owned(),
-            message: public.safe_message().to_owned(),
+            message: public.rendered_message().to_owned(),
             retryability: "checked".to_owned(),
             recovery_action: format!("{:?}", public.recovery_action()).to_ascii_lowercase(),
             outcome_uncertain: false,

@@ -2089,7 +2089,7 @@ fn application_error(
             (
                 code.as_str(),
                 code.category().as_str(),
-                code.safe_message(),
+                crate::protocol_core::public_application_message(code, public),
                 command && code == riffdb_errors::ApplicationErrorCode::OutcomeUnknown,
                 code.recovery_action().as_str(),
             )

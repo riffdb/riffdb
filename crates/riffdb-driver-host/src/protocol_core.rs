@@ -195,6 +195,21 @@ const fn binding_error(kind: &'static str, details: Option<Value>) -> BindingErr
     BindingError { kind, details }
 }
 
+/// The message every driver SDK shows for a public error under its
+/// application code: the code's message, except a contract mismatch with no
+/// active contract, which says to deploy one (ADR-0062 Amendment 2).
+#[must_use]
+pub(crate) fn public_application_message(
+    code: ApplicationErrorCode,
+    error: &PublicError,
+) -> &'static str {
+    if error.has_no_active_contract() {
+        error.rendered_message()
+    } else {
+        code.safe_message()
+    }
+}
+
 fn public_application_error_json(error: &PublicError) -> Value {
     let code = error
         .application_code_hint()
@@ -205,7 +220,7 @@ fn public_application_error_json(error: &PublicError) -> Value {
         .map(|diagnostic| diagnostic.as_str());
     json!({
         "code": code.as_str(),
-        "message": code.safe_message(),
+        "message": public_application_message(code, error),
         "category": code.category().as_str(),
         "recovery_action": code.recovery_action().as_str(),
         "operation": "ApplicationRequest",

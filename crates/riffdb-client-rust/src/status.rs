@@ -846,6 +846,30 @@ mod tests {
         );
     }
 
+    // ADR-0062 Amendment 2 decision 3: the Rust SDK decodes the absent
+    // version and renders the mismatch as "no active contract; deploy one".
+    #[test]
+    fn a_contract_mismatch_without_an_active_contract_renders_deploy_one() {
+        use tonic_prost::prost::Message as _;
+
+        let error = riffdb_errors::PublicError::no_active_contract();
+        let details = riffdb_proto::public_error_to_proto(&error).encode_to_vec();
+        let checked = checked_status(Status::with_details(
+            Code::FailedPrecondition,
+            error.safe_message(),
+            details.into(),
+        ));
+        let ClientError::Public(decoded) = &checked else {
+            panic!("checked public error: {checked:?}")
+        };
+        assert_eq!(decoded, &error);
+        assert!(decoded.has_no_active_contract());
+        assert_eq!(
+            checked.to_string(),
+            "contract_mismatch: no active contract; deploy one"
+        );
+    }
+
     #[test]
     fn concurrency_deadline_status_preserves_the_complete_retry_contract() {
         let details = contextless_error_bytes(

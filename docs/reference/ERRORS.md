@@ -70,7 +70,11 @@ retire, scrub and operation status) with the non-retryable `ContractMismatch`
 (`FAILED_PRECONDITION`) whose `ContractMismatchDetails` carries no
 `active_contract_version` (`ADR-0062` Amendments 1 and 2). A present version is
 always nonzero and names the contract the caller must refresh to; an absent
-one means there is none, and the caller deploys one.
+one means there is none, and the caller deploys one. The gRPC status message
+stays the kind's fixed text; every client renders the absent version as
+`no active contract; deploy one`: the CLI, MCP's `detail`, the Rust SDK's
+`PublicError` display, and the `RDB-CONTRACT-0101` message the driver host
+gives the TypeScript, Python and Go SDKs.
 
 Validation issues carry a closed `ValidationCode`. Besides the field-shape
 codes (`missing_required_value` through `duplicate_field`), three name the

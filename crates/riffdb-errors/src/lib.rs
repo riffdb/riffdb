@@ -1481,6 +1481,10 @@ impl PartialEq for PublicError {
     }
 }
 
+/// The rendering of a contract mismatch on a database with no active
+/// contract (ADR-0062 Amendment 2 decision 3).
+pub const NO_ACTIVE_CONTRACT_MESSAGE: &str = "no active contract; deploy one";
+
 impl PublicError {
     const fn contextless(kind: PublicErrorKind) -> Self {
         Self {
@@ -1758,6 +1762,30 @@ impl PublicError {
         self.kind.safe_message()
     }
 
+    /// Returns the text to show a person: [`NO_ACTIVE_CONTRACT_MESSAGE`] for a
+    /// contract mismatch with no active contract (ADR-0062 Amendment 2),
+    /// otherwise [`Self::safe_message`]. The wire keeps the kind's message.
+    #[must_use]
+    pub const fn rendered_message(&self) -> &'static str {
+        if self.has_no_active_contract() {
+            NO_ACTIVE_CONTRACT_MESSAGE
+        } else {
+            self.safe_message()
+        }
+    }
+
+    /// Returns whether this is the contract mismatch of a database with no
+    /// active contract, which names no version (ADR-0062 Amendment 2).
+    #[must_use]
+    pub const fn has_no_active_contract(&self) -> bool {
+        matches!(
+            self.details,
+            PublicErrorDetails::ContractMismatch {
+                active_contract_version: None,
+            }
+        )
+    }
+
     /// Returns the protocol-neutral failure class.
     #[must_use]
     pub const fn class(&self) -> ErrorClass {
@@ -1803,7 +1831,7 @@ impl Error for ApplicationErrorHintError {}
 
 impl fmt::Display for PublicError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}: {}", self.code(), self.safe_message())?;
+        write!(formatter, "{}: {}", self.code(), self.rendered_message())?;
         if let Some(incident_id) = &self.incident_id {
             write!(formatter, " (incident {incident_id})")?;
         }
@@ -2343,6 +2371,18 @@ mod tests {
                 active_contract_version: None,
             }
         );
+        // The wire keeps the kind's message; a person sees the cause.
+        assert_eq!(
+            none.safe_message(),
+            "contract version or plan does not match"
+        );
+        assert_eq!(none.rendered_message(), NO_ACTIVE_CONTRACT_MESSAGE);
+        assert_eq!(
+            none.to_string(),
+            "contract_mismatch: no active contract; deploy one"
+        );
+        assert!(!mismatch.has_no_active_contract());
+        assert_eq!(mismatch.rendered_message(), mismatch.safe_message());
 
         let contextless = [
             PublicError::idempotency_key_reuse(),

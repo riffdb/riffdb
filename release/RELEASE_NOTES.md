@@ -1052,7 +1052,10 @@ are not part of the `v0.2.5` artifacts.
   nothing is written. `ContractMismatchDetails.active_contract_version` becomes
   `optional uint64` and is absent for this refusal only; the domain detail is
   `Option<ContractVersion>`. The CLI prints `contract_mismatch: no active
-  contract; deploy one` and MCP adds `detail` with the same text. A decoder
+  contract; deploy one` and MCP adds `detail` with the same text. The Rust
+  SDK's `PublicError` displays `contract_mismatch: no active contract; deploy
+  one`, and the driver host sends that text as the `RDB-CONTRACT-0101`
+  message, so the TypeScript, Python and Go SDKs show it too. A decoder
   from an earlier build rejects the absent version as invalid details
   (ADR-0062 Amendments 1 and 2). See `docs/backup-restore.md` and
   `docs/reference/ERRORS.md`.
