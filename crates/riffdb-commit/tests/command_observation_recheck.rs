@@ -425,10 +425,68 @@ contract ObservationRecheck version 1 {
     set vault.blob = "v"
     return VaultCreated {}
   }
+  entity Shelf {
+    key (org_id: uuid, shelf_id: uuid)
+    delete_policy cascade {
+      relationship Card.card_shelf using Card.by_shelf maximum 4
+    }
+  }
+  entity Card {
+    key (org_id: uuid, shelf_id: uuid, card_id: uuid)
+    field open: bool
+    field removable: bool
+    index by_shelf (org_id, shelf_id)
+    reference card_shelf (org_id, shelf_id) -> Shelf(org_id, shelf_id)
+    delete_policy no_inbound
+  }
+  aggregate Shelves {
+    root Shelf
+    child Card
+    partition_by org_id
+    conflict_key (org_id, shelf_id)
+  }
+  row policy CardAccess on Card {
+    allow read when open == true
+    allow create when open == false || open == true
+    allow delete when removable == true
+  }
+  command CreateShelf {
+    input request_key: string<128>
+    input org_id: uuid
+    input shelf_id: uuid
+    idempotency_key request_key
+    create Shelf(org_id, shelf_id) as shelf else ShelfExists {}
+    return ShelfCreated {}
+  }
+  command CreateShelfCard {
+    input request_key: string<128>
+    input org_id: uuid
+    input shelf_id: uuid
+    input card_id: uuid
+    input open: bool
+    input removable: bool
+    idempotency_key request_key
+    read Shelf(org_id, shelf_id) as shelf else ShelfMissing {}
+    create Card(org_id, shelf_id, card_id) as card else CardExists {}
+    set card.open = open
+    set card.removable = removable
+    return CardCreated {}
+  }
+  bulk command DeleteShelf {
+    input request_key: string<128>
+    input org_id: uuid
+    input shelf_ids: list<uuid, 1..1>
+    idempotency_key request_key
+    for shelf_id in shelf_ids {
+      delete Shelf(org_id, shelf_id) as shelf else ShelfMissing {}
+        cascade TooManyCards {}
+    }
+    return ShelfDeleted {}
+  }
 }
 "#;
 
-const COMMANDS: [&str; 14] = [
+const COMMANDS: [&str; 17] = [
     "CreateVault",
     "CreateBig",
     "ReadAll",
@@ -443,6 +501,9 @@ const COMMANDS: [&str; 14] = [
     "ShrinkPage",
     "DeleteFolder",
     "CreateVaultBesideBigs",
+    "CreateShelf",
+    "CreateShelfCard",
+    "DeleteShelf",
 ];
 
 struct RecheckDatabase {
@@ -1002,6 +1063,14 @@ fn principal_grant(bundle: &ValidatedContractBundle) -> CapabilityGrantV1 {
         .find(|entity| entity.name() == "Vault")
         .expect("Vault entity")
         .id();
+    let card = bundle
+        .bundle()
+        .schema()
+        .entities()
+        .iter()
+        .find(|entity| entity.name() == "Card")
+        .expect("Card entity")
+        .id();
     let page = bundle
         .bundle()
         .schema()
@@ -1042,6 +1111,17 @@ fn principal_grant(bundle: &ValidatedContractBundle) -> CapabilityGrantV1 {
                         CapabilityRowPolicyOperationV1::Read,
                         CapabilityRowPolicyOperationV1::Create,
                         CapabilityRowPolicyOperationV1::Update,
+                        CapabilityRowPolicyOperationV1::Delete,
+                    ],
+                )
+                .expect("row policy binding"),
+                CapabilityRowPolicyBindingV1::new(
+                    lineage.clone(),
+                    RowPolicyName::new("CardAccess").expect("policy"),
+                    card,
+                    vec![
+                        CapabilityRowPolicyOperationV1::Read,
+                        CapabilityRowPolicyOperationV1::Create,
                         CapabilityRowPolicyOperationV1::Delete,
                     ],
                 )
@@ -1899,4 +1979,52 @@ fn a_cascade_refusal_rests_on_the_read_set_it_is_validated_against() {
         }
         other => panic!("the delete answered {other}"),
     }
+}
+
+// req: RAP-007
+#[test]
+fn a_hidden_child_the_principal_may_not_delete_answers_the_cascade_refusal() {
+    let harness = Harness::new("hidden-undeletable", 0x5a);
+    let org = || ("org_id", CanonicalValue::Uuid(ORG));
+    let shelf = |id: u8| ("shelf_id", CanonicalValue::Uuid([id; 16]));
+    // 0x61 is empty, 0x62 holds a closed card the principal may delete, and
+    // 0x63 a closed card it may not: Read hides both cards.
+    for (id, removable) in [(0x61u8, None), (0x62, Some(true)), (0x63, Some(false))] {
+        harness.expect_outcome("CreateShelf", vec![org(), shelf(id)], "ShelfCreated");
+        if let Some(removable) = removable {
+            harness.expect_outcome(
+                "CreateShelfCard",
+                vec![
+                    org(),
+                    shelf(id),
+                    ("card_id", CanonicalValue::Uuid([0x01; 16])),
+                    ("open", CanonicalValue::Bool(false)),
+                    ("removable", CanonicalValue::Bool(removable)),
+                ],
+                "CardCreated",
+            );
+        }
+    }
+    let delete = |id: u8| {
+        let shelf_ids =
+            CanonicalValue::list(vec![CanonicalValue::Uuid([id; 16])]).expect("shelf ids");
+        match harness.execute(harness.prepare("DeleteShelf", vec![org(), ("shelf_ids", shelf_ids)]))
+        {
+            Ok(result) => outcome_or_failure(&harness, "DeleteShelf", &result),
+            Err(error) => format!("{:?}", error.kind()),
+        }
+    };
+    assert_eq!(delete(0x61), "ShelfDeleted");
+    assert_eq!(
+        delete(0x62),
+        "ShelfDeleted",
+        "a hidden child the principal may delete is deleted with its parent"
+    );
+    assert_eq!(
+        delete(0x63),
+        "TooManyCards",
+        "a hidden child the principal may not delete answers the cascade refusal"
+    );
+    // The refusal wrote nothing: the shelf is still there to refuse again.
+    assert_eq!(delete(0x63), "TooManyCards");
 }

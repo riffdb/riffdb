@@ -129,7 +129,10 @@ is the only answer hidden children can change, and it is an accepted
 inference: a caller who can delete can bound a hidden subtree's aggregate size
 by varying the visible children and watching for the refusal. It still never
 learns which children are hidden, their fields, or their count. A cascade
-whose children are all visible keeps its existing limits.
+whose children are all visible keeps its existing limits. A hidden child the
+principal may not delete also takes the cascade's declared refusal, never
+`AuthorizationDenied`; a visible child it may not delete is still refused with
+`AuthorizationDenied`.
 
 Commands may still learn that a key is occupied: from a `create` binding's
 duplicate outcome, an initialized binding's refusal, a unique conflict, a

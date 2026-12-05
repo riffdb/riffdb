@@ -770,31 +770,55 @@ impl SnapshotObservationDecider for ObservationDecider<'_> {
         // row-policy context, or with a grant that does not name the policy,
         // nothing shows it, so it is hidden; that decision cannot change, so
         // it is retained for the recheck only under a context.
+        // Amendment 4: a hidden predecessor's Delete is decided with its
+        // Read, and one the principal may not delete cuts off its binding.
         let entity = record.target().entity_type_id();
-        let hidden = if entity_is_policy_protected(self.resolved, entity) {
+        let (hidden, deletable) = if entity_is_policy_protected(self.resolved, entity) {
             match self.context {
-                None => true,
+                None => (true, false),
                 Some(_) => {
                     let observation = self
                         .resolved
                         .command_policy_cascade_observation(index, record)
                         .map_err(|_| invariant())?;
-                    let mut entry = ObservationEntry {
+                    let fields = policy_fields(self.resolved, entity, observation.fields())
+                        .map_err(|()| invariant())?;
+                    let mut read = ObservationEntry {
                         entity,
                         operation: RowPolicyOperationV1::Read,
                         answer: DenialAnswer::Absent,
-                        fields: policy_fields(self.resolved, entity, observation.fields())
-                            .map_err(|()| invariant())?,
+                        fields,
                         outcome: ObservationOutcome::Visible,
                     };
-                    entry.outcome = self.outcome(&entry, evidence)?;
-                    let hidden = entry.outcome != ObservationOutcome::Visible;
-                    self.entries.push(entry);
-                    hidden
+                    read.outcome = self.outcome(&read, evidence)?;
+                    let hidden = read.outcome != ObservationOutcome::Visible;
+                    let delete = if hidden {
+                        let mut delete = ObservationEntry {
+                            entity,
+                            operation: RowPolicyOperationV1::Delete,
+                            answer: DenialAnswer::Absent,
+                            fields: read.fields.clone(),
+                            outcome: ObservationOutcome::Visible,
+                        };
+                        delete.outcome = self.outcome(&delete, evidence)?;
+                        Some(delete)
+                    } else {
+                        None
+                    };
+                    self.entries.push(read);
+                    let deletable = match delete {
+                        Some(delete) => {
+                            let deletable = delete.outcome == ObservationOutcome::Visible;
+                            self.entries.push(delete);
+                            deletable
+                        }
+                        None => true,
+                    };
+                    (hidden, deletable)
                 }
             }
         } else {
-            false
+            (false, true)
         };
         // Item 4: every predecessor stages a real delete record. When the
         // records staged so far pass the staged write bound, the most recent
@@ -822,6 +846,17 @@ impl SnapshotObservationDecider for ObservationDecider<'_> {
             .checked_add(semantic_bytes)
             .ok_or_else(invariant)?;
         let mut cut_offs = Vec::new();
+        if !deletable && !self.cascade[group].cut {
+            let state = &mut self.cascade[group];
+            state.cut = true;
+            self.cascade_bytes -= state.bytes;
+            self.held_hidden_bytes -= state.hidden_bytes;
+            let group = &self.cascade_groups[group];
+            cut_offs.push(SnapshotCascadeCutOff {
+                binding: group.slot,
+                positions: group.positions.clone(),
+            });
+        }
         while self.cascade_bytes > MAX_STAGED_WRITE_BYTES {
             let Some(cut) = (0..=group).rev().find(|candidate| {
                 let state = &self.cascade[*candidate];

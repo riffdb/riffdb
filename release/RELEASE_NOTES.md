@@ -205,6 +205,10 @@ are not part of the `v0.2.5` artifacts.
     or `StorageUnavailable` (ADR-0424 Amendment 2). That refusal is the only
     answer hidden children can change: a caller who can delete can bound a
     hidden subtree's aggregate size by varying the visible children.
+  - A cascade child hidden from the principal that it may not delete now
+    takes the cascade's declared refusal, with nothing written, instead of
+    `AuthorizationDenied`, which disclosed that a hidden child existed
+    (ADR-0424 Amendment 4).
   - Fix: a `bulk` cascade delete whose evaluation ends in `ResourceLimit` now
     records and returns that execution failure instead of stopping as an
     `InternalDefect`.

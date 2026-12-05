@@ -45966,7 +45966,11 @@ work_packages:
       amendment. a_cascade_refusal_rests_on_the_read_set_it_is_validated_against proves the
       staging refusal is answered from its own attempt's one cascade read, RED at ebb07e754 with two
       reads (the earlier retry carried a forced cut-off into a fresh read), and that a shrink queued
-      behind the refused delete commits after it. crates/riffdb-storage-api snapshot builder test
+      behind the refused delete commits after it. Amendment 4 (OBL-0424-13):
+      a_hidden_child_the_principal_may_not_delete_answers_the_cascade_refusal, RED at cdbf193f1
+      with AuthorizationDenied for the undeletable hidden child, GREEN with the cascade refusal,
+      and a deletable hidden child deleted with its parent. crates/riffdb-storage-api snapshot
+      builder test
       a_held_cascade_predecessor_is_charged_absent_and_a_cut_off_withholds_its_binding covers the
       held charge, the cut-off and the transaction-current answer.
       ADR-0039 Amendment 1 (accepted 2026-12-05): a_write_set_over_the_cap_on_its_own_answers_resource_limit
@@ -46092,6 +46096,12 @@ work_packages:
       a visible 15 MB cascade; the visible control in
       other_writes_and_hidden_children_over_the_write_bound_answer_the_cascade_refusal now
       answers ResourceLimit.
+    - (Amendment 4) The read view decides a hidden predecessor's Delete beside its Read and
+      retains both decisions for the recheck. A hidden predecessor whose Delete denies it, which
+      includes one with no row-policy context or whose policy the grant does not name, cuts off
+      its binding at once, as the write bound does, so the runtime answers that binding's
+      declared cascade refusal. A visible predecessor is not decided by Delete in the read view;
+      the commit-time transition still refuses it with AuthorizationDenied.
     - (ADR-0039 Amendment 1) CheckedReserveDecision::OwnWriteSetExceedsCap replaces
       CapacityUnavailable. The per-command sizing is the only producer of
       ExceedsAcceptedAggregateCap, so it maps to the non-retryable ResourceLimit with no stop, fence
