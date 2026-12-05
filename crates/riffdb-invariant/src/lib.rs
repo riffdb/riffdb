@@ -7,6 +7,10 @@
 //! randomness, or process-global state.
 
 mod input_facts;
+mod partition;
+pub use partition::{
+    PartitionDerivationError, derive_aggregate_partition, derive_partition_from_root_key,
+};
 
 mod source_evaluation_capacity;
 pub use source_evaluation_capacity::{

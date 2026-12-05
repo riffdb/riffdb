@@ -5,6 +5,7 @@ const CATALOG_BUNDLE: &str = include_str!("../src/bundle.rs");
 const CATALOG_CAPABILITY_PARTITION: &str = include_str!("../src/capability_partition.rs");
 const CATALOG_DEPLOYMENT: &str = include_str!("../src/deployment.rs");
 const CATALOG_HISTORY: &str = include_str!("../src/history.rs");
+const INVARIANT_PARTITION: &str = include_str!("../../riffdb-invariant/src/partition.rs");
 const CATALOG_LINEAGE: &str = include_str!("../src/lineage.rs");
 const CATALOG_LIB: &str = include_str!("../src/lib.rs");
 const CATALOG_MATERIALIZATION: &str = include_str!("../src/materialization.rs");
@@ -221,21 +222,29 @@ fn historical_partition_derivation_uses_only_the_pure_invariant_evaluator() {
             .contains("riffdb-invariant = { version = \"0.2.5\", path = \"../riffdb-invariant\" }")
     );
     assert!(!INVARIANT_MANIFEST.contains("riffdb-catalog"));
-    assert!(CATALOG_HISTORY.contains(
-        "use riffdb_invariant::{EvaluationError, ExpressionValueSource, evaluate_expression};"
-    ));
+    assert!(
+        CATALOG_HISTORY.contains(
+            "use riffdb_invariant::{PartitionDerivationError, derive_aggregate_partition};"
+        )
+    );
 
-    let evaluator = CATALOG_HISTORY
+    let catalog = CATALOG_HISTORY
         .split_once("fn derive_historical_partition(")
-        .expect("historical partition evaluator")
+        .expect("historical partition derivation")
         .1
         .split_once("fn validate_historical_bundle_link(")
-        .expect("historical evaluator boundary")
+        .expect("historical derivation boundary")
         .0;
+    // The catalog delegates to the one shared derivation and evaluates nothing
+    // itself.
+    assert_eq!(catalog.matches("derive_aggregate_partition(").count(), 1);
+    assert!(!catalog.contains("evaluate_expression("));
+
+    let evaluator = INVARIANT_PARTITION;
     assert_eq!(evaluator.matches("evaluate_expression(").count(), 1);
-    assert!(evaluator.contains("aggregate.keys().expressions()"));
-    assert!(evaluator.contains("aggregate.keys().partition_expression()"));
-    assert!(evaluator.contains("impl ExpressionValueSource for HistoricalRootKeyValues<'_>"));
+    assert!(evaluator.contains("keys.expressions()"));
+    assert!(evaluator.contains("keys.partition_expression()"));
+    assert!(evaluator.contains("impl ExpressionValueSource for RootKeyValues<'_>"));
     assert!(evaluator.contains("fn schema_field("));
 
     for forbidden in [
@@ -262,7 +271,7 @@ fn historical_partition_derivation_uses_only_the_pure_invariant_evaluator() {
         "transaction_date(",
     ] {
         assert!(
-            !evaluator.contains(forbidden),
+            !evaluator.contains(forbidden) && !catalog.contains(forbidden),
             "historical partition evaluator acquired forbidden authority through `{forbidden}`"
         );
     }

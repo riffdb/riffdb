@@ -13,7 +13,7 @@ use std::fmt;
 use riffdb_contract_ir::{
     CompatibilityClass, EntitySchema, IndexSchema, KeyPurpose, SchemaIr, UniqueKeySchema,
 };
-use riffdb_invariant::{EvaluationError, ExpressionValueSource, evaluate_expression};
+use riffdb_invariant::{PartitionDerivationError, derive_aggregate_partition};
 use riffdb_storage_api::{
     EvidencePageLimit, HistoricalBundleEvidence, HistoricalEvidenceCursor, HistoricalEvidenceEnd,
     HistoricalEvidencePage, HistoricalPersistedKeyEvidenceV1, HistoricalSemanticEvidence,
@@ -22,8 +22,8 @@ use riffdb_storage_api::{
     StructuralEvidenceSession, UniqueIndexTarget, UniqueOccupancyKind,
 };
 use riffdb_types::{
-    CanonicalValue, ContractBundleHash, ContractLineage, ContractVersion, DatabaseId, FieldId,
-    IndexId, PartitionKey,
+    CanonicalValue, ContractBundleHash, ContractLineage, ContractVersion, DatabaseId, IndexId,
+    PartitionKey,
 };
 
 use crate::lineage::{LineageBudget, LineageMaterializationProof};
@@ -539,73 +539,23 @@ pub(crate) fn derive_historical_partition(
     derive_partition_from_key_values(schema, entity, &key_values)
 }
 
-/// Derives an entity's partition from its primary-key values, in key order.
-///
-/// The aggregate's partition expression reads the root entity's key fields.
-/// A child entity's key begins with the root key's name and type sequence
-/// (validated by `SchemaIr`), so the leading values are the root key values
-/// whatever field IDs the child gives them. Evaluating the expression against
-/// the child's own field IDs would read unrelated fields.
+/// Derives an entity's partition from its primary-key values, in key order,
+/// through the one shared aggregate partition derivation.
 pub(crate) fn derive_partition_from_key_values(
     schema: &SchemaIr,
     entity: &EntitySchema,
     key_values: &[CanonicalValue],
 ) -> Result<PartitionKey, CatalogError> {
-    let aggregate = schema
-        .aggregate_for_entity(entity.id())
-        .ok_or_else(|| CatalogError::new(CatalogErrorKind::InvalidHistoricalEvidence))?;
-    let root = schema
-        .entity(aggregate.root())
-        .ok_or_else(|| CatalogError::new(CatalogErrorKind::InvalidHistoricalEvidence))?;
-    let root_count = root.primary_key_fields().len();
-    if key_values.len() < root_count {
-        return Err(CatalogError::new(CatalogErrorKind::InvalidHistoricalKey));
-    }
-    let values = HistoricalRootKeyValues {
-        entity_type: root.id(),
-        fields: root.primary_key_fields(),
-        values: &key_values[..root_count],
-    };
-    let component = evaluate_expression(
-        aggregate.keys().expressions(),
-        aggregate.keys().partition_expression(),
-        &values,
-    )
-    .map_err(|error| match error {
-        EvaluationError::Arithmetic
-        | EvaluationError::InvalidInput
-        | EvaluationError::Integrity => {
+    derive_aggregate_partition(schema, entity.id(), key_values).map_err(|error| match error {
+        PartitionDerivationError::IncompleteRootKey => {
+            CatalogError::new(CatalogErrorKind::InvalidHistoricalKey)
+        }
+        PartitionDerivationError::UnknownAggregate
+        | PartitionDerivationError::Evaluation(_)
+        | PartitionDerivationError::Encoding => {
             CatalogError::new(CatalogErrorKind::InvalidHistoricalEvidence)
         }
-    })?;
-    aggregate
-        .keys()
-        .partition_schema()
-        .encode_partition(&[component])
-        .map_err(|_| CatalogError::new(CatalogErrorKind::InvalidHistoricalEvidence))
-}
-
-struct HistoricalRootKeyValues<'a> {
-    entity_type: riffdb_types::EntityTypeId,
-    fields: &'a [FieldId],
-    values: &'a [CanonicalValue],
-}
-
-impl ExpressionValueSource for HistoricalRootKeyValues<'_> {
-    fn schema_field(
-        &self,
-        entity_type: riffdb_types::EntityTypeId,
-        field: FieldId,
-    ) -> Option<CanonicalValue> {
-        if entity_type != self.entity_type {
-            return None;
-        }
-        self.fields
-            .iter()
-            .position(|candidate| *candidate == field)
-            .and_then(|position| self.values.get(position))
-            .cloned()
-    }
+    })
 }
 
 fn validate_historical_bundle_link(

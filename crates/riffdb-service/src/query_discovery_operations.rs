@@ -15,7 +15,7 @@ use riffdb_errors::{
     PublicError, ValidationCode, ValidationIssue, ValidationIssues, ValidationPath,
     ValidationPathSegment,
 };
-use riffdb_invariant::{EvaluationError, ExpressionValueSource, evaluate_expression};
+use riffdb_invariant::{EvaluationError, PartitionDerivationError, derive_aggregate_partition};
 use riffdb_policy::{
     AuthorizedOperation, CommandToolCandidate, DiscoveryResource, DiscoveryVisibility,
     EntitySchemaCandidate, FixedToolCandidate, MAX_DISCOVERY_PAGE_ITEMS, NamedQueryToolCandidate,
@@ -3319,57 +3319,17 @@ fn derive_entity_partition(
         .primary_key()
         .decode_entity(key)
         .map_err(|_| PreparationError::Invalid)?;
-    let aggregate = schema
-        .aggregate_for_entity(entity.id())
-        .ok_or(PreparationError::Integrity)?;
-    let root = schema
-        .entity(aggregate.root())
-        .ok_or(PreparationError::Integrity)?;
-    if key_values.len() < root.primary_key_fields().len() {
-        return Err(PreparationError::Integrity);
-    }
-    let values = RootKeyValues {
-        entity_type: root.id(),
-        fields: root.primary_key_fields(),
-        values: &key_values[..root.primary_key_fields().len()],
-    };
-    let component = evaluate_expression(
-        aggregate.keys().expressions(),
-        aggregate.keys().partition_expression(),
-        &values,
-    )
-    .map_err(|error| match error {
-        EvaluationError::Arithmetic => PreparationError::Arithmetic,
-        EvaluationError::InvalidInput | EvaluationError::Integrity => PreparationError::Integrity,
-    })?;
-    aggregate
-        .keys()
-        .partition_schema()
-        .encode_partition(&[component])
-        .map_err(|_| PreparationError::Integrity)
-}
-
-struct RootKeyValues<'a> {
-    entity_type: riffdb_types::EntityTypeId,
-    fields: &'a [FieldId],
-    values: &'a [CanonicalValue],
-}
-
-impl ExpressionValueSource for RootKeyValues<'_> {
-    fn schema_field(
-        &self,
-        entity_type: riffdb_types::EntityTypeId,
-        field: FieldId,
-    ) -> Option<CanonicalValue> {
-        if entity_type != self.entity_type {
-            return None;
+    derive_aggregate_partition(schema, entity.id(), &key_values).map_err(|error| match error {
+        PartitionDerivationError::Evaluation(EvaluationError::Arithmetic) => {
+            PreparationError::Arithmetic
         }
-        self.fields
-            .iter()
-            .position(|candidate| *candidate == field)
-            .and_then(|position| self.values.get(position))
-            .cloned()
-    }
+        PartitionDerivationError::UnknownAggregate
+        | PartitionDerivationError::IncompleteRootKey
+        | PartitionDerivationError::Evaluation(
+            EvaluationError::InvalidInput | EvaluationError::Integrity,
+        )
+        | PartitionDerivationError::Encoding => PreparationError::Integrity,
+    })
 }
 
 fn preparation_failure(

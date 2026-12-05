@@ -22,6 +22,7 @@ use riffdb_contract_compiler::{
     compile_contract_source, compile_contract_successor, compile_migration_source,
 };
 use riffdb_contract_ir::{EntitySchema, ValueTypeTag};
+use riffdb_invariant::derive_aggregate_partition;
 use riffdb_storage_api::{DurableKeySchemaBindingV1, EntityTarget, StoredEntityRecordV1};
 use riffdb_storage_redb::RedbMigrationStageFixture;
 use riffdb_types::{CanonicalRecord, CanonicalValue, CanonicalVector, EntityVersion};
@@ -164,6 +165,7 @@ fn rebuilt_child_index_entries_carry_the_aggregate_partition() {
         );
         let plan = plan(parent, &successor, &migration);
         let child_row = row(plan.parent(), child, organization);
+        let child_key = child_row.target().key().clone();
         let mut stage = stage(&plan, vec![child_row]);
         MigrationCoordinator::apply(&plan, &mut stage)
             .unwrap_or_else(|finding| panic!("{child} migrates: {finding:?}"));
@@ -186,6 +188,18 @@ fn rebuilt_child_index_entries_carry_the_aggregate_partition() {
             &expected,
             "{child}: a child row's index entry carries its organization's partition, \
              read from the root-key prefix of the child's key"
+        );
+        // The shared derivation every reader uses agrees with stored placement.
+        let child_entity = entity(schema.entities(), child);
+        let key_values = child_entity
+            .primary_key()
+            .decode_entity(&child_key)
+            .expect("child key");
+        assert_eq!(
+            &derive_aggregate_partition(schema, child_entity.id(), &key_values)
+                .expect("shared derivation"),
+            entries[0].partition_key(),
+            "{child}: the shared derivation places the row where it is stored"
         );
     }
 }

@@ -10,7 +10,7 @@ use riffdb_contract_ir::{
     AggregateKeyPlan, ContractBundle, KeySchema, RowPolicyExpressionNodeV1, RowPolicyOperandV1,
     RowPolicyOperationV1, RowPolicyPlanV1, RowPolicyValueSourceV1,
 };
-use riffdb_invariant::{ExpressionValueSource, evaluate_expression};
+use riffdb_invariant::derive_partition_from_root_key;
 use riffdb_types::{
     ActorKind, CanonicalRecord, CanonicalValue, CanonicalValueHash, CapabilityId,
     CapabilityRowPolicyOperationV1, EntityKey, EntityTypeId, EventId, FieldId, IndexId,
@@ -259,38 +259,13 @@ impl AuthorizedRelationshipPlanV1 {
     /// Derives the probe's partition from the root key its leading arguments
     /// bind. `None` is an invalid plan and fails closed.
     fn partition(&self, arguments: &[CanonicalValue]) -> Option<PartitionKey> {
-        struct RootKey<'a> {
-            entity: EntityTypeId,
-            fields: &'a [FieldId],
-            values: &'a [CanonicalValue],
-        }
-        impl ExpressionValueSource for RootKey<'_> {
-            fn schema_field(&self, entity: EntityTypeId, field: FieldId) -> Option<CanonicalValue> {
-                if entity != self.entity {
-                    return None;
-                }
-                let position = self
-                    .fields
-                    .iter()
-                    .position(|candidate| *candidate == field)?;
-                self.values.get(position).cloned()
-            }
-        }
-        let values = arguments.get(..self.root_key_fields.len())?;
-        let component = evaluate_expression(
-            self.aggregate_keys.expressions(),
-            self.aggregate_keys.partition_expression(),
-            &RootKey {
-                entity: self.root_entity,
-                fields: &self.root_key_fields,
-                values,
-            },
+        derive_partition_from_root_key(
+            &self.aggregate_keys,
+            self.root_entity,
+            &self.root_key_fields,
+            arguments,
         )
-        .ok()?;
-        self.aggregate_keys
-            .partition_schema()
-            .encode_partition(&[component])
-            .ok()
+        .ok()
     }
 }
 
