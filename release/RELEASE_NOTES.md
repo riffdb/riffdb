@@ -985,8 +985,8 @@ are not part of the `v0.2.5` artifacts.
   ended `artifact_invalid` and the next `riffdbd` start refused the database
   (`RDB-LOG-0004`, `CorruptData`, `receipt_reconciliation`). The restore is now
   refused before any receipt is written, as the non-retryable
-  `validation_failed` (`invalid_value`), and the database keeps serving. A
-  store that an earlier build left with such a failed restore receipt opens
+  `validation_failed` (`not_found` or `retired`), and the database keeps
+  serving. A store that an earlier build left with such a failed restore receipt opens
   again: a failed-closed restore that resolved no backup manifest binds no
   artifact, so startup no longer requires its backup. See
   `docs/backup-restore.md`.
@@ -995,14 +995,15 @@ are not part of the `v0.2.5` artifacts.
   retirement or a published backup already holds answered the retryable
   `storage_unavailable`, so a retrying client looped forever. It is now
   refused before any receipt is written as the non-retryable
-  `validation_failed` (`invalid_value`). See `docs/backup-restore.md`.
+  `validation_failed` (`already_exists`). See `docs/backup-restore.md`.
 - **Retiring a mistyped or retired backup name is a refusal, not an internal
   defect.** `riffdb backup retire` of a name with no succeeded create was
   answered `internal_defect`, failed the maintenance lifecycle closed and
   reported an authoritative integrity failure in health; retiring a name
   already retired answered the retryable `storage_unavailable`. Both are now
   refused before any receipt is written as the non-retryable
-  `validation_failed` (`invalid_value`), and the database keeps serving.
+  `validation_failed` (`not_found` or `retired`), and the database keeps
+  serving.
 - **A file that is not a store is no longer called an earlier release's
   store.** `riffdb storage preflight`, and `riffdbd` start, reported a file at
   the database path that is not a redb container (and has no format marker) as
@@ -1029,6 +1030,29 @@ are not part of the `v0.2.5` artifacts.
   restore and retire of that name. The name now stays restorable and
   retirable until a retirement actually moves the backup (ADR-0050 amendment,
   backup name refusals and failed retirement). See `docs/backup-restore.md`.
+- **Wire break: three new validation codes name a backup-name refusal.**
+  `riffdb.v1.ValidationCode` gains `VALIDATION_CODE_ALREADY_EXISTS = 9`,
+  `VALIDATION_CODE_NOT_FOUND = 10` and `VALIDATION_CODE_RETIRED = 11`. A
+  create, restore or retire refused for its backup name carries one issue at
+  `backup_name` (field 3) with the code for its cause, in place of
+  `invalid_value` at the root; the CLI prints `validation_failed: <code>` for
+  every validation error. A decoder from an earlier build rejects the new
+  values as invalid public-error details (ADR-0050 amendment, backup name
+  refusals and failed retirement). See `docs/backup-restore.md`.
+- **Wire break: maintenance before the first contract is a contract mismatch
+  with no version.** On a bootstrapped database with no contract, every
+  offline-maintenance RPC (create, restore, archive restore, retire, scrub and
+  operation status) answered the retryable `storage_unavailable`, so
+  `riffdb backup create` told the operator to retry a request that could not
+  succeed until a contract was deployed. Each is now refused before any
+  receipt, read or authorization with the non-retryable `contract_mismatch`;
+  nothing is written. `ContractMismatchDetails.active_contract_version` becomes
+  `optional uint64` and is absent for this refusal only; the domain detail is
+  `Option<ContractVersion>`. The CLI prints `contract_mismatch: no active
+  contract; deploy one` and MCP adds `detail` with the same text. A decoder
+  from an earlier build rejects the absent version as invalid details
+  (ADR-0062 Amendments 1 and 2). See `docs/backup-restore.md` and
+  `docs/reference/ERRORS.md`.
 
 ## Product Binaries
 

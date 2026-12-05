@@ -194,8 +194,25 @@ framework conformance through backup and restore.
 An existing named backup is never silently replaced. A backup name is used
 once: `backup create` of a name that a create receipt, a retirement or a
 published backup directory already holds is refused before any receipt is
-written, as the non-retryable `validation_failed` (`invalid_value`). No retry
-of that name can succeed; choose a new name.
+written, as the non-retryable `validation_failed` with the cause
+`already_exists`. No retry of that name can succeed; choose a new name.
+
+Every name refusal carries one value-free validation issue at the request's
+`backup_name` (field 3) whose code names the cause: `already_exists` (create of
+a name in use), `not_found` (restore or retire of a name with no published
+backup) or `retired` (restore or retire of a consumed name). The CLI prints it
+as `validation_failed: <code>`, and the JSON error carries it under
+`details.issues`. Before 0.3.0 every name refusal carried `invalid_value`.
+
+A database that was bootstrapped but has no contract deployed refuses every
+offline-maintenance request (`backup create`, `backup restore`, archive
+restore, `backup retire`, `storage scrub` and `backup operation`) before any
+receipt, read or authorization as the non-retryable `contract_mismatch` with
+no active contract version; the CLI prints `contract_mismatch: no active
+contract; deploy one`. Nothing is written. Deploy a contract, then repeat the
+request. To restore a backup into a freshly bootstrapped server, deploy any
+contract first, or restore into an empty target through recovery mode. Before
+0.3.0 these requests answered the retryable `storage_unavailable`.
 
 ## Retire a Backup
 
@@ -218,7 +235,7 @@ create and restore.
 
 A retirement of a name with no succeeded create, a mistyped name, or a name
 already retired is refused before any receipt is written, as the
-non-retryable `validation_failed` (`invalid_value`). The database keeps
+non-retryable `validation_failed` with the cause `not_found` or `retired`. The database keeps
 serving; check the name.
 
 A retirement consumes its name only once it has moved the backup into its
@@ -255,7 +272,7 @@ caller, grant authority, satisfy an approval, or prove the backup is safe.
 On a ready database, a restore whose name holds no published backup (a
 mistyped name, or one never created) or names a retired backup is refused
 before any receipt is written, as the non-retryable `validation_failed`
-(`invalid_value`). Nothing durable records the refused request, and the
+with the cause `not_found` or `retired`. Nothing durable records the refused request, and the
 database keeps serving, taking backups and restarting. Check the name and
 start a new restore. A restore receipt that failed closed before it resolved
 a backup manifest binds no artifact, so startup accepts it whether or not a
