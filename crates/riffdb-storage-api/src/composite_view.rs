@@ -707,6 +707,11 @@ pub struct CompositeMutationStage {
     predecessor_lineage: Option<riffdb_types::OwnedCapacitySharedV1<OverlayLineageNode>>,
     predecessor_lineage_bytes: usize,
     staged_lineage_bytes: usize,
+    /// One insertion's worst-case node plan, kept across this stage's
+    /// insertions and topped up before each one, so an insertion registers
+    /// only the members the previous one consumed instead of a whole plan.
+    /// [`OVERLAY_NODE_PLAN_BYTES`] already reserves it in every charge check.
+    node_plan: Option<OverlayNodeAdmission>,
 }
 
 impl CompositeMutationStage {
@@ -727,6 +732,7 @@ impl CompositeMutationStage {
             predecessor_lineage: predecessor.lineage.clone(),
             predecessor_lineage_bytes: predecessor.lineage_bytes,
             staged_lineage_bytes: 0,
+            node_plan: None,
         }
     }
 
@@ -873,7 +879,8 @@ impl CompositeMutationStage {
         }
         let key = OverlayBytes::try_new(mutation.key(), &family)?;
         let replacement = OverlayValue::Value(OverlayBytes::try_new(representation, &family)?);
-        entries.insert(key, replacement)?;
+        let plan = staged_node_plan(&mut self.node_plan, &family);
+        entries.insert_replacing_with(key, replacement, plan)?;
         self.charged_bytes = charge;
         Ok(true)
     }
@@ -913,7 +920,8 @@ impl CompositeMutationStage {
             Some(value) => OverlayValue::Value(OverlayBytes::try_new(value, &family)?),
             None => OverlayValue::Tombstone,
         };
-        self.tables[mutation.table().index()].insert(key, replacement)?;
+        let plan = staged_node_plan(&mut self.node_plan, &family);
+        self.tables[mutation.table().index()].insert_replacing_with(key, replacement, plan)?;
         self.charged_bytes = next_charge;
         self.staged_lineage_bytes = next_staged_lineage_bytes;
         if derived {
@@ -1053,6 +1061,7 @@ impl CompositeMutationStage {
             predecessor_lineage,
             predecessor_lineage_bytes,
             staged_lineage_bytes: _,
+            node_plan: _,
         } = self;
         if database_id != checkpoint.database_id
             || predecessor_application != staged_predecessor_application
@@ -1967,6 +1976,24 @@ struct OverlayNode {
     _ownership: riffdb_types::exact_provider_budget_v1::PhysicalOwnershipMember,
 }
 
+/// The stage's retained node plan for `family`, started empty on first use.
+/// A stage's tables share one family; another family starts a fresh plan.
+fn staged_node_plan<'plan>(
+    plan: &'plan mut Option<OverlayNodeAdmission>,
+    family: &riffdb_types::exact_provider_budget_v1::PhysicalOwnershipFamily,
+) -> &'plan mut OverlayNodeAdmission {
+    if plan
+        .as_ref()
+        .is_some_and(|plan| !plan.family.same_family(family))
+    {
+        *plan = None;
+    }
+    plan.get_or_insert_with(|| OverlayNodeAdmission {
+        family: family.clone(),
+        members: Vec::new(),
+    })
+}
+
 // A bounded preallocation schedule prevents accounting refusal after a private
 // tree has begun changing. Unused numerical reservations are released on return.
 const MAX_OVERLAY_HEIGHT: usize = 2 * usize::BITS as usize + 2;
@@ -1985,6 +2012,7 @@ struct OverlayNodeAdmission {
     members: Vec<riffdb_types::exact_provider_budget_v1::PhysicalOwnershipMember>,
 }
 impl OverlayNodeAdmission {
+    #[cfg(test)]
     fn try_new(
         family: &riffdb_types::exact_provider_budget_v1::PhysicalOwnershipFamily,
         height: usize,
@@ -2005,6 +2033,24 @@ impl OverlayNodeAdmission {
             family: (family).clone(),
             members,
         })
+    }
+    /// Registers members until this plan again covers one insertion's worst
+    /// case at `height`. Members an insertion did not consume stay planned.
+    fn top_up(&mut self, height: usize) -> Result<(), StorageValueError> {
+        if height > MAX_OVERLAY_HEIGHT {
+            return Err(StorageValueError::LimitExceeded);
+        }
+        let planned = 4 * height + 8;
+        self.members
+            .reserve(planned.saturating_sub(self.members.len()));
+        while self.members.len() < planned {
+            self.members.push(
+                self.family
+                    .register_member(OVERLAY_NODE_CONTROL_BYTES as u64)
+                    .map_err(|_| StorageValueError::LimitExceeded)?,
+            );
+        }
+        Ok(())
     }
     fn take(
         &mut self,
@@ -2048,7 +2094,25 @@ impl PersistentOverlayMap {
         key: OverlayBytes,
         value: OverlayValue,
     ) -> Result<Option<OverlayValue>, StorageValueError> {
+        let mut admission = OverlayNodeAdmission {
+            family: key.0._ownership.family().clone(),
+            members: Vec::new(),
+        };
+        self.insert_replacing_with(key, value, &mut admission)
+    }
+    /// Inserts with a caller-retained node plan, which must belong to the
+    /// key's family. The plan is topped up to the worst case before the tree
+    /// changes, so no admission can refuse after the insertion has begun.
+    fn insert_replacing_with(
+        &mut self,
+        key: OverlayBytes,
+        value: OverlayValue,
+        admission: &mut OverlayNodeAdmission,
+    ) -> Result<Option<OverlayValue>, StorageValueError> {
         let family = key.0._ownership.family();
+        if !admission.family.same_family(family) {
+            return Err(StorageValueError::IdentityMismatch);
+        }
         if self
             .family
             .as_ref()
@@ -2061,8 +2125,7 @@ impl PersistentOverlayMap {
         {
             return Err(StorageValueError::IdentityMismatch);
         }
-        let mut admission =
-            OverlayNodeAdmission::try_new(family, usize::from(overlay_height(&self.root)))?;
+        admission.top_up(usize::from(overlay_height(&self.root)))?;
         self.family = Some((family).clone());
         let new_is_tombstone = matches!(value, OverlayValue::Tombstone);
         let mut prior = None;
@@ -2071,7 +2134,7 @@ impl PersistentOverlayMap {
             key,
             value,
             &mut prior,
-            &mut admission,
+            admission,
         )?);
         let old_is_tombstone = matches!(prior, Some(OverlayValue::Tombstone));
         if new_is_tombstone && !old_is_tombstone {
@@ -3549,6 +3612,109 @@ mod tests {
                 .unwrap()
                 .same_allocation(predecessor.root.as_ref().unwrap().right.as_ref().unwrap())
         );
+    }
+
+    /// A node plan retained across insertions yields the same tree and, once
+    /// released, the same family accounting as a fresh plan per insertion:
+    /// top-up registers only what the previous insertion consumed, and no
+    /// planned member outlives its plan.
+    // req: STO-012
+    #[test]
+    fn a_retained_node_plan_matches_a_plan_per_insertion() {
+        use riffdb_types::exact_provider_budget_v1::PhysicalOwnershipFamily;
+        let fresh = PhysicalOwnershipFamily::new(OVERLAY_FAMILY_CONTROL_BYTES as u64);
+        let retained = PhysicalOwnershipFamily::new(OVERLAY_FAMILY_CONTROL_BYTES as u64);
+        let mut by_insertion = PersistentOverlayMap::default();
+        let mut by_plan = PersistentOverlayMap::default();
+        let mut plan = None;
+        // Inserts and in-place replacements, in an order that rotates.
+        let keys = (0_u16..1_500).map(|key| key.wrapping_mul(7_919) % 1_000);
+        for (step, key) in keys.enumerate() {
+            let bytes = key.to_be_bytes();
+            let value = u16::try_from(step).unwrap().to_be_bytes();
+            let entry = |family: &PhysicalOwnershipFamily| {
+                (
+                    OverlayBytes::try_new(&bytes, family).unwrap(),
+                    OverlayValue::Value(OverlayBytes::try_new(&value, family).unwrap()),
+                )
+            };
+            let (key_bytes, value_bytes) = entry(&fresh);
+            let expected = by_insertion
+                .insert_replacing(key_bytes, value_bytes)
+                .unwrap()
+                .is_some();
+            let (key_bytes, value_bytes) = entry(&retained);
+            let admission = staged_node_plan(&mut plan, &retained);
+            let replaced = by_plan
+                .insert_replacing_with(key_bytes, value_bytes, admission)
+                .unwrap()
+                .is_some();
+            assert_eq!(replaced, expected, "step {step}");
+            let planned = plan.as_ref().unwrap().members.len();
+            assert!(planned <= MAX_OVERLAY_NODE_COPIES, "step {step}: {planned}");
+        }
+        assert_eq!(
+            by_plan.root.as_ref().unwrap().height,
+            by_insertion.root.as_ref().unwrap().height
+        );
+        for key in 0_u16..1_000 {
+            let bytes = key.to_be_bytes();
+            let value = |map: &PersistentOverlayMap| match map.get(&bytes) {
+                Some(OverlayValue::Value(value)) => Some(value.as_ref().to_vec()),
+                _ => None,
+            };
+            assert_eq!(value(&by_plan), value(&by_insertion), "key {key}");
+        }
+        assert!(
+            retained.observation().unwrap().uncovered > fresh.observation().unwrap().uncovered,
+            "the live plan holds registered members"
+        );
+        drop(plan);
+        let (retained, fresh) = (
+            retained.observation().unwrap(),
+            fresh.observation().unwrap(),
+        );
+        assert_eq!(
+            (retained.enabled, retained.cut, retained.uncovered, retained.covered),
+            (fresh.enabled, fresh.cut, fresh.uncovered, fresh.covered),
+            "a released plan leaves exactly the accounting of per-insertion plans"
+        );
+        // `next` counts registrations: the retained plan registers about one
+        // member per node an insertion consumes, not a whole plan each time.
+        assert!(
+            retained.next * 10 < fresh.next,
+            "{} registrations against {}",
+            retained.next,
+            fresh.next
+        );
+    }
+
+    /// A plan registered against another family is refused before the tree
+    /// or either family changes.
+    // req: STO-012
+    #[test]
+    fn a_node_plan_from_another_family_is_refused() {
+        use riffdb_types::exact_provider_budget_v1::PhysicalOwnershipFamily;
+        let family = PhysicalOwnershipFamily::new(OVERLAY_FAMILY_CONTROL_BYTES as u64);
+        let other = PhysicalOwnershipFamily::new(OVERLAY_FAMILY_CONTROL_BYTES as u64);
+        let mut map = PersistentOverlayMap::default();
+        let mut plan = None;
+        let foreign = staged_node_plan(&mut plan, &other);
+        let before = other.observation().unwrap();
+        assert_eq!(
+            map.insert_replacing_with(
+                OverlayBytes::try_new(b"key", &family).unwrap(),
+                OverlayValue::Tombstone,
+                foreign,
+            )
+            .map(|_| ()),
+            Err(StorageValueError::IdentityMismatch)
+        );
+        assert!(map.root.is_none());
+        assert!(foreign.members.is_empty());
+        assert_eq!(other.observation().unwrap(), before);
+        // The stage's plan follows the key's family instead.
+        assert!(staged_node_plan(&mut plan, &family).family.same_family(&family));
     }
 
     #[test]
