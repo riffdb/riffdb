@@ -1143,6 +1143,12 @@ pub enum ValidationCode {
     UnknownField,
     /// A submitted record contains a field more than once.
     DuplicateField,
+    /// A named resource that may be created only once already exists.
+    AlreadyExists,
+    /// The named resource does not exist.
+    NotFound,
+    /// The named resource was retired and its name is consumed.
+    Retired,
 }
 
 impl ValidationCode {
@@ -1158,6 +1164,9 @@ impl ValidationCode {
             Self::TooManyItems => "too_many_items",
             Self::UnknownField => "unknown_field",
             Self::DuplicateField => "duplicate_field",
+            Self::AlreadyExists => "already_exists",
+            Self::NotFound => "not_found",
+            Self::Retired => "retired",
         }
     }
 
@@ -1173,6 +1182,9 @@ impl ValidationCode {
             Self::TooManyItems => "collection has too many items",
             Self::UnknownField => "field is not defined by the active contract",
             Self::DuplicateField => "field occurs more than once",
+            Self::AlreadyExists => "a resource with this name already exists",
+            Self::NotFound => "no resource with this name exists",
+            Self::Retired => "the resource with this name was retired",
         }
     }
 }
@@ -1320,8 +1332,9 @@ pub enum PublicErrorDetails {
     Validation(ValidationIssues),
     /// The authoritative contract version active at the time of rejection.
     ContractMismatch {
-        /// The contract version the caller must refresh to.
-        active_contract_version: ContractVersion,
+        /// The contract version the caller must refresh to, or `None` when
+        /// the database has no active contract (ADR-0062 Amendment 2).
+        active_contract_version: Option<ContractVersion>,
     },
     /// A closed deterministic evaluation failure code.
     CommandExecutionFailed {
@@ -1559,6 +1572,17 @@ impl PublicError {
     /// Creates a contract mismatch and identifies the active version.
     #[must_use]
     pub const fn contract_mismatch(active_contract_version: ContractVersion) -> Self {
+        Self::contract_mismatch_with(Some(active_contract_version))
+    }
+
+    /// Creates the contract mismatch of a database with no active contract:
+    /// the request needs one, and none is deployed (ADR-0062 Amendment 2).
+    #[must_use]
+    pub const fn no_active_contract() -> Self {
+        Self::contract_mismatch_with(None)
+    }
+
+    const fn contract_mismatch_with(active_contract_version: Option<ContractVersion>) -> Self {
         Self {
             kind: PublicErrorKind::ContractMismatch,
             details: PublicErrorDetails::ContractMismatch {
@@ -1907,7 +1931,7 @@ mod tests {
         PublicErrorKind::StorageCapacityExhausted,
     ];
 
-    const VALIDATION_CODES: [ValidationCode; 8] = [
+    const VALIDATION_CODES: [ValidationCode; 11] = [
         ValidationCode::MissingRequiredValue,
         ValidationCode::TypeMismatch,
         ValidationCode::InvalidValue,
@@ -1916,6 +1940,9 @@ mod tests {
         ValidationCode::TooManyItems,
         ValidationCode::UnknownField,
         ValidationCode::DuplicateField,
+        ValidationCode::AlreadyExists,
+        ValidationCode::NotFound,
+        ValidationCode::Retired,
     ];
 
     #[derive(Debug)]
@@ -2305,7 +2332,15 @@ mod tests {
         assert_eq!(
             mismatch.details(),
             &PublicErrorDetails::ContractMismatch {
-                active_contract_version: active_version,
+                active_contract_version: Some(active_version),
+            }
+        );
+        let none = PublicError::no_active_contract();
+        assert_eq!(none.kind(), PublicErrorKind::ContractMismatch);
+        assert_eq!(
+            none.details(),
+            &PublicErrorDetails::ContractMismatch {
+                active_contract_version: None,
             }
         );
 
@@ -2416,7 +2451,7 @@ mod tests {
             PublicErrorDetails::None,
             error.details().clone(),
             PublicErrorDetails::ContractMismatch {
-                active_contract_version: ContractVersion::new(3).expect("nonzero version"),
+                active_contract_version: Some(ContractVersion::new(3).expect("nonzero version")),
             },
             PublicErrorDetails::CommandExecutionFailed {
                 code: ExecutionFailureCode::ArithmeticFault,

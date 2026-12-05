@@ -44,7 +44,7 @@ pub fn public_error_to_proto(error: &DomainPublicError) -> v1::PublicError {
             active_contract_version,
         } => Some(v1::public_error::Details::ContractMismatch(
             v1::ContractMismatchDetails {
-                active_contract_version: active_contract_version.get(),
+                active_contract_version: active_contract_version.map(ContractVersion::get),
             },
         )),
         DomainDetails::CommandExecutionFailed { code } => Some(
@@ -113,10 +113,15 @@ pub fn public_error_from_proto(
         (
             DomainKind::ContractMismatch,
             Some(v1::public_error::Details::ContractMismatch(details)),
-        ) => DomainPublicError::contract_mismatch(
-            ContractVersion::new(details.active_contract_version)
-                .ok_or(PublicErrorWireError::InvalidContractMismatchDetails)?,
-        ),
+        ) => match details.active_contract_version {
+            // Absent: the database has no active contract (ADR-0062
+            // Amendment 2). A present version is nonzero.
+            None => DomainPublicError::no_active_contract(),
+            Some(version) => DomainPublicError::contract_mismatch(
+                ContractVersion::new(version)
+                    .ok_or(PublicErrorWireError::InvalidContractMismatchDetails)?,
+            ),
+        },
         (
             DomainKind::CommandExecutionFailed,
             Some(v1::public_error::Details::ExecutionFailure(details)),
@@ -291,6 +296,9 @@ const fn proto_validation_code(code: DomainValidationCode) -> v1::ValidationCode
         DomainValidationCode::TooManyItems => v1::ValidationCode::TooManyItems,
         DomainValidationCode::UnknownField => v1::ValidationCode::UnknownField,
         DomainValidationCode::DuplicateField => v1::ValidationCode::DuplicateField,
+        DomainValidationCode::AlreadyExists => v1::ValidationCode::AlreadyExists,
+        DomainValidationCode::NotFound => v1::ValidationCode::NotFound,
+        DomainValidationCode::Retired => v1::ValidationCode::Retired,
     }
 }
 
@@ -306,6 +314,9 @@ fn domain_validation_code(value: i32) -> Result<DomainValidationCode, PublicErro
         Ok(v1::ValidationCode::TooManyItems) => Ok(DomainValidationCode::TooManyItems),
         Ok(v1::ValidationCode::UnknownField) => Ok(DomainValidationCode::UnknownField),
         Ok(v1::ValidationCode::DuplicateField) => Ok(DomainValidationCode::DuplicateField),
+        Ok(v1::ValidationCode::AlreadyExists) => Ok(DomainValidationCode::AlreadyExists),
+        Ok(v1::ValidationCode::NotFound) => Ok(DomainValidationCode::NotFound),
+        Ok(v1::ValidationCode::Retired) => Ok(DomainValidationCode::Retired),
         Ok(v1::ValidationCode::Unspecified) | Err(_) => {
             Err(PublicErrorWireError::InvalidValidationDetails)
         }
@@ -537,7 +548,7 @@ mod tests {
         let mut wrong = wire;
         wrong.details = Some(v1::public_error::Details::ContractMismatch(
             v1::ContractMismatchDetails {
-                active_contract_version: 1,
+                active_contract_version: Some(1),
             },
         ));
         assert_eq!(
@@ -550,6 +561,52 @@ mod tests {
         );
     }
 
+    // ADR-0062 Amendment 2: a contract mismatch with no active contract
+    // carries no version on the wire and decodes back to `None`.
+    #[test]
+    fn a_contract_mismatch_without_an_active_contract_omits_the_version() {
+        let error = DomainPublicError::no_active_contract();
+        let wire = public_error_to_proto(&error);
+        assert_eq!(
+            wire.details,
+            Some(v1::public_error::Details::ContractMismatch(
+                v1::ContractMismatchDetails {
+                    active_contract_version: None,
+                },
+            ))
+        );
+        assert_eq!(public_error_from_proto(&wire), Ok(error.clone()));
+        assert_eq!(decode_public_error(&wire.encode_to_vec()), Ok(error));
+    }
+
+    // ADR-0050 backup-name amendment decision 3: the three name-refusal codes
+    // cross the wire unchanged.
+    #[test]
+    fn backup_name_refusal_codes_round_trip() {
+        for (code, wire_code) in [
+            (
+                DomainValidationCode::AlreadyExists,
+                v1::ValidationCode::AlreadyExists,
+            ),
+            (DomainValidationCode::NotFound, v1::ValidationCode::NotFound),
+            (DomainValidationCode::Retired, v1::ValidationCode::Retired),
+        ] {
+            let path = DomainValidationPath::new(vec![DomainPathSegment::Field(
+                FieldId::new(3).expect("field ID is nonzero"),
+            )])
+            .expect("bounded path");
+            let error = DomainPublicError::validation(DomainValidationIssues::one(
+                DomainValidationIssue::new(code, path),
+            ));
+            let wire = public_error_to_proto(&error);
+            let Some(v1::public_error::Details::Validation(details)) = &wire.details else {
+                panic!("validation details");
+            };
+            assert_eq!(details.issues[0].code, wire_code as i32);
+            assert_eq!(decode_public_error(&wire.encode_to_vec()), Ok(error));
+        }
+    }
+
     #[test]
     fn zero_contract_and_field_ids_are_rejected() {
         let mut contract = public_error_to_proto(&DomainPublicError::contract_mismatch(
@@ -557,7 +614,7 @@ mod tests {
         ));
         contract.details = Some(v1::public_error::Details::ContractMismatch(
             v1::ContractMismatchDetails {
-                active_contract_version: 0,
+                active_contract_version: Some(0),
             },
         ));
         assert_eq!(

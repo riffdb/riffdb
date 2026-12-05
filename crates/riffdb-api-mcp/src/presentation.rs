@@ -270,6 +270,10 @@ fn application_error_value(error: &ApplicationError) -> Value {
     Value::Object(object)
 }
 
+/// ADR-0062 Amendment 2: the rendering of a contract mismatch on a database
+/// with no active contract.
+const NO_ACTIVE_CONTRACT_DETAIL: &str = "no active contract; deploy one";
+
 pub(crate) fn public_error_value(error: &PublicError) -> Value {
     let mut object = Map::new();
     object.insert("code".to_owned(), Value::String(error.code().to_owned()));
@@ -313,10 +317,19 @@ pub(crate) fn public_error_value(error: &PublicError) -> Value {
         PublicErrorDetails::ContractMismatch {
             active_contract_version,
         } => {
-            object.insert(
-                "active_contract_version".to_owned(),
-                Value::String(active_contract_version.to_string()),
-            );
+            // Absent when the database has no active contract (ADR-0062
+            // Amendment 2), which the caller fixes by deploying one.
+            if let Some(version) = active_contract_version {
+                object.insert(
+                    "active_contract_version".to_owned(),
+                    Value::String(version.to_string()),
+                );
+            } else {
+                object.insert(
+                    "detail".to_owned(),
+                    Value::String(NO_ACTIVE_CONTRACT_DETAIL.to_owned()),
+                );
+            }
         }
         PublicErrorDetails::CommandExecutionFailed { code } => {
             object.insert(
@@ -597,6 +610,16 @@ mod tests {
             PublicErrorKind::PrimaryFenced => PublicError::primary_fenced(),
             PublicErrorKind::StorageCapacityExhausted => PublicError::storage_capacity_exhausted(),
         }
+    }
+
+    // ADR-0062 Amendment 2: a mismatch with no active contract names no
+    // version and tells the caller to deploy one.
+    #[test]
+    fn a_contract_mismatch_without_an_active_contract_says_to_deploy_one() {
+        let value = super::public_error_value(&PublicError::no_active_contract());
+        assert_eq!(value["code"], "contract_mismatch");
+        assert_eq!(value["detail"], "no active contract; deploy one");
+        assert!(value.get("active_contract_version").is_none());
     }
 
     #[test]

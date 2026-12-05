@@ -41,6 +41,13 @@ enum ValidationCode {
   VALIDATION_CODE_TOO_MANY_ITEMS = 6;
   VALIDATION_CODE_UNKNOWN_FIELD = 7;
   VALIDATION_CODE_DUPLICATE_FIELD = 8;
+  // A named resource that may be created only once already exists
+  // (ADR-0050 backup-name amendment, decision 3).
+  VALIDATION_CODE_ALREADY_EXISTS = 9;
+  // The named resource does not exist.
+  VALIDATION_CODE_NOT_FOUND = 10;
+  // The named resource was retired and its name is consumed.
+  VALIDATION_CODE_RETIRED = 11;
 }
 
 enum ExecutionFailureCode {
@@ -91,7 +98,9 @@ message ValidationPathSegment {
 }
 
 message ContractMismatchDetails {
-  uint64 active_contract_version = 1;
+  // Absent when the database has no active contract (ADR-0062 Amendment 2);
+  // a present value is nonzero.
+  optional uint64 active_contract_version = 1;
 }
 
 message CommandExecutionFailureDetails {

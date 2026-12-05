@@ -2861,7 +2861,7 @@ messages
     21 proposal_attempts optional uint64
     22 last_withdrawal optional .riffdb.v1.OnlineContractMigrationWithdrawal
   riffdb.v1.ContractMismatchDetails fields=1
-    1 active_contract_version optional uint64
+    1 active_contract_version optional uint64 proto3-optional oneof=_active_contract_version
   riffdb.v1.ContractSelection fields=2
     1 active optional .riffdb.v1.Unit oneof=selection
     2 exact optional .riffdb.v1.ExactContractSelection oneof=selection
@@ -4909,7 +4909,7 @@ enums
     3 STORAGE_SCRUB_HEALTH_STATE_COMPLETE
     4 STORAGE_SCRUB_HEALTH_STATE_FAILED
     5 STORAGE_SCRUB_HEALTH_STATE_CANCELLED
-  riffdb.v1.ValidationCode values=9
+  riffdb.v1.ValidationCode values=12
     0 VALIDATION_CODE_UNSPECIFIED
     1 VALIDATION_CODE_MISSING_REQUIRED_VALUE
     2 VALIDATION_CODE_TYPE_MISMATCH
@@ -4919,6 +4919,9 @@ enums
     6 VALIDATION_CODE_TOO_MANY_ITEMS
     7 VALIDATION_CODE_UNKNOWN_FIELD
     8 VALIDATION_CODE_DUPLICATE_FIELD
+    9 VALIDATION_CODE_ALREADY_EXISTS
+    10 VALIDATION_CODE_NOT_FOUND
+    11 VALIDATION_CODE_RETIRED
 
 services
   riffdb.app.v1.ApplicationQueryService

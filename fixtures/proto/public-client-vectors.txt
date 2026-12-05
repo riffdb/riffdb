@@ -562,6 +562,9 @@ enum-value riffdb.v1.StorageScrubHealthState 2 STORAGE_SCRUB_HEALTH_STATE_RUNNIN
 enum-value riffdb.v1.StorageScrubHealthState 3 STORAGE_SCRUB_HEALTH_STATE_COMPLETE
 enum-value riffdb.v1.StorageScrubHealthState 4 STORAGE_SCRUB_HEALTH_STATE_FAILED
 enum-value riffdb.v1.StorageScrubHealthState 5 STORAGE_SCRUB_HEALTH_STATE_CANCELLED
+enum-value riffdb.v1.ValidationCode 10 VALIDATION_CODE_NOT_FOUND
+enum-value riffdb.v1.ValidationCode 11 VALIDATION_CODE_RETIRED
+enum-value riffdb.v1.ValidationCode 9 VALIDATION_CODE_ALREADY_EXISTS
 optional riffdb.v1.ArchiveRestoreObservation.stop_at_sequence AdminService.RestoreArchivedBackup:response:last-archived AdminService.RestoreArchivedBackup:response:at-sequence
 optional riffdb.v1.AuthenticatedHealth.storage_scrub AdminService.Health:response:authenticated AdminService.Health:response:scrub-failed
 optional riffdb.v1.CommandToolDiscoveryPage.next_cursor ContractService.DiscoverCommandTools:response:full-boundary-empty-exact-end ContractService.DiscoverCommandTools:response:full-boundary-limit-500-continuation

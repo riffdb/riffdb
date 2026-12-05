@@ -285,6 +285,9 @@ fn exact_closed_enum_registries_are_frozen() {
             ("VALIDATION_CODE_TOO_MANY_ITEMS", 6),
             ("VALIDATION_CODE_UNKNOWN_FIELD", 7),
             ("VALIDATION_CODE_DUPLICATE_FIELD", 8),
+            ("VALIDATION_CODE_ALREADY_EXISTS", 9),
+            ("VALIDATION_CODE_NOT_FOUND", 10),
+            ("VALIDATION_CODE_RETIRED", 11),
         ]
     );
     assert_eq!(
@@ -1005,10 +1008,35 @@ fn parse_schema_hash_fixture(source: &str) -> BTreeMap<(String, String), String>
         .collect()
 }
 
+/// Pre-WP-137 leaves an accepted decision changed incompatibly, each with the
+/// exact descriptor hash it was changed to.
+const ACCEPTED_PRE_WP137_BREAKS: &[(&str, &str, &str)] = &[
+    // ADR-0062 Amendment 2: the active contract version gains explicit
+    // presence; absent means the database has no active contract.
+    (
+        "field",
+        "riffdb.v1.ContractMismatchDetails.active_contract_version",
+        "2a9c11d41d3dfb6d218d4a844dd93de0fe9507a0ccfc72fd888c715d7e2ff491",
+    ),
+];
+
 #[test]
 fn pre_wp137_public_descriptor_surface_is_additively_compatible() {
     let baseline = parse_schema_hash_fixture(PRE_WP137_PUBLIC_SCHEMA_HASHES);
     let current = parse_schema_hash_fixture(PUBLIC_SCHEMA_HASHES);
+
+    // Each accepted break names a leaf the baseline holds under another
+    // hash; a stale or mistyped entry would excuse nothing and must fail.
+    for (kind, name, accepted_hash) in ACCEPTED_PRE_WP137_BREAKS {
+        let baseline_hash = baseline
+            .get(&((*kind).to_owned(), (*name).to_owned()))
+            .unwrap_or_else(|| panic!("accepted break is not a pre-WP-137 {kind}: {name}"));
+        assert_ne!(
+            baseline_hash.as_str(),
+            *accepted_hash,
+            "accepted break matches its pre-WP-137 baseline: {name}"
+        );
+    }
 
     for ((kind, name), baseline_hash) in baseline {
         let current_hash = current
@@ -1019,6 +1047,19 @@ fn pre_wp137_public_descriptor_surface_is_additively_compatible() {
             // encoded descriptors include field presence/type/number, enum
             // number, and RPC input/output/streaming shape respectively.
             "field" | "enum-value" | "oneof" | "rpc" => {
+                if let Some((_, _, accepted_hash)) =
+                    ACCEPTED_PRE_WP137_BREAKS
+                        .iter()
+                        .find(|(accepted_kind, accepted_name, _)| {
+                            *accepted_kind == kind && *accepted_name == name
+                        })
+                {
+                    assert_eq!(
+                        current_hash, accepted_hash,
+                        "pre-WP-137 {kind} differs from its accepted change: {name}"
+                    );
+                    continue;
+                }
                 assert_eq!(
                     current_hash, &baseline_hash,
                     "pre-WP-137 {kind} changed: {name}"

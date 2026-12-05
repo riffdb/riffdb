@@ -1869,6 +1869,14 @@ fn expected_enum_values() -> BTreeSet<String> {
             3,
             "RESOURCE_DISCOVERY_KIND_TEMPLATE",
         ),
+        // ADR-0050 backup-name amendment decision 3.
+        (
+            "riffdb.v1.ValidationCode",
+            9,
+            "VALIDATION_CODE_ALREADY_EXISTS",
+        ),
+        ("riffdb.v1.ValidationCode", 10, "VALIDATION_CODE_NOT_FOUND"),
+        ("riffdb.v1.ValidationCode", 11, "VALIDATION_CODE_RETIRED"),
     ]
     .into_iter()
     .map(|(enumeration, number, name)| format!("enum-value {enumeration} {number} {name}"))

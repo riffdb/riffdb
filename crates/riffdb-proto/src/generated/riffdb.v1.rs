@@ -5142,8 +5142,8 @@ pub mod validation_path_segment {
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ContractMismatchDetails {
-    #[prost(uint64, tag = "1")]
-    pub active_contract_version: u64,
+    #[prost(uint64, optional, tag = "1")]
+    pub active_contract_version: ::core::option::Option<u64>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CommandExecutionFailureDetails {
@@ -5289,6 +5289,9 @@ pub enum ValidationCode {
     TooManyItems = 6,
     UnknownField = 7,
     DuplicateField = 8,
+    AlreadyExists = 9,
+    NotFound = 10,
+    Retired = 11,
 }
 impl ValidationCode {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -5306,6 +5309,9 @@ impl ValidationCode {
             Self::TooManyItems => "VALIDATION_CODE_TOO_MANY_ITEMS",
             Self::UnknownField => "VALIDATION_CODE_UNKNOWN_FIELD",
             Self::DuplicateField => "VALIDATION_CODE_DUPLICATE_FIELD",
+            Self::AlreadyExists => "VALIDATION_CODE_ALREADY_EXISTS",
+            Self::NotFound => "VALIDATION_CODE_NOT_FOUND",
+            Self::Retired => "VALIDATION_CODE_RETIRED",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -5320,6 +5326,9 @@ impl ValidationCode {
             "VALIDATION_CODE_TOO_MANY_ITEMS" => Some(Self::TooManyItems),
             "VALIDATION_CODE_UNKNOWN_FIELD" => Some(Self::UnknownField),
             "VALIDATION_CODE_DUPLICATE_FIELD" => Some(Self::DuplicateField),
+            "VALIDATION_CODE_ALREADY_EXISTS" => Some(Self::AlreadyExists),
+            "VALIDATION_CODE_NOT_FOUND" => Some(Self::NotFound),
+            "VALIDATION_CODE_RETIRED" => Some(Self::Retired),
             _ => None,
         }
     }

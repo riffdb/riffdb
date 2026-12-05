@@ -526,12 +526,13 @@ enum RecoveryActionDto {
 
 enum PublicErrorDetailsDto {
     Validation { type: Const<"validation">, issues: Vec<ValidationIssueDto> },
-    ContractMismatch { type: Const<"contract_mismatch">, active_contract_version: U64String },
+    // Absent when the database has no active contract (ADR-0062 Amendment 2).
+    ContractMismatch { type: Const<"contract_mismatch">, active_contract_version: Option<U64String> },
     CommandExecutionFailed { type: Const<"command_execution_failed">, code: ExecutionFailureCodeDto },
 }
 
 struct ValidationIssueDto { code: ValidationCodeDto, path: Vec<ValidationPathSegmentDto> }
-enum ValidationCodeDto { MissingRequiredValue, TypeMismatch, InvalidValue, OutOfRange, TooLong, TooManyItems, UnknownField, DuplicateField }
+enum ValidationCodeDto { MissingRequiredValue, TypeMismatch, InvalidValue, OutOfRange, TooLong, TooManyItems, UnknownField, DuplicateField, AlreadyExists, NotFound, Retired }
 enum ValidationPathSegmentDto { Field { field_id: NonZeroU32 }, List { list_index: u32 } }
 enum ExecutionFailureCodeDto { ArithmeticFault, ResourceLimit }
 

@@ -1637,6 +1637,34 @@ fn public_error(command: CommandIdentity, error: &PublicError) -> Terminal {
         error.safe_message(),
         exit,
     );
+    if let PublicErrorDetails::ContractMismatch {
+        active_contract_version: None,
+    } = error.details()
+    {
+        // ADR-0062 Amendment 2: no version to refresh to; deploy one.
+        terminal.human = Ok(format!(
+            "{}: {}: no active contract; deploy one",
+            command.as_str(),
+            error.code(),
+        ));
+    }
+    if let PublicErrorDetails::Validation(issues) = error.details() {
+        // ADR-0050 backup-name amendment decision 3: name each value-free
+        // cause, so a refusal tells the operator which check failed.
+        let mut codes: Vec<&'static str> = Vec::new();
+        for issue in issues.as_slice() {
+            let code = issue.code().code();
+            if !codes.contains(&code) {
+                codes.push(code);
+            }
+        }
+        terminal.human = Ok(format!(
+            "{}: {}: {}",
+            command.as_str(),
+            error.code(),
+            codes.join(", ")
+        ));
+    }
     if let Some(remedy) = error.operator_remedy() {
         // ADR-0405 decision 9: name the supported command to run instead.
         terminal.human = Ok(format!(
@@ -2379,7 +2407,9 @@ impl Serialize for PublicErrorDto<'_> {
             } => {
                 map.serialize_entry(
                     "details",
-                    &ContractMismatchDetails(active_contract_version.get()),
+                    &ContractMismatchDetails(
+                        active_contract_version.map(riffdb_types::ContractVersion::get),
+                    ),
                 )?;
             }
             PublicErrorDetails::CommandExecutionFailed { code } => {
@@ -3963,13 +3993,17 @@ impl Serialize for ValidationPathItem<'_> {
     }
 }
 
-struct ContractMismatchDetails(u64);
+/// The active contract version, absent when the database has none
+/// (ADR-0062 Amendment 2).
+struct ContractMismatchDetails(Option<u64>);
 
 impl Serialize for ContractMismatchDetails {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(Some(2))?;
+        let mut map = serializer.serialize_map(None)?;
         map.serialize_entry("type", "contract_mismatch")?;
-        map.serialize_entry("active_contract_version", &self.0.to_string())?;
+        if let Some(version) = self.0 {
+            map.serialize_entry("active_contract_version", &version.to_string())?;
+        }
         map.end()
     }
 }
@@ -3987,6 +4021,64 @@ impl Serialize for ExecutionFailureDetails {
 
 #[cfg(test)]
 mod tests {
+
+    // ADR-0050 backup-name amendment decision 3: a name refusal prints its
+    // value-free cause in both renderings.
+    #[test]
+    fn a_backup_name_refusal_names_its_cause() {
+        for (code, text) in [
+            (
+                riffdb_client_rust::ValidationCode::AlreadyExists,
+                "already_exists",
+            ),
+            (riffdb_client_rust::ValidationCode::NotFound, "not_found"),
+            (riffdb_client_rust::ValidationCode::Retired, "retired"),
+        ] {
+            let path = riffdb_client_rust::ValidationPath::new(vec![ValidationPathSegment::Field(
+                riffdb_types::FieldId::new(3).expect("nonzero field"),
+            )])
+            .expect("bounded path");
+            let error = PublicError::validation(riffdb_client_rust::ValidationIssues::one(
+                riffdb_client_rust::ValidationIssue::new(code, path),
+            ));
+            let terminal = public_error(CommandIdentity::BackupRestore, &error);
+            assert_eq!(terminal.exit, 1);
+            assert_eq!(
+                terminal.human.as_deref().expect("human renders"),
+                format!("backup.restore: validation_failed: {text}")
+            );
+            let value: JsonValue =
+                serde_json::from_slice(terminal.json_bytes().expect("json renders")).expect("json");
+            assert_eq!(value["error"]["code"], "validation_failed");
+            assert_eq!(value["error"]["details"]["issues"][0]["code"], text);
+            assert_eq!(
+                value["error"]["details"]["issues"][0]["path"],
+                serde_json::json!([{"field_id": 3}])
+            );
+        }
+    }
+
+    // ADR-0062 Amendment 2: a mismatch with no active contract carries no
+    // version and tells the operator to deploy one.
+    #[test]
+    fn a_contract_mismatch_without_an_active_contract_says_to_deploy_one() {
+        let terminal = public_error(
+            CommandIdentity::BackupCreate,
+            &PublicError::no_active_contract(),
+        );
+        assert_eq!(terminal.exit, 1);
+        assert_eq!(
+            terminal.human.as_deref().expect("human renders"),
+            "backup.create: contract_mismatch: no active contract; deploy one"
+        );
+        let value: JsonValue =
+            serde_json::from_slice(terminal.json_bytes().expect("json renders")).expect("json");
+        assert_eq!(value["error"]["code"], "contract_mismatch");
+        assert_eq!(
+            value["error"]["details"],
+            serde_json::json!({"type": "contract_mismatch"})
+        );
+    }
 
     #[test]
     // req: REP-004
