@@ -3858,23 +3858,40 @@ pub(crate) mod fixture {
         }
     }
 
-    async fn propose(plane: &ControlPlane, proposed: ControlMembershipV1) -> bool {
+    /// How a formation attempt ended.
+    enum Formation {
+        /// Every voter is in the membership.
+        Formed,
+        /// This node stopped leading before formation finished; it resumes
+        /// from the membership it holds if it leads again.
+        NotLeading,
+        /// Formation cannot finish, and why.
+        Failed(String),
+    }
+
+    async fn propose(plane: &ControlPlane, proposed: ControlMembershipV1) -> Formation {
         // Bounded: the leader's first entry and each earlier change commit
-        // within a few heartbeats; each retry waits one tick.
+        // within a few heartbeats, and a new leader's writes are refused
+        // until its lease is credited though it already reports leading
+        // (OpenRaft answers NotLeader); each retry waits one tick.
         let mut tick = tokio::time::interval(Duration::from_millis(50));
         for _ in 0..1_000 {
             match plane.propose_membership(proposed.clone()).await {
-                Ok(()) => return true,
+                Ok(()) => return Formation::Formed,
                 Err(ControlPlaneError::MembershipInProgress) => {
                     tick.tick().await;
                 }
-                Err(_) => return false,
+                Err(ControlPlaneError::NotLeader) if plane.is_leader() => {
+                    tick.tick().await;
+                }
+                Err(ControlPlaneError::NotLeader) => return Formation::NotLeading,
+                Err(error) => return Formation::Failed(format!("propose: {error:?}")),
             }
         }
-        false
+        Formation::Failed("propose: still in progress".to_owned())
     }
 
-    async fn form(driver: &Driver, plane: &ControlPlane) -> bool {
+    async fn form(driver: &Driver, plane: &ControlPlane) -> Formation {
         let ids = driver
             .members
             .iter()
@@ -3887,16 +3904,16 @@ pub(crate) mod fixture {
         // already holds: a joint configuration needs only its final entry,
         // and a formed one nothing; it never shrinks back to itself.
         let Ok(view) = plane.membership() else {
-            return false;
+            return Formation::Failed("membership unreadable".to_owned());
         };
         let start = if view.is_joint() {
             2
         } else if view.voters() == ids {
-            return true;
+            return Formation::Formed;
         } else if view.voters() == me {
             0
         } else {
-            return false;
+            return Formation::Failed(format!("unexpected voters {:?}", view.voters()));
         };
         for (phase, configurations) in [
             vec![me.clone()],
@@ -3912,16 +3929,21 @@ pub(crate) mod fixture {
             // that are not yet running would stall the quorum the lease and
             // so every write depends on, and a new member's bootstrap is one.
             if phase == 1 && !caught_up(plane).await {
-                return false;
+                return if plane.is_leader() {
+                    Formation::Failed("learners never caught up".to_owned())
+                } else {
+                    Formation::NotLeading
+                };
             }
             let Ok(proposed) = ControlMembershipV1::new(configurations, members.clone()) else {
-                return false;
+                return Formation::Failed("invalid membership record".to_owned());
             };
-            if !propose(plane, proposed).await {
-                return false;
+            match propose(plane, proposed).await {
+                Formation::Formed => {}
+                ended => return ended,
             }
         }
-        true
+        Formation::Formed
     }
 
     /// Waits, bounded, until every learner holds the leader's log. False
@@ -4005,9 +4027,15 @@ pub(crate) mod fixture {
             if formed || !leading {
                 continue;
             }
-            if !form(driver, &plane).await {
-                observe(&format!("{PREFIX}\tform-failed"));
-                return;
+            match form(driver, &plane).await {
+                Formation::Formed => {}
+                // Formation resumes if this node leads again.
+                Formation::NotLeading => continue,
+                Formation::Failed(reason) => {
+                    observe(&format!("{PREFIX}\tform-failure\t{reason}"));
+                    observe(&format!("{PREFIX}\tform-failed"));
+                    return;
+                }
             }
             formed = true;
             let voters = plane
