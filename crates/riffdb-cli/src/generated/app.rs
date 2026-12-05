@@ -16876,7 +16876,7 @@ macro_rules! offline_storage_failure {
             error_type: "local",
             code: $code,
             message: $message,
-            storage_error: storage_error_kind_code(error.kind()),
+            storage_error: error.kind().as_str(),
             reason: reason.clone(),
             remedy: error.remedy().map(|remedy| remedy.as_str()),
             format_refusal: error.format_refusal().map(|refusal| {
@@ -17044,28 +17044,10 @@ struct OfflineStorageFailureView {
     error_type: &'static str,
     code: &'static str,
     message: &'static str,
-    storage_error: String,
+    storage_error: &'static str,
     reason: String,
     remedy: Option<&'static str>,
     format_refusal: Option<StorageFormatPreflightFailureView>,
-}
-
-/// Stable snake_case code of a closed, fieldless storage failure kind, from
-/// its variant name (`IncompatibleFormat` is `incompatible_format`).
-fn storage_error_kind_code(kind: impl std::fmt::Debug) -> String {
-    let name = format!("{kind:?}");
-    let mut code = String::with_capacity(name.len() + 4);
-    for (index, character) in name.chars().enumerate() {
-        if character.is_ascii_uppercase() {
-            if index > 0 {
-                code.push('_');
-            }
-            code.push(character.to_ascii_lowercase());
-        } else {
-            code.push(character);
-        }
-    }
-    code
 }
 
 fn retention_command(command: RetentionCommand) -> Terminal {

@@ -45,6 +45,23 @@ impl StorageErrorKind {
             Self::RequestConflict => "request identity conflicts with an existing lifecycle",
         }
     }
+
+    /// Stable snake_case code, as operator-facing refusals carry it in
+    /// `storage_error`. Renaming a variant never changes its code.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unavailable => "unavailable",
+            Self::CommitStatusUnknown => "commit_status_unknown",
+            Self::CorruptData => "corrupt_data",
+            Self::IncompatibleFormat => "incompatible_format",
+            Self::LimitExceeded => "limit_exceeded",
+            Self::InvariantViolation => "invariant_violation",
+            Self::SequenceExhausted => "sequence_exhausted",
+            Self::HistoryPruned => "history_pruned",
+            Self::RequestConflict => "request_conflict",
+        }
+    }
 }
 
 /// The closed operator remedy an [`StorageErrorKind::IncompatibleFormat`]
