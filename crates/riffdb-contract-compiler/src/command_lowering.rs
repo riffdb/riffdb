@@ -1602,12 +1602,14 @@ fn lower_locality(
     ) {
         Ok(locality) => (Some(locality), Some(aggregate_id)),
         Err(error) => {
-            // A bound names the binding whose derivation crossed it; any other
-            // refusal is a compiler invariant at the aggregate.
+            // The derivation-count bound is located at the binding whose
+            // derivation crossed it; every other refusal at the aggregate.
             let span = match error {
-                IrValidationError::LimitExceeded { maximum, .. } => {
-                    selected_spans.get(maximum).copied().unwrap_or(command.span)
-                }
+                IrValidationError::LimitExceeded {
+                    kind: "command conflict derivations",
+                    maximum,
+                    ..
+                } => selected_spans.get(maximum).copied().unwrap_or(command.span),
                 _ => aggregate_hir.span,
             };
             diagnostics.push(CompilerDiagnostic::from_ir_error(error, span));

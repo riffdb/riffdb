@@ -438,20 +438,16 @@ impl CommandPlan {
             derive_relationship_checks(&expressions, &bindings, &effect_paths, contract_schema)?;
         let unique_conflicts =
             derive_unique_conflicts(&expressions, &bindings, &effect_paths, contract_schema)?;
-        let distinct_conflict_derivations = conflict_derivations::validate_conflict_derivations(
+        let conflict_derivations::ConflictDerivations {
+            distinct: distinct_conflict_derivations,
+            per_element: conflict_derivations_per_element,
+        } = conflict_derivations::validate_conflict_derivations(
             &expressions,
             &bindings,
             collection_expansion.as_ref(),
             &locality,
             &unique_conflicts,
         )?;
-        let conflict_derivations_repeat_per_element =
-            conflict_derivations::derivations_repeat_per_element(
-                &bindings,
-                collection_expansion.as_ref(),
-                &locality,
-                &unique_conflicts,
-            )?;
 
         let mut plan = Self {
             command_id,
@@ -485,7 +481,7 @@ impl CommandPlan {
             },
             plan_hash: PlanHash::from_bytes([0; 32]),
             write_proofs: None,
-            conflict_derivations_repeat_per_element,
+            conflict_derivations_per_element,
             distinct_conflict_derivations,
             lifecycle: riffdb_types::OwnedCapacityLifecycleV1::default(),
         };
@@ -649,7 +645,7 @@ fn source_derived_command_outputs_bound(
     bindings: &[BindingPlan],
     decisions: &[CommandDecisionPlanV1],
     schema: &SchemaIr,
-) -> Result<(u64, u64), riffdb_types::exact_provider_budget_v1::BudgetUnavailable> {
+) -> Result<(u64, u64, usize), riffdb_types::exact_provider_budget_v1::BudgetUnavailable> {
     use crate::bundle::source_decode_sink::{
         source_fixed_vector_bound, source_growing_vector_bound,
     };
@@ -791,7 +787,7 @@ fn source_derived_command_outputs_bound(
         retained,
         source_growing_vector_bound::<UniqueConflictPlan>(uniques)?,
     )?;
-    Ok((retained, maximum_mode_clone))
+    Ok((retained, maximum_mode_clone, uniques))
 }
 
 // Exact number of expression roots contributed by one existing instruction.
@@ -1596,8 +1592,20 @@ fn source_command_constructor_heap_bound(
     };
     use riffdb_types::exact_provider_budget_v1::BudgetUnavailable;
     let add = |left: u64, right: u64| left.checked_add(right).ok_or(BudgetUnavailable);
-    let (mut retained, maximum_mode_clone) =
+    let (mut retained, maximum_mode_clone, uniques) =
         source_derived_command_outputs_bound(bindings, decisions, schema)?;
+    // Conflict-derivation validation retains one per-element flag per
+    // locality and unique-conflict derivation; its scratch is one sequential
+    // parent phase. Its expression dependency and comparison work is the
+    // shared leaf priced below.
+    let derivations = locality
+        .conflict_keys()
+        .len()
+        .checked_add(uniques)
+        .ok_or(BudgetUnavailable)?;
+    let (conflict_retained, conflict_parent) =
+        super::conflict_derivations::conflict_derivation_heap_bound(bindings.len(), derivations)?;
+    retained = add(retained, conflict_retained)?;
     retained = add(
         retained,
         riffdb_types::OwnedCapacityLifecycleV1::control_allocation_upper_bound()
@@ -1631,6 +1639,7 @@ fn source_command_constructor_heap_bound(
     let leaf = dependency.max(comparison);
     let mut parents =
         source_instruction_stream_parent_work_bound(bindings, common, decisions, schema)?;
+    parents = parents.max(conflict_parent);
     parents = parents.max(source_decision_validation_parent_work_bound(
         arena, bindings, common, decisions, schema,
     )?);

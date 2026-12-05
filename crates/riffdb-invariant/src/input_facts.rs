@@ -346,9 +346,10 @@ fn derive_target_facts_core(
             None => evaluate_partition(&mut evaluator, None)?,
         };
 
-        // One declared key per derivation instance: a derivation owned by a
-        // binding repeated in the collection template once per element, every
-        // other derivation once. The plan proves that total within
+        // One declared key per derivation instance: a per-element derivation
+        // (its owner is repeated in the collection template, or it reads the
+        // collection element) once per element, every other derivation once.
+        // The plan proves that total within
         // MAX_COMMAND_DECLARED_CONFLICT_KEYS_V1; duplicates are removed when
         // the keys are canonicalized for acquisition (ADR-0177 decision 2).
         let derivations = plan
@@ -361,20 +362,16 @@ fn derive_target_facts_core(
                     .iter()
                     .map(|derivation| (derivation.schema(), derivation.expressions())),
             )
-            .zip(
-                plan.conflict_derivations_repeat_per_element()
-                    .iter()
-                    .copied(),
-            )
+            .zip(plan.conflict_derivations_per_element().iter().copied())
             .collect::<Vec<_>>();
         if plan.locality().conflict_keys().len() + plan.unique_conflicts().len()
-            != plan.conflict_derivations_repeat_per_element().len()
+            != plan.conflict_derivations_per_element().len()
         {
             return Err(EvaluationError::Integrity);
         }
         let mut declared_conflict_keys = Vec::new();
         let mut declare = |element: Option<&CanonicalValue>,
-                           repeated: bool,
+                           per_element: bool,
                            keys: &mut Vec<ConflictKey>|
          -> Result<(), EvaluationError> {
             let values = NormalizedInputValues {
@@ -383,8 +380,8 @@ fn derive_target_facts_core(
                 selected_placeholders: &selected_placeholders,
             };
             let mut evaluation = evaluator.batch(&values);
-            for ((schema, expressions), derivation_repeats) in &derivations {
-                if *derivation_repeats != repeated {
+            for ((schema, expressions), derivation_per_element) in &derivations {
+                if *derivation_per_element != per_element {
                     continue;
                 }
                 let components = expressions

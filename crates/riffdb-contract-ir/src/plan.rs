@@ -1755,8 +1755,8 @@ pub struct CommandPlan {
     plan_hash: PlanHash,
     write_proofs: Option<Vec<crate::WriteProof>>,
     /// Derived at construction, never encoded: whether each locality and then
-    /// each unique-conflict derivation is owned by a repeated binding.
-    conflict_derivations_repeat_per_element: Vec<bool>,
+    /// each unique-conflict derivation is evaluated once per element.
+    conflict_derivations_per_element: Vec<bool>,
     /// Derived at construction, never encoded: distinct conflict derivations.
     distinct_conflict_derivations: usize,
     lifecycle: riffdb_types::OwnedCapacityLifecycleV1,
@@ -2417,13 +2417,15 @@ impl CommandPlan {
         self.maximum_mutation_instances
     }
     /// Whether each locality conflict derivation, then each unique-conflict
-    /// derivation, in plan order, is owned by a binding repeated once per
-    /// collection element. A command declares a repeated derivation's key
-    /// once per element and every other derivation's key once, which the
-    /// plan proves within `MAX_COMMAND_DECLARED_CONFLICT_KEYS_V1`.
+    /// derivation, in plan order, is evaluated once per collection element:
+    /// its owner binding is repeated in the collection template, or one of
+    /// its expressions reads the collection element. A command declares such
+    /// a derivation's key once per element and every other derivation's key
+    /// once, which the plan proves within
+    /// `MAX_COMMAND_DECLARED_CONFLICT_KEYS_V1`.
     #[must_use]
-    pub fn conflict_derivations_repeat_per_element(&self) -> &[bool] {
-        &self.conflict_derivations_repeat_per_element
+    pub fn conflict_derivations_per_element(&self) -> &[bool] {
+        &self.conflict_derivations_per_element
     }
     /// Distinct conflict-key derivations after canonical deduplication, the
     /// count ADR-0177 decision 2 bounds at `MAX_COMMAND_CONFLICT_KEYS_V1`.
@@ -2710,11 +2712,11 @@ impl CommandPlan {
     }
 }
 
-fn validate_collection_conflict_instances(
+fn validate_collection_conflict_instances<'a>(
     expansion: &CollectionExpansionPlanV1,
     expressions: &ExpressionArena,
     locality: &LocalityPlan,
-    distinct_derivations: &[&[ExprId]],
+    mut distinct_derivations: impl Iterator<Item = &'a [ExprId]>,
 ) -> Result<(), IrValidationError> {
     let derivation_instances = |derivation: &[ExprId]| -> Result<usize, IrValidationError> {
         let element_dependent = derivation.iter().try_fold(false, |dependent, expression| {
@@ -2732,15 +2734,13 @@ fn validate_collection_conflict_instances(
             1
         })
     };
-    let maximum = distinct_derivations
-        .iter()
-        .try_fold(0usize, |total, derivation| {
-            total.checked_add(derivation_instances(derivation)?).ok_or(
-                IrValidationError::SizeOverflow {
-                    kind: "collection command conflict keys",
-                },
-            )
-        })?;
+    let maximum = distinct_derivations.try_fold(0usize, |total, derivation| {
+        total.checked_add(derivation_instances(derivation)?).ok_or(
+            IrValidationError::SizeOverflow {
+                kind: "collection command conflict keys",
+            },
+        )
+    })?;
     checked_len(
         "collection command conflict keys",
         maximum,

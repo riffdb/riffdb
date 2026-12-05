@@ -123,7 +123,7 @@ riffdb_types::inspect_owned_capacity_struct_v1!(CommandPlan {
         required_capability,
         plan_hash,
         write_proofs,
-        conflict_derivations_repeat_per_element,
+        conflict_derivations_per_element,
         distinct_conflict_derivations
     ],
     inline: [],

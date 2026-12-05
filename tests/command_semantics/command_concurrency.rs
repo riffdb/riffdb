@@ -310,6 +310,84 @@ fn many_duplicate_conflict_derivations_commit_as_one_key_through_redb() {
     database.assert_singleton_items_present(&reopened, &item_ids);
 }
 
+/// A top-level binding's unique-key derivation can read the collection
+/// element: `RelabelUser` mutates one user outside the loop and overwrites its
+/// unique email from each tag. The derivation is evaluated per element, so
+/// the command commits and locks every element's unique email key, not only
+/// the keys of bindings inside the loop (ADR-0177 decision 2).
+// req: BLK-026
+#[test]
+fn an_outer_unique_field_written_in_the_loop_locks_every_elements_unique_key() {
+    let database = UniqueUserDatabase::create("relabel-outer-unique");
+    let ports = database.open();
+    let user = [0x46; 16];
+    let setup = [
+        database.prepare_organization(&ports),
+        database.prepare(
+            &ports,
+            user,
+            "original@example.test",
+            "create-relabel-user",
+            0x66,
+            0x58,
+        ),
+    ];
+    let relabel = database.prepare_relabel(
+        &ports,
+        user,
+        &[([0x47; 16], "first-tag"), ([0x48; 16], "second-tag")],
+        "relabel-user",
+        0x67,
+        0x59,
+    );
+    let coordinator = start_coordinator_with_notifications(
+        ports,
+        Arc::new(FixedAdmissionClock::new(command_timestamp())),
+        Arc::new(IncrementingProvenanceSource::new(0x76)),
+        Arc::new(RecordingApplicationCommitNotifications::default()),
+    );
+    let executor = coordinator.command_executor();
+    let relabeled = runtime().block_on(async {
+        for preparation in setup {
+            let result = executor
+                .reserve_capacity()
+                .await
+                .expect("reserve relabel setup")
+                .submit(preparation)
+                .expect("submit relabel setup")
+                .completion()
+                .await
+                .expect("complete relabel setup");
+            assert!(matches!(result, CommandExecutionResult::Committed(_)));
+        }
+        executor
+            .reserve_capacity()
+            .await
+            .expect("reserve relabel")
+            .submit(relabel)
+            .expect("submit relabel")
+            .completion()
+            .await
+            .expect("complete relabel")
+    });
+    let CommandExecutionResult::Committed(relabeled) = relabeled else {
+        panic!("relabel with an element-dependent outer unique key must commit");
+    };
+    let locked = relabeled.stored_outcome().conflict_hashes();
+    for email in ["first-tag", "second-tag"] {
+        assert!(
+            locked.contains(&database.relabel_unique_email_conflict_hash(email)),
+            "the element's unique email key {email} is locked"
+        );
+    }
+    // The aggregate key plus one unique email key per element.
+    assert_eq!(locked.len(), 3);
+    drop(executor);
+    coordinator.shutdown().expect("drain relabel coordinator");
+    let reopened = database.open();
+    database.assert_user_email(&reopened, user, "second-tag");
+}
+
 #[test]
 fn initialized_transition_revalidates_absent_and_present_races_without_stale_conversion() {
     let database = BulkRowsDatabase::create("initialized-transition-races");

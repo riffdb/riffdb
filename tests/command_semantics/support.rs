@@ -69,9 +69,14 @@ contract UniqueUsers version 1 {
     unique user_email (organization_id, email)
     delete_policy no_inbound
   }
+  entity Tag {
+    key (organization_id: uuid, tag_id: uuid)
+    field label: string<128>
+  }
   aggregate Users {
     root Organization
     child User
+    child Tag
     partition_by organization_id
     conflict_key (organization_id)
   }
@@ -117,6 +122,21 @@ contract UniqueUsers version 1 {
         else DeleteUserMissing { user_id: user_id }
     }
     return UsersDeleted {}
+  }
+  bulk command RelabelUser {
+    input idempotency_key: string<128>
+    input organization_id: uuid
+    input user_id: uuid
+    input tags: list<Tag, 1..8>
+    idempotency_key idempotency_key
+    mutate User(organization_id, user_id) as user
+      else RelabelUserMissing { user_id: user_id }
+    for tag in tags {
+      create Tag(organization_id, tag.tag_id) as stored_tag else TagExists {}
+      set stored_tag.label = tag.label
+      overwrite user.email = tag.label
+    }
+    return Relabeled {}
   }
 }
 "#;
@@ -1644,6 +1664,92 @@ impl UniqueUserDatabase {
                 audited: true,
             },
         )
+    }
+
+    /// Prepares `RelabelUser`: the top-level user's unique email is written
+    /// from each collection element, so its unique-key derivation depends on
+    /// the element although its owner binding is outside the loop.
+    pub(crate) fn prepare_relabel(
+        &self,
+        ports: &RedbOperationalPorts,
+        user_id: [u8; 16],
+        tags: &[([u8; 16], &str)],
+        caller_key: &str,
+        digest_seed: u8,
+        request_seed: u8,
+    ) -> CommandExecutionPreparation {
+        let plan = self.command_plan("RelabelUser");
+        let tag_schema = self
+            .checked_bundle
+            .bundle()
+            .schema()
+            .entities()
+            .iter()
+            .find(|entity| entity.name() == "Tag")
+            .expect("Tag entity schema")
+            .record();
+        let tags = tags
+            .iter()
+            .map(|(tag_id, label)| {
+                CanonicalValue::Record(input_record(
+                    tag_schema,
+                    [
+                        ("organization_id", CanonicalValue::Uuid(ORGANIZATION_ID)),
+                        ("tag_id", CanonicalValue::Uuid(*tag_id)),
+                        (
+                            "label",
+                            CanonicalValue::string(*label).expect("bounded label"),
+                        ),
+                    ],
+                ))
+            })
+            .collect::<Vec<_>>();
+        let input = input_record(
+            plan.input().record(),
+            [
+                (
+                    "idempotency_key",
+                    CanonicalValue::string(caller_key).expect("bounded caller key"),
+                ),
+                ("organization_id", CanonicalValue::Uuid(ORGANIZATION_ID)),
+                ("user_id", CanonicalValue::Uuid(user_id)),
+                (
+                    "tags",
+                    CanonicalValue::List(CanonicalList::new(tags).expect("bounded tag list")),
+                ),
+            ],
+        );
+        self.prepare_checked_user_command(
+            ports,
+            plan,
+            input,
+            UniqueCommandAttempt {
+                caller_key,
+                digest_seed,
+                request_seed,
+                audited: true,
+            },
+        )
+    }
+
+    /// Hash of the `user_email` unique-key conflict key `RelabelUser` derives
+    /// for `email`.
+    pub(crate) fn relabel_unique_email_conflict_hash(
+        &self,
+        email: &str,
+    ) -> riffdb_types::ConflictKeyHash {
+        let plan = self.command_plan("RelabelUser");
+        let [unique] = plan.unique_conflicts() else {
+            panic!("RelabelUser derives one unique-key conflict");
+        };
+        let key = unique
+            .schema()
+            .encode_conflict(&[
+                CanonicalValue::Uuid(ORGANIZATION_ID),
+                CanonicalValue::string(email).expect("bounded email"),
+            ])
+            .expect("unique email conflict key");
+        riffdb_types::hash_conflict_key(key.as_bytes())
     }
 
     #[allow(clippy::too_many_arguments)]
