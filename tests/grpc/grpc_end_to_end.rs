@@ -1538,6 +1538,12 @@ impl MaintenanceRoute {
 }
 
 impl GrpcLifecycleRoute for MaintenanceRoute {
+    /// The mocked retry, recovery and maintenance states cannot
+    /// authenticate an ordinary caller before admission.
+    fn serving_security_context(&self) -> Option<CheckedGrpcSecurityContext> {
+        None
+    }
+
     fn admit_authenticated(
         &self,
         _operation: ServiceOperationV1,
@@ -1668,6 +1674,10 @@ impl riffdb_service::ContractMigrationApplication for DeniedContractMigrationSer
 }
 
 impl GrpcLifecycleRoute for ActiveRoute {
+    fn serving_security_context(&self) -> Option<CheckedGrpcSecurityContext> {
+        Some(self.security.clone())
+    }
+
     fn admit_authenticated(
         &self,
         operation: ServiceOperationV1,

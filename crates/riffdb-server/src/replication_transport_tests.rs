@@ -310,6 +310,10 @@ struct Route {
 }
 /// An epoch-vote handler the structural tests never reach.
 impl GrpcLifecycleRoute for Route {
+    fn serving_security_context(&self) -> Option<CheckedGrpcSecurityContext> {
+        None
+    }
+
     fn admit_replication(&self) -> Option<Arc<dyn ReplicationApplication>> {
         self.ready
             .load(Ordering::Acquire)

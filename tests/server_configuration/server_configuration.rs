@@ -346,15 +346,32 @@ fn hosted_mcp_selects_a_named_database_before_authentication() -> TestResult<()>
     clear_server_environment(&mut command);
     command.arg("--config").arg(config);
     run_to_readiness_with(command, || {
-        assert_hosted_mcp_status(mcp_address, &[], 404)?;
-        assert_hosted_mcp_status(
-            mcp_address,
-            &[("riffdb-database", "alpha"), ("riffdb-database", "beta")],
-            404,
-        )?;
-        assert_hosted_mcp_status(mcp_address, &[("riffdb-database", "INVALID")], 404)?;
-        assert_hosted_mcp_status(mcp_address, &[("riffdb-database", "unknown")], 404)?;
-        assert_hosted_mcp_status(mcp_address, &[("riffdb-database", "alpha")], 401)?;
+        // ADR-0391 Amendment 1 decision 5: a selector that selects no
+        // database gets exactly the answer a known alias gets with no
+        // credential, so an anonymous caller cannot list the aliases.
+        let known = hosted_mcp_response(mcp_address, &[("riffdb-database", "alpha")])?;
+        if known.status != 401 {
+            return Err(format!(
+                "hosted MCP answered {} for alpha, expected 401",
+                known.status
+            )
+            .into());
+        }
+        for selector in [
+            &[][..],
+            &[("riffdb-database", "alpha"), ("riffdb-database", "beta")][..],
+            &[("riffdb-database", "INVALID")][..],
+            &[("riffdb-database", "unknown")][..],
+        ] {
+            let answer = hosted_mcp_response(mcp_address, selector)?;
+            if answer != known {
+                return Err(format!(
+                    "hosted MCP selector {selector:?} answered {answer:?}, not the \
+                     known alias's {known:?}"
+                )
+                .into());
+            }
+        }
         Ok(())
     })
     .map(|_| ())
@@ -738,11 +755,18 @@ fn reserve_loopback_address() -> TestResult<SocketAddr> {
     Ok(address)
 }
 
-fn assert_hosted_mcp_status(
+/// One hosted MCP answer: status, headers without `Date`, and body.
+#[derive(Debug, PartialEq, Eq)]
+struct HostedMcpResponse {
+    status: u16,
+    headers: Vec<String>,
+    body: String,
+}
+
+fn hosted_mcp_response(
     address: SocketAddr,
     headers: &[(&str, &str)],
-    expected: u16,
-) -> TestResult<()> {
+) -> TestResult<HostedMcpResponse> {
     let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(2))?;
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
@@ -758,16 +782,25 @@ fn assert_hosted_mcp_status(
 
     let mut response = String::new();
     stream.read_to_string(&mut response)?;
-    let status = response
-        .lines()
+    let (head, body) = response
+        .split_once("\r\n\r\n")
+        .ok_or("hosted MCP returned no header terminator")?;
+    let mut lines = head.split("\r\n");
+    let status = lines
         .next()
         .and_then(|line| line.split_ascii_whitespace().nth(1))
         .and_then(|value| value.parse::<u16>().ok())
         .ok_or("hosted MCP returned an invalid HTTP status line")?;
-    if status != expected {
-        return Err(format!("hosted MCP returned status {status}, expected {expected}").into());
-    }
-    Ok(())
+    let mut headers: Vec<String> = lines
+        .map(str::to_ascii_lowercase)
+        .filter(|line| !line.starts_with("date:"))
+        .collect();
+    headers.sort();
+    Ok(HostedMcpResponse {
+        status,
+        headers,
+        body: body.to_owned(),
+    })
 }
 
 struct ProcessPaths {

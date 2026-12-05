@@ -7,9 +7,20 @@ projections, outbox, health state, and recovery boundary.
 ## Selection occurs before authentication
 
 Every public connection selects a canonical database alias before its
-credential is authenticated. A credential is bound to one database audience
-and cannot authorize another alias. The server does not fall back to a default
-database when an explicit selection is unknown or malformed.
+credential is authenticated, because each database authenticates against its
+own capabilities. A credential is bound to one database audience and cannot
+authorize another alias. The server does not fall back to a default database
+when an explicit selection is unknown or malformed.
+
+A selection that selects no database is answered as a failed authentication,
+exactly as a known alias without a credential is answered: an unknown alias, a
+malformed one, a duplicated `riffdb-database` selector, or no selector while
+the process hosts several databases. gRPC answers `UNAUTHENTICATED`, and REST
+and hosted MCP answer `401`. An anonymous caller therefore cannot list the
+aliases a process hosts. A known alias whose database cannot authenticate yet
+(before bootstrap, while starting or stopping, during offline maintenance, or in
+recovery) still answers gRPC `StorageUnavailable`, so its own clients retry
+through that window. See [Errors and Outcomes](../reference/ERRORS.md).
 
 Public paths select the alias as follows:
 

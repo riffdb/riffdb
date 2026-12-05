@@ -3452,6 +3452,10 @@ mod tests {
     }
 
     impl GrpcLifecycleRoute for RecordingRoute {
+        fn serving_security_context(&self) -> Option<CheckedGrpcSecurityContext> {
+            None
+        }
+
         fn try_acquire_cutover_permit(
             &self,
             class: riffdb_types::CutoverHoldClassV1,

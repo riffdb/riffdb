@@ -146,6 +146,11 @@ path = "../../tests/grpc/structural_validation.rs"
 harness = false
 
 [[test]]
+name = "anonymous_lifecycle_probes"
+path = "../../tests/grpc/anonymous_lifecycle_probes.rs"
+harness = false
+
+[[test]]
 name = "remote_deployment_rotation"
 path = "../../tests/remote_deployment_rotation.rs"
 harness = false

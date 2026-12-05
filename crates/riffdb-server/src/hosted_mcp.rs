@@ -19,6 +19,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, State};
+use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, WWW_AUTHENTICATE};
 use axum::http::{Request, Response, StatusCode};
 use axum::routing::any;
 use futures_util::stream::FuturesUnordered;
@@ -854,29 +855,42 @@ async fn proxy(
         .insert(riffdb_api_mcp::HostedRequestDeadline::new(arrival_deadline));
     let mut values = request.headers().get_all(DATABASE_METADATA_KEY).iter();
     let selected = values.next();
-    if values.next().is_some() {
-        return database_route_rejection();
-    }
+    let duplicated = values.next().is_some();
     let singleton = routes
         .configured
         .read()
         .is_ok_and(|configured| configured.len() == 1);
-    let selected_entry =
-        |entry: &HostedMcpRouteEntry| (entry.registration.clone(), entry.slot.cutover_route());
-    let registration = match routes.active.read() {
-        Ok(routes) => match selected {
-            Some(value) => value
-                .to_str()
-                .ok()
-                .and_then(|value| DatabaseAlias::new(value).ok())
-                .and_then(|alias| routes.get(&alias).map(selected_entry)),
-            None if singleton => routes.values().next().map(selected_entry),
-            None => None,
-        },
-        Err(_) => None,
+    let alias = match selected {
+        _ if duplicated => None,
+        Some(value) => value
+            .to_str()
+            .ok()
+            .and_then(|value| DatabaseAlias::new(value).ok()),
+        None if singleton => routes
+            .configured
+            .read()
+            .ok()
+            .and_then(|configured| configured.iter().next().cloned()),
+        None => None,
     };
+    let Some(alias) = alias.filter(|alias| {
+        routes
+            .configured
+            .read()
+            .is_ok_and(|configured| configured.contains(alias))
+    }) else {
+        return unselected_database_rejection(&routes, peer, auth, request).await;
+    };
+    let registration = routes.active.read().ok().and_then(|active| {
+        active
+            .get(&alias)
+            .map(|entry| (entry.registration.clone(), entry.slot.cutover_route()))
+    });
+    // A configured database that has no active route yet cannot
+    // authenticate, so it keeps its own answer (ADR-0391 Amendment 1
+    // decision 5, "what remains distinguishable").
     let Some((registration, cutover_route)) = registration else {
-        return database_route_rejection();
+        return inactive_database_rejection();
     };
     // While a committed cutover swaps this database's generation the request
     // waits here, without holding a thread, at most until its own deadline;
@@ -907,11 +921,56 @@ async fn proxy(
     }
 }
 
-fn database_route_rejection() -> Response<Body> {
+/// The answer for a configured database whose hosted MCP route is not
+/// active, so it cannot authenticate yet.
+fn inactive_database_rejection() -> Response<Body> {
     Response::builder()
         .status(StatusCode::NOT_FOUND)
         .body(Body::empty())
         .expect("the static MCP route rejection response is valid")
+}
+
+/// The answer to a request whose `riffdb-database` selector selects no
+/// database: absent among several, duplicated, malformed or unknown.
+///
+/// ADR-0391 Amendment 1 decision 5: it is exactly the answer a known alias
+/// gets with no credential, because no credential can authenticate against a
+/// database that is not selected. Every `Authorization` header is removed and
+/// the request goes through an active database's own pre-authentication
+/// pipeline, which answers its origin, method, authority and rate checks and
+/// then refuses the missing credential. Without a credential it can reach
+/// nothing past that refusal, so no database is touched.
+async fn unselected_database_rejection(
+    routes: &HostedMcpRoutes,
+    peer: SocketAddr,
+    auth: Option<Arc<crate::connection_auth::ConnectionAuthState>>,
+    mut request: Request<Body>,
+) -> Response<Body> {
+    while request.headers_mut().remove(AUTHORIZATION).is_some() {}
+    let registration = routes.active.read().ok().and_then(|active| {
+        active
+            .values()
+            .next()
+            .map(|entry| entry.registration.clone())
+    });
+    let Some(registration) = registration else {
+        return Response::builder()
+            .status(StatusCode::UNAUTHORIZED)
+            .header(CACHE_CONTROL, "no-store")
+            .header(WWW_AUTHENTICATE, "Bearer")
+            .body(Body::empty())
+            .expect("the static MCP authentication refusal is valid");
+    };
+    let Ok(mut connection) = registration.service_for_peer(peer) else {
+        return Response::builder()
+            .status(StatusCode::FORBIDDEN)
+            .body(Body::empty())
+            .expect("the static MCP peer rejection response is valid");
+    };
+    match crate::connection_auth::scope_connection_auth(auth, connection.call(request)).await {
+        Ok(response) => response.map(Body::new),
+        Err(never) => match never {},
+    }
 }
 
 fn classify_completion(

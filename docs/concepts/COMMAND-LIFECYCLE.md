@@ -8,7 +8,8 @@ client, CLI, gRPC, or MCP.
 ## 1. Select and validate
 
 The request selects a database before authentication. The service authenticates
-the database-bound credential, resolves the exact active contract and command,
+the database-bound credential before it answers whether the database is ready,
+resolves the exact active contract and command,
 materializes values under that schema, enforces request limits, and authorizes
 the named operation and derived scope.
 

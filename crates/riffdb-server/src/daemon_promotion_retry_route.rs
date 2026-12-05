@@ -85,6 +85,13 @@ impl RetryRoute {
 }
 
 impl GrpcLifecycleRoute for RetryRoute {
+    /// The promotion retry route admits one retried promotion and no
+    /// ordinary request, so it has no serving context (ADR-0391 Amendment 1
+    /// decision 2).
+    fn serving_security_context(&self) -> Option<CheckedGrpcSecurityContext> {
+        None
+    }
+
     fn admit_follower_promotion(&self) -> Option<Arc<dyn FollowerPromotionApplication>> {
         self.admission
             .lock()

@@ -431,9 +431,9 @@ are not part of the `v0.2.5` artifacts.
   `CreateCapability` with a bearer credential now verifies it before decoding
   the body, and the replication RPCs verify the credential before reading the
   body. Bootstrap `CreateCapability` checks the loopback peer and the token's
-  canonical form before decoding. Readiness admission runs before authentication on
-  every such RPC, so an unadmitted route answers `StorageUnavailable` without
-  reading the body. There are two permanent, named exceptions: the
+  canonical form before decoding. On a database that can authenticate,
+  authentication runs before readiness admission (ADR-0391 Amendment 1), and an
+  unadmitted route answers `StorageUnavailable` without reading the body. There are two permanent, named exceptions: the
   unauthenticated `Health` probe, and `RestoreOfflineBackup` and
   `RestoreArchivedBackup` (ADR-0394), which refuse a missing credential before
   decoding but validate the body before verifying a presented credential,
@@ -1099,6 +1099,25 @@ are not part of the `v0.2.5` artifacts.
   `delete` beside the loop, for example of another aggregate's row beside a
   folder's cascade, failed with an unlocated internal `RDB-C023` at the
   command name; it is now `RDB-C045` at that delete.
+- **Wire change: authentication precedes readiness, and an unselected database
+  is an authentication failure (ADR-0391 Amendment 1).** On gRPC an anonymous
+  `Execute` answered `UNAUTHENTICATED` on a `Ready` database but
+  `StorageUnavailable` on one still awaiting its first contract, so a caller
+  without a credential could tell the two apart. Every `riffdb.v1`,
+  `riffdb.app.v1`, offline-maintenance and contract-migration RPC on a database
+  in `DeploymentRequired`, `Ready` or `Exhausted` now authenticates first: a
+  missing or unauthenticatable credential gets the same `UNAUTHENTICATED` in
+  each stage, and an authenticated caller gets the admission answer it got
+  before. A `riffdb-database` selector that selects no database (unknown,
+  malformed, duplicated, or absent while several databases are hosted) now gets
+  that same answer: gRPC `UNAUTHENTICATED` where it was `StorageUnavailable`,
+  and hosted MCP `401` where it was `404`. REST already answered `401`. A known
+  alias whose database cannot authenticate yet (before bootstrap, while starting
+  or stopping, during offline maintenance, in recovery) still answers
+  `StorageUnavailable`, and hosted MCP keeps `404` for a configured database
+  whose route is not active yet. Unauthenticated health is unchanged. No proto,
+  stored byte or registry value changes. See `docs/reference/ERRORS.md`,
+  `docs/security.md` and `docs/operations/MULTIPLE-DATABASES.md`.
 
 ## Product Binaries
 

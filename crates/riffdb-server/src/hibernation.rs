@@ -334,6 +334,10 @@ impl CredentialAuthenticator for HibernatableDatabaseRoute {
 }
 
 impl GrpcLifecycleRoute for HibernatableDatabaseRoute {
+    fn serving_security_context(&self) -> Option<CheckedGrpcSecurityContext> {
+        self.ensure_active()?.lifecycle.serving_security_context()
+    }
+
     fn admit_follower_promotion(&self) -> Option<Arc<dyn FollowerPromotionApplication>> {
         self.ensure_active()?.lifecycle.admit_follower_promotion()
     }

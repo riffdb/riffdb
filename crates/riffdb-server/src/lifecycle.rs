@@ -406,6 +406,19 @@ impl ProductionLifecycleRoute {
 }
 
 impl GrpcLifecycleRoute for ProductionLifecycleRoute {
+    fn serving_security_context(&self) -> Option<CheckedGrpcSecurityContext> {
+        // ADR-0391 Amendment 1 decision 1: a database past bootstrap that can
+        // authenticate an ordinary caller authenticates before admission.
+        let serving = matches!(
+            self.lock_state().model.stage,
+            LifecycleStage::DeploymentRequired | LifecycleStage::Ready | LifecycleStage::Exhausted
+        );
+        if !serving {
+            return None;
+        }
+        self.security_context()
+    }
+
     fn admit_follower_promotion(
         &self,
     ) -> Option<Arc<dyn riffdb_service::FollowerPromotionApplication>> {

@@ -48,12 +48,33 @@ Rust client reports it as `ClientError::Public` with kind `Validation`, and no
 retry helper retries it. Symbolic `riffdb.app.v1` RPCs keep their
 `InvalidRequest` (`RDB-APP-0001`) application error envelope instead.
 
-Database selection, readiness admission, and authentication run, in that order,
-before this check. On an authenticated RPC, an unauthenticated caller receives
-`UNAUTHENTICATED`: the server verifies the bearer credential before it reads
-the `grpc-timeout` header or decodes the body, so a caller without a valid
+Database selection, authentication, and readiness admission run, in that
+order, before this check. On an authenticated RPC, an unauthenticated caller
+receives `UNAUTHENTICATED`: the server verifies the bearer credential before it
+reads the `grpc-timeout` header or decodes the body, so a caller without a valid
 credential cannot use this error to test whether a body or header is valid.
 This covers the application session, replication, and `CreateCapability`.
+
+A database that can authenticate is one in `DeploymentRequired`, `Ready` or
+`Exhausted`, including a `Ready` database whose runtime is not routing yet. On
+it, every `riffdb.v1`, `riffdb.app.v1`, offline-maintenance and
+contract-migration RPC authenticates the caller before readiness admission
+(`ADR-0391` Amendment 1). A caller with no credential, or with one the database
+cannot authenticate, receives `UNAUTHENTICATED` with the fixed message
+`authentication failed` and no details (the `riffdb.app.v1` application error
+envelope on those RPCs). The answer is the same in all three stages, so an
+anonymous caller cannot tell a `Ready` database from one still awaiting its
+first contract. Authentication writes nothing: no receipt, audit record or
+idempotency record.
+
+A `riffdb-database` selector that selects no database is answered as a failed
+authentication: an unknown alias, a malformed one, a duplicated selector, or no
+selector while the process hosts several databases. gRPC answers
+`UNAUTHENTICATED` with the fixed message and no details, and REST and hosted
+MCP answer `401` with the same body a known alias without a credential gets, so
+an anonymous caller cannot list a process's aliases. A malformed alias is not a
+validation error. The Rust and Python SDKs, the CLI and stdio MCP refuse a
+malformed alias locally before sending.
 Bootstrap `CreateCapability` authenticates by checking the loopback peer and
 the canonical form of the bootstrap token, and both checks run before the body
 is decoded. While bootstrap is still open, a bootstrap whose token does not
@@ -61,9 +82,14 @@ match the completed bootstrap receives the typed bootstrap-conflict result;
 once a contract is active, any bootstrap request receives `StorageUnavailable`
 before its body is decoded.
 
-A database route that has not admitted the operation answers
-`StorageUnavailable` before authenticating or reading the body, so an
-authenticated caller learns nothing about a body the route would not accept.
+A database that cannot authenticate yet answers `StorageUnavailable` before
+authenticating or reading the body: before bootstrap, while starting or
+stopping, with its store offline for maintenance, and in recovery mode. A known
+alias whose database is in one of those states therefore still answers
+`StorageUnavailable`. On a database that can authenticate, an authenticated
+caller whose operation the route has not admitted receives `StorageUnavailable`
+without the body being read, so it learns nothing about a body the route would
+not accept.
 One cause has its own answer: a bootstrapped database with no active contract
 refuses every offline-maintenance RPC (create, restore, archive restore,
 retire, scrub and operation status) with the non-retryable `ContractMismatch`

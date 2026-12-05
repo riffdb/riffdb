@@ -200,6 +200,17 @@ pub trait GrpcLifecycleRoute: Send + Sync {
     /// admissible. Initializing and stopped routes return no context.
     fn security_context(&self) -> Option<CheckedGrpcSecurityContext>;
 
+    /// Returns the security context every request is authenticated against
+    /// before any readiness admission, or `None` where this route cannot
+    /// authenticate an ordinary caller yet.
+    ///
+    /// ADR-0391 Amendment 1: a database in `DeploymentRequired`, `Ready` or
+    /// `Exhausted` returns its context (decision 1). Before bootstrap, while
+    /// initializing or stopped, with the store offline for maintenance, and
+    /// in recovery it returns `None`, and admission answers first (decision
+    /// 2). It never admits anything.
+    fn serving_security_context(&self) -> Option<CheckedGrpcSecurityContext>;
+
     /// Returns current-database authentication scoped only to an admitted retry.
     fn restore_retry_security_context(&self) -> Option<CheckedGrpcRestoreRetrySecurityContext>;
 
@@ -1105,7 +1116,7 @@ impl GrpcApplication {
             ));
         }
         let admission_started = Instant::now();
-        let (service, security) = self.normal_admission(lifecycle, operation)?;
+        let (service, security) = self.normal_admission(lifecycle, metadata, operation)?;
         let authn_started = Instant::now();
         let principal = authenticate_normal_request(
             metadata,
@@ -1188,7 +1199,7 @@ impl GrpcApplication {
         // deadline parsing, and request-context assembly — everything in this
         // function except the authentication measured as `Authn`.
         let admission_started = Instant::now();
-        let (service, security) = self.normal_admission(lifecycle, operation)?;
+        let (service, security) = self.normal_admission(lifecycle, metadata, operation)?;
         let (context, cancellation, authn_elapsed) = self.normal_context_timed(
             metadata,
             request_id,
@@ -1207,11 +1218,12 @@ impl GrpcApplication {
     fn normal_admission(
         &self,
         lifecycle: &dyn GrpcLifecycleRoute,
+        metadata: &MetadataMap,
         operation: ServiceOperationV1,
     ) -> Result<(Arc<dyn ApplicationService>, CheckedGrpcSecurityContext), Status> {
         let service = lifecycle
             .admit_authenticated(operation)
-            .ok_or_else(service_not_ready)?;
+            .ok_or_else(|| not_admitted(lifecycle, metadata))?;
         let security = lifecycle.security_context().ok_or_else(service_not_ready)?;
         Ok((service, security))
     }
@@ -1415,8 +1427,51 @@ impl GrpcApplication {
         &self,
         metadata: &MetadataMap,
     ) -> Result<(DatabaseAlias, Arc<dyn GrpcLifecycleRoute>), Status> {
-        self.routes.select(metadata).ok_or_else(service_not_ready)
+        // ADR-0391 Amendment 1 decision 5: a selector that selects no
+        // database (absent among several, duplicated, malformed or unknown)
+        // is answered as a failed authentication, exactly as a known alias
+        // with no credential, so it reveals neither existence nor syntax.
+        self.routes.select(metadata).ok_or_else(unauthenticated)
     }
+
+    /// ADR-0391 Amendment 1 decision 1: where the route can authenticate, the
+    /// caller is authenticated before any readiness admission. Returns the
+    /// principal and the time authentication took, or `None` where the route
+    /// has no serving security context and admission answers first.
+    fn authenticate_before_admission(
+        lifecycle: &dyn GrpcLifecycleRoute,
+        metadata: &MetadataMap,
+    ) -> Result<Option<(AuthenticatedPrincipal, Duration)>, Status> {
+        let Some(security) = lifecycle.serving_security_context() else {
+            return Ok(None);
+        };
+        let started = Instant::now();
+        let principal = authenticate_normal_request(
+            metadata,
+            security.authenticator.as_ref(),
+            &security.authentication,
+        )?;
+        Ok(Some((principal, started.elapsed())))
+    }
+}
+
+/// The principal authenticated before admission, or, where none was, the
+/// caller authenticated now against the admitted route's context.
+fn authenticated_after_admission(
+    early: Option<(AuthenticatedPrincipal, Duration)>,
+    metadata: &MetadataMap,
+    security: &CheckedGrpcSecurityContext,
+) -> Result<(AuthenticatedPrincipal, Duration), Status> {
+    if let Some(early) = early {
+        return Ok(early);
+    }
+    let started = Instant::now();
+    let principal = authenticate_normal_request(
+        metadata,
+        security.authenticator.as_ref(),
+        &security.authentication,
+    )?;
+    Ok((principal, started.elapsed()))
 }
 
 struct BootstrapLifecycleGuard<'a> {
@@ -2240,6 +2295,8 @@ impl GrpcApplication {
 
         if let Some((operation, needs_incarnation, needs_generation)) = normal_v1_method(path) {
             let lifecycle = self.select_lifecycle(&metadata)?;
+            let admission_started = Instant::now();
+            let early = Self::authenticate_before_admission(lifecycle.as_ref(), &metadata)?;
             if needs_generation {
                 lifecycle
                     .server_generation()
@@ -2250,15 +2307,10 @@ impl GrpcApplication {
                     .history_incarnation()
                     .ok_or_else(service_not_ready)?;
             }
-            let admission_started = Instant::now();
-            let (service, security) = self.normal_admission(lifecycle.as_ref(), operation)?;
-            let authn_started = Instant::now();
-            let principal = authenticate_normal_request(
-                &metadata,
-                security.authenticator.as_ref(),
-                &security.authentication,
-            )?;
-            let authn_elapsed = authn_started.elapsed();
+            let (service, security) =
+                self.normal_admission(lifecycle.as_ref(), &metadata, operation)?;
+            let (principal, authn_elapsed) =
+                authenticated_after_admission(early, &metadata, &security)?;
             let deadline = self.limits.deadline(&metadata)?;
             let admission_elapsed = admission_started.elapsed().saturating_sub(authn_elapsed);
             return Ok(PreAdmittedState {
@@ -2279,14 +2331,11 @@ impl GrpcApplication {
             let attempt = (|| -> Result<PreAdmittedInvocation, Status> {
                 let lifecycle = self.select_lifecycle(&metadata)?;
                 let admission_started = Instant::now();
-                let (service, security) = self.normal_admission(lifecycle.as_ref(), operation)?;
-                let authn_started = Instant::now();
-                let principal = authenticate_normal_request(
-                    &metadata,
-                    security.authenticator.as_ref(),
-                    &security.authentication,
-                )?;
-                let authn_elapsed = authn_started.elapsed();
+                let early = Self::authenticate_before_admission(lifecycle.as_ref(), &metadata)?;
+                let (service, security) =
+                    self.normal_admission(lifecycle.as_ref(), &metadata, operation)?;
+                let (principal, authn_elapsed) =
+                    authenticated_after_admission(early, &metadata, &security)?;
                 let deadline = self.limits.deadline(&metadata)?;
                 let admission_elapsed = admission_started.elapsed().saturating_sub(authn_elapsed);
                 Ok(PreAdmittedInvocation {
@@ -2317,17 +2366,13 @@ impl GrpcApplication {
 
         if let Some(maintenance_op) = ready_maintenance_method(path) {
             let lifecycle = self.select_lifecycle(&metadata)?;
+            let early = Self::authenticate_before_admission(lifecycle.as_ref(), &metadata)?;
             let service = lifecycle
                 .admit_offline_maintenance(maintenance_op)
                 .ok_or_else(|| maintenance_not_admitted(lifecycle.as_ref(), &metadata))?;
             let security = lifecycle.security_context().ok_or_else(service_not_ready)?;
-            let authn_started = Instant::now();
-            let principal = authenticate_normal_request(
-                &metadata,
-                security.authenticator.as_ref(),
-                &security.authentication,
-            )?;
-            let authn_elapsed = authn_started.elapsed();
+            let (principal, authn_elapsed) =
+                authenticated_after_admission(early, &metadata, &security)?;
             let deadline = self.limits.deadline(&metadata)?;
             return Ok(PreAdmittedState {
                 started_at: Some(started_at),
@@ -2339,17 +2384,13 @@ impl GrpcApplication {
 
         if let Some(migration_op) = ready_migration_method(path) {
             let lifecycle = self.select_lifecycle(&metadata)?;
+            let early = Self::authenticate_before_admission(lifecycle.as_ref(), &metadata)?;
             let service = lifecycle
                 .admit_contract_migration(migration_op)
                 .ok_or_else(service_not_ready)?;
             let security = lifecycle.security_context().ok_or_else(service_not_ready)?;
-            let authn_started = Instant::now();
-            let principal = authenticate_normal_request(
-                &metadata,
-                security.authenticator.as_ref(),
-                &security.authentication,
-            )?;
-            let authn_elapsed = authn_started.elapsed();
+            let (principal, authn_elapsed) =
+                authenticated_after_admission(early, &metadata, &security)?;
             let deadline = self.limits.deadline(&metadata)?;
             return Ok(PreAdmittedState {
                 started_at: Some(started_at),
@@ -2361,17 +2402,13 @@ impl GrpcApplication {
 
         if let Some(export_op) = ready_export_method(path) {
             let lifecycle = self.select_lifecycle(&metadata)?;
+            let early = Self::authenticate_before_admission(lifecycle.as_ref(), &metadata)?;
             let service = lifecycle
                 .admit_application_export(export_op)
                 .ok_or_else(service_not_ready)?;
             let security = lifecycle.security_context().ok_or_else(service_not_ready)?;
-            let authn_started = Instant::now();
-            let principal = authenticate_normal_request(
-                &metadata,
-                security.authenticator.as_ref(),
-                &security.authentication,
-            )?;
-            let authn_elapsed = authn_started.elapsed();
+            let (principal, authn_elapsed) =
+                authenticated_after_admission(early, &metadata, &security)?;
             let deadline = self.limits.deadline(&metadata)?;
             return Ok(PreAdmittedState {
                 started_at: Some(started_at),
@@ -2383,17 +2420,13 @@ impl GrpcApplication {
 
         if let Some(reimport_op) = ready_reimport_method(path) {
             let lifecycle = self.select_lifecycle(&metadata)?;
+            let early = Self::authenticate_before_admission(lifecycle.as_ref(), &metadata)?;
             let service = lifecycle
                 .admit_application_reimport(reimport_op)
                 .ok_or_else(service_not_ready)?;
             let security = lifecycle.security_context().ok_or_else(service_not_ready)?;
-            let authn_started = Instant::now();
-            let principal = authenticate_normal_request(
-                &metadata,
-                security.authenticator.as_ref(),
-                &security.authentication,
-            )?;
-            let authn_elapsed = authn_started.elapsed();
+            let (principal, authn_elapsed) =
+                authenticated_after_admission(early, &metadata, &security)?;
             let deadline = self.limits.deadline(&metadata)?;
             return Ok(PreAdmittedState {
                 started_at: Some(started_at),
@@ -2407,9 +2440,11 @@ impl GrpcApplication {
             "/riffdb.v1.AdminService/PromoteFollower"
             | "/riffdb.v1.AdminService/DemotePrimaryToFollower" => {
                 let lifecycle = self.select_lifecycle(&metadata)?;
-                // ADR-0391 decision 4: readiness admission, then authentication,
-                // then the body. Admission is a pure check here; the handler
-                // admits again so a cutover in between is observed.
+                // ADR-0391 decision 4 and Amendment 1: authentication where the
+                // route can authenticate, then readiness admission, then the
+                // body. Admission is a pure check here; the handler admits
+                // again so a cutover in between is observed.
+                let early = Self::authenticate_before_admission(lifecycle.as_ref(), &metadata)?;
                 let admitted = if path == "/riffdb.v1.AdminService/PromoteFollower" {
                     lifecycle.admit_follower_promotion().is_some()
                 } else {
@@ -2419,13 +2454,8 @@ impl GrpcApplication {
                     return Err(service_not_ready());
                 }
                 let security = lifecycle.security_context().ok_or_else(service_not_ready)?;
-                let authn_started = Instant::now();
-                let principal = authenticate_normal_request(
-                    &metadata,
-                    security.authenticator.as_ref(),
-                    &security.authentication,
-                )?;
-                let authn_elapsed = authn_elapsed_or(authn_started);
+                let (principal, authn_elapsed) =
+                    authenticated_after_admission(early, &metadata, &security)?;
                 let deadline = self.limits.deadline(&metadata)?;
                 return Ok(PreAdmittedState {
                     started_at: Some(started_at),
@@ -2455,19 +2485,17 @@ impl GrpcApplication {
                 }
                 let lifecycle = self.select_lifecycle(&metadata)?;
                 if metadata.contains_key(AUTHORIZATION_METADATA_KEY) {
-                    // Readiness admission precedes authentication, as on every
-                    // normal riffdb.v1 operation.
+                    // Authentication where the route can authenticate, then
+                    // readiness admission, as on every normal riffdb.v1
+                    // operation (ADR-0391 Amendment 1).
+                    let early = Self::authenticate_before_admission(lifecycle.as_ref(), &metadata)?;
                     let (_, security) = self.normal_admission(
                         lifecycle.as_ref(),
+                        &metadata,
                         ServiceOperationV1::CreateCapability,
                     )?;
-                    let authn_started = Instant::now();
-                    let principal = authenticate_normal_request(
-                        &metadata,
-                        security.authenticator.as_ref(),
-                        &security.authentication,
-                    )?;
-                    let authn_elapsed = authn_elapsed_or(authn_started);
+                    let (principal, authn_elapsed) =
+                        authenticated_after_admission(early, &metadata, &security)?;
                     let deadline = self.limits.deadline(&metadata)?;
                     return Ok(PreAdmittedState {
                         started_at: Some(started_at),
@@ -2491,6 +2519,7 @@ impl GrpcApplication {
                 // Admit, then authenticate, before the strict decoder reads the
                 // body. Admission is a pure check; the handler admits again.
                 let lifecycle = self.select_lifecycle(&metadata)?;
+                let early = Self::authenticate_before_admission(lifecycle.as_ref(), &metadata)?;
                 // A member that is not the designee is admitted only to
                 // answer `NOT_DESIGNEE` once the stream binds (ADR-0414
                 // Amendment 3).
@@ -2500,13 +2529,8 @@ impl GrpcApplication {
                     return Err(service_not_ready());
                 }
                 let security = lifecycle.security_context().ok_or_else(service_not_ready)?;
-                let authn_started = Instant::now();
-                let principal = authenticate_normal_request(
-                    &metadata,
-                    security.authenticator.as_ref(),
-                    &security.authentication,
-                )?;
-                let authn_elapsed = authn_elapsed_or(authn_started);
+                let (principal, authn_elapsed) =
+                    authenticated_after_admission(early, &metadata, &security)?;
                 let deadline = self.limits.deadline(&metadata)?;
                 return Ok(PreAdmittedState {
                     started_at: Some(started_at),
@@ -2541,10 +2565,6 @@ fn http_peer(extensions: &tonic::codegen::http::Extensions) -> Option<SocketAddr
     Request::from_http(probe).remote_addr()
 }
 
-fn authn_elapsed_or(started: Instant) -> Duration {
-    started.elapsed()
-}
-
 async fn retain_batch_item_cancellation<T, F>(cancellation: CancellationGuard, future: F) -> T
 where
     F: Future<Output = T>,
@@ -2569,23 +2589,29 @@ fn service_not_ready() -> Status {
 
 /// The answer to offline maintenance the route did not admit: its typed
 /// refusal when the lifecycle names one (ADR-0062 Amendment 1), otherwise the
-/// retryable not-ready status. The typed refusal is given only to an
-/// authenticated caller; any other gets the authentication failure, so an
-/// anonymous caller never learns the lifecycle state (Amendment 3).
+/// retryable not-ready status. Where the route can authenticate, either is
+/// given only to an authenticated caller; any other gets the authentication
+/// failure, so an anonymous caller never learns the lifecycle state (ADR-0062
+/// Amendment 3, ADR-0391 Amendment 1).
 fn maintenance_not_admitted(lifecycle: &dyn GrpcLifecycleRoute, metadata: &MetadataMap) -> Status {
-    let Some(refusal) = lifecycle.offline_maintenance_refusal() else {
-        return service_not_ready();
-    };
-    let Some(security) = lifecycle.security_context() else {
-        return service_not_ready();
-    };
-    match authenticate_normal_request(
-        metadata,
-        security.authenticator.as_ref(),
-        &security.authentication,
-    ) {
-        Ok(_) => status_from_public_error(&refusal),
+    if let Err(status) = GrpcApplication::authenticate_before_admission(lifecycle, metadata) {
+        return status;
+    }
+    lifecycle
+        .offline_maintenance_refusal()
+        .map_or_else(service_not_ready, |refusal| {
+            status_from_public_error(&refusal)
+        })
+}
+
+/// The answer to an operation the route did not admit. Where the route can
+/// authenticate, an unauthenticated caller gets the authentication failure
+/// and only an authenticated one learns the route is not ready (ADR-0391
+/// Amendment 1).
+fn not_admitted(lifecycle: &dyn GrpcLifecycleRoute, metadata: &MetadataMap) -> Status {
+    match GrpcApplication::authenticate_before_admission(lifecycle, metadata) {
         Err(status) => status,
+        Ok(_) => service_not_ready(),
     }
 }
 
@@ -3784,7 +3810,11 @@ impl ApplicationSessionService for GrpcApplication {
                 .select_lifecycle(&metadata)
                 .map_err(|status| status_from_application_boundary(status, &boundary))?;
             let (service, security) = self
-                .normal_admission(lifecycle.as_ref(), ServiceOperationV1::DescribeContract)
+                .normal_admission(
+                    lifecycle.as_ref(),
+                    &metadata,
+                    ServiceOperationV1::DescribeContract,
+                )
                 .map_err(|status| status_from_application_boundary(status, &boundary))?;
             let authn_started = Instant::now();
             let principal = authenticate_normal_request(
@@ -4838,6 +4868,7 @@ impl EventService for GrpcApplication {
                             if lifecycle.server_generation() == auth_generation {
                                 let (service, _security) = state.application.normal_admission(
                                     lifecycle.as_ref(),
+                                    &state.metadata,
                                     ServiceOperationV1::ConsumeEventStream,
                                 )?;
                                 let (context, cancellation) = Self::finish_normal_invocation(
@@ -5265,8 +5296,11 @@ impl AdminService for GrpcApplication {
         let lifecycle = self.select_lifecycle(&metadata)?;
         match v1::CapabilityCreateMode::try_from(message.mode).map_err(|_| invalid_request())? {
             v1::CapabilityCreateMode::Normal => {
-                let (service, security) = self
-                    .normal_admission(lifecycle.as_ref(), ServiceOperationV1::CreateCapability)?;
+                let (service, security) = self.normal_admission(
+                    lifecycle.as_ref(),
+                    &metadata,
+                    ServiceOperationV1::CreateCapability,
+                )?;
                 let (principal, deadline) = self.pre_authenticate_security(&metadata, &security)?;
                 let (request_id, request) =
                     normal_create_capability_request_from_proto(message, &security.authentication)?;
@@ -6351,6 +6385,9 @@ mod tests {
     }
 
     impl GrpcLifecycleRoute for InitializingRoute {
+        fn serving_security_context(&self) -> Option<CheckedGrpcSecurityContext> {
+            None
+        }
         fn admit_authenticated(
             &self,
             _operation: ServiceOperationV1,
@@ -6450,6 +6487,9 @@ mod tests {
     }
 
     impl GrpcLifecycleRoute for AtomicBootstrapRoute {
+        fn serving_security_context(&self) -> Option<CheckedGrpcSecurityContext> {
+            None
+        }
         fn admit_authenticated(
             &self,
             _operation: ServiceOperationV1,
@@ -6573,6 +6613,12 @@ mod tests {
     }
 
     impl GrpcLifecycleRoute for RejectingMaintenanceRoute {
+        /// A route without a contract is in `DeploymentRequired`, which
+        /// authenticates before admission; the other mock state has no
+        /// serving context.
+        fn serving_security_context(&self) -> Option<CheckedGrpcSecurityContext> {
+            self.refusal.as_ref().map(|_| self.security.clone())
+        }
         fn admit_authenticated(
             &self,
             _operation: ServiceOperationV1,

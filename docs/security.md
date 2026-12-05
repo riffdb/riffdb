@@ -28,6 +28,20 @@ provider or feature-set change. See the
   may open redb or construct a privileged service.
 - MCP tool discovery and invocation are policy filtered. Maintenance is not an
   MCP operation.
+- Authentication precedes readiness admission (`ADR-0391` Amendment 1). On a
+  database that can authenticate (`DeploymentRequired`, `Ready` or
+  `Exhausted`), gRPC, REST and hosted MCP refuse a caller with no credential, or
+  one the database cannot authenticate, with the same `UNAUTHENTICATED` or
+  `401` in each stage, before any readiness answer. A `riffdb-database`
+  selector that selects no database (unknown, malformed, duplicated, or absent
+  among several databases) gets that same answer, so an anonymous caller can
+  neither tell those stages apart nor list a process's aliases. What it can
+  still tell, on gRPC, is one bit per known alias: whether that database can
+  authenticate yet. Before bootstrap, while starting or stopping, during
+  offline maintenance and in recovery it answers `StorageUnavailable`.
+  Unauthenticated health stays constant: gRPC `Health` with no request id,
+  credential or database metadata, and `GET /v1/health` without
+  `Authorization`, report only that the process is alive.
 - Administrative V3 replication requires the explicit `ReplicateChangelog`
   permission, global tenant scope and all partitions. Application-role grants
   and bootstrap convenience capabilities cannot carry it. Each release uses

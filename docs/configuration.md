@@ -139,6 +139,10 @@ application ingress listener backed by the same `ApplicationService`,
 - `GET /v1/health`: unauthenticated process-alive probe (`{"status":"alive"}`),
   or authenticated database readiness when `Authorization: Bearer <token>` (and
   optional `?database=<alias>`) is supplied.
+- Every database route authenticates the bearer before it gives any readiness
+  answer. A missing or unauthenticatable credential, and a `{database}` that
+  names no configured database, receive the same `401`
+  (`{"error":{"code":"unauthenticated","message":"authentication required"}}`).
 - `POST /v1/databases/{database}/commands/{command}`: executes a compiled
   command by name with JSON arguments and required `Idempotency-Key` header (or
   `"idempotency_key"` body field).

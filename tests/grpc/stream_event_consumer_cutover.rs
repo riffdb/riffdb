@@ -152,6 +152,10 @@ impl SwappableEventRoute {
 }
 
 impl GrpcLifecycleRoute for SwappableEventRoute {
+    fn serving_security_context(&self) -> Option<CheckedGrpcSecurityContext> {
+        self.security_context()
+    }
+
     fn admit_authenticated(
         &self,
         _operation: ServiceOperationV1,

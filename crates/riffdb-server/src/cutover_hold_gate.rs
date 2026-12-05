@@ -634,6 +634,10 @@ impl CredentialAuthenticator for CutoverHoldRoute {
 }
 
 impl GrpcLifecycleRoute for CutoverHoldRoute {
+    fn serving_security_context(&self) -> Option<CheckedGrpcSecurityContext> {
+        self.current_active()?.lifecycle.serving_security_context()
+    }
+
     fn try_acquire_cutover_permit(
         &self,
         class: CutoverHoldClassV1,
