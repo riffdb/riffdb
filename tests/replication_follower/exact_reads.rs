@@ -1133,6 +1133,273 @@ async fn exact_delta_indexed_policy_dependency_rebuilds_unchanged_rows() {
     stop(&mut primary);
 }
 
+/// The canonical multi-tenant relationship shape: the grant is a child of the
+/// protected root, and the aggregate is partitioned by organization alone, so
+/// the partition route (one component) is narrower than the root key (two).
+/// A relationship probe derives its partition from the root key it binds,
+/// exactly as every row of the aggregate does, and finds only evidence in the
+/// protected row's own partition, for a projected read and for the update
+/// policy's transaction-current recheck alike.
+// req: RAP-002, RAP-003, RAP-004, RAP-009
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relationship_policy_routes_a_probe_through_a_partition_narrower_than_the_root_key() {
+    let source = CONTRACT
+        .replacen(
+            "  entity Document {",
+            r#"
+  entity DocumentGrant {
+    key (org_id: uuid, doc_id: uuid, subject_id: uuid)
+    delete_policy no_inbound
+    index by_document_subject (org_id, doc_id, subject_id)
+  }
+  entity Document {"#,
+            1,
+        )
+        .replacen(
+            "    root Document",
+            "    root Document\n    child DocumentGrant",
+            1,
+        )
+        .replacen(
+            "  command CreateDocument",
+            r#"
+  row policy DocumentAccess on Document {
+    allow read when state == "visible"
+      || exists DocumentGrant.by_document_subject(org_id, doc_id, principal.id)
+    allow create when true
+    allow update when exists DocumentGrant.by_document_subject(org_id, doc_id, principal.id)
+    allow delete when true
+  }
+  command CreateGrant {
+    input request_key: uuid
+    input org_id: uuid
+    input doc_id: uuid
+    input subject_id: uuid
+    idempotency_key request_key
+    create DocumentGrant(org_id, doc_id, subject_id) as stored else AlreadyExists {}
+    return Granted {}
+  }
+  command CreateHiddenDocument {
+    input request_key: uuid
+    input org_id: uuid
+    input doc_id: uuid
+    input title: string<256>
+    idempotency_key request_key
+    create Document(org_id, doc_id) as stored else AlreadyExists {}
+    set stored.title = title
+    set stored.state = "hidden"
+    set stored.rank = 1
+    return Created {}
+  }
+  command CreateDocument"#,
+            1,
+        );
+    assert!(source.contains("partition_by org_id"));
+    let fixture = Fixture::new();
+    let mut initial = fixture.start("primary", None);
+    stop(&mut initial);
+    let (_, admin, _) = seed_primary(&fixture.database("primary"));
+    let mut primary = fixture.start("primary", None);
+    let mut client = fixture.client("primary").await;
+    let module = deploy_source(&mut client, &admin, &source).await;
+    let reader = authority_source(&mut client, &admin, module, &source).await;
+    let mut queries = fixture.application_client().await;
+
+    // Documents 30 to 33 are hidden, so only a grant admits them to a read.
+    // Documents 35 to 38 are readable, so the update policy's probe alone
+    // decides an update. For each group the first document is granted to the
+    // reader in its own partition; the second's only grant names the same
+    // document and subject in another organization, hence another partition;
+    // the third's names another subject; and the fourth's another document of
+    // the same organization.
+    let mut head = 0;
+    for doc in 30..34 {
+        let mut request = create_request(doc, 0x11, "alpha hidden document");
+        request.command_name = "CreateHiddenDocument".into();
+        head = execute_checked(&mut client, &reader, request, doc, "Created").await;
+    }
+    for doc in 35..39 {
+        head = write(&mut client, &reader, doc, 0x11, "beta readable document").await;
+    }
+
+    // Before any grant no hidden row is admitted, and no update is.
+    assert_documents(&mut queries, &reader, module, head, &[]).await;
+    for doc in 35..39 {
+        assert_update_denied(&mut client, &reader, 40 + doc, doc).await;
+    }
+
+    let reader_id = [
+        0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x71, 0x11, 0x91, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
+        0x11,
+    ];
+    let mut request = 10;
+    for first in [30, 35] {
+        for (org, doc, subject) in [
+            (0x11, first, reader_id),
+            (0x22, first + 1, reader_id),
+            (0x11, first + 2, [0x22; 16]),
+            (0x11, first + 4, reader_id),
+        ] {
+            head = grant(&mut client, &reader, request, org, doc, subject).await;
+            request += 1;
+        }
+    }
+
+    // Only the same-partition grant to this subject for this document admits.
+    assert_documents(&mut queries, &reader, module, head, &[30]).await;
+    assert_eq!(
+        update_outcome(&mut client, &reader, 60, 35).await,
+        "Updated"
+    );
+    for doc in 36..39 {
+        assert_update_denied(&mut client, &reader, 50 + doc, doc).await;
+    }
+    stop(&mut primary);
+}
+
+async fn grant(
+    client: &mut RiffDbClient,
+    metadata: &CallMetadata,
+    request: u8,
+    org: u8,
+    doc: u8,
+    subject: [u8; 16],
+) -> u64 {
+    let fields = [
+        ("doc_id", vec![doc; 16]),
+        ("org_id", vec![org; 16]),
+        ("request_key", vec![request; 16]),
+        ("subject_id", subject.to_vec()),
+    ]
+    .into_iter()
+    .map(|(name, value)| v1::ValueField {
+        name: name.into(),
+        field_id: None,
+        value: Some(v1::Value {
+            kind: Some(v1::value::Kind::UuidValue(value)),
+        }),
+    })
+    .collect();
+    execute_checked(
+        client,
+        metadata,
+        v1::ExecuteCommandRequest {
+            request_id: request_id(request),
+            command_name: "CreateGrant".into(),
+            expected_contract_version: Some(1),
+            input: Some(v1::Value {
+                kind: Some(v1::value::Kind::RecordValue(v1::ValueRecord { fields })),
+            }),
+        },
+        request,
+        "Granted",
+    )
+    .await
+}
+
+async fn assert_documents(
+    client: &mut StableApplicationClient,
+    metadata: &CallMetadata,
+    module: [u8; 32],
+    head: u64,
+    expected: &[u8],
+) {
+    let result = query(client, metadata, "ContainsDocuments", module, head).await;
+    let documents = result.fields["documents"]
+        .records
+        .iter()
+        .map(|record| record.fields["doc_id"].clone())
+        .collect::<Vec<_>>();
+    let expected_documents = expected
+        .iter()
+        .map(|doc| ApplicationValue::Uuid(ApplicationUuid::from_bytes([*doc; 16])))
+        .collect::<Vec<_>>();
+    assert_eq!(documents, expected_documents);
+    assert_eq!(
+        result.fields["total"].records[0].fields["value"],
+        ApplicationValue::U64(expected.len() as u64)
+    );
+}
+
+/// Updates one readable organization-0x11 document whose update policy denies
+/// it: the command is refused and nothing is persisted, so a retry under the
+/// same idempotency key executes afresh and is refused again.
+async fn assert_update_denied(
+    client: &mut RiffDbClient,
+    metadata: &CallMetadata,
+    request: u8,
+    doc: u8,
+) {
+    for attempt in [request, request.wrapping_add(100)] {
+        let mut message = update_request(request, doc);
+        message.request_id = request_id(attempt);
+        let error = client
+            .execute(message, metadata)
+            .await
+            .expect_err("a denied update must not commit");
+        assert_eq!(
+            error.public_error().map(|error| error.kind()),
+            Some(riffdb_errors::PublicErrorKind::AuthorizationDenied),
+            "UpdateDocument {doc}: expected an authorization refusal, got {error:?}"
+        );
+    }
+}
+
+/// Updates one organization-0x11 document under the update policy and returns
+/// the committed outcome, after proving its idempotent replay.
+async fn update_outcome(
+    client: &mut RiffDbClient,
+    metadata: &CallMetadata,
+    request: u8,
+    doc: u8,
+) -> String {
+    let request_message = update_request(request, doc);
+    let response = client
+        .execute(request_message.clone(), metadata)
+        .await
+        .unwrap_or_else(|error| panic!("UpdateDocument {doc}: {error:?}"));
+    assert_eq!(
+        response.status,
+        v1::execute_command_response::CompletionStatus::Committed as i32
+    );
+    assert!(!response.provenance_uri.is_empty());
+    let mut replay_request = request_message;
+    replay_request.request_id = request_id(request.wrapping_add(100));
+    let replay = client.execute(replay_request, metadata).await.unwrap();
+    assert_eq!(
+        replay.status,
+        v1::execute_command_response::CompletionStatus::Replayed as i32
+    );
+    assert_eq!(response.commit_sequence, replay.commit_sequence);
+    assert_eq!(response.outcome, replay.outcome);
+    response.outcome_type
+}
+
+fn update_request(request: u8, doc: u8) -> v1::ExecuteCommandRequest {
+    let fields = [
+        ("doc_id", v1::value::Kind::UuidValue(vec![doc; 16])),
+        ("org_id", v1::value::Kind::UuidValue(vec![0x11; 16])),
+        ("request_key", v1::value::Kind::UuidValue(vec![request; 16])),
+        ("state", v1::value::Kind::StringValue("visible".into())),
+        ("title", v1::value::Kind::StringValue("beta updated".into())),
+    ]
+    .into_iter()
+    .map(|(name, kind)| v1::ValueField {
+        name: name.into(),
+        field_id: None,
+        value: Some(v1::Value { kind: Some(kind) }),
+    })
+    .collect();
+    v1::ExecuteCommandRequest {
+        request_id: request_id(request),
+        command_name: "UpdateDocument".into(),
+        expected_contract_version: Some(1),
+        input: Some(v1::Value {
+            kind: Some(v1::value::Kind::RecordValue(v1::ValueRecord { fields })),
+        }),
+    }
+}
+
 #[cfg(feature = "test-fixtures")]
 fn start_observed(
     fixture: &Fixture,

@@ -7,9 +7,10 @@ use riffdb_auth::PrincipalFactBindingV1;
 #[cfg(feature = "test-fixtures")]
 use riffdb_contract_ir::SchemaIr;
 use riffdb_contract_ir::{
-    ContractBundle, KeySchema, RowPolicyExpressionNodeV1, RowPolicyOperandV1, RowPolicyOperationV1,
-    RowPolicyPlanV1, RowPolicyValueSourceV1,
+    AggregateKeyPlan, ContractBundle, KeySchema, RowPolicyExpressionNodeV1, RowPolicyOperandV1,
+    RowPolicyOperationV1, RowPolicyPlanV1, RowPolicyValueSourceV1,
 };
+use riffdb_invariant::{ExpressionValueSource, evaluate_expression};
 use riffdb_types::{
     ActorKind, CanonicalRecord, CanonicalValue, CanonicalValueHash, CapabilityId,
     CapabilityRowPolicyOperationV1, EntityKey, EntityTypeId, EventId, FieldId, IndexId,
@@ -212,13 +213,85 @@ impl std::fmt::Debug for AuthorizedIndexedRelationshipLookupV1 {
     }
 }
 
+/// One compiler-declared relationship probe's route and index.
+///
+/// The probe's leading arguments bind the target aggregate's root key (the
+/// compiler proves they are the protected row's same-named root key fields),
+/// and its partition is the aggregate's `partition_by` derivation over that
+/// root key, exactly as for every row of the aggregate. The partition key
+/// may therefore be narrower than the root key.
 #[derive(Clone, Eq, PartialEq)]
 struct AuthorizedRelationshipPlanV1 {
     target_entity: EntityTypeId,
     index_id: IndexId,
     index_schema: KeySchema,
-    partition_schema: KeySchema,
-    partition_width: usize,
+    root_entity: EntityTypeId,
+    root_key_fields: Vec<FieldId>,
+    aggregate_keys: AggregateKeyPlan,
+}
+
+impl AuthorizedRelationshipPlanV1 {
+    /// Resolves the exact relationship plan for one compiled probe, or `None`
+    /// when the executable bundle does not declare it.
+    fn resolve(
+        bundle: &ContractBundle,
+        target_entity: EntityTypeId,
+        index_id: IndexId,
+    ) -> Option<Self> {
+        let schema = bundle.schema();
+        let index = schema
+            .entity(target_entity)?
+            .indexes()
+            .iter()
+            .find(|index| index.id() == index_id)?;
+        let aggregate = schema.aggregate_for_entity(target_entity)?;
+        let root = schema.entity(aggregate.root())?;
+        Some(Self {
+            target_entity,
+            index_id,
+            index_schema: index.key_schema().clone(),
+            root_entity: root.id(),
+            root_key_fields: root.primary_key_fields().to_vec(),
+            aggregate_keys: aggregate.keys().clone(),
+        })
+    }
+
+    /// Derives the probe's partition from the root key its leading arguments
+    /// bind. `None` is an invalid plan and fails closed.
+    fn partition(&self, arguments: &[CanonicalValue]) -> Option<PartitionKey> {
+        struct RootKey<'a> {
+            entity: EntityTypeId,
+            fields: &'a [FieldId],
+            values: &'a [CanonicalValue],
+        }
+        impl ExpressionValueSource for RootKey<'_> {
+            fn schema_field(&self, entity: EntityTypeId, field: FieldId) -> Option<CanonicalValue> {
+                if entity != self.entity {
+                    return None;
+                }
+                let position = self
+                    .fields
+                    .iter()
+                    .position(|candidate| *candidate == field)?;
+                self.values.get(position).cloned()
+            }
+        }
+        let values = arguments.get(..self.root_key_fields.len())?;
+        let component = evaluate_expression(
+            self.aggregate_keys.expressions(),
+            self.aggregate_keys.partition_expression(),
+            &RootKey {
+                entity: self.root_entity,
+                fields: &self.root_key_fields,
+                values,
+            },
+        )
+        .ok()?;
+        self.aggregate_keys
+            .partition_schema()
+            .encode_partition(&[component])
+            .ok()
+    }
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -624,14 +697,8 @@ impl AuthorizedQueryRowPolicyContextV1 {
                 .get(&(probe.target_entity(), probe.index_id()))
                 .ok_or(QueryRowPolicyContextErrorV1::InvalidRelationshipPlan)?;
             let partition = relation
-                .partition_schema
-                .encode_partition(
-                    probe
-                        .arguments()
-                        .get(..relation.partition_width)
-                        .ok_or(QueryRowPolicyContextErrorV1::InvalidRelationshipPlan)?,
-                )
-                .map_err(|_| QueryRowPolicyContextErrorV1::InvalidRelationshipPlan)?;
+                .partition(probe.arguments())
+                .ok_or(QueryRowPolicyContextErrorV1::InvalidRelationshipPlan)?;
             let index_prefix = relation
                 .index_schema
                 .encode_index_prefix(probe.arguments())
@@ -1040,32 +1107,10 @@ pub fn resolve_authorized_query_row_policy_context(
                 else {
                     continue;
                 };
-                let target = bundle
-                    .schema()
-                    .entity(*target_entity)
-                    .ok_or(QueryRowPolicyContextErrorV1::InvalidRelationshipPlan)?;
-                let index = target
-                    .indexes()
-                    .iter()
-                    .find(|index| index.id() == *index_id)
-                    .ok_or(QueryRowPolicyContextErrorV1::InvalidRelationshipPlan)?;
-                let aggregate = bundle
-                    .schema()
-                    .aggregate_for_entity(*target_entity)
-                    .ok_or(QueryRowPolicyContextErrorV1::InvalidRelationshipPlan)?;
-                let root = bundle
-                    .schema()
-                    .entity(aggregate.root())
-                    .ok_or(QueryRowPolicyContextErrorV1::InvalidRelationshipPlan)?;
                 relationships.insert(
                     (*target_entity, *index_id),
-                    AuthorizedRelationshipPlanV1 {
-                        target_entity: *target_entity,
-                        index_id: *index_id,
-                        index_schema: index.key_schema().clone(),
-                        partition_schema: aggregate.keys().partition_schema().clone(),
-                        partition_width: root.primary_key_fields().len(),
-                    },
+                    AuthorizedRelationshipPlanV1::resolve(bundle, *target_entity, *index_id)
+                        .ok_or(QueryRowPolicyContextErrorV1::InvalidRelationshipPlan)?,
                 );
             }
         }
@@ -1163,32 +1208,10 @@ pub fn resolve_authorized_vector_inspection_row_policy_context(
             else {
                 continue;
             };
-            let target = bundle
-                .schema()
-                .entity(*target_entity)
-                .ok_or(QueryRowPolicyContextErrorV1::InvalidRelationshipPlan)?;
-            let index = target
-                .indexes()
-                .iter()
-                .find(|index| index.id() == *index_id)
-                .ok_or(QueryRowPolicyContextErrorV1::InvalidRelationshipPlan)?;
-            let aggregate = bundle
-                .schema()
-                .aggregate_for_entity(*target_entity)
-                .ok_or(QueryRowPolicyContextErrorV1::InvalidRelationshipPlan)?;
-            let root = bundle
-                .schema()
-                .entity(aggregate.root())
-                .ok_or(QueryRowPolicyContextErrorV1::InvalidRelationshipPlan)?;
             relationships.insert(
                 (*target_entity, *index_id),
-                AuthorizedRelationshipPlanV1 {
-                    target_entity: *target_entity,
-                    index_id: *index_id,
-                    index_schema: index.key_schema().clone(),
-                    partition_schema: aggregate.keys().partition_schema().clone(),
-                    partition_width: root.primary_key_fields().len(),
-                },
+                AuthorizedRelationshipPlanV1::resolve(bundle, *target_entity, *index_id)
+                    .ok_or(QueryRowPolicyContextErrorV1::InvalidRelationshipPlan)?,
             );
         }
     }
@@ -1495,32 +1518,10 @@ fn relationship_plans(
             else {
                 continue;
             };
-            let target = bundle
-                .schema()
-                .entity(*target_entity)
-                .ok_or(CommandRowPolicyContextErrorV1::InvalidRelationshipPlan)?;
-            let index = target
-                .indexes()
-                .iter()
-                .find(|index| index.id() == *index_id)
-                .ok_or(CommandRowPolicyContextErrorV1::InvalidRelationshipPlan)?;
-            let aggregate = bundle
-                .schema()
-                .aggregate_for_entity(*target_entity)
-                .ok_or(CommandRowPolicyContextErrorV1::InvalidRelationshipPlan)?;
-            let root = bundle
-                .schema()
-                .entity(aggregate.root())
-                .ok_or(CommandRowPolicyContextErrorV1::InvalidRelationshipPlan)?;
             relationships.insert(
                 (*target_entity, *index_id),
-                AuthorizedRelationshipPlanV1 {
-                    target_entity: *target_entity,
-                    index_id: *index_id,
-                    index_schema: index.key_schema().clone(),
-                    partition_schema: aggregate.keys().partition_schema().clone(),
-                    partition_width: root.primary_key_fields().len(),
-                },
+                AuthorizedRelationshipPlanV1::resolve(bundle, *target_entity, *index_id)
+                    .ok_or(CommandRowPolicyContextErrorV1::InvalidRelationshipPlan)?,
             );
         }
     }
@@ -1536,14 +1537,8 @@ fn lookup_from_probe(
         .get(&(probe.target_entity(), probe.index_id()))
         .ok_or(CommandRowPolicyContextErrorV1::InvalidRelationshipPlan)?;
     let partition = relation
-        .partition_schema
-        .encode_partition(
-            probe
-                .arguments()
-                .get(..relation.partition_width)
-                .ok_or(CommandRowPolicyContextErrorV1::InvalidRelationshipPlan)?,
-        )
-        .map_err(|_| CommandRowPolicyContextErrorV1::InvalidRelationshipPlan)?;
+        .partition(probe.arguments())
+        .ok_or(CommandRowPolicyContextErrorV1::InvalidRelationshipPlan)?;
     let index_prefix = relation
         .index_schema
         .encode_index_prefix(probe.arguments())
@@ -2180,8 +2175,8 @@ riffdb_types::inspect_owned_capacity_struct_v1!(AuthorizedEntityPolicyV1 {
 });
 
 riffdb_types::inspect_owned_capacity_struct_v1!(AuthorizedRelationshipPlanV1 {
-    owned: [index_schema, partition_schema],
-    inline: [target_entity, index_id, partition_width]
+    owned: [index_schema, root_key_fields, aggregate_keys],
+    inline: [target_entity, index_id, root_entity]
 });
 
 #[cfg(test)]
