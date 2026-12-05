@@ -167,6 +167,10 @@ pub(crate) struct CapturedImmediateWrite {
     /// ADR-0420 Amendments 5 and 6: when set, this direct transaction defers
     /// its locator and pending-outbox rows to the deferred-rows map.
     deferred: Option<std::cell::RefCell<crate::deferred_rows::Stage>>,
+    /// Whether this transaction has written, or handed out for writing, any
+    /// `COMMAND_LOCATORS` row: a fold, a prune's deletes, an explicit
+    /// mutation. Until then its locator table is its begin root's.
+    locators_written: std::cell::Cell<bool>,
 }
 
 impl CapturedImmediateWrite {
@@ -252,6 +256,7 @@ impl CapturedImmediateWrite {
             source,
             footprint,
             deferred: None,
+            locators_written: std::cell::Cell::new(false),
         })
     }
 
@@ -304,6 +309,7 @@ impl CapturedImmediateWrite {
     /// deferred row up to `through`.
     pub(crate) fn fold_deferred_through(&self, through: u64) -> Result<(), StorageError> {
         if let Some(mut stage) = self.deferral()? {
+            self.locators_written.set(true);
             stage.fold_through(&self.transaction, through)?;
         }
         Ok(())
@@ -448,7 +454,24 @@ impl CapturedImmediateWrite {
     /// captured into a receipt, so their writes bypass capture on this same
     /// transaction.
     pub(crate) fn command_locator_transaction(&self) -> &WriteTransaction {
+        self.locators_written.set(true);
         &self.transaction
+    }
+
+    /// The change this deferring transaction's own rows or its begin map
+    /// hold for locator `key`, when its locator table is still exactly its
+    /// begin root's: `Some(change)`, to merge over the begin root's row.
+    /// `None` when the caller must read through this transaction instead.
+    pub(crate) fn locator_change_over_begin_root(
+        &self,
+        key: &[u8],
+    ) -> Result<Option<Option<crate::deferred_rows::Change>>, StorageError> {
+        if self.locators_written.get() {
+            return Ok(None);
+        }
+        Ok(self
+            .deferral()?
+            .map(|stage| stage.point(crate::deferred_rows::DeferredTable::CommandLocators, key)))
     }
 
     pub(crate) fn open_table<K: Key + 'static>(
@@ -583,6 +606,9 @@ impl CapturedImmediateWrite {
         mutation: &crate::journal::JournalMutation,
     ) -> Result<(), StorageError> {
         use crate::journal::JournalTable;
+        if mutation.table() == JournalTable::CommandLocators {
+            self.locators_written.set(true);
+        }
         self.capture_journal_mutation(mutation)?;
         let deferring = self.deferred.is_some()
             && matches!(

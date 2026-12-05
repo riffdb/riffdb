@@ -1492,7 +1492,7 @@ fn captured_immediate_owner_keeps_one_transaction_and_no_raw_mutation_escape() {
     // same transaction; locator rows are derived and never captured.
     assert_eq!(captured.matches("->&WriteTransaction").count(), 1);
     assert!(captured.contains(
-        "pub(crate)fncommand_locator_transaction(&self)->&WriteTransaction{&self.transaction}"
+        "pub(crate)fncommand_locator_transaction(&self)->&WriteTransaction{self.locators_written.set(true);&self.transaction}"
     ));
     assert!(!captured.contains("Result<WriteTransaction"));
     let store = without_whitespace(&production_source(crate_root().join("src/store.rs")));

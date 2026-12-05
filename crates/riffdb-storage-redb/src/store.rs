@@ -1807,6 +1807,13 @@ impl Drop for DerivedWriteAccess {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Locator reads a direct transaction served through its begin root.
+    pub(crate) static BEGIN_ROOT_LOCATOR_READS: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
 enum RedbWriteOwnership {
     Direct {
         _lease: ExclusiveLease,
@@ -4333,7 +4340,23 @@ impl RedbWriteAccess {
                 .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?
                 .resolve_point(table.composite(), key);
         }
-        self.transaction()?
+        let transaction = self.transaction()?;
+        // A deferring direct transaction that has written no locator row
+        // reads its locator table through the root it began from, whose
+        // table handles are cached, with its own and the map's rows merged
+        // over it. Under the lease that root is the one this transaction
+        // began from and its map the one the stage holds; this transaction's
+        // earlier commands are in the stage.
+        if table == crate::journal::JournalTable::CommandLocators
+            && let Some(RedbWriteOwnership::Direct { _predecessor, .. }) = self.ownership.as_ref()
+            && let Some(change) = transaction.locator_change_over_begin_root(key)?
+        {
+            #[cfg(test)]
+            BEGIN_ROOT_LOCATOR_READS.with(|count| count.set(count.get() + 1));
+            let base = _predecessor.read_value(table, key)?;
+            return crate::deferred_rows::merge_point(change, base);
+        }
+        transaction
             .read_command_value(table, key)
             .map_err(journal_io_error)
     }

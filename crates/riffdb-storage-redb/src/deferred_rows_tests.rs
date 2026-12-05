@@ -428,3 +428,88 @@ fn a_graceful_close_waits_out_a_background_fold_pass() {
     assert_eq!(watermark(&ports), Some(first + 3));
     assert!(keys.iter().all(|key| in_redb(&ports, key)));
 }
+
+/// The provenance row key of the fixture segment at `sequence`.
+fn provenance_key(value: &[u8]) -> Vec<u8> {
+    crate::command_locators::commits_value_rows(value)
+        .unwrap()
+        .unwrap()
+        .into_iter()
+        .map(|(key, _)| key)
+        .find(|key| key.first() == Some(&2))
+        .unwrap()
+}
+
+fn begin_root_reads() -> u64 {
+    crate::store::BEGIN_ROOT_LOCATOR_READS.with(std::cell::Cell::get)
+}
+
+// req: TXN-042
+/// A deferring direct transaction reads `COMMAND_LOCATORS` through the root
+/// it began from, with its own staged rows and the map merged over it. A
+/// later command in the transaction finds the locator of an earlier one,
+/// which only the transaction's stage holds, and a command committed before
+/// it is found in the map. Once the transaction has written a locator row it
+/// reads through itself.
+#[test]
+fn a_later_command_in_one_direct_transaction_reads_an_earlier_commands_locator() {
+    let (_scope, ports) = hardened_ports();
+    let first = head(&ports) + 1;
+    let committed = commit_segment(&ports, first);
+    assert!(
+        !in_redb(&ports, &committed),
+        "the first command's rows are deferred"
+    );
+    let second = CommitSequence::new(first + 1).unwrap();
+    let value = crate::command_locators::fixture_commit_value_at(second);
+    let earlier = provenance_key(&value);
+    let access = ports
+        .begin_attributed_write(ChangelogAttributionV3::DirectApplicationOrServiceAuditGroup)
+        .unwrap();
+    let reads = begin_root_reads();
+    assert_eq!(
+        access
+            .read_command_value(JournalTable::CommandLocators, &earlier)
+            .unwrap(),
+        None
+    );
+    access
+        .put_command_value(
+            JournalTable::Commits,
+            crate::keys::encode_application_sequence_key(second).to_vec(),
+            value,
+        )
+        .unwrap();
+    assert!(
+        access
+            .read_command_value(JournalTable::CommandLocators, &earlier)
+            .unwrap()
+            .is_some(),
+        "a later command in the transaction must find the earlier command's locator"
+    );
+    assert!(
+        access
+            .read_command_value(JournalTable::CommandLocators, &committed)
+            .unwrap()
+            .is_some(),
+        "a command committed before the transaction is found through the map"
+    );
+    assert_eq!(
+        begin_root_reads() - reads,
+        3,
+        "every read used the begin root"
+    );
+    let _ = access.transaction().unwrap().command_locator_transaction();
+    assert!(
+        access
+            .read_command_value(JournalTable::CommandLocators, &earlier)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        begin_root_reads() - reads,
+        3,
+        "a transaction that may have written locators reads through itself"
+    );
+    access.abort().unwrap();
+}

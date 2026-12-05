@@ -817,8 +817,12 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // deferring segment writes the engine-derived `META` fold watermark
         // key; status changes at or below the watermark still write
         // OUTBOX_PENDING directly. No source-table recipe changed.
+        // Renewed for the Hardened writer's locator reads (WP-1015): the direct
+        // transaction records whether it has written or handed out its locator
+        // table, and answers a locator change over its begin root until then; no
+        // table recipe changed.
         "changelog_v3_write.rs",
-        "5bef8cf9537b759d500aaae59d57bc96a52bd88335188c6ba04e9c24161b559d",
+        "c2c919da7445053ee262119d188896e5f157e83ed3e0b3e0b0b6ca6fc8fefc1b",
     ),
     (
         // Renewed for WP-998 (ADR-0399): `BYTE_TABLES` is now compiled only
@@ -969,8 +973,12 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // every row its checkpoints deferred, in its own transaction, before the
         // drained suffix or its own mutations, and installs the folded map with
         // its root; no table recipe changed.
+        // Renewed for the Hardened writer's locator reads (WP-1015): a deferring
+        // direct transaction that has written no COMMAND_LOCATORS row reads that
+        // table through the root it began from, with its stage merged over it;
+        // reads only, no table recipe changed.
         "store.rs",
-        "c61f9f702084420cf243dc381e944a674b7e75a48cb72b744e8efcfba03ba306",
+        "91e1cc549bd3e8a99c01a634c2c215137ea129890aeb1b6073e8da4f5dedd70c",
     ),
     (
         // Admitted for WP-1015 (ADR-0420 Amendments 5 and 6): the fold's
