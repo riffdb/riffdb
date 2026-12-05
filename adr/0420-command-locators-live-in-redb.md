@@ -241,6 +241,28 @@ delete" refuses every valid prune of a command that emitted an event.
 2. **Unchanged.** The step bound, the planner's stop rule, the Scale test and every other
    decision stand. No durable shape changes.
 
+### Amendment 3: the same-process checkpoint applies the writer's derived rows (proposed)
+
+The first C3D gate run found Standard checkpoint materialization at 122.5 us/doc against
+main's 38.4. Local probes put 24.6 of 57.8 us/doc in decoding each segment again, only to
+rebuild the rows the writer had already derived from the same manifest (decision 3).
+
+1. **Same-process checkpoint.** When the checkpoint materializes a frame that this process's
+   writer staged, it may write the locator and pending-outbox rows that writer derived from the
+   segment's manifest. The rows are held in memory beside the staged segment's summary and are
+   never encoded into a frame, receipt or stub; decision 2's transaction rule and its
+   corruption check on a differing prior value are unchanged.
+2. **Everything else re-derives.** Recovery, bounded-startup replay, receipts, followers,
+   restore, archive and any frame whose rows the writer did not record derive the rows from
+   the segment's canonical bytes, as decision 2 states.
+3. **Equivalence.** The writer and decoding use one derivation, a pure function of the
+   manifest. `a_canonical_segment_derives_one_row_per_manifest_entry` pins that the manifest's
+   rows equal the rows decoded from the canonical segment, and
+   `locator_rows_commit_with_their_command_at_every_crash_point` (OBL-0420-3) proves through a
+   real daemon that checkpoints which applied the writer's rows leave exactly each
+   acknowledged command's rows, which then resolve its retry after two reopens. No durable
+   shape, frame or interface changes.
+
 ## Options considered
 
 1. **Raise the ceiling again:** moves the failure, still linear in history and shared across
