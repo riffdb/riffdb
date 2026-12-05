@@ -944,6 +944,22 @@ fn validate_ordinary_delete_shape(
     diagnostics: &mut Vec<CompilerDiagnostic>,
 ) {
     if command.collection_expansion.is_some() {
+        // A bulk command deletes only in its element body (ADR-0107,
+        // ADR-0126); the ordinary delete is admitted only outside a bulk
+        // command (ADR-0151).
+        for binding in command
+            .bindings
+            .iter()
+            .filter(|binding| binding.mode == BindingMode::Delete && !binding.collection_local)
+        {
+            diagnostics.push(
+                CompilerDiagnostic::new(
+                    CompilerDiagnosticCode::InvalidDeletePolicy,
+                    binding.entity_span,
+                )
+                .with_cause(CompilerDiagnosticCause::DeleteOutsideCollectionTemplate),
+            );
+        }
         return;
     }
     let deletes = command

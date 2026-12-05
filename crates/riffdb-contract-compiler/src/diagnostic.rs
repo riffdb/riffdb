@@ -128,6 +128,11 @@ pub enum CompilerDiagnosticCause {
     CascadeFailureOutsideCollectionDelete,
     /// A cascade failure outcome reuses the binding's ordinary failure.
     CascadeFailureDuplicatesOrdinaryFailure,
+    /// A bulk command declares a delete outside its collection loop: a bulk
+    /// command deletes only in its element body (ADR-0107, ADR-0126), and
+    /// the one ordinary delete is admitted only outside a bulk command
+    /// (ADR-0151).
+    DeleteOutsideCollectionTemplate,
     /// A unique key does not begin with its aggregate's partition route.
     UniqueKeyOutsidePartitionRoute,
     /// A unique key names an optional or non-key-compatible field.
@@ -233,6 +238,9 @@ impl CompilerDiagnosticCause {
             }
             Self::CascadeFailureDuplicatesOrdinaryFailure => {
                 "the cascade failure must differ from the binding's ordinary failure"
+            }
+            Self::DeleteOutsideCollectionTemplate => {
+                "a delete in a bulk command belongs inside its collection loop"
             }
             Self::UniqueKeyOutsidePartitionRoute => {
                 "the unique key does not begin with the aggregate's partition route"

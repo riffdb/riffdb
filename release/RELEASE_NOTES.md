@@ -1093,6 +1093,12 @@ are not part of the `v0.2.5` artifacts.
   contract explain` and the explain RPC and MCP tool now report
   `conflict_key_count` as the distinct count, where it was the raw count of
   derivations.
+- **A delete beside a bulk command's loop is a located diagnostic.** A bulk
+  command deletes only in its `for` loop (ADR-0107, ADR-0126), and the one
+  ordinary delete is admitted only outside a bulk command (ADR-0151). A
+  `delete` beside the loop, for example of another aggregate's row beside a
+  folder's cascade, failed with an unlocated internal `RDB-C023` at the
+  command name; it is now `RDB-C045` at that delete.
 
 ## Product Binaries
 

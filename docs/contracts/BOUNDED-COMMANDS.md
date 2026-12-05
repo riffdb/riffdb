@@ -45,7 +45,10 @@ remain in the mutation's prior-image evidence but do not become public output. S
 an explicit `reveals` declaration and independent release-time field authority—delete permission
 does not grant reveal permission. Sets, a second alias for the target, multiple ordinary deletes,
 `restrict`, `cascade`, and caller-selected targets receive source diagnostics. Those broader
-deletion policies remain available only through the compiler-bounded collection forms below.
+deletion policies remain available only through the compiler-bounded collection forms below. A
+`bulk command` deletes only inside its `for` loop: a `delete` beside the loop is refused as
+`RDB-C045` at that delete, so a row of another aggregate is deleted either by the loop or by a
+separate ordinary command.
 
 Generated Rust, Go, TypeScript, and Python clients expose the same closed consumed/missing outcome
 union and publish exact symbolic metadata for every secret outcome field. Generated MCP command
