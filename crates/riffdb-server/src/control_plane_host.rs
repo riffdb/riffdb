@@ -3121,7 +3121,7 @@ pub(crate) mod fixture {
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use riffdb_replication::{ControlPlane, ControlPlaneConfig, ControlPlaneError};
     use riffdb_storage_api::control_store::{
@@ -3858,6 +3858,11 @@ pub(crate) mod fixture {
         }
     }
 
+    /// How long formation waits for this node to lead again after it lost
+    /// the lead mid-formation before it reports `form-failed`, so a lost
+    /// formation is named, never waited on silently.
+    const LEAD_REGAIN_BOUND: Duration = Duration::from_secs(20);
+
     /// How a formation attempt ended.
     enum Formation {
         /// Every voter is in the membership.
@@ -4000,6 +4005,8 @@ pub(crate) mod fixture {
         let _attempts = AbortOnDrop(attempts);
         let mut formed = driver.members.is_empty();
         let mut leading = false;
+        // When formation last stopped because this node lost the lead.
+        let mut lead_lost: Option<Instant> = None;
         let mut joining = true;
         let mut voted = None;
         let mut tick = tokio::time::interval(Duration::from_millis(50));
@@ -4024,13 +4031,29 @@ pub(crate) mod fixture {
                 observe(&format!("{PREFIX}\tleader\t{id}"));
             }
             leading = now_leading;
+            if !formed
+                && !leading
+                && lead_lost.is_some_and(|lost| lost.elapsed() >= LEAD_REGAIN_BOUND)
+            {
+                observe(&format!(
+                    "{PREFIX}\tform-failure\tlead lost and not regained within \
+                     {LEAD_REGAIN_BOUND:?}"
+                ));
+                observe(&format!("{PREFIX}\tform-failed"));
+                return;
+            }
             if formed || !leading {
                 continue;
             }
+            lead_lost = None;
             match form(driver, &plane).await {
                 Formation::Formed => {}
-                // Formation resumes if this node leads again.
-                Formation::NotLeading => continue,
+                // Formation resumes if this node leads again within
+                // LEAD_REGAIN_BOUND; otherwise the driver says so and stops.
+                Formation::NotLeading => {
+                    lead_lost = Some(Instant::now());
+                    continue;
+                }
                 Formation::Failed(reason) => {
                     observe(&format!("{PREFIX}\tform-failure\t{reason}"));
                     observe(&format!("{PREFIX}\tform-failed"));
