@@ -156,7 +156,14 @@ pub(crate) struct SnapshotShares {
     /// reader never waits on another org's build.
     slices: Mutex<BTreeMap<OrgKey, Arc<Mutex<Weak<ColumnarSnapshot>>>>>,
     retained: OnceLock<Arc<[RetainedPart]>>,
+    /// Runs at the start of each slice build, under that org's cell lock, so
+    /// a schedule test can hold one build open.
+    #[cfg(test)]
+    build_hook: Mutex<Option<SliceBuildHook>>,
 }
+
+#[cfg(test)]
+type SliceBuildHook = Arc<dyn Fn(&OrgKey) + Send + Sync>;
 
 impl Clone for SnapshotShares {
     fn clone(&self) -> Self {
@@ -429,6 +436,18 @@ impl ColumnarSnapshot {
         if let Some(slice) = shared.upgrade() {
             return slice;
         }
+        #[cfg(test)]
+        {
+            let hook = self
+                .shares
+                .build_hook
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(hook) = hook {
+                hook(org);
+            }
+        }
         let slice = Arc::new(self.org_slice(org));
         *shared = Arc::downgrade(&slice);
         slice
@@ -656,6 +675,92 @@ mod tests {
             entity_version: EntityVersion::new(v).expect("v"),
             cells: vec![CanonicalValue::U64(cell)],
         }
+    }
+
+    /// A snapshot whose delta holds one row for each of orgs 1 and 2, with
+    /// `hook` run at the start of every slice build.
+    fn two_org_snapshot(hook: SliceBuildHook) -> Arc<ColumnarSnapshot> {
+        let mut snapshot = ColumnarSnapshot::empty();
+        for org in [1, 2] {
+            snapshot
+                .delta
+                .insert(OrgKey(vec![org]), BTreeMap::from([(pk(org), live(1, 1))]));
+        }
+        *snapshot
+            .shares
+            .build_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(hook);
+        Arc::new(snapshot)
+    }
+
+    /// Two readers released together for one org get the same slice, built
+    /// once.
+    #[test]
+    fn concurrent_first_readers_of_one_org_share_one_slice() {
+        let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&builds);
+        let snapshot = two_org_snapshot(Arc::new(move |_| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let readers = (0..2)
+            .map(|_| {
+                let (snapshot, barrier) = (Arc::clone(&snapshot), Arc::clone(&barrier));
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    snapshot.shared_org_slice(&OrgKey(vec![1]))
+                })
+            })
+            .collect::<Vec<_>>();
+        let slices = readers
+            .into_iter()
+            .map(|reader| reader.join().expect("reader"))
+            .collect::<Vec<_>>();
+        assert!(Arc::ptr_eq(&slices[0], &slices[1]));
+        assert_eq!(builds.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(slices[0].delta.len(), 1);
+        assert!(slices[0].delta.contains_key(&OrgKey(vec![1])));
+    }
+
+    /// While one org's slice build is held open, another org's first reader
+    /// builds and returns its own slice: org builds never serialise.
+    #[test]
+    fn one_orgs_slice_build_never_blocks_another_orgs_reader() {
+        let (building, entered) = std::sync::mpsc::channel::<()>();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let building = Mutex::new(building);
+        let released = Mutex::new(released);
+        let (held_open, outcome) = std::sync::mpsc::channel::<bool>();
+        let held_open = Mutex::new(held_open);
+        let snapshot = two_org_snapshot(Arc::new(move |org| {
+            if org == &OrgKey(vec![1]) {
+                let _ = building.lock().expect("building").send(());
+                // A bounded wait detects a serialised build as a failure
+                // instead of a hang; the release is the synchronisation.
+                let in_time = released
+                    .lock()
+                    .expect("released")
+                    .recv_timeout(std::time::Duration::from_secs(30))
+                    .is_ok();
+                let _ = held_open.lock().expect("held open").send(in_time);
+            }
+        }));
+        let reader = {
+            let snapshot = Arc::clone(&snapshot);
+            std::thread::spawn(move || snapshot.shared_org_slice(&OrgKey(vec![1])))
+        };
+        entered.recv().expect("org 1's build starts");
+        let other = snapshot.shared_org_slice(&OrgKey(vec![2]));
+        release.send(()).expect("release org 1's build");
+        assert!(
+            outcome.recv().expect("org 1's build finishes"),
+            "org 2's reader returned while org 1's build was held open"
+        );
+        let first = reader.join().expect("reader");
+        assert!(other.delta.contains_key(&OrgKey(vec![2])));
+        assert!(first.delta.contains_key(&OrgKey(vec![1])));
+        assert!(!Arc::ptr_eq(&first, &other));
     }
 
     #[test]
